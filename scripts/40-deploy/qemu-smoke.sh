@@ -3,29 +3,25 @@ set -euo pipefail
 source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 
 PROFILE="smp"
+BOOT_MODE="auto"
+ESP_INPUT=""
 TIMEOUT_S=20
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
+    --boot-mode) BOOT_MODE="$2"; shift 2 ;;
+    --esp-image) ESP_INPUT="$2"; shift 2 ;;
     --timeout) TIMEOUT_S="$2"; shift 2 ;;
     *) die "未知参数: $1" ;;
   esac
 done
 
 require_cmd qemu-system-aarch64 "brew install qemu"
-require_cmd mformat "brew install mtools"
 require_cmd mcopy "brew install mtools"
-require_cmd mmd "brew install mtools"
+require_cmd mdir "brew install mtools"
 require_cmd python3
 
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
-Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
-DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
-STAGE_DIR="$BUILD_DIR/stage/$PROFILE"
-[ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
-[ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
-[ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
-
 QEMU_DIR="$BUILD_DIR/qemu/$PROFILE"
 rm -rf "$QEMU_DIR"
 mkdir -p "$QEMU_DIR"
@@ -36,28 +32,46 @@ VARS_FD="$QEMU_DIR/vars.fd"
 LOG_FILE="$QEMU_DIR/qemu.log"
 PREBOOT_LOG="$QEMU_DIR/XNU_PREBOOT.LOG"
 
-# Dynamic sizing: content + 64 MiB headroom (min 224 MiB)
-CONTENT_MIB=$(du -sm "$STAGE_DIR" | awk '{print $1}')
-ESP_MIB=$((CONTENT_MIB + 64))
-if [ "$ESP_MIB" -lt 224 ]; then ESP_MIB=224; fi
+if [ -n "$ESP_INPUT" ]; then
+  [ -f "$ESP_INPUT" ] || die "缺少指定的 esp.img: $ESP_INPUT"
+  log "复用独立发布镜像进行 QEMU 验证: $ESP_INPUT"
+  cp "$ESP_INPUT" "$ESP_IMG"
+  ESP_BYTES=$(wc -c < "$ESP_IMG" | tr -d ' ')
+  ESP_MIB=$((ESP_BYTES / 1048576))
+else
+  require_cmd mformat "brew install mtools"
+  require_cmd mmd "brew install mtools"
+  Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
+  DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
+  STAGE_DIR="$BUILD_DIR/stage/$PROFILE"
+  [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
+  [ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
+  [ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
 
-dd if=/dev/zero of="$ESP_IMG" bs=1m count="$ESP_MIB" status=none
-MTOOLS_SKIP_CHECK=1 mformat -F -i "$ESP_IMG" -v Q8BQEMU ::
-MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Drivers ::/EFI/Q8B
-MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
-MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/DarwinBoot.efi
-for f in kernel.macho kernel.macho.adt kernel.macho.trustcache kernel.macho.vroot BOOT_ARGS.TXT BOOT_XNU.FLAG; do
-  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/$f" "::/EFI/Q8B/$f"
-done
-if [ -f "$STAGE_DIR/scratch-data.img" ]; then
-  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/scratch-data.img" ::/EFI/Q8B/scratch-data.img
+  CONTENT_MIB=$(du -sm "$STAGE_DIR" | awk '{print $1}')
+  ESP_MIB=$((CONTENT_MIB + 64))
+  if [ "$ESP_MIB" -lt 224 ]; then ESP_MIB=224; fi
+  dd if=/dev/zero of="$ESP_IMG" bs=1048576 count="$ESP_MIB" status=none
+  MTOOLS_SKIP_CHECK=1 mformat -F -i "$ESP_IMG" -v Q8BQEMU ::
+  MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Drivers ::/EFI/Q8B
+  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
+  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/DarwinBoot.efi
+  for f in kernel.macho kernel.macho.adt kernel.macho.trustcache kernel.macho.vroot BOOT_ARGS.TXT; do
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/$f" "::/EFI/Q8B/$f"
+  done
+  if [ -f "$STAGE_DIR/scratch-data.img" ]; then
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/scratch-data.img" ::/EFI/Q8B/scratch-data.img
+  fi
+  FLAG_NAME="BOOT_XNU.FLAG"
+  [ "$BOOT_MODE" = "auto" ] && FLAG_NAME="AUTO_BOOT.FLAG"
+  printf '1' > "$QEMU_DIR/$FLAG_NAME"
+  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/$FLAG_NAME" "::/EFI/Q8B/$FLAG_NAME"
 fi
 
-# Build valid GPT disk wrapping ESP at LBA 2048
+# Wrap ESP image in a valid 512B-sector GPT disk for QEMU virtio-blk
 python3 - "$ESP_IMG" "$DISK_IMG" "$VARS_FD" <<'PY'
-import struct, uuid, zlib
+import struct, uuid, zlib, sys
 from pathlib import Path
-import sys
 
 esp = Path(sys.argv[1]).read_bytes()
 disk_path = Path(sys.argv[2])
@@ -69,13 +83,11 @@ last_lba = first_lba + esp_secs - 1
 total_secs = last_lba + 2048
 
 buf = bytearray(total_secs * 512)
-# Protective MBR
 buf[446 + 4] = 0xEE
 struct.pack_into("<I", buf, 446 + 8, 1)
 struct.pack_into("<I", buf, 446 + 12, min(total_secs - 1, 0xFFFFFFFF))
 buf[510:512] = b"\x55\xAA"
 
-# Partition entry (EFI System Partition GUID)
 esp_type = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 part_guid = uuid.UUID("B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA").bytes_le
 disk_guid = uuid.UUID("11223344-5566-7788-99AA-BBCCDDEEFF00").bytes_le
@@ -83,8 +95,8 @@ entries = bytearray(128 * 128)
 entries[0:16] = esp_type
 entries[16:32] = part_guid
 struct.pack_into("<QQQ", entries, 32, first_lba, last_lba, 0)
-name_u16 = "Q8BESP".encode("utf-16le")
-entries[56:56 + len(name_u16)] = name_u16
+u16 = "Q8BESP".encode("utf-16le")
+entries[56:56 + len(u16)] = u16
 entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
 
 def make_hdr(cur_lba, bak_lba, entry_lba):
@@ -109,7 +121,7 @@ disk_path.write_bytes(buf)
 vars_path.write_bytes(bytes(64 * 1024 * 1024))
 PY
 
-log "启动 QEMU AAVMF 烟雾测试 (profile=$PROFILE, timeout=${TIMEOUT_S}s)"
+log "启动 QEMU AAVMF 烟雾测试 (profile=$PROFILE, boot_mode=$BOOT_MODE, timeout=${TIMEOUT_S}s)"
 python3 - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" <<'PY'
 import subprocess, sys, time
 from pathlib import Path
@@ -157,3 +169,9 @@ rm -f "$PREBOOT_LOG" "$QEMU_DIR/esp-after.img"
 dd if="$DISK_IMG" of="$QEMU_DIR/esp-after.img" bs=512 skip=2048 count=$((ESP_MIB * 2048)) status=none
 MTOOLS_SKIP_CHECK=1 mcopy -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/XNU_PREBOOT.LOG "$PREBOOT_LOG"
 cat "$PREBOOT_LOG"
+
+if [ "$BOOT_MODE" = "auto" ]; then
+  grep -q "BootMode: STANDALONE_AUTO" "$PREBOOT_LOG" || die "XNU_PREBOOT.LOG 未记录 BootMode: STANDALONE_AUTO"
+  MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/ | grep -qi "AUTO_BOOT" || die "AUTO_BOOT.FLAG 被意外删除！"
+  log "PASS: STANDALONE_AUTO verified and AUTO_BOOT.FLAG preserved"
+fi

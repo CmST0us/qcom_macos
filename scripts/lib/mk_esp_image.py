@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Build a standalone deterministic FAT32 (bps=512) ESP image for Radxa Dragon Q8B."""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+
+def parse_kv_config(path: Path) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        cfg[k.strip()] = v.strip()
+    return cfg
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_mtools(cmd: list[str]):
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed:\n{res.stdout}\n{res.stderr}")
+    return res.stdout
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--stage-dir", type=Path, required=True)
+    ap.add_argument("--firmware-dir", type=Path, required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+
+    for tool in ("mformat", "mmd", "mcopy", "mdir"):
+        if not shutil.which(tool):
+            raise SystemExit(f"missing tool: {tool} (install mtools)")
+
+    cfg = parse_kv_config(args.config)
+    esp_mib = int(cfg["Q8B_ESP_SIZE_MIB"])
+    boot_mode = cfg["Q8B_BOOT_MODE"]
+    sector_size = int(cfg.get("Q8B_SECTOR_SIZE", "4096"))
+    esp_bytes = esp_mib * 1024 * 1024
+    if esp_bytes % sector_size != 0:
+        raise SystemExit(f"ESP size {esp_bytes} not aligned to {sector_size}")
+
+    q8b_start = args.firmware_dir / "Q8BStart.efi"
+    darwin_boot = args.firmware_dir / "DarwinBoot.efi"
+    if not q8b_start.is_file():
+        raise SystemExit(f"missing {q8b_start}")
+    if not darwin_boot.is_file():
+        raise SystemExit(f"missing {darwin_boot}")
+    required_stage = ["kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT"]
+    for name in required_stage:
+        if not (args.stage_dir / name).is_file():
+            raise SystemExit(f"missing staged file: {args.stage_dir / name}")
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_img = args.out.with_suffix(".img.tmp")
+    tmp_img.unlink(missing_ok=True)
+    # Allocate zeroed raw image of exact ESP byte length
+    with tmp_img.open("wb") as fh:
+        fh.truncate(esp_bytes)
+
+    run_mtools(["mformat", "-F", "-v", "Q8BESP", "-N", "51384245", "-i", str(tmp_img), "::"])
+    run_mtools(["mmd", "-i", str(tmp_img), "::/EFI", "::/EFI/BOOT", "::/EFI/UniXNU", "::/EFI/UniXNU/Drivers", "::/EFI/Q8B"])
+
+    # In standalone auto mode, Q8BStart.efi IS \EFI\BOOT\BOOTAA64.EFI
+    if boot_mode == "auto":
+        run_mtools(["mcopy", "-i", str(tmp_img), str(q8b_start), "::/EFI/BOOT/BOOTAA64.EFI"])
+    run_mtools(["mcopy", "-i", str(tmp_img), str(q8b_start), "::/EFI/Q8B/Q8BStart.efi"])
+    for opt_efi in ("Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi"):
+        p = args.firmware_dir / opt_efi
+        if p.is_file():
+            run_mtools(["mcopy", "-i", str(tmp_img), str(p), f"::/EFI/Q8B/{opt_efi}"])
+
+    run_mtools(["mcopy", "-i", str(tmp_img), str(darwin_boot), "::/EFI/UniXNU/Drivers/DarwinBoot.efi"])
+    for name in required_stage:
+        run_mtools(["mcopy", "-i", str(tmp_img), str(args.stage_dir / name), f"::/EFI/Q8B/{name}"])
+
+    data_rd = args.stage_dir / "scratch-data.img"
+    if data_rd.is_file():
+        run_mtools(["mcopy", "-i", str(tmp_img), str(data_rd), "::/EFI/Q8B/scratch-data.img"])
+
+    flag_name = "AUTO_BOOT.FLAG" if boot_mode == "auto" else "BOOT_XNU.FLAG"
+    flag_tmp = args.out.parent / f".{flag_name}"
+    flag_tmp.write_text("1", encoding="utf-8")
+    try:
+        run_mtools(["mcopy", "-i", str(tmp_img), str(flag_tmp), f"::/EFI/Q8B/{flag_name}"])
+    finally:
+        flag_tmp.unlink(missing_ok=True)
+
+    # Verify FAT32 BPB bytes-per-sector == 512 (required by Q8B Qualcomm UEFI)
+    with tmp_img.open("rb") as fh:
+        bpb = fh.read(512)
+    bps, = struct.unpack_from("<H", bpb, 11)
+    if bps != 512:
+        raise SystemExit(f"ESP FAT32 bps={bps}, expected 512")
+
+    listing = run_mtools(["mdir", "-/", "-i", str(tmp_img)])
+    if flag_name not in listing or "kernel.macho" not in listing:
+        raise SystemExit("ESP verification failed: missing expected files in mdir")
+
+    tmp_img.replace(args.out)
+    meta = {
+        "image": str(args.out.name),
+        "bytes": esp_bytes,
+        "mib": esp_mib,
+        "sectors_4k": esp_bytes // sector_size,
+        "fat_bps": bps,
+        "boot_mode": boot_mode,
+        "flag_file": flag_name,
+        "has_data_ramdisk": data_rd.is_file(),
+        "sha256": sha256_file(args.out),
+    }
+    args.out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"[esp] PASS: {args.out} ({esp_mib} MiB, bps={bps}, mode={boot_mode}, flag={flag_name}, sha256={meta['sha256'][:16]}...)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

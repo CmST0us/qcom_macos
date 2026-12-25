@@ -130,7 +130,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
     int flag_deleted = 0;
+    int auto_boot = 0;
     int boot_xnu = 0;
+    const char *boot_mode = "NONE";
 
     st = BS->HandleProtocol(ImageHandle, (EFI_GUID *)&gEfiLoadedImageProtocolGuid, (void **)&li);
     if (!EFI_ERROR(st) && li && li->DeviceHandle) {
@@ -149,6 +151,17 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
                                           EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && xflag) {
                     xflag->Delete(xflag);
                     boot_xnu = 1;
+                    boot_mode = "ONE_SHOT";
+                }
+                if (!boot_xnu) {
+                    EFI_FILE_PROTOCOL *aflag = NULL;
+                    if (!EFI_ERROR(root->Open(root, &aflag, u"\\EFI\\Q8B\\AUTO_BOOT.FLAG",
+                                              EFI_FILE_MODE_READ, 0)) && aflag) {
+                        aflag->Close(aflag);
+                        auto_boot = 1;
+                        boot_xnu = 1;
+                        boot_mode = "STANDALONE_AUTO";
+                    }
                 }
             }
         }
@@ -164,7 +177,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 
     lb_str(&lb, "=== Q8BStart DarwinBoot Loader Report ===\r\n");
     lb_str(&lb, "BOOT_ONCE.FLAG deleted: "); lb_str(&lb, flag_deleted ? "YES\r\n" : "NO\r\n");
-    lb_str(&lb, "BOOT_XNU.FLAG consumed: "); lb_str(&lb, boot_xnu ? "YES\r\n" : "NO\r\n");
+    lb_str(&lb, "BOOT_XNU.FLAG consumed: "); lb_str(&lb, (boot_xnu && !auto_boot) ? "YES\r\n" : "NO\r\n");
+    lb_str(&lb, "AUTO_BOOT.FLAG present: "); lb_str(&lb, auto_boot ? "YES\r\n" : "NO\r\n");
+    lb_str(&lb, "BootMode: "); lb_str(&lb, boot_mode); lb_str(&lb, "\r\n");
     lb_str(&lb, "CurrentEL: EL"); lb_dec(&lb, (read_current_el() >> 2) & 3); lb_str(&lb, "\r\n");
     lb_str(&lb, "UEFI Spec: "); lb_hex(&lb, SystemTable->Hdr.Revision, 8);
     lb_str(&lb, " FW Rev: "); lb_hex(&lb, SystemTable->FirmwareRevision, 8); lb_str(&lb, "\r\n");

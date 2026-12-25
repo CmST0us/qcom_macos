@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run TLC exhaustive checks on specs/tla/*.tla and verify static conformance with code/scripts."""
+"""Run TLC exhaustive checks on specs/tla/*.tla and verify static conformance with code/scripts/configs."""
 import os
 import re
 import shutil
@@ -18,6 +18,7 @@ def find_tla2tools() -> Path | None:
         os.environ.get("TLA2TOOLS_JAR", ""),
         str(Path.home() / ".local/share/tla/tla2tools.jar"),
         "/opt/homebrew/share/tla/tla2tools.jar",
+        "/opt/tla/tla2tools.jar",
         str(REPO_ROOT / "tools/tla2tools.jar"),
     ]
     for c in candidates:
@@ -65,10 +66,33 @@ def check_static_conformance() -> list[str]:
         else:
             print(f"[tla-check] PASS {msg}")
 
-    board_toml = (REPO_ROOT / "board/board.toml").read_text(encoding="utf-8")
-    must("first_lba = 23658752" in board_toml, "board.toml userdata first_lba == 23658752")
-    must("last_lba = 31246079" in board_toml, "board.toml userdata last_lba == 31246079")
-    must("lba_bytes = 4096" in board_toml, "board.toml userdata lba_bytes == 4096")
+    standalone_cfg = (REPO_ROOT / "configs/q8b_macos27_edl_standalone_defconfig").read_text(encoding="utf-8")
+    must("Q8B_EFI_FIRST_LBA=256" in standalone_cfg and "Q8B_EFI_LAST_LBA=131327" in standalone_cfg,
+         "standalone defconfig efi LBA == 256..131327 (512 MiB)")
+    must("Q8B_ESP_SIZE_MIB=512" in standalone_cfg, "standalone defconfig ESP == 512 MiB")
+    must("Q8B_USERDATA_FIRST_LBA=131328" in standalone_cfg and "Q8B_USERDATA_LAST_LBA=31246079" in standalone_cfg,
+         "standalone defconfig userdata LBA == 131328..31246079")
+
+    dualboot_cfg = (REPO_ROOT / "configs/q8b_macos27_dualboot_dev_defconfig").read_text(encoding="utf-8")
+    must("Q8B_USERDATA_FIRST_LBA=23658752" in dualboot_cfg and "Q8B_USERDATA_BLOCKS=7587328" in dualboot_cfg,
+         "dualboot defconfig userdata LBA == 23658752..31246079 (7587328 blocks)")
+
+    q8b_start = (REPO_ROOT / "firmware/loader/q8b_start.c").read_text(encoding="utf-8")
+    must("AUTO_BOOT.FLAG" in q8b_start and "STANDALONE_AUTO" in q8b_start, "q8b_start.c supports persistent AUTO_BOOT.FLAG")
+    must("BOOT_XNU.FLAG" in q8b_start and "ONE_SHOT" in q8b_start, "q8b_start.c supports one-shot BOOT_XNU.FLAG")
+
+    mk_edl = (REPO_ROOT / "scripts/lib/mk_edl_bundle.py").read_text(encoding="utf-8")
+    must('physical_partition_number="0"' in mk_edl and 'physical_partition_number="1"' not in mk_edl,
+         "mk_edl_bundle.py targets physical_partition_number=\"0\" ONLY")
+    must('SECTOR_SIZE_IN_BYTES="{sector}"' in mk_edl and "Q8B_SECTOR_SIZE" in mk_edl,
+         "mk_edl_bundle.py honors 4096-byte UFS sector size")
+
+    dockerfile = (REPO_ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
+    must("AS sdk-lite" in dockerfile and "AS full-xnu" in dockerfile, "docker/Dockerfile defines sdk-lite and full-xnu stages")
+
+    envsetup = (REPO_ROOT / "envsetup.sh").read_text(encoding="utf-8")
+    must(all(fn in envsetup for fn in ("q8b_lunch", "q8b_make", "q8b_flash")),
+         "envsetup.sh provides q8b_lunch, q8b_make, q8b_flash")
 
     ufs_log = (REPO_ROOT / "board/scripts/q8b_ufs_log.c").read_text(encoding="utf-8")
     must(bool(re.search(r"#define\s+Q8B_LBA_HDR\s+16U", ufs_log)), "q8b_ufs_log.c Q8B_LBA_HDR == 16U")
@@ -95,7 +119,6 @@ def check_static_conformance() -> list[str]:
     common_sh = (REPO_ROOT / "scripts/lib/common.sh").read_text(encoding="utf-8")
     must("native-ufs-coherent=0" in common_sh, "common.sh enforces native-ufs-coherent=0")
     must("window-auto=0" in common_sh, "common.sh enforces window-auto=0")
-    # Ensure boot_args_for_profile never emits armcpu-spi-ipi=1 (comments allowed)
     code_lines = "\n".join(line for line in common_sh.splitlines() if not line.lstrip().startswith("#"))
     must("armcpu-spi-ipi=1" not in code_lines, "common.sh never emits armcpu-spi-ipi=1")
 

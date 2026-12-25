@@ -1,0 +1,8 @@
+# Ignore everything by default so Docker never ingests 48 GiB UniXNU caches
+*
+!docker/Dockerfile
+!docker/entrypoint.sh
+!docker/vendor/
+!docker/vendor/**
+!third_party/UniXNU/scripts/linux/
+!third_party/UniXNU/scripts/linux/**

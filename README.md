@@ -1,64 +1,64 @@
 # qcom_macos
 
-Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 工程仓：覆盖独立 UEFI 探针与启动器、XNU `12377.121.6`（`16 KiB` `arm64e`）板级移植、`VerifiedRoot` 签名存储与分层可复现工具链，并配套 3 份经过 TLC 穷举检验的 TLA+ 形式化规约。
+Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的 **Buildroot / Yocto 风格容器化构建脚手架与独立刷机包工程**。
 
-## 当前状态
+构建产出为**零 Ubuntu/Linux 依赖的完整 LUN 0 刷机包**（`gpt_main0.bin`、`gpt_backup0.bin`、512 MiB FAT32 `esp.img`、`userdata-root.img`、`rawprogram0.xml`、`patch0.xml`、`flash-edl.sh`、`flash-fastboot.sh`、`build-info.json`、`SHA256SUMS`），支持通过 Qualcomm EDL（`edl-ng` / `qdl`）或 `fastboot` 一键刷入 Q8B 复现。
 
-- **Milestone 1（已真机验证）**：硬件基线采集、ESP/GPT 备份、`Q8BProbe.efi` / `Q8BUfsProbe.efi`、`Q8BStart.efi` + `DarwinBoot.efi`。
-- **Milestone 2（已真机验证）**：`16 KiB` `arm64e` XNU + 轮询 UFSHCI `LBA 16..255` 日志 + ARMv8.2+ 指令陷阱模拟（`q8b_isa_emu.c`），真机启动至 APFS `IOMedia` 等待点。
-- **Milestone 3a（已真机验证，单核 + 8 核全开 SMP）**：`NativeUfs` 复用 `CB[0]` 旁路，完整挂载签名 `OS`（`Macintosh HD`）、`SystemOS`、`App`，注册 `SoftwareAES`，`SHLOG001` v5 `BootLog` 零错误落盘，8 核（4×A78C + 4×X1C）原生 GICv3 SGI 全在线，停在缺少 Data 种子的预期门禁 `offline scratch Data mount failed: 2`。
-- **Milestone 3b–5（进行中）**：生成 `data.dbr` 后推进 `/sbin/launchd` 与持久化 Data 卷，再接 GOP 桌面、USB DWC3、MDSS 与 Adreno 690。详见 [docs/milestones.md](./docs/milestones.md)。
+## 快速开始（Buildroot / Yocto 工作流）
 
-## 目录结构
+```sh
+# 1. 加载环境（同时兼容 bash 与 zsh）
+source ./envsetup.sh
+
+# 2. 选择构建目标（默认：q8b_macos27_edl_standalone_defconfig）
+q8b_configs
+q8b_lunch q8b_macos27_edl_standalone_defconfig
+
+# 3. 构建 Docker 镜像（sdk-lite 轻量快速；full-xnu 含开源 Linux XNU 交叉编译器）
+q8b_docker_build sdk-lite
+
+# 4. 在容器内一键生成独立 EDL / Fastboot 刷机包
+q8b_make release
+
+# 5. 验证 3 份 TLA+ 规约 + 在 QEMU AAVMF 中直接启动验证独立 512 MiB esp.img
+q8b_tla
+q8b_qemu
+
+# 6. 一键刷入（默认 DRY-RUN，加 --yes 执行真机写入）
+q8b_flash edl
+q8b_flash edl --yes --loader /path/to/prog_firehose_ufs.elf
+# 或 Fastboot：
+q8b_flash fastboot --yes
+```
+
+## 目录与分层
 
 | 路径 | 职责 | Git 跟踪 |
 | --- | --- | --- |
-| `./board/` | `UniXNU` 板级配置、`SC8280XP` SoC 描述、补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c` 与签名策略头 | 是 |
-| `./firmware/` | 零依赖 freestanding AArch64 UEFI 探针（`probe/`）与 `Q8BStart.efi` 启动器（`loader/`） | 是 |
-| `./specs/tla/` | 3 份 TLA+ 形式化规约（分区安全、UFS 权属交接、引导生命周期）与 `.cfg` | 是 |
-| `./scripts/` | 分层统一入口 `./scripts/q8b.sh`（`00-env` → `50-verify`）与共享库 `lib/` | 是 |
-| `./docs/` | 硬件实测清单、六层架构说明与里程碑记录 | 是 |
-| `./third_party/pins.json` | 上游仓 `UniXNU` 与 `UniXNU-sheng` 精确 commit 锁定 | 是 |
-| `./third_party/{UniXNU,UniXNU-sheng}/` | 上游源码与 IPSW/编译缓存 | 忽略 |
-| `./backups/`、`./build/`、`./out/` | 原始 ESP/GPT 备份、构建中间产物、真机抓取日志 | 忽略 |
+| `./envsetup.sh` · `./Makefile` · `./mk/*.mk` | Buildroot/Yocto 入口、分层规则与 Docker/Host 调度 | 是 |
+| `./configs/*_defconfig` | 声明式目标配置（独立 EDL / 单核 / M3b / 双系统开发） | 是 |
+| `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
+| `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |
+| `./firmware/` | 零依赖 freestanding AArch64 UEFI 探针与支持 `AUTO_BOOT.FLAG` 的 `Q8BStart.efi` | 是 |
+| `./specs/tla/` | 3 份 TLC 穷举验证的 TLA+ 形式化规约（分区、UFS 权属、引导生命周期） | 是 |
+| `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `q8b.sh` | 是 |
+| `./docs/` | [硬件清单](./docs/hardware-inventory.md)、[架构说明](./docs/architecture.md)、[里程碑](./docs/milestones.md) | 是 |
+| `./third_party/pins.json` | 锁定 `UniXNU` 与 `UniXNU-sheng` 精确 commit | 是 |
+| `./dl/` · `./build/` · `./out/` · `./backups/` | 外部输入缓存、构建中间产物、发布包与原始备份 | 忽略 |
 
-## 快速开始
+## 容器边界说明
 
-```sh
-# 1. 环境与工具链自检
-./scripts/q8b.sh doctor
+- **Docker 内完全自包含（`sdk-lite`）**：UEFI 探针/启动器编译、`DarwinBoot` 校验、ADT 生成、TrustCache 打包、`udif.py` 读取 DMG 生成 `userdata-root.img`、FAT32 `bps=512` `esp.img`、LUN 0 GPT + `rawprogram0.xml`/`patch0.xml`、QEMU AAVMF 启动烟雾测试、Java/TLC 模型检验、`edl-ng`。
+- **Docker 内完全自包含（`full-xnu`）**：额外集成 `UniXNU/scripts/linux/setup-toolchain.py` 开源 Mach-O 交叉工具链（带 `__builtin_xnu_type_*` 的 clang、`ld64-956.6`、`mig`、`iig`、`lzfse`）用于从源码编译 XNU。
+- **macOS 宿主机前置边界**：Apple AEA 加密 DMG 解密与需要保留 APFS 系统文件属主的 `make-macos-data-seed.py`（`root` + `hdiutil`）仍在 macOS 宿主机预生成至 `./dl/` 后挂载进容器。
+- **USB 刷写**：macOS 下 Docker Desktop/OrbStack 不直通 USB，因此 `flash-edl` / `flash-fastboot` 在宿主机直接调用 `edl-ng` / `qdl` / `fastboot`（Linux 宿主机也可在容器内透传 USB）。
 
-# 2. 按 pins.json 检出或核验上游依赖
-./scripts/q8b.sh fetch
+## 独立 EDL LUN 0 分区布局（默认）
 
-# 3. 运行全仓静态检查、ISA 模拟器单测、UEFI 编译与 3 份 TLA+ TLC 穷举验证
-./scripts/q8b.sh verify-repo
-
-# 4. 构建独立 UEFI 启动器/探针、DarwinBoot 与 XNU 内核
-./scripts/q8b.sh build-uefi
-./scripts/q8b.sh build-darwinboot
-./scripts/q8b.sh build-kernel
-
-# 5. 打包并校验 payload，执行 QEMU AAVMF 烟雾测试
-./scripts/q8b.sh stage --profile smp
-./scripts/q8b.sh qemu --profile smp
-
-# 6. 刷写与真机单次引导（均支持 --dry-run）
-./scripts/q8b.sh flash-esp --profile smp --dry-run
-./scripts/q8b.sh boot-once --no-power
-./scripts/q8b.sh harvest --tag run-smp
-```
-
-解锁 Milestone 3b（生成需要 `root` 保留属主的 APFS Data 种子）：
-
-```sh
-./scripts/q8b.sh make-data-seed --dry-run
-```
-
-## TLA+ 形式化校验
-
-```sh
-./scripts/q8b.sh verify-tla
-```
-
-`verify-tla` 会同时执行 TLC 全状态空间模型检验（0 错误、0 死锁）和面向代码/脚本的静态一致性核验，确保代码实现持续满足规约不变量。详见 [specs/tla/README.md](./specs/tla/README.md)。
+| 分区 / 区域 | 4K LBA 范围 | 大小 | 说明 |
+| --- | --- | --- | --- |
+| Primary GPT | `0..5` | 24 KiB | `gpt_main0.bin`（`patch0.xml` 按实际盘容量重算 CRC） |
+| Early UFSHCI Log | `16..255` | 960 KiB | `q8b_ufs_log.c` 硬保护，启动前清零 LBA 16 |
+| `efi` | `256..131327` | 512 MiB | `esp.img`（FAT32 `bps=512`，含 `\EFI\BOOT\BOOTAA64.EFI` 与常驻 `AUTO_BOOT.FLAG`） |
+| `userdata` | `131328..31246079` | 118.69 GiB | `userdata-root.img`（`SHNGROOT` v2）+ 4 MiB 隔离带 + 256 MiB 导出区 + 32 MiB `SHLOG001` v5 `BootLog`（`31237888..31246079`） |
+| Backup GPT | `31246331..31246335` | 20 KiB | `gpt_backup0.bin`（`physical_partition_number="0"`，**永不触碰 SPI-NOR / XBL / UEFI**） |

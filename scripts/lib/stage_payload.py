@@ -61,6 +61,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--profile", required=True, choices=("single", "smp", "m3b-init", "m3b-resume"))
     ap.add_argument("--boot-args", required=True)
+    ap.add_argument("--boot-mode", default="oneshot", choices=("auto", "oneshot"))
     ap.add_argument("--kernel", type=Path, default=UNIXNU_WORK / "kernel" / "kernel.macho")
     ap.add_argument("--vroot", type=Path, default=UNIXNU_WORK / "tree" / "build" / "sheng-source-storage" / "root-policies.bin")
     ap.add_argument("--trust-cache", type=Path, default=None, help="Pre-built trustcache bundle; omit to bundle IPSW trust caches")
@@ -150,10 +151,13 @@ def main() -> int:
         raise SystemExit("ADT Data sidecar parity violated")
 
     (out_dir / "BOOT_ARGS.TXT").write_text(args.boot_args.strip() + "\n", encoding="utf-8")
-    (out_dir / "BOOT_XNU.FLAG").write_text("1", encoding="utf-8")
+    flag_name = "AUTO_BOOT.FLAG" if args.boot_mode == "auto" else "BOOT_XNU.FLAG"
+    other_flag = "BOOT_XNU.FLAG" if flag_name == "AUTO_BOOT.FLAG" else "AUTO_BOOT.FLAG"
+    (out_dir / other_flag).unlink(missing_ok=True)
+    (out_dir / flag_name).write_text("1", encoding="utf-8")
 
     files = {}
-    for name in ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT", "BOOT_XNU.FLAG"):
+    for name in ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT", flag_name):
         p = out_dir / name
         files[name] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
     if has_data:
@@ -162,6 +166,8 @@ def main() -> int:
 
     manifest = {
         "profile": args.profile,
+        "boot_mode": args.boot_mode,
+        "flag_file": flag_name,
         "boot_args": args.boot_args.strip(),
         "adt_memory_map": sorted(mm_keys),
         "unique_chip_id": args.unique_chip_id,

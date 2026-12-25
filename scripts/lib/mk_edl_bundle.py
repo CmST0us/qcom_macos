@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Generate standalone Qualcomm LUN 0 EDL (rawprogram0.xml/patch0.xml) and Fastboot flash package."""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import uuid
+import zlib
+from pathlib import Path
+
+EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
+LINUX_DATA_GUID = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
+DISK_GUID = uuid.UUID("8A4E5138-4200-4D41-834F-533237323032").bytes_le
+EFI_PART_GUID = uuid.UUID("B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA").bytes_le
+USERDATA_PART_GUID = uuid.UUID("91A50C01-7D42-4888-9F1A-2B3C4D5E6F70").bytes_le
+
+
+def parse_kv_config(path: Path) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        cfg[k.strip()] = v.strip()
+    return cfg
+
+
+def crc32(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def sha256_cached(path: Path) -> str:
+    st = path.stat()
+    cache = path.parent / f".{path.name}.sha256"
+    if cache.is_file():
+        parts = cache.read_text(encoding="utf-8").strip().split()
+        if len(parts) == 3 and parts[1] == str(st.st_size) and parts[2] == str(st.st_mtime_ns):
+            return parts[0]
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 << 20), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    try:
+        cache.write_text(f"{digest} {st.st_size} {st.st_mtime_ns}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return digest
+
+
+def build_gpt_4k(total_sectors: int, efi_first: int, efi_last: int, ud_first: int, ud_last: int):
+    sector = 4096
+    entry_count = 128
+    entry_size = 128
+    entries = bytearray(entry_count * entry_size)  # 4 * 4096 bytes
+    entries_blocks = len(entries) // sector
+    assert entries_blocks == 4
+
+    def put_entry(idx: int, type_guid: bytes, uniq_guid: bytes, first: int, last: int, name: str):
+        off = idx * entry_size
+        entries[off:off + 16] = type_guid
+        entries[off + 16:off + 32] = uniq_guid
+        struct.pack_into("<QQQ", entries, off + 32, first, last, 0)
+        u16 = name.encode("utf-16le")
+        entries[off + 56:off + 56 + len(u16)] = u16
+
+    put_entry(0, EFI_TYPE_GUID, EFI_PART_GUID, efi_first, efi_last, "efi")
+    put_entry(1, LINUX_DATA_GUID, USERDATA_PART_GUID, ud_first, ud_last, "userdata")
+    entries_crc = crc32(entries)
+
+    def make_header(cur_lba: int, bak_lba: int, entries_lba: int) -> bytes:
+        hdr = bytearray(sector)
+        hdr[0:8] = b"EFI PART"
+        struct.pack_into("<IIII", hdr, 8, 0x00010000, 92, 0, 0)
+        struct.pack_into("<QQQQ", hdr, 24, cur_lba, bak_lba, efi_first, ud_last)
+        hdr[56:72] = DISK_GUID
+        struct.pack_into("<QIII", hdr, 72, entries_lba, entry_count, entry_size, entries_crc)
+        hcrc = crc32(bytes(hdr[:92]))
+        struct.pack_into("<I", hdr, 16, hcrc)
+        return bytes(hdr)
+
+    bak_hdr_lba = total_sectors - 1
+    bak_entries_lba = total_sectors - 1 - entries_blocks  # NUM_DISK_SECTORS - 5
+    primary_hdr = make_header(1, bak_hdr_lba, 2)
+    backup_hdr = make_header(bak_hdr_lba, 1, bak_entries_lba)
+
+    # Protective MBR (4096-byte sector 0)
+    mbr = bytearray(sector)
+    mbr[446 + 4] = 0xEE
+    struct.pack_into("<I", mbr, 446 + 8, 1)
+    struct.pack_into("<I", mbr, 446 + 12, min(total_sectors - 1, 0xFFFFFFFF))
+    mbr[510:512] = b"\x55\xAA"
+
+    gpt_main = bytes(mbr) + primary_hdr + bytes(entries)        # 6 sectors (0..5)
+    gpt_backup = bytes(entries) + backup_hdr                    # 5 sectors (bak_entries_lba..bak_hdr_lba)
+
+    # Self-verify against XNU RootLayout.h rules
+    assert len(gpt_main) == 6 * sector and len(gpt_backup) == 5 * sector
+    assert efi_first >= 2 + entries_blocks and ud_last < bak_entries_lba
+    assert bak_hdr_lba - ud_last > entries_blocks
+    p_hdr = gpt_main[sector:sector + 92]
+    assert crc32(p_hdr[:16] + b"\x00\x00\x00\x00" + p_hdr[20:92]) == struct.unpack_from("<I", p_hdr, 16)[0]
+    b_hdr = gpt_backup[4 * sector:4 * sector + 92]
+    assert crc32(b_hdr[:16] + b"\x00\x00\x00\x00" + b_hdr[20:92]) == struct.unpack_from("<I", b_hdr, 16)[0]
+    assert crc32(gpt_main[2 * sector:6 * sector]) == entries_crc
+    return gpt_main, gpt_backup
+
+
+def write_rawprogram_and_patch(out_dir: Path, sector: int, total_sectors: int, efi_first: int, esp_sectors: int,
+                               ud_first: int, ud_img_sectors: int, bootlog_blocks: int, earlylog_lba: int):
+    # BootLog block 0 sits at (NUM_DISK_SECTORS - 256 - bootlog_blocks) == 31237888 for 31246336-sector LUN 0
+    bootlog_back_offset = 256 + bootlog_blocks
+    raw_xml = f'''<?xml version="1.0" ?>
+<data>
+  <!-- Standalone Radxa Dragon Q8B (SC8280XP) LUN 0 macOS 27.3 flash program. -->
+  <!-- physical_partition_number is strictly 0; SPI-NOR / XBL / UEFI firmware are never modified. -->
+  <program SECTOR_SIZE_IN_BYTES="{sector}" file_sector_offset="0" filename="gpt_main0.bin" label="PrimaryGPT" num_partition_sectors="6" partofsingleimage="false" physical_partition_number="0" read_back_verify="false" sparse="false" start_byte_hex="0x0" start_sector="0"/>
+  <program SECTOR_SIZE_IN_BYTES="{sector}" file_sector_offset="0" filename="zero_4k.bin" label="EarlyLogClear" num_partition_sectors="1" partofsingleimage="false" physical_partition_number="0" read_back_verify="false" sparse="false" start_byte_hex="{hex(earlylog_lba * sector)}" start_sector="{earlylog_lba}"/>
+  <program SECTOR_SIZE_IN_BYTES="{sector}" file_sector_offset="0" filename="esp.img" label="efi" num_partition_sectors="{esp_sectors}" partofsingleimage="false" physical_partition_number="0" read_back_verify="false" sparse="false" start_byte_hex="{hex(efi_first * sector)}" start_sector="{efi_first}"/>
+  <program SECTOR_SIZE_IN_BYTES="{sector}" file_sector_offset="0" filename="userdata-root.img" label="userdata" num_partition_sectors="{ud_img_sectors}" partofsingleimage="false" physical_partition_number="0" read_back_verify="false" sparse="false" start_byte_hex="{hex(ud_first * sector)}" start_sector="{ud_first}"/>
+  <program SECTOR_SIZE_IN_BYTES="{sector}" file_sector_offset="0" filename="zero_4k.bin" label="BootLogClear" num_partition_sectors="1" partofsingleimage="false" physical_partition_number="0" read_back_verify="false" sparse="false" start_byte_hex="0x0" start_sector="NUM_DISK_SECTORS-{bootlog_back_offset}."/>
+  <program SECTOR_SIZE_IN_BYTES="{sector}" file_sector_offset="0" filename="gpt_backup0.bin" label="BackupGPT" num_partition_sectors="5" partofsingleimage="false" physical_partition_number="0" read_back_verify="false" sparse="false" start_byte_hex="0x0" start_sector="NUM_DISK_SECTORS-5."/>
+</data>
+'''
+    # Standard Qualcomm patch0.xml dynamically adapting userdata EndingLBA + BackupGPT + CRC32
+    patch_xml = f'''<?xml version="1.0" ?>
+<patches>
+  <!-- Dynamically adjust LUN 0 GPT bounds and CRC32 for actual UFS LUN 0 sector count. -->
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="168" filename="gpt_main0.bin" physical_partition_number="0" size_in_bytes="8" start_sector="2" value="NUM_DISK_SECTORS-257." what="Update userdata EndingLBA in primary partition entries"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="168" filename="DISK" physical_partition_number="0" size_in_bytes="8" start_sector="2" value="NUM_DISK_SECTORS-257." what="Update userdata EndingLBA on disk primary entries"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="168" filename="gpt_backup0.bin" physical_partition_number="0" size_in_bytes="8" start_sector="0" value="NUM_DISK_SECTORS-257." what="Update userdata EndingLBA in backup partition entries"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="168" filename="DISK" physical_partition_number="0" size_in_bytes="8" start_sector="NUM_DISK_SECTORS-5." value="NUM_DISK_SECTORS-257." what="Update userdata EndingLBA on disk backup entries"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="32" filename="gpt_main0.bin" physical_partition_number="0" size_in_bytes="8" start_sector="1" value="NUM_DISK_SECTORS-1." what="Update PrimaryGPT BackupLBA"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="48" filename="gpt_main0.bin" physical_partition_number="0" size_in_bytes="8" start_sector="1" value="NUM_DISK_SECTORS-257." what="Update PrimaryGPT LastUsableLBA"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="24" filename="gpt_backup0.bin" physical_partition_number="0" size_in_bytes="8" start_sector="4" value="NUM_DISK_SECTORS-1." what="Update BackupGPT CurrentLBA"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="48" filename="gpt_backup0.bin" physical_partition_number="0" size_in_bytes="8" start_sector="4" value="NUM_DISK_SECTORS-257." what="Update BackupGPT LastUsableLBA"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="72" filename="gpt_backup0.bin" physical_partition_number="0" size_in_bytes="8" start_sector="4" value="NUM_DISK_SECTORS-5." what="Update BackupGPT PartitionEntryLBA"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="88" filename="DISK" physical_partition_number="0" size_in_bytes="4" start_sector="1" value="CRC32(2,16384)" what="Update PrimaryGPT PartitionEntryArrayCRC32"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="16" filename="DISK" physical_partition_number="0" size_in_bytes="4" start_sector="1" value="0" what="Zero PrimaryGPT HeaderCRC32 before recompute"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="16" filename="DISK" physical_partition_number="0" size_in_bytes="4" start_sector="1" value="CRC32(1,92)" what="Update PrimaryGPT HeaderCRC32"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="88" filename="DISK" physical_partition_number="0" size_in_bytes="4" start_sector="NUM_DISK_SECTORS-1." value="CRC32(NUM_DISK_SECTORS-5.,16384)" what="Update BackupGPT PartitionEntryArrayCRC32"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="16" filename="DISK" physical_partition_number="0" size_in_bytes="4" start_sector="NUM_DISK_SECTORS-1." value="0" what="Zero BackupGPT HeaderCRC32 before recompute"/>
+  <patch SECTOR_SIZE_IN_BYTES="{sector}" byte_offset="16" filename="DISK" physical_partition_number="0" size_in_bytes="4" start_sector="NUM_DISK_SECTORS-1." value="CRC32(NUM_DISK_SECTORS-1.,92)" what="Update BackupGPT HeaderCRC32"/>
+</patches>
+'''
+    (out_dir / "rawprogram0.xml").write_text(raw_xml, encoding="utf-8")
+    (out_dir / "patch0.xml").write_text(patch_xml, encoding="utf-8")
+
+
+FLASH_EDL_SH = r'''#!/usr/bin/env bash
+set -euo pipefail
+PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_TOP="$(cd "$PKG_DIR/../../.." 2>/dev/null && pwd || true)"
+YES=0
+DO_RESET=1
+VERIFY_ALL=0
+LOADER="${Q8B_EDL_LOADER:-}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --yes) YES=1; shift ;;
+    --dry-run) YES=0; shift ;;
+    --no-reset) DO_RESET=0; shift ;;
+    --verify-all) VERIFY_ALL=1; shift ;;
+    --loader) LOADER="$2"; shift 2 ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+# Locate Firehose loader
+if [ -z "$LOADER" ]; then
+  for cand in \
+    "${Q8B_DL_DIR:-}/prog_firehose_ufs.elf" \
+    "$REPO_TOP/dl/prog_firehose_ufs.elf" \
+    "$HOME/.cache/q8b-ufs-provision/prog_firehose_ufs.elf"; do
+    if [ -n "$cand" ] && [ -f "$cand" ]; then
+      LOADER="$cand"
+      break
+    fi
+  done
+fi
+
+# Locate edl-ng (or fallback to qdl)
+EDL_BIN="${EDL_NG_BIN:-$(command -v edl-ng || true)}"
+QDL_BIN="${QDL_BIN:-$(command -v qdl || true)}"
+if [ -z "$EDL_BIN" ]; then
+  for zipcand in \
+    "${Q8B_DL_DIR:-}"/edl-ng-dist-*.zip \
+    "$REPO_TOP"/dl/edl-ng-dist-*.zip \
+    "$HOME/.cache/q8b-ufs-provision"/edl-ng-dist-*.zip; do
+    if [ -f "$zipcand" ]; then
+      OS_TAG="linux"
+      [ "$(uname -s)" = "Darwin" ] && OS_TAG="macos"
+      ARCH_TAG="arm64"
+      case "$(uname -m)" in x86_64|amd64) ARCH_TAG="x64" ;; esac
+      EXTRACT_DIR="$PKG_DIR/.host-tools"
+      mkdir -p "$EXTRACT_DIR"
+      if [ ! -x "$EXTRACT_DIR/edl-ng" ]; then
+        unzip -j -o "$zipcand" "edl-ng-${OS_TAG}-${ARCH_TAG}/edl-ng" -d "$EXTRACT_DIR" >/dev/null
+        chmod 0755 "$EXTRACT_DIR/edl-ng"
+        if [ "$OS_TAG" = "macos" ]; then
+          unzip -j -o "$zipcand" "edl-ng-${OS_TAG}-${ARCH_TAG}/libusb-1.0.dylib" -d "$EXTRACT_DIR" >/dev/null || true
+        fi
+      fi
+      EDL_BIN="$EXTRACT_DIR/edl-ng"
+      break
+    fi
+  done
+fi
+
+if [ "$VERIFY_ALL" -eq 1 ]; then
+  echo "[flash-edl] verifying full SHA256SUMS..."
+  (cd "$PKG_DIR" && (command -v sha256sum >/dev/null 2>&1 && sha256sum -c SHA256SUMS || shasum -a 256 -c SHA256SUMS))
+fi
+
+if [ -n "$EDL_BIN" ]; then
+  CMD=("$EDL_BIN" --loader "${LOADER:-<prog_firehose_ufs.elf>}" --memory UFS rawprogram "$PKG_DIR/rawprogram0.xml" "$PKG_DIR/patch0.xml")
+  RESET_CMD=("$EDL_BIN" --loader "${LOADER:-<prog_firehose_ufs.elf>}" --memory UFS reset)
+elif [ -n "$QDL_BIN" ]; then
+  CMD=("$QDL_BIN" --storage ufs "${LOADER:-<prog_firehose_ufs.elf>}" "$PKG_DIR/rawprogram0.xml" "$PKG_DIR/patch0.xml")
+  RESET_CMD=()
+else
+  CMD=("edl-ng" --loader "${LOADER:-<prog_firehose_ufs.elf>}" --memory UFS rawprogram "$PKG_DIR/rawprogram0.xml" "$PKG_DIR/patch0.xml")
+  RESET_CMD=()
+fi
+
+if [ "$YES" -ne 1 ] && [ "${FLASH_CONFIRM:-0}" != "1" ]; then
+  echo "[flash-edl] DRY-RUN (pass --yes or FLASH_CONFIRM=1 to flash Q8B in 9008 EDL mode)"
+  echo "  package : $PKG_DIR"
+  echo "  loader  : ${LOADER:-MISSING}"
+  echo "  tool    : ${EDL_BIN:-${QDL_BIN:-MISSING}}"
+  echo "  command : ${CMD[*]}"
+  if [ "$DO_RESET" -eq 1 ] && [ "${#RESET_CMD[@]}" -gt 0 ]; then
+    echo "  reset   : ${RESET_CMD[*]}"
+  fi
+  exit 0
+fi
+
+[ -n "$LOADER" ] && [ -f "$LOADER" ] || { echo "ERROR: Firehose loader not found (use --loader FILE)" >&2; exit 1; }
+[ -n "$EDL_BIN" ] || [ -n "$QDL_BIN" ] || { echo "ERROR: neither edl-ng nor qdl found" >&2; exit 1; }
+(cd "$PKG_DIR" && "${CMD[@]}")
+if [ "$DO_RESET" -eq 1 ] && [ "${#RESET_CMD[@]}" -gt 0 ]; then
+  "${RESET_CMD[@]}"
+fi
+echo "[flash-edl] DONE"
+'''
+
+FLASH_FASTBOOT_SH = r'''#!/usr/bin/env bash
+set -euo pipefail
+PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
+YES=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --yes) YES=1; shift ;;
+    --dry-run) YES=0; shift ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+FASTBOOT_BIN="${FASTBOOT_BIN:-$(command -v fastboot || true)}"
+if [ "$YES" -ne 1 ] && [ "${FLASH_CONFIRM:-0}" != "1" ]; then
+  echo "[flash-fastboot] DRY-RUN (pass --yes or FLASH_CONFIRM=1 to flash via Fastboot)"
+  echo "  package : $PKG_DIR"
+  echo "  tool    : ${FASTBOOT_BIN:-MISSING}"
+  echo "  command : fastboot flash efi $PKG_DIR/esp.img && fastboot flash userdata $PKG_DIR/userdata-root.img && fastboot reboot"
+  exit 0
+fi
+
+[ -n "$FASTBOOT_BIN" ] || { echo "ERROR: fastboot not found" >&2; exit 1; }
+"$FASTBOOT_BIN" flash efi "$PKG_DIR/esp.img"
+"$FASTBOOT_BIN" flash userdata "$PKG_DIR/userdata-root.img"
+"$FASTBOOT_BIN" reboot
+echo "[flash-fastboot] DONE"
+'''
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--esp-image", type=Path, required=True)
+    ap.add_argument("--userdata-image", type=Path, required=True)
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--copy-userdata", action="store_true", help="Copy userdata-root.img instead of creating a portable relative symlink")
+    args = ap.parse_args()
+
+    cfg = parse_kv_config(args.config)
+    layout = cfg["Q8B_FLASH_LAYOUT"]
+    if layout != "standalone":
+        raise SystemExit(f"edl-bundle requires Q8B_FLASH_LAYOUT=standalone (got {layout}); dualboot preserves Ubuntu on sda2")
+
+    sector = int(cfg["Q8B_SECTOR_SIZE"])
+    total_sectors = int(cfg["Q8B_LUN0_TOTAL_SECTORS"])
+    efi_first = int(cfg["Q8B_EFI_FIRST_LBA"])
+    efi_last = int(cfg["Q8B_EFI_LAST_LBA"])
+    ud_first = int(cfg["Q8B_USERDATA_FIRST_LBA"])
+    ud_last = int(cfg["Q8B_USERDATA_LAST_LBA"])
+    bootlog_blocks = int(cfg["Q8B_BOOTLOG_BLOCKS"])
+    earlylog_lba = int(cfg["Q8B_EARLYLOG_START_LBA"])
+
+    if not args.esp_image.is_file():
+        raise SystemExit(f"missing esp image: {args.esp_image}")
+    if not args.userdata_image.is_file():
+        raise SystemExit(f"missing userdata image: {args.userdata_image}")
+
+    esp_bytes = args.esp_image.stat().st_size
+    ud_bytes = args.userdata_image.stat().st_size
+    if esp_bytes % sector != 0 or ud_bytes % sector != 0:
+        raise SystemExit("esp.img and userdata-root.img must be exact multiples of 4096 bytes")
+    esp_sectors = esp_bytes // sector
+    ud_img_sectors = ud_bytes // sector
+    if esp_sectors != (efi_last - efi_first + 1):
+        raise SystemExit(f"esp.img sector count {esp_sectors} != GPT efi partition {efi_last - efi_first + 1}")
+    if ud_img_sectors > (ud_last - ud_first + 1 - 1024 - bootlog_blocks - 65536):
+        raise SystemExit("userdata-root.img exceeds safe userdata capacity (must keep guard + export + BootLog)")
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    gpt_main, gpt_backup = build_gpt_4k(total_sectors, efi_first, efi_last, ud_first, ud_last)
+    (args.out_dir / "gpt_main0.bin").write_bytes(gpt_main)
+    (args.out_dir / "gpt_backup0.bin").write_bytes(gpt_backup)
+    (args.out_dir / "zero_4k.bin").write_bytes(bytes(sector))
+
+    esp_dst = args.out_dir / "esp.img"
+    esp_dst.unlink(missing_ok=True)
+    shutil.copyfile(args.esp_image, esp_dst)
+
+    ud_dst = args.out_dir / "userdata-root.img"
+    if ud_dst.is_symlink() or ud_dst.exists():
+        ud_dst.unlink()
+    if args.copy_userdata:
+        shutil.copyfile(args.userdata_image, ud_dst)
+    else:
+        rel_src = os.path.relpath(args.userdata_image.resolve(), args.out_dir.resolve())
+        ud_dst.symlink_to(rel_src)
+
+    write_rawprogram_and_patch(args.out_dir, sector, total_sectors, efi_first, esp_sectors,
+                               ud_first, ud_img_sectors, bootlog_blocks, earlylog_lba)
+
+    for fname, content in (("flash-edl.sh", FLASH_EDL_SH), ("flash-fastboot.sh", FLASH_FASTBOOT_SH)):
+        fp = args.out_dir / fname
+        fp.write_text(content, encoding="utf-8")
+        fp.chmod(0o755)
+
+    hashes = {}
+    for fname in ("gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "esp.img", "rawprogram0.xml", "patch0.xml", "flash-edl.sh", "flash-fastboot.sh"):
+        hashes[fname] = sha256_cached(args.out_dir / fname)
+    hashes["userdata-root.img"] = sha256_cached(args.userdata_image)
+
+    sums_lines = [f"{hashes[k]}  {k}" for k in sorted(hashes)]
+    (args.out_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+    info = {
+        "target": cfg["Q8B_TARGET_NAME"],
+        "layout": layout,
+        "boot_mode": cfg["Q8B_BOOT_MODE"],
+        "boot_profile": cfg["Q8B_BOOT_PROFILE"],
+        "lun": 0,
+        "sector_size": sector,
+        "total_sectors": total_sectors,
+        "partitions": [
+            {"label": "efi", "first_lba": efi_first, "last_lba": efi_last, "sectors": esp_sectors},
+            {"label": "userdata", "first_lba": ud_first, "last_lba": ud_last, "image_sectors": ud_img_sectors},
+        ],
+        "userdata_linked": not args.copy_userdata,
+        "sha256": hashes,
+    }
+    (args.out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    print(f"[edl-bundle] PASS: {args.out_dir} (lun=0, sector=4096, efi={efi_first}..{efi_last}, userdata={ud_first}..{ud_last})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

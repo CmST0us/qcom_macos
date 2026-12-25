@@ -3,6 +3,8 @@ build/
 out/
 backups/
 states/
+dl/
+.q8b-config
 **/__pycache__/
 **/*.pyc
 **/.cache/
@@ -11,8 +13,10 @@ states/
 third_party/*
 !third_party/pins.json
 
-# Local tool jars
+# Local tool jars / optional vendored docker inputs
 tools/tla2tools.jar
+docker/vendor/*
+!docker/vendor/.gitkeep
 
 # Binary artifacts & images
 *.o

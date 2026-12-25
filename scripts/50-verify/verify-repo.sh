@@ -5,7 +5,8 @@ source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 log "1/5 Shell 语法检查 (bash -n)"
 while IFS= read -r -d '' shfile; do
   bash -n "$shfile"
-done < <(find "$SCRIPTS_DIR" -name '*.sh' -type f -print0)
+done < <(find "$SCRIPTS_DIR" "$REPO_ROOT/docker" -name '*.sh' -type f -print0)
+bash -n "$REPO_ROOT/envsetup.sh"
 
 log "2/5 Python 语法检查 (py_compile)"
 while IFS= read -r -d '' pyfile; do
@@ -18,8 +19,11 @@ import re, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-scan_roots = ["AGENTS.md", "README.md", ".gitignore", "docs", "specs", "scripts", "firmware", "board", "third_party/pins.json"]
-# macOS guest OS paths are valid only inside these upstream diagnostics files
+scan_roots = [
+    "AGENTS.md", "README.md", ".gitignore", ".dockerignore",
+    "Makefile", "envsetup.sh", "configs", "mk", "docker",
+    "docs", "specs", "scripts", "firmware", "board", "third_party/pins.json",
+]
 guest_allow = {
     "board/package/BootDiagExport.c",
     "board/package/BootLatencyFiles.h",
@@ -30,9 +34,9 @@ bad = []
 
 def check_file(p: Path):
     rel = p.relative_to(root).as_posix()
-    if any(part in {"__pycache__", ".cache", ".git"} for part in p.parts):
+    if any(part in {"__pycache__", ".cache", ".git", "vendor"} for part in p.parts):
         return
-    if p.suffix in {".bin", ".o", ".a", ".efi", ".img", ".dmg", ".pyc"}:
+    if p.suffix in {".bin", ".o", ".a", ".efi", ".img", ".dmg", ".pyc", ".jar", ".zip"}:
         return
     try:
         text = p.read_text(encoding="utf-8")

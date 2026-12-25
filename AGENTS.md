@@ -1,24 +1,27 @@
 # qcom_macos 工程契约
 
-本仓库维护 **Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）** 裸机引导与运行 **macOS 27.3（`26C5035r`）** 的板级源码、独立 UEFI 应用、分层构建/刷写脚本与 TLA+ 形式化规约。
+本仓库维护 **Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）** 的 Buildroot/Yocto 风格容器化构建系统、独立 EDL/Fastboot 刷机包生成器、XNU `12377.121.6`（`16 KiB` `arm64e`）板级移植与 TLA+ 形式化规约。
 
-## 硬件与安全红线
+## 硬件与构建红线
 
-1. **禁止 `git clean`**：本仓与 `third_party/` 子仓均忽略大体积 IPSW/构建缓存与原始备份，严禁执行任何形式的 `git clean`。
-2. **禁止 `EfiResetWarm`**：SC8280XP 上热复位会进入 Qualcomm Crashdump（`05c6:900e`）；一律使用 PSCI `SYSTEM_RESET` 或 `Port C2` 冷断电重启。
-3. **保护 UEFI `BootOrder` 与 Ubuntu 系统盘**：仅使用易失性 `efibootmgr -n 000A`（`BootNext`）配合一次性 `BOOT_XNU.FLAG`，禁止修改 `BootOrder`；禁止向 `/dev/sda2`（`rootfs`）执行裸写。
-4. **FAT32 ESP 扇区挂载约束**：`/dev/sda1` 在 4K UFS 上使用 `bps=512`，Ubuntu 端挂载必须通过 `losetup --sector-size 512`，且断电/重启前务必卸载并 `losetup -d`。
-5. **SC8280XP 实机参数铁律**：
-   - `apps_smmu@0x15000000` 空间为 `0x100000`（`IDR1=0x6000006e`，`pages=128`，`banks=110`，`(pages+banks)*4096=0xEE000`），保持 `native-ufs-coherent=0` 以保留固件 `CB[0]`（`SID 0xe0`，`VA64=1, M=0`）只读旁路。
-   - GICv3 仅实现 `960` 个 SPI（`GICD_TYPER=0x7b041e`，`ITLines=30`，`max_intid=992`），禁止传入 `armcpu-spi-ipi=1`（其 `INTID 1004..1011` 不存在），保持原生 `ICC_SGI1R_EL1` SGI IPI。
-6. **路径与凭据卫生**：脚本与文档仅使用相对仓库根的路径或运行时环境变量/用户目录探测，禁止硬编码本机 `/Users/<user>/` 或 `/home/`，禁止写入密钥或 Token。
+1. **禁止 `git clean`**：本仓与 `third_party/` 忽略大体积缓存、发布包与原始备份，严禁执行任何形式的 `git clean`。
+2. **保护 SPI-NOR / XBL / UEFI 固件**：`rawprogram0.xml` 与 `patch0.xml` 仅允许操作 `physical_partition_number="0"`（LUN 0，`SECTOR_SIZE_IN_BYTES="4096"`），绝不触碰非 0 LUN 或 SPI-NOR。
+3. **禁止 `EfiResetWarm`**：SC8280XP 热复位会进入 Crashdump（`05c6:900e`）；一律使用 PSCI `SYSTEM_RESET` 或冷断电重启。
+4. **FAT32 `bps=512` 约束**：`esp.img` 必须使用 `bps=512`（Qualcomm UEFI 要求）且总字节数按 `4096` 对齐；双系统开发模式挂载 `/dev/sda1` 必须使用 `losetup --sector-size 512` 并及时卸载。
+5. **引导模式与双系统保护**：
+   - `standalone` 配置将 `Q8BStart.efi` 写入 `\EFI\BOOT\BOOTAA64.EFI` 并保留只读 `AUTO_BOOT.FLAG`（零 Ubuntu 依赖）。
+   - `dualboot` 开发配置仅使用易失性 `efibootmgr -n 000A` 与一次性 `BOOT_XNU.FLAG`，绝不修改 `BootOrder` 或裸写 `/dev/sda2`。
+6. **SC8280XP 实机参数铁律**：
+   - `apps_smmu@0x15000000` 空间为 `0x100000`（`IDR1=0x6000006e`，`0xEE000`），保持 `native-ufs-coherent=0`。
+   - GICv3 仅实现 `960` 个 SPI（`GICD_TYPER=0x7b041e`，`ITLines=30`，`max_intid=992`），禁止传入 `armcpu-spi-ipi=1`，保持原生 `ICC_SGI1R_EL1`。
+7. **路径与凭据卫生**：脚本、Makefile 与文档禁止硬编码 `/Users/<user>/` 或 `/home/`，禁止写入密钥或 Token。
 
 ## 变更验证门禁
 
-修改板级驱动、补丁、分区配置或部署脚本后，先跑通：
+提交前执行：
 
 ```sh
-./scripts/q8b.sh verify-repo
+make Q8B_BACKEND=host verify-repo
 ```
 
-涉及引导顺序、UFSHC 权属交接、panic 刷盘或 UFS 分区边界的改动，必须同步更新 `specs/tla/*.tla` 并确保 `./scripts/q8b.sh verify-tla` 全绿（0 错误、0 违例、0 死锁）。
+涉及分区布局、EDL XML、UEFI 引导标志、UFSHC 交接或 panic 刷盘顺序的改动，必须同步更新 `specs/tla/*.tla` 并确保 `verify-tla` 全绿（0 错误、0 违例、0 死锁）。
