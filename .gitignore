@@ -1,0 +1,38 @@
+# Build & runtime outputs
+build/
+out/
+backups/
+states/
+**/__pycache__/
+**/*.pyc
+**/.cache/
+
+# Upstream checkouts (pinned in third_party/pins.json)
+third_party/*
+!third_party/pins.json
+
+# Local tool jars
+tools/tla2tools.jar
+
+# Binary artifacts & images
+*.o
+*.a
+*.efi
+*.img
+*.dmg
+*.aea
+*.dbr
+*.fd
+*.dtb
+*.log
+*.raw
+*.bin
+!board/scripts/policies/**/*.bin
+
+# OS / editor / secret hygiene
+.DS_Store
+*.swp
+*.swo
+.env
+*.pem
+*.key

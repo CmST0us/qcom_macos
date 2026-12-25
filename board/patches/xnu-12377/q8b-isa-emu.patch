@@ -1,0 +1,78 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -168,7 +168,7 @@
+ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
+ extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
+ 
+-static void handle_uncategorized(arm_saved_state_t *);
++static void handle_uncategorized(arm_context_t *);
+ 
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+ 
+@@ -1095,7 +1095,7 @@
+ 			break;
+ 		}
+ #endif /* CONFIG_XNUPOST */
+-		handle_uncategorized(&context->ss);
++		handle_uncategorized(context);
+ 		break;
+ 
+ 	case ESR_EC_SP_ALIGN:
+@@ -1200,7 +1200,7 @@
+ 		__builtin_unreachable();
+ 
+ 	default:
+-		handle_uncategorized(state);
++		handle_uncategorized(context);
+ 	}
+ 
+ #ifdef CONFIG_XNUPOST
+@@ -1266,15 +1266,45 @@
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+  */
+-static void
+-handle_uncategorized(arm_saved_state_t *state)
+-{
++struct q8b_emu_io {
++	uint64_t *qregs;
++	uint32_t  fpcr;
++	uint32_t  cpsr;
++	uint32_t  write_gpr;
++	uint32_t  gpr_rd;
++	uint64_t  gpr_val;
++	uint32_t  write_cpsr;
++};
++extern int q8b_isa_emu_step(uint32_t instr, struct q8b_emu_io *io);
++
++static void
++handle_uncategorized(arm_context_t *context)
++{
++	arm_saved_state_t         *state     = &context->ss;
+ 	exception_type_t           exception = EXC_BAD_INSTRUCTION;
+ 	mach_exception_data_type_t codes[2]  = {EXC_ARM_UNDEFINED};
+ 	mach_msg_type_number_t     numcodes  = 2;
+ 	uint32_t                   instr     = 0;
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++
++	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state)) || PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		struct q8b_emu_io emu = {
++			.qregs = (uint64_t *)&context->ns.ns_64.v.q[0],
++			.fpcr = context->ns.ns_64.fpcr,
++			.cpsr = get_saved_state_cpsr(state),
++		};
++		if (q8b_isa_emu_step(instr, &emu)) {
++			if (emu.write_gpr && emu.gpr_rd < 31U) {
++				set_saved_state_reg(state, emu.gpr_rd, emu.gpr_val);
++			}
++			if (emu.write_cpsr) {
++				set_saved_state_cpsr(state, emu.cpsr);
++			}
++			add_saved_state_pc(state, 4);
++			return;
++		}
++	}
+ 
+ #if CONFIG_DTRACE
+ 

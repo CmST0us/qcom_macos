@@ -1,0 +1,3 @@
+[soc]
+name = "sc8280xp"
+compatible = "qcom,sc8280xp"

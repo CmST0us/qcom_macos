@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
+
+PROFILE="smp"
+TIMEOUT_S=20
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
+    --timeout) TIMEOUT_S="$2"; shift 2 ;;
+    *) die "未知参数: $1" ;;
+  esac
+done
+
+require_cmd qemu-system-aarch64 "brew install qemu"
+require_cmd mformat "brew install mtools"
+require_cmd mcopy "brew install mtools"
+require_cmd mmd "brew install mtools"
+require_cmd python3
+
+EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
+Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
+DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
+STAGE_DIR="$BUILD_DIR/stage/$PROFILE"
+[ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
+[ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
+[ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
+
+QEMU_DIR="$BUILD_DIR/qemu/$PROFILE"
+rm -rf "$QEMU_DIR"
+mkdir -p "$QEMU_DIR"
+
+ESP_IMG="$QEMU_DIR/esp.img"
+DISK_IMG="$QEMU_DIR/disk.img"
+VARS_FD="$QEMU_DIR/vars.fd"
+LOG_FILE="$QEMU_DIR/qemu.log"
+PREBOOT_LOG="$QEMU_DIR/XNU_PREBOOT.LOG"
+
+# Dynamic sizing: content + 64 MiB headroom (min 224 MiB)
+CONTENT_MIB=$(du -sm "$STAGE_DIR" | awk '{print $1}')
+ESP_MIB=$((CONTENT_MIB + 64))
+if [ "$ESP_MIB" -lt 224 ]; then ESP_MIB=224; fi
+
+dd if=/dev/zero of="$ESP_IMG" bs=1m count="$ESP_MIB" status=none
+MTOOLS_SKIP_CHECK=1 mformat -F -i "$ESP_IMG" -v Q8BQEMU ::
+MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Drivers ::/EFI/Q8B
+MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
+MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/DarwinBoot.efi
+for f in kernel.macho kernel.macho.adt kernel.macho.trustcache kernel.macho.vroot BOOT_ARGS.TXT BOOT_XNU.FLAG; do
+  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/$f" "::/EFI/Q8B/$f"
+done
+if [ -f "$STAGE_DIR/scratch-data.img" ]; then
+  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/scratch-data.img" ::/EFI/Q8B/scratch-data.img
+fi
+
+# Build valid GPT disk wrapping ESP at LBA 2048
+python3 - "$ESP_IMG" "$DISK_IMG" "$VARS_FD" <<'PY'
+import struct, uuid, zlib
+from pathlib import Path
+import sys
+
+esp = Path(sys.argv[1]).read_bytes()
+disk_path = Path(sys.argv[2])
+vars_path = Path(sys.argv[3])
+assert len(esp) % 512 == 0
+esp_secs = len(esp) // 512
+first_lba = 2048
+last_lba = first_lba + esp_secs - 1
+total_secs = last_lba + 2048
+
+buf = bytearray(total_secs * 512)
+# Protective MBR
+buf[446 + 4] = 0xEE
+struct.pack_into("<I", buf, 446 + 8, 1)
+struct.pack_into("<I", buf, 446 + 12, min(total_secs - 1, 0xFFFFFFFF))
+buf[510:512] = b"\x55\xAA"
+
+# Partition entry (EFI System Partition GUID)
+esp_type = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
+part_guid = uuid.UUID("B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA").bytes_le
+disk_guid = uuid.UUID("11223344-5566-7788-99AA-BBCCDDEEFF00").bytes_le
+entries = bytearray(128 * 128)
+entries[0:16] = esp_type
+entries[16:32] = part_guid
+struct.pack_into("<QQQ", entries, 32, first_lba, last_lba, 0)
+name_u16 = "Q8BESP".encode("utf-16le")
+entries[56:56 + len(name_u16)] = name_u16
+entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+
+def make_hdr(cur_lba, bak_lba, entry_lba):
+    h = bytearray(92)
+    h[0:8] = b"EFI PART"
+    struct.pack_into("<IIII", h, 8, 0x00010000, 92, 0, 0)
+    struct.pack_into("<QQQQ", h, 24, cur_lba, bak_lba, 2048, total_secs - 34)
+    h[56:72] = disk_guid
+    struct.pack_into("<QIII", h, 72, entry_lba, 128, 128, entries_crc)
+    crc = zlib.crc32(h) & 0xFFFFFFFF
+    struct.pack_into("<I", h, 16, crc)
+    return h
+
+buf[512:512 + 92] = make_hdr(1, total_secs - 1, 2)
+buf[2 * 512:2 * 512 + len(entries)] = entries
+buf[first_lba * 512:first_lba * 512 + len(esp)] = esp
+bak_entry_lba = total_secs - 33
+buf[bak_entry_lba * 512:bak_entry_lba * 512 + len(entries)] = entries
+buf[(total_secs - 1) * 512:(total_secs - 1) * 512 + 92] = make_hdr(total_secs - 1, 1, bak_entry_lba)
+
+disk_path.write_bytes(buf)
+vars_path.write_bytes(bytes(64 * 1024 * 1024))
+PY
+
+log "启动 QEMU AAVMF 烟雾测试 (profile=$PROFILE, timeout=${TIMEOUT_S}s)"
+python3 - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" <<'PY'
+import subprocess, sys, time
+from pathlib import Path
+
+edk2, vars_fd, disk, log_path, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]), float(sys.argv[5])
+cmd = [
+    "qemu-system-aarch64",
+    "-M", "virt",
+    "-cpu", "max,pauth-impdef=on",
+    "-m", "8192",
+    "-nographic",
+    "-monitor", "none",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={edk2}",
+    "-drive", f"if=pflash,format=raw,file={vars_fd}",
+    "-drive", f"if=virtio,format=raw,file={disk}",
+]
+t0 = time.time()
+with log_path.open("wb") as lf:
+    proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
+    while time.time() - t0 < timeout_s:
+        if proc.poll() is not None:
+            break
+        txt = log_path.read_text(errors="replace")
+        if "hand-off to the kernel" in txt or "Loader->Boot FAILED" in txt:
+            time.sleep(1.5)
+            break
+        time.sleep(0.4)
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+txt = log_path.read_text(errors="replace")
+print(f"[qemu] elapsed={time.time() - t0:.1f}s")
+for needle in ("DARWINBOOT: inputs validated; exiting boot services", "DARWINBOOT: hand-off to the kernel"):
+    if needle not in txt:
+        print(txt[-2500:], file=sys.stderr)
+        raise SystemExit(f"[qemu] FAIL: missing '{needle}'")
+print("[qemu] PASS: DarwinBoot validated inputs and handed off to XNU")
+PY
+
+rm -f "$PREBOOT_LOG" "$QEMU_DIR/esp-after.img"
+dd if="$DISK_IMG" of="$QEMU_DIR/esp-after.img" bs=512 skip=2048 count=$((ESP_MIB * 2048)) status=none
+MTOOLS_SKIP_CHECK=1 mcopy -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/XNU_PREBOOT.LOG "$PREBOOT_LOG"
+cat "$PREBOOT_LOG"

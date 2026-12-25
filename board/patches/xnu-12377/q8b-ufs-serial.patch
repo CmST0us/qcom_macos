@@ -1,0 +1,98 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -94,6 +94,8 @@
+ extern void     patch_low_glo(void);
+ extern int      serial_init(void);
+ extern void sleep_token_buffer_init(void);
++extern void     q8b_ufs_log_early_init(void);
++extern void     q8b_ufs_log_stage(const char *);
+ 
+ extern vm_offset_t intstack_top;
+ #if __arm64__
+@@ -584,6 +586,7 @@
+ 	boot_progress_stage("arm_vm_init enter");
+ 	arm_vm_init(xmaxmem, args);
+ 	boot_progress_stage("arm_vm_init returned");
++	q8b_ufs_log_early_init();
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+@@ -652,6 +655,7 @@
+ 	cpu_machine_idle_init(TRUE);
+ 
+ 	PE_init_platform(TRUE, &BootCpuData);
++	q8b_ufs_log_stage("post PE_init_platform");
+ 
+ 	/* Initialize the debug infrastructure system-wide and on the local core. */
+ 	pe_arm_debug_init_early(&BootCpuData);
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -872,6 +872,28 @@
+ 	return serial_device_phandle_specified;
+ }
+ 
++extern int q8b_ufs_log_serial_init(void);
++extern void q8b_ufs_log_putc(char c);
++
++static void q8b_serial_init_cb(void) {}
++static unsigned int q8b_serial_tx_ready(void) { return 1; }
++static void q8b_serial_tx_data(uint8_t c) { q8b_ufs_log_putc((char)c); }
++static unsigned int q8b_serial_rx_ready(void) { return 0; }
++static uint8_t q8b_serial_rx_data(void) { return 0; }
++
++static struct pe_serial_functions q8b_ufs_serial_fns = {
++	.init = q8b_serial_init_cb,
++	.transmit_ready = q8b_serial_tx_ready,
++	.transmit_data = q8b_serial_tx_data,
++	.receive_ready = q8b_serial_rx_ready,
++	.receive_data = q8b_serial_rx_data,
++	.enable_irq = NULL,
++	.disable_irq = NULL,
++	.acknowledge_irq = NULL,
++	.has_irq = false,
++	.device = SERIAL_APPLE_UART,
++};
++
+ int
+ serial_init(void)
+ {
+@@ -897,6 +919,13 @@
+ 		}
+ 
+ 		return gPESF != NULL;
++	}
++
++	if (q8b_ufs_log_serial_init()) {
++		register_serial_functions(&q8b_ufs_serial_fns);
++		serial_do_transmit = 1;
++		uart_initted = true;
++		return 1;
+ 	}
+ 
+ 	soc_base = pe_arm_get_soc_base_phys();
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -277,6 +277,7 @@
+ void panic_stackshot_release_lock(void);
+ extern void PE_panic_hook(const char*);
+ extern int sync_internal(void);
++extern void q8b_ufs_log_flush(void);
+ 
+ #define NESTEDDEBUGGERENTRYMAX 5
+ static TUNABLE(unsigned int, max_debugger_entry_count, "nested_panic_max",
+@@ -870,6 +871,7 @@
+ 			_doprnt(db_panic_str, db_panic_args, PE_kputc, 0);
+ #pragma clang diagnostic pop
+ 			printf("\n<end nested panic string>\n");
++			q8b_ufs_log_flush();
+ 		}
+ 	}
+ 
+@@ -1370,6 +1372,7 @@
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++	q8b_ufs_log_flush();
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */

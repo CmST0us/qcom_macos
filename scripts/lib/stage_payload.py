@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Stage bootable Q8B payload artifacts with strict ADT memory-map <-> sidecar parity verification."""
+import argparse
+import hashlib
+import json
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+UNIXNU_DIR = REPO_ROOT / "third_party" / "UniXNU"
+BOARD_DIR = REPO_ROOT / "board"
+UNIXNU_WORK = UNIXNU_DIR / "out" / "q8b" / "macos-27.3-26C5035r" / "q8b_macos"
+IPSW_DIR = UNIXNU_DIR / "out" / "ipsw" / "26C5035r"
+
+sys.path.insert(0, str(UNIXNU_DIR / "scripts"))
+from unixnu import config, devicetree  # noqa: E402
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_adt_node(buf: bytes, off: int = 0):
+    nprops, nchildren = struct.unpack_from("<II", buf, off)
+    off += 8
+    props = {}
+    for _ in range(nprops):
+        key = buf[off:off + 32].split(b"\0", 1)[0].decode()
+        plen, = struct.unpack_from("<I", buf, off + 32)
+        val = buf[off + 36:off + 36 + plen]
+        off += 36 + ((plen + 3) & ~3)
+        props[key] = val
+    children = []
+    for _ in range(nchildren):
+        child, off = parse_adt_node(buf, off)
+        children.append(child)
+    return (props, children), off
+
+
+def memory_map_keys(adt_bytes: bytes) -> set[str]:
+    tree, end = parse_adt_node(adt_bytes)
+    if end != len(adt_bytes):
+        raise RuntimeError(f"ADT trailing bytes: parsed {end}, total {len(adt_bytes)}")
+    for props, children in tree[1]:
+        if props.get("name", b"").rstrip(b"\0") == b"chosen":
+            for cprops, _ in children:
+                if cprops.get("name", b"").rstrip(b"\0") == b"memory-map":
+                    return {k for k in cprops if k != "name"}
+    raise RuntimeError("ADT missing /chosen/memory-map")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--profile", required=True, choices=("single", "smp", "m3b-init", "m3b-resume"))
+    ap.add_argument("--boot-args", required=True)
+    ap.add_argument("--kernel", type=Path, default=UNIXNU_WORK / "kernel" / "kernel.macho")
+    ap.add_argument("--vroot", type=Path, default=UNIXNU_WORK / "tree" / "build" / "sheng-source-storage" / "root-policies.bin")
+    ap.add_argument("--trust-cache", type=Path, default=None, help="Pre-built trustcache bundle; omit to bundle IPSW trust caches")
+    ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional scratch-data.img / data.dbr")
+    ap.add_argument("--unique-chip-id", default="00000001")
+    ap.add_argument("--out-dir", type=Path, default=None)
+    args = ap.parse_args()
+
+    out_dir = args.out_dir or (REPO_ROOT / "build" / "stage" / args.profile)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale optional sidecars so parity holds cleanly on restaging
+    for stale in ("scratch-data.img", "kernel.macho.gpuaddon", "kernel.macho.trustcache.json"):
+        (out_dir / stale).unlink(missing_ok=True)
+
+    if not args.kernel.is_file():
+        raise SystemExit(f"missing kernel: {args.kernel}")
+    if not args.vroot.is_file():
+        raise SystemExit(f"missing vroot bundle: {args.vroot}")
+    if "armcpu-spi-ipi=1" in args.boot_args.split():
+        raise SystemExit("REFUSED: armcpu-spi-ipi=1 is invalid on SC8280XP (max_intid=992)")
+    if "native-ufs-coherent=0" not in args.boot_args.split():
+        raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
+
+    shutil.copyfile(args.kernel, out_dir / "kernel.macho")
+    shutil.copyfile(args.vroot, out_dir / "kernel.macho.vroot")
+
+    trust_out = out_dir / "kernel.macho.trustcache"
+    if args.trust_cache is not None:
+        if not args.trust_cache.is_file():
+            raise SystemExit(f"missing trust cache: {args.trust_cache}")
+        shutil.copyfile(args.trust_cache, trust_out)
+    else:
+        ipsw_tcs = [
+            IPSW_DIR / "141-22106-021.dmg.trustcache",
+            IPSW_DIR / "141-22145-021.dmg.aea.trustcache",
+            IPSW_DIR / "141-22233-021.dmg.aea.trustcache",
+        ]
+        for tc in ipsw_tcs:
+            if not tc.is_file():
+                raise SystemExit(f"missing IPSW trust cache: {tc}")
+        subprocess.run(
+            [sys.executable, str(UNIXNU_DIR / "scripts" / "bundle-ipsw-trust.py"), str(trust_out), *[str(p) for p in ipsw_tcs]],
+            check=True,
+        )
+
+    has_data = args.data_ramdisk is not None
+    if has_data:
+        if not args.data_ramdisk.is_file():
+            raise SystemExit(f"missing data ramdisk: {args.data_ramdisk}")
+        shutil.copyfile(args.data_ramdisk, out_dir / "scratch-data.img")
+
+    ctx_args = SimpleNamespace(
+        command="payload",
+        config=None,
+        device=str(BOARD_DIR),
+        out=str(UNIXNU_DIR / "out"),
+        target=None,
+        jobs=None,
+        os=None,
+        local_module=None,
+        local=None,
+    )
+    ctx = config.Context(ctx_args)
+    dtb = devicetree.compile_hardware(ctx)
+    adt = devicetree.generate(
+        dtb,
+        ctx.board,
+        unique_chip_id=args.unique_chip_id,
+        data=has_data,
+        trust=True,
+        addon=False,
+        root_policies=True,
+    )
+    adt_path = out_dir / "kernel.macho.adt"
+    adt_path.write_bytes(adt)
+
+    # Verify AdtSidecarConsistency invariant (BootPipelineLifecycle.tla)
+    mm_keys = memory_map_keys(adt)
+    expected_keys = {"TrustCache", "RootPolicies"}
+    if has_data:
+        expected_keys.add("PackedRAMDisk" if ctx.board["payload"]["adt"].get("packed_data_ramdisk") else "RAMDisk")
+    if mm_keys != expected_keys:
+        raise SystemExit(f"ADT memory-map mismatch: got {sorted(mm_keys)}, expected {sorted(expected_keys)}")
+    if (out_dir / "kernel.macho.gpuaddon").exists() != ("GpuAddon" in mm_keys):
+        raise SystemExit("ADT GpuAddon sidecar parity violated")
+    if (out_dir / "scratch-data.img").exists() != has_data:
+        raise SystemExit("ADT Data sidecar parity violated")
+
+    (out_dir / "BOOT_ARGS.TXT").write_text(args.boot_args.strip() + "\n", encoding="utf-8")
+    (out_dir / "BOOT_XNU.FLAG").write_text("1", encoding="utf-8")
+
+    files = {}
+    for name in ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT", "BOOT_XNU.FLAG"):
+        p = out_dir / name
+        files[name] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
+    if has_data:
+        p = out_dir / "scratch-data.img"
+        files["scratch-data.img"] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
+
+    manifest = {
+        "profile": args.profile,
+        "boot_args": args.boot_args.strip(),
+        "adt_memory_map": sorted(mm_keys),
+        "unique_chip_id": args.unique_chip_id,
+        "files": files,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"[stage] PASS: {out_dir} (memory-map={sorted(mm_keys)})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

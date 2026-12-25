@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
+
+log "1/5 Shell 语法检查 (bash -n)"
+while IFS= read -r -d '' shfile; do
+  bash -n "$shfile"
+done < <(find "$SCRIPTS_DIR" -name '*.sh' -type f -print0)
+
+log "2/5 Python 语法检查 (py_compile)"
+while IFS= read -r -d '' pyfile; do
+  python3 -m py_compile "$pyfile"
+done < <(find "$SCRIPTS_DIR" "$BOARD_DIR/scripts" -name '*.py' -type f -print0)
+
+log "3/5 路径卫生检查（禁止硬编码宿主绝对路径与排泄区反向引用）"
+python3 - "$REPO_ROOT" <<'PY'
+import re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+scan_roots = ["AGENTS.md", "README.md", ".gitignore", "docs", "specs", "scripts", "firmware", "board", "third_party/pins.json"]
+# macOS guest OS paths are valid only inside these upstream diagnostics files
+guest_allow = {
+    "board/package/BootDiagExport.c",
+    "board/package/BootLatencyFiles.h",
+}
+abs_pat = re.compile(r"/(Users|home)/([A-Za-z0-9_.-]+)")
+restroom_pat = re.compile(r"\b" + "rest" + r"room/")
+bad = []
+
+def check_file(p: Path):
+    rel = p.relative_to(root).as_posix()
+    if any(part in {"__pycache__", ".cache", ".git"} for part in p.parts):
+        return
+    if p.suffix in {".bin", ".o", ".a", ".efi", ".img", ".dmg", ".pyc"}:
+        return
+    try:
+        text = p.read_text(encoding="utf-8")
+    except Exception:
+        return
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for m in abs_pat.finditer(line):
+            user = m.group(2)
+            if rel in guest_allow and m.group(1) == "Users" and user in {"Shared", "unixnu"}:
+                continue
+            bad.append(f"{rel}:{lineno}: forbidden host path {m.group(0)}")
+        if restroom_pat.search(line):
+            bad.append(f"{rel}:{lineno}: forbidden reference to scratch waste dir")
+
+for entry in scan_roots:
+    p = root / entry
+    if p.is_file():
+        check_file(p)
+    elif p.is_dir():
+        for child in p.rglob("*"):
+            if child.is_file():
+                check_file(child)
+
+if bad:
+    for item in bad:
+        print(item, file=sys.stderr)
+    raise SystemExit(1)
+print("[hygiene] PASS: zero forbidden host paths or scratch-dir references")
+PY
+
+log "4/5 ISA 模拟器单测 & UEFI 独立编译"
+bash "$SCRIPTS_DIR/20-kernel/test-isa-emu.sh"
+bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh"
+
+log "5/5 TLA+ 模型穷举检验与代码静态一致性核验"
+bash "$SCRIPTS_DIR/50-verify/verify-tla.sh"
+log "ALL REPO VERIFICATION CHECKS PASSED"

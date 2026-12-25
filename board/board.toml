@@ -1,0 +1,117 @@
+schema_version = 2
+
+[board]
+name = "q8b"
+soc = "SC8280XP"
+soc_source = "sc8280xp"
+description = "Radxa Dragon Q8B"
+kit = "q8b"
+os_profile = "macos-27.3-26C5035r"
+
+[arch]
+page_size = 16384
+
+[userdata]
+first_lba = 23658752
+last_lba = 31246079
+lba_bytes = 4096
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "XnuPrelink",
+  "DarwinBoot",
+  "ShengUfs",
+  "VerifiedRoot",
+  "VirtioMmioBlock",
+  "RamBlock",
+  "SoftwareAES",
+  "AppleKeyStoreState",
+]
+
+[kernel]
+defconfig = "q8b_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+  "device:scripts/build-q8b-macos-services.py",
+  "device:scripts/build-q8b-stubs.py",
+]
+
+[kernel.embedded_components]
+SoftwareAES = "device:scripts/build-q8b-macos-services.py"
+
+[device_tree]
+source = "device:dts/q8b.dts"
+include_dirs = ["device:dts"]
+
+[payload]
+volume = "Q8BESP"
+size_mib = 192
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+loader = "firmware"
+title = "macOS 27.3 (Q8B)"
+dram_size = "0x80000000"
+kernel_args = [
+  "-v",
+  "serial=3",
+  "vc-text=1",
+  "debug=0x14e",
+  "-enable_kprintf_spam",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "timebase-hz=24000000",
+  "acm_fastsim=1",
+  "kernel_stack_pages=2",
+  "window-auto=0",
+]
+
+[payload.runtime]
+tool = "scripts/build-boot-runtime.py"
+target = "macos27"
+build = "26C5035r"
+gpu_addon = false
+data_seed_tool = "scripts/make-macos-data-seed.py"
+skip_setup = true
+data_gib = 10
+boot_shims = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+
+[payload.adt]
+chip_id = "6050"
+owned_memory_size = "0x180000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+packed_data_ramdisk = true
+persistent_data = true
+loader_inputs = true
+unique_chip_id = "required"
+
+[adt.product.string]
+model = "RadxaDragonQ8B"
+product-soc-name = "Snapdragon 8cx Gen 3"
+artwork-display-gamut = "sRGB"
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+"kern.maxvnodes" = 32768
+
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+
+[package]
+unixnu = "../third_party/UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "q8b_macos_defconfig"
