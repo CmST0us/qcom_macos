@@ -54,7 +54,7 @@ help:
 	@echo "  qemu-m4            测试 QFD2 / QFD3 交权、坏基线、截断和损坏的 CRC"
 	@echo "  m4-diagnose        只读还原当前 Data，导出图形进程的调用栈和统一日志"
 	@echo "  m4-display-verify  校验 WindowServer 送帧和 GOP 像素，导出原始画面"
-	@echo "  m4-console         连接本轮 Q8B 调试串口，预览 GOP 和发送键鼠报告（M4_UART=1）"
+	@echo "  m4-console         预览 GOP 并发送键鼠报告，M4_NET=1 为串口内存试验接入 IPv4"
 	@echo "  m4-verify          核对画面和连续的 Finder、Dock 桌面会话快照"
 	@echo "  m3b-backup         备份双系统 ESP、GPT、根镜像头和首次覆盖的 Data 区"
 	@echo "  m3b-check          只读检查板上布局与文件，预演发布"

@@ -73,7 +73,15 @@ class SetupTraceTests(unittest.TestCase):
                     paired.replace("image=10474c000", "image=104750000")):
             with self.subTest(stack=bad):
                 self.assertEqual(graphics.diagnose_setup_trace(*capture(bad)).activation_query_samples, 0)
-        self.assertEqual(graphics.diagnose_setup_trace(*capture(paired)).activation_query_samples, 1)
+        verified = graphics.diagnose_setup_trace(*capture(paired))
+        self.assertEqual((verified.activation_query_samples, verified.setup_worker_queries), (1, 1))
+        background = paired.replace("peer=189", "peer=0")
+        self.assertEqual(graphics.diagnose_setup_trace(*capture(background)),
+                         graphics.SetupTrace(valid_samples=1, setup_worker_queries=1))
+        for invalid in (background.replace("STKB#3 x1", "STKB#1 x1"),
+                        background.replace("p705 cache", "p708 cache"), background + "\n" + server,
+                        background + "\nSTKB#4 x1 p784(mdmclient) 1 2"):
+            self.assertEqual(graphics.diagnose_setup_trace(*capture(invalid)).setup_worker_queries, 0)
 
         chooser = ("[q8b-ui] chooser=329 setup=0\nSTKU p329 cache+abcd image=1234 fperr=2\n"
                    "STKU#3 x1 p189(mdmclient) 1 2\n")
@@ -81,6 +89,52 @@ class SetupTraceTests(unittest.TestCase):
                          chooser.replace("chooser=329", "chooser=0"), chooser + "STKU#4 x1 p191(mdmclient) 1 2")
         self.assertEqual(graphics.diagnose_setup_trace(*groups),
                          graphics.SetupTrace(chooser_peers=2, chooser_queries=1))
+
+    def test_chooser_render_queue_requires_same_slot_query_and_workloop_stack(self):
+        # Unslid 26C5035r addresses. The captured round exercises the actual slide.
+        chooser = (
+            "[q8b-ui] chooser=328 setup=0\n"
+            "STKU p328 cache+0 image=102a64000 pc=18054aa70 lr=1855b8b84 fperr=0 peer=-1/e1\n"
+            "STKU trap=375 x0=1 x1=2 x2=1 x3=2 x4=1\n"
+            "STKU 01 1855b9560 1855a57dc 1855a5328 196d78b84 1855af5a0 1855a5490 18de28098 18e02bfa0\n"
+            "STKU 09 1 2 3 4 5 6 7 8\n"
+            "STKU 17 1 2 3 4 5 6 7 8\n"
+            "STKU kern st=1 hint=16 ev=1\n"
+            "STKU#22 x1 p185(mdmclient) 1 2 3 4 5 6 7 8 9")
+        service = stack(slide=0, image=0x102DF4000).replace("STKB", "STKT").replace("p705", "p185")
+        worker = ("STKT#2 x3 p-1() 1 2 3 4 5 6 184bbd594 8 9\n"
+                  "STKT#2+ a b 207e8f8d4 207e9207c 102ef9170")
+        paired = "\n".join((service, worker, chooser))
+        self.assertEqual(graphics.diagnose_setup_trace(*capture(paired)),
+                         graphics.SetupTrace(chooser_peers=1, chooser_queries=1, chooser_render_queue_waits=1))
+
+        for old, new in (
+            ("pc=18054aa70", "pc=18054aa74"), ("lr=1855b8b84", "lr=1855b8b80"),
+            ("STKU p328 cache+0", "STKU p328 cache+4000"), ("196d78b84", "196d79a5c"),
+            ("1855a57dc", "0"), ("1855a5490", "0"), ("STKU 09", "STKT 09"),
+            ("STKU 17", "STKU#2 17"), ("trap=375", "trap=3750"), ("STKU trap", "STKT trap"),
+            ("st=1", "st=4"), ("hint=16", "hint=14"), ("hint=16", "hint=160"),
+            ("STKU kern", "STKT kern"), ("STKU kern", "[other]\nSTKU kern"),
+            ("lr=1855b8b84 fperr=0", "lr=1855b8b84 fperr=1"),
+        ):
+            with self.subTest(old=old, new=new):
+                sample = capture(paired.replace(old, new))
+                self.assertEqual(graphics.diagnose_setup_trace(*sample),
+                                 graphics.SetupTrace(chooser_peers=1, chooser_queries=1))
+
+        for bad in (paired.replace("chooser=328", "chooser=329"), paired.replace("p185(mdmclient)", "p185()"),
+                    paired.replace("STKT p185", "STKT p186"), paired.replace("STKT#2+", "STKT#3+"),
+                    paired.replace("207e9207c", "0"), paired + "\nSTKU#7 x1 p186(mdmclient) 1 2",
+                    paired + "\n" + chooser, paired + "\n" + service):
+            with self.subTest(record=bad):
+                self.assertEqual(graphics.diagnose_setup_trace(*capture(bad)).chooser_render_queue_waits, 0)
+        split = capture(chooser, service + "\n" + worker)
+        self.assertEqual(graphics.diagnose_setup_trace(*split), graphics.SetupTrace(chooser_peers=1))
+        other = MOUNT.replace(b"26C5035r", b"26C5036a")
+        for messages in (b"", other, MOUNT + b"\n" + other):
+            with self.subTest(messages=messages):
+                self.assertEqual(graphics.diagnose_setup_trace(*capture(paired, messages=messages)),
+                                 graphics.SetupTrace())
 
     def test_orderly_shutdown_preserves_the_deadline_sample(self):
         screen = "[q8b-gop] shot=1/42/00000000 fail=0"
@@ -186,15 +240,35 @@ class SetupTraceTests(unittest.TestCase):
         captures = ROOT / "out/hardware-captures"
         for tag, expected, error in (
             ("m3b-1d085297", graphics.SetupTrace(valid_samples=176, hits=103, truncated=1,
-                                               first_s=336, last_s=540, chooser_peers=101), "NO_OWNERS_ALERT"),
+                                               first_s=336, last_s=540, chooser_peers=101,
+                                               chooser_image_waits=86, chooser_render_waits=9), "NO_OWNERS_ALERT"),
             ("m3b-fb7c0550", graphics.SetupTrace(valid_samples=244, network_samples=111,
                                                network_first_s=620, network_last_s=840,
-                                               chooser_peers=183), "仍在初始设置"),
+                                               chooser_peers=183, chooser_image_waits=165,
+                                               chooser_render_waits=12), "仍在初始设置"),
             ("m3b-d4c5ced0", graphics.SetupTrace(valid_samples=300, network_samples=249,
                                                network_first_s=482, network_last_s=1440,
                                                chooser_peers=99, chooser_queries=99,
-                                               network_service_samples=249, activation_query_samples=249), "仍在初始设置"),
-            ("m3b-4bb9319e", graphics.SetupTrace(chooser_peers=48), "仍在初始设置"),
+                                               chooser_image_waits=89, chooser_render_waits=8,
+                                               network_service_samples=249, activation_query_samples=249,
+                                               setup_worker_queries=296), "仍在初始设置"),
+            ("m3b-4bb9319e", graphics.SetupTrace(chooser_peers=48, chooser_image_waits=36,
+                                               chooser_render_waits=8), "仍在初始设置"),
+            ("m3b-9d40675a", graphics.SetupTrace(chooser_peers=49, chooser_queries=49,
+                                               chooser_image_waits=33, chooser_render_waits=13), "仍在初始设置"),
+            ("m3b-ef0ba252", graphics.SetupTrace(chooser_peers=72, chooser_queries=72,
+                                               chooser_render_queue_waits=68), "GOP 画面接近纯色，缺少可见界面内容$"),
+            ("m3b-b369d6ac", graphics.SetupTrace(valid_samples=288, network_samples=184,
+                                               network_first_s=354, network_last_s=720,
+                                               network_service_samples=184, activation_query_samples=184,
+                                               setup_worker_queries=283, chooser_peers=55, chooser_queries=55,
+                                               chooser_render_waits=8), "仍在初始设置"),
+            ("m3b-87cba020", graphics.SetupTrace(valid_samples=234, setup_worker_queries=228,
+                                               chooser_peers=113, chooser_queries=113,
+                                               chooser_render_waits=9), "仍在初始设置"),
+            ("m3b-b84e3612", graphics.SetupTrace(valid_samples=222, setup_worker_queries=217,
+                                               chooser_peers=61, chooser_queries=61,
+                                               chooser_render_waits=8, chooser_render_queue_waits=1), "仍在初始设置"),
             ("m3b-c2392b7c", graphics.SetupTrace(), "GOP 画面接近纯色，缺少可见界面内容$"),
         ):
             with self.subTest(tag=tag):
@@ -213,6 +287,14 @@ class SetupTraceTests(unittest.TestCase):
                 path, png = write.call_args.args
                 self.assertEqual(path, directory / "display.png")
                 self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+                if expected.chooser_peers:
+                    self.assertIn(f"同槽对端等待 getUCRTDEPEnrollmentState={expected.chooser_queries} "
+                                  f"其中主线程 RenderBox 同步排队={expected.chooser_render_queue_waits}", output.getvalue())
+                    self.assertIn(f"MPSImage={expected.chooser_image_waits} RenderBox={expected.chooser_render_waits}",
+                                  output.getvalue())
+                if expected.setup_worker_queries:
+                    self.assertIn(f"工作线程与同槽注册查询配对={expected.setup_worker_queries} "
+                                  f"主线程等待网络页查询={expected.network_samples}", output.getvalue())
                 if expected.hits:
                     self.assertIn("NO_OWNERS_ALERT 首次=336s 末次=540s", output.getvalue())
                     self.assertIn("完整命中=103 疑似截断=1 有效样本=176", output.getvalue())
@@ -220,11 +302,11 @@ class SetupTraceTests(unittest.TestCase):
                     self.assertIn(f"mdmclient 回复设备注册查询，命中={expected.network_samples} "
                                   f"首次={expected.network_first_s}s 末次={expected.network_last_s}s", output.getvalue())
                     self.assertNotIn("NO_OWNERS_ALERT", output.getvalue())
-                    if expected.activation_query_samples:
+                    if tag == "m3b-d4c5ced0":
                         self.assertIn("有序关机前最后一次采样 t=1440s，关机阶段快照=1", output.getvalue())
                         self.assertIn("启动=18 退出=18 最近状态=0x5 信号=5", output.getvalue())
                         self.assertIn("getUCRTDEPEnrollmentState=249", output.getvalue())
-                else:
+                elif not expected.valid_samples:
                     self.assertNotIn("[M4 Setup", output.getvalue())
 
 

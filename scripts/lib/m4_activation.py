@@ -11,7 +11,8 @@ from m4_graphics import _slots
 
 # 26C5035r arm64e. Two calls share _main.cold.8, so the trap alone is ambiguous.
 # The older BootLog format captured 32 bytes around PC instead of the image UUID.
-IMAGE_UUID = "9d5dffa2-6446-39b8-bf6a-532f032816a2"
+# LC_UUID for arm64e, selected by architecture from the universal executable.
+IMAGE_UUID = "828906ff-d325-3bc9-9f28-0b3a8fd7af5b"
 WINDOW_SHA256 = "afd76b28435f292c23ab70fb2892ba9495e33b152ed96d6c7780d6e889de3992"
 TRAP_OFFSET = 0x5A404
 CALLER_DELTA = 0x2D1C0
@@ -32,9 +33,25 @@ _RETURN = re.compile(rf"sheng-ubt sheng-exc: #0 fp=0x[0-9a-f]+ ret=0x{_HEX}$")
 _SLOT = re.compile(
     rf"^\[exc ([0-9]{{1,10}})\] {_NAME}\[{_PID}\] t([0-9]{{1,3}}) pc {_HEX} "
     rf"lr [0-9a-f]+ far [0-9a-f]+ esr {_HEX} \|((?: [0-9a-f]{{1,16}}){{0,12}})$", re.M)
+_ENABLED = "[Q8B] activation-report enabled"
 _REPORT = re.compile(rf"\[Q8B\] activation-report pid={_PID} category=([123])$")
 _SCAN = re.compile(r"\[Q8B\] activation-scan files=(\d{1,3}) read=(\d{1,3}) errors=(\d{1,3}) matched=\d{1,3}$", re.M)
 _CLOCK = re.compile(r"Q8B RTC: utc=([0-9]{10}) counter=([0-9]{1,10}) zone=(0|2047)")
+
+# Numeric printk records from board/package/Q8BBootLogSummary.h.
+_BOOTLOG = "[Q8B] bootlog"
+_UINT = r"(0|[1-9][0-9]{0,9})"
+_SUMMARY = re.compile(rf" status={_UINT} events={_UINT} count={_UINT} "
+                      rf"hardware={_UINT} activation={_UINT} factory={_UINT}")
+_OBSERVATION = re.compile(rf" pid={_PID} category=([123])(?: detail={_UINT})?")
+_OIC, _OIC_UCRT, _REDACTED, _SEPARATE_SEP = 1, 2, 4, 8
+_SEP_BEFORE, _SEP_AFTER = 16, 32
+_LOG_STATUS = ("成功", "工具失败", "超限", "数据无效", "超时")
+_LOG_CAPACITY = 16
+_LOG_MAX_EVENTS = 2048
+# Use the target XNU's limits even when replaying on a different host.
+_PID_MAX = 99999
+_ELAST = 107
 
 
 def handoff_arguments(trial, lines):
@@ -151,12 +168,18 @@ def _paired(events, records):
 
 def diagnose_activation(messages, slots):
     """Report only corroborated observations within one validated BootLog window."""
+    trace, _ = _activation_evidence(messages, slots)
+    return trace
+
+
+def _activation_evidence(messages, slots):
     trace = ActivationTrace()
     builds = set(re.findall(r"mount-complete volume FizzSeedUpdate(\w+)\.arm64eSystemCryptex,", messages))
     trace.sep_unavailable = ("USESEP=NO)" in messages and "ACMTRM: isSEPAvailable: isSEPAvailable = NO." in messages
                              and "USESEP=YES" not in messages and "isSEPAvailable = YES" not in messages)
     events = defaultdict(list)
     reports = defaultdict(set)
+    exits = {}
     enabled = False
     lines = messages.splitlines()
     for index, line in enumerate(lines):
@@ -168,11 +191,12 @@ def diagnose_activation(messages, slots):
             elif action == "exit" and suffix == " status 0x5 reason 2:5 flags 0":
                 trace.traps += 1
                 events[pid].append("SIGTRAP")
+                exits[pid] = index
             else:
                 events[pid].append(None)
         elif header := _EXCEPTION.search(line):
             events[header[1]].append(_exception(lines, index, header))
-        elif line.endswith("[Q8B] activation-report enabled"):
+        elif line.endswith(_ENABLED):
             enabled = True
         elif enabled and (report := _REPORT.search(line)):
             history = events.get(report[1])
@@ -182,6 +206,7 @@ def diagnose_activation(messages, slots):
                             isinstance(history[-1], ExceptionSite) and history[-1].kind == 10):
                 reports[report[1]].add(int(report[2]))
 
+    oic_exits = {}
     for pid, records in _ring(slots).items():
         history = events[pid]
         if not _paired(history, records):
@@ -200,8 +225,119 @@ def diagnose_activation(messages, slots):
         if (builds == {"26C5035r"} and all(event.known_image for event in history[1:3])
                 and 0x100000000 <= base < 0x180000000 and base % 16384 == 0
                 and site.pc - site.caller == CALLER_DELTA):
-            trace.oic_site += 1
-    return trace
+            oic_exits[pid] = exits[pid]
+    trace.oic_site = len(oic_exits)
+    return trace, oic_exits
+
+
+@dataclass(frozen=True)
+class _BootLogSummary:
+    line: int
+    status: int
+    events: int
+    count: int
+    hardware: int
+    activation: int
+    factory: int
+
+    def __post_init__(self):
+        if self.status >= len(_LOG_STATUS):
+            raise ValueError("摘要 status 越界")
+        if (self.count > 0) != (self.events > 0):
+            raise ValueError("摘要 events 与 count 的零值不一致")
+        if self.count > _LOG_CAPACITY or not self.count <= self.events <= _LOG_MAX_EVENTS:
+            raise ValueError("摘要事件数或 PID 数越界")
+        if max(self.hardware, self.activation, self.factory) > _ELAST:
+            raise ValueError("目录 errno 越界")
+
+
+def _bootlog_summary(messages):
+    """Validate the entire printk sequence before using any observation."""
+    enabled = False
+    summary = None
+    observations = {}
+    for index, line in enumerate(messages.splitlines()):
+        if line.endswith(_ENABLED):
+            if enabled:
+                raise ValueError("重复的 activation-report 启用记录")
+            enabled = True
+        if _BOOTLOG not in line:
+            continue
+        if not enabled:
+            raise ValueError("摘要前缺少 activation-report 启用记录")
+        # Other CPUs may omit a newline before the marker. Keep the whole
+        # suffix so trailing garbage or a second marker cannot pass validation.
+        record = line.partition(_BOOTLOG)[2]
+        if match := _SUMMARY.fullmatch(record):
+            if summary is not None:
+                raise ValueError("重复的摘要")
+            summary = _BootLogSummary(index, *map(int, match.groups()))
+            continue
+        match = _OBSERVATION.fullmatch(record)
+        if not match:
+            raise ValueError("PID 记录格式错误" if record.startswith(" pid=") else "摘要格式错误")
+        if summary is None:
+            raise ValueError("PID 记录早于摘要")
+        pid, category, detail = match.groups()
+        if not 2 <= int(pid) <= _PID_MAX:
+            raise ValueError("PID 越界")
+        if pid in observations:
+            raise ValueError("PID 重复")
+        if len(observations) >= summary.count:
+            raise ValueError("PID 记录超过摘要声明数量")
+        category = int(category)
+        if detail is not None:
+            detail = int(detail)
+            if detail & ~(_OIC | _OIC_UCRT | _REDACTED | _SEPARATE_SEP | _SEP_BEFORE | _SEP_AFTER):
+                raise ValueError("日志标志越界")
+            if bool(detail & (_OIC | _OIC_UCRT)) != (category >= 2) or (category == 1 and detail & _REDACTED):
+                raise ValueError("日志标志与类别不符")
+            if detail & (_SEP_BEFORE | _SEP_AFTER) and (category == 1 or not detail & _SEPARATE_SEP):
+                raise ValueError("时间标志缺少独立 SEP 事件或校验失败")
+        observations[pid] = (category, detail)
+    if summary is None:
+        raise ValueError("缺少本轮摘要")
+    if len(observations) < summary.count:
+        raise ValueError(f"摘要截断，PID 记录={len(observations)}/{summary.count}")
+    if len({detail is None for _, detail in observations.values()}) > 1:
+        raise ValueError("同一摘要混用两个版本")
+    return summary, observations
+
+
+def _report_bootlog(messages, oic_exits, timing=False):
+    try:
+        summary, observations = _bootlog_summary(messages)
+    except ValueError as exc:
+        print(f"[M4 OSLog] {exc}")
+        return
+    counts = "" if summary.status else f" events={summary.events} count={summary.count}"
+    print(f"[M4 OSLog] status={summary.status}（{_LOG_STATUS[summary.status]}）{counts}")
+    print(f"[M4 OSLog] 目录 errno（0 表示存在） Hardware={summary.hardware} "
+          f"MobileActivation={summary.activation} FactoryData={summary.factory}")
+    if summary.status:
+        print("[M4 OSLog] 采集失败，忽略全部事件")
+        return
+    if not summary.events:
+        print("[M4 OSLog] 本次查询未返回匹配事件")
+        return
+    # All observations were collected before the summary, even if a later
+    # crash interrupts the printk sequence between the header and PID rows.
+    matched = [record for pid, record in observations.items()
+               if pid in oic_exits and oic_exits[pid] < summary.line]
+    categories = [category for category, _ in matched]
+    details = [detail for _, detail in matched if detail is not None]
+    failure = "OIC 或 OIC/UCRT 校验失败" if details else "明示 OIC 失败"
+    print(f"[M4 OSLog] 同 PID 有日志={len(matched)} {failure}={sum(category >= 2 for category in categories)} "
+          f"同条消息含 SEP communication={categories.count(3)} "
+          f"摘要前缺少同 PID 交叉证据={len(observations) - len(matched)}")
+    if details:
+        def count(flag):
+            return sum(bool(value & flag) for value in details)
+        print(f"[M4 OSLog] 按 PID 统计 OIC={count(_OIC)} OIC/UCRT={count(_OIC_UCRT)} "
+              f"校验消息含隐私占位符={count(_REDACTED)} 其他消息含 SEP communication={count(_SEPARATE_SEP)}")
+        if timing or count(_SEP_BEFORE | _SEP_AFTER):
+            print(f"[M4 OSLog] 同 PID 独立 SEP 通信事件与校验失败相距 250 ms 以内 "
+                  f"前置={count(_SEP_BEFORE)} 后置={count(_SEP_AFTER)}")
 
 
 def report_clock(slots, arguments, trial):
@@ -234,16 +370,18 @@ def report_clock(slots, arguments, trial):
     print(f"[M4 UTC] XNU 与固件时间按物理计数器对齐后最大偏差={drift}s")
 
 
-def report_activation(window, header, tag, messages):
+def report_activation(window, header, tag, messages, *, bootlog=False, timing=False):
     """Use only committed, tagged slots. Diagnostic evidence is independent of desktop readiness."""
-    trace = diagnose_activation(messages, _slots(window, header, tag))
+    trace, oic_exits = _activation_evidence(messages, _slots(window, header, tag))
     print(f"[M4 mobileactivationd] 日志启动={trace.starts} SIGTRAP={trace.traps} "
           f"双源配对={trace.paired} BRK={trace.brk} OIC 校验失败调用点={trace.oic_site}")
     if trace.sep_unavailable:
         print("[M4 ACM] USESEP=NO isSEPAvailable=NO")
-    if "[Q8B] activation-report enabled" in messages:
+    if _ENABLED in messages:
         scans = _SCAN.findall(messages)
         files, reads, errors = (sum(int(row[i]) for row in scans) for i in range(3))
         print(f"[M4 DiagnosticReports] 扫描={len(scans)} 候选次数={files} 读取次数={reads} 错误={errors}")
         print(f"[M4 DiagnosticReports] 本轮匹配={trace.reports} 明示 OIC 失败={trace.oic_messages} "
               f"同条消息含 SEP communication={trace.sep_messages}")
+    if bootlog:
+        _report_bootlog(messages, oic_exits, timing)

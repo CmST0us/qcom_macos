@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, UniXNU contributors. All rights reserved.
 # Adapted from UniXNU-sheng/scripts/build-gop-legacy-display-27.py. See ../UNIXNU-LICENSE.
-"""Build the offline Q8B Ethernet archive from a prepared UniXNU tree."""
+"""Build the Q8B Ethernet archive from a prepared UniXNU tree."""
 import argparse
 import json
 import os

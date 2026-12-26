@@ -12,9 +12,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import zlib
 
 from m4_graphics import LARGE_TRIAL_ARGS
+from m4_standalone import validate_sidecars
 
 TOP = Path(__file__).resolve().parents[2]
 UNIXNU = TOP / "third_party/UniXNU"
@@ -50,22 +52,30 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
     meta = json.loads((stage / "manifest.json").read_text())
     if meta["profile"] not in ("m3b-init", "m3b-resume") or "PackedRAMDisk" not in meta["adt_memory_map"]:
         raise SystemExit("Stage an M3b profile with a packed Data seed")
+    # Another invocation can restage the same directory while a pack is running.
+    # Only consume the bytes that passed this invocation's manifest check.
+    staged = {}
     for name, entry in meta["files"].items():
-        if hashlib.sha256((stage / name).read_bytes()).hexdigest() != entry["sha256"]:
+        payload = (stage / name).read_bytes()
+        if hashlib.sha256(payload).hexdigest() != entry["sha256"]:
             raise SystemExit(f"Staging checksum mismatch for {name}")
-    kernel = (stage / "kernel.macho").read_bytes()
-    adt = (stage / "kernel.macho.adt").read_bytes()
-    seed = (stage / "scratch-data.img").read_bytes()
+        staged[name] = payload
+    kernel = staged["kernel.macho"]
+    adt = staged["kernel.macho.adt"]
+    seed = staged["scratch-data.img"]
     logical, regions = packed_ramdisk.regions(seed)
     identity = packed_ramdisk.seed_identity(logical, regions)
-    volume_uuid = seed_uuid(UNIXNU, stage / "scratch-data.img")
+    # Bind UniXNU's path-based reader to the verified bytes, even during restaging.
+    volume_uuid = seed_uuid(UNIXNU, SimpleNamespace(read_bytes=lambda: seed))
+    if volume_uuid != meta.get("data_volume_uuid", volume_uuid):
+        raise SystemExit("Data volume UUID differs from the staging manifest")
     if volume_uuid.encode("ascii") not in kernel:
         raise SystemExit("Rebuild the kernel with this Data volume UUID")
     if logical != 10 * 1024**3:
         raise SystemExit("The dual-boot M3b layout requires a 10 GiB Data seed")
     request = secrets.randbits(32)
     tag = f"m3b-{request:08x}"
-    base = (stage / "BOOT_ARGS.TXT").read_text().strip()
+    base = staged["BOOT_ARGS.TXT"].decode("ascii").strip()
     init_args = [s for s in base.split() if s.startswith(("data-reset=", "data-init-empty="))]
     if init_args != (["data-init-empty=1"] if meta["profile"] == "m3b-init" else []):
         raise SystemExit("Restage M3b with matching blank-only initialization or resume parameters")
@@ -102,7 +112,8 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
         if trace == "activation":
             markers = (b"actruns=%u actexits=%u actstatus=%u", b"image-uuid=%s",
                        b"[Q8B] activation-report enabled", b"[Q8B] activation-scan files=",
-                       b"[q8b-clock] utc=%lu read=%llu floor=%llu")
+                       b"[q8b-clock] utc=%lu read=%llu floor=%llu", b"[Q8B] bootlog status=",
+                       b"[Q8B] bootlog pid=%u category=%u detail=%u")
             if any(marker not in kernel for marker in markers):
                 raise SystemExit("Rebuild m3b-kernel with native activation report and clock diagnostics")
         base = base.replace(" kernel_stack_pages=2 ", f" {option} ")
@@ -149,12 +160,13 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
         raise SystemExit("Invalid M3b payload lengths")
     extra = b""
     if "GpuAddon" in meta["adt_memory_map"]:
-        trust = (stage / "kernel.macho.trustcache").read_bytes()
-        addon = (stage / "kernel.macho.gpuaddon").read_bytes()
+        trust = staged["kernel.macho.trustcache"]
+        addon = staged["kernel.macho.gpuaddon"]
         if not addon.startswith(b"NGPUADD2") or "apfs-boot-shim=1" not in base.split():
             raise SystemExit("Invalid Q8B mount runtime")
         if delta_base and (len(addon) > 64 * 1024**2 or b"GPUBundles/XnuCpuMetal.bundle/" not in addon):
             raise SystemExit("Missing or oversized Metal addon")
+        validate_sidecars(addon, trust, activation=trace == "activation")
         extra = trust + addon + struct.pack("<2I", len(trust), len(addon))
     data = b"".join(parts) + extra + struct.pack("<4I", *map(len, parts))
     if len(data) > 256 * 1024**2:
@@ -194,8 +206,12 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
         if session != "persistent":
             info["ram_trial"] = session
             info["ram_policy"] = 3 if large else 2
+            if uart and b" net=%u ntx=%u nrx=%u nerr=%u" in kernel:
+                info["uart_ethernet"] = True
         if trace == "activation":
             info["activation_reports"] = True
+            info["bootlog_summary"] = True
+            info["bootlog_timing"] = True
         if delta_base:
             info["delta_format"] = magic.decode()
             info["delta_blocks"] = len(offsets)

@@ -13,6 +13,10 @@ import tarfile
 import tempfile
 
 TOP = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(TOP / "scripts/lib"))
+from m4_activation import IMAGE_UUID  # noqa: E402
+from m4_standalone import BOOTLOG_JOB, BOOTLOG_PROGRAM  # noqa: E402
+
 TOOLS = TOP / "third_party/UniXNU/scripts"
 BASE = TOP / "build/m3b/runtime"
 OUT = TOP / "build/m4/runtime"
@@ -89,6 +93,9 @@ def render_service(work, contents, host):
           "-framework", "IOKit", "-framework", "CoreFoundation"]
     if host:
         cc += ["-arch", "arm64e", "-DQ8B_RENDER_HOST_TEST=1", f'-DQ8B_RENDER_CONTENTS="{contents}"']
+        queue_test = work / "test_render_queue"
+        run(*cc, TOP / "board/scripts/test_q8b_render_queue.c", "-o", queue_test)
+        run(queue_test)
     else:
         cc += ["-target", "arm64e-apple-macos27.0"]
     run(*cc, "-dynamiclib", src / "client.c", "-install_name", "@rpath/" + bridge.name, "-o", bridge)
@@ -114,30 +121,91 @@ def render_service(work, contents, host):
     return [cdhash(path) for path in (backend, bridge, worker)]
 
 
-def host_test(work, dest):
-    test = work / "test_carenderer"
-    # The real 1080p readback exceeds a single 4 MiB stream, exercising both wrap and backpressure.
-    source = work / "render1080.mm"
-    cases = (TRANSPORT / "xnu-cpu-metal/test/test_carenderer.mm").read_text()
-    if cases.count("const int W = 128, H = 128;") != 1:
-        raise SystemExit("Unexpected CARenderer fixture dimensions")
-    source.write_text(cases.replace("const int W = 128, H = 128;", "const int W = 1920, H = 1080;"))
-    run("xcrun", "--sdk", "macosx", "clang++", "-arch", "arm64", "-std=c++17", "-O2", "-fobjc-arc",
-        source, "-framework", "Metal",
-        "-framework", "QuartzCore", "-framework", "Foundation", "-framework", "CoreGraphics", "-o", test)
+def run_renderer_test(work, dest, test, *args, cache=None):
+    # Each pair of processes starts with fresh ring cursors.
     memory = work / "channel"
-    with memory.open("xb") as f:
+    with memory.open("wb") as f:
         f.truncate(8 << 20)
     env = dict(os.environ, Q8B_TEST_MEMORY=str(memory), LP_NUM_THREADS="3", MESA_SHADER_CACHE_DISABLE="true")
+    env.pop("MESA_SHADER_CACHE_DIR", None)
+    if cache:
+        env.update(MESA_SHADER_CACHE_DISABLE="false", MESA_SHADER_CACHE_DIR=str(cache),
+                   MESA_SHADER_CACHE_MAX_SIZE="64M", XNU_CPU_METAL_CACHE_MAX_MB="32")
     worker = subprocess.Popen([dest / "Contents/Helpers/q8b-renderd"], env=env)
     try:
-        subprocess.run([test, dest], check=True, env=env, timeout=90)
+        subprocess.run([test, dest, *args], check=True, env=env, timeout=90)
         if worker.poll() is not None:
             raise SystemExit("Local renderer stopped before the end of the render test")
     finally:
         if worker.poll() is None:
             worker.terminate()
-        worker.wait(timeout=5)
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait()
+
+
+def host_test(work, dest):
+    test = work / "test_carenderer"
+    # The 1080p readback exceeds one 4 MiB stream and exercises wrap and backpressure.
+    source = work / "render1080.mm"
+    cases = (TRANSPORT / "xnu-cpu-metal/test/test_carenderer.mm").read_text()
+    if cases.count("const int W = 128, H = 128;") != 1:
+        raise SystemExit("Unexpected CARenderer fixture dimensions")
+    source.write_text(cases.replace("const int W = 128, H = 128;", "const int W = 1920, H = 1080;"))
+    cc = ["xcrun", "--sdk", "macosx", "clang++", "-arch", "arm64", "-std=c++17", "-O2", "-fobjc-arc",
+          "-framework", "Metal", "-framework", "Foundation"]
+    run(*cc, source, "-framework", "QuartzCore", "-framework", "CoreGraphics", "-o", test)
+    run_renderer_test(work, dest, test)
+
+    test = work / "test_mps"
+    run(*cc, TOP / "board/scripts/test_q8b_mps.mm", "-Wall", "-Wextra", "-Werror",
+        "-framework", "MetalPerformanceShaders", "-o", test)
+    cache = work / "shaders"
+    cache.mkdir(mode=0o700)
+    hashes = set()
+    for mode in ("uncached", "cold", "warm"):
+        frame = work / f"{mode}.rgba"
+        print(f"[Q8B MPS] {mode}", flush=True)
+        run_renderer_test(work, dest, test, frame, cache=None if mode == "uncached" else cache)
+        if frame.stat().st_size != 2 * 1920 * 1080 * 4:
+            raise SystemExit("Incomplete MPS blur frame pair")
+        hashes.add(digest(frame))
+        if mode == "cold" and not any(p.is_file() and p.stat().st_size for p in cache.rglob("*")):
+            raise SystemExit("No shader cache files created by the render worker")
+    if len(hashes) != 1:
+        raise SystemExit("Shader cache changed MPS blur pixel output")
+    print("[Q8B MPS] all frame pairs match", hashes.pop())
+
+
+def bootlog_service(work, jobs):
+    tools = work / "helpers"
+    tools.mkdir()
+    probe = tools / Path(BOOTLOG_PROGRAM).name
+    run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
+        "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-framework", "Foundation",
+        "-I", TOP / "board/package", f'-DQ8B_ACTIVATION_UUID="{IMAGE_UUID}"',
+        BOARD / "q8b_bootlog.m", "-o", probe)
+    sign(probe, "--identifier", BOOTLOG_JOB)
+    job = dict(Label=BOOTLOG_JOB, ProgramArguments=["/" + BOOTLOG_PROGRAM], RunAtLoad=True,
+               ProcessType="Background", LaunchOnlyOnce=True)
+    (jobs / f"{BOOTLOG_JOB}.plist").write_bytes(plistlib.dumps(job))
+    return cdhash(probe)
+
+
+def write_runtime(work, out, hashes, directories):
+    out.mkdir(parents=True, exist_ok=True)
+    addon = work / "kernel.macho.gpuaddon"
+    trust = work / "kernel.macho.trustcache"
+    run(sys.executable, TOOLS / "addon-add-dir.py", BASE / addon.name, addon, *directories)
+    if addon.stat().st_size > 64 * 1024**2:
+        raise SystemExit("DarwinBoot addon exceeds 64 MiB")
+    run(sys.executable, TOOLS / "trust-append-module.py", BASE / trust.name, trust, *hashes)
+    shutil.copyfile(BASE / "original.trustcache", work / "original.trustcache")
+    for path in (addon, trust, work / "original.trustcache"):
+        print(f"{out.name}/{path.name} {path.stat().st_size} bytes {digest(path)}")
+        path.replace(out / path.name)
 
 
 def package(work, host):
@@ -185,17 +253,14 @@ def package(work, host):
                KeepAlive=True, ProcessType="Interactive", ThrottleInterval=5,
                ProgramArguments=[CONTENTS + "/Helpers/q8b-renderd"])
     (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
-    addon = work / "kernel.macho.gpuaddon"
-    trust = work / "kernel.macho.trustcache"
-    run(sys.executable, TOOLS / "addon-add-dir.py", BASE / addon.name, addon,
-        "GPUBundles", dest.parent, "Library/LaunchDaemons", jobs)
-    if addon.stat().st_size > 64 * 1024**2:
-        raise SystemExit("DarwinBoot addon exceeds 64 MiB")
-    run(sys.executable, TOOLS / "trust-append-module.py", BASE / trust.name, trust, *hashes)
-    shutil.copyfile(BASE / "original.trustcache", work / "original.trustcache")
-    for path in (addon, trust, work / "original.trustcache"):
-        print(f"{path.name} {path.stat().st_size} bytes {digest(path)}")
-        path.replace(OUT / path.name)
+    directories = ["GPUBundles", dest.parent, "Library/LaunchDaemons", jobs]
+    write_runtime(work, OUT, hashes, directories)
+    # Only RAM activation trials stage the extra job and its corresponding hash.
+    job["EnvironmentVariables"] = {"Q8B_TRIAL_CACHE": "1"}
+    (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
+    probe = bootlog_service(work, jobs)
+    directories.extend([str(Path(BOOTLOG_PROGRAM).parent), work / "helpers"])
+    write_runtime(work, OUT / "activation", [*hashes, probe], directories)
 
 
 if __name__ == "__main__":

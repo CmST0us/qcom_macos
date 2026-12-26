@@ -42,8 +42,11 @@ if [ ! -d "$llvm" ]; then
     mv "$stage/llvm-project-$llvm_rev" "$llvm"
 fi
 
+# The unpacked source is inside the board checkout. Give LLVM the archive's
+# revision explicitly so the parent Git HEAD cannot change the renderer.
 cmake -G Ninja -S "$llvm/llvm" -B "$work/llvm-q8b" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+    -DLLVM_FORCE_VC_REVISION="$llvm_rev" -DLLVM_FORCE_VC_REPOSITORY=https://github.com/llvm/llvm-project \
     -DCMAKE_OSX_ARCHITECTURES=arm64e -DCMAKE_INSTALL_PREFIX="$work/llvm-q8b-install" \
     -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
     -DLLVM_INCLUDE_DOCS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_BUILD_UTILS=OFF \

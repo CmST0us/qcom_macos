@@ -48,8 +48,17 @@
 -
  struct xh {
      uint64_t id;
-@@ -60,6 +28,6 @@
- 
+@@ -55,4 +23,8 @@
+     uint64_t cached[2]; bool have[2];	// gpu address / resource id
+     // a command buffer
++    struct xh *next_inflight;
++    uint64_t queue_serial;
++    unsigned waiters;
++    bool waits_for_event;
+     struct xh **ref; uint8_t *refw; uint32_t nref, capref;
+     bool committed, final, asked; uint32_t status; char *err;
+@@ -60,6 +32,6 @@
+
  static pthread_mutex_t xr_mu = PTHREAD_MUTEX_INITIALIZER;	// the stream out, the handles
 -static int xr_fd = -1;
 -static bool xr_dead;
@@ -57,7 +66,7 @@
 +static _Atomic bool xr_dead;
  static uint8_t *xr_out; static size_t xr_outn; enum { XR_OUT = 1 << 20, XR_ROOM = 1 << 16 };
  static uint8_t *xr_msg;	// the message being written
-@@ -85,18 +53,6 @@
+@@ -85,18 +57,6 @@
  }
  static void xr_write(const void *p, size_t n) {
 -#ifdef __APPLE__
@@ -77,7 +86,7 @@
 +        ssize_t r = render_write(p, n);
          if (r < 0 && errno == EINTR) continue;
          if (r <= 0) { xr_die("send"); return; }
-@@ -190,17 +146,12 @@
+@@ -190,17 +150,12 @@
  static void *xr_notify_thread(void *p) { struct notify *n = p; n->fn(n->ctx, n->value); free(n); return 0; }
  static bool xr_read(void *p, size_t n) {
 -#ifdef __APPLE__
@@ -103,7 +112,7 @@
 +    }
      return true;
  }
-@@ -210,6 +161,8 @@
+@@ -210,6 +165,8 @@
          struct xr_ans a;
          if (!xr_read(&a, sizeof a)) break;
 +        if (a.len > XR_MAX_MSG || (a.req == XR_CALLBACK && a.len != 16)) break;
@@ -113,14 +122,14 @@
 +        if (!xr_read(d, a.len)) { free(d); break; }
          pthread_mutex_lock(&rp_mu);
          if (a.req == XR_CALLBACK) {
-@@ -353,5 +306,5 @@
+@@ -353,5 +310,5 @@
  static char xr_err[1024];
  const char *xm2v_last_error(void) {
 -    if (xr_fd < 0 || xr_dead) return xr_err[0] ? xr_err : "no renderer";
 +    if (!xr_opened || xr_dead) return xr_err[0] ? xr_err : "no renderer";
      xr_lock();
      uint8_t *m = xr_begin(OP_xm2v_last_error, xr_req()); uint64_t req = xr_cur_req; xr_end(m);
-@@ -367,35 +320,9 @@
+@@ -367,35 +324,9 @@
  }
  static bool xr_connect(void) {
 -    char addr[256] = "";
@@ -161,20 +170,145 @@
 +    xr_opened = true;
      xr_start_threads();
      return true;
-@@ -404,5 +331,5 @@
+@@ -404,5 +335,5 @@
      (void)loader; (void)pfn; (void)icd; (void)cache;
      xr_lock();
 -    if (xr_fd >= 0 || !xr_connect()) { if (xr_fd >= 0) snprintf(xr_err, sizeof xr_err, "one device a process"); xr_unlock(); return 0; }
 +    if (xr_opened || !xr_connect()) { if (xr_opened) snprintf(xr_err, sizeof xr_err, "one device a process"); xr_unlock(); return 0; }
      struct xh *d = xr_new(K_Xm2vDevice, 0);
      uint8_t *m = xr_begin(OP_xm2v_device_open, xr_req()); uint64_t req = xr_cur_req;
-@@ -438,5 +365,5 @@
+@@ -438,5 +369,5 @@
      static uint8_t known[1024];	// 0 not asked, 1 no, 2 yes
      if (pf < 1024 && known[pf]) return known[pf] == 2;
 -    if (xr_fd < 0) return false;
 +    if (!xr_opened) return false;
      xr_lock();
      uint8_t *m = xr_begin(OP_xm2v_pixel_format_is_ycbcr, xr_req()); uint64_t req = xr_cur_req; m = xr_u64(m, pf); xr_end(m);
+@@ -553,4 +484,26 @@
+ /* ---- libraries, functions, pipelines ---- */
+
++// The creation reply arrives before this handle is exposed to other threads.
++// Older workers return only the success word. Their getters still use RPC.
++static Xm2vComputePipeline *xr_pipeline_result(struct xh *pipeline, uint64_t req) {
++    uint64_t length = 0;
++    uint8_t *data = xr_wait(req, &length);
++    struct xr_pipeline_reply reply = {0};
++    if (data && (length == sizeof reply.created || length == sizeof reply))
++        memcpy(&reply, data, length);
++    free(data);
++    if (reply.created != 1) {
++        xr_lock();
++        xr_free(pipeline);
++        xr_unlock();
++        return NULL;
++    }
++    pipeline->cached[0] = reply.max_threads;
++    pipeline->cached[1] = reply.thread_width;
++    pipeline->have[0] = reply.max_threads != 0;
++    pipeline->have[1] = reply.thread_width != 0;
++    return (Xm2vComputePipeline *)pipeline;
++}
++
+ static Xm2vLibrary *xr_sync_new(struct xh *nh, uint64_t req) {	// with the stream held; lets go of it
+     if (xr_wait_u64(req)) return (Xm2vLibrary *)nh;
+@@ -592,5 +545,5 @@
+     uint8_t *m = xr_begin(OP_xm2v_compute_pipeline_new_with_linked, xr_req()); uint64_t req = xr_cur_req;
+     m = xr_u64(m, nh->id); m = xr_u64(m, XID(dev)); m = xr_u64(m, XID(fn)); m = xr_ids(m, linked, nl); m = xr_ids(m, priv, np); xr_end(m);
+-    return (Xm2vComputePipeline *)xr_sync_new(nh, req);
++    return xr_pipeline_result(nh, req);
+ }
+ Xm2vRenderPipeline *xm2v_render_pipeline_new(Xm2vDevice *dev, const Xm2vRenderPipelineDesc *d) {
+@@ -652,8 +605,14 @@
+
+ /* ---- command buffers ---- */
++#include "q8b_render_queue.h"
+
+ Xm2vCommandBuffer *xm2v_command_buffer_new(Xm2vQueue *q) {
+     xr_lock();
++    if (!q || !xr_queue_room(((struct xh *)q)->serial)) {
++        xr_unlock();
++        return NULL;
++    }
+     struct xh *cb = xr_new(K_Xm2vCommandBuffer, 0);
++    cb->queue_serial = ((struct xh *)q)->serial;
+     uint8_t *m = xr_begin(OP_xm2v_command_buffer_new, 0); m = xr_u64(m, cb->id); m = xr_u64(m, XID(q)); xr_end(m);
+     xr_unlock();
+@@ -664,4 +623,5 @@
+     xr_lock();
+     uint8_t *m = xr_begin(OP_xm2v_command_buffer_release, 0); m = xr_u64(m, XID(cb)); xr_end(m);
++    xr_retire((struct xh *)cb);
+     xr_free((struct xh *)cb);
+     xr_unlock();
+@@ -671,7 +631,13 @@
+     if (!cb) return false;
+     xr_lock();
++    // Buffers can be created in a batch before the first commit.
++    if (!xr_queue_room(cb->queue_serial) || cb->committed) {
++        xr_unlock();
++        return false;
++    }
+     for (uint32_t i = 0; i < cb->nref; i++) if (cb->ref[i]->kind == K_Xm2vBuffer) xr_sync_buffer(cb->ref[i]);
+     uint8_t *m = xr_begin(OP_xm2v_command_buffer_commit, 0); m = xr_u64(m, cb->id); xr_end(m);
+     cb->committed = true;
++    xr_submit(cb);
+     xr_flush();
+     xr_unlock();
+@@ -693,4 +659,5 @@
+         }
+         xr_take_ranges(d + 16 + ((el + 7) & ~7ull), d + len, 0);
++        if (cb->final) xr_retire(cb);
+     }
+     xr_unlock();
+@@ -700,4 +667,5 @@
+     if (!xr_dead || cb->final || !cb->committed) return;
+     cb->final = true; cb->status = 5;
++    xr_retire(cb);
+     if (!cb->err) cb->err = strdup("the renderer is gone");
+ }
+@@ -719,4 +687,5 @@
+     xr_flush();
+     uint8_t *m = xr_begin(OP_xm2v_command_buffer_wait_until_completed, xr_req()); uint64_t req = xr_cur_req, id = cb->id, serial = cb->serial;
++    ++cb->waiters;
+     m = xr_u64(m, cb->id); m = xr_u64(m, timeout_ms);
+     xr_end(xr_written(m, cb));
+@@ -724,6 +693,22 @@
+     xr_took_status_id(id, serial, d, len);
+     free(d);
+-    xr_lock(); xr_lost(cb); bool ok = cb->status == 4; xr_unlock();
++    xr_lock();
++    cb = id < xr_ntab ? xr_tab[id] : NULL;
++    bool ok = false;
++    if (cb && cb->serial == serial) {
++        --cb->waiters;
++        xr_lost(cb);
++        ok = cb->status == 4;
++    }
++    xr_unlock();
+     return ok;
++}
++static void xr_request_status(struct xh *cb) {
++    cb->asked = true;
++    uint8_t *m = xr_begin(OP_xm2v_command_buffer_status, xr_req());
++    pthread_mutex_lock(&rp_mu);
++    for (struct waiter *w = rp_waiters; w; w = w->next) if (w->req == xr_cur_req) { w->status_of = cb->id; w->status_serial = cb->serial; xr_nwait--; }
++    pthread_mutex_unlock(&rp_mu);
++    m = xr_u64(m, cb->id); xr_end(xr_written(m, cb));
+ }
+ // What is known of it now, without waiting: a committed one that is not done is asked about, and the answer is what a
+@@ -735,12 +720,5 @@
+     xr_lost(cb);
+     uint32_t st = cb->committed && cb->status < 2 ? 2 : cb->status;
+-    if (!cb->final && cb->committed && !cb->asked) {
+-        cb->asked = true;
+-        uint8_t *m = xr_begin(OP_xm2v_command_buffer_status, xr_req());
+-        pthread_mutex_lock(&rp_mu);
+-        for (struct waiter *w = rp_waiters; w; w = w->next) if (w->req == xr_cur_req) { w->status_of = cb->id; w->status_serial = cb->serial; xr_nwait--; }
+-        pthread_mutex_unlock(&rp_mu);
+-        m = xr_u64(m, cb->id); xr_end(xr_written(m, cb));
+-    }
++    if (!cb->final && cb->committed && !cb->asked) xr_request_status(cb);
+     xr_unlock();
+     return st;
 --- a/server.c
 +++ b/server.c
 @@ -1,18 +1,5 @@
@@ -205,7 +339,7 @@
  #include <sys/wait.h>
 @@ -32,6 +18,5 @@
  struct sarg { uint64_t buf_id, base; };	// an argument encoder's argument buffer
- 
+
 -static int fd;
 -static const char *loader, *icd, *cache = "/tmp/m2v-cache";
 +static Xm2vDevice *open_renderer(void);
@@ -225,14 +359,38 @@
 +        while (n) { ssize_t r = render_write(p, n); if (r < 0 && errno == EINTR) continue; if (r <= 0) _exit(0); p += r; n -= r; }
      }
      st_answers++;
-@@ -178,5 +163,5 @@
+@@ -64,4 +49,16 @@
+ static void sv_answer(uint64_t req, const void *p, uint64_t n) { answer2(req, p, n, 0, 0); }
+ static void sv_answer_u64(uint64_t req, uint64_t v) { sv_answer(req, &v, 8); }
++static void sv_answer_pipeline(uint64_t req, const Xm2vComputePipeline *pipeline) {
++    if (!pipeline) {
++        sv_answer_u64(req, 0);
++        return;
++    }
++    struct xr_pipeline_reply reply = {
++        .created = 1,
++        .max_threads = xm2v_compute_pipeline_max_threads(pipeline),
++        .thread_width = xm2v_compute_pipeline_thread_width(pipeline),
++    };
++    sv_answer(req, &reply, sizeof reply);
++}
+ // What a message holds is read through these: nothing past its end (sv_end). A message that is too short for what it
+ // says sets sv_bad, reads as zeroes, and its call is not made.
+@@ -178,5 +175,5 @@
          case OP_xm2v_device_open: {
              uint64_t nid = sv_u64(&m), ver = sv_u64(&m);
 -            void *d = ver == XR_VERSION && !sv_bad ? xm2v_device_open(loader, icd, cache) : 0;
 +            void *d = ver == XR_VERSION && !sv_bad ? open_renderer() : 0;
              if (!d) fprintf(stderr, "[%d] device_open (client version %lu): %s\n", getpid(), (unsigned long)ver, ver == XR_VERSION ? xm2v_last_error() : "version");
              sv_set(nid, d); sv_answer_u64(h.req, d != 0); break; }
-@@ -407,27 +392,2 @@
+@@ -280,5 +277,5 @@
+             void *o = d && fn && !sv_bad ? xm2v_compute_pipeline_new_with_linked(d, fn, l, nl, p, np) : 0;
+             free(l); free(p); sv_set(nid, o); if (!o) sv_fail(h.op);
+-            sv_answer_u64(h.req, o != 0); break; }
++            sv_answer_pipeline(h.req, o); break; }
+         case OP_xm2v_render_pipeline_new: {
+             uint64_t nid = sv_u64(&m); void *d = sv_obj(sv_u64(&m));
+@@ -407,27 +404,2 @@
      }
  }
 -
@@ -260,3 +418,50 @@
 -        serve();
 -    }
 -}
+--- a/gen.py
++++ b/gen.py
+@@ -71,5 +71,11 @@
+     c = [f'{ret} {name}({sig}) {{']
+     first = kinds[0] if kinds and kinds[0][0] == 'h' else None
++    if name in ('xm2v_compute_pipeline_max_threads', 'xm2v_compute_pipeline_thread_width'):
++        slot = 0 if name == 'xm2v_compute_pipeline_max_threads' else 1
++        c.append(f'    const struct xh *pipeline = (const struct xh *){first[2]};')
++        c.append(f'    if (pipeline && pipeline->have[{slot}]) return pipeline->cached[{slot}];')
+     c.append('    xr_lock();')
++    if name in ('xm2v_command_buffer_encode_wait_event', 'xm2v_command_buffer_encode_wait_shared_event'):
++        c.append(f'    if ({first[2]}) ((struct xh *){first[2]})->waits_for_event = true;')
+     if isnew: c.append(f'    struct xh *nh = xr_new(K_{rbase}, {"(struct xh *)" + first[2] if first else "0"});')
+     c.append(f'    uint8_t *m = xr_begin(OP_{name}, {"xr_req()" if sync else "0"});')
+@@ -100,5 +106,8 @@
+         if first and first[1] == 'Xm2vTexture': c.append(f'    nh->buf = ((struct xh *){first[2]})->buf; if (nh->buf) xr_retain(nh->buf);')
+     if release or end: c.append(f'    xr_free((struct xh *){first[2]});')
+-    if sync:
++    if isnew and rbase == 'Xm2vComputePipeline':
++        assert sync
++        c.append('    return xr_pipeline_result(nh, req);')
++    elif sync:
+         c.append('    uint64_t r = xr_wait_u64(req);')   # drops the lock
+         if isnew: c.append(f'    if (!r) {{ xr_lock(); xr_free(nh); xr_unlock(); return 0; }}\n    return ({ret})nh;')
+@@ -126,5 +135,8 @@
+     if isnew:
+         s.append(f'    void *o = {call}; sv_set(nid, o); if (!o) sv_fail(h.op);')
+-        if sync: s.append('    sv_answer_u64(h.req, o != 0);')
++        if rbase == 'Xm2vComputePipeline':
++            s.append('    sv_answer_pipeline(h.req, o);')
++        elif sync:
++            s.append('    sv_answer_u64(h.req, o != 0);')
+     elif sync: s.append(f'    sv_answer_u64(h.req, (uint64_t){call});')
+     elif ret == 'bool': s.append(f'    if (!{call}) sv_fail(h.op);')
+--- a/proto.h
++++ b/proto.h
+@@ -12,4 +12,10 @@
+ struct xr_hdr { uint32_t op; uint32_t pad; uint64_t len; uint64_t req; };	// len: the bytes after the header
+ struct xr_ans { uint64_t req; uint64_t len; };
++// A v7 client reads only the success word. New peers include immutable pipeline limits.
++struct xr_pipeline_reply {
++    uint64_t created;
++    uint64_t max_threads;
++    uint64_t thread_width;
++};
+ #define XR_CALLBACK (~0ull)
+ #define XR_PAGE 4096ull	// the unit a buffer's changes are found and sent in

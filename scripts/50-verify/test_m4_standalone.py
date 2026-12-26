@@ -27,6 +27,43 @@ def trust_fixture(counts):
 
 
 class StandaloneM4(unittest.TestCase):
+    def test_bootlog_is_exclusive_to_the_ram_diagnostic_variant(self):
+        writer = runpy.run_path(str(UNIXNU / "scripts/addon-add-dir.py"))["write"]
+        renderer = "GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd"
+        regular = trust_fixture([1, 1, 1, 1, 6])
+        diagnostic = trust_fixture([1, 1, 1, 1, 7])
+        helper = "Library/PrivilegedHelperTools/q8b-bootlog"
+        job = "Library/LaunchDaemons/org.unixnu.q8b.bootlog.plist"
+        with tempfile.TemporaryDirectory() as folder:
+            addon = Path(folder) / "kernel.macho.gpuaddon"
+            for files in ([], [helper], [job], [helper, job]):
+                writer(addon, [(name, 0o755, b"fixture") for name in [renderer, *files]])
+                payload = addon.read_bytes()
+                for activation in (False, True):
+                    for trust in (regular, diagnostic):
+                        with self.subTest(files=files, activation=activation, diagnostic=trust is diagnostic):
+                            if files == ([helper, job] if activation else []) and activation == (trust is diagnostic):
+                                m4_standalone.validate_sidecars(payload, trust, activation=activation)
+                            else:
+                                with self.assertRaises(SystemExit):
+                                    m4_standalone.validate_sidecars(payload, trust, activation=activation)
+
+    def test_m3b_requires_a_single_apfs_entry_after_the_apple_modules(self):
+        writer = runpy.run_path(str(UNIXNU / "scripts/addon-add-dir.py"))["write"]
+        helper = "bootshim/apfs_boot_util"
+        with tempfile.TemporaryDirectory() as folder:
+            addon = Path(folder) / "kernel.macho.gpuaddon"
+            writer(addon, [(helper, 0o755, b"fixture")])
+            payload = addon.read_bytes()
+
+        files = m4_standalone.validate_sidecars(payload, trust_fixture([1, 1, 1, 1]))
+        self.assertEqual(files, {helper.encode()})
+        for counts in ([1, 1, 1], [1, 1, 1, 1, 6], [1, 1, 1, 1, 7]):
+            with self.subTest(counts=counts), self.assertRaisesRegex(SystemExit, "matching trust modules"):
+                m4_standalone.validate_sidecars(payload, trust_fixture(counts))
+        with self.assertRaisesRegex(SystemExit, "trust module variants do not match"):
+            m4_standalone.validate_sidecars(payload, trust_fixture([1, 1, 1, 7]))
+
     def test_layout(self):
         m4 = parse_kv_config(ROOT / "configs/q8b_macos27_edl_m4_defconfig")
         old = parse_kv_config(ROOT / "configs/q8b_macos27_edl_m3b_defconfig")
@@ -87,7 +124,8 @@ class StandaloneM4(unittest.TestCase):
         with self.assertRaises(SystemExit):
             m4_standalone.validate_runtime(stage, original)
         addon["write"](stage / "kernel.macho.gpuaddon", [("bootshim/apfs_boot_util", 0o755, b"fixture")])
-        with self.assertRaisesRegex(SystemExit, "Rebuild m4-runtime"):
+        (stage / "kernel.macho.trustcache").write_bytes(trust_fixture([1, 1, 1, 1]))
+        with self.assertRaisesRegex(SystemExit, r"Rebuild m4-runtime \(missing"):
             m4_standalone.validate_runtime(stage, original)
 
 

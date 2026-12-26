@@ -147,8 +147,12 @@ class SetupTrace:
     network_last_s: Optional[int] = None
     network_service_samples: int = 0
     activation_query_samples: int = 0
+    setup_worker_queries: int = 0
     chooser_peers: int = 0
     chooser_queries: int = 0
+    chooser_image_waits: int = 0
+    chooser_render_waits: int = 0
+    chooser_render_queue_waits: int = 0
 
 
 # BootUiTraceProbe emits three rows of eight return addresses for the main
@@ -165,6 +169,7 @@ def _main_stack(role):
 
 _SETUP_STACK = _main_stack("B")
 _SERVICE_STACK = _main_stack("T")
+_CHOOSER_STACK = _main_stack("U")
 # A worker row holds PC, LR and seven frame addresses. Its continuation
 # belongs to the same worker only if both the role and the index match.
 _SERVICE_WORKER = re.compile(
@@ -185,6 +190,42 @@ def _activation_query(slot, service):
     return False
 
 
+def _render_queue_wait(slot, main):
+    # 26C5035r: TH_WAIT, kThreadWaitWorkloopSyncWait and kevent_id.
+    # Bind the registers, trap and kernel state to this complete STKU stack.
+    if not slot.startswith("\nSTKU kern st=1 hint=16 ", main.end()):
+        return False
+    registers = re.search(
+        r" pc=([0-9a-fA-F]{1,16}) lr=([0-9a-fA-F]{1,16}) fperr=0(?: [^\n]*)?\n"
+        r"STKU trap=375(?: [^\n]*)?\n", main[0])
+    if not registers:
+        return False
+    # PC, LR and six return addresses through dispatch_sync_f from
+    # RB::SharedSurfaceGroup::render_updates and the enclosing barrier.
+    slide = int(main[2], 16)
+    addresses = (*registers.groups(), *main[4].split()[:6])
+    return tuple(int(address, 16) - slide for address in addresses) == (
+        0x18054AA70, 0x1855B8B84, 0x1855B9560, 0x1855A57DC,
+        0x1855A5328, 0x196D78B84, 0x1855AF5A0, 0x1855A5490)
+
+
+def _setup_worker_query(slot, ui):
+    # A setup worker may still be querying enrollment after the main thread
+    # has advanced to another page. A group for thread 1 alone is the main thread.
+    setup = ui.get("setup", "0")
+    if setup == "0" or re.findall(r"^STKB p([1-9]\d*) cache\+", slot, re.M) != [setup]:
+        return False
+    rows = re.findall(r"^STKB#([1-9]\d*) x([1-9]\d*) p([1-9]\d*)\(mdmclient\) ", slot, re.M)
+    peers = {pid for index, count, pid in rows if index != "1" or count != "1"}
+    if len(peers) != 1:
+        return False
+    service = _SERVICE_STACK.search(slot)
+    if not service or service[1] not in peers or not int(service[3], 16):
+        return False
+    return (re.findall(r"^STKT p([1-9]\d*) cache\+", slot, re.M) == [service[1]]
+            and _activation_query(slot, service))
+
+
 def _chooser_registration(slot, ui, trace):
     # The chooser can start a background registration request long before
     # Setup Assistant. A worker row does not require a valid main-thread FP.
@@ -195,9 +236,25 @@ def _chooser_registration(slot, ui, trace):
     if len(peers) != 1:
         return
     trace.chooser_peers += 1
+    # A registration query on a worker can overlap a slow draw on the main
+    # thread. Require the same chooser, TH_WAIT, and a pthread condition wait.
+    main = _CHOOSER_STACK.search(slot)
+    if main and main[1] == chooser and slot.startswith("\nSTKU kern st=1 hint=14 ", main.end()):
+        slide = int(main[2], 16)
+        frames = tuple(int(address, 16) - slide for address in main[4].split())
+        # 26C5035r: MPSImage encode -> SetupAssistantSupportUI metalDisplayLink,
+        # or RenderBox RenderFrame destruction -> SharedSurfaceGroup update.
+        if (frames[2] in (0x1C3E90EB4, 0x1C3E90EC0, 0x1C3E91178) and
+                frames[3:8] == (0x1C3EA26D0, 0x1C3E75F64, 0x2A8C70EB0, 0x2A8C769E8, 0x2A8C76B28)):
+            trace.chooser_image_waits += 1
+        elif frames[3:6] == (0x196D2DF3C, 0x196D79A5C, 0x196D7DBDC):
+            trace.chooser_render_waits += 1
     service = _SERVICE_STACK.search(slot)
     if service and service[1] in peers and int(service[3], 16) and _activation_query(slot, service):
         trace.chooser_queries += 1
+        if (main and _render_queue_wait(slot, main)
+                and re.findall(r"^STKT p([1-9]\d*) cache\+", slot, re.M) == [service[1]]):
+            trace.chooser_render_queue_waits += 1
 
 
 def _registration_peer(slot, match, frames, slide, image):
@@ -227,6 +284,8 @@ def diagnose_setup_trace(window, h, tag):
 
     for seconds, ui, _, slot in _slots(window, h, tag):
         _chooser_registration(slot, ui, trace)
+        if _setup_worker_query(slot, ui):
+            trace.setup_worker_queries += 1
         match = _SETUP_STACK.search(slot)
         if not match or match[1] != ui.get("setup"):
             continue
@@ -319,7 +378,13 @@ def graphics(directory: Path, window, h, trial, desktop):
               f"有效样本={trace.valid_samples}")
     if trace.chooser_peers:
         print(f"[M4 Chooser] 语言选择器工作线程指向 mdmclient 的快照={trace.chooser_peers} "
-              f"同槽对端等待 getUCRTDEPEnrollmentState={trace.chooser_queries}")
+              f"同槽对端等待 getUCRTDEPEnrollmentState={trace.chooser_queries} "
+              f"其中主线程 RenderBox 同步排队={trace.chooser_render_queue_waits}")
+        print(f"[M4 Chooser] 同槽主线程绘制等待 MPSImage={trace.chooser_image_waits} "
+              f"RenderBox={trace.chooser_render_waits}")
+    if trace.setup_worker_queries:
+        print(f"[M4 Setup] 工作线程与同槽注册查询配对={trace.setup_worker_queries} "
+              f"主线程等待网络页查询={trace.network_samples}")
     if trace.network_samples:
         print(f"[M4 Setup] 网络设置等待 mdmclient 回复设备注册查询，命中={trace.network_samples} "
               f"首次={trace.network_first_s}s 末次={trace.network_last_s}s "

@@ -20,6 +20,7 @@ TOP = Path(__file__).resolve().parents[2]
 TRIAL = TOP / "build/m3b/trial"
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from m4_graphics import write_png  # noqa: E402
+from m4_uart_net import network_peer  # noqa: E402
 
 KEYS = {"enter": 40, "escape": 41, "backspace": 42, "tab": 43, "space": 44,
         "right": 79, "left": 80, "down": 81, "up": 82}
@@ -68,6 +69,10 @@ def command(text, tag, sequence):
                                   round(x * 32767 / 1919), round(y * 32767 / 1079))
         case _:
             raise ValueError("支持 frame、small、key 键名、shift 键名、move x y、click x y 和 quit")
+    return request_packet(payload, tag, sequence)
+
+
+def request_packet(payload, tag, sequence):
     msg = struct.pack("<4s8sI8s", b"Q8I1", tag[4:].encode(), sequence, payload)
     return msg + struct.pack("<I", zlib.crc32(msg))
 
@@ -102,7 +107,7 @@ def read_commands(stream, partial):
     return [line.decode(errors="replace").strip() for line in lines]
 
 
-def monitor(fd, tag, directory):
+def monitor(fd, tag, directory, network=None):
     prefix = b"Q8B " + tag.encode() + b" "
     data = bytearray()
     commands = deque()
@@ -117,13 +122,24 @@ def monitor(fd, tag, directory):
     print(f"监听 {tag} 115200 8N1，等待板端 LIVE。输入 help 查看命令。")
     with (directory / "boot.log").open("ab") as log:
         while True:
-            ready, _, _ = select.select([fd, sys.stdin], [], [], 0.5)
+            readers = [fd, sys.stdin]
+            if network and network.worker is not None and network.worker.poll() is not None:
+                print("主机网络进程已退出，板端链路会在心跳超时后断开")
+                network.reset()
+                network = None
+            if network and len(network.queue) < network.queue.maxlen:
+                readers.append(network.peer)
+            ready, _, _ = select.select(readers, [], [], 0.5)
             now = time.monotonic()
+            if network and network.peer in ready:
+                network.from_host()
             if (screen or pending is not None) and now >= deadline:
                 print("画面接收超时，等待下一次 LIVE" if screen else f"请求 {pending} 超时，等待下一次 LIVE")
                 screen = pending = None
                 live = None
                 data.clear()
+                if network:
+                    network.reset()
             if fd in ready:
                 chunk = os.read(fd, 16384)
                 if not chunk:
@@ -166,8 +182,20 @@ def monitor(fd, tag, directory):
                         commands.clear()
                         input_buffer.clear()
                         previous = b""
+                        if network:
+                            network.reset()
                     continue
                 body = row[len(prefix):]
+                # A network record is consumed in memory even if the host
+                # adapter is off. Never append Ethernet payloads to boot.log.
+                if body.startswith(b"NET "):
+                    if network and network.up:
+                        network.from_guest(body)
+                    continue
+                if body.startswith(b"READY "):
+                    if network and body == f"READY {pending}".encode():
+                        network.ready(fd)
+                    continue
                 log.write(row + b"\n")
                 log.flush()
                 state = re.fullmatch(rb"LIVE (\d{1,10}) (\[q8b-ui\] [a-z0-9= ]+)", body)
@@ -176,8 +204,12 @@ def monitor(fd, tag, directory):
                     # Only the matching ACK settles the request, even after FRAME.
                     sequence = max(sequence, int(state[1]))
                     live = time.monotonic()
+                    if network:
+                        log.write(prefix + network.summary().encode() + b"\n")
+                        log.flush()
                     display = state[2].split(b" frame=")[0]
-                    if display != previous or pending is not None:
+                    awaiting_input = pending is not None and (not network or network.pending is None)
+                    if display != previous or awaiting_input:
                         print(body.decode())
                         previous = display
                     continue
@@ -185,7 +217,10 @@ def monitor(fd, tag, directory):
                 if ack and int(ack[1]) == pending:
                     if ack[2] == b"OK" and expected is not None:
                         print(f"请求 {pending} 缺少有效画面")
-                    print(body.decode())
+                    if network and network.pending is not None:
+                        network.acknowledge(ack[2] == b"OK", time.monotonic())
+                    else:
+                        print(body.decode())
                     pending = None
                     live = time.monotonic()
                     continue
@@ -206,27 +241,46 @@ def monitor(fd, tag, directory):
                     return
                 for text in lines:
                     if text == "quit":
+                        recent = live is not None and time.monotonic() - live <= REQUEST_TIMEOUT
+                        if network and network.up and pending is None and recent:
+                            os.write(fd, request_packet(bytes((4, 0)), tag, sequence + 1))
                         return
-                    # Queue only previews. A delayed key or click could hit another UI.
+                    if network and text == "net":
+                        print(network.summary())
+                        continue
+                    # A network frame can occupy the wire for half a second.
+                    # Grant one input the next turn, never past its deadline.
                     busy = pending is not None or screen is not None or bool(commands)
-                    if busy and text.lower() not in PREVIEWS:
+                    preview = text.lower() in PREVIEWS
+                    sending_network = network and network.pending is not None and not commands and not screen
+                    if busy and not preview and not sending_network:
                         print("等待当前试验的 LIVE 或上一个命令完成")
                         continue
                     if live is None or (not busy and time.monotonic() - live > REQUEST_TIMEOUT):
                         print("等待当前试验的 LIVE 或上一个命令完成")
                         continue
-                    commands.append(text)
-            if (commands and pending is None and screen is None
+                    commands.append((text, None if preview else time.monotonic() + 1))
+            if ((commands or network) and pending is None and screen is None
                     and live is not None and time.monotonic() - live <= REQUEST_TIMEOUT):
-                text = commands.popleft()
-                try:
-                    packet = command(text, tag, sequence + 1)
-                except (ValueError, struct.error) as exc:
-                    print(exc)
-                    continue
+                if commands:
+                    text, expires = commands.popleft()
+                    if expires is not None and time.monotonic() > expires:
+                        print("输入已超时，已丢弃")
+                        continue
+                    try:
+                        packet = command(text, tag, sequence + 1)
+                    except (ValueError, struct.error) as exc:
+                        print(exc)
+                        continue
+                    expected = PREVIEWS.get(text.lower())
+                else:
+                    payload = network.request(time.monotonic())
+                    if payload is None:
+                        continue
+                    packet = request_packet(payload, tag, sequence + 1)
+                    expected = None
                 sequence += 1
                 pending = sequence
-                expected = PREVIEWS.get(text.lower())
                 deadline = time.monotonic() + REQUEST_TIMEOUT
                 try:
                     written = os.write(fd, packet)
@@ -235,26 +289,36 @@ def monitor(fd, tag, directory):
                 if written != len(packet):
                     print("串口短写，等待板端重新同步")
                     pending = live = None
+                    if network:
+                        network.reset()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default=os.getenv("Q8B_UART"))
+    parser.add_argument("--network", action="store_true", help="在内存试验中通过本机 libslirp 接入 IPv4")
     args = parser.parse_args()
     trial = json.loads((TRIAL / "trial.json").read_text())
     tag = trial["tag"]
     if not re.fullmatch(r"m3b-[0-9a-f]{8}", tag) or "q8b-uart=1" not in trial["boot_args"].split():
         parser.error("请先设置 M4_UART=1 并执行 make m4-pack")
+    adapter = TOP / "build/m4/q8b-slirp" if args.network else None
+    if adapter and (trial.get("ram_trial") != "setup" or not trial.get("uart_ethernet") or
+                    not {"q8b-ram=1", "data-persist=0", "ethernet=1"} <= set(trial["boot_args"].split())):
+        parser.error("串口网络需要支持该协议的 M4_SESSION=setup 内存试验包")
     ports = [Path(args.port)] if args.port else sorted(Path("/dev").glob("cu.usbserial-*"))
     if len(ports) != 1:
         parser.error("请用 Q8B_UART 指定调试串口")
     directory = TRIAL / tag
     directory.mkdir(mode=0o700, exist_ok=True)
-    with serial_port(ports[0]) as fd:
+    with serial_port(ports[0]) as fd, network_peer(adapter) as network:
         try:
-            monitor(fd, tag, directory)
+            monitor(fd, tag, directory, network)
         except KeyboardInterrupt:
             pass
+        finally:
+            if network:
+                print(network.summary())
 
 
 if __name__ == "__main__":

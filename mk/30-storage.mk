@@ -5,6 +5,7 @@ M3B_SECONDS ?= 100
 M4_SESSION ?= persistent
 M4_UART ?= 0
 M4_TRACE ?= 0
+M4_RUNTIME = build/m4/runtime$(if $(filter activation,$(M4_TRACE)),/activation)
 M4_MEMORY_MIB ?= 6144
 .PHONY: m3b-seed m3b-stage m3b-pack
 m3b-seed:
@@ -34,7 +35,8 @@ m4-gop-pack: m3b-stage
 
 m4-pack:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile m3b-resume \
-		--boot-mode oneshot --out-dir build/m3b/m3b-resume --mount-runtime build/m4/runtime --memory-mib "$(M4_MEMORY_MIB)" \
+		--boot-mode oneshot --out-dir build/m3b/m3b-resume --mount-runtime "$(M4_RUNTIME)" --memory-mib "$(M4_MEMORY_MIB)" \
+		$(if $(filter activation,$(M4_TRACE)),--trial-bootlog,) \
 		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))
 	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" ./scripts/lib/m3b_bundle.py build/m3b/m3b-resume --seconds "$(M3B_SECONDS)" \
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \

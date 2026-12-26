@@ -9,6 +9,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
     --boot-mode) BOOT_MODE="$2"; shift 2 ;;
+    --trial-bootlog) EXTRA_ARGS+=("$1"); shift ;;
     --kernel|--vroot|--trust-cache|--data-ramdisk|--unique-chip-id|--out-dir|--mount-runtime|--unixnu-out|--memory-mib)
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     *) die "未知参数: $1" ;;

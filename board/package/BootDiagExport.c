@@ -1075,9 +1075,46 @@ void boot_cache_loader_log_capture(unsigned now) {
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
 #include <uuid/uuid.h>
 #include "Q8BActivationReport.h"
+#include "Q8BBootLogValidate.h"
 extern uuid_string_t bootsessionuuid_string;
 
-// Only boot_process_probe owns the PID list and directory cursor.
+// Only boot_process_probe owns the summary state, PID list and directory cursor.
+void q8b_bootlog_capture(void) {
+  static bool reported;
+  if (reported || !bootsessionuuid_string[0]) return;
+  vfs_context_t ctx = vfs_context_kernel();
+  static const char path[] BDE_DC = Q8B_SUMMARY_PATH;
+  vnode_t file = NULLVP;
+  if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &file, ctx)) return;
+
+  struct q8b_bootlog_summary summary;
+  struct vnode_attr va;
+  VATTR_INIT(&va);
+  VATTR_WANTED(&va, va_data_size);
+  VATTR_WANTED(&va, va_uid);
+  VATTR_WANTED(&va, va_mode);
+  if (vnode_vtype(file) != VREG || vnode_authorize(file, NULLVP, KAUTH_VNODE_READ_DATA, ctx) ||
+      vnode_getattr(file, &va, ctx) || !VATTR_ALL_SUPPORTED(&va) ||
+      va.va_data_size != sizeof summary || va.va_uid != 0 || (va.va_mode & 07777) != 0600) {
+    vnode_put(file);
+    return;
+  }
+  int resid = (int)sizeof summary;
+  int error = vn_rdwr(UIO_READ, file, (char *)&summary, (int)sizeof summary, 0, UIO_SYSSPACE, 0,
+                      vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+  vnode_put(file);
+  if (error || resid || !q8b_bootlog_validate(&summary, bootsessionuuid_string)) return;
+
+  reported = true;
+  printf("[Q8B] bootlog status=%u events=%u count=%u hardware=%u activation=%u factory=%u\n",
+         summary.status, summary.events, summary.count, summary.hardware_error,
+         summary.activation_error, summary.factory_error);
+  for (unsigned i = 0; i < summary.count; ++i)
+    printf("[Q8B] bootlog pid=%u category=%u detail=%u\n",
+           summary.observations[i].pid, summary.observations[i].category,
+           summary.observations[i].detail);
+}
+
 enum { ActivationLimit = 4, ActivationDirBytes = 8192 };
 static unsigned activation_pids[ActivationLimit], activation_report_count;
 
@@ -1125,6 +1162,7 @@ static void activation_report_read(vnode_t file, vfs_context_t ctx, struct activ
 void q8b_activation_report_capture(unsigned exits) {
   const unsigned limit = exits < ActivationLimit ? exits : ActivationLimit;
   if (activation_report_count >= limit || !bootsessionuuid_string[0]) return;
+  vfs_context_t ctx = vfs_context_kernel();
   static const char path[] BDE_DC = "/Library/Logs/DiagnosticReports";
   static const char prefix[] = "mobileactivationd-";
   static const char suffix[] = ".ips";
@@ -1136,7 +1174,6 @@ void q8b_activation_report_capture(unsigned exits) {
   struct activation_scan scan = {.budget = 512 * 1024};
   unsigned errors = 0;
   bool full = false;
-  vfs_context_t ctx = vfs_context_kernel();
   vnode_t dir = NULLVP;
   char *buffer = NULL;
   uio_t uio = NULL;

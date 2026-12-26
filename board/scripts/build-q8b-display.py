@@ -212,6 +212,7 @@ driver = ROOT / "drivers/GopFramebuffer"
 inputs = [accelerator_path, driver / "NativeLegacyDisplay.cpp", *sorted(driver.glob("*.h"))]
 inputs += [ROOT / "kits/q8b" / source.name for source in sources]
 inputs.append(ROOT / "kits/q8b/Q8BUart.h")
+inputs.append(ROOT / "kits/q8b/Q8BEthernet.h")
 inputs += sorted((ROOT / "kits/q8b").glob("Q8BRender*.h"))
 report = {
     "archive_sha256": digest(archive),

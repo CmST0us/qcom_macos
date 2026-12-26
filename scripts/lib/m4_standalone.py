@@ -1,7 +1,13 @@
 """Checks shared by staging and packaging the resident Q8B graphics system."""
+import io
 import struct
 from pathlib import Path
 
+BOOTLOG_JOB = "org.unixnu.q8b.bootlog"
+BOOTLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-bootlog"
+BOOTLOG_FILES = {
+    BOOTLOG_PROGRAM.encode(), f"Library/LaunchDaemons/{BOOTLOG_JOB}.plist".encode(),
+}
 
 GRAPHICS_ARGS = (
     "offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 "
@@ -40,13 +46,13 @@ def validate_kernel(kernel: bytes):
             raise SystemExit(f"Rebuild m3b-kernel with M4 support (missing {marker.decode()})")
 
 
-def addon_files(path: Path) -> set[bytes]:
+def addon_files(addon) -> set[bytes]:
     # Walk the NGPUADD2 directory without inflating the renderer or Lavapipe.
-    size = path.stat().st_size
+    size = addon.stat().st_size if isinstance(addon, Path) else len(addon)
     if not 24 <= size <= 64 * 1024**2:
         raise SystemExit("M4 addon exceeds DarwinBoot bounds or lacks its header")
     names = set()
-    with path.open("rb") as stream:
+    with (addon.open("rb") if isinstance(addon, Path) else io.BytesIO(addon)) as stream:
         magic, count, _, total = struct.unpack("<8sIIQ", stream.read(24))
         if magic != b"NGPUADD2" or total != size:
             raise SystemExit("Invalid M4 addon header")
@@ -67,8 +73,34 @@ def addon_files(path: Path) -> set[bytes]:
     return names
 
 
+def validate_sidecars(addon: bytes, trust: bytes, *, activation=False) -> set[bytes]:
+    """Validate the exact bytes going into the image, including the trial-only job."""
+    files = addon_files(addon)
+    found = BOOTLOG_FILES.intersection(files)
+    if activation and found != BOOTLOG_FILES:
+        raise SystemExit("Rebuild m4-runtime for the activation RAM boot log")
+    if not activation and found:
+        raise SystemExit("The boot log helper requires the activation RAM trial")
+    # Every Q8B runtime has three Apple modules and the APFS helper.
+    # Metal adds a fifth module containing the six graphics hashes and,
+    # only in the diagnostic trial, the log collector's hash.
+    metal = b"GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd" in files
+    if activation and not metal:
+        raise SystemExit("The activation RAM trial requires the Metal runtime")
+    modules, expected = (5, 6 + int(activation)) if metal else (4, 1)
+    directory_size = 4 * (1 + modules)
+    if len(trust) < directory_size or struct.unpack_from("<I", trust)[0] != modules:
+        raise SystemExit("Rebuild m4-runtime or m3b-runtime with matching trust modules")
+    start = struct.unpack_from("<I", trust, 4 * modules)[0]
+    if (start < directory_size or start + 24 + 24 * expected != len(trust) or
+            struct.unpack_from("<I16xI", trust, start) != (2, expected)):
+        raise SystemExit("Q8B addon and trust module variants do not match")
+    return files
+
+
 def validate_runtime(stage: Path, original_path: Path):
-    files = addon_files(stage / "kernel.macho.gpuaddon")
+    trust = (stage / "kernel.macho.trustcache").read_bytes()
+    files = validate_sidecars((stage / "kernel.macho.gpuaddon").read_bytes(), trust)
     bundle = b"GPUBundles/XnuCpuMetal.bundle/Contents/"
     required = {
         b"bootshim/apfs_boot_util", b"Library/LaunchDaemons/org.unixnu.q8b.renderd.plist",
@@ -83,7 +115,6 @@ def validate_runtime(stage: Path, original_path: Path):
     # trust-append-module shifts the three IPSW offsets by two 32-bit entries
     # for the APFS helper and Metal modules. The IPSW bytes must match exactly.
     original = original_path.read_bytes()
-    trust = (stage / "kernel.macho.trustcache").read_bytes()
     if len(original) < 16 or len(trust) < 24:
         raise SystemExit("Missing M4 trust modules")
     count, *offsets = struct.unpack_from("<4I", original)

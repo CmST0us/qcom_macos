@@ -260,7 +260,8 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
         from m4_activation import report_activation, report_clock
         from m4_graphics import _slots
         try:
-            report_activation(blob, h, tag, text)
+            report_activation(blob, h, tag, text, bootlog=trial.get("bootlog_summary", False),
+                              timing=trial.get("bootlog_timing", False))
             report_clock(_slots(blob, h, tag), handoff_args, trial)
         except ValueError:
             print("[M4 mobileactivationd] 快照格式或标签异常，无法配对异常记录")

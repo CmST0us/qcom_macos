@@ -17,11 +17,15 @@ TAG = "m3b-12345678"
 MOUNT = "mount-complete volume FizzSeedUpdate26C5035r.arm64eSystemCryptex, requested by: init"
 REPORT = "[Q8B] activation-report pid=193 category=3"
 ENABLED = "[Q8B] activation-report enabled"
+# LC_UUID values read independently from each slice of the 26C5035r executable.
+ARM64E_UUID = "828906FF-D325-3BC9-9F28-0B3A8FD7AF5B"
+X86_64_UUID = "9D5DFFA2-6446-39B8-BF6A-532F032816A2"
+ARM64E_X1_UUID = "F0203149-DBE2-3DF6-AB1F-2D775A764774"
 PC = 0x100400000 + activation.TRAP_OFFSET
 FIRST = PC - activation.CALLER_DELTA
 
 
-def sample(pid=193, seq=0, pc=PC, first=FIRST, uuid=activation.IMAGE_UUID):
+def sample(pid=193, seq=0, pc=PC, first=FIRST, uuid=ARM64E_UUID):
     # Real printk messages may be concatenated, and xpcproxy can share the PID.
     messages = [f"flags=0x80000exec: pid {pid} mobileactivation",
                 f"exit: pid {pid} xpcproxy status 0"]
@@ -121,6 +125,15 @@ class ActivationTests(unittest.TestCase):
         trace = diagnose(messages.replace("f2000001", "f2000002"), slot.replace("f2000001", "f2000002"))
         self.assertEqual((trace.paired, trace.brk, trace.oic_site), (1, 0, 0))
 
+    def test_both_notifications_require_the_executed_arm64e_slice(self):
+        messages, slot = sample()
+        self.assertEqual(diagnose(messages, slot).oic_site, 1)
+        for other in (X86_64_UUID, ARM64E_X1_UUID):
+            for count in (1, 2):
+                with self.subTest(uuid=other, replacements=count):
+                    trace = diagnose(messages.replace(ARM64E_UUID, other, count), slot)
+                    self.assertEqual((trace.paired, trace.brk, trace.oic_site), (1, 1, 0))
+
     def test_native_report_must_match_one_confirmed_crash(self):
         messages, slot = sample()
         base = messages + "\n" + ENABLED + "\n"
@@ -152,6 +165,21 @@ class ActivationTests(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             activation.report_activation(window, header, TAG, messages)
         self.assertIn("双源配对=0", output.getvalue())
+
+    def test_real_capture_with_executable_uuid(self):
+        tag = "m3b-9d40675a"
+        path = ROOT / "out/hardware-captures" / tag / "logwin.bin"
+        if not path.is_file():
+            self.skipTest(f"Local capture {tag} unavailable")
+        reader = runpy.run_path(str(ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
+        window = path.read_bytes()
+        header = reader["header"](window)
+        self.assertEqual(header["tag"].split(b"\0")[0].decode(), tag)
+        messages = reader["messages"](window, header).decode(errors="replace")
+        self.assertEqual(messages.count("image-uuid=" + ARM64E_UUID), 28)
+        trace = activation.diagnose_activation(messages, graphics._slots(window, header, tag))
+        self.assertEqual(trace, activation.ActivationTrace(
+            starts=14, traps=14, paired=14, brk=14, oic_site=14, sep_unavailable=True, reports=2))
 
     def test_real_capture_and_legacy_window(self):
         for tag, exits, pairs in (("m3b-4bb9319e", 14, 14), ("m3b-d4c5ced0", 18, 0)):

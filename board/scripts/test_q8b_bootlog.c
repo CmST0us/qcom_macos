@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT
+// Synthetic records only. Exercise the same RAM summary checks as BootDiagExport.
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include "../package/Q8BBootLogValidate.h"
+
+#define BOOT "01234567-89AB-CDEF-0123-456789ABCDEF"
+
+int main(void) {
+    struct q8b_bootlog_summary summary = {
+        .version = Q8B_SUMMARY_VERSION,
+        .boot_uuid = "01234567-89ab-cdef-0123-456789abcdef",
+        .hardware_error = 2, .activation_error = 13, .factory_error = Q8BLogMaxErrno,
+    };
+    assert(q8b_bootlog_validate(&summary, BOOT));
+    assert(!q8b_bootlog_validate(&summary, NULL));
+    assert(!q8b_bootlog_validate(&summary, ""));
+    assert(!q8b_bootlog_validate(&summary, BOOT "0"));
+    assert(!q8b_bootlog_validate(&summary, "01234567-89AB-CDEF-0123-456789ABCDE0"));
+    struct q8b_bootlog_summary zero_uuid = {
+        .version = Q8B_SUMMARY_VERSION,
+        .boot_uuid = "00000000-0000-0000-0000-000000000000",
+    };
+    assert(!q8b_bootlog_validate(&zero_uuid, zero_uuid.boot_uuid));
+
+    summary.events = Q8B_SUMMARY_MAX_EVENTS;
+    summary.count = Q8B_SUMMARY_CAPACITY;
+    for (unsigned i = 0; i < summary.count; ++i)
+        summary.observations[i] = (struct q8b_log_observation){i + 2, i % 3 + 1, i % 3 ? Q8B_LOG_OIC : 0};
+    const unsigned last = summary.count - 1;
+    summary.observations[last].pid = Q8B_SUMMARY_PID_MAX;
+    assert(q8b_bootlog_validate(&summary, BOOT));
+
+    // A bad field anywhere rejects the entire record before the first print.
+#define REJECT(field, value) do { \
+        struct q8b_bootlog_summary bad = summary; \
+        bad.field = (value); \
+        assert(!q8b_bootlog_validate(&bad, BOOT)); \
+    } while (0)
+    REJECT(version, Q8B_SUMMARY_VERSION + 1);
+    REJECT(boot_uuid[0], 0);
+    REJECT(boot_uuid[36], 'x');
+    REJECT(reserved[0], 1);
+    REJECT(reserved[1], 1);
+    REJECT(reserved[2], 1);
+    REJECT(hardware_error, Q8BLogMaxErrno + 1);
+    REJECT(activation_error, UINT32_MAX);
+    REJECT(factory_error, Q8BLogMaxErrno + 1);
+    REJECT(status, Q8B_LOG_TIMEOUT + 1);
+    REJECT(events, Q8B_SUMMARY_MAX_EVENTS + 1);
+    REJECT(events, 0);
+    REJECT(events, summary.count - 1);
+    REJECT(count, 0);
+    REJECT(count, Q8B_SUMMARY_CAPACITY + 1);
+    REJECT(observations[last].pid, 0);
+    REJECT(observations[last].pid, 1);
+    REJECT(observations[last].pid, Q8B_SUMMARY_PID_MAX + 1);
+    REJECT(observations[last].pid, summary.observations[1].pid);
+    REJECT(observations[last].category, 0);
+    REJECT(observations[last].category, 4);
+    REJECT(observations[0].detail, Q8B_LOG_OIC);
+    REJECT(observations[0].detail, Q8B_LOG_REDACTED);
+    REJECT(observations[1].detail, 0);
+    REJECT(observations[2].detail, 64 | Q8B_LOG_OIC);
+    REJECT(observations[2].detail, Q8B_LOG_SEP_BEFORE | Q8B_LOG_OIC);
+    REJECT(observations[0].detail, Q8B_LOG_SEP_AFTER | Q8B_LOG_SEPARATE_SEP);
+    summary.observations[0].detail = Q8B_LOG_SEPARATE_SEP;
+    summary.observations[1].detail = Q8B_LOG_OIC_UCRT | Q8B_LOG_REDACTED | Q8B_LOG_SEPARATE_SEP;
+    summary.observations[1].detail |= Q8B_LOG_SEP_BEFORE | Q8B_LOG_SEP_AFTER;
+    assert(q8b_bootlog_validate(&summary, BOOT));
+#undef REJECT
+
+    for (unsigned status = Q8B_LOG_TOOL_ERROR; status <= Q8B_LOG_TIMEOUT; ++status) {
+        struct q8b_bootlog_summary failed = summary;
+        failed.status = status;
+        assert(q8b_bootlog_validate(&failed, BOOT));
+        assert(failed.status == status && !failed.events && !failed.count);
+        assert(failed.hardware_error == 2 && failed.activation_error == 13 &&
+               failed.factory_error == Q8BLogMaxErrno);
+        assert(q8b_bootlog_validate(&failed, BOOT));
+    }
+    puts("PASS: Q8B boot log session, field bounds, unique PIDs and error summaries");
+    return 0;
+}

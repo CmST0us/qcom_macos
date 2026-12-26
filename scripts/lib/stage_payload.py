@@ -72,6 +72,7 @@ def main() -> int:
     ap.add_argument("--trust-cache", type=Path, default=None, help="Pre-built trustcache bundle; omit to bundle IPSW trust caches")
     ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional scratch-data.img / data.dbr")
     ap.add_argument("--mount-runtime", type=Path, help="Q8B APFS helper and its matching trust bundle")
+    ap.add_argument("--trial-bootlog", action="store_true", help="Stage the one-shot RAM diagnostic job")
     ap.add_argument("--unixnu-out", type=Path, default=UNIXNU_DIR / "out")
     ap.add_argument("--unique-chip-id", default="00000001")
     ap.add_argument("--memory-mib", choices=(6144, 12256), type=int, help="Fixed Q8B memory span for M4")
@@ -90,6 +91,8 @@ def main() -> int:
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
 
     m4 = args.profile == "m4-init"
+    if args.trial_bootlog and (args.profile != "m3b-resume" or args.boot_mode != "oneshot"):
+        raise SystemExit("The boot log helper requires a one-shot M3b resume trial")
     persistent = args.profile.startswith("m3b-") or m4
     if m4 and args.boot_mode != "auto":
         raise SystemExit("The standalone M4 profile requires auto boot")
@@ -98,9 +101,10 @@ def main() -> int:
             raise SystemExit("Persistent Data requires a packed seed and the mount runtime's own trust cache")
         with args.data_ramdisk.open("rb") as stream:
             header = stream.read(24)
-        if header != struct.pack("<8sIIQ", b"DBRDISK1", 1, 4096, 10 * 1024**3):
-            raise SystemExit("Q8B M3b requires a 10 GiB DBRDISK1 seed with 4 KiB pages")
-        data_uuid = unixnu_runtime.seed_uuid(UNIXNU_DIR, args.data_ramdisk)
+            if header != struct.pack("<8sIIQ", b"DBRDISK1", 1, 4096, 10 * 1024**3):
+                raise SystemExit("Q8B M3b requires a 10 GiB DBRDISK1 seed with 4 KiB pages")
+            seed = header + stream.read()
+        data_uuid = unixnu_runtime.seed_uuid(UNIXNU_DIR, SimpleNamespace(read_bytes=lambda: seed))
         kernel = args.kernel.read_bytes()
         if data_uuid.encode() not in kernel:
             raise SystemExit("M3b kernel was built for a different Data volume")
@@ -115,7 +119,6 @@ def main() -> int:
             args.boot_args = args.boot_args.replace("vc-text=1", "vc-text=0")
             args.boot_args += " " + m4_standalone.GRAPHICS_ARGS
             m4_standalone.validate_boot_args(args.boot_args)
-        del kernel
     elif args.mount_runtime:
         raise SystemExit("The APFS runtime requires a persistent Data profile")
 
@@ -123,7 +126,12 @@ def main() -> int:
     (out_dir / "manifest.json").unlink(missing_ok=True)
     for stale in ("scratch-data.img", "kernel.macho.gpuaddon", "kernel.macho.trustcache.json"):
         (out_dir / stale).unlink(missing_ok=True)
-    shutil.copyfile(args.kernel, out_dir / "kernel.macho")
+    if persistent:
+        (out_dir / "kernel.macho").write_bytes(kernel)
+        (out_dir / "scratch-data.img").write_bytes(seed)
+        del kernel, seed
+    else:
+        shutil.copyfile(args.kernel, out_dir / "kernel.macho")
     shutil.copyfile(args.vroot, out_dir / "kernel.macho.vroot")
 
     trust_out = out_dir / "kernel.macho.trustcache"
@@ -137,6 +145,9 @@ def main() -> int:
         shutil.copyfile(args.trust_cache, trust_out)
         if m4:
             m4_standalone.validate_runtime(out_dir, runtime / "original.trustcache")
+        elif runtime:
+            m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(),
+                                             trust_out.read_bytes(), activation=args.trial_bootlog)
     else:
         ipsw_tcs = [
             IPSW_DIR / "141-22106-021.dmg.trustcache",
@@ -152,7 +163,7 @@ def main() -> int:
         )
 
     has_data = args.data_ramdisk is not None
-    if has_data:
+    if has_data and not persistent:
         if not args.data_ramdisk.is_file():
             raise SystemExit(f"missing data ramdisk: {args.data_ramdisk}")
         shutil.copyfile(args.data_ramdisk, out_dir / "scratch-data.img")

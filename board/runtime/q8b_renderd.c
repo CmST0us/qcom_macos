@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include "q8b_render_channel.h"
 #include "render_worker.inc"
@@ -35,7 +36,12 @@ static Xm2vDevice *open_renderer(void) {
     void *get_instance = dlsym(driver, "vk_icdGetInstanceProcAddr");
     uint32_t version = 7;
     if (!negotiate || negotiate(&version) || version < 7 || !get_instance) return NULL;
-    Xm2vDevice *device = xm2v_device_open_direct(Q8B_FRAMEWORKS "libvulkan.1.dylib", get_instance, NULL, NULL);
+    const char *cache = getenv("MESA_SHADER_CACHE_DIR");
+    Xm2vDevice *device = xm2v_device_open_direct(Q8B_FRAMEWORKS "libvulkan.1.dylib", get_instance, NULL, cache);
+    if (!device && cache) {
+        os_log_error(OS_LOG_DEFAULT, "Q8B renderer: retrying without the shared shader cache");
+        device = xm2v_device_open_direct(Q8B_FRAMEWORKS "libvulkan.1.dylib", get_instance, NULL, NULL);
+    }
     if (device) {
         os_log(OS_LOG_DEFAULT, "Q8B renderer: device ready pid=%d", getpid());
     } else {
@@ -53,6 +59,16 @@ static int supervise(void) {
         return 1;
     }
     os_log(OS_LOG_DEFAULT, "Q8B renderer: manager active uid=%d", getuid());
+    // Only the RAM trial job opts in. The manager creates one private directory
+    // for its workers. Mesa places its own database in a subdirectory.
+    char cache_env[] = "MESA_SHADER_CACHE_DIR=/private/var/tmp/q8b-render.XXXXXX";
+    const char *request = getenv("Q8B_TRIAL_CACHE");
+    bool cache = request && !strcmp(request, "1") && mkdtemp(cache_env + sizeof("MESA_SHADER_CACHE_DIR=") - 1);
+    char *env[] = {
+        "PATH=/usr/bin:/bin", "LP_NUM_THREADS=3", "MESA_SHADER_CACHE_MAX_SIZE=64M",
+        "XNU_CPU_METAL_CACHE_MAX_MB=32", cache ? "MESA_SHADER_CACHE_DISABLE=false" : "MESA_SHADER_CACHE_DISABLE=true",
+        cache ? cache_env : NULL, NULL
+    };
     unsigned active = 0;
     uint64_t pending;
     while (render_query(manager, 1, &pending)) {
@@ -65,7 +81,6 @@ static int supervise(void) {
         if (pending && active < 32) {
             pid_t child;
             char *argv[] = {Q8B_RENDERD, "--worker", NULL};
-            char *env[] = {"PATH=/usr/bin:/bin", "LP_NUM_THREADS=3", "MESA_SHADER_CACHE_DISABLE=true", NULL};
             int rc = posix_spawn(&child, argv[0], NULL, NULL, argv, env);
             if (rc) {
                 os_log_error(OS_LOG_DEFAULT, "Q8B renderer: posix_spawn failed %d", rc);

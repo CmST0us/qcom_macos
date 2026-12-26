@@ -32,12 +32,13 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_mtools(cmd: list[str]):
+def run_mtools(cmd: list[str], contents=None):
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
-    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    res = subprocess.run(cmd, env=env, capture_output=True, input=contents)
     if res.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} failed:\n{res.stdout}\n{res.stderr}")
-    return res.stdout
+        raise RuntimeError(f"{' '.join(cmd)} failed:\n{res.stdout.decode(errors='replace')}\n"
+                           f"{res.stderr.decode(errors='replace')}")
+    return res.stdout.decode(errors="replace")
 
 
 def main() -> int:
@@ -68,12 +69,19 @@ def main() -> int:
     if not darwin_boot.is_file():
         raise SystemExit(f"missing {darwin_boot}")
     required_stage = ["kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT"]
-    if (args.stage_dir / "kernel.macho.gpuaddon").is_file():
+    persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    if persistent or (args.stage_dir / "kernel.macho.gpuaddon").is_file():
         required_stage.append("kernel.macho.gpuaddon")
+    if persistent or (args.stage_dir / "scratch-data.img").is_file():
+        required_stage.append("scratch-data.img")
     for name in required_stage:
         if not (args.stage_dir / name).is_file():
             raise SystemExit(f"missing staged file: {args.stage_dir / name}")
-    persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    # Capture one immutable payload for manifest validation and FAT writes.
+    # In particular a second build may replace the shared stage as we run.
+    staged = {name: (args.stage_dir / name).read_bytes() for name in required_stage}
+    if "kernel.macho.gpuaddon" in staged:
+        m4_standalone.validate_sidecars(staged["kernel.macho.gpuaddon"], staged["kernel.macho.trustcache"])
     m4 = cfg["Q8B_BOOT_PROFILE"] == "m4-init"
     if m4 and (not persistent or boot_mode != "auto" or cfg["Q8B_FLASH_LAYOUT"] != "standalone"):
         raise SystemExit("M4 requires standalone auto boot with persistent Data")
@@ -82,10 +90,10 @@ def main() -> int:
         if manifest["profile"] != cfg["Q8B_BOOT_PROFILE"] or manifest["boot_mode"] != boot_mode:
             raise SystemExit(f"Restage {cfg['Q8B_BOOT_PROFILE']} for {boot_mode} boot")
         files = manifest["files"]
-        for name in set(required_stage) | {"kernel.macho.gpuaddon", "scratch-data.img"}:
-            if name not in files or sha256_file(args.stage_dir / name) != files[name]["sha256"]:
+        for name, contents in staged.items():
+            if name not in files or hashlib.sha256(contents).hexdigest() != files[name]["sha256"]:
                 raise SystemExit(f"Missing or inconsistent staged file {name}")
-        boot_args = (args.stage_dir / "BOOT_ARGS.TXT").read_text().removesuffix("\n")
+        boot_args = staged["BOOT_ARGS.TXT"].decode().removesuffix("\n")
         params = boot_args.split()
         if ("data-init-empty=1" not in params or "log-reserve=1024" not in params
                 or any(s.startswith("data-reset=") for s in params)):
@@ -123,20 +131,11 @@ def main() -> int:
             run_mtools(["mcopy", "-i", str(tmp_img), str(p), f"::/EFI/Q8B/{opt_efi}"])
 
     run_mtools(["mcopy", "-i", str(tmp_img), str(darwin_boot), "::/EFI/UniXNU/Drivers/DarwinBoot.efi"])
-    for name in required_stage:
-        run_mtools(["mcopy", "-i", str(tmp_img), str(args.stage_dir / name), f"::/EFI/Q8B/{name}"])
-
-    data_rd = args.stage_dir / "scratch-data.img"
-    if data_rd.is_file():
-        run_mtools(["mcopy", "-i", str(tmp_img), str(data_rd), "::/EFI/Q8B/scratch-data.img"])
+    for name, contents in staged.items():
+        run_mtools(["mcopy", "-i", str(tmp_img), "-", f"::/EFI/Q8B/{name}"], contents)
 
     flag_name = "AUTO_BOOT.FLAG" if boot_mode == "auto" else "BOOT_XNU.FLAG"
-    flag_tmp = args.out.parent / f".{flag_name}"
-    flag_tmp.write_text("1", encoding="utf-8")
-    try:
-        run_mtools(["mcopy", "-i", str(tmp_img), str(flag_tmp), f"::/EFI/Q8B/{flag_name}"])
-    finally:
-        flag_tmp.unlink(missing_ok=True)
+    run_mtools(["mcopy", "-i", str(tmp_img), "-", f"::/EFI/Q8B/{flag_name}"], b"1")
 
     # Verify FAT32 BPB bytes-per-sector == 512 (required by Q8B Qualcomm UEFI)
     with tmp_img.open("rb") as fh:
@@ -158,7 +157,7 @@ def main() -> int:
         "fat_bps": bps,
         "boot_mode": boot_mode,
         "flag_file": flag_name,
-        "has_data_ramdisk": data_rd.is_file(),
+        "has_data_ramdisk": "scratch-data.img" in staged,
         "usb_fastboot": args.usb_dir is not None,
         "sha256": sha256_file(args.out),
     }

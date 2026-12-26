@@ -17,13 +17,21 @@ Cases(trial) == {"OK"} \cup CommonFaults \cup (IF trial THEN RamFaults ELSE {"St
 \* The manifest, selected volume, q8b-ram switch and data-persist value
 \* vary independently. FALSE for ram means the switch is absent.
 VARIABLES trial, source, ram, persist, fault, span, phase, target, media, before, stats, accepted
-request == <<trial, source, ram, persist, fault, span>>
+\* The package writer checks one immutable snapshot of both sidecars.
+VARIABLES trace, components, extraHash
+ProbeFiles == {"Program", "Job"}
+RuntimeMatches ==
+    /\ (trace => trial)
+    /\ components = (IF trace THEN ProbeFiles ELSE {})
+    /\ extraHash = trace
+request == <<trial, source, ram, persist, fault, span, trace, components, extraHash>>
 vars == <<request, phase, target, media, before, stats, accepted>>
 ResidentLimit == (IF span >= 11 * 1024 THEN 3 ELSE 2) * 1024 * 256
 SpanCases == IF span = 12256 THEN {"SmallBoard", "LostExclusion", "OversizedCompressor"} ELSE {}
 
 Init ==
     /\ trial \in BOOLEAN /\ source \in Sources /\ ram \in BOOLEAN /\ persist \in 0..2
+    /\ trace \in BOOLEAN /\ components \in SUBSET ProbeFiles /\ extraHash \in BOOLEAN
     /\ span \in (IF trial THEN {6144, 12256} ELSE {6144})
     /\ fault \in (Cases(trial) \cup SpanCases)
     /\ phase = "Inspect" /\ target = "None" /\ media = Initial
@@ -33,7 +41,7 @@ LogicalPages == IF fault = "WrongSize" THEN Pages - 1 ELSE Pages
 StoreSeed == IF fault = "WrongStore" THEN "SeedB" ELSE "SeedA"
 ModeOK == IF trial THEN ram /\ persist = 0 ELSE ~ram /\ persist = 2 /\ source = "Original"
 CanPublish ==
-    /\ ModeOK /\ LogicalPages = Pages /\ fault # "WrongUUID"
+    /\ ModeOK /\ RuntimeMatches /\ LogicalPages = Pages /\ fault # "WrongUUID"
     \* The persistent header always identifies the original seed, even if
     \* the kernel and packed RAM volume use a different matched UUID.
     /\ StoreSeed = media.Original
@@ -111,6 +119,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(phase # "Done" /\ Next)
 
 TypeOK ==
     /\ trial \in BOOLEAN /\ source \in Sources /\ ram \in BOOLEAN /\ persist \in 0..2
+    /\ trace \in BOOLEAN /\ components \in SUBSET ProbeFiles /\ extraHash \in BOOLEAN
     /\ span \in {6144, 12256} /\ fault \in (Cases(trial) \cup SpanCases)
     /\ phase \in {"Inspect", "Open", "Run", "Verify", "Done"}
     /\ target \in {"None", "RAM", "UFS"} /\ accepted \in BOOLEAN
@@ -129,6 +138,12 @@ Exclusive ==
     /\ (phase \in {"Run", "Verify"} => target # "None")
     /\ (fault \in {"StoreRefused", "MissingMode", "ModeChanged", "SwapOnRam", "NoPageTable"} => target = "None")
 
+RuntimeIsolation ==
+    /\ (target = "UFS" => components = {} /\ ~trace /\ ~extraHash)
+    /\ (phase = "Open" \/ target # "None" =>
+          \/ (~trace /\ ~extraHash /\ components = {})
+          \/ (trace /\ extraHash /\ components = {"Program", "Job"} /\ trial /\ ram /\ persist = 0))
+
 Isolation ==
     /\ media.Original = Initial.Original /\ media.Configured = Initial.Configured
     /\ (trial \/ ram \/ source = "Configured" => media.UFS = Initial.UFS /\ stats.commits = 0)
@@ -140,7 +155,7 @@ WriteEvidence ==
     /\ (phase = "Run" /\ fault \in {"GrowFailure", "DecodeFailure"} /\ stats.wr = 2 =>
           media.RAM = "Written" /\ stats.resident = 2 /\ stats.fail = 1)
     /\ (phase = "Verify" => stats.wr = WriteCount)
-    /\ (phase = "Done" /\ trial /\ ram /\ persist = 0 =>
+    /\ (phase = "Done" /\ RuntimeMatches /\ trial /\ ram /\ persist = 0 =>
           CASE fault = "NoWrite" -> target = "RAM" /\ stats.wr = 0
             [] fault = "ZeroCopy" -> stats.wr = 2 /\ stats.fail = 2
             [] fault \in {"ShortWrite", "ShortThenFull", "PageLimit"} -> stats.wr = 2 /\ stats.fail = 1
@@ -151,7 +166,7 @@ Acceptance ==
     /\ (accepted /\ trial => target = "RAM" /\ stats.resident > 0 /\ before = After)
     /\ (accepted /\ ~trial => target = "UFS" /\ stats.commits > 0)
     /\ (phase = "Done" => accepted =
-          (fault = "OK" /\ ((trial /\ ram /\ persist = 0) \/
+          (RuntimeMatches /\ fault = "OK" /\ ((trial /\ ram /\ persist = 0) \/
                            (~trial /\ ~ram /\ persist = 2 /\ source = "Original"))))
 
 Resolves == <>(phase = "Done")

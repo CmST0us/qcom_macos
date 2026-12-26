@@ -1,8 +1,18 @@
 .PHONY: flash-edl flash-fastboot flash-adb-dev boot-once harvest
 
-.PHONY: m4-console
+.PHONY: m4-console m4-slirp
+M4_NET ?= 0
+m4-slirp:
+	@pkg-config --atleast-version=4.9 slirp || { echo "需要 libslirp 4.9 或更高版本和 pkg-config" >&2; exit 1; }
+	@mkdir -p build/m4
+	@$(CC) -std=c11 -O2 -Wall -Wextra -Werror ./scripts/40-deploy/q8b-slirp.c \
+		-o build/m4/q8b-slirp $$(pkg-config --cflags --libs slirp)
+
+ifeq ($(M4_NET),1)
+m4-console: m4-slirp
+endif
 m4-console:
-	@"$(Q8B_PYTHON)" -u ./scripts/40-deploy/m4-console.py
+	@"$(Q8B_PYTHON)" -u ./scripts/40-deploy/m4-console.py $(if $(filter 1,$(M4_NET)),--network,)
 
 .PHONY: m3b-backup m3b-check m3b-arm m3b-capture m3b-run
 m3b-backup m3b-check m3b-arm m3b-capture m3b-run:
