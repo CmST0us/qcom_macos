@@ -2,7 +2,7 @@
 
 Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的 **Buildroot / Yocto 风格容器化构建脚手架与独立刷机包工程**。
 
-构建产出为**零 Ubuntu/Linux 依赖的完整 LUN 0 刷机包**（`gpt_main0.bin`、`gpt_backup0.bin`、512 MiB FAT32 `esp.img`、`userdata-root.img`、`rawprogram0.xml`、`patch0.xml`、`flash-edl.sh`、`flash-fastboot.sh`、`build-info.json`、`SHA256SUMS`），支持通过 Qualcomm EDL（`edl-ng` / `qdl`）或 `fastboot` 一键刷入 Q8B 复现。
+构建产出为**独立启动的完整 LUN 0 刷机包**（`gpt_main0.bin`、`gpt_backup0.bin`、512 MiB FAT32 `esp.img`、`userdata-root.img`、`rawprogram0.xml`、`patch0.xml`、`flash-edl.sh`、`flash-fastboot.sh`、`build-info.json`、`LICENSE.lz4`、`SHA256SUMS`）。通过 Qualcomm EDL（`edl-ng` / `qdl`）或支持整分区写入的 Fastboot 刷入 Q8B。可选的 USB 救援版自带 Linux EFI stub 和 initramfs，无需板载 Ubuntu。
 
 ## 快速开始（Buildroot / Yocto 工作流）
 
@@ -15,6 +15,7 @@ q8b_configs
 q8b_lunch q8b_macos27_edl_standalone_defconfig
 
 # 3. 构建 Docker 镜像（sdk-lite 轻量快速；full-xnu 含开源 Linux XNU 交叉编译器）
+make fetch
 q8b_docker_build sdk-lite
 
 # 4. 在容器内一键生成独立 EDL / Fastboot 刷机包
@@ -38,6 +39,7 @@ q8b_flash fastboot --yes
 首次构建使用 ARM64 Linux 的 `sdk-lite` 容器。将 `ADB_SERIAL` 设为 `adb devices` 所列的 Q8B 序列号。已有 [固定版本](./scripts/10-firmware/usb-fastboot.py) 的 `./dl/q8b-usb/usb.efi` 与 `usb.dtb` 时可跳过导入。
 
 ```sh
+make fetch
 make usb-inputs ADB_SERIAL="$ADB_SERIAL"
 make Q8B_BACKEND=docker build-uefi usb-fastboot
 make usb-arm ADB_SERIAL="$ADB_SERIAL" FLASH_ARGS=--dry-run
@@ -60,6 +62,26 @@ USB 模式提供 [ESP 文件目标](./firmware/fastboot/fb_proto.c)，例如 `fa
 
 将 USB 环境纳入独立发布包可执行 `make Q8B_BACKEND=docker Q8B_USB_FASTBOOT=1 release`，输出目录带 `-usb` 后缀。默认使用工程内的相对软链引用 `userdata-root.img`，携带到别处时加 `Q8B_COPY_USERDATA=1`。独立布局启动时按 F、设置 `ENTER_FASTBOOT.FLAG` 或达到失败计数阈值，会优先尝试 USB，加载失败时回退到 TCP4。
 
+### 从 USB 临时启动 XNU
+
+进入 USB Fastboot 后，在主机运行下列命令。双系统的 `oem status` 应显示 `boot=BootNext-000A`，独立布局显示 `boot=standalone`。
+
+```sh
+fastboot -s Q8B-MACOS-01 oem status
+fastboot -s Q8B-MACOS-01 boot ./build/stage/smp/kernel.macho
+```
+
+标准客户端自动封装 Android boot 镜像。[解析器](./firmware/fastboot/boot_image.c) 接受裸 ARM64 XNU 和 Android boot v0 至 v4 的单内核镜像。DarwinBoot 的内核上限为 256 MiB。设备使用 ESP 内已有的 `BOOT_ARGS.TXT`、ADT、TrustCache、VerifiedRoot 策略和可选的 `scratch-data.img`。请选用与这些文件匹配的内核。
+
+USB 服务会临时写入 ESP 并冷重启一次。它将内核压成一个 LZ4 块，在 `EFI/Q8B` 写入 `FBBOOT.TMP`、同步并回读比对。需预留压缩长度加 20 字节头和 64 KiB 余量。双系统此时校验引导项并独占设置、回读 `BootNext=000A`。独立布局通过常驻 `AUTO_BOOT.FLAG` 返回启动器。发布为 `FBBOOT.LZ4` 后服务应答 `OKAY`。若此时主机断线，已发布的请求仍会执行。
+
+Q8BStart 读取请求，删除并复查文件消失后验证解压长度、CRC32 和 Mach-O。DarwinBoot 通过[临时内存卷](./firmware/loader/kernel_volume.c)读取下载副本，常驻的 `kernel.macho` 保留。可按请求 ID 和 CRC32 对照 `USB_FB.LOG` 和 `XNU_PREBOOT.LOG`。XNU 是否执行以新一轮早期日志为准。独立布局下若临时内核校验失败或 DarwinBoot 在交权前返回，启动器会尝试常驻内核并沿用启动失败计数。
+
+- `make Q8B_BACKEND=docker qemu-usb-boot` 使用已暂存的内核、配套文件和 DarwinBoot，检查双系统和独立布局的发布流程，在仅含临时内核的 QEMU 测试盘上验证交接，再用损坏的 CRC32 验证常驻内核回退。
+- `make usb-boot-smoke ADB_SERIAL="$ADB_SERIAL"` 从已枚举的双系统 USB Fastboot 启动项目测试内核。它在副本里等长替换 Q8B 首条日志，等待该板自动回 Ubuntu，通过 ADB 只读采集 ESP 和 LBA 16 至 255，核对请求 ID、内核 CRC32、DarwinBoot 读取和 XNU 标记。适用于当前运行到 Data 卷挂载错误后自动重启的 SMP 版本，日志存放于 `./out/hardware-captures/usb-boot-<标记>/`。
+
+UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu-fastboot` 时，若已暂存 `kernel.macho`、配套文件及 `DarwinBoot.efi`，会在原有的分区和文件测试后，通过 TCP 发送内核并检查交权记录。详见[真机和 QEMU 验收记录](./docs/milestones.md)。
+
 ## 目录与分层
 
 | 路径 | 职责 | Git 跟踪 |
@@ -68,11 +90,11 @@ USB 模式提供 [ESP 文件目标](./firmware/fastboot/fb_proto.c)，例如 `fa
 | `./configs/*_defconfig` | 声明式目标配置（独立 EDL / 单核 / M3b / 双系统开发） | 是 |
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
 | `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |
-| `./firmware/` | 零依赖 freestanding AArch64 UEFI 探针与支持 `AUTO_BOOT.FLAG` 的 `Q8BStart.efi` | 是 |
-| `./specs/tla/` | [5 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot 协议和 USB 生命周期 | 是 |
+| `./firmware/` | AArch64 UEFI 探针、Q8BStart、Fastboot 和临时内核交接 | 是 |
+| `./specs/tla/` | [6 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot 协议、USB 生命周期和临时启动 | 是 |
 | `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `q8b.sh` | 是 |
 | `./docs/` | [硬件清单](./docs/hardware-inventory.md)、[架构说明](./docs/architecture.md)、[里程碑](./docs/milestones.md) | 是 |
-| `./third_party/pins.json` | 锁定 `UniXNU` 与 `UniXNU-sheng` 精确 commit | 是 |
+| `./third_party/pins.json` | 锁定 `UniXNU`、`UniXNU-sheng` 和 LZ4 精确 commit | 是 |
 | `./dl/` · `./build/` · `./out/` · `./backups/` | 外部输入缓存、构建中间产物、发布包与原始备份 | 忽略 |
 
 ## 容器边界说明

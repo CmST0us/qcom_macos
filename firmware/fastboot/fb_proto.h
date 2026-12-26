@@ -28,6 +28,8 @@ typedef struct {
     int (*erase_target)(void *user, const char *target, char *err, size_t err_cap);
     int (*oem_cmd)(void *user, const char *args, fb_info_fn info, void *info_ctx,
                    char *err, size_t err_cap);
+    int (*prepare_boot)(void *user, const uint8_t *data, size_t size,
+                        fb_info_fn info, void *info_ctx, char *err, size_t err_cap);
     int userspace;
 } fb_ops_t;
 

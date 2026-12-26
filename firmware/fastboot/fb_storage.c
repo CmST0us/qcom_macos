@@ -1,4 +1,5 @@
 #include "fb_storage.h"
+#include "../loader/kernel_volume.h"
 
 static const UINT8 kEfiPartGuidLe[16] = {
     0xc3, 0x1c, 0xa2, 0xb8, 0x53, 0xff, 0xf4, 0x4a,
@@ -694,18 +695,9 @@ int fb_storage_oem_cmd(void *user, const char *args, fb_info_fn info, void *info
     return -1;
 }
 
-EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, const uint8_t *kernel_buf, size_t kernel_sz,
-                                  int is_ram_boot) {
+EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, EFI_HANDLE volume) {
     if (!stor->root && stor->sfs) (void)stor->sfs->OpenVolume(stor->sfs, &stor->root);
-    if (!stor->root) return EFI_NOT_FOUND;
-
-    const CHAR16 *kpath = u"\\EFI\\Q8B\\kernel.macho";
-    if (is_ram_boot && kernel_buf && kernel_sz > 0) {
-        EFI_STATUS wst = write_esp_file(stor->root, u"\\EFI\\Q8B\\kernel.boot.macho",
-                                        kernel_buf, kernel_sz);
-        if (EFI_ERROR(wst)) return wst;
-        kpath = u"\\EFI\\Q8B\\kernel.boot.macho";
-    }
+    if (!stor->root || !volume) return EFI_NOT_FOUND;
 
     (void)delete_esp_file(stor->root, u"\\EFI\\Q8B\\ENTER_FASTBOOT.FLAG");
     (void)delete_esp_file(stor->root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT");
@@ -770,8 +762,8 @@ EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, const uint8_t *kernel_buf,
     UNIXNU_LOADER_BOOT_REQUEST req;
     UINT8 *rp = (UINT8 *)&req;
     for (UINTN i = 0; i < sizeof(req); i++) rp[i] = 0;
-    req.Volume = stor->esp_handle;
-    req.KernelPath = kpath;
+    req.Volume = volume;
+    req.KernelPath = Q8B_KERNEL_PATH;
     req.BootArgs = boot_args;
     req.Ramdisk = rd_buf;
     req.RamdiskSize = rd_sz;

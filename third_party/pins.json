@@ -3,6 +3,13 @@
   "description": "Pinned upstream source repositories for reproducible builds.",
   "repositories": [
     {
+      "name": "lz4",
+      "path": "third_party/lz4",
+      "url": "https://github.com/lz4/lz4.git",
+      "commit": "ebb370ca83af193212df4dcbadcc5d87bc0de2f0",
+      "submodules": false
+    },
+    {
       "name": "UniXNU",
       "path": "third_party/UniXNU",
       "url": "https://github.com/UniXNU/UniXNU.git",

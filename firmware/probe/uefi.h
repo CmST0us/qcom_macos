@@ -26,6 +26,7 @@ typedef UINT64   EFI_VIRTUAL_ADDRESS;
 #define EFI_BUFFER_TOO_SMALL     (EFI_ERROR_BIT | 5ULL)
 #define EFI_NOT_READY            (EFI_ERROR_BIT | 6ULL)
 #define EFI_DEVICE_ERROR         (EFI_ERROR_BIT | 7ULL)
+#define EFI_OUT_OF_RESOURCES     (EFI_ERROR_BIT | 9ULL)
 #define EFI_NOT_FOUND            (EFI_ERROR_BIT | 14ULL)
 #define EFI_TIMEOUT              (EFI_ERROR_BIT | 18ULL)
 #define EFI_CONNECTION_FIN       (EFI_ERROR_BIT | 104ULL)
@@ -156,9 +157,9 @@ typedef struct {
     void *SignalEvent;
     EFI_STATUS (*CloseEvent)(EFI_EVENT Event);
     EFI_STATUS (*CheckEvent)(EFI_EVENT Event);
-    void *InstallProtocolInterface;
+    EFI_STATUS (*InstallProtocolInterface)(EFI_HANDLE *Handle, EFI_GUID *Protocol, UINT32 InterfaceType, void *Interface);
     void *ReinstallProtocolInterface;
-    void *UninstallProtocolInterface;
+    EFI_STATUS (*UninstallProtocolInterface)(EFI_HANDLE Handle, EFI_GUID *Protocol, void *Interface);
     EFI_STATUS (*HandleProtocol)(EFI_HANDLE Handle, EFI_GUID *Protocol, void **Interface);
     void *Reserved;
     void *RegisterProtocolNotify;
@@ -183,7 +184,7 @@ typedef struct {
     EFI_STATUS (*LocateProtocol)(EFI_GUID *Protocol, void *Registration, void **Interface);
     void *InstallMultipleProtocolInterfaces;
     void *UninstallMultipleProtocolInterfaces;
-    void *CalculateCrc32;
+    EFI_STATUS (*CalculateCrc32)(const void *Data, UINTN DataSize, UINT32 *Crc32);
     void (*CopyMem)(void *Destination, const void *Source, UINTN Length);
     void (*SetMem)(void *Buffer, UINTN Size, UINT8 Value);
     void *CreateEventEx;

@@ -169,6 +169,7 @@ static int oem(void *user, const char *args, fb_info_fn info, void *ctx,
     }
     info(ctx, "transport=usb udc=" USB_UDC " root=initramfs");
     info(ctx, usb->esp_ready ? "esp=ok" : "esp=unavailable");
+    if (usb->esp_ready) info(ctx, boot_route());
     const fb_ctx_t *fb = usb->protocol;
     if (fb->dl_ready) {
         char status[64];
@@ -210,6 +211,7 @@ static int session(int control, int out, struct transport *usb) {
         .alloc_download = allocate,
         .free_download = release,
         .flash_target = usb->esp_ready ? flash_esp : NULL,
+        .prepare_boot = usb->esp_ready ? prepare_boot : NULL,
         .oem_cmd = oem,
         .userspace = 1,
     };

@@ -23,6 +23,9 @@ require_cmd python3
 
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
 QEMU_DIR="$BUILD_DIR/qemu/$PROFILE"
+case "$BOOT_MODE" in
+  usb-boot|usb-bad-crc) QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
+esac
 rm -rf "$QEMU_DIR"
 mkdir -p "$QEMU_DIR"
 
@@ -56,16 +59,49 @@ else
   MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Drivers ::/EFI/Q8B
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/DarwinBoot.efi
-  for f in kernel.macho kernel.macho.adt kernel.macho.trustcache kernel.macho.vroot BOOT_ARGS.TXT; do
+  for f in kernel.macho.adt kernel.macho.trustcache kernel.macho.vroot BOOT_ARGS.TXT; do
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/$f" "::/EFI/Q8B/$f"
   done
   if [ -f "$STAGE_DIR/scratch-data.img" ]; then
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/scratch-data.img" ::/EFI/Q8B/scratch-data.img
   fi
   FLAG_NAME="BOOT_XNU.FLAG"
-  [ "$BOOT_MODE" = "auto" ] && FLAG_NAME="AUTO_BOOT.FLAG"
+  if [ "$BOOT_MODE" = usb-boot ]; then
+    # Exercise the Linux publisher against test files. The simulated ESP has
+    # no resident kernel, so a successful DarwinBoot handoff requires RAM I/O.
+    [ "$(uname -s)" = Linux ] || die "请在 Linux 或 Q8B_BACKEND=docker 下运行 qemu-usb-boot"
+    FB="$FIRMWARE_DIR/fastboot"
+    LZ4="$THIRD_PARTY_DIR/lz4/lib"
+    cc -O2 -Wall -Wextra -Werror -DQ8B_BOOT_FIXTURE -I"$LZ4" \
+      "$FB/test_usb_boot.c" "$FB/usb/boot.c" "$FB/boot_image.c" "$LZ4/lz4.c" \
+      -lz -o "$QEMU_DIR/test_usb_boot"
+    (cd "$QEMU_DIR" && ./test_usb_boot "$STAGE_DIR/kernel.macho")
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/esp/EFI/Q8B/FBBOOT.LZ4" ::/EFI/Q8B/
+    FLAG_NAME="AUTO_BOOT.FLAG"
+  else
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/kernel.macho" ::/EFI/Q8B/
+    if [ "$BOOT_MODE" = "auto" ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
+      FLAG_NAME="AUTO_BOOT.FLAG"
+    fi
+  fi
   printf '1' > "$QEMU_DIR/$FLAG_NAME"
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/$FLAG_NAME" "::/EFI/Q8B/$FLAG_NAME"
+fi
+
+if [ "$BOOT_MODE" = usb-bad-crc ]; then
+  # Reuse the Linux-generated request but spoil its CRC. Only the installed
+  # kernel is allowed to reach DarwinBoot on this pass.
+  python3 - "$BUILD_DIR/qemu/$PROFILE-usb-boot/esp/EFI/Q8B/FBBOOT.LZ4" "$QEMU_DIR/FBBOOT.LZ4" <<'PY'
+from pathlib import Path
+import sys
+
+payload = bytearray(Path(sys.argv[1]).read_bytes())
+if payload[:4] != b"QFB1":
+    raise SystemExit("Missing QFB1 test payload")
+payload[12] ^= 1
+Path(sys.argv[2]).write_bytes(payload)
+PY
+  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/FBBOOT.LZ4" ::/EFI/Q8B/
 fi
 
 # Wrap ESP image in a valid 512B-sector GPT disk for QEMU virtio-blk
@@ -132,6 +168,7 @@ cmd = [
     "-M", "virt",
     "-cpu", "max,pauth-impdef=on",
     "-m", "8192",
+    "-nic", "none",
     "-nographic",
     "-monitor", "none",
     "-drive", f"if=pflash,format=raw,readonly=on,file={edk2}",
@@ -166,11 +203,26 @@ print("[qemu] PASS: DarwinBoot validated inputs and handed off to XNU")
 PY
 
 rm -f "$PREBOOT_LOG" "$QEMU_DIR/esp-after.img"
-dd if="$DISK_IMG" of="$QEMU_DIR/esp-after.img" bs=512 skip=2048 count=$((ESP_MIB * 2048)) status=none
+dd if="$DISK_IMG" of="$QEMU_DIR/esp-after.img" bs=1048576 skip=1 count="$ESP_MIB" status=none
 MTOOLS_SKIP_CHECK=1 mcopy -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/XNU_PREBOOT.LOG "$PREBOOT_LOG"
 cat "$PREBOOT_LOG"
 
-if [ "$BOOT_MODE" = "auto" ]; then
+if [ "$BOOT_MODE" = usb-boot ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
+  MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/AUTO_BOOT.FLAG >/dev/null
+  if MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/FBBOOT.LZ4 >/dev/null 2>&1; then
+    die "临时启动请求未消费"
+  fi
+  if [ "$BOOT_MODE" = usb-boot ]; then
+    grep -q "BootMode: USB_FASTBOOT_BOOT" "$PREBOOT_LOG" || die "未使用 USB 启动请求"
+    grep -q "DarwinBoot read entire USB kernel from memory" "$PREBOOT_LOG" || die "缺少内存读取记录"
+    log "PASS: USB kernel consumed once, AUTO_BOOT.FLAG preserved"
+  else
+    grep -q "Rejected corrupt or invalid USB kernel" "$PREBOOT_LOG" || die "未检测到损坏的临时内核"
+    grep -q "BootMode: STANDALONE_AUTO" "$PREBOOT_LOG" || die "未恢复默认引导"
+    if grep -q "Install USB kernel volume" "$PREBOOT_LOG"; then die "损坏载荷进入内存卷"; fi
+    log "PASS: bad CRC rejected, installed kernel handed off"
+  fi
+elif [ "$BOOT_MODE" = "auto" ]; then
   grep -q "BootMode: STANDALONE_AUTO" "$PREBOOT_LOG" || die "XNU_PREBOOT.LOG 未记录 BootMode: STANDALONE_AUTO"
   MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/ | grep -qi "AUTO_BOOT" || die "AUTO_BOOT.FLAG 被意外删除！"
   log "PASS: STANDALONE_AUTO verified and AUTO_BOOT.FLAG preserved"

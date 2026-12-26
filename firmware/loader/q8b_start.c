@@ -1,4 +1,8 @@
 #include "../fastboot/fb_uefi_ext.h"
+#include "../fastboot/boot_image.h"
+#include "../fastboot/boot_payload.h"
+#include "kernel_volume.h"
+#include "lz4.h"
 
 void *memcpy(void *dst, const void *src, size_t n) {
     UINT8 *d = (UINT8 *)dst;
@@ -10,6 +14,18 @@ void *memcpy(void *dst, const void *src, size_t n) {
 void *memset(void *dst, int c, size_t n) {
     UINT8 *d = (UINT8 *)dst;
     while (n--) *d++ = (UINT8)c;
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    UINT8 *d = dst;
+    const UINT8 *s = src;
+    if ((uintptr_t)d <= (uintptr_t)s || (uintptr_t)d - (uintptr_t)s >= n)
+        return memcpy(dst, src, n);
+    while (n) {
+        n--;
+        d[n] = s[n];
+    }
     return dst;
 }
 
@@ -182,7 +198,7 @@ static void launch_usb_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE parent, EFI_HAN
                                 EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs, EFI_FILE_PROTOCOL **root,
                                 LOGBUF *lb) {
     static CHAR16 options[] =
-        u"acpi=off clk_ignore_unused efi=noruntime earlycon console=ttyMSM0,115200 panic=10 "
+        u"acpi=off clk_ignore_unused reboot=cold earlycon console=ttyMSM0,115200 panic=10 "
         u"rdinit=/init dtb=\\EFI\\Q8B\\usb.dtb initrd=\\EFI\\Q8B\\usb.cpio.gz";
     EFI_BOOT_SERVICES *bs = st->BootServices;
     EFI_DEVICE_PATH_PROTOCOL *path = NULL;
@@ -295,27 +311,45 @@ static EFI_STATUS launch_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE ImageHandle,
     }
     return fst;
 }
+
+static void enter_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE parent, EFI_HANDLE device,
+                           EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs, EFI_FILE_PROTOCOL **root,
+                           LOGBUF *lb, const char *reason, int prefer_usb) {
+    if (prefer_usb) {
+        lb_str(lb, "USB Fastboot: "); lb_str(lb, reason); lb_str(lb, "\r\n");
+        launch_usb_fastboot(st, parent, device, sfs, root, lb);
+    }
+    (void)launch_fastboot(st, parent, root, lb, reason);
+    if (*root) (*root)->Close(*root);
+}
+
 static void con_puts(EFI_SYSTEM_TABLE *st, const CHAR16 *s) {
     if (st && st->ConOut && st->ConOut->OutputString)
         st->ConOut->OutputString(st->ConOut, (CHAR16 *)s);
 }
 
-static EFI_STATUS read_file_all(EFI_BOOT_SERVICES *BS, EFI_FILE_PROTOCOL *root,
-                                const CHAR16 *path, void **out_buf, UINTN *out_sz) {
+static EFI_STATUS read_file_limit(EFI_BOOT_SERVICES *BS, EFI_FILE_PROTOCOL *root,
+                                  const CHAR16 *path, void **out_buf, UINTN *out_sz, UINTN limit) {
     EFI_FILE_PROTOCOL *f = NULL;
     EFI_STATUS st = root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ, 0);
     if (EFI_ERROR(st)) return st;
+    if (!f) return EFI_DEVICE_ERROR;
 
-    UINT8 info_buf[256];
+    union { EFI_FILE_INFO info; UINT8 bytes[256]; } info_buf;
     UINTN info_sz = sizeof(info_buf);
     EFI_GUID fi_guid = gEfiFileInfoGuid;
-    st = f->GetInfo(f, &fi_guid, &info_sz, info_buf);
+    st = f->GetInfo(f, &fi_guid, &info_sz, &info_buf);
     if (EFI_ERROR(st)) { f->Close(f); return st; }
 
-    UINT64 fsz = ((EFI_FILE_INFO *)info_buf)->FileSize;
+    if (info_sz < offsetof(EFI_FILE_INFO, FileName) || (info_buf.info.Attribute & EFI_FILE_DIRECTORY) ||
+        !info_buf.info.FileSize || info_buf.info.FileSize > limit) {
+        f->Close(f);
+        return EFI_UNSUPPORTED;
+    }
+    UINT64 fsz = info_buf.info.FileSize;
     void *buf = NULL;
     st = BS->AllocatePool(EfiLoaderData, (UINTN)fsz, &buf);
-    if (EFI_ERROR(st) || !buf) { f->Close(f); return st; }
+    if (EFI_ERROR(st) || !buf) { f->Close(f); return EFI_ERROR(st) ? st : EFI_OUT_OF_RESOURCES; }
 
     UINTN rsz = (UINTN)fsz;
     st = f->Read(f, &rsz, buf);
@@ -329,6 +363,85 @@ static EFI_STATUS read_file_all(EFI_BOOT_SERVICES *BS, EFI_FILE_PROTOCOL *root,
     return EFI_SUCCESS;
 }
 
+static EFI_STATUS read_file_all(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
+                                const CHAR16 *path, void **data, UINTN *size) {
+    return read_file_limit(bs, root, path, data, size, UINT64_MAX);
+}
+
+static const CHAR16 preboot_log[] = u"\\EFI\\Q8B\\XNU_PREBOOT.LOG";
+
+static void record_kernel_read(EFI_FILE_PROTOCOL *root, void *log) {
+    LOGBUF *lb = log;
+    lb_str(lb, "DarwinBoot read entire USB kernel from memory\r\n");
+    write_named_log(root, preboot_log, lb);
+}
+
+static EFI_STATUS unpack_kernel(struct kernel_volume *volume, const struct fb_payload *p,
+                                UINTN size, LOGBUF *lb) {
+    if (!fb_payload_valid(p, size)) return EFI_INVALID_PARAMETER;
+    lb_str(lb, "USB boot id="); lb_hex(lb, p->request_id, 8);
+    lb_str(lb, " kernel="); lb_dec(lb, p->kernel_size);
+    lb_str(lb, " lz4="); lb_dec(lb, p->packed_size); lb_str(lb, "\r\n");
+
+    void *data = NULL;
+    EFI_BOOT_SERVICES *bs = volume->bs;
+    EFI_STATUS st = bs->AllocatePool(EfiLoaderData, p->kernel_size, &data);
+    if (EFI_ERROR(st) || !data) return EFI_OUT_OF_RESOURCES;
+    int decoded = LZ4_decompress_safe((const char *)p->packed, data, p->packed_size, p->kernel_size);
+    UINT32 crc = 0;
+    const UINT8 *kernel = NULL;
+    size_t length = 0;
+    if (decoded != (int)p->kernel_size || !bs->CalculateCrc32 ||
+        bs->CalculateCrc32(data, p->kernel_size, &crc) != EFI_SUCCESS || crc != p->kernel_crc32 ||
+        fb_boot_image(data, p->kernel_size, &kernel, &length, NULL, 0) ||
+        kernel != data || length != p->kernel_size) {
+        bs->FreePool(data);
+        lb_str(lb, "Rejected corrupt or invalid USB kernel\r\n");
+        return EFI_DEVICE_ERROR;
+    }
+    lb_str(lb, "Verified USB Mach-O crc32="); lb_hex(lb, crc, 8); lb_str(lb, "\r\n");
+    volume->data = data;
+    volume->length = length;
+    volume->on_read = record_kernel_read;
+    volume->log = lb;
+    return EFI_SUCCESS;
+}
+
+static enum usb_request consume_boot_request(EFI_FILE_PROTOCOL *root, struct kernel_volume *volume,
+                                             LOGBUF *lb) {
+    static const CHAR16 path[] = u"\\EFI\\Q8B\\FBBOOT.LZ4";
+    void *packed = NULL;
+    UINTN size = 0;
+    EFI_STATUS st = read_file_limit(volume->bs, root, path, &packed, &size,
+                                    FB_KERNEL_LIMIT + sizeof(struct fb_payload));
+    if (st == EFI_NOT_FOUND) return USB_ABSENT;
+    log_status(lb, "Read FBBOOT.LZ4", st);
+    /* Even an invalid published request is one-shot. A delete warning or an
+     * ambiguous re-open must never lead to a jump into the downloaded kernel. */
+    EFI_STATUS removed = delete_named_file(root, path);
+    log_status(lb, "Delete FBBOOT.LZ4", removed);
+    EFI_STATUS check = probe_file(root, path);
+    log_status(lb, "Reopen FBBOOT.LZ4 (expect EFI_NOT_FOUND)", check);
+    if (st == EFI_SUCCESS && removed == EFI_SUCCESS && check == EFI_NOT_FOUND) {
+        st = unpack_kernel(volume, packed, size, lb);
+        log_status(lb, "Unpack FBBOOT.LZ4", st);
+    }
+    if (packed) volume->bs->FreePool(packed);
+    if (!volume->data) return USB_BLOCKED;
+    st = kernel_volume_install(volume);
+    log_status(lb, "Install USB kernel volume", st);
+    if (st != EFI_SUCCESS || !volume->handle) {
+        kernel_volume_close(volume);
+        return USB_BLOCKED;
+    }
+    return USB_CONSUMED;
+}
+
+static void count_auto_boot(EFI_FILE_PROTOCOL *root, int previous) {
+    char next = (char)('0' + (previous < 3 ? previous + 1 : 3));
+    write_named_bytes(root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT", &next, 1);
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
     EFI_STATUS st;
@@ -340,6 +453,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
     int flag_deleted = 0;
+    int auto_present = 0;
     int auto_boot = 0;
     int boot_xnu = 0;
     const char *fastboot_reason = NULL;
@@ -358,6 +472,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         return EFI_NOT_FOUND;
     }
     LOGBUF lb = { raw, LOG_CAP, 0 };
+    struct kernel_volume download = { .bs = BS, .esp = sfs };
 
     if (root) {
         enum usb_request usb = consume_usb_flag(root, &lb);
@@ -375,6 +490,24 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
             return EFI_SUCCESS;
         }
 
+        auto_present = probe_file(root, u"\\EFI\\Q8B\\AUTO_BOOT.FLAG") == EFI_SUCCESS;
+        enum usb_request request = consume_boot_request(root, &download, &lb);
+        if (request == USB_BLOCKED) {
+            lb_str(&lb, "Discarded USB boot request, using default boot path\r\n");
+            if (!auto_present) {
+                write_named_log(root, preboot_log, &lb);
+                root->Close(root);
+                BS->FreePool(raw);
+                return EFI_DEVICE_ERROR;
+            }
+        }
+        if (request == USB_CONSUMED) {
+            boot_xnu = 1;
+            boot_mode = "USB_FASTBOOT_BOOT";
+        }
+    }
+
+    if (root && !download.data) {
         flag_deleted = delete_named_file(root, u"\\EFI\\Q8B\\BOOT_ONCE.FLAG") == EFI_SUCCESS;
         if (delete_named_file(root, u"\\EFI\\Q8B\\ENTER_FASTBOOT.FLAG") == EFI_SUCCESS) {
             fastboot_reason = "FASTBOOT_FLAG";
@@ -382,7 +515,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
             boot_xnu = 1;
             boot_mode = "ONE_SHOT";
         }
-        if (!boot_xnu && probe_file(root, u"\\EFI\\Q8B\\AUTO_BOOT.FLAG") == EFI_SUCCESS) {
+        if (!boot_xnu && auto_present) {
             auto_boot = 1;
             if (!fastboot_reason) {
                 boot_xnu = 1;
@@ -393,8 +526,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 
     lb_str(&lb, "=== Q8BStart DarwinBoot Loader Report ===\r\n");
     lb_str(&lb, "BOOT_ONCE.FLAG deleted: "); lb_str(&lb, flag_deleted ? "YES\r\n" : "NO\r\n");
-    lb_str(&lb, "BOOT_XNU.FLAG consumed: "); lb_str(&lb, (boot_xnu && !auto_boot) ? "YES\r\n" : "NO\r\n");
-    lb_str(&lb, "AUTO_BOOT.FLAG present: "); lb_str(&lb, auto_boot ? "YES\r\n" : "NO\r\n");
+    lb_str(&lb, "BOOT_XNU.FLAG consumed: "); lb_str(&lb, (boot_xnu && !auto_boot && !download.data) ? "YES\r\n" : "NO\r\n");
+    lb_str(&lb, "AUTO_BOOT.FLAG present: ");
+    lb_str(&lb, auto_present ? "YES\r\n" : "NO\r\n");
     lb_str(&lb, "ENTER_FASTBOOT.FLAG consumed: "); lb_str(&lb, fastboot_reason ? "YES\r\n" : "NO\r\n");
 
     int fail_cnt = 0;
@@ -409,12 +543,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         }
     }
     if (fastboot_reason) {
-        if (auto_boot) {
-            lb_str(&lb, "USB Fastboot: "); lb_str(&lb, fastboot_reason); lb_str(&lb, "\r\n");
-            launch_usb_fastboot(SystemTable, ImageHandle, li->DeviceHandle, sfs, &root, &lb);
-        }
-        (void)launch_fastboot(SystemTable, ImageHandle, &root, &lb, fastboot_reason);
-        if (root) root->Close(root);
+        enter_fastboot(SystemTable, ImageHandle, li->DeviceHandle, sfs, &root, &lb, fastboot_reason, auto_boot);
         BS->FreePool(raw);
         return EFI_SUCCESS;
     }
@@ -465,6 +594,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     }
 
     if (boot_xnu && loader && loader->Boot && li && li->DeviceHandle && root) {
+        EFI_HANDLE volume = download.handle ? download.handle : li->DeviceHandle;
         CHAR16 boot_args[1000];
         static const CHAR16 default_args[] =
             u"-v serial=3 vc-text=1 debug=0x14e -enable_kprintf_spam kt_fixed_zones=120 "
@@ -496,7 +626,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
             boot_args[i] = 0;
         }
 
-        const CHAR16 *kpath = u"\\EFI\\Q8B\\kernel.macho";
+        const CHAR16 *kpath = Q8B_KERNEL_PATH;
         void *rd_buf = NULL;
         UINTN rd_sz = 0;
         EFI_STATUS rd_st = read_file_all(BS, root, u"\\EFI\\Q8B\\scratch-data.img", &rd_buf, &rd_sz);
@@ -504,7 +634,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
             rd_buf = NULL;
             rd_sz = 0;
         }
-        lb_str(&lb, "Volume: "); lb_hex(&lb, (UINT64)li->DeviceHandle, 16); lb_str(&lb, "\r\n");
+        lb_str(&lb, "Volume: "); lb_hex(&lb, (UINT64)volume, 16); lb_str(&lb, "\r\n");
         lb_str(&lb, "KernelPath: "); lb_wstr(&lb, kpath); lb_str(&lb, "\r\n");
         lb_str(&lb, "Ramdisk: ");
         if (rd_buf && rd_sz > 0) {
@@ -516,18 +646,15 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         lb_str(&lb, "BootArgs: "); lb_wstr(&lb, boot_args); lb_str(&lb, "\r\n");
         lb_str(&lb, "Calling Loader->Boot()...\r\n");
 
-        if (auto_boot) {
-            char next_cnt = (char)('0' + ((fail_cnt < 3) ? (fail_cnt + 1) : 3));
-            write_named_bytes(root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT", &next_cnt, 1);
-        }
-        write_named_log(root, u"\\EFI\\Q8B\\XNU_PREBOOT.LOG", &lb);
+        if (auto_boot) count_auto_boot(root, fail_cnt);
+        write_named_log(root, preboot_log, &lb);
         root->Close(root);
         root = NULL;
 
         con_puts(SystemTable, u"[Q8BStart] Calling DarwinBoot Loader->Boot()...\r\n");
         UNIXNU_LOADER_BOOT_REQUEST req;
         memset(&req, 0, sizeof(req));
-        req.Volume = li->DeviceHandle;
+        req.Volume = volume;
         req.KernelPath = kpath;
         req.BootArgs = boot_args;
         req.DeviceTree = NULL;
@@ -538,6 +665,31 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         req.KextCount = 0;
 
         EFI_STATUS bst = loader->Boot(loader, &req);
+        if (download.handle) {
+            kernel_volume_close(&download);
+            log_status(&lb, "USB Loader->Boot FAILED", bst);
+            /* With the standalone entry as the only boot option, returning
+             * to BDS can drop into the EFI shell. Retry the installed kernel
+             * once after a failed pre-ExitBootServices handoff. */
+            if (auto_present && sfs->OpenVolume(sfs, &root) == EFI_SUCCESS && root) {
+                fail_cnt = read_bootfail_count(BS, root);
+                if (fail_cnt >= 3) {
+                    delete_named_file(root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT");
+                    if (rd_buf) BS->FreePool(rd_buf);
+                    enter_fastboot(SystemTable, ImageHandle, li->DeviceHandle, sfs, &root, &lb,
+                                   "FASTBOOT_FAILSAFE", 1);
+                    BS->FreePool(raw);
+                    return EFI_SUCCESS;
+                }
+                count_auto_boot(root, fail_cnt);
+                lb_str(&lb, "BootMode: STANDALONE_AUTO\r\nRetrying installed kernel\r\n");
+                write_named_log(root, preboot_log, &lb);
+                root->Close(root);
+                root = NULL;
+                req.Volume = li->DeviceHandle;
+                bst = loader->Boot(loader, &req);
+            }
+        }
         if (rd_buf) { BS->FreePool(rd_buf); rd_buf = NULL; }
 
         /* Only reached on pre-ExitBootServices failure. */
@@ -545,11 +697,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         lb_hex(&lb, bst, 16);
         lb_str(&lb, "\r\n=== END OF XNU PREBOOT ===\r\n");
         if (sfs && !EFI_ERROR(sfs->OpenVolume(sfs, &root)) && root) {
-            if (auto_boot) {
-            char next_cnt = (char)('0' + ((fail_cnt < 3) ? (fail_cnt + 1) : 3));
-            write_named_bytes(root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT", &next_cnt, 1);
-        }
-        write_named_log(root, u"\\EFI\\Q8B\\XNU_PREBOOT.LOG", &lb);
+            write_named_log(root, preboot_log, &lb);
             root->Close(root);
             root = NULL;
         }
@@ -560,7 +708,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     }
 
     lb_str(&lb, "=== END OF LOADER TEST ===\r\n");
-    write_named_log(root, u"\\EFI\\Q8B\\LOADER.LOG", &lb);
+    write_named_log(root, download.data ? preboot_log : u"\\EFI\\Q8B\\LOADER.LOG", &lb);
+    if (download.handle) kernel_volume_close(&download);
     if (root) root->Close(root);
 
     BS->FreePool(raw);

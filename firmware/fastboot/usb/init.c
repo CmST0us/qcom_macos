@@ -39,9 +39,13 @@ int main(void) {
     }
 
     fprintf(stderr, "Q8B USB Fastboot pid=1 root=initramfs esp=%s\n", esp_ready ? "ok" : "missing");
+    if (esp_ready && access(ESP_MOUNT "/EFI/Q8B/AUTO_BOOT.FLAG", F_OK) &&
+        mount_fs("efivarfs", EFIVARS))
+        perror("mount efivarfs");
+    if (esp_ready) fprintf(stderr, "%s\n", boot_route());
     if (mount_fs("configfs", "/sys/kernel/config") || usb_serve(esp_ready) < 0)
         perror("USB Fastboot");
-    fprintf(stderr, "return to normal boot\n");
+    fprintf(stderr, "cold reboot\n");
     close(STDERR_FILENO);
     if (esp_ready) umount(ESP_MOUNT);
 

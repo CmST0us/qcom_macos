@@ -15,8 +15,10 @@ for file in "${paths[@]}"; do
 done
 python3 - <<'PY'
 from pathlib import Path
-if "USB_FASTBOOT.FLAG".encode("utf-16-le") not in Path("build/firmware/Q8BStart.efi").read_bytes():
-    raise SystemExit("Rebuild Q8BStart.efi with USB support")
+image = Path("build/firmware/Q8BStart.efi").read_bytes()
+for name in ("USB_FASTBOOT.FLAG", "FBBOOT.LZ4"):
+    if name.encode("utf-16-le") not in image:
+        raise SystemExit("Rebuild Q8BStart.efi with USB boot support")
 PY
 
 "${device[@]}" shell -T sh -se <<'BOARD'
@@ -82,7 +84,7 @@ loop=$(losetup -f --show --sector-size 512 /dev/sda1)
 mount -t vfat -o nodev,nosuid,noexec "$loop" esp
 dir=esp/EFI/Q8B
 test -f "$dir/Q8BStart.efi"
-for flag in ENTER_FASTBOOT.FLAG BOOT_XNU.FLAG AUTO_BOOT.FLAG; do
+for flag in ENTER_FASTBOOT.FLAG BOOT_XNU.FLAG AUTO_BOOT.FLAG FBBOOT.LZ4; do
     test ! -e "$dir/$flag" || { echo "Outstanding boot flag: $flag" >&2; exit 1; }
 done
 for name in usb.efi usb.dtb usb.cpio.gz Q8BStart.efi; do

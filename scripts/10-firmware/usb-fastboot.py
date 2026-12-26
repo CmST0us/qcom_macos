@@ -15,6 +15,7 @@ TOP = Path(__file__).resolve().parents[2]
 USB = TOP / "build" / "usb-fastboot"
 INPUTS = Path(os.environ.get("Q8B_DL_DIR", TOP / "dl")) / "q8b-usb"
 SOURCES = TOP / "firmware" / "fastboot"
+LZ4 = TOP / "third_party" / "lz4" / "lib"
 
 # Matched Radxa 7.0.11+ kernel and board DTB, both from a working Q8B.
 BLOBS = {
@@ -73,6 +74,8 @@ def initramfs(binary):
 
 def build():
     verify(INPUTS)
+    if not (LZ4 / "lz4.c").is_file():
+        raise SystemExit("Fetch pinned LZ4 sources with make fetch")
     cc = os.environ.get("USB_CC") or shutil.which("aarch64-linux-gnu-gcc") or "gcc"
     machine = subprocess.check_output([cc, "-dumpmachine"], text=True).strip()
     if not machine.startswith("aarch64") or "linux" not in machine:
@@ -81,7 +84,9 @@ def build():
     with tempfile.TemporaryDirectory(dir=USB) as staging:
         tmp = Path(staging)
         subprocess.run([cc, "-std=gnu11", "-Os", "-static", "-s", "-Wall", "-Wextra", "-Werror",
-                        "-o", tmp / "init", "fb_proto.c", "usb/init.c", "usb/transport.c", "usb/esp.c", "-lz"],
+                        "-ffunction-sections", "-Wl,--gc-sections", "-I", LZ4,
+                        "-o", tmp / "init", "fb_proto.c", "boot_image.c", "usb/init.c",
+                        "usb/transport.c", "usb/esp.c", "usb/boot.c", LZ4 / "lz4.c", "-lz"],
                        cwd=SOURCES, check=True)
         binary = (tmp / "init").read_bytes()
         (tmp / "usb.cpio.gz").write_bytes(initramfs(binary))

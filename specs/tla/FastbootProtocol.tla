@@ -110,7 +110,8 @@ FinishFlashCommit ==
   /\ flashPartial' = FALSE
   /\ UNCHANGED <<dlExpected, dlReceived, dlReady, goodKernelIntact, resetMode, pendingAction>>
 
-\* fastboot boot writes kernel.boot.macho leaving persistent kernel.macho intact
+\* UEFI parses the completed kernel and serves it through a temporary SimpleFS
+\* handle. Its matching sidecars stay on the ESP with the installed kernel.
 RamBoot ==
   /\ state = "ReadyToFlash"
   /\ dlReady

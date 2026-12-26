@@ -1,5 +1,8 @@
 #include "fb_storage.h"
 #include "fb_tcp.h"
+#include "boot_image.h"
+#include "boot_payload.h"
+#include "../loader/kernel_volume.h"
 
 void *memcpy(void *dst, const void *src, size_t n) {
     UINT8 *d = (UINT8 *)dst;
@@ -34,6 +37,8 @@ typedef struct {
     fb_storage_t *stor;
     fb_tcp_t *tcp;
     EFI_BOOT_SERVICES *bs;
+    const uint8_t *kernel;
+    struct kernel_volume download;
 } fb_app_t;
 
 static int app_send(void *user, const void *data, size_t len) {
@@ -71,6 +76,21 @@ static int app_oem(void *user, const char *args, fb_info_fn info, void *info_ctx
     return fb_storage_oem_cmd(app->stor, args, info, info_ctx, err, err_cap);
 }
 
+static int app_prepare_boot(void *user, const uint8_t *data, size_t size,
+                            fb_info_fn info, void *ctx, char *err, size_t cap) {
+    fb_app_t *app = user;
+    size_t length;
+    if (fb_boot_image(data, size, &app->kernel, &length, err, cap)) return -1;
+    if (length > FB_KERNEL_LIMIT || !app->stor->sfs || !app->stor->root) return -1;
+    app->download.bs = app->bs;
+    app->download.esp = app->stor->sfs;
+    app->download.length = length;
+    if (kernel_volume_install(&app->download) != EFI_SUCCESS || !app->download.handle)
+        return -1;
+    info(ctx, "Booting XNU from RAM");
+    return 0;
+}
+
 static int app_target_info(void *user, const char *target, const char **out_type, uint64_t *out_size) {
     fb_app_t *app = (fb_app_t *)user;
     return fb_storage_target_info(app->stor, target, out_type, out_size);
@@ -106,6 +126,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         .flash_target = app_flash,
         .erase_target = app_erase,
         .oem_cmd = app_oem,
+        .prepare_boot = app_prepare_boot,
     };
     fb_proto_init(&fb, &ops, &app);
 
@@ -144,11 +165,17 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     fb_tcp_stop(&tcp);
 
     if (act == FB_ACT_BOOT_RAM) {
+        /* Strip any Android header in place. The volume now owns the pool's
+         * base address and releases it as soon as DarwinBoot closes the file. */
+        if (app.kernel != fb.dl_buf) bs->CopyMem(fb.dl_buf, app.kernel, app.download.length);
+        app.download.data = fb.dl_buf;
+        fb.dl_buf = NULL;
         con_puts(SystemTable, u"[Q8BFastboot] Booting downloaded kernel via DarwinBoot...\r\n");
-        (void)fb_storage_boot_darwin(&stor, fb.dl_buf, fb.dl_expected, 1);
+        (void)fb_storage_boot_darwin(&stor, app.download.handle);
+        kernel_volume_close(&app.download);
     } else if (act == FB_ACT_CONTINUE) {
         con_puts(SystemTable, u"[Q8BFastboot] Continuing boot...\r\n");
-        (void)fb_storage_boot_darwin(&stor, NULL, 0, 0);
+        (void)fb_storage_boot_darwin(&stor, stor.esp_handle);
     } else if (act == FB_ACT_REBOOT_BOOTLOADER) {
         con_puts(SystemTable, u"[Q8BFastboot] Writing ENTER_FASTBOOT.FLAG and cold resetting...\r\n");
         (void)fb_storage_write_flag(&stor, u"\\EFI\\Q8B\\ENTER_FASTBOOT.FLAG", "1");

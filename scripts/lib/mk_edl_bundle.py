@@ -330,6 +330,8 @@ def main() -> int:
     esp_dst = args.out_dir / "esp.img"
     esp_dst.unlink(missing_ok=True)
     shutil.copyfile(args.esp_image, esp_dst)
+    lz4_license = Path(__file__).resolve().parents[2] / "third_party/lz4/lib/LICENSE"
+    shutil.copyfile(lz4_license, args.out_dir / "LICENSE.lz4")
 
     ud_dst = args.out_dir / "userdata-root.img"
     if ud_dst.is_symlink() or ud_dst.exists():
@@ -349,6 +351,7 @@ def main() -> int:
         fp.chmod(0o755)
 
     hashes = {}
+    hashes["LICENSE.lz4"] = sha256_cached(args.out_dir / "LICENSE.lz4")
     for fname in ("gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "esp.img", "rawprogram0.xml", "patch0.xml", "flash-edl.sh", "flash-fastboot.sh"):
         hashes[fname] = sha256_cached(args.out_dir / fname)
     hashes["userdata-root.img"] = sha256_cached(args.userdata_image)

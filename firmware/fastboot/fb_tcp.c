@@ -176,7 +176,7 @@ static void close_conn(fb_tcp_t *t) {
 
 static int feed_stream(fb_tcp_t *t, const UINT8 *buf, UINTN len) {
     UINTN off = 0;
-    while (off < len && t->connected) {
+    while (off < len && t->connected && t->fb->pending_action == FB_ACT_NONE) {
         if (!t->hs_done) {
             while (off < len && t->hs_len < 4) {
                 t->hs_buf[t->hs_len++] = buf[off++];

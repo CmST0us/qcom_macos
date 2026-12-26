@@ -90,6 +90,18 @@ static int mock_oem(void *user, const char *args, fb_info_fn info, void *info_ct
     return 0;
 }
 
+static int mock_boot(void *user, const uint8_t *data, size_t size,
+                     fb_info_fn info, void *ctx, char *err, size_t capacity) {
+    mock_t *m = user;
+    assert(m->count == 0 && size == 4 && !memcmp(data, "xnu!", 4));
+    if (!m->last_size) {
+        snprintf(err, capacity, "prepare failed");
+        return -1;
+    }
+    info(ctx, "prepared");
+    return 0;
+}
+
 static void send_cmd(fb_ctx_t *ctx, mock_t *m, const char *cmd) {
     m->count = 0;
     fb_proto_handle_packet(ctx, (const uint8_t *)cmd, strlen(cmd));
@@ -201,6 +213,24 @@ int main(void) {
     assert(m.count == 1 && strcmp(m.msgs[0], "OKAYyes") == 0);
     send_cmd(&ctx, &m, "boot");
     assert(strncmp(m.msgs[0], "FAIL", 4) == 0 && ctx.pending_action == FB_ACT_NONE);
+    send_cmd(&ctx, &m, "download:00000004");
+    send_cmd(&ctx, &m, "xnu!");
+    send_cmd(&ctx, &m, "boot");
+    assert(!strcmp(m.msgs[0], "FAILESP unavailable") && ctx.pending_action == FB_ACT_NONE);
+    ctx.ops.prepare_boot = mock_boot;
+    m.last_size = 0;
+    send_cmd(&ctx, &m, "boot");
+    assert(!strcmp(m.msgs[0], "FAILprepare failed") && ctx.pending_action == FB_ACT_NONE);
+    send_cmd(&ctx, &m, "download:00000000");
+    send_cmd(&ctx, &m, "boot");
+    assert(!strcmp(m.msgs[0], "FAILno kernel downloaded") && ctx.pending_action == FB_ACT_NONE);
+    send_cmd(&ctx, &m, "download:00000004");
+    send_cmd(&ctx, &m, "xnu!");
+    m.last_size = 4;
+    send_cmd(&ctx, &m, "boot");
+    assert(m.count == 2 && !strcmp(m.msgs[0], "INFOprepared") && !strcmp(m.msgs[1], "OKAY"));
+    assert(ctx.pending_action == FB_ACT_BOOT_RAM);
+    fb_proto_release_download(&ctx);
     printf("[test_fb_proto] PASS: all Fastboot v0.4 dynamic GPT and recovery tests passed\n");
     return 0;
 }

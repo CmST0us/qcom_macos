@@ -39,7 +39,6 @@ int fb_storage_flash_target(void *user, const char *target, const uint8_t *data,
 int fb_storage_erase_target(void *user, const char *target, char *err, size_t err_cap);
 int fb_storage_oem_cmd(void *user, const char *args, fb_info_fn info, void *info_ctx,
                        char *err, size_t err_cap);
-EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, const uint8_t *kernel_buf, size_t kernel_sz,
-                                  int is_ram_boot);
+EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, EFI_HANDLE volume);
 
 #endif

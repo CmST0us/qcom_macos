@@ -16,6 +16,9 @@ require_cmd python3
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
 Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
 Q8B_FASTBOOT="$BUILD_DIR/firmware/Q8BFastboot.efi"
+DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
+STAGE="$BUILD_DIR/stage/${1:-smp}"
+KERNEL=""
 [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
 [ -f "$Q8B_FASTBOOT" ] || die "缺少 $Q8B_FASTBOOT，请先运行 build-uefi"
 
@@ -42,6 +45,16 @@ MTOOLS_SKIP_CHECK=1 mformat -F -i "$ESP_IMG" -v Q8BFB ::
 MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/Q8B
 MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
 MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_FASTBOOT" ::/EFI/Q8B/Q8BFastboot.efi
+if [ -f "$STAGE/kernel.macho" ] && [ -f "$DARWIN_BOOT" ]; then
+  KERNEL="$STAGE/kernel.macho"
+  MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI/UniXNU ::/EFI/UniXNU/Drivers
+  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/
+  for f in kernel.macho.adt kernel.macho.trustcache kernel.macho.vroot; do
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE/$f" ::/EFI/Q8B/
+  done
+else
+  log "未暂存 XNU 和 DarwinBoot，跳过 TCP 内核交接"
+fi
 printf '1' > "$QEMU_DIR/ENTER_FASTBOOT.FLAG"
 MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/ENTER_FASTBOOT.FLAG" ::/EFI/Q8B/ENTER_FASTBOOT.FLAG
 
@@ -100,7 +113,7 @@ Path(sys.argv[3]).write_bytes(bytes(64 * 1024 * 1024))
 PY
 
 log "启动 QEMU AAVMF + virtio-net-pci Fastboot TCP 端到端测试 (port=$PORT)"
-python3 - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$PORT" "$TMP_ARGS" "$TMP_PART" "$TIMEOUT_S" <<'PY'
+python3 -u - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$PORT" "$TMP_ARGS" "$TMP_PART" "$TIMEOUT_S" "$KERNEL" <<'PY'
 import subprocess, sys, time
 from pathlib import Path
 
@@ -108,23 +121,24 @@ edk2, vars_fd, disk, log_path, port, tmp_args, tmp_part, timeout_s = (
     sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]),
     sys.argv[5], sys.argv[6], sys.argv[7], float(sys.argv[8])
 )
+kernel = sys.argv[9]
 cmd = [
     "qemu-system-aarch64",
     "-M", "virt",
-    "-cpu", "max",
-    "-m", "1024",
+    "-cpu", "max,pauth-impdef=on",
+    "-m", "8192" if kernel else "1024",
     "-nographic",
     "-monitor", "none",
     "-drive", f"if=pflash,format=raw,readonly=on,file={edk2}",
     "-drive", f"if=pflash,format=raw,file={vars_fd}",
     "-drive", f"if=virtio,format=raw,file={disk}",
     "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:5554",
-    "-device", "virtio-net-pci,netdev=n0",
+    "-device", "virtio-net-pci,netdev=n0,romfile=",
 ]
 
 def run_fb(*args, expect_ok=True):
     full = ["fastboot", "-s", f"tcp:127.0.0.1:{port}", *args]
-    res = subprocess.run(full, capture_output=True, text=True, timeout=15)
+    res = subprocess.run(full, capture_output=True, text=True, timeout=180 if args[0] == "boot" else 15)
     combined = (res.stdout or "") + "\n" + (res.stderr or "")
     print(f"[fastboot] {' '.join(args)} -> rc={res.returncode}")
     print(combined.strip())
@@ -172,6 +186,22 @@ with log_path.open("wb") as lf:
         out_missing = run_fb("flash", "nonexistent_part", tmp_args, expect_ok=False)
         if "unknown partition" not in out_missing or "TLA+" in out_missing:
             raise SystemExit("[qemu-fastboot] FAIL: nonexistent_part should report 'unknown partition' without runtime TLA+ gate text")
+        invalid = run_fb("boot", tmp_part, expect_ok=False)
+        if "expected arm64 Mach-O" not in invalid:
+            raise SystemExit("[qemu-fastboot] FAIL: invalid boot payload accepted or unexpected error")
+        if kernel:
+            response = run_fb("boot", kernel)
+            if "Booting XNU from RAM" not in response:
+                raise SystemExit("[qemu-fastboot] FAIL: missing XNU preparation response")
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline and proc.poll() is None:
+                txt = log_path.read_text(errors="replace")
+                if "DARWINBOOT: hand-off to the kernel" in txt:
+                    print("[qemu-fastboot] PASS: TCP boot handed the downloaded XNU to DarwinBoot")
+                    break
+                time.sleep(0.25)
+            else:
+                raise SystemExit(f"[qemu-fastboot] FAIL: no DarwinBoot handoff\n{txt[-1500:]}")
     finally:
         if proc.poll() is None:
             proc.terminate()

@@ -4,9 +4,18 @@
 #include "../fb_proto.h"
 
 #define USB_UDC "a600000.usb"
+#ifdef Q8B_BOOT_FIXTURE
+#define ESP_MOUNT "esp"
+#define EFIVARS "vars"
+#else
 #define ESP_MOUNT "/esp"
+#define EFIVARS "/sys/firmware/efi/efivars"
+#endif
 
 int mount_esp(void);
+int prepare_boot(void *user, const uint8_t *data, size_t size, fb_info_fn info,
+                 void *info_ctx, char *error, size_t capacity);
+const char *boot_route(void);
 int flash_esp(void *user, const char *name, const uint8_t *data, size_t size,
               char *error, size_t capacity);
 int usb_serve(int esp_ready);

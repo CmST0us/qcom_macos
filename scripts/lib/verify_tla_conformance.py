@@ -18,6 +18,7 @@ SPECS = (
     "BootPipelineLifecycle",
     "FastbootProtocol",
     "UsbFastbootLifecycle",
+    "FastbootBootLifecycle",
 )
 
 

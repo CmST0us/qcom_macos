@@ -276,6 +276,8 @@ static void fb_handle_getvar(fb_ctx_t *ctx, const char *var) {
 }
 
 static void fb_handle_download(fb_ctx_t *ctx, const char *hex8) {
+    /* A rejected replacement download must not leave the previous kernel bootable. */
+    fb_proto_release_download(ctx);
     uint64_t sz = 0;
     if (fb_parse_hex8(hex8, &sz) != 0) {
         fb_send_fail(ctx, "invalid download size");
@@ -285,7 +287,6 @@ static void fb_handle_download(fb_ctx_t *ctx, const char *hex8) {
         fb_send_fail(ctx, "download size out of range");
         return;
     }
-    fb_proto_release_download(ctx);
     if (!ctx->ops.alloc_download) {
         fb_send_fail(ctx, "no download allocator");
         return;
@@ -379,6 +380,26 @@ static void fb_handle_oem(fb_ctx_t *ctx, const char *args) {
     else fb_send_fail(ctx, err[0] ? err : "oem command failed");
 }
 
+static void fb_handle_boot(fb_ctx_t *ctx) {
+    if (!ctx->dl_ready || !ctx->dl_buf || !ctx->dl_expected) {
+        fb_send_fail(ctx, "no kernel downloaded");
+        return;
+    }
+    if (ctx->ops.prepare_boot) {
+        char err[128] = {0};
+        if (ctx->ops.prepare_boot(ctx->user, ctx->dl_buf, ctx->dl_expected,
+                                 fb_send_info_cb, ctx, err, sizeof(err))) {
+            fb_send_fail(ctx, err[0] ? err : "boot preparation failed");
+            return;
+        }
+    } else if (ctx->ops.userspace) {
+        fb_send_fail(ctx, "ESP unavailable");
+        return;
+    }
+    ctx->pending_action = FB_ACT_BOOT_RAM;
+    fb_send_okay(ctx, "");
+}
+
 void fb_proto_handle_packet(fb_ctx_t *ctx, const uint8_t *data, size_t len) {
     if (!data || len == 0) return;
     if (ctx->expecting_data) {
@@ -404,14 +425,7 @@ void fb_proto_handle_packet(fb_ctx_t *ctx, const uint8_t *data, size_t len) {
     } else if (fb_starts_with(cmd, "erase:")) {
         fb_handle_erase(ctx, cmd + 6);
     } else if (fb_streq(cmd, "boot")) {
-        if (ctx->ops.userspace) {
-            fb_send_fail(ctx, "RAM boot requires DarwinBoot in UEFI");
-        } else if (!ctx->dl_ready || !ctx->dl_buf || ctx->dl_expected == 0) {
-            fb_send_fail(ctx, "no kernel downloaded");
-        } else {
-            ctx->pending_action = FB_ACT_BOOT_RAM;
-            fb_send_okay(ctx, "");
-        }
+        fb_handle_boot(ctx);
     } else if (fb_streq(cmd, "continue")) {
         ctx->pending_action = FB_ACT_CONTINUE;
         fb_send_okay(ctx, "");
