@@ -147,6 +147,8 @@ class SetupTrace:
     network_last_s: Optional[int] = None
     network_service_samples: int = 0
     activation_query_samples: int = 0
+    chooser_peers: int = 0
+    chooser_queries: int = 0
 
 
 # BootUiTraceProbe emits three rows of eight return addresses for the main
@@ -183,6 +185,21 @@ def _activation_query(slot, service):
     return False
 
 
+def _chooser_registration(slot, ui, trace):
+    # The chooser can start a background registration request long before
+    # Setup Assistant. A worker row does not require a valid main-thread FP.
+    chooser = ui.get("chooser", "0")
+    if chooser == "0" or re.findall(r"^STKU p([1-9]\d*) cache\+", slot, re.M) != [chooser]:
+        return
+    peers = set(re.findall(r"^STKU#\d+ x[1-9]\d* p([1-9]\d*)\(mdmclient\) ", slot, re.M))
+    if len(peers) != 1:
+        return
+    trace.chooser_peers += 1
+    service = _SERVICE_STACK.search(slot)
+    if service and service[1] in peers and int(service[3], 16) and _activation_query(slot, service):
+        trace.chooser_queries += 1
+
+
 def _registration_peer(slot, match, frames, slide, image):
     # A background cloud-configuration request can precede this page by minutes.
     # Require synchronous XPC on the main thread, the page's call chain, and the
@@ -209,6 +226,7 @@ def diagnose_setup_trace(window, h, tag):
         return trace
 
     for seconds, ui, _, slot in _slots(window, h, tag):
+        _chooser_registration(slot, ui, trace)
         match = _SETUP_STACK.search(slot)
         if not match or match[1] != ui.get("setup"):
             continue
@@ -299,6 +317,9 @@ def graphics(directory: Path, window, h, trial, desktop):
             alert = f" NO_OWNERS_ALERT 首次={trace.first_s}s 末次={trace.last_s}s"
         print(f"[M4 Setup 26C5035r]{alert} 完整命中={trace.hits} 疑似截断={trace.truncated} "
               f"有效样本={trace.valid_samples}")
+    if trace.chooser_peers:
+        print(f"[M4 Chooser] 语言选择器工作线程指向 mdmclient 的快照={trace.chooser_peers} "
+              f"同槽对端等待 getUCRTDEPEnrollmentState={trace.chooser_queries}")
     if trace.network_samples:
         print(f"[M4 Setup] 网络设置等待 mdmclient 回复设备注册查询，命中={trace.network_samples} "
               f"首次={trace.network_first_s}s 末次={trace.network_last_s}s "

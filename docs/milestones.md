@@ -9,7 +9,7 @@
 | M3a：存储栈 + SMP（单核/8 核） | 真机通过 | Run 5a R2（单核）与 Run 5b R2（8 核原生 `ICC_SGI1R_EL1`）均完整挂载 `Macintosh HD` / `SystemOS` / `App`，`SHLOG001` v5 `rounds=2 write_errors=0`，停在预期门禁 `offline scratch Data mount failed: 2` |
 | M3b 持久化 Data 与 PID 1 | 真机通过 | 8 核续启，原版 `/sbin/launchd` 完成握手，挂载任务正常退出，末轮连续 60 次观测到 PID 1 为 launchd。 |
 | M4 图形合成与显示 | 真机通过 | 1920×1080 GOP 回读、串口键鼠、设置助理地区选择、迁移、语言与辅助功能交互均有真机记录。 |
-| M4 桌面会话 | 进行中 | 设置助理等待 `mdmclient` 的设备注册查询。后者在 MobileActivationMacOS 中等待同步 XPC，原版 `mobileactivationd` 反复因 SIGTRAP 退出。Finder 和 Dock 尚未启动。 |
+| M4 桌面会话 | 进行中 | 设置助理等待 `mdmclient` 的设备注册查询。原版 `mobileactivationd` 在 OIC 校验失败路径触发 SIGTRAP，具体错误原因待原生报告核实。Finder 和 Dock 尚未启动。 |
 | 工程化重构（Buildroot/Docker + 独立 EDL 包） | 本地 + Docker 通过 | `envsetup.sh`、`Makefile` + `mk/*.mk`、`docker/Dockerfile`、`AUTO_BOOT.FLAG` 独立 512 MiB `esp.img`、LUN 0 `rawprogram0.xml`/`patch0.xml` 与 10 份 TLA+ 规约 |
 
 ## USB Fastboot 真机验收（2026-12-26）
@@ -85,6 +85,7 @@ Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BSt
 | `m3b-1d085297` | 540 秒内 270 次连续 launchd 采样，实验盘 38,862 次写入、零错误。第 336 至 540 秒，设置助理 PID 705 连续 103 份完整主线程栈命中 `MacBuddyAppDelegate.showSecurityRepairAlert` 和 `NSAlert.runModal`。原版镜像中的文案键为 `NO_OWNERS_ALERT_TITLE`。最后第 4,944 帧只有深色背景和指针。上板参数缺少同版上游的 `aks-keybag=1`，主机用同一驱动复现了两项初装状态查询均返回不支持。 |
 | `m3b-fb7c0550` | 启用软件密钥包，空槽加载成功。设置助理 PID 747 查询所有者得到 NotFound，状态查询成功。244 份有效样本中恢复弹窗完整命中和截断均为零。英语初装经美国地区、新设备、书写与口述语言进入辅助功能。第 620 至 840 秒，主线程连续 111 次等待 `mdmclient` PID 189。第 6,219 帧通过显示验收，桌面验收失败。420 次连续 launchd 采样，实验盘 42,449 次写入、零错误，恢复后 SHNGDATA 全区摘要一致。 |
 | `m3b-d4c5ced0` | 恢复原版激活服务执行，按同步等待的 PID 定向采集 `mdmclient`。416 槽完整保留，415 次连续 launchd 采样，实验盘共 73,105 次写入、零失败。第 12,510 帧通过显示验收，设置助理仍在辅助功能页，桌面验收失败。恢复 Ubuntu 后 SHNGDATA 全区摘要、BootOrder 和 BootCurrent 与试验前一致。 |
+| `m3b-4bb9319e` | 180 秒原生服务异常专项。91 槽中 90 次连续观察到 launchd，RAM Data 写入 16,461 次，零失败。6 次串口请求全部成功，欢迎页进入语言选择器。第 1,729 帧通过显示验收，桌面验收失败。 |
 
 `m3b-fb7c0550` 的串口 51 个请求都收到成功响应，包含 33 份预览和 18 次输入。WindowServer 106 与渲染进程 248 配对，设置助理 747 与渲染进程 819 配对。五个额外渲染进程以状态 `0x100` 退出，其中两个记录到启动时无待配对客户。两个已配对的核心渲染进程一直存活，6,275 帧全部完成复制和回收。
 
@@ -105,6 +106,20 @@ Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BSt
 本轮 `msgbuf.txt` 按 PID 配对的 18 次 `mobileactivation` 执行和退出均为 `status 0x5 reason 2:5`。首次存活约 289 ms，其余为 50–75 ms。Hardware 卷映射成功。等待栈的下游端口显示 `p-1()`，无法将每个请求关联到一次具体的进程退出。同版上游曾记录 OIC 校验时的 SEP 通信错误，本轮缺少异常地址和对应断言，具体触发原因待核实。板级 `en0` 仍为离线接口。
 
 在 1,424–1,440 秒的 9 份连续快照中，抓帧标识均为 `1/12510/dd13345a`，WindowServer 106 和 loginwindow 110 持续运行。1,442 秒的额外一槽含有序关机标记，launchd 已确认关机。整轮 Finder 与 Dock 有效 PID 数均为零。复核方法见 [M4 诊断](./m4.md)。
+
+### 第 22 轮的原生服务异常
+
+`m3b-4bb9319e` 沿用第 21 轮内核、原版系统、Data 种子和 Metal 组件。试验包 54,696,482 字节，CRC32 为 `c47954a3`。Q8B 在 216.9 秒后恢复 Ubuntu。10 GiB SHNGDATA 全区 SHA-256、BootOrder、BootCurrent 前后一致，ESP 文件内容差异只有 `XNU_PREBOOT.LOG`。
+
+在本轮解码目录 `decoded/m3b-4bb9319e-f19bafa/` 中，`msgbuf.txt` 第 1524 行是首条类型 6 异常，第 1559 行是同 PID 的退出。334 行重复的 `[exc]` 记录按异常序号还原为 14 条原始异常和 14 条类型 10 退出通知。14 个独立 PID 均从 `exec` 到 `status 0x5 reason 2:5 flags 0` 完整配对。ESR 全部为 `0xf2000001`，对应 AArch64 软件断点。只使用已提交的槽 0–90，后面的槽保留了上一轮的数据。
+
+同版 26C5035r 的原版 `mobileactivationd` 镜像 UUID 为 `9D5DFFA2-6446-39B8-BF6A-532F032816A2`，文件 SHA-256 为 `f845d60931c126f739881b2f1eb854b8b2478a6a03d0aa8c1a345e5aebb4bc15`。按 UniXNU 的原版用户态符号化方法，28 个 32 字节的现场窗口在 arm64e 映射中均唯一命中 `_main.cold.8`。该函数调用 `_os_crash`。它在 `_main` 有两个调用点，14 个不同加载基址的首个返回地址均对应其中同一处。其错误构造引用 `dealwith_activation` 和 `Failed to validate OIC.`。诊断器按这些版本特征识别调用点，具体错误文本须另查本轮报告。
+
+`msgbuf.txt` 第 155、279 行分别记录 `USESEP=NO` 和 `isSEPAvailable = NO`。实际预链接清单与同版 profile 一致，软件密钥包提供本地密钥包操作，当前配置缺少 Apple SEP 后端。同版 SM8550 上游记录的 `SEP communication` 为排查线索。Q8B 消息环缺少这条原文，RAM 盘中的原生报告已在重启时释放。
+
+第 86–180 秒的 48 份快照中，语言选择器 329 的工作线程指向 `mdmclient` 188。此轮 `STKT` 采样对象为 loginwindow 110。第 21 轮的语言选择器与注册查询对端同槽匹配 99 次，另有 249 份设置助理主线程等待。两次采集按各自启动标签计数。第 22 轮 WindowServer 106 与 loginwindow 110 持续运行，抓帧后 9 次采样覆盖 16 秒，1920×1080 像素校验为 `7af7af01`，Finder 和 Dock 均无有效 PID。
+
+**后续试验准备**　Q8B 的 M41T11 与主机 UTC 同秒。三轮 ESP 备份中的 FAT 日志时间按 UTC 解释，主机取回镜像的时间与其相差试验时长加 41.0–41.6 秒。此前 XNU 缺少板钟回调，ArmDTPlatform 回退至内核编译日期减一天。新[联合采样流程](./m4.md)已通过主机、Docker、QEMU 和真机发布预演。预演标签 `m3b-9d40675a`，试验包 55,476,432 字节，CRC32 为 `8734e30b`。静态参数 989 字节，QEMU 实际交权 1,016 字节。真机的固件取时、原生报告类别及其与注册查询的关系待实测。
 
 ## 后续适配顺序
 

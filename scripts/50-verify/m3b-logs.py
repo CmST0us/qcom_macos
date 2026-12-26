@@ -17,10 +17,13 @@ BLOCK = 4096
 
 
 def preboot(text, trial, resume, errors):
+    sys.path.insert(0, str(ROOT / "scripts/lib"))
+    from m4_activation import handoff_arguments
     tag = trial["tag"]
     lines = text.splitlines()
+    expected_args = handoff_arguments(trial, lines)
     for line in lines:
-        if line.startswith(("QFD2 ", "QFD3 ", "QFB2 ", "Verified ", "BootMode:", "Ramdisk:", "BootArgs:", "DarwinBoot read", "Loader->Boot FAILED")):
+        if line.startswith(("QFD2 ", "QFD3 ", "QFB2 ", "Verified ", "BootMode:", "Ramdisk:", "BootArgs:", "Q8B RTC:", "DarwinBoot read", "Loader->Boot FAILED")):
             print("[UEFI]", line)
     for prefix, pattern in (
         ("Verified QFB2", r"Verified QFB2 crc32=(?:0x)?[0-9a-fA-F]{8}"),
@@ -35,7 +38,7 @@ def preboot(text, trial, resume, errors):
     if ("BOOT_XNU.FLAG consumed: YES" not in lines or "ArgsSource: QFB2" not in lines
             or "DarwinBoot read entire QFB2 kernel from memory" not in lines
             or "Verified QFB2 crc32=0x" + trial["crc32"] not in lines
-            or "BootArgs: " + trial["boot_args"] not in lines):
+            or "BootArgs: " + expected_args not in lines):
         errors.append("UEFI 交接记录与本轮发布清单不符")
     if trial.get("base_sha256"):
         delta = [line for line in lines if line.startswith(("QFD2 restored kernel ", "QFD3 restored kernel "))]
@@ -77,6 +80,7 @@ def preboot(text, trial, resume, errors):
         expected = f"{key}={value}"
         if [a for a in args[0] if a.startswith(key + "=")] != [expected]:
             errors.append(f"BootArgs 需要唯一的 {expected}")
+    return expected_args
 
 
 def early(raw):
@@ -216,7 +220,7 @@ def processes(messages, stages, errors):
         errors.append("缺少 launchd 之后的服务进程 exec (PID > 1)")
 
 
-def window(blob, trial, resume, errors, directory=None, graphics_level=None):
+def window(blob, trial, resume, errors, directory=None, graphics_level=None, handoff_args=""):
     tag = trial["tag"]
     # decode() 会落盘并解包导出区。只调用原解析器的内存接口。
     reader = runpy.run_path(str(READER))
@@ -251,6 +255,15 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None):
         errors.append("缺少 PID 1 的 Data mount returned result=0 检查点")
     text = messages.decode(errors="replace")
     processes(text, stages, errors)
+    if "exc-name=mobileactivationd" in trial["boot_args"].split():
+        sys.path.insert(0, str(ROOT / "scripts/lib"))
+        from m4_activation import report_activation, report_clock
+        from m4_graphics import _slots
+        try:
+            report_activation(blob, h, tag, text)
+            report_clock(_slots(blob, h, tag), handoff_args, trial)
+        except ValueError:
+            print("[M4 mobileactivationd] 快照格式或标签异常，无法配对异常记录")
     if "[panic]" in text or "Boot task failed:" in text:
         errors.append("发现 panic 或 launchd 启动任务失败")
     persistence(blob, h, tag, resume, errors, bool(trial.get("ram_trial")), trial.get("memory_mib", 6144))
@@ -312,11 +325,12 @@ def main():
             or "efi/q8b/xnu_preboot.log" not in trial.get("changed", ())
             or set(trial.get("changed", ())) - {"efi/q8b/q8bstart.efi", "efi/q8b/xnu_preboot.log"}):
         errors.append("Ubuntu 恢复或 ESP 比对异常")
+    handoff_args = ""
     for name in ("XNU_PREBOOT.LOG", "early.bin", "logwin.bin", "store.bin"):
         try:
             raw = (args.directory / name).read_bytes()
             if name == "XNU_PREBOOT.LOG":
-                preboot(raw.decode(errors="replace"), trial, args.resume, errors)
+                handoff_args = preboot(raw.decode(errors="replace"), trial, args.resume, errors)
             elif name == "early.bin":
                 early(raw)
                 if trial.get("ram_policy") in (2, 3) and b'vm: "vm_compressor_mode" is 2' not in raw:
@@ -324,7 +338,7 @@ def main():
             elif name == "store.bin":
                 store(raw, trial, errors)
             else:
-                window(raw, trial, args.resume, errors, args.directory, args.graphics)
+                window(raw, trial, args.resume, errors, args.directory, args.graphics, handoff_args)
         except (OSError, ValueError, KeyError, struct.error) as exc:
             errors.append(f"{name} 解析失败 {exc}")
     for error in errors:

@@ -99,8 +99,12 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
         option = "boot-ui-focus3=mdmclient" if trace == "network" else "exc-name=mobileactivationd"
         if option.partition("=")[0].encode() not in kernel or b" kernel_stack_pages=2\0" not in kernel:
             raise SystemExit("Rebuild the Q8B kernel with the macOS trace and stack defaults")
-        if trace == "activation" and b"actruns=%u actexits=%u actstatus=%u" not in kernel:
-            raise SystemExit("Rebuild m3b-kernel with native activation service diagnostics")
+        if trace == "activation":
+            markers = (b"actruns=%u actexits=%u actstatus=%u", b"image-uuid=%s",
+                       b"[Q8B] activation-report enabled", b"[Q8B] activation-scan files=",
+                       b"[q8b-clock] utc=%lu read=%llu floor=%llu")
+            if any(marker not in kernel for marker in markers):
+                raise SystemExit("Rebuild m3b-kernel with native activation report and clock diagnostics")
         base = base.replace(" kernel_stack_pages=2 ", f" {option} ")
         if base.split().count(option) != 1:
             raise SystemExit("Unexpected M4 staging arguments for service tracing")
@@ -190,6 +194,8 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
         if session != "persistent":
             info["ram_trial"] = session
             info["ram_policy"] = 3 if large else 2
+        if trace == "activation":
+            info["activation_reports"] = True
         if delta_base:
             info["delta_format"] = magic.decode()
             info["delta_blocks"] = len(offsets)

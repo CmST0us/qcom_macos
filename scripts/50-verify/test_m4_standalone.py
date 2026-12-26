@@ -73,7 +73,8 @@ class StandaloneM4(unittest.TestCase):
                          "q8b-metal=1", "aks-keybag=1", "data-fua=1"):
             self.assertIn(required, args.split())
         self.assertFalse({"autoreset", "q8b-shot", "build-tag", "data-reset"} & {s.split("=")[0] for s in args.split()})
-        for extra in ("autoreset=120", "q8b-shot=90", "data-reset=1", "passcode-reset=1", "vc-text=1", "x" * 991):
+        for extra in ("autoreset=120", "q8b-shot=90", "data-reset=1", "passcode-reset=1", "vc-text=1",
+                      "q8b-ram=1", "exc-name=mobileactivationd", "q8b-rtc=1", "x" * 991):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 m4_standalone.validate_boot_args(args + " " + extra)
         with self.assertRaises(SystemExit):

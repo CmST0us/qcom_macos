@@ -21,6 +21,7 @@ import zlib
 TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 import power  # noqa: E402
+from m4_activation import handoff_arguments  # noqa: E402
 from m4_graphics import (EXPORT_BLOCKS, FRAME_BLOCKS, FRAME_BYTES, LOG_BLOCKS,
                          check_export, large_trial_args_match)  # noqa: E402
 
@@ -184,6 +185,8 @@ def publish(info, esp, header, dry_run):
     else:
         require(magic == b"QFB2", "Trial format mismatch")
     loader = START.read_bytes()
+    if info.get("activation_reports"):
+        require(b"Q8B RTC:" in loader, "Rebuild Q8BStart with the trial clock reader")
     require(b"M3B_ONESHOT" in loader and "kernel.macho.gpuaddon".encode("utf-16-le") in loader,
             "Build QFB2-capable Q8BStart.efi first")
     files = [START, flag]
@@ -269,6 +272,8 @@ def capture_early(out, early):
 
 
 def capture(armed, boot, header):
+    if armed.get("activation_reports"):
+        armed["host_utc_after"] = int(time.time())
     boot_id = shell("cat /proc/sys/kernel/random/boot_id")
     require(boot_id != armed["boot_id"], "Still in the original Ubuntu boot")
     out = TOP / "out/hardware-captures" / armed["tag"]
@@ -293,8 +298,11 @@ def capture(armed, boot, header):
             and after.get("efi/q8b/q8bstart.efi") == armed["loader_sha256"],
             "Unexpected ESP files after trial")
     log = (out / "XNU_PREBOOT.LOG").read_text()
+    lines = log.splitlines()
+    expected_args = handoff_arguments(armed, lines)
     require("QFB2 id=0x" + armed["tag"][4:] in log and "Verified QFB2 crc32=0x" + armed["crc32"] in log
-            and "BootArgs: " + armed["boot_args"] in log, "UEFI log does not match the armed trial")
+            and [line for line in lines if line.startswith("BootArgs:")] == ["BootArgs: " + expected_args],
+            "UEFI log does not match the armed trial")
     require(store_state(armed, header) == "m3b-resume", "No persisted Data header after boot")
     if "store_generation" in armed:
         generation, = struct.unpack_from("<I", header, 56)
@@ -437,6 +445,8 @@ def main():
             info["store_before"] = store_digest()
         if action == "run":
             supply = prepare_power()
+        if info.get("activation_reports"):
+            info["host_utc_before"] = int(time.time())
         prior = TRIAL / "armed.json"
         if prior.exists():
             old = json.loads(prior.read_text())

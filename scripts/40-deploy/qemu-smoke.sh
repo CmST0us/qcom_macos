@@ -307,6 +307,22 @@ if [ "$M3B" = 1 ]; then
   grep -q 'DarwinBoot read entire QFB2 kernel from memory' "$PREBOOT_LOG" || die "未完整读取 QFB2 内核"
   grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "缺少 Data"
   grep -Eq 'QFB2 trust=[1-9][0-9]* addon=[1-9][0-9]*' "$PREBOOT_LOG" || die "缺少 M3b 挂载工具"
+  python3 -B - "$SCRIPTS_DIR/lib" "$BUILD_DIR/m3b/trial/trial.json" "$PREBOOT_LOG" <<'PY'
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from m4_activation import handoff_arguments
+
+trial = json.loads(Path(sys.argv[2]).read_text())
+lines = Path(sys.argv[3]).read_text().splitlines()
+expected = handoff_arguments(trial, lines)
+if [line for line in lines if line.startswith("BootArgs:")] != ["BootArgs: " + expected]:
+    raise SystemExit("QEMU boot arguments differ from the trial and RTC sample")
+if len(expected.encode("ascii")) >= 1024:
+    raise SystemExit("DarwinBoot command line overflow")
+print(f"[QEMU] verified {len(expected)} boot argument bytes")
+PY
   log "PASS: QFB2 kernel, ADT, Data and arguments consumed"
 elif [ "$BOOT_MODE" = usb-boot ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
   MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/AUTO_BOOT.FLAG >/dev/null

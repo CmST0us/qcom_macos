@@ -1072,6 +1072,135 @@ void boot_cache_loader_log_capture(unsigned now) {
   }
 }
 
+#if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
+#include <uuid/uuid.h>
+#include "Q8BActivationReport.h"
+extern uuid_string_t bootsessionuuid_string;
+
+// Only boot_process_probe owns the PID list and directory cursor.
+enum { ActivationLimit = 4, ActivationDirBytes = 8192 };
+static unsigned activation_pids[ActivationLimit], activation_report_count;
+
+struct activation_scan {
+  size_t budget;
+  unsigned files, read, matched;
+  bool deferred;
+};
+
+static void activation_report_read(vnode_t file, vfs_context_t ctx, struct activation_scan *scan) {
+  if (vnode_vtype(file) != VREG || vnode_authorize(file, NULLVP, KAUTH_VNODE_READ_DATA, ctx)) return;
+  struct vnode_attr va;
+  VATTR_INIT(&va);
+  VATTR_WANTED(&va, va_data_size);
+  if (vnode_getattr(file, &va, ctx) || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
+      !va.va_data_size || va.va_data_size > 256 * 1024) return;
+  const size_t length = (size_t)va.va_data_size;
+  if (length > scan->budget) {
+    scan->deferred = true;
+    return;
+  }
+  char *data = IOMallocData(length);
+  if (!data) return;
+  scan->budget -= length;
+  int resid = (int)length;
+  int error = vn_rdwr(UIO_READ, file, data, (int)length, 0, UIO_SYSSPACE, 0,
+                      vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+  unsigned pid = 0, category = 0;
+  if (!error && !resid) {
+    ++scan->read;
+    category = (unsigned)q8b_classify_activation_report(data, length, bootsessionuuid_string, &pid);
+  }
+  IOFreeData(data, length);
+  if (category < 1 || category > 3 || pid <= 1) return;
+  ++scan->matched;
+  // Keep room for a later OIC error and for one with explicit SEP detail.
+  if ((category == 1 && activation_report_count >= 2) ||
+      (category == 2 && activation_report_count >= 3)) return;
+  for (unsigned i = 0; i < activation_report_count; ++i)
+    if (activation_pids[i] == pid) return;
+  activation_pids[activation_report_count++] = pid;
+  printf("[Q8B] activation-report pid=%u category=%u\n", pid, category);
+}
+
+void q8b_activation_report_capture(unsigned exits) {
+  const unsigned limit = exits < ActivationLimit ? exits : ActivationLimit;
+  if (activation_report_count >= limit || !bootsessionuuid_string[0]) return;
+  static const char path[] BDE_DC = "/Library/Logs/DiagnosticReports";
+  static const char prefix[] = "mobileactivationd-";
+  static const char suffix[] = ".ips";
+  const size_t prefix_len = sizeof prefix - 1, suffix_len = sizeof suffix - 1;
+  // Only XNU can supply the next page offset. Replay a partial page by
+  // counting candidates again, even when that page carried the EOF flag.
+  static off_t offset;
+  static unsigned skip;
+  struct activation_scan scan = {.budget = 512 * 1024};
+  unsigned errors = 0;
+  bool full = false;
+  vfs_context_t ctx = vfs_context_kernel();
+  vnode_t dir = NULLVP;
+  char *buffer = NULL;
+  uio_t uio = NULL;
+  if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &dir, ctx) || vnode_vtype(dir) != VDIR ||
+      vnode_authorize(dir, NULLVP, KAUTH_VNODE_LIST_DIRECTORY | KAUTH_VNODE_SEARCH, ctx)) goto failed;
+  buffer = IOMallocData(ActivationDirBytes);
+  uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
+  if (!buffer || !uio) goto failed;
+  for (unsigned page = 0; page < 2 && !full; ++page) {
+    int eof = 0, count = 0;
+    if (uio_addiov(uio, CAST_USER_ADDR_T(buffer), ActivationDirBytes) ||
+        VNOP_READDIR(dir, uio, 0, &eof, &count, ctx)) goto failed;
+    const size_t resid = (size_t)uio_resid(uio);
+    if (resid == ActivationDirBytes && eof) goto reset;
+    if (resid >= ActivationDirBytes) goto failed;
+    const size_t got = ActivationDirBytes - resid;
+    unsigned seen = 0;
+    for (size_t at = 0; at < got;) {
+      if (got - at < offsetof(struct dirent, d_name)) goto failed;
+      const struct dirent *d = (const struct dirent *)(buffer + at);
+      const size_t len = d->d_namlen;
+      if (d->d_reclen > got - at || d->d_reclen % _Alignof(struct dirent) ||
+          d->d_reclen <= offsetof(struct dirent, d_name) + len || len >= sizeof d->d_name) goto failed;
+      at += d->d_reclen;
+      if (!d->d_ino || (d->d_type != DT_REG && d->d_type != DT_UNKNOWN) ||
+          len < prefix_len + suffix_len || strnlen(d->d_name, len + 1) != len ||
+          strchr(d->d_name, '/') || memcmp(d->d_name, prefix, prefix_len) ||
+          memcmp(d->d_name + len - suffix_len, suffix, suffix_len)) continue;
+      if (++seen <= skip) continue;
+      if (full) goto done;
+      vnode_t file = NULLVP;
+      if (!vnode_lookupat(d->d_name, VNODE_LOOKUP_NOFOLLOW_ANY | VNODE_LOOKUP_NOCROSSMOUNT,
+                          &file, ctx, dir)) {
+        activation_report_read(file, ctx, &scan);
+        vnode_put(file);
+        if (scan.deferred) goto done;
+      }
+      skip = seen;
+      ++scan.files;
+      full = scan.files == 8 || !scan.budget || activation_report_count >= limit;
+    }
+    if (eof) goto reset;
+    const off_t next = uio_offset(uio);
+    if (!next || next == offset) goto failed;
+    offset = next;
+    skip = 0;
+    uio_reset(uio, offset, UIO_SYSSPACE, UIO_READ);
+  }
+  goto done;
+failed:
+  ++errors;
+reset:
+  offset = 0;
+  skip = 0;
+done:
+  if (uio) uio_free(uio);
+  if (buffer) IOFreeData(buffer, ActivationDirBytes);
+  if (dir) vnode_put(dir);
+  // Each attempted file either yielded a complete read or counts as an error.
+  printf("[Q8B] activation-scan files=%u read=%u errors=%u matched=%u\n",
+         scan.files, scan.read, errors + scan.files - scan.read, scan.matched);
+}
+#endif
+
 enum {DiagMaxFiles = 128, DiagPath = 192, DiagDepth = 0, DiagChunk = 256 * 1024, DiagNote = 32768};
 struct diag_file {char path[DiagPath]; uint64_t size, offset; uint32_t mode, uid, gid, root, keep;};
 static struct diag_file *diag_files;

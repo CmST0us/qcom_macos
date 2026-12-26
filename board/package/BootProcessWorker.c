@@ -3,11 +3,15 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <kern/misc_protos.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <string.h>
 
 extern int nprocs;
-extern void boot_process_capture(void);
+extern void boot_process_capture(int trace_activation);
 extern void q8b_footprint_capture(void);
+extern unsigned q8b_activation_exits(void);
+extern void q8b_activation_report_capture(unsigned exits);
 static unsigned started;
 static unsigned stacks, memory;
 
@@ -15,10 +19,36 @@ static void capture_worker(void *argument, wait_result_t result) {
   (void)argument;
   (void)result;
   thread_set_thread_name(current_thread(), "boot_process_probe");
+  unsigned ram = 0, last_exits = 0, attempts = 0, scans = 0;
+  unsigned duration = 0;
+  uint64_t next_scan = 0;
+  // Leave room for one extra character so longer exception filters cannot match.
+  char name[sizeof("mobileactivationd") + 1];
+  const int reports = stacks == 1 && memory == 1 &&
+      PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) && ram == 1 &&
+      PE_parse_boot_arg_str("exc-name", name, sizeof name) && !strcmp(name, "mobileactivationd");
+  if (reports) {
+    PE_parse_boot_argn("autoreset", &duration, sizeof duration);
+    printf("[Q8B] activation-report enabled\n");
+  }
   for (;;) {
     if (nprocs > 0) {
       if (memory == 1) q8b_footprint_capture();
-      if (stacks == 1) boot_process_capture();
+      if (stacks == 1) boot_process_capture(reports);
+      if (reports && scans < 16) {
+        const unsigned exits = q8b_activation_exits();
+        if (exits != last_exits) {
+          last_exits = exits;
+          attempts = 3;  // ReportCrash may finish several seconds after exit.
+        }
+        if (attempts && mach_absolute_time() >= next_scan) {
+          --attempts;
+          ++scans;
+          q8b_activation_report_capture(exits);
+          // Spread the I/O budget over the trial even when ReportCrash is late.
+          clock_interval_to_deadline((duration + 15) / 16, NSEC_PER_SEC, &next_scan);
+        }
+      }
     }
     assert_wait_timeout((event_t)&started, THREAD_UNINT, 2000, NSEC_PER_MSEC);
     thread_block(THREAD_CONTINUE_NULL);

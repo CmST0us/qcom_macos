@@ -400,6 +400,8 @@ struct trial_inputs {
     UINTN args_size;
 };
 
+enum { STATIC_ARGS_LIMIT = 990, BOOT_ARGS_CAP = 1024 };
+
 static EFI_STATUS copy_trial_file(EFI_BOOT_SERVICES *bs, struct kernel_file *file,
                                   const UINT8 *source, UINTN length) {
     void *buffer = NULL;
@@ -425,7 +427,7 @@ static EFI_STATUS inspect_bundle(const UINT8 *data, UINTN size, struct bundle_la
     UINT64 base = (UINT64)lengths.kernel + lengths.adt + lengths.seed + lengths.args;
     if (base > size - sizeof(lengths) ||
         !lengths.kernel || !lengths.adt || lengths.adt > 16 * 1024 * 1024 ||
-        lengths.seed < 32 || !lengths.args || lengths.args > 990) return EFI_INVALID_PARAMETER;
+        lengths.seed < 32 || !lengths.args || lengths.args > STATIC_ARGS_LIMIT) return EFI_INVALID_PARAMETER;
 
     const UINT8 *seed = data + lengths.kernel + lengths.adt;
     const UINT8 *args = seed + lengths.seed;
@@ -679,6 +681,144 @@ static void count_auto_boot(EFI_FILE_PROTOCOL *root, int previous) {
     write_named_bytes(root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT", &next, 1);
 }
 
+/* The board RTC runs in UTC even when firmware leaves the zone unspecified.
+ * Only the adjustment policy bit may be set. Active DST is ambiguous here. */
+static UINT32 rtc_utc_seconds(const EFI_TIME *time) {
+    if (time->Year < 2025 || time->Year > 2099 || time->Month < 1 || time->Month > 12 ||
+        time->Day < 1 || time->Hour > 23 || time->Minute > 59 || time->Second > 59 ||
+        time->Nanosecond >= 1000000000 ||
+        (time->TimeZone != 0 && time->TimeZone != EFI_UNSPECIFIED_TIMEZONE) ||
+        (time->Daylight & ~EFI_TIME_ADJUST_DAYLIGHT)) return 0;
+
+    /* Every fourth year from 1970 through 2099 is leap, including 2000. */
+    UINT8 month_days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (time->Year % 4 == 0) month_days[1]++;
+    if (time->Day > month_days[time->Month - 1]) return 0;
+
+    UINT32 leap_days = (time->Year - 1u) / 4 - 1969u / 4;
+    UINT32 days = (time->Year - 1970u) * 365 + leap_days + time->Day - 1;
+    for (UINTN month = 1; month < time->Month; month++) days += month_days[month - 1];
+    return days * 86400u + time->Hour * 3600u + time->Minute * 60u + time->Second;
+}
+
+struct physical_counter {
+    UINT64 ticks, frequency;
+};
+
+static struct physical_counter read_physical_counter(void) {
+    struct physical_counter counter;
+    __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(counter.frequency));
+    __asm__ volatile("isb\n\tmrs %0, CNTPCT_EL0" : "=r"(counter.ticks) :: "memory");
+    return counter;
+}
+
+/* The QFB2 argument bytes have no terminator. Match whole fields in the copy. */
+static int arg_equals(const CHAR16 *start, const CHAR16 *end, const char *value) {
+    while (start < end && *value && *start == (UINT8)*value) {
+        start++;
+        value++;
+    }
+    return start == end && !*value;
+}
+
+/* The 990-byte cap keeps a scan of earlier keys bounded without extra storage. */
+static int earlier_key(const CHAR16 *args, const CHAR16 *key, UINTN size) {
+    for (const CHAR16 *prior = args; prior < key; prior++) {
+        if (*prior == ' ' || (prior != args && prior[-1] != ' ')) continue;
+        UINTN i = 0;
+        while (i < size && prior[i] == key[i]) i++;
+        if (i == size && (prior[i] == ' ' || prior[i] == '=')) return 1;
+    }
+    return 0;
+}
+
+static int append_rtc_arg(CHAR16 *args, UINTN length, UINT64 stamp) {
+    char suffix[sizeof(" q8b-rtc=0x") + 16];
+    if (length > BOOT_ARGS_CAP - sizeof(suffix)) return 0;
+    LOGBUF arg = { suffix, sizeof(suffix), 0 };
+    lb_str(&arg, " q8b-rtc=");
+    lb_hex(&arg, stamp, 16);
+    for (UINTN i = 0; i < arg.len; i++) args[length++] = suffix[i];
+    args[length] = 0;
+    return 1;
+}
+
+static void append_trial_rtc(CHAR16 *args, UINTN length, EFI_RUNTIME_SERVICES *rt,
+                             struct physical_counter (*read_counter)(void), LOGBUF *lb) {
+    int activation = 0, ram = 0, duplicate = 0;
+    const CHAR16 *cursor = args;
+    const CHAR16 *end = args + length;
+    while (cursor < end) {
+        while (cursor < end && *cursor == ' ') cursor++;
+        const CHAR16 *start = cursor;
+        while (cursor < end && *cursor != ' ' && *cursor != '=') cursor++;
+        const CHAR16 *key_end = cursor;
+        while (cursor < end && *cursor != ' ') cursor++;
+        activation |= arg_equals(start, cursor, "exc-name=mobileactivationd");
+        ram |= arg_equals(start, cursor, "q8b-ram=1");
+        if (arg_equals(start, key_end, "q8b-rtc") || earlier_key(args, start, key_end - start))
+            duplicate = 1;
+    }
+    if (!activation || !ram) return;
+
+    EFI_TIME time = {0};
+    if (duplicate || !rt || !rt->GetTime ||
+        rt->GetTime(&time, NULL) != EFI_SUCCESS) goto unavailable;
+    UINT32 utc = rtc_utc_seconds(&time);
+    if (!utc) goto unavailable;
+    struct physical_counter counter = read_counter();
+    if (!counter.frequency || counter.frequency > UINT32_MAX) goto unavailable;
+    UINT64 seconds = counter.ticks / counter.frequency;
+    if (seconds > UINT32_MAX || !append_rtc_arg(args, length, ((UINT64)utc << 32) | seconds))
+        goto unavailable;
+
+    lb_str(lb, "Q8B RTC: utc="); lb_dec(lb, utc);
+    lb_str(lb, " counter="); lb_dec(lb, seconds);
+    lb_str(lb, " zone="); lb_dec(lb, time.TimeZone); lb_str(lb, "\r\n");
+    return;
+
+unavailable:
+    lb_str(lb, "Q8B RTC: unavailable\r\n");
+}
+
+static UINTN load_boot_args(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
+                            const struct trial_inputs *trial, CHAR16 *args) {
+    static const CHAR16 default_args[] =
+        u"-v serial=3 vc-text=1 debug=0x14e -enable_kprintf_spam kt_fixed_zones=120 "
+        u"-no_slto_panic use_contiguous_hint=0 timebase-hz=24000000 acm_fastsim=1 "
+        u"kernel_stack_pages=2 window-auto=0";
+    void *buffer = trial->args;
+    UINTN length = trial->args_size;
+    if (!buffer && EFI_ERROR(read_file_all(bs, root, u"\\EFI\\Q8B\\BOOT_ARGS.TXT", &buffer, &length)))
+        length = 0;
+    if (length > STATIC_ARGS_LIMIT) length = STATIC_ARGS_LIMIT;
+    const char *src = buffer;
+    while (length && (src[length - 1] == '\r' || src[length - 1] == '\n' ||
+                      src[length - 1] == ' ' || src[length - 1] == '\t' || !src[length - 1])) {
+        length--;
+    }
+    if (length) {
+        for (UINTN i = 0; i < length; i++) {
+            UINT8 c = (UINT8)src[i];
+            args[i] = (c >= 0x20 && c <= 0x7e) ? c : ' ';
+        }
+        args[length] = 0;
+    } else {
+        memcpy(args, default_args, sizeof(default_args));
+    }
+    if (buffer && !trial->args) bs->FreePool(buffer);
+    return length;
+}
+
+static void finalize_boot_args(CHAR16 *args, UINTN length, const struct trial_inputs *trial,
+                               EFI_RUNTIME_SERVICES *rt, struct physical_counter (*read_counter)(void),
+                               LOGBUF *lb) {
+    lb_str(lb, "ArgsSource: ");
+    lb_str(lb, trial->args ? "QFB2\r\n" : length ? "BOOT_ARGS.TXT\r\n" : "default\r\n");
+    if (trial->args && length) append_trial_rtc(args, length, rt, read_counter, lb);
+    lb_str(lb, "BootArgs: "); lb_wstr(lb, args); lb_str(lb, "\r\n");
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
     EFI_STATUS st;
@@ -835,36 +975,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 
     if (boot_xnu && loader && loader->Boot && li && li->DeviceHandle && root) {
         EFI_HANDLE volume = download.handle ? download.handle : li->DeviceHandle;
-        CHAR16 boot_args[1000];
-        static const CHAR16 default_args[] =
-            u"-v serial=3 vc-text=1 debug=0x14e -enable_kprintf_spam kt_fixed_zones=120 "
-            u"-no_slto_panic use_contiguous_hint=0 timebase-hz=24000000 acm_fastsim=1 "
-            u"kernel_stack_pages=2 window-auto=0";
-
-        void *args_buf = trial.args;
-        UINTN args_sz = trial.args_size;
-        int got_file_args = 0;
-        if ((args_buf || !EFI_ERROR(read_file_all(BS, root, u"\\EFI\\Q8B\\BOOT_ARGS.TXT", &args_buf, &args_sz))) && args_buf && args_sz > 0) {
-            UINTN n = args_sz > 990 ? 990 : args_sz;
-            const char *src = (const char *)args_buf;
-            while (n > 0 && (src[n - 1] == '\r' || src[n - 1] == '\n' || src[n - 1] == ' ' || src[n - 1] == '\t' || src[n - 1] == '\0')) {
-                n--;
-            }
-            if (n > 0) {
-                for (UINTN i = 0; i < n; i++) {
-                    unsigned char c = (unsigned char)src[i];
-                    boot_args[i] = (c >= 0x20 && c <= 0x7e) ? (CHAR16)c : (CHAR16)' ';
-                }
-                boot_args[n] = 0;
-                got_file_args = 1;
-            }
-            if (!trial.args) BS->FreePool(args_buf);
-        }
-        if (!got_file_args) {
-            UINTN i = 0;
-            while (default_args[i] && i < 999) { boot_args[i] = default_args[i]; i++; }
-            boot_args[i] = 0;
-        }
+        CHAR16 boot_args[BOOT_ARGS_CAP];
+        UINTN args_length = load_boot_args(BS, root, &trial, boot_args);
 
         const CHAR16 *kpath = Q8B_KERNEL_PATH;
         void *rd_buf = trial.seed;
@@ -883,8 +995,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         } else {
             lb_str(&lb, "none\r\n");
         }
-        lb_str(&lb, "ArgsSource: "); lb_str(&lb, trial.args ? "QFB2\r\n" : got_file_args ? "BOOT_ARGS.TXT\r\n" : "default\r\n");
-        lb_str(&lb, "BootArgs: "); lb_wstr(&lb, boot_args); lb_str(&lb, "\r\n");
+        finalize_boot_args(boot_args, args_length, &trial, SystemTable->RuntimeServices,
+                           read_physical_counter, &lb);
         lb_str(&lb, "Calling Loader->Boot()...\r\n");
 
         if (auto_boot) count_auto_boot(root, fail_cnt);

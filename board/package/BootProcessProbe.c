@@ -155,7 +155,7 @@ static int capture(proc_t p,void *arg) {
  if(trace_slot[index] && boot_ui_trace_task)boot_ui_trace_task(task,index,proc_pid(p),name,slide);
  capture_seen=capture_seen+1;return PROC_RETURNED;
 }
-void boot_process_capture(void) {
+void boot_process_capture(int trace_activation) {
  // Exactly one capture worker. Refuse reentry without waiting or modifying its
  // partial results, including in host failure-injection checks.
  if(__atomic_exchange_n(&boot_process_busy,1,__ATOMIC_ACQUIRE))return;
@@ -168,7 +168,9 @@ void boot_process_capture(void) {
   if (PE_parse_boot_argn("q8b-ram", &trial, sizeof trial) && trial == 1) {
    targets[1] = "Setup Assistant";
    targets[2] = "WindowServer";
-   targets[3] = "loginwindow";
+   // An activation trial needs the registration caller and the crash in
+   // the same boot. The explicit boot-ui-focus3 override below still wins.
+   targets[3] = trace_activation ? "mdmclient" : "loginwindow";
    targets[4] = "Language Chooser";
    trace_slot[3] = trace_slot[4] = 1;
   }

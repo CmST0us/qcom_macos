@@ -19,7 +19,8 @@ def validate_boot_args(args: str):
         raise SystemExit("M4 boot arguments would be truncated or changed by Q8BStart")
     words = args.split()
     keys = {word.partition("=")[0] for word in words}
-    forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi"}
+    forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
+                 "exc-name", "q8b-ram", "q8b-rtc"}
     if len(keys) != len(words) or keys & forbidden:
         raise SystemExit("Duplicate, trial or unsafe M4 boot arguments")
     required = (

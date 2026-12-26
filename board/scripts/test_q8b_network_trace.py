@@ -58,7 +58,7 @@ struct proc {
 typedef struct proc *proc_t;
 static struct proc setup, chooser, server, login, daemon, agent;
 static proc_t list[] = {&agent, &server, &setup, &login, &chooser, &daemon};
-static bool network;
+static bool network, activation;
 static int rename_pid, exited_pid;
 static int PE_parse_boot_argn(const char *name, void *value, int size) {
     if (!strcmp(name,"q8b-ram")) { *(unsigned *)value=1; return 1; }
@@ -116,7 +116,7 @@ static void wait_on(proc_t p,unsigned index,int peer,uint64_t options) {
     regs[3]=peer;
 }
 static void check(int expected) {
-    boot_process_capture();
+    boot_process_capture(activation);
     boot_process_snapshot();
     assert(interrupts && !boot_process_busy && !trace_lock);
     assert(published_pid[0]==747 && published_pid[1]==106 && published_pid[3]==324);
@@ -129,7 +129,7 @@ static void check(int expected) {
         char head[48],rows[12][120];
         snprintf(head,sizeof head,"STKT p%d ",expected);
         assert(boot_ui_trace_role_rows(2,rows,12,2)>=6 && !strncmp(rows[0],head,strlen(head)));
-        snprintf(head,sizeof head,"%s p%d ",network?"mdmclient":"loginwindow",expected);
+        snprintf(head,sizeof head,"%s p%d ",network || activation ? "mdmclient" : "loginwindow",expected);
         assert(!strncmp(boot_process_rows[3],head,strlen(head)));
     }
     for (unsigned i=0;i<sizeof list/sizeof list[0];++i)
@@ -146,6 +146,13 @@ int main(void) {
     wait_on(&setup,0,189,sync);
     wait_on(&chooser,0,781,sync);
     check(107);
+    activation=true;
+    chrono_focus_initialized=0;
+    check(189);
+    wait_on(&setup,0,0,0);
+    check(781);
+    wait_on(&setup,0,189,sync);
+    activation=false;
     network=true;
     chrono_focus_initialized=0;
     check(189);

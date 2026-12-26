@@ -75,6 +75,13 @@ class SetupTraceTests(unittest.TestCase):
                 self.assertEqual(graphics.diagnose_setup_trace(*capture(bad)).activation_query_samples, 0)
         self.assertEqual(graphics.diagnose_setup_trace(*capture(paired)).activation_query_samples, 1)
 
+        chooser = ("[q8b-ui] chooser=329 setup=0\nSTKU p329 cache+abcd image=1234 fperr=2\n"
+                   "STKU#3 x1 p189(mdmclient) 1 2\n")
+        groups = capture(chooser + server + "\n" + worker, chooser + server.replace("p189", "p779") + "\n" + worker,
+                         chooser.replace("chooser=329", "chooser=0"), chooser + "STKU#4 x1 p191(mdmclient) 1 2")
+        self.assertEqual(graphics.diagnose_setup_trace(*groups),
+                         graphics.SetupTrace(chooser_peers=2, chooser_queries=1))
+
     def test_orderly_shutdown_preserves_the_deadline_sample(self):
         screen = "[q8b-gop] shot=1/42/00000000 fail=0"
         stopped = screen + "\n[reset]\nq8b-psci off=1 reset=1\nautoreset: orderly reboot started"
@@ -179,12 +186,15 @@ class SetupTraceTests(unittest.TestCase):
         captures = ROOT / "out/hardware-captures"
         for tag, expected, error in (
             ("m3b-1d085297", graphics.SetupTrace(valid_samples=176, hits=103, truncated=1,
-                                               first_s=336, last_s=540), "NO_OWNERS_ALERT"),
+                                               first_s=336, last_s=540, chooser_peers=101), "NO_OWNERS_ALERT"),
             ("m3b-fb7c0550", graphics.SetupTrace(valid_samples=244, network_samples=111,
-                                               network_first_s=620, network_last_s=840), "仍在初始设置"),
+                                               network_first_s=620, network_last_s=840,
+                                               chooser_peers=183), "仍在初始设置"),
             ("m3b-d4c5ced0", graphics.SetupTrace(valid_samples=300, network_samples=249,
                                                network_first_s=482, network_last_s=1440,
+                                               chooser_peers=99, chooser_queries=99,
                                                network_service_samples=249, activation_query_samples=249), "仍在初始设置"),
+            ("m3b-4bb9319e", graphics.SetupTrace(chooser_peers=48), "仍在初始设置"),
             ("m3b-c2392b7c", graphics.SetupTrace(), "GOP 画面接近纯色，缺少可见界面内容$"),
         ):
             with self.subTest(tag=tag):

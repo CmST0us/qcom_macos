@@ -17,6 +17,7 @@
 #include "BootTime.h"
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include "Q8BTrialClock.h"
 #include <mach/mach_time.h>
 #include <machine/machine_routines.h>
 #include <string.h>
@@ -775,6 +776,32 @@ static void diag_thread(void *arg, wait_result_t wait) {
 
 static uint64_t log_ticks(void) {uint64_t v; __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(v)); return v;}
 
+// ArmDTPlatform initializes the calendar before native_source_storage_start.
+// Register the read-only board clock at early boot, before IOKit asks for UTC.
+extern void armdt_platform_clock_register(int (*read)(uint64_t *), void (*set)(uint64_t));
+extern volatile uint64_t armdt_platform_clock_floor;
+static uint64_t trial_rtc, trial_clock_read;
+static int trace_calendar;
+
+static int q8b_read_clock(uint64_t *seconds) {
+  uint64_t frequency;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+  if (q8b_trial_utc(trial_rtc, log_ticks(), frequency, seconds)) return 1;
+  __atomic_store_n(&trial_clock_read, *seconds, __ATOMIC_RELEASE);
+  return 0;
+}
+
+static void q8b_clock_start(void) {
+  char name[32];
+  unsigned ram = 0;
+  if (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
+      !PE_parse_boot_arg_str("exc-name", name, sizeof name) || strcmp(name, "mobileactivationd")) return;
+  trace_calendar = 1;
+  if (PE_parse_boot_argn("q8b-rtc", &trial_rtc, sizeof trial_rtc) && trial_rtc)
+    armdt_platform_clock_register(q8b_read_clock, NULL);
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, q8b_clock_start);
+
 // Appends a text row without its trailing blanks; returns the new length (never past cap - 1).
 static size_t put(char *out, size_t at, size_t cap, const char *text, size_t max) {
   size_t n = strnlen(text, max);
@@ -815,6 +842,10 @@ static unsigned q8b_ui_execs, q8b_ui_exits;
 static unsigned q8b_ui_wait_status[UiCount];
 // The on-demand service can start and exit between two display snapshots.
 static unsigned activation_starts, activation_exits, activation_status;
+unsigned q8b_activation_exits(void) {
+  return __atomic_load_n(&activation_exits, __ATOMIC_ACQUIRE);
+}
+
 static int ui_pid(unsigned index) {
   return __atomic_load_n(&q8b_ui_pids[index], __ATOMIC_ACQUIRE);
 }
@@ -829,7 +860,7 @@ unsigned q8b_ui_status(char *row, unsigned cap) {
       __atomic_load_n(&q8b_ui_wait_status[1], __ATOMIC_RELAXED),
       __atomic_load_n(&q8b_ui_wait_status[2], __ATOMIC_RELAXED),
       __atomic_load_n(&activation_starts, __ATOMIC_RELAXED),
-      __atomic_load_n(&activation_exits, __ATOMIC_ACQUIRE),
+      q8b_activation_exits(),
       __atomic_load_n(&activation_status, __ATOMIC_RELAXED));
 }
 
@@ -908,6 +939,15 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     if (q8b_uart_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     q8b_ui_status(row, sizeof row);
     at = put(out, at, cap, row, sizeof row);
+    if (trace_calendar) {
+      clock_sec_t utc;
+      clock_usec_t micros;
+      clock_get_calendar_microtime(&utc, &micros);
+      snprintf(row, sizeof row, "[q8b-clock] utc=%lu read=%llu floor=%llu",
+               (unsigned long)utc, (unsigned long long)__atomic_load_n(&trial_clock_read, __ATOMIC_ACQUIRE),
+               (unsigned long long)armdt_platform_clock_floor);
+      at = put(out, at, cap, row, sizeof row);
+    }
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
     if (q8b_footprint_status(row, sizeof row)) {
       at = put(out, at, cap, "[q8b-footprint]", 16);

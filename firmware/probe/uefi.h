@@ -124,9 +124,26 @@ struct EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL {
     void *Mode;
 };
 
+#define EFI_UNSPECIFIED_TIMEZONE 0x07ff
+#define EFI_TIME_ADJUST_DAYLIGHT 0x01
+#define EFI_TIME_IN_DAYLIGHT     0x02
+
+typedef struct {
+    UINT16 Year;
+    UINT8 Month, Day, Hour, Minute, Second, Pad1;
+    UINT32 Nanosecond;
+    int16_t TimeZone;
+    UINT8 Daylight, Pad2;
+} EFI_TIME;
+
+typedef struct {
+    UINT32 Resolution, Accuracy;
+    BOOLEAN SetsToZero;
+} EFI_TIME_CAPABILITIES;
+
 typedef struct {
     EFI_TABLE_HEADER Hdr;
-    void *GetTime;
+    EFI_STATUS (*GetTime)(EFI_TIME *Time, EFI_TIME_CAPABILITIES *Capabilities);
     void *SetTime;
     void *GetWakeupTime;
     void *SetWakeupTime;
