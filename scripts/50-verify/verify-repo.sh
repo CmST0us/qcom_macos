@@ -74,6 +74,7 @@ bash "$SCRIPTS_DIR/20-kernel/test-isa-emu.sh"
 mkdir -p "$BUILD_DIR/m4"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_uart.cpp" -o "$BUILD_DIR/m4/test-uart"
 "$BUILD_DIR/m4/test-uart"
+"$python" -B "$BOARD_DIR/scripts/test_q8b_network_trace.py"
 "$python" -B "$REPO_ROOT/firmware/loader/test_qfb_delta.py"
 "$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m4_*.py'
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh"

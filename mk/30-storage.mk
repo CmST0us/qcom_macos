@@ -39,6 +39,7 @@ m4-pack:
 	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" ./scripts/lib/m3b_bundle.py build/m3b/m3b-resume --seconds "$(M3B_SECONDS)" \
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \
 		$(if $(filter 1,$(M4_TRACE)),--trace,) $(if $(filter network,$(M4_TRACE)),--trace network,) \
+		$(if $(filter activation,$(M4_TRACE)),--trace activation,) \
 		--delta-base build/m4/firmware-base.macho)
 
 m3b-pack: m3b-stage

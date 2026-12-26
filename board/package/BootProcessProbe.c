@@ -85,6 +85,7 @@ extern void boot_ui_trace_begin(void) __attribute__((weak_import));
 extern void boot_ui_trace_task(task_t,unsigned,int,const char *,unsigned) __attribute__((weak_import));
 extern void boot_ui_trace_publish(void) __attribute__((weak_import));
 extern int boot_ui_trace_role_peer(unsigned) __attribute__((weak_import));
+extern int boot_ui_trace_network_peer(void) __attribute__((weak_import));
 
 volatile unsigned boot_process_passes,boot_process_seen;
 volatile unsigned boot_process_attempts,boot_process_busy;
@@ -98,6 +99,7 @@ static const char *targets[]={"launchd","backboardd","SpringBoard","PreBoard","r
 // follow_pid[1] the one that process sends to (traced in slot 1, role B); 0 = nothing to follow.
 static unsigned follow_enabled;
 static int follow_pid[2];
+static bool network_trace;
 // SpringBoard and backboardd keep their own slots (2, 3) even when the chain leads to them.
 static int followed_slot(proc_t p) {
  int pid=proc_pid(p);const char *name=proc_best_name(p);
@@ -107,13 +109,13 @@ static int followed_slot(proc_t p) {
  return 10;
 }
 static int selected(proc_t p,void *arg) {
- (void)arg;
+ if(arg)return proc_pid(p)==*(const int *)arg;
  const char *name=proc_best_name(p);
+ if(network_trace && !strcmp(name,targets[3]))return 0;
  for(unsigned i=0;i<10;++i)if(!strcmp(name,targets[i]))return 1;
  return proc_pid(p)==0 || followed_slot(p)<10;
 }
 static int capture(proc_t p,void *arg) {
- (void)arg;
  const char *name=proc_best_name(p);unsigned index=10;
  for(unsigned i=0;i<10;++i)if(!strcmp(name,targets[i])){index=i;break;}
  if(proc_pid(p)==0)index=9;
@@ -121,6 +123,10 @@ static int capture(proc_t p,void *arg) {
  // A slot the chain uses belongs to the followed process only (runningboardd/PreBoard would mix their threads into its trace).
  else if((index==4 && follow_pid[0]>0) || (index==1 && follow_pid[1]>0))index=10;
  if(index==10)return PROC_RETURNED;
+ // Recheck the name under the process reference. Only the directed pass owns T.
+ if(arg) {
+  if(index!=3 || proc_pid(p)!=*(const int *)arg)return PROC_RETURNED;
+ } else if(network_trace && index==3)return PROC_RETURNED;
  task_t task=proc_task(p);
  if(!task || !task_lock_try(task)) {
   snprintf(capture_rows[index],120,"%.18s p%d task unavailable/busy",name,proc_pid(p));return PROC_RETURNED;
@@ -185,6 +191,9 @@ void boot_process_capture(void) {
   }
   PE_parse_boot_argn("boot-ui-follow",&follow_enabled,sizeof(follow_enabled));
   if(follow_enabled==1)trace_slot[4]=trace_slot[1]=1;
+  network_trace=trial==1 && follow_enabled!=1 &&
+                !strcmp(targets[1],"Setup Assistant") && !strcmp(targets[2],"WindowServer") &&
+                !strcmp(targets[3],"mdmclient") && !strcmp(targets[4],"Language Chooser");
   chrono_focus_initialized=1;
  }
  // The previous pass's traces name the next processes to follow (a busy trace keeps the previous choice).
@@ -201,6 +210,11 @@ void boot_process_capture(void) {
  if(boot_ui_trace_begin)boot_ui_trace_begin();
  // No waiting for exec/exit transitions; callouts run outside proc_list_lock.
  proc_iterate(PROC_ALLPROCLIST|PROC_NOWAITTRANS,capture,NULL,selected,NULL);
+ // Resolve this pass's B/U waiters first, independent of process list order.
+ if(network_trace && boot_ui_trace_network_peer) {
+  int peer=boot_ui_trace_network_peer();
+  if(peer>1)proc_iterate(PROC_ALLPROCLIST|PROC_NOWAITTRANS,capture,&peer,selected,&peer);
+ }
  if(boot_ui_trace_publish)boot_ui_trace_publish();
  ++capture_passes;
  if(!__atomic_exchange_n(&publish_lock,1,__ATOMIC_ACQUIRE)) {

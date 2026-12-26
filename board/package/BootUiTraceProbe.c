@@ -18,6 +18,7 @@
 #endif
 #include <ipc/ipc_space.h>
 #include <ipc/ipc_port.h>
+#include <mach/message.h>
 #include <string.h>
 // The stuck-thread scan reads the VM object or page a thread waits for, on kernels whose VM waits have block hints of their own
 // (they came before the page sleep with an inheritor, which has a macro to test).
@@ -90,12 +91,18 @@ static struct bt_groups draft,published;
 static unsigned trace_lock;
 static char draft_names[BT_ROLES][32],published_names[BT_ROLES][32];
 static unsigned draft_pid[BT_ROLES],published_pid[BT_ROLES],draft_slide[BT_ROLES],published_slide[BT_ROLES];
+// Worker-only, indexed by original thread position before stack grouping.
+// B = Setup Assistant, U = Language Chooser. A missed main stays empty.
+static int draft_waiters[2][BT_MAX_THREADS];
+static bool draft_ui_conflict;
 static unsigned draft_busy,published_busy,draft_omitted,published_omitted;
 char boot_ui_trace_rows[BT_ROWS][120],boot_ui_trace_label[120];
 unsigned boot_ui_trace_ready,boot_ui_trace_groups,boot_ui_trace_threads,boot_ui_trace_pages;
 volatile unsigned boot_ui_trace_phase,boot_ui_trace_index;
 
 void boot_ui_trace_begin(void) {
+ memset(draft_waiters,0,sizeof(draft_waiters));
+ draft_ui_conflict=false;
  memset(draft_main,0,sizeof(draft_main));memset(hot_draft,0,sizeof(hot_draft));memset(trap_draft,0,sizeof(trap_draft));memset(cpu_draft,0,sizeof(cpu_draft));
  memset(&draft,0,sizeof(draft));memset(draft_pid,0,sizeof(draft_pid));
  memset(draft_slide,0,sizeof(draft_slide));memset(draft_names,0,sizeof(draft_names));
@@ -113,10 +120,43 @@ static void lookup_peer(struct bt_entry *e,ipc_space_t space) {
  if(ipc_port_translate_send(space,(unsigned)e->regs[3],&port)!=KERN_SUCCESS)return;
  e->peer=ipc_port_get_receiver_task_locked(port,NULL);e->peer_code=(e->regs[1]&1)?0:5;ip_mq_unlock(port);
 }
+static void note_ui_waiter(unsigned role,int pid,const struct bt_entry *e,unsigned state) {
+ if((role!=0 && role!=3) || e->peer<=1 || e->peer==pid)return;
+ if((state & (TH_WAIT|TH_RUN|TH_TERMINATE|TH_TERMINATE2))!=TH_WAIT)return;
+ // mach_msg2 can be sampled on the receive-only retry of a synchronous call (e5).
+ const uint64_t options=e->regs[1];
+ if(!(options & MACH_RCV_MSG))return;
+ if(e->peer_code!=0 && !(e->peer_code==5 && (options & MACH_RCV_SYNC_WAIT)))return;
+ draft_waiters[role==3][e->index-1]=e->peer;
+}
+// Resolve only in network mode, after both UI tasks and before publication.
+// Equal-priority workers waiting on different instances are ambiguous.
+static int mdm_wait_target(const int *peers,unsigned count) {
+ int found=0;
+ for(unsigned i=0;i<count;++i) {
+  if(!peers[i] || peers[i]==found)continue;
+  char name[17]={0};
+  proc_name(peers[i],name,sizeof name);
+  if(strcmp(name,"mdmclient"))continue;
+  if(found)return -1;
+  found=peers[i];
+ }
+ return found;
+}
+int boot_ui_trace_network_peer(void) {
+ if(draft_ui_conflict)return 0;
+ int pid=mdm_wait_target(draft_waiters[0],1);
+ if(!pid)pid=mdm_wait_target(draft_waiters[1],1);
+ if(!pid)pid=mdm_wait_target(draft_waiters[0]+1,BT_MAX_THREADS-1);
+ if(!pid)pid=mdm_wait_target(draft_waiters[1]+1,BT_MAX_THREADS-1);
+ return pid;
+}
 void boot_ui_trace_task(task_t task,unsigned index,int pid,const char *name,unsigned slide) {
  if(!ml_get_interrupts_enabled()){++draft_busy;return;}
  if(index<1 || index>BT_ROLES)return;
  unsigned role=index-1;
+ if((role==0 || role==3) && draft_pid[role] && draft_pid[role]!=(unsigned)pid)
+  draft_ui_conflict=true;
  draft_pid[role]=(unsigned)pid;draft_slide[role]=slide;
  strlcpy(draft_names[role],name,sizeof(draft_names[role]));
  if(!task_lock_try(task)){++draft_busy;return;}
@@ -148,6 +188,7 @@ void boot_ui_trace_task(task_t task,unsigned index,int pid,const char *name,unsi
  for(unsigned i=0;i<count;++i) {
   boot_ui_trace_phase=role?5:4;boot_ui_trace_index=samples[i].index;
   lookup_peer(&samples[i],space);
+  note_ui_waiter(role,pid,&samples[i],sample_state[i]);
   boot_ui_trace_phase=role?3:2;
   if(samples[i].index==1) {
    struct bt_main *main=&draft_main[role];main->entry=samples[i];main->pid=pid;main->slide=slide;

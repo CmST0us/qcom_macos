@@ -9,7 +9,7 @@
 | M3a：存储栈 + SMP（单核/8 核） | 真机通过 | Run 5a R2（单核）与 Run 5b R2（8 核原生 `ICC_SGI1R_EL1`）均完整挂载 `Macintosh HD` / `SystemOS` / `App`，`SHLOG001` v5 `rounds=2 write_errors=0`，停在预期门禁 `offline scratch Data mount failed: 2` |
 | M3b 持久化 Data 与 PID 1 | 真机通过 | 8 核续启，原版 `/sbin/launchd` 完成握手，挂载任务正常退出，末轮连续 60 次观测到 PID 1 为 launchd。 |
 | M4 图形合成与显示 | 真机通过 | 1920×1080 GOP 回读、串口键鼠、设置助理地区选择、迁移、语言与辅助功能交互均有真机记录。 |
-| M4 桌面会话 | 进行中 | 设置助理在打开网络设置页前等待 `mdmclient` 的设备注册查询。Finder 和 Dock 尚未启动。 |
+| M4 桌面会话 | 进行中 | 设置助理等待 `mdmclient` 的设备注册查询。后者在 MobileActivationMacOS 中等待同步 XPC，原版 `mobileactivationd` 反复因 SIGTRAP 退出。Finder 和 Dock 尚未启动。 |
 | 工程化重构（Buildroot/Docker + 独立 EDL 包） | 本地 + Docker 通过 | `envsetup.sh`、`Makefile` + `mk/*.mk`、`docker/Dockerfile`、`AUTO_BOOT.FLAG` 独立 512 MiB `esp.img`、LUN 0 `rawprogram0.xml`/`patch0.xml` 与 10 份 TLA+ 规约 |
 
 ## USB Fastboot 真机验收（2026-12-26）
@@ -84,10 +84,27 @@ Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BSt
 | `m3b-c2392b7c` | QFD3 首轮，546 个分块，54,758,383 字节。840 秒运行期内观察到 420 次连续 launchd 采样，压缩实验盘完成 38,825 次写入，失败为零，驻留 1,344 MiB。WindowServer 106、loginwindow 107 和设置助理 667 一直保持到结束。最后回读第 4,245 帧，只有深色背景和指针。RAM 验收通过，桌面验收失败，恢复后 SHNGDATA 全区摘要一致。 |
 | `m3b-1d085297` | 540 秒内 270 次连续 launchd 采样，实验盘 38,862 次写入、零错误。第 336 至 540 秒，设置助理 PID 705 连续 103 份完整主线程栈命中 `MacBuddyAppDelegate.showSecurityRepairAlert` 和 `NSAlert.runModal`。原版镜像中的文案键为 `NO_OWNERS_ALERT_TITLE`。最后第 4,944 帧只有深色背景和指针。上板参数缺少同版上游的 `aks-keybag=1`，主机用同一驱动复现了两项初装状态查询均返回不支持。 |
 | `m3b-fb7c0550` | 启用软件密钥包，空槽加载成功。设置助理 PID 747 查询所有者得到 NotFound，状态查询成功。244 份有效样本中恢复弹窗完整命中和截断均为零。英语初装经美国地区、新设备、书写与口述语言进入辅助功能。第 620 至 840 秒，主线程连续 111 次等待 `mdmclient` PID 189。第 6,219 帧通过显示验收，桌面验收失败。420 次连续 launchd 采样，实验盘 42,449 次写入、零错误，恢复后 SHNGDATA 全区摘要一致。 |
+| `m3b-d4c5ced0` | 恢复原版激活服务执行，按同步等待的 PID 定向采集 `mdmclient`。416 槽完整保留，415 次连续 launchd 采样，实验盘共 73,105 次写入、零失败。第 12,510 帧通过显示验收，设置助理仍在辅助功能页，桌面验收失败。恢复 Ubuntu 后 SHNGDATA 全区摘要、BootOrder 和 BootCurrent 与试验前一致。 |
 
-本轮串口 51 个请求都收到成功响应，包含 33 份预览和 18 次输入。WindowServer 106 与渲染进程 248 配对，设置助理 747 与渲染进程 819 配对。五个额外渲染进程以状态 `0x100` 退出，其中两个记录到启动时无待配对客户。两个已配对的核心渲染进程一直存活，6,275 帧全部完成复制和回收。
+`m3b-fb7c0550` 的串口 51 个请求都收到成功响应，包含 33 份预览和 18 次输入。WindowServer 106 与渲染进程 248 配对，设置助理 747 与渲染进程 819 配对。五个额外渲染进程以状态 `0x100` 退出，其中两个记录到启动时无待配对客户。两个已配对的核心渲染进程一直存活，6,275 帧全部完成复制和回收。
 
-设置助理在 `HowDoYouConnectController.willBecomeVisible` 中发起设备注册状态查询，等待同步 XPC 回复。可在 `slots.txt` 对照主线程 `STKB` 与相同 PID 的 `mdmclient` 线程组。当前 `en0` 仅提供系统时钟依赖所需的接口身份，链路关闭。现有四个采样角色缺少服务端调用栈，仍需确认服务端的下游依赖。
+### 第 21 轮的注册查询
+
+早期持久化试验的统一日志中，launchd 尝试启动原版 `mobileactivationd` 时记录了 141 次 `posix_spawn` 权限错误。上游内核默认执行限制包含该服务。Q8B 板级补丁从两个默认值中移除了这一项。`m3b-d4c5ced0` 使用原 Data 种子的 RAM 副本，原版系统、Metal 组件和引导器与前一轮一致。串口 34 份预览与 19 次输入全部收到成功响应。
+
+在本轮的 `slots.txt` 中，376 份 `STKT` 均为 PID 191，另一同名进程 779 正常退出。按工作线程组的 `xN` 统计同一注册查询调用栈。
+
+| BootLog 时段 | 快照数 | 等待查询的工作线程 | 同期界面 |
+| --- | ---: | ---: | --- |
+| 78–290 秒 | 80 | 3 | 语言选择器已有后台请求 |
+| 294–478 秒 | 47 | 4 | 设置助理后台加入 |
+| 482–1,440 秒 | 249 | 5 | 点击辅助功能页的 Not Now 后，设置助理主线程同步等待 PID 191 |
+
+249 份快照中，设置助理 734 的 `HowDoYouConnectController.willBecomeVisible` 调用链均与 PID 191 的工作线程栈匹配。按 26C5035r 符号表还原，减去共享缓存偏移后依次命中同步 XPC 的 `0x184bbd594`、`-[MobileActivationMacOS getUCRTDEPEnrollmentState:]` 的 `0x207e8f8d4` 和 `getUCRTDEPEnrollmentStateMacOS` 的 `0x207e9207c`。再用服务自身镜像基址还原 `mdmclient+0x105170`，对应调用 `MAEGetUCRTDEPEnrollmentStateMacOSWithError` 后的返回点。
+
+本轮 `msgbuf.txt` 按 PID 配对的 18 次 `mobileactivation` 执行和退出均为 `status 0x5 reason 2:5`。首次存活约 289 ms，其余为 50–75 ms。Hardware 卷映射成功。等待栈的下游端口显示 `p-1()`，无法将每个请求关联到一次具体的进程退出。同版上游曾记录 OIC 校验时的 SEP 通信错误，本轮缺少异常地址和对应断言，具体触发原因待核实。板级 `en0` 仍为离线接口。
+
+在 1,424–1,440 秒的 9 份连续快照中，抓帧标识均为 `1/12510/dd13345a`，WindowServer 106 和 loginwindow 110 持续运行。1,442 秒的额外一槽含有序关机标记，launchd 已确认关机。整轮 Finder 与 Dock 有效 PID 数均为零。复核方法见 [M4 诊断](./m4.md)。
 
 ## 后续适配顺序
 

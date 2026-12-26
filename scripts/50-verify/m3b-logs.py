@@ -207,7 +207,7 @@ def processes(messages, stages, errors):
     print(f"[mount] successful apfs_boot_util pids={mounts} tasks={stages_ok}")
     login_exits = re.findall(r"exit: pid \d+ loginwindow status (0x[0-9a-f]+)", messages)
     if login_exits:
-        print(f"[loginwindow] abnormal exits={len(login_exits)} last_status={login_exits[-1]}")
+        print(f"[loginwindow] nonzero wait statuses={len(login_exits)} last_status={login_exits[-1]}")
     if not launchd:
         errors.append("缺少 exec: pid 1 launchd")
     if not spawned:

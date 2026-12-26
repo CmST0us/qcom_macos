@@ -83,8 +83,55 @@ def _slots(window, h, tag):
         yield int(top[1]), rows.get("ui", {}), rows.get("gop", {}), slot
 
 
-def samples(window, h, tag):
-    for seconds, ui, gop, _ in _slots(window, h, tag):
+_ORDERLY_REBOOT = re.compile(
+    r"^\[reset\]\nq8b-psci off=1 reset=1\nautoreset: orderly reboot started$", re.M)
+_SHUTDOWN_EVENT = b"[Subsystem: launchd] [Event: shutdown] shutdown UNINITIALIZED -> COMMITTED"
+_SESSION_PROCESSES = {"ws": "WindowServer", "login": "loginwindow", "setup": "Setup Assistant",
+                      "chooser": "Language Chooser", "finder": "Finder", "dock": "Dock"}
+
+
+def _messages(window, h):
+    """Reassemble just this boot's live bytes, including a wrapped message ring."""
+    start = h.get("msg_first", 0) * BLOCK
+    messages = window[start:start + h.get("msg_bytes", 0)]
+    if messages and h.get("msg_mode") == 1 and h["msg_head"] > len(messages):
+        head = h["msg_head"] % len(messages)
+        messages = messages[head:] + messages[:head]
+    return messages
+
+
+def _check_shutdown(window, h, before, after):
+    # Starting the restart thread can fail. Require launchd's independent
+    # confirmation and account for every session process that disappeared.
+    running, event, stopping = _messages(window, h).partition(_SHUTDOWN_EVENT)
+    if not event:
+        raise ValueError("缺少 launchd 确认关机的记录")
+    for key, name in _SESSION_PROCESSES.items():
+        pid = before.get(key)
+        if after.get(key) == pid:
+            continue
+        prefix = f"exit: pid {pid} {name} status ".encode()
+        if (not pid or pid == "0" or after.get(key) != "0" or prefix in running
+                or not re.search(re.escape(prefix) + rb"(?:0|0x9|0xf)\b", stopping)):
+            raise ValueError(f"无法确认 {name} 在有序关机时退出")
+
+
+def samples(window, h, tag, *, autoreset=None):
+    """Keep the sample that triggers the timer, then exclude only confirmed teardown."""
+    previous, shot, session = -1, None, {}
+    shutdown = False
+    for seconds, ui, gop, slot in _slots(window, h, tag):
+        if autoreset and _ORDERLY_REBOOT.search(slot):
+            # BootLog records the restart only after committing the timer round.
+            if previous < autoreset or seconds <= previous or gop.get("shot") != shot or gop.get("fail") != "0":
+                raise ValueError("定时关机记录与最后一次图形观测不符")
+            _check_shutdown(window, h, session, ui)
+            shutdown = True
+            previous = seconds
+            continue
+        if shutdown:
+            raise ValueError("有序关机后的图形快照缺少关机标记")
+        previous, shot, session = seconds, gop.get("shot"), ui
         yield seconds, ui, gop
 
 
@@ -98,41 +145,65 @@ class SetupTrace:
     network_samples: int = 0
     network_first_s: Optional[int] = None
     network_last_s: Optional[int] = None
+    network_service_samples: int = 0
+    activation_query_samples: int = 0
 
 
 # BootUiTraceProbe emits three rows of eight return addresses for the main
 # thread. Keep them together so a missing row cannot pull in another stack.
 _FRAME_ROW = r"((?: [0-9a-fA-F]{1,16}){8})"
-_SETUP_STACK = re.compile(
-    r"^STKB p([1-9][0-9]*) cache\+([0-9a-fA-F]{1,16}) image=([0-9a-fA-F]{1,16}) "
-    r"(?:[^\n]* )?fperr=0(?: [^\n]*)?\n(?:STKB trap=[^\n]*\n)?"
-    rf"STKB 01{_FRAME_ROW}\nSTKB 09{_FRAME_ROW}\nSTKB 17{_FRAME_ROW}$", re.M)
 
 
-def _waiting_for_registration(slot, match, frames, slide, image):
+def _main_stack(role):
+    return re.compile(
+        rf"^STK{role} p([1-9][0-9]*) cache\+([0-9a-fA-F]{{1,16}}) image=([0-9a-fA-F]{{1,16}}) "
+        rf"(?:[^\n]* )?fperr=0(?: [^\n]*)?\n(?:STK{role} trap=[^\n]*\n)?"
+        rf"STK{role} 01{_FRAME_ROW}\nSTK{role} 09{_FRAME_ROW}\nSTK{role} 17{_FRAME_ROW}$", re.M)
+
+
+_SETUP_STACK = _main_stack("B")
+_SERVICE_STACK = _main_stack("T")
+# A worker row holds PC, LR and seven frame addresses. Its continuation
+# belongs to the same worker only if both the role and the index match.
+_SERVICE_WORKER = re.compile(
+    r"^STKT#([1-9]\d*) x[1-9]\d* p-?\d+\([^\n)]*\)((?: [0-9a-fA-F]{1,16}){9})\n"
+    r"STKT#\1\+((?: [0-9a-fA-F]{1,16}){1,11})$", re.M)
+
+
+def _activation_query(slot, service):
+    # 26C5035r: getUCRTDEPEnrollmentState:, getUCRTDEPEnrollmentStateMacOS
+    # and mdmclient's return from MAEGetUCRTDEPEnrollmentStateMacOSWithError.
+    slide, image = int(service[2], 16), int(service[3], 16)
+    chain = (slide + 0x207E8F8D4, slide + 0x207E9207C, image + 0x105170)
+    for worker in _SERVICE_WORKER.finditer(slot, service.end()):
+        frames = tuple(int(addr, 16) for addr in (worker[2] + worker[3]).split())
+        for i in range(len(frames) - 2):
+            if frames[i:i + 3] == chain and slide + 0x184BBD594 in frames[:i]:
+                return True
+    return False
+
+
+def _registration_peer(slot, match, frames, slide, image):
     # A background cloud-configuration request can precede this page by minutes.
     # Require synchronous XPC on the main thread, the page's call chain, and the
     # same peer identified by name in this sample's thread groups.
     peer = re.search(r" peer=(\d+)/e[05]\b", match[0].split("\n", 1)[0])
     if not peer or slide + 0x184BBD594 not in frames:
-        return False
+        return None
     if not re.search(rf"^STKB#\d+ x\d+ p{peer[1]}\(mdmclient\) ", slot, re.M):
-        return False
+        return None
     # CloudConfigurationManager, NetworkingManager, HowDoYouConnectController.
     chain = tuple(image + offset for offset in (0x8518C, 0x85240, 0x69BB0, 0x607FC))
-    return any(frames[i:i + len(chain)] == chain for i in range(len(frames) - len(chain) + 1))
+    if any(frames[i:i + len(chain)] == chain for i in range(len(frames) - len(chain) + 1)):
+        return peer[1]
+    return None
 
 
 def diagnose_setup_trace(window, h, tag):
     """Identify the observed 26C5035r Setup waits in valid main-thread samples."""
     trace = SetupTrace()
-    # The trial manifest has no OS build. Use only this boot's live message
-    # bytes, including the case where the SystemCryptex name crosses the ring end.
-    start = h.get("msg_first", 0) * BLOCK
-    messages = window[start:start + h.get("msg_bytes", 0)]
-    if messages and h.get("msg_mode") == 1 and h["msg_head"] > len(messages):
-        head = h["msg_head"] % len(messages)
-        messages = messages[head:] + messages[:head]
+    # The trial manifest has no OS build. Use the mounted SystemCryptex.
+    messages = _messages(window, h)
     builds = re.findall(rb"mount-complete volume FizzSeedUpdate(\w+)\.arm64eSystemCryptex,", messages)
     if set(builds) != {b"26C5035r"}:
         return trace
@@ -154,12 +225,34 @@ def diagnose_setup_trace(window, h, tag):
             trace.last_s = seconds
         elif frames[-2:] == expected[:2]:
             trace.truncated += 1
-        elif _waiting_for_registration(slot, match, frames, slide, image):
+        elif peer := _registration_peer(slot, match, frames, slide, image):
             trace.network_samples += 1
+            service = _SERVICE_STACK.search(slot)
+            if service and service[1] == peer and int(service[3], 16):
+                trace.network_service_samples += 1
+                if _activation_query(slot, service):
+                    trace.activation_query_samples += 1
             if trace.network_first_s is None:
                 trace.network_first_s = seconds
             trace.network_last_s = seconds
     return trace
+
+
+def activation_status(ui):
+    """Summarize the exec/exit counters even when a service exited between snapshots."""
+    keys = ("actruns", "actexits", "actstatus")
+    if not all(ui.get(key, "").isdecimal() for key in keys):
+        return None
+    runs, exits, status = (int(ui[key]) for key in keys)
+    report = f"[M4 mobileactivationd] 启动={runs} 退出={exits}"
+    if exits:
+        signal = status & 0x7f
+        report += f" 最近状态={status:#x}"
+        if signal == 0:
+            report += f" 退出码={(status >> 8) & 0xff}"
+        elif signal != 0x7f:
+            report += f" 信号={signal}"
+    return report
 
 
 def has_visible_content(pixels, desktop=False):
@@ -177,11 +270,18 @@ def graphics(directory: Path, window, h, trial, desktop):
     tag = trial["tag"]
     if not trial.get("display") or trial.get("profile") != "m3b-resume":
         raise ValueError("需要 M4 续启试验记录")
-    readings = list(samples(window, h, tag))
+    timers = re.findall(r"(?:^| )autoreset=(\d+)(?= |$)", trial.get("boot_args", ""))
+    autoreset = int(timers[0]) if len(timers) == 1 else None
+    readings = list(samples(window, h, tag, autoreset=autoreset))
     if not readings:
         raise ValueError("缺少图形观测")
     now, ui, gop = readings[-1]
+    teardown = min(h["slots_written"], h["slot_count"]) - len(readings)
+    if teardown:
+        print(f"[M4] 有序关机前最后一次采样 t={now}s，关机阶段快照={teardown}")
     print(f"[M4] t={now}s", ui, gop)
+    if report := activation_status(ui):
+        print(report)
     if not gop or gop["stage"] != "10" or int(gop["reg"]) < 1:
         raise ValueError("GOP 显示服务尚未完成注册")
     status, frame, checksum = gop["shot"].split("/")
@@ -201,7 +301,9 @@ def graphics(directory: Path, window, h, trial, desktop):
               f"有效样本={trace.valid_samples}")
     if trace.network_samples:
         print(f"[M4 Setup] 网络设置等待 mdmclient 回复设备注册查询，命中={trace.network_samples} "
-              f"首次={trace.network_first_s}s 末次={trace.network_last_s}s")
+              f"首次={trace.network_first_s}s 末次={trace.network_last_s}s "
+              f"同一快照对端 PID 匹配的服务栈={trace.network_service_samples} "
+              f"其中工作线程同步等待 getUCRTDEPEnrollmentState={trace.activation_query_samples}")
     if not has_visible_content(pixels, desktop):
         raise ValueError("GOP 画面接近纯色，缺少可见界面内容" + alert)
     if not ui or int(ui["ws"]) < 2 or ui["ws"] != gop["ws"] or int(gop["open"].split("/")[0]) < 1:

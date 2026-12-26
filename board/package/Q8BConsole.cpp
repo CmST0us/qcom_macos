@@ -41,7 +41,7 @@ bool sendBytes(const uint8_t *bytes, unsigned count) {
 }
 
 bool line(const char *message) {
-    char text[672];
+    char text[768];
     int n = snprintf(text, sizeof text, "Q8B %s %s\r\n", tag, message);
     return n > 0 && (unsigned)n < sizeof text && sendBytes((const uint8_t *)text, (unsigned)n);
 }
@@ -161,7 +161,7 @@ void console(void *, wait_result_t) {
         unsigned failures = 0;
         for (unsigned round = 0; failures < 3; ++round) {
             if (round % 300 == 0) {
-                char ui[256], memory[352], message[640];
+                char ui[320], memory[352], message[736];
                 q8b_ui_status(ui, sizeof ui);
                 q8b_live_memory(memory, sizeof memory);
                 snprintf(message, sizeof message, "LIVE %u %s frame=%u %s",

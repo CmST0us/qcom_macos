@@ -56,6 +56,58 @@ class SetupTraceTests(unittest.TestCase):
                          record.replace("188ea1594", "0"))
         self.assertEqual(graphics.diagnose_setup_trace(*window), graphics.SetupTrace(
             valid_samples=6, network_samples=2, network_first_s=2, network_last_s=4))
+        server = stack().replace("STKB", "STKT").replace("p705", "p189")
+        pairs = capture(record, server, record + "\n" + server.replace("p189", "p781"),
+                        record + "\n" + server.replace("fperr=0", "fperr=2"),
+                        record + "\n" + server, record + "\n" + server.split("\nSTKT 17")[0])
+        self.assertEqual(graphics.diagnose_setup_trace(*pairs), graphics.SetupTrace(
+            valid_samples=5, network_samples=5, network_first_s=0, network_last_s=10,
+            network_service_samples=1))
+        cache, base = 0x11354000, 0x10474C000
+        worker = (f"STKT#3 x2 p-1() 1 2 3 4 5 6 {cache + 0x184BBD594:x} 8 9\n"
+                  f"STKT#3+ a b {cache + 0x207E8F8D4:x} {cache + 0x207E9207C:x} {base + 0x105170:x}")
+        paired = "\n".join((record, server, worker))
+        for bad in (paired.replace("STKT#3+", "STKT#4+"), paired.replace("STKT#3+", "STKU#3+"),
+                    paired.replace("p189 cache", "p779 cache"), paired.replace("1 2 3 4 5 6", "1 2 3"),
+                    paired.replace(f"{cache + 0x184BBD594:x}", "0"), paired.replace(f"{base + 0x105170:x}", "0"),
+                    paired.replace("image=10474c000", "image=104750000")):
+            with self.subTest(stack=bad):
+                self.assertEqual(graphics.diagnose_setup_trace(*capture(bad)).activation_query_samples, 0)
+        self.assertEqual(graphics.diagnose_setup_trace(*capture(paired)).activation_query_samples, 1)
+
+    def test_orderly_shutdown_preserves_the_deadline_sample(self):
+        screen = "[q8b-gop] shot=1/42/00000000 fail=0"
+        stopped = screen + "\n[reset]\nq8b-psci off=1 reset=1\nautoreset: orderly reboot started"
+        launchd = graphics._SHUTDOWN_EVENT + b"\n"
+        trial = capture(screen, screen, stopped, stopped, messages=launchd)
+        self.assertEqual([s for s, _, _ in graphics.samples(*trial)], [0, 2, 4, 6])
+        self.assertEqual([s for s, _, _ in graphics.samples(*trial, autoreset=2)], [0, 2])
+        for bad in (capture(screen, screen, stopped), capture(screen, stopped, messages=launchd),
+                    capture(screen, screen, stopped, screen, messages=launchd),
+                    capture(screen, screen, stopped.replace("1/42", "1/43"), messages=launchd),
+                    capture(screen, screen, stopped.replace("fail=0", "fail=1"), messages=launchd)):
+            with self.assertRaisesRegex(ValueError, "关机"):
+                list(graphics.samples(*bad, autoreset=2))
+        gone = stopped + "\n[q8b-ui] ws=0 login=107 setup=705"
+        exit_ws = b"exit: pid 106 WindowServer status 0x9 reason 2:9 flags 0\n"
+        ordered = capture(screen, screen, gone, messages=launchd + exit_ws)
+        self.assertEqual(len(list(graphics.samples(*ordered, autoreset=2))), 2)
+        for wrong in (exit_ws + launchd, launchd, launchd + exit_ws.replace(b"106", b"109"),
+                      launchd + exit_ws.replace(b"0x9", b"0x5")):
+            with self.assertRaisesRegex(ValueError, "WindowServer"):
+                list(graphics.samples(*capture(screen, screen, gone, messages=wrong), autoreset=2))
+        unrelated = capture(screen, screen, stopped.replace("[reset]", "[other]"))
+        self.assertEqual(len(list(graphics.samples(*unrelated, autoreset=2))), 3)
+
+    def test_activation_counter_status(self):
+        self.assertIsNone(graphics.activation_status({}))
+        self.assertIsNone(graphics.activation_status(dict(actruns="1", actexits="1", actstatus="?")))
+        ui = dict(actruns="1", actexits="0", actstatus="0")
+        self.assertEqual(graphics.activation_status(ui), "[M4 mobileactivationd] 启动=1 退出=0")
+        ui.update(actexits="1", actstatus="134")
+        self.assertIn("最近状态=0x86 信号=6", graphics.activation_status(ui))
+        ui.update(actruns="2", actexits="2", actstatus=str(78 << 8))
+        self.assertIn("最近状态=0x4e00 退出码=78", graphics.activation_status(ui))
 
     def test_relocated_frames_and_row_boundaries(self):
         window = capture(stack(1, 0, 0x100000000), stack(8, 0x8000, 0x105678000),
@@ -130,6 +182,9 @@ class SetupTraceTests(unittest.TestCase):
                                                first_s=336, last_s=540), "NO_OWNERS_ALERT"),
             ("m3b-fb7c0550", graphics.SetupTrace(valid_samples=244, network_samples=111,
                                                network_first_s=620, network_last_s=840), "仍在初始设置"),
+            ("m3b-d4c5ced0", graphics.SetupTrace(valid_samples=300, network_samples=249,
+                                               network_first_s=482, network_last_s=1440,
+                                               network_service_samples=249, activation_query_samples=249), "仍在初始设置"),
             ("m3b-c2392b7c", graphics.SetupTrace(), "GOP 画面接近纯色，缺少可见界面内容$"),
         ):
             with self.subTest(tag=tag):
@@ -152,8 +207,13 @@ class SetupTraceTests(unittest.TestCase):
                     self.assertIn("NO_OWNERS_ALERT 首次=336s 末次=540s", output.getvalue())
                     self.assertIn("完整命中=103 疑似截断=1 有效样本=176", output.getvalue())
                 elif expected.network_samples:
-                    self.assertIn("mdmclient 回复设备注册查询，命中=111 首次=620s 末次=840s", output.getvalue())
+                    self.assertIn(f"mdmclient 回复设备注册查询，命中={expected.network_samples} "
+                                  f"首次={expected.network_first_s}s 末次={expected.network_last_s}s", output.getvalue())
                     self.assertNotIn("NO_OWNERS_ALERT", output.getvalue())
+                    if expected.activation_query_samples:
+                        self.assertIn("有序关机前最后一次采样 t=1440s，关机阶段快照=1", output.getvalue())
+                        self.assertIn("启动=18 退出=18 最近状态=0x5 信号=5", output.getvalue())
+                        self.assertIn("getUCRTDEPEnrollmentState=249", output.getvalue())
                 else:
                     self.assertNotIn("[M4 Setup", output.getvalue())
 

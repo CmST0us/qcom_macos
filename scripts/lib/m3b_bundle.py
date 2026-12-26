@@ -74,9 +74,11 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
     large = meta.get("memory_mib") == 12256
     if meta.get("memory_mib", 6144) != 6144 and (not large or session != "setup"):
         raise SystemExit("The large Q8B memory trial requires M4_SESSION=setup")
-    # Preserve the full two-second slot history (447 slots with a 4 MiB
-    # message ring) while allowing slow first-login graphics to finish.
+    # The 447-slot log uses a four-second middle interval on extended RAM
+    # trials. Older kernels retain the original all-two-second limit.
     maximum = 840 if large and uart else 600
+    if large and uart and trace == "network" and b"[Q8B] extended RAM trace period=" in kernel:
+        maximum = 1440
     if not 15 <= seconds <= maximum:
         raise SystemExit(f"Observation window must be in 15..{maximum} seconds for this profile")
     if session != "persistent":
@@ -92,14 +94,16 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
             base += " " + " ".join(LARGE_TRIAL_ARGS)
     if trace and (not uart or session != "setup" or b"process worker stacks=" not in kernel):
         raise SystemExit("UI tracing requires the diagnostic kernel, M4_UART=1 and M4_SESSION=setup")
-    if trace == "network":
-        # Reuse the loginwindow trace slot for its setup client's XPC peer.
-        # Drop the duplicate stack setting only when the kernel provides it.
-        if b"boot-ui-focus3" not in kernel or b" kernel_stack_pages=2\0" not in kernel:
+    if trace in ("network", "activation"):
+        # One diagnostic fits in the space recovered from the built-in stack default.
+        option = "boot-ui-focus3=mdmclient" if trace == "network" else "exc-name=mobileactivationd"
+        if option.partition("=")[0].encode() not in kernel or b" kernel_stack_pages=2\0" not in kernel:
             raise SystemExit("Rebuild the Q8B kernel with the macOS trace and stack defaults")
-        base = base.replace(" kernel_stack_pages=2 ", " boot-ui-focus3=mdmclient ")
-        if "boot-ui-focus3=mdmclient" not in base.split():
-            raise SystemExit("Unexpected M4 staging arguments for network tracing")
+        if trace == "activation" and b"actruns=%u actexits=%u actstatus=%u" not in kernel:
+            raise SystemExit("Rebuild m3b-kernel with native activation service diagnostics")
+        base = base.replace(" kernel_stack_pages=2 ", f" {option} ")
+        if base.split().count(option) != 1:
+            raise SystemExit("Unexpected M4 staging arguments for service tracing")
     if display:
         if meta["profile"] != "m3b-resume" or seconds < 45:
             raise SystemExit("M4 requires a persisted Data volume and at least 45 seconds")
@@ -207,8 +211,8 @@ if __name__ == "__main__":
     parser.add_argument("--delta-base", type=Path, help="Read-only copy of the on-board ESP kernel for QFD3")
     parser.add_argument("--session", choices=("persistent", "setup"), default="persistent")
     parser.add_argument("--uart", action="store_true", help="Use the debug UART for live GOP previews and HID")
-    parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network"),
-                        help="Sample setup stacks on a RAM trial, optionally including mdmclient")
+    parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation"),
+                        help="Sample setup stacks, optionally tracing mdmclient waits or mobileactivationd exceptions")
     options = parser.parse_args()
     pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
          options.uart, options.trace)

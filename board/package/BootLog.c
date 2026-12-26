@@ -554,9 +554,7 @@ extern struct boot_log_msgbuf *msgbufp;
 
 enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 1024, LogSlotFirst = LogMsgFirst + LogMsgBlocks,
       LogSlotBlocks = 16, LogPeriodMs = 2000,
-      // LogSteadyPeriodMs stays at the 2 s period: cd52-oc reset hard 0.3 s after its first 30 s steady sleep began, and the
-      // log kept nothing of the last seconds. Relax it again only once desktop sessions run stable for long.
-      LogSteadyUptimeS = 180, LogSteadyPeriodMs = LogPeriodMs, LogMaxErrors = 3,
+      LogSteadyUptimeS = 180, LogExtendedPeriodMs = 4000, LogMaxErrors = 3,
       LogExportStage = 64};   // export bytes staged per write: 256 KiB
 
 
@@ -815,6 +813,8 @@ enum { UiCount = 8 };
 static int q8b_ui_pids[UiCount];
 static unsigned q8b_ui_execs, q8b_ui_exits;
 static unsigned q8b_ui_wait_status[UiCount];
+// The on-demand service can start and exit between two display snapshots.
+static unsigned activation_starts, activation_exits, activation_status;
 static int ui_pid(unsigned index) {
   return __atomic_load_n(&q8b_ui_pids[index], __ATOMIC_ACQUIRE);
 }
@@ -822,12 +822,15 @@ static int ui_pid(unsigned index) {
 unsigned q8b_ui_status(char *row, unsigned cap) {
   return (unsigned)snprintf(row, cap,
       "[q8b-ui] ws=%d login=%d setup=%d finder=%d dock=%d systemui=%d render=%d chooser=%d exec=%u exit=%u"
-      " wsstatus=%u loginstatus=%u setupstatus=%u",
+      " wsstatus=%u loginstatus=%u setupstatus=%u actruns=%u actexits=%u actstatus=%u",
       ui_pid(0), ui_pid(1), ui_pid(2), ui_pid(3), ui_pid(4), ui_pid(5), ui_pid(6), ui_pid(7),
       __atomic_load_n(&q8b_ui_execs, __ATOMIC_RELAXED), __atomic_load_n(&q8b_ui_exits, __ATOMIC_RELAXED),
       __atomic_load_n(&q8b_ui_wait_status[0], __ATOMIC_RELAXED),
       __atomic_load_n(&q8b_ui_wait_status[1], __ATOMIC_RELAXED),
-      __atomic_load_n(&q8b_ui_wait_status[2], __ATOMIC_RELAXED));
+      __atomic_load_n(&q8b_ui_wait_status[2], __ATOMIC_RELAXED),
+      __atomic_load_n(&activation_starts, __ATOMIC_RELAXED),
+      __atomic_load_n(&activation_exits, __ATOMIC_ACQUIRE),
+      __atomic_load_n(&activation_status, __ATOMIC_RELAXED));
 }
 
 void q8b_live_memory(char *row, unsigned cap) {
@@ -847,6 +850,15 @@ void q8b_live_memory(char *row, unsigned cap) {
 
 void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
   if (!log_display_on || pid <= 1) return;
+  if (!strcmp(name, "mobileactivationd")) {
+    if (activated) {
+      __atomic_fetch_add(&activation_starts, 1u, __ATOMIC_RELAXED);
+    } else {
+      __atomic_store_n(&activation_status, status, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&activation_exits, 1u, __ATOMIC_RELEASE);
+    }
+    return;
+  }
   const char *names[UiCount] = {"WindowServer", "loginwindow", "Setup Assistant",
                                 "Finder", "Dock", "SystemUIServer", "q8b-renderd", "Language Chooser"};
   for (unsigned i = 0; i < UiCount; ++i) {
@@ -3248,6 +3260,10 @@ static void writer(void *arg, wait_result_t result) {
     reset_ok = boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0;
     PE_parse_boot_argn("autoreset", &autoreset, sizeof autoreset);
   }
+  uint32_t ram_trial = 0;
+  const bool extended_trial = autoreset > 840 && log_display_on &&
+      PE_parse_boot_argn("q8b-ram", &ram_trial, sizeof ram_trial) && ram_trial == 1;
+  if (extended_trial) IOLog("[Q8B] extended RAM trace period=%u ms\n", LogExtendedPeriodMs);
   // diag=1 turns every diagnostic on: the kernel's rings and samplers (started from boot_diag_shot_tick), the scene screenshots and
   // the export of the diagnostic files, once, 25 s before autoreset (diag-export=<seconds of log time> moves it). Without it
   // phase1-obs=1 exports just the bounded userspace observation ring.
@@ -3429,13 +3445,12 @@ static void writer(void *arg, wait_result_t result) {
       if (took > 4 * f) ++rounds_slow;
     }
     log_round_began = 0;
-    // After steady-state boot uptime (> 180 s with no panic, write errors, or active diag/autoreset window) the writer may
-    // sleep LogSteadyPeriodMs instead (now equal to LogPeriodMs, see its definition); boot_log_panic_flush() still flushes
-    // synchronously on panic, but a hard reset leaves only what the last periodic write saved.
+    // Longer RAM trials share the same 447 slots. Keep two-second snapshots
+    // during boot and around the final GOP export and orderly restart.
     uint32_t sleep_ms = LogPeriodMs;
-    if (now > LogSteadyUptimeS && !boot_log_panicked && ok && !errors && diag != 1 &&
-        (!autoreset || now + 35 < autoreset)) {
-      sleep_ms = LogSteadyPeriodMs;
+    if (extended_trial && now > LogSteadyUptimeS && now + 35 < autoreset &&
+        !boot_log_panicked && ok && !errors && diag != 1) {
+      sleep_ms = LogExtendedPeriodMs;
     }
     IOSleep(sleep_ms);
   }

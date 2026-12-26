@@ -49,7 +49,7 @@ help:
 	@echo "  m4-lavapipe        编译 arm64e LLVM 及 Q8B MCJIT 着色器内存管理器"
 	@echo "  test-m4-render      对照宿主 GPU 校验 1080p 跨进程 CPU 合成"
 	@echo "  m4-runtime         在 macOS 验证并组装 arm64e 软件 Metal 和挂载工具"
-	@echo "  m4-pack            生成 QFD3 软件 Metal 试验包，支持 M4_SESSION=setup M4_UART=1 M4_TRACE=1"
+	@echo "  m4-pack            生成 QFD3 软件 Metal 试验包，支持 M4_SESSION=setup M4_UART=1 M4_TRACE=1|network|activation"
 	@echo "  m4-gop-pack        生成只启用 GOP 和 en0 的 QFB2 排障包"
 	@echo "  qemu-m4            测试 QFD2 / QFD3 交权、坏基线、截断和损坏的 CRC"
 	@echo "  m4-diagnose        只读还原当前 Data，导出图形进程的调用栈和统一日志"

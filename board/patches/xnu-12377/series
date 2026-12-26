@@ -11,3 +11,4 @@ q8b-isa-emu.patch
 q8b-ui-process.patch
 q8b-metal-probe.patch
 q8b-console-handoff.patch
+q8b-native-activation.patch
