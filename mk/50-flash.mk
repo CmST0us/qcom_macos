@@ -1,5 +1,9 @@
 .PHONY: flash-edl flash-fastboot flash-adb-dev boot-once harvest
 
+.PHONY: usb-arm
+usb-arm:
+	@ADB_SERIAL="$(ADB_SERIAL)" bash ./scripts/40-deploy/arm-usb-fastboot.sh $(FLASH_ARGS)
+
 flash-edl:
 	@test -x "$(Q8B_RELEASE_DIR)/flash-edl.sh" || { echo "ERROR: run make release first ($(Q8B_RELEASE_DIR)/flash-edl.sh missing)" >&2; exit 1; }
 	@bash "$(Q8B_RELEASE_DIR)/flash-edl.sh" $(FLASH_ARGS)

@@ -160,6 +160,23 @@ FlashUserdataRoot ==
   /\ UNCHANGED <<layout, phase, backupsPresent, loopAttached, loopSectorSize,
                  earlyLogTouched, earlyLogMin, earlyLogMax, rootWrittenInRuntime>>
 
+\* UEFI Q8BFastboot whitelist updates (ESP / ShngRoot only; never SPI-NOR/XBL/UEFI/UbuntuRootfs/GPT)
+FastbootWriteEsp ==
+  /\ phase = "Host"
+  /\ (layout = "StandaloneEDL" \/ backupsPresent)
+  /\ ~loopAttached
+  /\ writtenRegions' = writtenRegions \cup {"ESP"}
+  /\ UNCHANGED <<layout, phase, backupsPresent, loopAttached, loopSectorSize,
+                 earlyLogTouched, earlyLogMin, earlyLogMax, rootWrittenInRuntime>>
+
+FastbootWriteUserdata ==
+  /\ phase = "Host"
+  /\ (layout = "StandaloneEDL" \/ backupsPresent)
+  /\ ~loopAttached
+  /\ writtenRegions' = writtenRegions \cup {"ShngRoot"}
+  /\ UNCHANGED <<layout, phase, backupsPresent, loopAttached, loopSectorSize,
+                 earlyLogTouched, earlyLogMin, earlyLogMax, rootWrittenInRuntime>>
+
 EnterRuntime ==
   /\ phase = "Host"
   /\ (layout = "StandaloneEDL" \/ backupsPresent)
@@ -202,6 +219,8 @@ Next ==
   \/ WriteEsp
   \/ UnmountEsp
   \/ FlashUserdataRoot
+  \/ FastbootWriteEsp
+  \/ FastbootWriteUserdata
   \/ EnterRuntime
   \/ EarlyLogWrite
   \/ RuntimeBootLogWrite

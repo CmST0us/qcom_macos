@@ -21,8 +21,42 @@ build_efi() {
   file "$efi" | grep -q "PE32+.*Aarch64" || die "$efi 不是有效 PE32+ AArch64 镜像"
 }
 
+build_efi_multi() {
+  local name="$1"
+  shift
+  local objs=()
+  log "编译 UEFI 应用: $name ($# sources)"
+  for src in "$@"; do
+    local base
+    base="$(basename "${src%.c}")"
+    local obj="$OUT_FW/${name}_${base}.o"
+    "$CLANG" --target=aarch64-unknown-windows -ffreestanding -fno-stack-protector \
+      -fno-builtin -fshort-wchar -O2 -Wall -Wextra -Wno-unused-parameter \
+      -c "$src" -o "$obj"
+    objs+=("$obj")
+  done
+  local efi="$OUT_FW/${name}.efi"
+  "$LLD" /subsystem:efi_application /entry:efi_main /nodefaultlib \
+    "/out:$efi" "${objs[@]}"
+  file "$efi" | grep -q "PE32+.*Aarch64" || die "$efi 不是有效 PE32+ AArch64 镜像"
+}
+
+HOST_CC="$(command -v cc || command -v clang || command -v gcc || true)"
+[ -n "$HOST_CC" ] || die "未找到宿主 C 编译器用于 test_fb_proto"
+log "运行宿主 Fastboot 协议单测 (test_fb_proto)"
+"$HOST_CC" -Wall -Wextra -Werror -O2 \
+  "$FIRMWARE_DIR/fastboot/fb_proto.c" \
+  "$FIRMWARE_DIR/fastboot/test_fb_proto.c" \
+  -o "$OUT_FW/test_fb_proto"
+"$OUT_FW/test_fb_proto"
+
 build_efi "$FIRMWARE_DIR/loader/q8b_start.c" "Q8BStart"
 build_efi "$FIRMWARE_DIR/probe/q8b_probe.c" "Q8BProbe"
 build_efi "$FIRMWARE_DIR/probe/q8b_ufs_probe.c" "Q8BUfsProbe"
 build_efi "$FIRMWARE_DIR/probe/q8b_ramtest.c" "Q8BRamTest"
+build_efi_multi "Q8BFastboot" \
+  "$FIRMWARE_DIR/fastboot/q8b_fastboot.c" \
+  "$FIRMWARE_DIR/fastboot/fb_proto.c" \
+  "$FIRMWARE_DIR/fastboot/fb_storage.c" \
+  "$FIRMWARE_DIR/fastboot/fb_tcp.c"
 ls -lh "$OUT_FW"/*.efi

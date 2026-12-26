@@ -283,6 +283,7 @@ def main() -> int:
     ap.add_argument("--esp-image", type=Path, required=True)
     ap.add_argument("--userdata-image", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--usb-fastboot", action="store_true")
     ap.add_argument("--copy-userdata", action="store_true", help="Copy userdata-root.img instead of creating a portable relative symlink")
     args = ap.parse_args()
 
@@ -317,6 +318,10 @@ def main() -> int:
         raise SystemExit("userdata-root.img exceeds safe userdata capacity (must keep guard + export + BootLog)")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.usb_fastboot:
+        meta = json.loads(args.esp_image.with_suffix(".json").read_text())
+        if not meta.get("usb_fastboot") or meta.get("sha256") != sha256_cached(args.esp_image):
+            raise SystemExit("Rebuild the USB-enabled ESP before bundling")
     gpt_main, gpt_backup = build_gpt_4k(total_sectors, efi_first, efi_last, ud_first, ud_last)
     (args.out_dir / "gpt_main0.bin").write_bytes(gpt_main)
     (args.out_dir / "gpt_backup0.bin").write_bytes(gpt_backup)
@@ -352,7 +357,8 @@ def main() -> int:
     (args.out_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
     info = {
-        "target": cfg["Q8B_TARGET_NAME"],
+        "target": cfg["Q8B_TARGET_NAME"] + ("-usb" if args.usb_fastboot else ""),
+        "usb_fastboot": args.usb_fastboot,
         "layout": layout,
         "boot_mode": cfg["Q8B_BOOT_MODE"],
         "boot_profile": cfg["Q8B_BOOT_PROFILE"],

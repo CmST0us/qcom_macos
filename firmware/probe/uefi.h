@@ -21,8 +21,20 @@ typedef UINT64   EFI_VIRTUAL_ADDRESS;
 #define EFI_SUCCESS              0ULL
 #define EFI_ERROR_BIT            (1ULL << 63)
 #define EFI_ERROR(s)             (((INT64)(s)) < 0)
+#define EFI_INVALID_PARAMETER    (EFI_ERROR_BIT | 2ULL)
+#define EFI_UNSUPPORTED          (EFI_ERROR_BIT | 3ULL)
 #define EFI_BUFFER_TOO_SMALL     (EFI_ERROR_BIT | 5ULL)
+#define EFI_NOT_READY            (EFI_ERROR_BIT | 6ULL)
+#define EFI_DEVICE_ERROR         (EFI_ERROR_BIT | 7ULL)
 #define EFI_NOT_FOUND            (EFI_ERROR_BIT | 14ULL)
+#define EFI_TIMEOUT              (EFI_ERROR_BIT | 18ULL)
+#define EFI_CONNECTION_FIN       (EFI_ERROR_BIT | 104ULL)
+#define EFI_CONNECTION_RESET     (EFI_ERROR_BIT | 105ULL)
+
+#define EVT_NOTIFY_SIGNAL        0x00000200U
+#define TPL_CALLBACK             8U
+
+typedef void (*EFI_EVENT_NOTIFY)(EFI_EVENT Event, void *Context);
 
 #define TRUE  1
 #define FALSE 0
@@ -138,12 +150,12 @@ typedef struct {
     EFI_STATUS (*GetMemoryMap)(UINTN *MemoryMapSize, EFI_MEMORY_DESCRIPTOR *MemoryMap, UINTN *MapKey, UINTN *DescriptorSize, UINT32 *DescriptorVersion);
     EFI_STATUS (*AllocatePool)(EFI_MEMORY_TYPE PoolType, UINTN Size, void **Buffer);
     EFI_STATUS (*FreePool)(void *Buffer);
-    void *CreateEvent;
+    EFI_STATUS (*CreateEvent)(UINT32 Type, UINTN NotifyTpl, EFI_EVENT_NOTIFY NotifyFunction, void *NotifyContext, EFI_EVENT *Event);
     void *SetTimer;
-    void *WaitForEvent;
+    EFI_STATUS (*WaitForEvent)(UINTN NumberOfEvents, EFI_EVENT *Event, UINTN *Index);
     void *SignalEvent;
-    void *CloseEvent;
-    void *CheckEvent;
+    EFI_STATUS (*CloseEvent)(EFI_EVENT Event);
+    EFI_STATUS (*CheckEvent)(EFI_EVENT Event);
     void *InstallProtocolInterface;
     void *ReinstallProtocolInterface;
     void *UninstallProtocolInterface;
@@ -166,7 +178,7 @@ typedef struct {
     void *OpenProtocol;
     void *CloseProtocol;
     void *OpenProtocolInformation;
-    void *ProtocolsPerHandle;
+    EFI_STATUS (*ProtocolsPerHandle)(EFI_HANDLE Handle, EFI_GUID ***ProtocolBuffer, UINTN *ProtocolBufferCount);
     EFI_STATUS (*LocateHandleBuffer)(EFI_LOCATE_SEARCH_TYPE SearchType, EFI_GUID *Protocol, void *SearchKey, UINTN *NoHandles, EFI_HANDLE **Buffer);
     EFI_STATUS (*LocateProtocol)(EFI_GUID *Protocol, void *Registration, void **Interface);
     void *InstallMultipleProtocolInterfaces;
@@ -287,10 +299,10 @@ typedef struct EFI_BLOCK_IO_PROTOCOL EFI_BLOCK_IO_PROTOCOL;
 struct EFI_BLOCK_IO_PROTOCOL {
     UINT64 Revision;
     EFI_BLOCK_IO_MEDIA *Media;
-    void *Reset;
-    void *ReadBlocks;
-    void *WriteBlocks;
-    void *FlushBlocks;
+    EFI_STATUS (*Reset)(EFI_BLOCK_IO_PROTOCOL *This, BOOLEAN ExtendedVerification);
+    EFI_STATUS (*ReadBlocks)(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, UINT64 Lba, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (*WriteBlocks)(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, UINT64 Lba, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (*FlushBlocks)(EFI_BLOCK_IO_PROTOCOL *This);
 };
 
 static const EFI_GUID gEfiLoadedImageProtocolGuid =
@@ -311,6 +323,46 @@ static const EFI_GUID gEfiSmbios3TableGuid =
     {0xF2FD1544, 0x9794, 0x4A2C, {0x99, 0x2E, 0xE5, 0xBB, 0xCF, 0x20, 0xE3, 0x94}};
 static const EFI_GUID gEfiFdtTableGuid =
     {0xB1B621D5, 0xF19C, 0x41A5, {0x83, 0x0B, 0xD9, 0x15, 0x2C, 0x69, 0xAA, 0xE0}};
+static const EFI_GUID gEfiUsbfnIoProtocolGuid =
+    {0x32d2963a, 0xfe5d, 0x4f30, {0xb6, 0x33, 0x6e, 0x5d, 0xc5, 0x58, 0x03, 0xcc}};
+static const EFI_GUID gUsbDeviceProtocolGuid =
+    {0x021bd2ca, 0x51d2, 0x11e3, {0x8e, 0x56, 0xb7, 0x54, 0x17, 0xc7, 0x0b, 0x44}};
+static const EFI_GUID gAndroidFastbootTransportProtocolGuid =
+    {0x74bd9fe0, 0x8902, 0x11e3, {0xb9, 0xd3, 0xf7, 0x22, 0x38, 0xfc, 0x9a, 0x31}};
+static const EFI_GUID gAndroidFastbootPlatformProtocolGuid =
+    {0x524685a0, 0x89a0, 0x11e3, {0x9d, 0x4d, 0xbf, 0xa9, 0xf6, 0xa4, 0x03, 0x08}};
+static const EFI_GUID gGblEfiFastbootProtocolGuid =
+    {0xc67e48a0, 0x5eb8, 0x4127, {0xbe, 0x89, 0xdf, 0x2e, 0xd9, 0x3d, 0x8a, 0x9a}};
+static const EFI_GUID gEfiUsb2HcProtocolGuid =
+    {0x3e745226, 0x9818, 0x45b6, {0xa2, 0xac, 0xd7, 0xcd, 0x0e, 0x8b, 0xa2, 0xbc}};
+static const EFI_GUID gEfiUsbIoProtocolGuid =
+    {0x2b2f68d6, 0x0cd2, 0x44cf, {0x8e, 0x8b, 0xbb, 0xa2, 0x0b, 0x1b, 0x5b, 0x75}};
+static const EFI_GUID gEfiSimpleNetworkProtocolGuid =
+    {0xa19832b9, 0xac25, 0x11d3, {0x9a, 0x2d, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
+static const EFI_GUID gEfiManagedNetworkSbProtocolGuid =
+    {0xf36ff770, 0xa7e1, 0x42cf, {0x9e, 0xd2, 0x56, 0xf0, 0xf2, 0x71, 0xf4, 0x4c}};
+static const EFI_GUID gEfiUdp4SbProtocolGuid =
+    {0x83f01464, 0x99bd, 0x45e5, {0xb3, 0x83, 0xaf, 0x63, 0x05, 0xd8, 0xe9, 0xe6}};
+static const EFI_GUID gEfiTcp4SbProtocolGuid =
+    {0x00720665, 0x67eb, 0x4a99, {0xba, 0xf7, 0xd3, 0xc3, 0x3a, 0x1c, 0x7c, 0xc9}};
+static const EFI_GUID gEfiTcp4ProtocolGuid =
+    {0x65530bc7, 0xa359, 0x410f, {0xb0, 0x10, 0x5a, 0xad, 0xc7, 0xec, 0x2b, 0x62}};
+static const EFI_GUID gEfiIp4Config2ProtocolGuid =
+    {0x5b446ed1, 0xe30b, 0x4faa, {0x87, 0x1a, 0x36, 0x54, 0xec, 0xa3, 0x60, 0x80}};
+static const EFI_GUID gEfiDhcp4SbProtocolGuid =
+    {0x9d9a39d8, 0xbd42, 0x4a73, {0xa4, 0xd5, 0x8e, 0xe9, 0x4b, 0xe1, 0x13, 0x80}};
+static const EFI_GUID gEfiFirmwareVolume2ProtocolGuid =
+    {0x220e73b6, 0x6bdb, 0x4413, {0x84, 0x05, 0xb9, 0x74, 0xb1, 0x08, 0x61, 0x9a}};
+static const EFI_GUID gEfiPartitionInfoProtocolGuid =
+    {0x8cf2f62c, 0xbc96, 0x4821, {0x87, 0xda, 0xec, 0x35, 0x39, 0x5e, 0xd0, 0x9b}};
+static const EFI_GUID gEfiPciIoProtocolGuid =
+    {0x4cf5b200, 0x68b8, 0x4ca5, {0x9e, 0xec, 0xb2, 0x3e, 0x3f, 0x50, 0x02, 0x9a}};
+static const EFI_GUID gEfiSimpleTextInputProtocolGuid =
+    {0x387477c1, 0x69c7, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+static const EFI_GUID gEfiSimpleTextInputExProtocolGuid =
+    {0xdd9e7534, 0x7762, 0x4698, {0x8c, 0x14, 0xf5, 0x85, 0x17, 0xa6, 0x25, 0xaa}};
+static const EFI_GUID gEfiDevicePathProtocolGuid =
+    {0x09576e91, 0x6d3f, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
 
 static inline int guid_eq(const EFI_GUID *a, const EFI_GUID *b) {
     if (a->Data1 != b->Data1 || a->Data2 != b->Data2 || a->Data3 != b->Data3)

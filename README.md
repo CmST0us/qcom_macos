@@ -20,7 +20,7 @@ q8b_docker_build sdk-lite
 # 4. 在容器内一键生成独立 EDL / Fastboot 刷机包
 q8b_make release
 
-# 5. 验证 3 份 TLA+ 规约 + 在 QEMU AAVMF 中直接启动验证独立 512 MiB esp.img
+# 5. 验证 TLA+ 规约，并在 QEMU AAVMF 中启动独立 512 MiB esp.img
 q8b_tla
 q8b_qemu
 
@@ -31,6 +31,35 @@ q8b_flash edl --yes --loader /path/to/prog_firehose_ufs.elf
 q8b_flash fastboot --yes
 ```
 
+## Q8B USB Fastboot
+
+`Q8BStart.efi` 从 ESP 加载 Linux EFI stub、板级 DTB 和包含静态 PID 1 的 initramfs。Linux DWC3 驱动接管 USB1，FunctionFS 通过 Bulk 端点收发 Fastboot。USB 和 UEFI TCP4 共享 [Fastboot 解析器](./firmware/fastboot/fb_proto.c)。USB 服务只挂载 ESP，Ubuntu 与 macOS 根分区都可以离线。
+
+首次构建使用 ARM64 Linux 的 `sdk-lite` 容器。将 `ADB_SERIAL` 设为 `adb devices` 所列的 Q8B 序列号。已有 [固定版本](./scripts/10-firmware/usb-fastboot.py) 的 `./dl/q8b-usb/usb.efi` 与 `usb.dtb` 时可跳过导入。
+
+```sh
+make usb-inputs ADB_SERIAL="$ADB_SERIAL"
+make Q8B_BACKEND=docker build-uefi usb-fastboot
+make usb-arm ADB_SERIAL="$ADB_SERIAL" FLASH_ARGS=--dry-run
+make usb-arm ADB_SERIAL="$ADB_SERIAL"
+```
+
+双系统的 `usb-arm` 检查设备、备份完整 ESP 到 `./backups/usb-fastboot/`、校验四个文件，在 ESP 写入 `USB_FASTBOOT.FLAG` 并设置 `BootNext=000A`。同步并正常关机后冷启动。启动器先删除标志并复查，再加载 USB 环境。默认 GRUB 负责下一次 Ubuntu 启动。
+
+```sh
+fastboot devices -l
+fastboot -s Q8B-MACOS-01 getvar all
+fastboot -s Q8B-MACOS-01 oem status
+make usb-smoke
+fastboot -s Q8B-MACOS-01 reboot
+```
+
+`usb-smoke` 默认将当前配置的 `kernel.macho` 传到 RAM，复核长度和 CRC32。可用 `USB_TEST_FILE=./build/usb-fastboot/usb.cpio.gz` 指定小文件。命令 `reboot bootloader` 重新枚举 USB 并清空下载，`reboot` 或空闲 180 秒后恢复正常启动。
+
+USB 模式提供 [ESP 文件目标](./firmware/fastboot/fb_proto.c)，例如 `fastboot -s Q8B-MACOS-01 flash bootargs ./build/stage/smp/BOOT_ARGS.TXT`。同目录临时文件完整写入、同步后才改名，更新前需留出足以容纳一份新文件的空间。整盘 EDL 包及原有 `flash-fastboot.sh` 面向独立分区布局。**双系统下不要用整盘包覆盖现有分区。**
+
+将 USB 环境纳入独立发布包可执行 `make Q8B_BACKEND=docker Q8B_USB_FASTBOOT=1 release`，输出目录带 `-usb` 后缀。默认使用工程内的相对软链引用 `userdata-root.img`，携带到别处时加 `Q8B_COPY_USERDATA=1`。独立布局启动时按 F、设置 `ENTER_FASTBOOT.FLAG` 或达到失败计数阈值，会优先尝试 USB，加载失败时回退到 TCP4。
+
 ## 目录与分层
 
 | 路径 | 职责 | Git 跟踪 |
@@ -40,7 +69,7 @@ q8b_flash fastboot --yes
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
 | `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |
 | `./firmware/` | 零依赖 freestanding AArch64 UEFI 探针与支持 `AUTO_BOOT.FLAG` 的 `Q8BStart.efi` | 是 |
-| `./specs/tla/` | 3 份 TLC 穷举验证的 TLA+ 形式化规约（分区、UFS 权属、引导生命周期） | 是 |
+| `./specs/tla/` | [5 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot 协议和 USB 生命周期 | 是 |
 | `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `q8b.sh` | 是 |
 | `./docs/` | [硬件清单](./docs/hardware-inventory.md)、[架构说明](./docs/architecture.md)、[里程碑](./docs/milestones.md) | 是 |
 | `./third_party/pins.json` | 锁定 `UniXNU` 与 `UniXNU-sheng` 精确 commit | 是 |

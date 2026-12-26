@@ -98,9 +98,202 @@ static const char *memtype_name(UINT32 t) {
     return (t < 15) ? names[t] : "Unknown";
 }
 
+typedef struct {
+    const char *name;
+    const EFI_GUID *guid;
+} NAMED_GUID;
+
+static const NAMED_GUID kKnownGuids[] = {
+    { "LoadedImage",              &gEfiLoadedImageProtocolGuid },
+    { "SimpleFileSystem",         &gEfiSimpleFileSystemProtocolGuid },
+    { "GraphicsOutput",           &gEfiGraphicsOutputProtocolGuid },
+    { "BlockIo",                  &gEfiBlockIoProtocolGuid },
+    { "SerialIo",                 &gEfiSerialIoProtocolGuid },
+    { "UsbfnIo",                  &gEfiUsbfnIoProtocolGuid },
+    { "UsbDevice",                &gUsbDeviceProtocolGuid },
+    { "AndroidFastbootTransport", &gAndroidFastbootTransportProtocolGuid },
+    { "AndroidFastbootPlatform",  &gAndroidFastbootPlatformProtocolGuid },
+    { "GblEfiFastboot",           &gGblEfiFastbootProtocolGuid },
+    { "Usb2Hc",                   &gEfiUsb2HcProtocolGuid },
+    { "UsbIo",                    &gEfiUsbIoProtocolGuid },
+    { "SimpleNetwork",            &gEfiSimpleNetworkProtocolGuid },
+    { "ManagedNetworkSB",         &gEfiManagedNetworkSbProtocolGuid },
+    { "Udp4SB",                   &gEfiUdp4SbProtocolGuid },
+    { "Tcp4SB",                   &gEfiTcp4SbProtocolGuid },
+    { "Ip4Config2",               &gEfiIp4Config2ProtocolGuid },
+    { "Dhcp4SB",                  &gEfiDhcp4SbProtocolGuid },
+    { "FirmwareVolume2",          &gEfiFirmwareVolume2ProtocolGuid },
+    { "PartitionInfo",            &gEfiPartitionInfoProtocolGuid },
+    { "PciIo",                    &gEfiPciIoProtocolGuid },
+    { "SimpleTextInput",          &gEfiSimpleTextInputProtocolGuid },
+    { "SimpleTextInputEx",        &gEfiSimpleTextInputExProtocolGuid },
+    { "DevicePath",               &gEfiDevicePathProtocolGuid },
+};
+
+static const char *known_guid_name(const EFI_GUID *g) {
+    UINTN n = sizeof(kKnownGuids) / sizeof(kKnownGuids[0]);
+    for (UINTN i = 0; i < n; i++) {
+        if (guid_eq(g, kKnownGuids[i].guid))
+            return kKnownGuids[i].name;
+    }
+    return NULL;
+}
+
+typedef struct {
+    EFI_GUID guid;
+    UINT32   count;
+} GUID_COUNT;
+
+static UINT64 at_s1e1r(UINT64 addr) {
+    UINT64 par;
+    __asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par) : "r"(addr) : "memory");
+    return par;
+}
+
+static void lb_at_s1e1r(LOGBUF *lb, const char *name, UINT64 addr) {
+    UINT64 par = at_s1e1r(addr);
+    lb_str(lb, "  AT ");
+    lb_str(lb, name);
+    lb_str(lb, "(");
+    lb_hex(lb, addr, 8);
+    lb_str(lb, "): PAR=");
+    lb_hex(lb, par, 16);
+    lb_str(lb, (par & 1ULL) ? " [FAULT]\r\n" : " [MAPPED]\r\n");
+}
+
+static void dump_handle_sibling_guids(EFI_BOOT_SERVICES *BS, LOGBUF *lb, EFI_HANDLE h) {
+    EFI_GUID **pbuf = NULL;
+    UINTN pcnt = 0;
+    EFI_STATUS pst = BS->ProtocolsPerHandle(h, &pbuf, &pcnt);
+    if (EFI_ERROR(pst) || !pbuf) {
+        lb_str(lb, "    ProtocolsPerHandle failed: ");
+        lb_hex(lb, pst, 16);
+        lb_str(lb, "\r\n");
+        return;
+    }
+    lb_str(lb, "    siblings("); lb_dec(lb, pcnt); lb_str(lb, "):\r\n");
+    for (UINTN j = 0; j < pcnt; j++) {
+        if (!pbuf[j]) continue;
+        const char *nm = known_guid_name(pbuf[j]);
+        lb_str(lb, "      "); lb_guid(lb, pbuf[j]);
+        if (nm) { lb_str(lb, " ["); lb_str(lb, nm); lb_str(lb, "]"); }
+        lb_str(lb, "\r\n");
+    }
+    BS->FreePool(pbuf);
+}
+
+static void probe_proto_detail(EFI_BOOT_SERVICES *BS, LOGBUF *lb, const char *name,
+                               const EFI_GUID *guid, UINTN raw_words) {
+    EFI_HANDLE *handles = NULL;
+    UINTN nh = 0;
+    EFI_STATUS st = BS->LocateHandleBuffer(ByProtocol, (EFI_GUID *)guid, NULL, &nh, &handles);
+    lb_str(lb, "  "); lb_str(lb, name); lb_str(lb, ": ");
+    if (EFI_ERROR(st) || nh == 0) {
+        lb_str(lb, "0 (status="); lb_hex(lb, st, 16); lb_str(lb, ")\r\n");
+        if (handles) BS->FreePool(handles);
+        return;
+    }
+    lb_dec(lb, nh); lb_str(lb, "\r\n");
+    if (raw_words > 0) {
+        for (UINTN i = 0; i < nh; i++) {
+            void *iface = NULL;
+            EFI_STATUS hst = BS->HandleProtocol(handles[i], (EFI_GUID *)guid, &iface);
+            lb_str(lb, "    ["); lb_dec(lb, i); lb_str(lb, "] handle=");
+            lb_hex(lb, (UINT64)handles[i], 16);
+            if (EFI_ERROR(hst) || !iface) {
+                lb_str(lb, " HandleProtocol failed="); lb_hex(lb, hst, 16); lb_str(lb, "\r\n");
+                continue;
+            }
+            lb_str(lb, " iface="); lb_hex(lb, (UINT64)iface, 16); lb_str(lb, "\r\n");
+            UINT64 *words = (UINT64 *)iface;
+            lb_str(lb, "    raw:");
+            for (UINTN w = 0; w < raw_words; w++) {
+                lb_str(lb, " ["); lb_dec(lb, w); lb_str(lb, "]=");
+                lb_hex(lb, words[w], 16);
+            }
+            lb_str(lb, "\r\n");
+            dump_handle_sibling_guids(BS, lb, handles[i]);
+        }
+    }
+    BS->FreePool(handles);
+}
+
+static void dump_all_protocols(EFI_BOOT_SERVICES *BS, LOGBUF *lb) {
+    const UINTN MAX_UNIQUE = 512;
+    GUID_COUNT *table = NULL;
+    EFI_STATUS st = BS->AllocatePool(EfiLoaderData, MAX_UNIQUE * sizeof(GUID_COUNT), (void **)&table);
+    if (EFI_ERROR(st) || !table) {
+        lb_str(lb, "AllHandles unique table alloc failed\r\n");
+        return;
+    }
+    memset(table, 0, MAX_UNIQUE * sizeof(GUID_COUNT));
+    UINTN uniq = 0;
+    UINTN overflow = 0;
+
+    EFI_HANDLE *handles = NULL;
+    UINTN nh = 0;
+    st = BS->LocateHandleBuffer(AllHandles, NULL, NULL, &nh, &handles);
+    if (EFI_ERROR(st) || !handles) {
+        lb_str(lb, "LocateHandleBuffer(AllHandles) failed: ");
+        lb_hex(lb, st, 16);
+        lb_str(lb, "\r\n");
+        BS->FreePool(table);
+        return;
+    }
+
+    for (UINTN i = 0; i < nh; i++) {
+        EFI_GUID **pbuf = NULL;
+        UINTN pcnt = 0;
+        if (EFI_ERROR(BS->ProtocolsPerHandle(handles[i], &pbuf, &pcnt)) || !pbuf)
+            continue;
+        for (UINTN j = 0; j < pcnt; j++) {
+            if (!pbuf[j]) continue;
+            int found = 0;
+            for (UINTN k = 0; k < uniq; k++) {
+                if (guid_eq(&table[k].guid, pbuf[j])) {
+                    table[k].count++;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                if (uniq < MAX_UNIQUE) {
+                    table[uniq].guid = *pbuf[j];
+                    table[uniq].count = 1;
+                    uniq++;
+                } else {
+                    overflow++;
+                }
+            }
+        }
+        BS->FreePool(pbuf);
+    }
+    BS->FreePool(handles);
+
+    lb_str(lb, "\r\n--- All Installed Protocol GUIDs (handles=");
+    lb_dec(lb, nh);
+    lb_str(lb, ", unique=");
+    lb_dec(lb, uniq);
+    if (overflow > 0) {
+        lb_str(lb, ", overflow=");
+        lb_dec(lb, overflow);
+    }
+    lb_str(lb, ") ---\r\n");
+    for (UINTN k = 0; k < uniq; k++) {
+        const char *nm = known_guid_name(&table[k].guid);
+        lb_str(lb, "  ");
+        lb_guid(lb, &table[k].guid);
+        lb_str(lb, " (count=");
+        lb_dec(lb, table[k].count);
+        lb_str(lb, ")");
+        if (nm) { lb_str(lb, " ["); lb_str(lb, nm); lb_str(lb, "]"); }
+        lb_str(lb, "\r\n");
+    }
+    BS->FreePool(table);
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
-    EFI_RUNTIME_SERVICES *RT = SystemTable->RuntimeServices;
     EFI_STATUS st;
 
     BS->SetWatchdogTimer(0, 0, 0, NULL);
@@ -131,15 +324,14 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     }
 
     /* Step 2: Allocate log buffer on heap (no large stack allocations). */
-    const UINTN LOG_CAP = 128 * 1024;
+    const UINTN LOG_CAP = 256 * 1024;
     char *raw_buf = NULL;
     st = BS->AllocatePool(EfiLoaderData, LOG_CAP, (void **)&raw_buf);
     if (EFI_ERROR(st) || !raw_buf) {
         con_puts(SystemTable, u"[Q8BProbe] AllocatePool failed\r\n");
         if (root) root->Close(root);
         BS->Stall(200000);
-        RT->ResetSystem(EfiResetWarm, EFI_SUCCESS, 0, NULL);
-        return st;
+        return EFI_SUCCESS;
     }
     LOGBUF lb = { raw_buf, LOG_CAP, 0 };
 
@@ -381,6 +573,41 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         BS->FreePool(mmap);
     }
 
+    lb_str(&lb, "\r\n--- Fastboot & Transport Protocol Discovery ---\r\n");
+    probe_proto_detail(BS, &lb, "UsbfnIo",                  &gEfiUsbfnIoProtocolGuid, 6);
+    probe_proto_detail(BS, &lb, "UsbDevice",                &gUsbDeviceProtocolGuid, 2);
+    probe_proto_detail(BS, &lb, "AndroidFastbootTransport", &gAndroidFastbootTransportProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "AndroidFastbootPlatform",  &gAndroidFastbootPlatformProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "GblEfiFastboot",           &gGblEfiFastbootProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "Usb2Hc",                   &gEfiUsb2HcProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "UsbIo",                    &gEfiUsbIoProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "SimpleNetwork",            &gEfiSimpleNetworkProtocolGuid, 2);
+    probe_proto_detail(BS, &lb, "ManagedNetworkSB",         &gEfiManagedNetworkSbProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "Udp4SB",                   &gEfiUdp4SbProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "Tcp4SB",                   &gEfiTcp4SbProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "Ip4Config2",               &gEfiIp4Config2ProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "Dhcp4SB",                  &gEfiDhcp4SbProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "FirmwareVolume2",          &gEfiFirmwareVolume2ProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "PartitionInfo",            &gEfiPartitionInfoProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "PciIo",                    &gEfiPciIoProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "SimpleTextInput",          &gEfiSimpleTextInputProtocolGuid, 0);
+    probe_proto_detail(BS, &lb, "SimpleTextInputEx",        &gEfiSimpleTextInputExProtocolGuid, 0);
+
+    dump_all_protocols(BS, &lb);
+
+    lb_str(&lb, "\r\n--- AT S1E1R Translation Probe (no MMIO access) ---\r\n");
+    if (current_el == 1) {
+        lb_at_s1e1r(&lb, "USB1_DWC3", 0x0a600000ULL);
+        lb_at_s1e1r(&lb, "USB1_WRAP", 0x0a6f8800ULL);
+        lb_at_s1e1r(&lb, "USB0_DWC3", 0x0a400000ULL);
+        lb_at_s1e1r(&lb, "USB2_DWC3", 0x0a800000ULL);
+        lb_at_s1e1r(&lb, "GCC",       0x00100000ULL);
+        lb_at_s1e1r(&lb, "UART",      0x00884000ULL);
+        lb_at_s1e1r(&lb, "UFSHC",     0x01d84000ULL);
+    } else {
+        lb_str(&lb, "  skipped (CurrentEL != EL1)\r\n");
+    }
+
     lb_str(&lb, "=== END OF PROBE ===\r\n");
 
     /* Step 7: Write PROBE.LOG cleanly and flush to UFS. */
@@ -418,8 +645,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 
     BS->FreePool(raw_buf);
     BS->Stall(200000);
-    con_puts(SystemTable, u"[Q8BProbe] Resetting (warm)...\r\n");
-    RT->ResetSystem(EfiResetWarm, EFI_SUCCESS, 0, NULL);
-    RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+    con_puts(SystemTable, u"[Q8BProbe] Done; returning EFI_SUCCESS to BDS...\r\n");
     return EFI_SUCCESS;
 }

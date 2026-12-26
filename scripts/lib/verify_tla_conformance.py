@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Run TLC exhaustive checks on specs/tla/*.tla and verify static conformance with code/scripts/configs."""
+from __future__ import annotations
+
 import os
 import re
 import shutil
@@ -10,7 +12,13 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPECS_DIR = REPO_ROOT / "specs" / "tla"
-SPECS = ("UfsPartitionSafety", "UfsOwnershipHandoff", "BootPipelineLifecycle")
+SPECS = (
+    "UfsPartitionSafety",
+    "UfsOwnershipHandoff",
+    "BootPipelineLifecycle",
+    "FastbootProtocol",
+    "UsbFastbootLifecycle",
+)
 
 
 def find_tla2tools() -> Path | None:
@@ -30,30 +38,34 @@ def find_tla2tools() -> Path | None:
 def run_tlc_specs() -> list[str]:
     errors = []
     jar = find_tla2tools()
-    tlc_bin = shutil.which("tlc")
-    if not jar and not tlc_bin:
+    if jar:
+        tlc = ["java", "-XX:+UseParallelGC", "-cp", str(jar.resolve()), "tlc2.TLC"]
+    elif tlc_bin := shutil.which("tlc"):
+        tlc = [os.path.abspath(tlc_bin)]
+    else:
         return ["未找到 tla2tools.jar 或 tlc；可设置 TLA2TOOLS_JAR 或放到 ~/.local/share/tla/tla2tools.jar"]
 
-    with tempfile.TemporaryDirectory(prefix="q8b-tlc-") as tmp:
-        for spec in SPECS:
-            tla = SPECS_DIR / f"{spec}.tla"
-            cfg = SPECS_DIR / f"{spec}.cfg"
-            if not tla.is_file() or not cfg.is_file():
-                errors.append(f"缺少规约文件: {tla} 或 {cfg}")
-                continue
-            metadir = str(Path(tmp) / spec)
-            if jar:
-                cmd = ["java", "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC", "-cleanup", "-deadlock", "-workers", "2", "-metadir", metadir, "-config", str(cfg), str(tla)]
-            else:
-                cmd = [tlc_bin, "-cleanup", "-deadlock", "-workers", "2", "-metadir", metadir, "-config", str(cfg), str(tla)]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            out = res.stdout + "\n" + res.stderr
-            if res.returncode != 0 or "Model checking completed. No error has been found." not in out:
-                errors.append(f"TLC FAIL ({spec}, rc={res.returncode}):\n{out[-2000:]}")
-            else:
-                m = re.search(r"(\d+ states generated, \d+ distinct states found.*)", out)
-                summary = m.group(1) if m else "PASS"
-                print(f"[tla] PASS {spec}: {summary}")
+    for spec in SPECS:
+        tla = SPECS_DIR / f"{spec}.tla"
+        cfg = SPECS_DIR / f"{spec}.cfg"
+        if not tla.is_file() or not cfg.is_file():
+            errors.append(f"缺少规约文件: {tla} 或 {cfg}")
+            continue
+        # TLC also writes counterexamples beside the module, outside -metadir.
+        # Give each run its own sources and cwd. TLC checks deadlocks by default.
+        with tempfile.TemporaryDirectory(prefix=f"q8b-tlc-{spec}-") as tmp:
+            shutil.copy(tla, tmp)
+            shutil.copy(cfg, tmp)
+            cmd = [*tlc, "-workers", "2", "-config", cfg.name, tla.name]
+            res = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True)
+        out = res.stdout + "\n" + res.stderr
+        if res.returncode != 0 or "Model checking completed. No error has been found." not in out:
+            # The property name precedes the trace, which can span many states.
+            errors.append(f"TLC FAIL ({spec}, rc={res.returncode}):\n{out.strip()}")
+        else:
+            m = re.search(r"(\d+ states generated, \d+ distinct states found.*)", out)
+            summary = m.group(1) if m else "PASS"
+            print(f"[tla] PASS {spec}: {summary}")
     return errors
 
 
@@ -80,6 +92,24 @@ def check_static_conformance() -> list[str]:
     q8b_start = (REPO_ROOT / "firmware/loader/q8b_start.c").read_text(encoding="utf-8")
     must("AUTO_BOOT.FLAG" in q8b_start and "STANDALONE_AUTO" in q8b_start, "q8b_start.c supports persistent AUTO_BOOT.FLAG")
     must("BOOT_XNU.FLAG" in q8b_start and "ONE_SHOT" in q8b_start, "q8b_start.c supports one-shot BOOT_XNU.FLAG")
+    must("ENTER_FASTBOOT.FLAG" in q8b_start and "BOOT_FAIL.CNT" in q8b_start and "Q8BFastboot.efi" in q8b_start,
+         "q8b_start.c integrates ENTER_FASTBOOT.FLAG, BOOT_FAIL.CNT failsafe, and Q8BFastboot.efi")
+
+    q8b_probe = (REPO_ROOT / "firmware/probe/q8b_probe.c").read_text(encoding="utf-8")
+    must("EfiResetWarm" not in q8b_probe, "q8b_probe.c does not reference EfiResetWarm")
+
+    fb_proto = (REPO_ROOT / "firmware/fastboot/fb_proto.c").read_text(encoding="utf-8")
+    fb_main = (REPO_ROOT / "firmware/fastboot/q8b_fastboot.c").read_text(encoding="utf-8")
+    fb_stor = (REPO_ROOT / "firmware/fastboot/fb_storage.c").read_text(encoding="utf-8")
+    must("scan_gpt_on_disk" in fb_stor and "hdr[0] != 'E'" in fb_stor and "hdr[4] != 'P'" in fb_stor and "hdr[7] != 'T'" in fb_stor,
+         "fb_storage.c performs dynamic GPT partition discovery (EFI PART)")
+    must("TLA+" not in fb_proto and "TLA+" not in fb_stor and "TLA+" not in fb_main,
+         "Q8BFastboot runtime contains zero hardcoded TLA+ gatekeeper denials")
+    must("EfiResetWarm" not in fb_main and "EfiResetWarm" not in fb_stor,
+         "Q8BFastboot does not reference EfiResetWarm")
+
+    mk_esp = (REPO_ROOT / "scripts/lib/mk_esp_image.py").read_text(encoding="utf-8")
+    must("Q8BFastboot.efi" in mk_esp, "mk_esp_image.py bundles Q8BFastboot.efi into ESP")
 
     mk_edl = (REPO_ROOT / "scripts/lib/mk_edl_bundle.py").read_text(encoding="utf-8")
     must('physical_partition_number="0"' in mk_edl and 'physical_partition_number="1"' not in mk_edl,

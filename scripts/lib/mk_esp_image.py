@@ -43,6 +43,7 @@ def main() -> int:
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--stage-dir", type=Path, required=True)
     ap.add_argument("--firmware-dir", type=Path, required=True)
+    ap.add_argument("--usb-dir", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -82,8 +83,15 @@ def main() -> int:
     # In standalone auto mode, Q8BStart.efi IS \EFI\BOOT\BOOTAA64.EFI
     if boot_mode == "auto":
         run_mtools(["mcopy", "-i", str(tmp_img), str(q8b_start), "::/EFI/BOOT/BOOTAA64.EFI"])
+    q8b_fastboot = args.firmware_dir / "Q8BFastboot.efi"
+    if cfg.get("Q8B_FLASH_LAYOUT") == "standalone" and not q8b_fastboot.is_file():
+        raise SystemExit(f"missing required standalone fastboot image: {q8b_fastboot}")
+
     run_mtools(["mcopy", "-i", str(tmp_img), str(q8b_start), "::/EFI/Q8B/Q8BStart.efi"])
-    for opt_efi in ("Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi"):
+    if args.usb_dir:
+        for name in ("usb.efi", "usb.dtb", "usb.cpio.gz"):
+            run_mtools(["mcopy", "-i", str(tmp_img), str(args.usb_dir / name), f"::/EFI/Q8B/{name}"])
+    for opt_efi in ("Q8BFastboot.efi", "Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi"):
         p = args.firmware_dir / opt_efi
         if p.is_file():
             run_mtools(["mcopy", "-i", str(tmp_img), str(p), f"::/EFI/Q8B/{opt_efi}"])
@@ -125,6 +133,7 @@ def main() -> int:
         "boot_mode": boot_mode,
         "flag_file": flag_name,
         "has_data_ramdisk": data_rd.is_file(),
+        "usb_fastboot": args.usb_dir is not None,
         "sha256": sha256_file(args.out),
     }
     args.out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
