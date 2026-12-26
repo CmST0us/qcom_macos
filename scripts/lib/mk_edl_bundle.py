@@ -318,10 +318,19 @@ def main() -> int:
         raise SystemExit("userdata-root.img exceeds safe userdata capacity (must keep guard + export + BootLog)")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    if args.usb_fastboot:
+    m3b = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    if args.usb_fastboot or m3b:
         meta = json.loads(args.esp_image.with_suffix(".json").read_text())
-        if not meta.get("usb_fastboot") or meta.get("sha256") != sha256_cached(args.esp_image):
-            raise SystemExit("Rebuild the USB-enabled ESP before bundling")
+        if meta.get("usb_fastboot") != args.usb_fastboot or meta.get("sha256") != sha256_cached(args.esp_image):
+            raise SystemExit("Rebuild the matching ESP before bundling")
+    if m3b:
+        data = meta.get("m3b", {})
+        if data.get("data_pages") != 2621440 or data.get("log_reserve_mib") != 1024:
+            raise SystemExit("Rebuild the M3b ESP with the fixed Data layout")
+        pages = data["data_pages"]
+        first = ud_last + 1 - data["log_reserve_mib"] * 256 - pages - (pages + 32767) // 32768 - 1
+        if first != 28362415 or ud_first + ud_img_sectors + 1024 > first:
+            raise SystemExit("M3b persistent Data window moved or overlaps the root image")
     gpt_main, gpt_backup = build_gpt_4k(total_sectors, efi_first, efi_last, ud_first, ud_last)
     (args.out_dir / "gpt_main0.bin").write_bytes(gpt_main)
     (args.out_dir / "gpt_backup0.bin").write_bytes(gpt_backup)
@@ -375,6 +384,8 @@ def main() -> int:
         "userdata_linked": not args.copy_userdata,
         "sha256": hashes,
     }
+    if m3b:
+        info["m3b"] = dict(data, store_first_lba=first)
     (args.out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     print(f"[edl-bundle] PASS: {args.out_dir} (lun=0, sector=4096, efi={efi_first}..{efi_last}, userdata={ud_first}..{ud_last})")
     return 0

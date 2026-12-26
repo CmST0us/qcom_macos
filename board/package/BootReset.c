@@ -78,7 +78,8 @@ int boot_reset_probe(char *text, unsigned cap) {
   if (text && cap) {
     snprintf(text, cap, "q8b-psci off=%d reset=%d", g_off_ok, g_reset_ok);
   }
-  return 1;
+  // BootLog can request an orderly RB_AUTOBOOT once PSCI is available.
+  return g_reset_ok ? 0 : -1;
 }
 
 int boot_reset_mark_bootloader(char *text, unsigned cap) {

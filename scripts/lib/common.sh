@@ -114,6 +114,25 @@ detect_qemu_edk2() {
   return 1
 }
 
+copy_qemu_sidecars() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+stage, image, mode = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+files = json.loads((stage / "manifest.json").read_text())["files"]
+names = ["kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot"]
+names.extend(p for p in ("scratch-data.img", "kernel.macho.gpuaddon") if p in files)
+if mode != "tcp":
+    names.append("BOOT_ARGS.TXT")
+for name in names:
+    src = stage / name
+    if hashlib.sha256(src.read_bytes()).hexdigest() != files[name]["sha256"]:
+        raise SystemExit(f"Stale QEMU sidecar {name}")
+    subprocess.run(["mcopy", "-i", image, src, "::/EFI/Q8B/"], check=True,
+                   env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+PY
+}
+
 boot_args_for_profile() {
   local profile="$1"
   local base="-v serial=3 vc-text=1 debug=0x14e -enable_kprintf_spam kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 timebase-hz=24000000 acm_fastsim=1 kernel_stack_pages=2 window-auto=0 native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 aks=1 aks-sls=3 offline-key-events=1 log=1"
@@ -126,10 +145,12 @@ boot_args_for_profile() {
       printf '%s smp=1 armcpu-self-ipi=1 armcpu-edge=1\n' "$base"
       ;;
     m3b-init)
-      printf '%s data-reset=1 aks-data-identity=2 data-persist=2\n' "$base"
+      printf '%s smp=1 armcpu-self-ipi=1 armcpu-edge=1 data-init-empty=1 aks-data-identity=2 data-persist=2\n' "$base"
       ;;
     m3b-resume)
-      printf '%s smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks-data-identity=1 data-persist=2\n' "$base"
+      # The overlay header may precede the first successful Data mount.
+      # Load the existing identity or finish an interrupted exclusive creation.
+      printf '%s smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks-data-identity=2 data-persist=2\n' "$base"
       ;;
     *)
       die "未知 profile: $profile（可选: single | smp | m3b-init | m3b-resume）"

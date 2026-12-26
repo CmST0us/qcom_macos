@@ -550,7 +550,8 @@ static char boot_log_reset_probe_text[240], boot_log_reset_result[120], boot_log
 struct boot_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
 extern struct boot_log_msgbuf *msgbufp;
 
-enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 32, LogSlotFirst = 33, LogSlotBlocks = 16, LogPeriodMs = 2000,
+enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 128, LogSlotFirst = LogMsgFirst + LogMsgBlocks,
+      LogSlotBlocks = 16, LogPeriodMs = 2000,
       // LogSteadyPeriodMs stays at the 2 s period: cd52-oc reset hard 0.3 s after its first 30 s steady sleep began, and the
       // log kept nothing of the last seconds. Relax it again only once desktop sessions run stable for long.
       LogSteadyUptimeS = 180, LogSteadyPeriodMs = LogPeriodMs, LogMaxErrors = 3,
@@ -610,7 +611,18 @@ void boot_log_checkpoint(const char *stage) {
   const unsigned role = pid == 1;
   const uint64_t half = (blocks - first) / 2;
   const uint64_t count = role ? blocks - first - half : half;
-  const uint64_t slot = first + (role ? half : 0) + checkpoint_role_sequence[role]++ % count;
+  // Retain the Data result and PID 1 handshake when the launch policy emits
+  // more checkpoints than fit in the circular tail of the last log slot.
+  const uint64_t pinned = role && count > 2 ? 2 : 0;
+  uint64_t index;
+  if (pinned && !strncmp(stage, "Data mount returned result=", sizeof("Data mount returned result=") - 1)) {
+    index = 0;
+  } else if (pinned && !strncmp(stage, "kern.initproc_spawned result=", sizeof("kern.initproc_spawned result=") - 1)) {
+    index = 1;
+  } else {
+    index = pinned + checkpoint_role_sequence[role]++ % (count - pinned);
+  }
+  const uint64_t slot = first + (role ? half : 0) + index;
   const uint64_t sequence = ++checkpoint_sequence;
   char *checkpoint = checkpoint_buffer;
   uint64_t physical, virtual_count, frequency, control, deadline, daif, pending;
@@ -809,6 +821,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   const int n = snprintf(head, sizeof head, "#slot %u t=%us tag=%s", slot, now, boot_log_tag);
   if (log_diag_on && n > 0 && (size_t)n < sizeof head) snprintf(head + n, sizeof head - (size_t)n, " diag=1 export-at=%us", log_diag_export_at);
   at = put(out, at, cap, head, sizeof head);
+  if (checkpoint_buffer) {
+    char name[32], row[64];
+    proc_name(1, name, sizeof name);
+    snprintf(row, sizeof row, "[initproc] pid=1 name=%s", name[0] ? name : "pending");
+    at = put(out, at, cap, row, sizeof row);
+  }
   {
     uint64_t frequency, virtual_counter, second = 0;
     __asm__ volatile("mrs %0,cntfrq_el0\n\tmrs %1,cntvct_el0" : "=r"(frequency), "=r"(virtual_counter));
@@ -2984,7 +3002,7 @@ static size_t log_groups_filter(char *text, size_t length) {
 }
 
 // diag=1: the kernel messages a latency analysis needs (bl_latency_message) are copied into the slot of the round that saw them,
-// under "[diag msgs]". The message area keeps only the newest 128 KiB of the stream (a run fills it: run61 to run68), while the
+// under "[diag msgs]". The message area keeps only the newest 512 KiB of the stream, while the
 // slot ring holds slot_count rounds, longer than a run, so these lines survive a full message area. Taken from the stream ring
 // between the last complete line already scanned and the newest newline; a line still being written waits for the next round.
 static uint64_t diag_msg_scan;   // stream offset of the first byte not scanned yet

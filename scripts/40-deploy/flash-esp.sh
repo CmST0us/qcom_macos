@@ -12,6 +12,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+case "$PROFILE" in
+  m3b-*) die "M3b 双系统请使用 make m3b-pack 和 make m3b-arm，固件从一次性 QFB2 读取配套文件" ;;
+esac
+
 [ -f "$BACKUPS_DIR/sda-gpt-orig.bin" ] || die "缺少 GPT 备份: $BACKUPS_DIR/sda-gpt-orig.bin"
 [ -f "$BACKUPS_DIR/sda1-efi-orig.img.gz" ] || die "缺少 ESP 备份: $BACKUPS_DIR/sda1-efi-orig.img.gz"
 
@@ -21,6 +25,17 @@ DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
 [ -f "$STAGE_DIR/manifest.json" ] || die "缺少 $STAGE_DIR/manifest.json，请先运行 stage --profile $PROFILE"
 [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
 [ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
+python3 - "$STAGE_DIR" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+stage = Path(sys.argv[1])
+manifest = json.loads((stage / "manifest.json").read_text())
+if manifest["boot_mode"] != "oneshot" or manifest["profile"] != stage.name:
+    raise SystemExit("Stage a dual-boot oneshot profile before publishing the ESP")
+for name, item in manifest["files"].items():
+    if hashlib.sha256((stage / name).read_bytes()).hexdigest() != item["sha256"]:
+        raise SystemExit(f"Staging checksum mismatch for {name}")
+PY
 
 if [ "$DRY_RUN" -eq 1 ]; then
   log "dry-run: will mount /dev/sda1 via losetup -f --show --sector-size 512, push Q8BStart.efi, DarwinBoot.efi, and $STAGE_DIR/*, verify sha256, unmount and losetup -d"

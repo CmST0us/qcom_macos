@@ -7,7 +7,8 @@
 | M1：硬件基线与引导器 | 真机通过 | 完成 ESP/GPT 备份、`Q8BProbe.efi` / `Q8BUfsProbe.efi` 探测与 `Q8BStart.efi` + `DarwinBoot.efi` 交接 |
 | M2：XNU 内核与早期设施 | 真机通过 | 编通 `16 KiB` `arm64e` XNU `12377.121.6` + 80 kext，打通轮询 UFSHCI 日志（`LBA 16..255`）与 `q8b_isa_emu.c` |
 | M3a：存储栈 + SMP（单核/8 核） | 真机通过 | Run 5a R2（单核）与 Run 5b R2（8 核原生 `ICC_SGI1R_EL1`）均完整挂载 `Macintosh HD` / `SystemOS` / `App`，`SHLOG001` v5 `rounds=2 write_errors=0`，停在预期门禁 `offline scratch Data mount failed: 2` |
-| 工程化重构（Buildroot/Docker + 独立 EDL 包） | 本地 + Docker 通过 | 新增 `envsetup.sh`、`Makefile` + `mk/*.mk`、`docker/Dockerfile`（`sdk-lite`/`full-xnu`）、`AUTO_BOOT.FLAG` 独立 512 MiB `esp.img`、LUN 0 `rawprogram0.xml`/`patch0.xml` 与升级版 3 份 TLA+ 规约 |
+| M3b 持久化 Data 与 PID 1 | 真机通过 | 8 核续启，原版 `/sbin/launchd` 完成握手，挂载任务正常退出，末轮连续 60 次观测到 PID 1 为 launchd。 |
+| 工程化重构（Buildroot/Docker + 独立 EDL 包） | 本地 + Docker 通过 | `envsetup.sh`、`Makefile` + `mk/*.mk`、`docker/Dockerfile`、`AUTO_BOOT.FLAG` 独立 512 MiB `esp.img`、LUN 0 `rawprogram0.xml`/`patch0.xml` 与 7 份 TLA+ 规约 |
 
 ## USB Fastboot 真机验收（2026-12-26）
 
@@ -37,8 +38,26 @@
 
 - `make qemu-fastboot` 还验证了 UEFI TCP4 路径。64 MiB 虚拟 ESP 保存 DarwinBoot 和配套文件。客户端先尝试无效输入并收到 `expected arm64 Mach-O`，随后通过 TCP 传入同一份 142,950,400 字节的 XNU，客户端耗时 46.823 秒。串口输出 `DARWINBOOT: hand-off to the kernel`，分区与参数文件回读一致。
 
-## M3b–M5 路线图
+## M3b 真机验收（2026-12-26）
 
-- **M3b（`/sbin/launchd` + 持久化 Data 卷）**：在 macOS 宿主机运行 `make make-data-seed` 输出的 `sudo` 命令生成 `data.dbr`，执行 `unixnu build runtime` 绑定真实 Data UUID 并重编内核，再切 `q8b_lunch q8b_macos27_edl_m3b_defconfig` 构建刷机包。
+Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BStart 使用一次性 QFB2 接收 M3b 载荷。每次经 `BootNext=000A` 冷启动，在 Ubuntu 恢复后比对主备 GPT、SHNGROOT 头、ESP 文件、BootOrder 和 Data 表头。各轮原始采集位于本地 `./out/hardware-captures/<标签>/`。步骤见 [M3b 构建与验收](./m3b.md)。
+
+| 标签 | 启动结果 | 关机后有效页数 |
+| --- | --- | ---: |
+| `m3b-52cc4a2a` | 从已备份空白头部首次初始化。PID 1 完成握手，fsck 正常退出。原版挂载工具等待 xART 后 SIGABRT，引发启动任务 panic。 | 31,096 |
+| `m3b-b9676411` | 8 核续启。板级挂载工具投入使用，PID 1 握手、服务执行和 76 秒日志均在。128 KiB 环覆盖了最早的 exec 行。 | 131,173 |
+| `m3b-3a1857de` | 512 KiB 消息环、独立检查点、50 份连续 PID 1 快照，100 秒验收通过。 | 133,744 |
+| `m3b-20874735` | 加入 EL0 DIT 读取支持，50 份连续 PID 1 快照，100 秒验收通过。 | 139,780 |
+| `m3b-587c5636` | Docker 编译的 Q8BStart 与续启包走 `make m3b-run`。60 份连续 PID 1 快照，120 秒验收通过。 | 146,349 |
+
+末轮请求 CRC32 为 `739831c0`。Data 挂载检查点序号 10，返回 0。第 14.009 秒开始执行 `/sbin/launchd`，第 14.412 秒 PID 1 写入 `kern.initproc_spawned=1`（序号 30）。PID 4 和 7 的两次挂载检查均返回 0。可见 `notifyd`、`opendirectoryd`、`logd`、`securityd`、`WindowServer` 等进程执行。第 2 到第 120 秒的快照持续记录 `[initproc] pid=1 name=launchd`。
+
+末轮 SHLOG001 记录 `state=2 rounds=61 write_errors=0 gpt=0/0`。Data 记录 `st=2 hdr=0 wr=13584 cm=4921 er=0`。关机后表头 CRC 和种子身份匹配，五轮代次均为 1。ADB 在自动上电确认后的 156.2 秒恢复，`BootCurrent=0001`、`BootNext` 已消费。原版 GRUB、常驻内核、启动参数及配套文件比对通过。新版空白初始化逻辑通过宿主机和 Docker 的 RamBlock 测试，真机保留首轮创建的 Data。
+
+最后两轮内核 SHA-256 为 `cff5347ff7324fe46a0a9f2463eb9818c8dc2615d21078303bed0b1578b975f4`。最终发布包包含独立根镜像，EDL 和整分区 Fastboot 入口完成预演，QEMU 通过独立交权、USB QFB1、TCP4 内存启动和双系统 QFB2 正反例。
+
+## M4–M5 路线图
+
+- 图形登录的当前阻塞是 `loginwindow` 读取 DIT 后执行 `MSR DIT, #1`（`0xd503415f`）触发 SIGILL。SC8280XP 真机的 Linux CPU 特性列表未报告 DIT。板级支持只读取保存的 PSTATE.DIT，写入仍由硬件处理。
 - **M4**：GOP `0xc6200000`（`1920×1080` BGRA）macOS 桌面与 `QcomDwc3` USB。
 - **M5**：原生 MDSS DPU 与 Adreno 690 GPU 加速。

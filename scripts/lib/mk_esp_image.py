@@ -66,9 +66,24 @@ def main() -> int:
     if not darwin_boot.is_file():
         raise SystemExit(f"missing {darwin_boot}")
     required_stage = ["kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT"]
+    if (args.stage_dir / "kernel.macho.gpuaddon").is_file():
+        required_stage.append("kernel.macho.gpuaddon")
     for name in required_stage:
         if not (args.stage_dir / name).is_file():
             raise SystemExit(f"missing staged file: {args.stage_dir / name}")
+    m3b = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    if m3b:
+        manifest = json.loads((args.stage_dir / "manifest.json").read_text())
+        if manifest["profile"] != cfg["Q8B_BOOT_PROFILE"] or manifest["boot_mode"] != boot_mode:
+            raise SystemExit("Restage M3b for this boot profile and mode")
+        files = manifest["files"]
+        for name in set(required_stage) | {"kernel.macho.gpuaddon", "scratch-data.img"}:
+            if name not in files or sha256_file(args.stage_dir / name) != files[name]["sha256"]:
+                raise SystemExit(f"Missing or inconsistent M3b file {name}")
+        params = (args.stage_dir / "BOOT_ARGS.TXT").read_text().split()
+        if ("data-init-empty=1" not in params or "log-reserve=1024" not in params
+                or any(s.startswith("data-reset=") for s in params)):
+            raise SystemExit("Restage with blank-only Data initialization")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp_img = args.out.with_suffix(".img.tmp")
@@ -136,6 +151,14 @@ def main() -> int:
         "usb_fastboot": args.usb_dir is not None,
         "sha256": sha256_file(args.out),
     }
+    if m3b:
+        meta["m3b"] = {
+            "data_volume_uuid": manifest["data_volume_uuid"],
+            "data_sha256": files["scratch-data.img"]["sha256"],
+            "kernel_sha256": files["kernel.macho"]["sha256"],
+            "data_pages": 10 * 1024**3 // 4096,
+            "log_reserve_mib": 1024,
+        }
     args.out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(f"[esp] PASS: {args.out} ({esp_mib} MiB, bps={bps}, mode={boot_mode}, flag={flag_name}, sha256={meta['sha256'][:16]}...)")
     return 0

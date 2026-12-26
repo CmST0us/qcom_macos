@@ -8,6 +8,21 @@
  * Keep the limit in sync with DarwinBoot's KERNEL_LIMIT. */
 #define FB_KERNEL_LIMIT (256u * 1024u * 1024u)
 #define FB_PAYLOAD_MAGIC 0x31424651u  /* QFB1 */
+#define FB_BUNDLE_MAGIC  0x32424651u  /* QFB2 */
+
+/* QFB2 encodes kernel | ADT | DBRDISK1 | boot args | sizes in a single
+ * checksummed LZ4 block. All lengths are little endian, excluding the footer. */
+struct fb_bundle_sizes {
+    uint32_t kernel, adt, seed, args;
+};
+_Static_assert(sizeof(struct fb_bundle_sizes) == 16, "QFB2 size table");
+
+/* Optional extension following the args, before the existing size table:
+ * trustcache | addon | fb_bundle_runtime. Neither file persists on the ESP. */
+struct fb_bundle_runtime {
+    uint32_t trust, addon;
+};
+_Static_assert(sizeof(struct fb_bundle_runtime) == 8, "QFB2 runtime lengths");
 
 struct fb_payload {
     uint32_t magic;
@@ -20,7 +35,7 @@ struct fb_payload {
 _Static_assert(sizeof(struct fb_payload) == 20, "FBBOOT.LZ4 header size");
 
 static inline int fb_payload_valid(const struct fb_payload *p, size_t size) {
-    return p && size > sizeof(*p) && p->magic == FB_PAYLOAD_MAGIC &&
+    return p && size > sizeof(*p) && (p->magic == FB_PAYLOAD_MAGIC || p->magic == FB_BUNDLE_MAGIC) &&
            p->kernel_size && p->kernel_size <= FB_KERNEL_LIMIT &&
            p->packed_size == size - sizeof(*p) && p->packed_size <= FB_KERNEL_LIMIT;
 }

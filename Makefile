@@ -41,6 +41,16 @@ help:
 	@echo "  usb-smoke          真机 USB 枚举、查询及内存传输校验（可覆盖 USB_TEST_FILE）"
 	@echo "  usb-boot-smoke     双系统真机启动带标记的 XNU 副本，回 Ubuntu 后核对日志（ADB_SERIAL=...）"
 	@echo "  kernel             构建 XNU 内核与预链接镜像"
+	@echo "  m3b-seed           在 macOS 生成或复用 10 GiB APFS Data 种子"
+	@echo "  m3b-kernel         用种子绑定的 UUID 编译内核和挂载工具"
+	@echo "  m3b-pack           生成双系统 QFB2，M3B_PROFILE=m3b-init 或 m3b-resume（默认）"
+	@echo "  qemu-m3b           验证 QFB2 正常交权、CRC 损坏和请求截断"
+	@echo "  m3b-backup         备份双系统 ESP、GPT、根镜像头和首次覆盖的 Data 区"
+	@echo "  m3b-check          只读检查板上布局与文件，预演发布"
+	@echo "  m3b-arm            发布请求并设置 BootNext=000A，保留当前供电"
+	@echo "  m3b-run            在 macOS 台架发布请求，正常关机、冷启动、采集并验收"
+	@echo "  m3b-capture        Ubuntu 恢复后读取本轮日志，核对 GPT 和 ESP"
+	@echo "  m3b-verify         离线验收已采集的 PID 1 和 Data 记录，可指定 M3B_TAG"
 	@echo "  policies           提取 IPSW raw windows 并生成签名 VerifiedRoot 策略"
 	@echo "  userdata           构建 userdata-root.img (SHNGROOT v2)"
 	@echo "  stage              暂存载荷并校验 ADT <-> sidecar 一致性"
@@ -66,6 +76,11 @@ defconfig:
 	@test -f "$(Q8B_TOP)/configs/$(Q8B_CONFIG)" || { echo "ERROR: configs/$(Q8B_CONFIG) not found" >&2; exit 1; }
 	@printf '%s\n' "$(Q8B_CONFIG)" > "$(Q8B_TOP)/.q8b-config"
 	@echo "[make] wrote .q8b-config -> $(Q8B_CONFIG)"
+
+ifneq ($(filter release,$(MAKECMDGOALS)),)
+esp-image: firmware stage
+edl-bundle: esp-image
+endif
 
 release: firmware stage esp-image edl-bundle
 	@echo "[make] release bundle ready: $(Q8B_RELEASE_DIR)"

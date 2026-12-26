@@ -1,0 +1,17 @@
+Log the existing PID 1 handshake after a successful sysctl write. The kernel
+already rejects other writers and allows a nonzero transition only once.
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1423,2 +1423,10 @@ sysctl_initproc_spawned(struct sysctl_oid *oidp, __unused void *arg1, __unused int
+-	return sysctl_handle_int(oidp, &initproc_spawned, 0, req);
++	int error = sysctl_handle_int(oidp, &initproc_spawned, 0, req);
++	if (!error && req->newptr != 0 && initproc_spawned != 0) {
++		extern void boot_log_startup_result(const char *, int) __attribute__((weak_import));
++		printf("[Q8B] pid 1 kern.initproc_spawned=%d\n", initproc_spawned);
++		if (&boot_log_startup_result) {
++			boot_log_startup_result("kern.initproc_spawned", initproc_spawned);
++		}
++	}
++	return error;
+ }

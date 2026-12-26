@@ -1,5 +1,9 @@
 .PHONY: flash-edl flash-fastboot flash-adb-dev boot-once harvest
 
+.PHONY: m3b-backup m3b-check m3b-arm m3b-capture m3b-run
+m3b-backup m3b-check m3b-arm m3b-capture m3b-run:
+	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/m3b-device.py $(patsubst m3b-%,%,$@)
+
 .PHONY: usb-arm
 usb-arm:
 	@ADB_SERIAL="$(ADB_SERIAL)" bash ./scripts/40-deploy/arm-usb-fastboot.sh $(FLASH_ARGS)

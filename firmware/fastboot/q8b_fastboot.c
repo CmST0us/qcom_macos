@@ -84,7 +84,7 @@ static int app_prepare_boot(void *user, const uint8_t *data, size_t size,
     if (length > FB_KERNEL_LIMIT || !app->stor->sfs || !app->stor->root) return -1;
     app->download.bs = app->bs;
     app->download.esp = app->stor->sfs;
-    app->download.length = length;
+    app->download.kernel.length = length;
     if (kernel_volume_install(&app->download) != EFI_SUCCESS || !app->download.handle)
         return -1;
     info(ctx, "Booting XNU from RAM");
@@ -108,7 +108,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 
     con_puts(SystemTable, u"\r\n[Q8BFastboot] Starting Q8B UEFI Fastboot v1.0...\r\n");
 
-    fb_storage_t stor;
+    /* Keep the GPT table out of the freestanding EFI entry point's stack. */
+    static fb_storage_t stor;
     EFI_STATUS st = fb_storage_init(&stor, ImageHandle, SystemTable);
     if (EFI_ERROR(st)) {
         con_puts(SystemTable, u"[Q8BFastboot] WARN: ESP open failed; partition/file ops limited\r\n");
@@ -167,8 +168,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     if (act == FB_ACT_BOOT_RAM) {
         /* Strip any Android header in place. The volume now owns the pool's
          * base address and releases it as soon as DarwinBoot closes the file. */
-        if (app.kernel != fb.dl_buf) bs->CopyMem(fb.dl_buf, app.kernel, app.download.length);
-        app.download.data = fb.dl_buf;
+        if (app.kernel != fb.dl_buf) bs->CopyMem(fb.dl_buf, app.kernel, app.download.kernel.length);
+        app.download.kernel.data = fb.dl_buf;
         fb.dl_buf = NULL;
         con_puts(SystemTable, u"[Q8BFastboot] Booting downloaded kernel via DarwinBoot...\r\n");
         (void)fb_storage_boot_darwin(&stor, app.download.handle);

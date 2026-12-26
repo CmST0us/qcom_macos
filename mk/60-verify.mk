@@ -1,5 +1,14 @@
 .PHONY: qemu-smoke qemu-fastboot qemu-usb-boot usb-smoke usb-boot-smoke verify-tla verify-repo
 
+.PHONY: qemu-m3b m3b-verify
+qemu-m3b:
+	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(M3B_PROFILE)" --boot-mode m3b --timeout 60)
+	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(M3B_PROFILE)" --boot-mode m3b-bad-crc --timeout 30)
+	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(M3B_PROFILE)" --boot-mode m3b-truncated --timeout 30)
+
+m3b-verify:
+	@"$(Q8B_PYTHON)" ./scripts/50-verify/m3b-logs.py $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
+
 USB_TEST_FILE ?= build/stage/$(Q8B_BOOT_PROFILE)/kernel.macho
 usb-smoke:
 	@python3 ./scripts/50-verify/usb-smoke.py "$(USB_TEST_FILE)"

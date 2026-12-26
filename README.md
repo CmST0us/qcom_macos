@@ -32,6 +32,10 @@ q8b_flash edl --yes --loader /path/to/prog_firehose_ufs.elf
 q8b_flash fastboot --yes
 ```
 
+## M3b 真机启动
+
+Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` 并启动 `notifyd`、`logd`、`opendirectoryd`、`securityd` 和 `WindowServer`。三轮完整续启观察分别持续 100、100、120 秒。图形登录仍停在 `loginwindow` 的 DIT 指令。见 [M3b 构建、双系统试启动与验收](./docs/m3b.md)和[真机记录](./docs/milestones.md)。
+
 ## Q8B USB Fastboot
 
 `Q8BStart.efi` 从 ESP 加载 Linux EFI stub、板级 DTB 和包含静态 PID 1 的 initramfs。Linux DWC3 驱动接管 USB1，FunctionFS 通过 Bulk 端点收发 Fastboot。USB 和 UEFI TCP4 共享 [Fastboot 解析器](./firmware/fastboot/fb_proto.c)。USB 服务只挂载 ESP，Ubuntu 与 macOS 根分区都可以离线。
@@ -91,7 +95,7 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
 | `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |
 | `./firmware/` | AArch64 UEFI 探针、Q8BStart、Fastboot 和临时内核交接 | 是 |
-| `./specs/tla/` | [6 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot 协议、USB 生命周期和临时启动 | 是 |
+| `./specs/tla/` | [7 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot、临时启动与 Data 续启 | 是 |
 | `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `q8b.sh` | 是 |
 | `./docs/` | [硬件清单](./docs/hardware-inventory.md)、[架构说明](./docs/architecture.md)、[里程碑](./docs/milestones.md) | 是 |
 | `./third_party/pins.json` | 锁定 `UniXNU`、`UniXNU-sheng` 和 LZ4 精确 commit | 是 |
@@ -101,7 +105,7 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 
 - **Docker 内完全自包含（`sdk-lite`）**：UEFI 探针/启动器编译、`DarwinBoot` 校验、ADT 生成、TrustCache 打包、`udif.py` 读取 DMG 生成 `userdata-root.img`、FAT32 `bps=512` `esp.img`、LUN 0 GPT + `rawprogram0.xml`/`patch0.xml`、QEMU AAVMF 启动烟雾测试、Java/TLC 模型检验、`edl-ng`。
 - **Docker 内完全自包含（`full-xnu`）**：额外集成 `UniXNU/scripts/linux/setup-toolchain.py` 开源 Mach-O 交叉工具链（带 `__builtin_xnu_type_*` 的 clang、`ld64-956.6`、`mig`、`iig`、`lzfse`）用于从源码编译 XNU。
-- **macOS 宿主机前置边界**：Apple AEA 加密 DMG 解密与需要保留 APFS 系统文件属主的 `make-macos-data-seed.py`（`root` + `hdiutil`）仍在 macOS 宿主机预生成至 `./dl/` 后挂载进容器。
+- **macOS 宿主机**负责准备 IPSW 磁盘镜像、保留属主的 APFS 制种、M3b 板级内核编译和挂载程序签名。Q8B 的板级构建脚本使用 Xcode SDK、`xcrun` 和 Homebrew LLVM。已验证的 Docker 链路从这些输入生成 ADT、QFB2、UEFI 与发布包。
 - **USB 刷写**：macOS 下 Docker Desktop/OrbStack 不直通 USB，因此 `flash-edl` / `flash-fastboot` 在宿主机直接调用 `edl-ng` / `qdl` / `fastboot`（Linux 宿主机也可在容器内透传 USB）。
 
 ## 独立 EDL LUN 0 分区布局（默认）

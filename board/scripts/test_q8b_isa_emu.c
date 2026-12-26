@@ -289,7 +289,32 @@ static void test_frint(void) {
     __asm__ volatile("msr fpcr, %0" :: "r"(orig_fpcr));
 }
 
+static void test_dit_read(void) {
+    for (unsigned bit = 0; bit <= 1; bit++) {
+        for (unsigned rd = 0; rd < 32; rd++) {
+            uint32_t saved = 0xa0000000U | (bit << 24);
+            struct q8b_emu_io io = { .cpsr = saved };
+            if (!q8b_isa_emu_step(0xd53b42a0U | rd, &io) || io.write_cpsr || io.cpsr != saved ||
+                io.write_gpr != (rd != 31) || io.gpr_rd != rd || io.gpr_val != (bit << 24)) {
+                fprintf(stderr, "FAIL MRS DIT bit=%u rd=%u\n", bit, rd);
+                failures++;
+            }
+        }
+    }
+    struct q8b_emu_io io = {0};
+    if (q8b_isa_emu_step(0xd51b42a8U, &io) || q8b_isa_emu_step(0xd53b42c8U, &io)) {
+        fprintf(stderr, "FAIL unrelated system register access\n");
+        failures++;
+    }
+    io.cpsr = 5; /* EL1h */
+    if (q8b_isa_emu_step(0xd53b42a8U, &io)) {
+        fprintf(stderr, "FAIL kernel-mode MRS DIT\n");
+        failures++;
+    }
+}
+
 int main(void) {
+    test_dit_read();
     test_sha3_sha512();
     test_flagm2();
     test_fjcvtzs();

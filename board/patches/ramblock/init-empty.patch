@@ -1,0 +1,69 @@
+--- a/PersistOverlay.h
++++ b/PersistOverlay.h
+@@ -88,5 +88,6 @@
+   // overlay is initialised only with `reset` (bitmap first, header last, so a tear leaves no valid header), and kept as it is
+   // without (Kept). `reset` also drops this seed's own overlay.
+-  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool reset = false)
++  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool reset = false,
++                                 bool initEmpty = false)
+   {
+     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
+@@ -97,4 +98,11 @@
+     if (!pages || !ops.read (0, 1, block)) return Open::Failed;
+     header = checkHeader (block, pages, seed, &generation);
++    // Q8B standalone images can initialize an unused window once. The
++    // existing bitmap/header commit order handles an interrupted first boot.
++    if (initEmpty) {
++      uint8_t occupied = 0;
++      for (uint8_t byte : block) occupied |= byte;
++      reset = occupied == 0;
++    }
+     if (header == 0 && reset && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
+     if (header == 0) {
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -262,6 +262,9 @@
+         stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
+         StoreOps ops;
+-        persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
+-                                                          : persist::Open::Failed;
++        uint32_t init = 0;
++        bool initEmpty = PE_parse_boot_argn("data-init-empty", &init, sizeof init) && init == 1;
++        persist::Open result = overlayBits && stage
++            ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(), initEmpty)
++            : persist::Open::Failed;
+         native_data_persist_header = static_cast<uint32_t>(overlay.header);
+         if (result == persist::Open::Failed) {
+--- a/Test/persist.cpp
++++ b/Test/persist.cpp
+@@ -33,4 +33,30 @@
+   assert(bitmapBlocks(32768) == 1 && bitmapBlocks(32769) == 2 && bitmapBlocks(524288) == 16);
+   assert(windowBlocks(524288) == 1 + 16 + 524288);
++  // A permanent boot argument must never reset existing pages, even
++  // after an interrupted boot or when a different installation is staged.
++  {
++    Medium disk(windowBlocks(8));
++    std::vector<uint8_t> bitmap(kBlock);
++    Overlay volume;
++    auto open = [&](const uint8_t *seed, bool ro = false) {
++      return volume.open(disk, 8, seed, ro, bitmap.data(), false, true);
++    };
++    assert(open(seedA) == Open::Kept && disk.writes == 0);
++    memset(disk.durable.data(), 0, kBlock);
++    disk.durable[kBlock - 1] = 1;
++    assert(open(seedA) == Open::Kept && disk.writes == 0);
++    disk.durable[kBlock - 1] = 0;
++    assert(open(seedA, true) == Open::Blank && disk.writes == 0);
++    assert(open(seedA) == Open::Fresh && volume.generation == 1);
++    disk.fua = true;
++    assert(volume.writePage(disk, 1, pageOf(0x55).data()));
++    unsigned writes = disk.writes;
++    assert(open(seedA) == Open::Resumed && volume.has(1) && volume.generation == 1);
++    auto saved = pageOf(0);
++    assert(disk.read(pageBlock(8, 1), 1, saved.data()) && saved == pageOf(0x55));
++    assert(open(seedB) == Open::Kept && disk.writes == writes);
++    disk.durable[60] ^= 1;
++    assert(open(seedA) == Open::Kept && disk.writes == writes);
++  }
+   Medium m(windowBlocks(pages));
+   const size_t bytes = bitmapBlocks(pages) * kBlock;

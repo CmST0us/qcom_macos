@@ -27,7 +27,7 @@
  	}
  
  #ifdef CONFIG_XNUPOST
-@@ -1266,15 +1266,45 @@
+@@ -1266,15 +1266,54 @@
   * Uncategorized exceptions are a catch-all for general execution errors.
   * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
   */
@@ -44,6 +44,7 @@
 +	uint32_t  write_cpsr;
 +};
 +extern int q8b_isa_emu_step(uint32_t instr, struct q8b_emu_io *io);
++TUNABLE(bool, q8b_isa_log, "q8b-isa-log", false);
 +
 +static void
 +handle_uncategorized(arm_context_t *context)
@@ -71,6 +72,14 @@
 +			}
 +			add_saved_state_pc(state, 4);
 +			return;
++		}
++		if (q8b_isa_log && PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++			static unsigned int reports;
++			proc_t p = current_proc();
++			if (p &&
++			    __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 24) {
++				printf("[Q8B] undefined pid=%d name=%s insn=%08x\n", proc_pid(p), proc_best_name(p), instr);
++			}
 +		}
 +	}
  

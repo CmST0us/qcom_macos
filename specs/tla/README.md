@@ -10,6 +10,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举有限模型的可达状态�
 | [FastbootProtocol.tla](./FastbootProtocol.tla) | UEFI Fastboot 传输与状态机（`Idle`→`HandshakeOK`→`Downloading`→`ReadyToFlash`→`Flashing`→`ActionPending`）、任意断连恢复、`boot` 不覆写 `kernel.macho`、仅用 `ColdReset` | `NoPartialFlashCommit`、`NoStaleDownloadAfterDisconnect`、`KernelGoodPreservedOnRamBoot`、`ColdResetOnly`、`AlwaysReturnsToIdleOrAction` |
 | [UsbFastbootLifecycle.tla](./UsbFastbootLifecycle.tla) · [TLC 配置](./UsbFastbootLifecycle.cfg) | Q8B 一次性 Linux EFI stub、FunctionFS 断开与重连、ESP 单文件替换、超时及重启 | `BootSelection`、`EntryOrder`、`OneShot`、`NoStaleDownload`、`CompleteFilesOnly`、`OnlyRenamePublishes` 及下表五项活性 |
 | [FastbootBootLifecycle.tla](./FastbootBootLifecycle.tla) · [TLC 配置](./FastbootBootLifecycle.cfg) | 独立 Linux initramfs 中的 USB `fastboot boot`、一次性发布、Q8BStart 消费、DarwinBoot 读取和运行失败恢复 | `DefaultsPreserved`、`CompleteDownload`、`OneShot`、`PublishOrder`、`LoaderOrder`、`VerifiedHandoff`、`FaultDisposition` 及下表五项活性 |
+| [M3bDataBoot.tla](./M3bDataBoot.tla) · [TLC 配置](./M3bDataBoot.cfg) | 双系统 QFB2 临时启动、10 GiB Data 首次初始化与续启、独立 ESP 重复启动、launchd 激活 | `WindowSafety`、`OneShot`、`DataSafety`、`WriteOrder`、`Checkpoints` 及下表三项活性 |
 
 ## Q8B 一次性 USB Fastboot
 
@@ -34,6 +35,36 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举有限模型的可达状态�
 
 模型假设单写者、同目录改名原子可见，已同步的发布与经确认的删除在正常冷重启后有效。格式、压缩和校验按成功或错误结果抽象。字节级解析、FAT 断电持久性及实际硬件交接需单独验证。双系统下若删除失败或 USB 救援优先，Ubuntu 默认引导会绕过残留的 `FBBOOT.LZ4`。后续人工重选 Q8BStart 仍可能遇到该文件，超出本次普通重启的检查范围。
 
+## M3b 持久化 Data 与 launchd
+
+双系统正常路径从空表头检查和备份开始。第一次请求初始化 Data，回到 Ubuntu 后用新请求、同一种子续启，再回到 Ubuntu。独立 ESP 由常驻 `AUTO_BOOT.FLAG` 选择启动，第三轮循环代表任意多次后续启动。每条路径选择一个场景，部分故障再枚举多种落盘结果。启动证据只在下一轮开始时清空。
+
+### LUN 0 写入边界
+
+`WindowSafety` 按 4096 B 扇区计算。两套固定 GPT 的头尾保护区分别为 LBA 0..15、31246080..31246335，早期日志占 16..255。双系统 ESP 占 256..65791，Ubuntu 占 65792..23658751，独立 ESP 占 256..131327。两套 `userdata` 分别从 23658752、131328 开始，均结束于 31246079。沿用 [UfsPartitionSafety](./UfsPartitionSafety.tla) 的 SHNGROOT 镜像大小 4297728 块，另留 1024 块保护间隙。
+
+固定 `log-reserve=1024`，从 `userdata` 末端预留 262144 块。10 GiB 对应 2621440 页，另加 1 块 SHNGDATA 表头和 80 块位图。表头位于 28362415，数据页占 28362496..30983935，export 占 31172352..31237887，BootLog 占 31237888..31246079。模型注入错误 LUN、GPT 校验失败、root 越界和预留量变化。写入要求 `data-persist=2`，模式 1 只读。边界依据见 [板级配置](../../board/board.toml)、[窗口计算](../../board/drivers/ShengUfs/NativeUfs.cpp) 和 [LUN 与写范围检查](../../board/drivers/ShengUfs/RootCommands.h)。
+
+### 请求与持久化
+
+- 双系统先发布并回读 `EFI/Q8B/BOOT_XNU.FLAG`，再设置 `BootNext=000A`。模型假设单写者、同目录改名、固件消费 BootNext、成功删除跨重启生效，且 USB 入口空闲。发布中断时可能留下已提交的请求。重试只复用哈希相符的同一份文件。见[发布顺序](../../scripts/40-deploy/m3b-publish.sh)。
+- Q8BStart 完整读取、删除并确认 `EFI_NOT_FOUND` 后解包。内核、ADT、DBRDISK1、参数、TrustCache 及挂载工具必须属于同一请求。四段基础长度表前的扩展区携带本轮信任模块和挂载工具。VerifiedRoot 仍从 ESP 读取。模型按结果抽象 LZ4、CRC32 和各段校验。见 [QFB2 格式](../../firmware/fastboot/boot_payload.h)和[固件入口](../../firmware/loader/q8b_start.c)。
+- `ticket` 表示本轮可初始化的条件。双系统在主机核对专用窗口、备份长度和 SHA-256 后发布一次性初始化请求。模型假设从核对到使用期间独占存储。独立布局使用预先划定的专用窗口。见[设备脚本](../../scripts/40-deploy/m3b-device.py)。
+- `load.reset=1` 表示该轮实际初始化。常驻 `data-init-empty=1` 仅在整个 4 KiB 表头全零时生效。有效匹配的表头走续启，陌生或损坏表头保留原内容。模型允许独立布局首次位图写入或同步中断后，在表头仍为空时安全重试。已生效的位图始终受保护。见 [RamBlock 板级补丁](../../board/patches/ramblock/init-empty.patch)和[启动参数](../../scripts/lib/common.sh)。
+- 按 UniXNU 的 `RamBlock/PersistOverlay.h`，先清位图并同步，再写表头并同步。位图写入或同步中断、表头撕裂、最终同步失败和提交后中断分别检查。最终同步失败时，下次读到的表头可能全零、损坏或已经有效。仅允许有效表头恢复。模型以 `Live` 代表须保留的已有位图内容，覆盖初始化顺序及防清空，页级写回和 APFS 崩溃恢复由驱动与文件系统负责。
+- 续启同时要求内核期望的 APFS Data UUID、页数、SHNGDATA 校验和种子身份匹配，且位图可读。`NativeRamBlock.cpp` 先按 UUID 选择卷，表头存放 `SeedDisk.h` 的逻辑种子 SHA-256。10 GiB 走 `SHNGSEED2`，摘要输入包含逻辑大小、非零页索引及内容。驱动拒绝窗口或返回 `Kept` 时仍可能用易失种子运行，模型将这类结果计为持久化验收失败。TLC 只检查设计约束，实际备份、请求消费、字节解析及介质持久性依赖实现和实测。
+
+### 同一轮的验收证据
+
+| 观察 | 模型判据 |
+| --- | --- |
+| Data 挂载 | `Mounted` 要求可写持久化路径和预期 APFS 设备挂载成功。对应 `Data mount returned result=0`，另核对首次 `Fresh`（st=3）或续启 `Resumed`（st=2）。 |
+| launchd 执行 | `Exec` 记录 `exec: pid 1 launchd`。exec 失败时只保留挂载证据。 |
+| launchd 激活 | `PID1` 要求 PID 1 成功写入非零 `kern.initproc_spawned`。读取、其他 PID、写入报错或写零均无法满足。 |
+| 服务派生 | `Service` 单独记录 launchd 之后 PID 大于 1 的服务 exec。模型同时覆盖握手成功但无服务、出现服务但缺少成功握手。 |
+| 持续运行 | `Observe` 区分启动任务失败、PID 1 退出和正常运行。验收脚本核对两阶段挂载、定时观察窗口、连续快照和末态。 |
+| 双系统恢复 | `Ubuntu` 单独记录按原 BootOrder 恢复。成功和失败都能回到 Ubuntu，`Complete` 还要求挂载阶段通过和 PID 1 持续运行。 |
+
 ## 活性假设
 
 `WF_vars(A)` 假设动作 `A` 持续可执行时最终发生一次有效推进。成功和失败均可构成推进。USB 模型允许主机始终缺席、断开后永不重连或持续发送命令。
@@ -48,6 +79,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举有限模型的可达状态�
 | USB boot · `SuccessRuns`、`PriorityRescue` | `LinuxStep`、`BootStep` 和已请求冷重启的 `Restart` 弱公平。传输和本地操作最终返回，冷重启到达固件，优先救援最终结束。无故障请求必须进入 `Running`，竞争标志必须先到 `USBRescue`。 |
 | USB boot · `RuntimeFaultReached`、`FailureReturns` | 运行故障用例必须先到达 `Panic`。另假设 panic 后的 `Restart` 弱公平，拒绝后会话最终超时或重启，固件能继续选择默认入口。独立布局的临时内核校验失败或 DarwinBoot 返回时直接尝试默认引导，假设常驻内核与配套文件可用。若删除失败且文件仍在，后续重启依赖外部恢复动作 `Cleanup` 弱公平，即再次选择 Q8BStart 前存储恢复并清除残留。 |
 | USB boot · `RestartReturns` | 成功运行和正常引导均可无限驻留。交接后若发生后续重启，固件最终回到原布局的默认入口。 |
+| M3b · `BootResolves`、`FreshAndResume`、`AutoReboots` | 对进行中的验收步骤施加弱公平。假设 I/O 最终返回，验收结束或失败后冷重启或固件回退能够完成，安排的下一轮确实发起。各轮到达默认入口，正常首启和续启都取得完整证据，故障续启保留 Data。独立自动启动假设后续请求继续、常驻文件可用、单次故障消失且正常入口可选。已有有效表头最终恢复。最后一次返回 Ubuntu 后可无限驻留。 |
 | BootPipelineLifecycle · `AlwaysRecoverable`、`FailsafeReachesFastboot` | 假设 `Recover`、`EnterFastboot`、`LaunchMac`、`EdlOrMenuRecover` 弱公平。连续失败达到阈值后的回退依赖 `EnterFastboot` 推进。 |
 | FastbootProtocol · `AlwaysReturnsToIdleOrAction` | 原 UEFI 模型假设 `FinishFlashCommit`、`CompleteAction`、`ClientDisconnect` 弱公平，持续等待数据时允许依靠外部断开退出。 |
 | UfsOwnershipHandoff · `EventuallyPersistsOnPanic` | 假设 `FlushBootLogOnPanic`、`QuiesceForPanicDump`、`DumpPanicToEarlyLog`、`PsciResetAfterPanic` 弱公平，检查 panic 后至少完成刷日志或转储。 |

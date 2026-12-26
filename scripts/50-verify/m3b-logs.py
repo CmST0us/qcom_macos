@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""只读核验 Q8B M3b 启动采集，证据不全时输出诊断并返回 1。"""
+
+import argparse
+import json
+import re
+import runpy
+import struct
+import zlib
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
+BLOCK = 4096
+
+
+def preboot(text, trial, resume, errors):
+    tag = trial["tag"]
+    lines = text.splitlines()
+    for line in lines:
+        if line.startswith(("QFB2 ", "Verified ", "BootMode:", "Ramdisk:", "BootArgs:", "DarwinBoot read", "Loader->Boot FAILED")):
+            print("[UEFI]", line)
+    for prefix, pattern in (
+        ("Verified QFB2", r"Verified QFB2 crc32=(?:0x)?[0-9a-fA-F]{8}"),
+        ("BootMode:", r"BootMode: M3B_ONESHOT"),
+        ("Ramdisk:", r"Ramdisk: [1-9][0-9]* bytes"),
+    ):
+        values = [line for line in lines if line.startswith(prefix)]
+        if len(values) != 1 or not re.fullmatch(pattern, values[0]):
+            errors.append(f"UEFI {prefix} 缺失、重复或无效")
+    if "Loader->Boot FAILED" in text:
+        errors.append("Loader->Boot FAILED")
+    if ("BOOT_XNU.FLAG consumed: YES" not in lines or "ArgsSource: QFB2" not in lines
+            or "DarwinBoot read entire QFB2 kernel from memory" not in lines
+            or "Verified QFB2 crc32=0x" + trial["crc32"] not in lines
+            or "BootArgs: " + trial["boot_args"] not in lines):
+        errors.append("UEFI 交接记录与本轮发布清单不符")
+    ids = re.findall(r"^QFB2 id=(\S+)", text, re.M)
+    if ids != ["0x" + tag[4:]]:
+        errors.append("QFB2 id 与 tag 不符")
+    seed = re.search(r"^QFB2 kernel=.* seed=(\d+)", text, re.M)
+    if not seed or f"Ramdisk: {seed[1]} bytes" not in lines:
+        errors.append("QFB2 seed 与 Ramdisk 长度不符")
+    args = [line.split()[1:] for line in lines if line.startswith("BootArgs:")]
+    if len(args) != 1:
+        raise ValueError("需要唯一的 BootArgs 行")
+    reset = [a for a in args[0] if a.startswith(("data-reset=", "data-init-empty="))]
+    if reset != ([] if resume else ["data-init-empty=1"]):
+        errors.append("Data 初始化或续启参数不符")
+    for key, value in (("build-tag", tag), ("storage-probe", "1"), ("data-persist", "2"),
+                       ("log-reserve", "1024"), ("launchdsuffix", "release")):
+        expected = f"{key}={value}"
+        if [a for a in args[0] if a.startswith(key + "=")] != [expected]:
+            errors.append(f"BootArgs 需要唯一的 {expected}")
+
+
+def early(raw):
+    if len(raw) != 240 * BLOCK or not raw.startswith(b"Q8BLOG01\n"):
+        raise ValueError("需要从 LBA 16 起含 Q8BLOG01 头的 240 块")
+    header = raw[:BLOCK].split(b"\0", 1)[0].decode()
+    fields = dict(line.split("=", 1) for line in header.splitlines()[1:])
+    size = int(fields["total_bytes"])
+    pos = int(fields["sec_pos"])
+    print(f"[early] total_bytes={size} errs={fields['errs']} stage={fields.get('stage')}")
+    if not (0 < size <= 239 * BLOCK and 0 <= pos < BLOCK and size == (int(fields["cur_lba"]) - 17) * BLOCK + pos):
+        raise ValueError("Q8BLOG01 长度与写入位置不符")
+    # 早期日志没有本轮标签，仅展示头部声明范围内的诊断。
+    for line in raw[BLOCK:BLOCK + size].decode(errors="replace").splitlines():
+        if "handing off UFSHC" in line or "Data mount failed" in line or line.startswith("panic("):
+            print("[early]", line)
+    if fields["errs"] != "0":
+        raise ValueError("Q8BLOG01 写入出错")
+
+
+def checkpoints(blob, h, tag, first):
+    records = []
+    for block in range(first, h["window_blocks"]):
+        raw = blob[block * BLOCK:(block + 1) * BLOCK].split(b"\0", 1)[0]
+        if not raw.startswith(b"SHSTG001\n"):
+            continue
+        fields = dict(line.split("=", 1) for line in raw.decode(errors="replace").splitlines() if "=" in line)
+        if fields.get("tag") != tag:
+            continue
+        # boot_id 和 physical 都是 CNTPCT，早于写入器启动的记录属于旧轮次。
+        if "physical" in fields and int(fields["physical"]) < h["boot_id"]:
+            continue
+        seq = int(fields["sequence"])
+        if seq > 0:
+            records.append((seq, fields["pid"], fields["stage"]))
+    print(f"[SHSTG001] tag={tag} checkpoints={len(records)}")
+    results = {}
+    for seq, pid, stage in sorted(records):
+        print(f"  sequence={seq} pid={pid} stage={stage}")
+        name, sep, result = stage.partition(" result=")
+        if pid == "1" and sep:
+            results[name] = result
+    return results
+
+
+def persistence(blob, h, tag, resume, errors):
+    # 只读最后一次已提交的快照，NUL 后可能仍有上一轮较长的正文。
+    n = h["slots_written"] - 1
+    if n < 0:
+        raise ValueError("没有已提交的 native_data 快照")
+    start = (h["slot_first"] + n % h["slot_count"] * h["slot_blocks"]) * BLOCK
+    slot = blob[start:start + h["slot_blocks"] * BLOCK].split(b"\0", 1)[0].decode(errors="replace")
+    if not re.match(rf"^#slot {n} t=\d+s tag={tag}(?:\s|$)", slot):
+        errors.append(f"slot {n} 序号或 tag 不符")
+        return
+    if "[initproc] pid=1 name=launchd" not in slot.splitlines():
+        errors.append("最后一个完整快照未观察到 PID 1 launchd")
+    else:
+        print(f"[slot {n}] PID 1 launchd at {h['uptime_s']}s")
+    row = re.search(r"^\[data\]\n(D st=.+)$", slot, re.M)
+    if not row:
+        errors.append(f"slot {n} 缺少 native_data [data] 行，检查 log-sys=1")
+        return
+    print(f"[slot {n}] {row[1]}")
+    counters = dict(item.split("=", 1) for item in row[1].split()[1:])
+    state = "2" if resume else "3"
+    if counters.get("st") != state or counters.get("er") != "0" or counters.get("gpt") != "0/0":
+        errors.append(f"native_data 需要 st={state} er=0 且 GPT 检查正常")
+    if int(counters.get("lba", "0"), 16) != 28362415 or counters.get("pages") != "2621440":
+        errors.append("持久化页数或起始 LBA 与双系统 Data 布局不符")
+    if int(counters.get("wr", 0)) <= 0 or int(counters.get("cm", 0)) <= 0:
+        errors.append("native_data 缺少本轮写入和提交证据 (wr>0 cm>0)")
+    count = 0
+    for index in range(max(0, n + 1 - h["slot_count"]), n + 1):
+        pos = (h["slot_first"] + index % h["slot_count"] * h["slot_blocks"]) * BLOCK
+        sample = blob[pos:pos + h["slot_blocks"] * BLOCK].split(b"\0", 1)[0]
+        if (sample.startswith(f"#slot {index} ".encode()) and f"tag={tag}".encode() in sample.split(b"\n", 1)[0]
+                and b"[initproc] pid=1 name=launchd" in sample.splitlines()):
+            count += 1
+        elif count:
+            errors.append(f"slot {index} 的 PID 1 观测中断")
+            break
+    print(f"[initproc] {count} consecutive launchd samples")
+    if count < 2:
+        errors.append("缺少连续 PID 1 快照")
+
+
+def processes(messages, stages, errors):
+    launchd = False
+    spawned = stages.get("kern.initproc_spawned") == "1"
+    services = set()
+    for number, line in enumerate(messages.splitlines(), 1):
+        body = re.sub(r"^\[\s*\d+\.\d+\]:\s*", "", line)
+        # XNU prints system_is_base_system without a trailing newline.
+        body = re.sub(r"^system_is_base_system: [01](?=exec: )", "", body)
+        if body == "exec: pid 1 launchd":
+            launchd = True
+        elif re.fullmatch(r"(?:\[Q8B\] )?pid 1 kern\.initproc_spawned=1", body):
+            spawned = spawned or launchd
+        elif launchd and spawned and (match := re.fullmatch(r"exec: pid ([1-9][0-9]*) ([\w.+-]+)", body)):
+            if match[1] == "1" or match[2] == "launchd" or match[1] in services:
+                continue
+            services.add(match[1])
+            if len(services) > 5:
+                continue
+        elif not body.startswith(("[panic]", "exit: pid 1 ", "NativeRamBlock:", "offline scratch Data mount failed")):
+            continue
+        print(f"[msgbuf:{number}] {line}")
+    print(f"[XNU] launchd={launchd} initproc_spawned={spawned} service_pids={len(services)}")
+    stages_ok = all(f"[Event: {name}] Doing boot task" in messages
+                    for name in ("mount-phase-1", "mount-phase-2", "init-with-data-volume"))
+    mounts = re.findall(r"exit: pid (\d+) apfs_boot_util status 0$", messages, re.M)
+    if len(set(mounts)) < 2 or not stages_ok:
+        errors.append("缺少两阶段挂载成功及 init-with-data-volume 记录")
+    print(f"[mount] successful apfs_boot_util pids={mounts} tasks={stages_ok}")
+    login_exits = re.findall(r"exit: pid \d+ loginwindow status (0x[0-9a-f]+)", messages)
+    if login_exits:
+        print(f"[loginwindow] abnormal exits={len(login_exits)} last_status={login_exits[-1]}")
+    if not launchd:
+        errors.append("缺少 exec: pid 1 launchd")
+    if not spawned:
+        errors.append("缺少 PID 1 的 kern.initproc_spawned=1 或成功检查点")
+    if not services:
+        errors.append("缺少 launchd 之后的服务进程 exec (PID > 1)")
+
+
+def window(blob, trial, resume, errors):
+    tag = trial["tag"]
+    # decode() 会落盘并解包导出区。只调用原解析器的内存接口。
+    reader = runpy.run_path(str(READER))
+    if len(blob) != reader["LOG_BLOCKS"] * BLOCK:
+        raise ValueError("需要完整的 32 MiB 日志窗口")
+    h = reader["header"](blob)
+    if h["magic"] != b"SHLOG001":
+        raise ValueError("缺少 SHLOG001 头")
+    actual = h["tag"].split(b"\0", 1)[0].decode()
+    print(f"[SHLOG001] header.tag={actual!r} boot_id={h['boot_id']:x} state={h['state']} "
+          f"gpt={h['gpt_open']:x}/{h['gpt_last']:x} uptime={h['uptime_s']}s "
+          f"rounds={h['rounds']} slots={h['slots_written']} write_errors={h['write_errors']}")
+    if actual != tag:
+        raise ValueError(f"header.tag 与 {tag} 不符")
+    msg_end = h["msg_first"] + h["msg_blocks"]
+    slot_end = h["slot_first"] + h["slot_blocks"] * h["slot_count"]
+    if not (h["window_blocks"] == reader["LOG_BLOCKS"] and h.get("msg_mode", 0) in (0, 1)
+            and 0 < h["msg_first"] < msg_end <= h["slot_first"] < slot_end < h["window_blocks"]):
+        raise ValueError("SHLOG001 消息、快照或检查点范围无效")
+    if h["rounds"] < h["slots_written"] or h["write_errors"] or h["gpt_open"] or h["gpt_last"]:
+        errors.append("SHLOG001 写入轮次、写入错误计数或 GPT 检查异常")
+    if h["state"] != 2:
+        errors.append(f"SHLOG001 末态 {h['state']}，要求正常写入态 2")
+    timer = re.findall(r"(?:^| )autoreset=(\d+)(?: |$)", trial["boot_args"])
+    if len(timer) != 1 or h["uptime_s"] < int(timer[0]):
+        errors.append("未运行至本轮定时重启时刻")
+    messages = reader["messages"](blob, h)
+    if len(messages) != h["msg_bytes"]:
+        raise ValueError("SHLOG001 消息长度不符")
+    stages = checkpoints(blob, h, tag, slot_end)
+    if stages.get("Data mount returned") != "0":
+        errors.append("缺少 PID 1 的 Data mount returned result=0 检查点")
+    text = messages.decode(errors="replace")
+    processes(text, stages, errors)
+    if "[panic]" in text or "Boot task failed:" in text:
+        errors.append("发现 panic 或 launchd 启动任务失败")
+    persistence(blob, h, tag, resume, errors)
+
+
+def store(data, trial, errors):
+    if len(data) != 81 * BLOCK:
+        raise ValueError("需要头部和 80 个位图块")
+    magic, version, size, pages, identity, generation, crc = struct.unpack_from("<8sIIQ32sII", data)
+    present = int.from_bytes(data[BLOCK:], "little").bit_count()
+    print(f"[SHNGDATA] generation={generation} pages={pages} present={present}")
+    if ((magic, version, size, pages) != (b"SHNGDATA", 1, 64, 2621440)
+            or identity.hex() != trial["seed_identity"] or zlib.crc32(data[:60]) != crc
+            or not generation or generation != trial.get("store_generation", generation) or not present):
+        errors.append("Data 磁盘头、身份、CRC 或位图无效")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, nargs="?")
+    parser.add_argument("--tag")
+    parser.add_argument("--resume", action="store_true", help="验证恢复 (st=2)，默认验证首次初始化 (st=3)")
+    args = parser.parse_args()
+    if not args.tag:
+        path = args.directory / "trial.json" if args.directory else ROOT / "build/m3b/trial/armed.json"
+        if not path.is_file():
+            parser.error("请传入已采集的 --tag")
+        args.tag = json.loads(path.read_text())["tag"]
+    if not re.fullmatch(r"m3b-[0-9a-f]{8}", args.tag):
+        parser.error("--tag 需要 m3b- 加 8 位小写十六进制数")
+    if not args.directory:
+        args.directory = ROOT / "out/hardware-captures" / args.tag
+    try:
+        trial = json.loads((args.directory / "trial.json").read_text())
+    except (OSError, ValueError) as exc:
+        parser.error(f"读取 trial.json 失败 {exc}")
+    if trial.get("tag") != args.tag or trial.get("profile") not in ("m3b-init", "m3b-resume"):
+        parser.error("启动清单标签或模式不匹配")
+    if args.resume and trial["profile"] != "m3b-resume":
+        parser.error("启动清单不是续启模式")
+    args.resume = trial["profile"] == "m3b-resume"
+    errors = []
+    if (not trial.get("boot_before") or trial.get("boot_before") != trial.get("boot_after")
+            or not trial.get("boot_id") or not trial.get("boot_id_after")
+            or trial["boot_id"] == trial["boot_id_after"] or "BootNext:" in trial["boot_after"]
+            or "efi/q8b/xnu_preboot.log" not in trial.get("changed", ())
+            or set(trial.get("changed", ())) - {"efi/q8b/q8bstart.efi", "efi/q8b/xnu_preboot.log"}):
+        errors.append("Ubuntu 恢复或 ESP 比对异常")
+    for name in ("XNU_PREBOOT.LOG", "early.bin", "logwin.bin", "store.bin"):
+        try:
+            raw = (args.directory / name).read_bytes()
+            if name == "XNU_PREBOOT.LOG":
+                preboot(raw.decode(errors="replace"), trial, args.resume, errors)
+            elif name == "early.bin":
+                early(raw)
+            elif name == "store.bin":
+                store(raw, trial, errors)
+            else:
+                window(raw, trial, args.resume, errors)
+        except (OSError, ValueError, KeyError, struct.error) as exc:
+            errors.append(f"{name} 解析失败 {exc}")
+    for error in errors:
+        print(f"[FAIL] {error}")
+    print(f"[M3b] {args.tag} {'resume' if args.resume else 'init'} {'FAIL' if errors else 'PASS'}")
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

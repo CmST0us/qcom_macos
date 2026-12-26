@@ -74,19 +74,8 @@ def parse_bitmask(text: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--port", type=int, default=int(os.environ.get("Q8B_POWER_PORT", "3")))
-    ap.add_argument("--off-seconds", type=float, default=4.0)
-    ap.add_argument("--skill-path", default=os.environ.get("IONBRIDGE_SKILL_PATH", DEFAULT_SKILL_PATH))
-    ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
-
-    if args.dry_run:
-        print(f"[power] dry-run: would power-cycle port {args.port} (off {args.off_seconds:.1f}s)")
-        return 0
-
-    url = load_endpoint(args.skill_path)
+def connect(skill_path):
+    url = load_endpoint(skill_path)
     sid, init = rpc(
         url,
         {
@@ -102,26 +91,43 @@ def main() -> int:
     )
     if "error" in init or not sid:
         raise RuntimeError(f"initialize failed: {init}")
+    return url, sid
+
+
+def cycle(url, sid, port, off_seconds):
+    mask = 1 << (port - 1)
+    try:
+        print(f"[power] Turning OFF port {port}", flush=True)
+        call_tool(url, sid, 2, "turn_off_port", {"ports": [port]})
+        time.sleep(1.0)
+        off = parse_bitmask(call_tool(url, sid, 3, "get_charging_status", {}))
+        if off is None or off & mask:
+            raise RuntimeError(f"Power-off not confirmed on port {port}")
+        time.sleep(off_seconds)
+    finally:
+        print(f"[power] Turning ON port {port}", flush=True)
+        call_tool(url, sid, 4, "turn_on_port", {"ports": [port]})
+    time.sleep(2.0)
+    on = parse_bitmask(call_tool(url, sid, 5, "get_charging_status", {}))
+    if on is None or not on & mask:
+        raise RuntimeError(f"Power-on not confirmed on port {port}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("Q8B_POWER_PORT", "3")))
+    ap.add_argument("--off-seconds", type=float, default=4.0)
+    ap.add_argument("--skill-path", default=os.environ.get("IONBRIDGE_SKILL_PATH", DEFAULT_SKILL_PATH))
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if args.dry_run:
+        print(f"[power] dry-run: would power-cycle port {args.port} (off {args.off_seconds:.1f}s)")
+        return 0
 
     port = args.port
-    print(f"[power] Turning OFF port {port} (Port C2)...")
-    print("  turn_off_port:", call_tool(url, sid, 2, "turn_off_port", {"ports": [port]}).strip())
-    time.sleep(1.0)
-    st_off = call_tool(url, sid, 3, "get_charging_status", {})
-    bm_off = parse_bitmask(st_off)
-    bit_off = (bm_off >> (port - 1)) & 1 if bm_off is not None else "?"
-    print(f"  status after OFF: {st_off.strip()} (bit{port - 1}={bit_off})")
-
-    print(f"[power] Waiting {args.off_seconds:.1f}s for discharge...")
-    time.sleep(args.off_seconds)
-
-    print(f"[power] Turning ON port {port} (Port C2)...")
-    print("  turn_on_port:", call_tool(url, sid, 4, "turn_on_port", {"ports": [port]}).strip())
-    time.sleep(2.0)
-    st_on = call_tool(url, sid, 5, "get_charging_status", {})
-    bm_on = parse_bitmask(st_on)
-    bit_on = (bm_on >> (port - 1)) & 1 if bm_on is not None else "?"
-    print(f"  status after ON: {st_on.strip()} (bit{port - 1}={bit_on})")
+    url, sid = connect(args.skill_path)
+    cycle(url, sid, port, args.off_seconds)
 
     details = call_tool(url, sid, 6, "get_port_details", {})
     try:

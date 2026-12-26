@@ -22,9 +22,15 @@ require_cmd mdir "brew install mtools"
 require_cmd python3
 
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
+case "$PROFILE" in
+  single|smp|m3b-init|m3b-resume) ;;
+  *) die "未知 QEMU profile $PROFILE" ;;
+esac
 QEMU_DIR="$BUILD_DIR/qemu/$PROFILE"
+M3B=0
 case "$BOOT_MODE" in
   usb-boot|usb-bad-crc) QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
+  m3b|m3b-bad-crc|m3b-truncated) M3B=1; QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
 esac
 rm -rf "$QEMU_DIR"
 mkdir -p "$QEMU_DIR"
@@ -47,6 +53,7 @@ else
   Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
   DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
   STAGE_DIR="$BUILD_DIR/stage/$PROFILE"
+  if [ "$M3B" = 1 ]; then STAGE_DIR="$BUILD_DIR/m3b/$PROFILE"; fi
   [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
   [ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
   [ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
@@ -59,14 +66,29 @@ else
   MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Drivers ::/EFI/Q8B
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/DarwinBoot.efi
-  for f in kernel.macho.adt kernel.macho.trustcache kernel.macho.vroot BOOT_ARGS.TXT; do
-    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/$f" "::/EFI/Q8B/$f"
-  done
-  if [ -f "$STAGE_DIR/scratch-data.img" ]; then
-    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/scratch-data.img" ::/EFI/Q8B/scratch-data.img
+  if [ "$M3B" = 1 ]; then
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$BUILD_DIR/m3b/runtime/original.trustcache" ::/EFI/Q8B/kernel.macho.trustcache
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/kernel.macho.vroot" ::/EFI/Q8B/
+  else
+    copy_qemu_sidecars "$STAGE_DIR" "$ESP_IMG" "$BOOT_MODE"
   fi
   FLAG_NAME="BOOT_XNU.FLAG"
-  if [ "$BOOT_MODE" = usb-boot ]; then
+  if [ "$M3B" = 1 ]; then
+    python3 - "$BUILD_DIR/m3b/trial" "$QEMU_DIR/$FLAG_NAME" "$PROFILE" "$BOOT_MODE" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+src, dest = map(Path, sys.argv[1:3])
+info = json.loads((src / "trial.json").read_text())
+payload = bytearray((src / "BOOT_XNU.FLAG").read_bytes())
+if info["profile"] != sys.argv[3] or hashlib.sha256(payload).hexdigest() != info["sha256"]:
+    raise SystemExit("Repack the requested M3b profile")
+if sys.argv[4] == "m3b-bad-crc":
+    payload[12] ^= 1
+if sys.argv[4] == "m3b-truncated":
+    payload = payload[:1]
+dest.write_bytes(payload)
+PY
+  elif [ "$BOOT_MODE" = usb-boot ]; then
     # Exercise the Linux publisher against test files. The simulated ESP has
     # no resident kernel, so a successful DarwinBoot handoff requires RAM I/O.
     [ "$(uname -s)" = Linux ] || die "请在 Linux 或 Q8B_BACKEND=docker 下运行 qemu-usb-boot"
@@ -84,7 +106,7 @@ else
       FLAG_NAME="AUTO_BOOT.FLAG"
     fi
   fi
-  printf '1' > "$QEMU_DIR/$FLAG_NAME"
+  if [ "$M3B" = 0 ]; then printf '1' > "$QEMU_DIR/$FLAG_NAME"; fi
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/$FLAG_NAME" "::/EFI/Q8B/$FLAG_NAME"
 fi
 
@@ -158,11 +180,12 @@ vars_path.write_bytes(bytes(64 * 1024 * 1024))
 PY
 
 log "启动 QEMU AAVMF 烟雾测试 (profile=$PROFILE, boot_mode=$BOOT_MODE, timeout=${TIMEOUT_S}s)"
-python3 - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" <<'PY'
-import subprocess, sys, time
+python3 - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" "$BOOT_MODE" <<'PY'
+import os, subprocess, sys, time
 from pathlib import Path
 
 edk2, vars_fd, disk, log_path, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]), float(sys.argv[5])
+expect_rejection = sys.argv[6] in ("m3b-bad-crc", "m3b-truncated")
 cmd = [
     "qemu-system-aarch64",
     "-M", "virt",
@@ -185,6 +208,11 @@ with log_path.open("wb") as lf:
         if "hand-off to the kernel" in txt or "Loader->Boot FAILED" in txt:
             time.sleep(1.5)
             break
+        if expect_rejection and time.time() - t0 > 2:
+            result = subprocess.run(["mtype", "-i", disk + "@@1048576", "::/EFI/Q8B/XNU_PREBOOT.LOG"],
+                                    capture_output=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+            if b"Discarded boot request" in result.stdout:
+                break
         time.sleep(0.4)
     if proc.poll() is None:
         proc.terminate()
@@ -195,6 +223,10 @@ with log_path.open("wb") as lf:
             proc.wait()
 txt = log_path.read_text(errors="replace")
 print(f"[qemu] elapsed={time.time() - t0:.1f}s")
+if expect_rejection:
+    if "hand-off to the kernel" in txt:
+        raise SystemExit("Corrupt request reached XNU")
+    sys.exit(0)
 for needle in ("DARWINBOOT: inputs validated; exiting boot services", "DARWINBOOT: hand-off to the kernel"):
     if needle not in txt:
         print(txt[-2500:], file=sys.stderr)
@@ -207,7 +239,23 @@ dd if="$DISK_IMG" of="$QEMU_DIR/esp-after.img" bs=1048576 skip=1 count="$ESP_MIB
 MTOOLS_SKIP_CHECK=1 mcopy -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/XNU_PREBOOT.LOG "$PREBOOT_LOG"
 cat "$PREBOOT_LOG"
 
-if [ "$BOOT_MODE" = usb-boot ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
+if [ "$M3B" = 1 ]; then
+  list=$(MTOOLS_SKIP_CHECK=1 mdir -b -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/)
+  if grep -qi 'BOOT_XNU.FLAG' <<< "$list"; then die "一次性 M3b 请求未消费"; fi
+  if [ "$BOOT_MODE" != m3b ]; then
+    grep -q 'Discarded boot request' "$PREBOOT_LOG" || die "缺少拒绝记录"
+    if grep -Eq 'BootMode:|Install M3b|Loader->Boot' "$PREBOOT_LOG"; then die "损坏请求进入启动路径"; fi
+    if [ "$BOOT_MODE" = m3b-bad-crc ]; then grep -q 'Rejected corrupt or invalid QFB2' "$PREBOOT_LOG"; fi
+    log "PASS: $BOOT_MODE consumed and rejected before DarwinBoot"
+    exit 0
+  fi
+  grep -q 'BootMode: M3B_ONESHOT' "$PREBOOT_LOG" || die "未使用 M3b 临时内核"
+  grep -q 'ArgsSource: QFB2' "$PREBOOT_LOG" || die "未读取 QFB2 引导参数"
+  grep -q 'DarwinBoot read entire QFB2 kernel from memory' "$PREBOOT_LOG" || die "未完整读取 QFB2 内核"
+  grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "缺少 Data"
+  grep -Eq 'QFB2 trust=[1-9][0-9]* addon=[1-9][0-9]*' "$PREBOOT_LOG" || die "缺少 M3b 挂载工具"
+  log "PASS: QFB2 kernel, ADT, Data and arguments consumed"
+elif [ "$BOOT_MODE" = usb-boot ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
   MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/AUTO_BOOT.FLAG >/dev/null
   if MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/FBBOOT.LZ4 >/dev/null 2>&1; then
     die "临时启动请求未消费"

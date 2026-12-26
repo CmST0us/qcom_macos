@@ -17,7 +17,7 @@ UNIXNU_WORK = UNIXNU_DIR / "out" / "q8b" / "macos-27.3-26C5035r" / "q8b_macos"
 IPSW_DIR = UNIXNU_DIR / "out" / "ipsw" / "26C5035r"
 
 sys.path.insert(0, str(UNIXNU_DIR / "scripts"))
-from unixnu import config, devicetree  # noqa: E402
+from unixnu import config, devicetree, runtime as unixnu_runtime  # noqa: E402
 
 
 def sha256_file(path: Path) -> str:
@@ -66,16 +66,14 @@ def main() -> int:
     ap.add_argument("--vroot", type=Path, default=UNIXNU_WORK / "tree" / "build" / "sheng-source-storage" / "root-policies.bin")
     ap.add_argument("--trust-cache", type=Path, default=None, help="Pre-built trustcache bundle; omit to bundle IPSW trust caches")
     ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional scratch-data.img / data.dbr")
+    ap.add_argument("--mount-runtime", type=Path, help="Q8B APFS helper and its matching trust bundle")
+    ap.add_argument("--unixnu-out", type=Path, default=UNIXNU_DIR / "out")
     ap.add_argument("--unique-chip-id", default="00000001")
     ap.add_argument("--out-dir", type=Path, default=None)
     args = ap.parse_args()
 
     out_dir = args.out_dir or (REPO_ROOT / "build" / "stage" / args.profile)
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Remove any stale optional sidecars so parity holds cleanly on restaging
-    for stale in ("scratch-data.img", "kernel.macho.gpuaddon", "kernel.macho.trustcache.json"):
-        (out_dir / stale).unlink(missing_ok=True)
-
     if not args.kernel.is_file():
         raise SystemExit(f"missing kernel: {args.kernel}")
     if not args.vroot.is_file():
@@ -85,10 +83,39 @@ def main() -> int:
     if "native-ufs-coherent=0" not in args.boot_args.split():
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
 
+    if args.profile.startswith("m3b-"):
+        if not args.data_ramdisk or not args.mount_runtime:
+            raise SystemExit("M3b requires a packed Data seed and the Q8B mount runtime")
+        with args.data_ramdisk.open("rb") as stream:
+            header = stream.read(24)
+        if header != struct.pack("<8sIIQ", b"DBRDISK1", 1, 4096, 10 * 1024**3):
+            raise SystemExit("Q8B M3b requires a 10 GiB DBRDISK1 seed with 4 KiB pages")
+        data_uuid = unixnu_runtime.seed_uuid(UNIXNU_DIR, args.data_ramdisk)
+        kernel = args.kernel.read_bytes()
+        if data_uuid.encode() not in kernel:
+            raise SystemExit("M3b kernel was built for a different Data volume")
+        if args.profile == "m3b-init" and b"data-init-empty" not in kernel:
+            raise SystemExit("Run make m3b-kernel to build the blank-only Data initializer")
+        if any(a.startswith(("data-reset=", "log-reserve=")) for a in args.boot_args.split()):
+            raise SystemExit("M3b must preserve existing overlays")
+        args.boot_args += " log-reserve=1024"
+        del kernel
+
+    # An interrupted staging cannot be mistaken for the last complete payload.
+    (out_dir / "manifest.json").unlink(missing_ok=True)
+    for stale in ("scratch-data.img", "kernel.macho.gpuaddon", "kernel.macho.trustcache.json"):
+        (out_dir / stale).unlink(missing_ok=True)
     shutil.copyfile(args.kernel, out_dir / "kernel.macho")
     shutil.copyfile(args.vroot, out_dir / "kernel.macho.vroot")
 
     trust_out = out_dir / "kernel.macho.trustcache"
+    runtime = args.mount_runtime
+    if runtime:
+        if not args.profile.startswith("m3b-") or args.trust_cache or not args.data_ramdisk:
+            raise SystemExit("The APFS runtime requires an M3b Data seed and its own trust cache")
+        args.trust_cache = runtime / trust_out.name
+        shutil.copyfile(runtime / "kernel.macho.gpuaddon", out_dir / "kernel.macho.gpuaddon")
+        args.boot_args += " apfs-boot-shim=1"
     if args.trust_cache is not None:
         if not args.trust_cache.is_file():
             raise SystemExit(f"missing trust cache: {args.trust_cache}")
@@ -117,7 +144,7 @@ def main() -> int:
         command="payload",
         config=None,
         device=str(BOARD_DIR),
-        out=str(UNIXNU_DIR / "out"),
+        out=str(args.unixnu_out.resolve()),
         target=None,
         jobs=None,
         os=None,
@@ -132,7 +159,7 @@ def main() -> int:
         unique_chip_id=args.unique_chip_id,
         data=has_data,
         trust=True,
-        addon=False,
+        addon=bool(runtime),
         root_policies=True,
     )
     adt_path = out_dir / "kernel.macho.adt"
@@ -141,6 +168,8 @@ def main() -> int:
     # Verify AdtSidecarConsistency invariant (BootPipelineLifecycle.tla)
     mm_keys = memory_map_keys(adt)
     expected_keys = {"TrustCache", "RootPolicies"}
+    if runtime:
+        expected_keys.add("GpuAddon")
     if has_data:
         expected_keys.add("PackedRAMDisk" if ctx.board["payload"]["adt"].get("packed_data_ramdisk") else "RAMDisk")
     if mm_keys != expected_keys:
@@ -163,6 +192,9 @@ def main() -> int:
     if has_data:
         p = out_dir / "scratch-data.img"
         files["scratch-data.img"] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
+    if runtime:
+        p = out_dir / "kernel.macho.gpuaddon"
+        files[p.name] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
 
     manifest = {
         "profile": args.profile,
@@ -173,6 +205,9 @@ def main() -> int:
         "unique_chip_id": args.unique_chip_id,
         "files": files,
     }
+    if runtime:
+        manifest["original_trustcache"] = sha256_file(runtime / "original.trustcache")
+        manifest["data_volume_uuid"] = data_uuid
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"[stage] PASS: {out_dir} (memory-map={sorted(mm_keys)})")
     return 0

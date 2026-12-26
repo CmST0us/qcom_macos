@@ -19,6 +19,7 @@ SPECS = (
     "FastbootProtocol",
     "UsbFastbootLifecycle",
     "FastbootBootLifecycle",
+    "M3bDataBoot",
 )
 
 

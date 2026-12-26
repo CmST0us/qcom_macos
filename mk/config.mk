@@ -15,3 +15,5 @@ Q8B_ESP_IMAGE := $(Q8B_IMAGE_DIR)/esp.img
 Q8B_RELEASE_DIR := $(Q8B_OUT_DIR)/release/$(Q8B_TARGET_NAME)
 Q8B_UNIXNU_WORK := $(Q8B_TOP)/third_party/UniXNU/out/q8b/macos-27.3-26C5035r/q8b_macos
 Q8B_USERDATA_IMG := $(Q8B_UNIXNU_WORK)/userdata/userdata-root.img
+Q8B_PYTHON ?= $(if $(wildcard $(Q8B_TOP)/build/m3b/python/bin/python3),$(Q8B_TOP)/build/m3b/python/bin/python3,python3.13)
+M3B_PYTHON := $(if $(filter docker,$(Q8B_BACKEND)),python3,$(Q8B_PYTHON))

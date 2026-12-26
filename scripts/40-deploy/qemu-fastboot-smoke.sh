@@ -49,9 +49,7 @@ if [ -f "$STAGE/kernel.macho" ] && [ -f "$DARWIN_BOOT" ]; then
   KERNEL="$STAGE/kernel.macho"
   MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI/UniXNU ::/EFI/UniXNU/Drivers
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/
-  for f in kernel.macho.adt kernel.macho.trustcache kernel.macho.vroot; do
-    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE/$f" ::/EFI/Q8B/
-  done
+  copy_qemu_sidecars "$STAGE" "$ESP_IMG" tcp
 else
   log "未暂存 XNU 和 DarwinBoot，跳过 TCP 内核交接"
 fi

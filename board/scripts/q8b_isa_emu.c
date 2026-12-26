@@ -6,6 +6,7 @@
  *   FEAT_FlagM2  : AXFLAG, XAFLAG
  *   FEAT_JSCVT   : FJCVTZS Wd, Dn
  *   FEAT_FRINTTS : FRINT32Z/X, FRINT64Z/X (scalar S/D and vector 2S/4S/2D)
+ *   MRS DIT      : EL0 read of the saved PSTATE.DIT bit
  * Compiled with -mgeneral-regs-only (zero FP/NEON instructions inside the emulator).
  */
 #include <stdint.h>
@@ -282,6 +283,16 @@ int q8b_isa_emu_step(uint32_t w, struct q8b_emu_io *io) {
     io->gpr_rd = 31U;
     io->gpr_val = 0ULL;
     io->write_cpsr = 0U;
+
+    /* MRS Xt, DIT. Report the actual exception frame's DIT field. The
+     * feature register and writes to PSTATE remain hardware-defined. */
+    if ((w & 0xffffffe0U) == 0xd53b42a0U && (io->cpsr & 0x1fU) == 0) {
+        io->gpr_rd = w & 31U;
+        io->write_gpr = io->gpr_rd != 31U;
+        io->gpr_val = io->cpsr & (1U << 24);
+        __atomic_fetch_add(&q8b_isa_emu_count, 1ULL, __ATOMIC_RELAXED);
+        return 1;
+    }
 
     /* FEAT_SHA3: EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B */
     if ((w & 0xffe08000U) == 0xce000000U) {

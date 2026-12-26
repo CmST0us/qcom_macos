@@ -5,6 +5,6 @@ zzzz-sheng-ipados27-bringup.patch
 zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 zzzzzzzzzzz-sheng-edge-matrix.patch
 sheng-startup-failure-log.patch
-sheng-tmp-dyld-initial-page-workaround.patch
+q8b-initproc-checkpoint.patch
 q8b-ufs-serial.patch
 q8b-isa-emu.patch
