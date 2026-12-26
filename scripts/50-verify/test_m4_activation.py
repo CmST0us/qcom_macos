@@ -55,6 +55,12 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(activation.handoff_arguments(trial, [record]), expected)
         self.assertEqual(activation.handoff_arguments(trial, [record.replace("2047", "0")]), expected)
         self.assertEqual(activation.handoff_arguments(trial, ["Q8B RTC: unavailable"]), base)
+        login_args = "q8b-ram=1 q8b-login-trace=1"
+        login = dict(boot_args=login_args, login_trace=True)
+        self.assertEqual(activation.handoff_arguments(login, [record]), login_args + f" q8b-rtc={stamp:#018x}")
+        for args in (base, "q8b-login-trace=1", login_args + " q8b-login-trace=1", login_args + "0"):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                activation.handoff_arguments(dict(login, boot_args=args), [record])
         self.assertEqual(activation.handoff_arguments(dict(boot_args=base), []), base)
         with self.assertRaises(ValueError):
             activation.handoff_arguments(dict(boot_args=base), [record])
@@ -65,6 +71,25 @@ class ActivationTests(unittest.TestCase):
         for args in (expected, base + " q8b-ram=1", "q8b-ram=1", base.replace("q8b-ram=1", "q8b-ram=0")):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 activation.handoff_arguments(dict(trial, boot_args=args), [record])
+
+    def test_handoff_rejects_mixed_trial_modes_before_clock_fallback(self):
+        login = "q8b-ram=1 q8b-login-trace=1"
+        activation_args = "q8b-ram=1 exc-name=mobileactivationd"
+        both = login + " exc-name=mobileactivationd"
+        for trial in (
+            dict(boot_args=login, login_trace=True, activation_reports=True),
+            dict(boot_args=activation_args, login_trace=True, activation_reports=True),
+            dict(boot_args=both, login_trace=True),
+            dict(boot_args=both, activation_reports=True),
+            dict(boot_args=login + " boot-ui-focus3=mdmclient", login_trace=True),
+        ):
+            for record in ("Q8B RTC: unavailable", "Q8B RTC: utc=1798296000 counter=12 zone=0"):
+                with self.subTest(trial=trial, record=record), self.assertRaises(ValueError):
+                    activation.handoff_arguments(trial, [record])
+        with self.assertRaises(ValueError):
+            activation.handoff_arguments(dict(boot_args=both), [])
+        self.assertEqual(activation.handoff_arguments(dict(boot_args=login, login_trace=True),
+                                                      ["Q8B RTC: unavailable"]), login)
 
     def test_clock_observation_uses_physical_counter(self):
         rows = [(0, {}, {}, "[q8b-clock] utc=1798296003 read=1798296002 floor=1798200000\n"

@@ -1,7 +1,10 @@
 """Exercise resident M4 staging with a one-page DBR fixture and the cached board DTS."""
+from itertools import product
+import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import runpy
 import struct
 import subprocess
@@ -26,27 +29,59 @@ def trust_fixture(counts):
     return struct.pack(f"<{len(counts) + 1}I", len(counts), *offsets) + modules
 
 
+def diagnostic_fixture(label, program, *, login):
+    # A minimal Mach-O header with one CodeDirectory for the pairing check.
+    directory = bytearray(44)
+    struct.pack_into(">II", directory, 0, 0xFADE0C02, len(directory))
+    directory[36:38] = bytes([32, 2])
+    directory[40:44] = b"user" if login else b"logs"
+    sig = struct.pack(">5I", 0xFADE0CC0, 20 + len(directory), 1, 0, 20) + directory
+    binary = struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0x81000002, 2, 1, 16, 0, 0)
+    binary += struct.pack("<4I", 0x1D, 16, 48, len(sig)) + sig
+    item = hashlib.sha256(directory).digest()[:20] + bytes([2, 0, 0, 0])
+    trust = trust_fixture([1, 1, 1, 1, 7])[:-24] + item
+    job = dict(Label=label, ProgramArguments=["/" + program], RunAtLoad=True,
+               ProcessType="Background", LaunchOnlyOnce=True)
+    if login:
+        job["UserName"] = "nobody"
+    return {program: (0o755, binary), f"Library/LaunchDaemons/{label}.plist": (0o644, plistlib.dumps(job))}, trust
+
+
 class StandaloneM4(unittest.TestCase):
-    def test_bootlog_is_exclusive_to_the_ram_diagnostic_variant(self):
+    def test_only_the_selected_ram_diagnostic_can_be_staged(self):
         writer = runpy.run_path(str(UNIXNU / "scripts/addon-add-dir.py"))["write"]
         renderer = "GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd"
         regular = trust_fixture([1, 1, 1, 1, 6])
-        diagnostic = trust_fixture([1, 1, 1, 1, 7])
-        helper = "Library/PrivilegedHelperTools/q8b-bootlog"
-        job = "Library/LaunchDaemons/org.unixnu.q8b.bootlog.plist"
+        bootlog, log_trust = diagnostic_fixture(m4_standalone.BOOTLOG_JOB, m4_standalone.BOOTLOG_PROGRAM, login=False)
+        account, login_trust = diagnostic_fixture(m4_standalone.ACCOUNT_JOB, m4_standalone.ACCOUNT_PROGRAM, login=True)
+        probes = {**bootlog, **account}
         with tempfile.TemporaryDirectory() as folder:
             addon = Path(folder) / "kernel.macho.gpuaddon"
-            for files in ([], [helper], [job], [helper, job]):
-                writer(addon, [(name, 0o755, b"fixture") for name in [renderer, *files]])
+            variants = [({}, regular, {}), (bootlog, log_trust, {"activation": True}),
+                        (account, login_trust, {"login": True})]
+            for mask in product((False, True), repeat=4):
+                files = [name for name, present in zip(probes, mask) if present]
+                writer(addon, [(renderer, 0o755, b"fixture"), *((name, *probes[name]) for name in files)])
                 payload = addon.read_bytes()
-                for activation in (False, True):
-                    for trust in (regular, diagnostic):
-                        with self.subTest(files=files, activation=activation, diagnostic=trust is diagnostic):
-                            if files == ([helper, job] if activation else []) and activation == (trust is diagnostic):
-                                m4_standalone.validate_sidecars(payload, trust, activation=activation)
+                for expected, expected_trust, options in variants:
+                    for trust in (regular, log_trust, login_trust):
+                        with self.subTest(files=files, options=options, match=trust == expected_trust):
+                            if files == list(expected) and trust == expected_trust:
+                                m4_standalone.validate_sidecars(payload, trust, **options)
                             else:
                                 with self.assertRaises(SystemExit):
-                                    m4_standalone.validate_sidecars(payload, trust, activation=activation)
+                                    m4_standalone.validate_sidecars(payload, trust, **options)
+                with self.assertRaises(SystemExit):
+                    m4_standalone.validate_sidecars(payload, login_trust, activation=True, login=True)
+
+            (program, (_, executable)), (plist, (_, job_data)) = account.items()
+            wrong_user = plistlib.loads(job_data)
+            del wrong_user["UserName"]
+            for mode, binary, job in ((0o644, executable, job_data), (0o755, executable[:-1], job_data),
+                                      (0o755, executable, plistlib.dumps(wrong_user)), (0o755, executable, b"bad")):
+                writer(addon, [(renderer, 0o755, b"fixture"), (program, mode, binary), (plist, 0o644, job)])
+                with self.assertRaises(SystemExit):
+                    m4_standalone.validate_sidecars(addon.read_bytes(), login_trust, login=True)
 
     def test_m3b_requires_a_single_apfs_entry_after_the_apple_modules(self):
         writer = runpy.run_path(str(UNIXNU / "scripts/addon-add-dir.py"))["write"]
@@ -111,7 +146,7 @@ class StandaloneM4(unittest.TestCase):
             self.assertIn(required, args.split())
         self.assertFalse({"autoreset", "q8b-shot", "build-tag", "data-reset"} & {s.split("=")[0] for s in args.split()})
         for extra in ("autoreset=120", "q8b-shot=90", "data-reset=1", "passcode-reset=1", "vc-text=1",
-                      "q8b-ram=1", "exc-name=mobileactivationd", "q8b-rtc=1", "x" * 991):
+                      "q8b-ram=1", "exc-name=mobileactivationd", "q8b-rtc=1", "q8b-login-trace=1", "x" * 991):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 m4_standalone.validate_boot_args(args + " " + extra)
         with self.assertRaises(SystemExit):

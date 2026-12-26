@@ -19,10 +19,15 @@ Cases(trial) == {"OK"} \cup CommonFaults \cup (IF trial THEN RamFaults ELSE {"St
 VARIABLES trial, source, ram, persist, fault, span, phase, target, media, before, stats, accepted
 \* The package writer checks one immutable snapshot of both sidecars.
 VARIABLES trace, components, extraHash
-ProbeFiles == {"Program", "Job"}
+TraceModes == {"None", "Activation", "Login"}
+LogFiles == {"LogProgram", "LogJob"}
+AccountFiles == {"AccountProgram", "AccountJob"}
+ProbeFiles == LogFiles \cup AccountFiles
 RuntimeMatches ==
-    /\ (trace => trial)
-    /\ components = (IF trace THEN ProbeFiles ELSE {})
+    /\ (trace # "None" => trial)
+    /\ components = CASE trace = "Activation" -> LogFiles
+                      [] trace = "Login" -> AccountFiles
+                      [] OTHER -> {}
     /\ extraHash = trace
 request == <<trial, source, ram, persist, fault, span, trace, components, extraHash>>
 vars == <<request, phase, target, media, before, stats, accepted>>
@@ -31,7 +36,7 @@ SpanCases == IF span = 12256 THEN {"SmallBoard", "LostExclusion", "OversizedComp
 
 Init ==
     /\ trial \in BOOLEAN /\ source \in Sources /\ ram \in BOOLEAN /\ persist \in 0..2
-    /\ trace \in BOOLEAN /\ components \in SUBSET ProbeFiles /\ extraHash \in BOOLEAN
+    /\ trace \in TraceModes /\ components \in SUBSET ProbeFiles /\ extraHash \in TraceModes
     /\ span \in (IF trial THEN {6144, 12256} ELSE {6144})
     /\ fault \in (Cases(trial) \cup SpanCases)
     /\ phase = "Inspect" /\ target = "None" /\ media = Initial
@@ -119,7 +124,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(phase # "Done" /\ Next)
 
 TypeOK ==
     /\ trial \in BOOLEAN /\ source \in Sources /\ ram \in BOOLEAN /\ persist \in 0..2
-    /\ trace \in BOOLEAN /\ components \in SUBSET ProbeFiles /\ extraHash \in BOOLEAN
+    /\ trace \in TraceModes /\ components \in SUBSET ProbeFiles /\ extraHash \in TraceModes
     /\ span \in {6144, 12256} /\ fault \in (Cases(trial) \cup SpanCases)
     /\ phase \in {"Inspect", "Open", "Run", "Verify", "Done"}
     /\ target \in {"None", "RAM", "UFS"} /\ accepted \in BOOLEAN
@@ -139,10 +144,12 @@ Exclusive ==
     /\ (fault \in {"StoreRefused", "MissingMode", "ModeChanged", "SwapOnRam", "NoPageTable"} => target = "None")
 
 RuntimeIsolation ==
-    /\ (target = "UFS" => components = {} /\ ~trace /\ ~extraHash)
+    /\ (target = "UFS" => components = {} /\ trace = "None" /\ extraHash = "None")
     /\ (phase = "Open" \/ target # "None" =>
-          \/ (~trace /\ ~extraHash /\ components = {})
-          \/ (trace /\ extraHash /\ components = {"Program", "Job"} /\ trial /\ ram /\ persist = 0))
+          \/ (trace = "None" /\ extraHash = "None" /\ components = {})
+          \/ (trial /\ ram /\ persist = 0 /\
+              ((trace = "Activation" /\ extraHash = "Activation" /\ components = LogFiles) \/
+               (trace = "Login" /\ extraHash = "Login" /\ components = AccountFiles))))
 
 Isolation ==
     /\ media.Original = Initial.Original /\ media.Configured = Initial.Configured

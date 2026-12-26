@@ -100,6 +100,9 @@ static const char *targets[]={"launchd","backboardd","SpringBoard","PreBoard","r
 static unsigned follow_enabled;
 static int follow_pid[2];
 static bool network_trace;
+extern int q8b_latest_login_pid(void);
+static bool login_trace;
+static int sampled_login_pid;
 // SpringBoard and backboardd keep their own slots (2, 3) even when the chain leads to them.
 static int followed_slot(proc_t p) {
  int pid=proc_pid(p);const char *name=proc_best_name(p);
@@ -123,6 +126,9 @@ static int capture(proc_t p,void *arg) {
  // A slot the chain uses belongs to the followed process only (runningboardd/PreBoard would mix their threads into its trace).
  else if((index==4 && follow_pid[0]>0) || (index==1 && follow_pid[1]>0))index=10;
  if(index==10)return PROC_RETURNED;
+ // Only sample the loginwindow seen at the start of this pass. Combining
+ // two login sessions loses the association between a stack and its PID.
+ if(login_trace && index==3 && proc_pid(p)!=sampled_login_pid)return PROC_RETURNED;
  // Recheck the name under the process reference. Only the directed pass owns T.
  if(arg) {
   if(index!=3 || proc_pid(p)!=*(const int *)arg)return PROC_RETURNED;
@@ -172,6 +178,9 @@ void boot_process_capture(int trace_activation) {
    // the same boot. The explicit boot-ui-focus3 override below still wins.
    targets[3] = trace_activation ? "mdmclient" : "loginwindow";
    targets[4] = "Language Chooser";
+   unsigned login = 0;
+   if (!trace_activation && PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1)
+    targets[4] = "mbsystemadministration";
    trace_slot[3] = trace_slot[4] = 1;
   }
   unsigned focus=0;PE_parse_boot_argn("boot-ui-chrono",&focus,sizeof(focus));
@@ -196,6 +205,8 @@ void boot_process_capture(int trace_activation) {
   network_trace=trial==1 && follow_enabled!=1 &&
                 !strcmp(targets[1],"Setup Assistant") && !strcmp(targets[2],"WindowServer") &&
                 !strcmp(targets[3],"mdmclient") && !strcmp(targets[4],"Language Chooser");
+  login_trace=trial==1 && follow_enabled!=1 &&
+              !strcmp(targets[3],"loginwindow") && !strcmp(targets[4],"mbsystemadministration");
   chrono_focus_initialized=1;
  }
  // The previous pass's traces name the next processes to follow (a busy trace keeps the previous choice).
@@ -209,6 +220,7 @@ void boot_process_capture(int trace_activation) {
  }
  for(unsigned i=0;i<10;++i)snprintf(capture_rows[i],120,"%.17s: absent from this process pass",targets[i]);
  capture_seen=0;
+ if(login_trace)sampled_login_pid=q8b_latest_login_pid();
  if(boot_ui_trace_begin)boot_ui_trace_begin();
  // No waiting for exec/exit transitions; callouts run outside proc_list_lock.
  proc_iterate(PROC_ALLPROCLIST|PROC_NOWAITTRANS,capture,NULL,selected,NULL);

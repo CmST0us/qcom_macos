@@ -745,7 +745,7 @@ static int append_rtc_arg(CHAR16 *args, UINTN length, UINT64 stamp) {
 
 static void append_trial_rtc(CHAR16 *args, UINTN length, EFI_RUNTIME_SERVICES *rt,
                              struct physical_counter (*read_counter)(void), LOGBUF *lb) {
-    int activation = 0, ram = 0, duplicate = 0;
+    int timed_trial = 0, ram = 0, duplicate = 0;
     const CHAR16 *cursor = args;
     const CHAR16 *end = args + length;
     while (cursor < end) {
@@ -754,12 +754,13 @@ static void append_trial_rtc(CHAR16 *args, UINTN length, EFI_RUNTIME_SERVICES *r
         while (cursor < end && *cursor != ' ' && *cursor != '=') cursor++;
         const CHAR16 *key_end = cursor;
         while (cursor < end && *cursor != ' ') cursor++;
-        activation |= arg_equals(start, cursor, "exc-name=mobileactivationd");
+        timed_trial |= arg_equals(start, cursor, "exc-name=mobileactivationd") ||
+                       arg_equals(start, cursor, "q8b-login-trace=1");
         ram |= arg_equals(start, cursor, "q8b-ram=1");
         if (arg_equals(start, key_end, "q8b-rtc") || earlier_key(args, start, key_end - start))
             duplicate = 1;
     }
-    if (!activation || !ram) return;
+    if (!timed_trial || !ram) return;
 
     EFI_TIME time = {0};
     if (duplicate || !rt || !rt->GetTime ||

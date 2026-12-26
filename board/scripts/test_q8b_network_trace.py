@@ -58,10 +58,13 @@ struct proc {
 typedef struct proc *proc_t;
 static struct proc setup, chooser, server, login, daemon, agent;
 static proc_t list[] = {&agent, &server, &setup, &login, &chooser, &daemon};
-static bool network, activation;
+static bool network, activation, login_trial;
+static int latest_login_pid;
+int q8b_latest_login_pid(void) { return latest_login_pid; }
 static int rename_pid, exited_pid;
 static int PE_parse_boot_argn(const char *name, void *value, int size) {
     if (!strcmp(name,"q8b-ram")) { *(unsigned *)value=1; return 1; }
+    if (login_trial && !strcmp(name,"q8b-login-trace")) { *(unsigned *)value=1; return 1; }
     if (network && !strcmp(name,"boot-ui-focus3")) {
         snprintf(value,size,"mdmclient");
         return 1;
@@ -202,6 +205,34 @@ int main(void) {
     check(0);
     check(0);
     puts("PASS: Q8B network peer selection, isolated STKT groups, UI roles and stale peers");
+
+    // User switching leaves the startup loginwindow alive alongside the new
+    // one. Both list orders must select the PID reported by the UI monitor.
+    network=false;
+    login_trial=true;
+    chrono_focus_initialized=0;
+    init(&daemon,"mbsystemadministration",327,2);
+    init(&agent,"loginwindow",1262,3);
+    latest_login_pid=1262;
+    for (unsigned pass=0;pass<2;++pass) {
+        boot_process_capture(0);
+        assert(published_main[2].pid==1262 && published_main[3].pid==327);
+        unsigned threads=0;
+        for (unsigned i=0;i<published.count;++i)
+            if (published.entries[i].role=='T') threads+=published.entries[i].count;
+        assert(threads==3);
+        proc_t swap=list[3]; list[3]=list[5]; list[5]=swap;
+    }
+    latest_login_pid=0;
+    boot_process_capture(0);
+    assert(!published_main[2].pid && published_main[3].pid==327);
+    latest_login_pid=327;
+    boot_process_capture(0);
+    assert(!published_main[2].pid && published_main[3].pid==327);
+    latest_login_pid=107;
+    boot_process_capture(0);
+    assert(published_main[2].pid==107 && published_main[3].pid==327);
+    puts("PASS: Q8B first-login service and overlapping loginwindow processes");
 }
 """
 

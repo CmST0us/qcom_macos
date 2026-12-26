@@ -793,9 +793,11 @@ static int q8b_read_clock(uint64_t *seconds) {
 
 static void q8b_clock_start(void) {
   char name[32];
-  unsigned ram = 0;
-  if (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
-      !PE_parse_boot_arg_str("exc-name", name, sizeof name) || strcmp(name, "mobileactivationd")) return;
+  unsigned ram = 0, login = 0;
+  if (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1) return;
+  const bool login_trial = PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1;
+  if (!login_trial && (!PE_parse_boot_arg_str("exc-name", name, sizeof name) ||
+                       strcmp(name, "mobileactivationd"))) return;
   trace_calendar = 1;
   if (PE_parse_boot_argn("q8b-rtc", &trial_rtc, sizeof trial_rtc) && trial_rtc)
     armdt_platform_clock_register(q8b_read_clock, NULL);
@@ -848,6 +850,12 @@ unsigned q8b_activation_exits(void) {
 
 static int ui_pid(unsigned index) {
   return __atomic_load_n(&q8b_ui_pids[index], __ATOMIC_ACQUIRE);
+}
+
+// First login may start a second loginwindow before the old one exits.
+// Use the same exec/exit observation as the UART and the log slot.
+int q8b_latest_login_pid(void) {
+  return ui_pid(1);
 }
 
 unsigned q8b_ui_status(char *row, unsigned cap) {

@@ -72,7 +72,9 @@ def main() -> int:
     ap.add_argument("--trust-cache", type=Path, default=None, help="Pre-built trustcache bundle; omit to bundle IPSW trust caches")
     ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional scratch-data.img / data.dbr")
     ap.add_argument("--mount-runtime", type=Path, help="Q8B APFS helper and its matching trust bundle")
-    ap.add_argument("--trial-bootlog", action="store_true", help="Stage the one-shot RAM diagnostic job")
+    diagnostic = ap.add_mutually_exclusive_group()
+    diagnostic.add_argument("--trial-bootlog", action="store_true", help="Stage the one-shot RAM log collector")
+    diagnostic.add_argument("--trial-account", action="store_true", help="Stage the one-shot RAM account observer")
     ap.add_argument("--unixnu-out", type=Path, default=UNIXNU_DIR / "out")
     ap.add_argument("--unique-chip-id", default="00000001")
     ap.add_argument("--memory-mib", choices=(6144, 12256), type=int, help="Fixed Q8B memory span for M4")
@@ -91,8 +93,8 @@ def main() -> int:
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
 
     m4 = args.profile == "m4-init"
-    if args.trial_bootlog and (args.profile != "m3b-resume" or args.boot_mode != "oneshot"):
-        raise SystemExit("The boot log helper requires a one-shot M3b resume trial")
+    if (args.trial_bootlog or args.trial_account) and (args.profile != "m3b-resume" or args.boot_mode != "oneshot"):
+        raise SystemExit("RAM diagnostic jobs require a one-shot M3b resume trial")
     persistent = args.profile.startswith("m3b-") or m4
     if m4 and args.boot_mode != "auto":
         raise SystemExit("The standalone M4 profile requires auto boot")
@@ -147,7 +149,8 @@ def main() -> int:
             m4_standalone.validate_runtime(out_dir, runtime / "original.trustcache")
         elif runtime:
             m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(),
-                                             trust_out.read_bytes(), activation=args.trial_bootlog)
+                                             trust_out.read_bytes(), activation=args.trial_bootlog,
+                                             login=args.trial_account)
     else:
         ipsw_tcs = [
             IPSW_DIR / "141-22106-021.dmg.trustcache",

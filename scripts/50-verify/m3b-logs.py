@@ -220,6 +220,38 @@ def processes(messages, stages, errors):
         errors.append("缺少 launchd 之后的服务进程 exec (PID > 1)")
 
 
+def account_status(messages):
+    # A normal exit is only attributable to this launch when the PID and
+    # executable match in both events. Ignore the same PID's xpcproxy exit.
+    # Count even a record joined to the preceding printk. A trailing "0"
+    # without a newline can be the first byte of a truncated 0x100 failure.
+    events = list(re.finditer(r"(exec|exit): pid ([0-9]+) q8b-account\b", messages))
+    if (len(events) != 2 or events[0][1] != "exec" or events[1][1] != "exit"
+            or events[0][2] != events[1][2] or not 1 < int(events[0][2]) <= 99999
+            or not messages.startswith("\n", events[0].end())):
+        return "缺少本轮唯一且配对的启动与退出记录"
+    match = re.match(r" status (0x[0-9a-f]{1,8}|0)(?: reason \d+:\d+ flags (?:0x[0-9a-f]+|0)[^\n]*)?\n",
+                     messages[events[1].end():])
+    if not match:
+        return "账户观察进程的退出记录不完整"
+    status = int(match[1], 0)
+    if status & 0xff:
+        return f"观察进程异常退出，等待状态={status:#x}"
+    results = {
+        0: "已观察到新建本地用户、主目录属主一致且属于管理员组",
+        1: "首次查询已有账户，无法确认本轮创建",
+        2: "未观察到首个本地账户",
+        3: "用户已存在，尚未观察到管理员组成员身份",
+        4: "目录服务查询失败",
+        5: "组成员查询失败",
+        6: "无法确认主目录及属主",
+        7: "账户检查未启用",
+        8: "目录或组查询超时",
+        9: "同一 UID 对应多个本地账户，无法确认身份",
+    }
+    return results.get(status >> 8, f"未知退出码 {status >> 8}")
+
+
 def window(blob, trial, resume, errors, directory=None, graphics_level=None, handoff_args=""):
     tag = trial["tag"]
     # decode() 会落盘并解包导出区。只调用原解析器的内存接口。
@@ -255,16 +287,20 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
         errors.append("缺少 PID 1 的 Data mount returned result=0 检查点")
     text = messages.decode(errors="replace")
     processes(text, stages, errors)
-    if "exc-name=mobileactivationd" in trial["boot_args"].split():
+    if trial.get("account_check") and trial.get("login_trace") and trial.get("ram_trial") == "setup":
+        print("[M4 账户]", account_status(text))
+    activation = "exc-name=mobileactivationd" in trial["boot_args"].split()
+    if activation or trial.get("login_trace"):
         sys.path.insert(0, str(ROOT / "scripts/lib"))
         from m4_activation import report_activation, report_clock
         from m4_graphics import _slots
         try:
-            report_activation(blob, h, tag, text, bootlog=trial.get("bootlog_summary", False),
-                              timing=trial.get("bootlog_timing", False))
+            if activation:
+                report_activation(blob, h, tag, text, bootlog=trial.get("bootlog_summary", False),
+                                  timing=trial.get("bootlog_timing", False))
             report_clock(_slots(blob, h, tag), handoff_args, trial)
         except ValueError:
-            print("[M4 mobileactivationd] 快照格式或标签异常，无法配对异常记录")
+            print("[M4] 快照格式或标签异常，无法配对诊断记录")
     if "[panic]" in text or "Boot task failed:" in text:
         errors.append("发现 panic 或 launchd 启动任务失败")
     persistence(blob, h, tag, resume, errors, bool(trial.get("ram_trial")), trial.get("memory_mib", 6144))

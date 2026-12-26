@@ -1,12 +1,20 @@
 """Checks shared by staging and packaging the resident Q8B graphics system."""
+import hashlib
 import io
+import plistlib
 import struct
+import zlib
 from pathlib import Path
 
 BOOTLOG_JOB = "org.unixnu.q8b.bootlog"
 BOOTLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-bootlog"
 BOOTLOG_FILES = {
     BOOTLOG_PROGRAM.encode(), f"Library/LaunchDaemons/{BOOTLOG_JOB}.plist".encode(),
+}
+ACCOUNT_JOB = "org.unixnu.q8b.account"
+ACCOUNT_PROGRAM = "Library/PrivilegedHelperTools/q8b-account"
+ACCOUNT_FILES = {
+    ACCOUNT_PROGRAM.encode(), f"Library/LaunchDaemons/{ACCOUNT_JOB}.plist".encode(),
 }
 
 GRAPHICS_ARGS = (
@@ -26,7 +34,7 @@ def validate_boot_args(args: str):
     words = args.split()
     keys = {word.partition("=")[0] for word in words}
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
-                 "exc-name", "q8b-ram", "q8b-rtc"}
+                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-login-trace"}
     if len(keys) != len(words) or keys & forbidden:
         raise SystemExit("Duplicate, trial or unsafe M4 boot arguments")
     required = (
@@ -46,7 +54,7 @@ def validate_kernel(kernel: bytes):
             raise SystemExit(f"Rebuild m3b-kernel with M4 support (missing {marker.decode()})")
 
 
-def addon_files(addon) -> set[bytes]:
+def addon_files(addon, *, diagnostics=None) -> set[bytes]:
     # Walk the NGPUADD2 directory without inflating the renderer or Lavapipe.
     size = addon.stat().st_size if isinstance(addon, Path) else len(addon)
     if not 24 <= size <= 64 * 1024**2:
@@ -60,34 +68,113 @@ def addon_files(addon) -> set[bytes]:
             header = stream.read(24)
             if len(header) != 24:
                 raise SystemExit("Truncated M4 addon entry")
-            length, _, _, packed = struct.unpack("<IIQQ", header)
+            length, mode, length_raw, packed = struct.unpack("<IIQQ", header)
             if not 2 <= length <= 160 or not 0 < packed <= size - stream.tell():
                 raise SystemExit("Invalid M4 addon entry")
             name = stream.read(length)
             if len(name) != length or not name.endswith(b"\0"):
                 raise SystemExit("Invalid M4 addon path")
-            names.add(name[:-1])
-            stream.seek((-length % 8) + packed + (-packed % 8), 1)
+            path = name[:-1]
+            names.add(path)
+            stream.seek(-length % 8, 1)
+            if diagnostics is not None and path in BOOTLOG_FILES | ACCOUNT_FILES:
+                if not 0 < length_raw <= 64 * 1024**2:
+                    raise SystemExit("Invalid diagnostic entry size")
+                decoder = zlib.decompressobj()
+                try:
+                    body = decoder.decompress(stream.read(packed), length_raw + 1)
+                except zlib.error as exc:
+                    raise SystemExit("Damaged diagnostic payload") from exc
+                if not decoder.eof or decoder.unused_data or len(body) != length_raw:
+                    raise SystemExit("Incomplete diagnostic payload")
+                diagnostics[path] = mode, body
+            else:
+                stream.seek(packed, 1)
+            stream.seek(-packed % 8, 1)
         if stream.tell() != size or len(names) != count:
             raise SystemExit("Inconsistent M4 addon directory")
     return names
 
 
-def validate_sidecars(addon: bytes, trust: bytes, *, activation=False) -> set[bytes]:
+def _probe_cdhash(binary):
+    """Read the primary SHA-256 CodeDirectory of our signed arm64e helper."""
+    if len(binary) < 32 or struct.unpack_from("<II", binary) != (0xFEEDFACF, 0x100000C):
+        raise SystemExit("Expected a thin arm64 diagnostic helper")
+    count, size = struct.unpack_from("<II", binary, 16)
+    cursor, end = 32, 32 + size
+    signature = None
+    for _ in range(count):
+        if end > len(binary) or cursor + 8 > end:
+            raise SystemExit("Truncated helper load commands")
+        command, length = struct.unpack_from("<II", binary, cursor)
+        if length < 8 or cursor + length > end:
+            raise SystemExit("Invalid helper load command")
+        if command == 0x1D:  # LC_CODE_SIGNATURE
+            if length != 16 or signature is not None:
+                raise SystemExit("Ambiguous helper signature")
+            offset, extent = struct.unpack_from("<II", binary, cursor + 8)
+            if offset < end or extent < 20 or offset + extent > len(binary):
+                raise SystemExit("Invalid helper signature range")
+            signature = binary[offset:offset + extent]
+        cursor += length
+    if cursor != end or not signature:
+        raise SystemExit("Missing helper signature")
+    magic, length, slots = struct.unpack_from(">III", signature)
+    if magic != 0xFADE0CC0 or not 12 + 8 * slots <= length <= len(signature):
+        raise SystemExit("Invalid helper signature container")
+    primary = [start for kind, start in struct.iter_unpack(">II", signature[12:12 + 8 * slots]) if kind == 0]
+    if len(primary) != 1 or not 12 + 8 * slots <= primary[0] <= length - 44:
+        raise SystemExit("Missing or ambiguous primary CodeDirectory")
+    start = primary[0]
+    magic, size = struct.unpack_from(">II", signature, start)
+    if magic != 0xFADE0C02 or not 44 <= size <= length - start or signature[start + 36:start + 38] != b"\x20\x02":
+        raise SystemExit("Expected SHA-256 CodeDirectory")
+    return hashlib.sha256(signature[start:start + size]).digest()[:20]
+
+
+def _check_diagnostic(entries, module_entries, login):
+    program, label = (ACCOUNT_PROGRAM, ACCOUNT_JOB) if login else (BOOTLOG_PROGRAM, BOOTLOG_JOB)
+    mode, binary = entries[program.encode()]
+    job_mode, plist = entries[f"Library/LaunchDaemons/{label}.plist".encode()]
+    if (mode, job_mode) != (0o755, 0o644):
+        raise SystemExit("Unexpected diagnostic helper or job permissions")
+    expected = dict(Label=label, ProgramArguments=["/" + program], RunAtLoad=True,
+                    ProcessType="Background", LaunchOnlyOnce=True)
+    if login:
+        expected["UserName"] = "nobody"
+    try:
+        job = plistlib.loads(plist)
+    except (ValueError, plistlib.InvalidFileException) as exc:
+        raise SystemExit("Invalid diagnostic launchd plist") from exc
+    if job != expected:
+        raise SystemExit("Unexpected diagnostic launchd job")
+    probe = _probe_cdhash(binary)
+    hashes = [digest for digest, kind in struct.iter_unpack("<20sI", module_entries) if kind == 2]
+    if hashes.count(probe) != 1:
+        raise SystemExit("Diagnostic executable and trust module do not match")
+
+
+def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including the trial-only job."""
-    files = addon_files(addon)
-    found = BOOTLOG_FILES.intersection(files)
-    if activation and found != BOOTLOG_FILES:
-        raise SystemExit("Rebuild m4-runtime for the activation RAM boot log")
-    if not activation and found:
-        raise SystemExit("The boot log helper requires the activation RAM trial")
+    entries = {}
+    files = addon_files(addon, diagnostics=entries)
+    if activation and login:
+        raise SystemExit("Choose one RAM diagnostic job")
+    probes = BOOTLOG_FILES | ACCOUNT_FILES
+    expected_files = set()
+    if activation:
+        expected_files = BOOTLOG_FILES
+    if login:
+        expected_files = ACCOUNT_FILES
+    if files & probes != expected_files:
+        raise SystemExit("RAM diagnostic helper and job do not match the selected trial")
     # Every Q8B runtime has three Apple modules and the APFS helper.
     # Metal adds a fifth module containing the six graphics hashes and,
-    # only in the diagnostic trial, the log collector's hash.
+    # only in a diagnostic trial, one probe hash.
     metal = b"GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd" in files
-    if activation and not metal:
-        raise SystemExit("The activation RAM trial requires the Metal runtime")
-    modules, expected = (5, 6 + int(activation)) if metal else (4, 1)
+    if expected_files and not metal:
+        raise SystemExit("RAM diagnostics require the Metal runtime")
+    modules, expected = (5, 6 + int(activation or login)) if metal else (4, 1)
     directory_size = 4 * (1 + modules)
     if len(trust) < directory_size or struct.unpack_from("<I", trust)[0] != modules:
         raise SystemExit("Rebuild m4-runtime or m3b-runtime with matching trust modules")
@@ -95,6 +182,8 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False) -> set[by
     if (start < directory_size or start + 24 + 24 * expected != len(trust) or
             struct.unpack_from("<I16xI", trust, start) != (2, expected)):
         raise SystemExit("Q8B addon and trust module variants do not match")
+    if expected_files:
+        _check_diagnostic(entries, trust[start + 24:], login)
     return files
 
 

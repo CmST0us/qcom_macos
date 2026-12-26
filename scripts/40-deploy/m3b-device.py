@@ -21,7 +21,7 @@ import zlib
 TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 import power  # noqa: E402
-from m4_activation import handoff_arguments  # noqa: E402
+from m4_activation import handoff_arguments, uses_trial_clock  # noqa: E402
 from m4_graphics import (EXPORT_BLOCKS, FRAME_BLOCKS, FRAME_BYTES, LOG_BLOCKS,
                          check_export, large_trial_args_match)  # noqa: E402
 
@@ -185,8 +185,10 @@ def publish(info, esp, header, dry_run):
     else:
         require(magic == b"QFB2", "Trial format mismatch")
     loader = START.read_bytes()
-    if info.get("activation_reports"):
+    if uses_trial_clock(info):
         require(b"Q8B RTC:" in loader, "Rebuild Q8BStart with the trial clock reader")
+    if info.get("login_trace"):
+        require(b"q8b-login-trace=1" in loader, "Rebuild Q8BStart with the login trial clock reader")
     require(b"M3B_ONESHOT" in loader and "kernel.macho.gpuaddon".encode("utf-16-le") in loader,
             "Build QFB2-capable Q8BStart.efi first")
     files = [START, flag]
@@ -272,7 +274,7 @@ def capture_early(out, early):
 
 
 def capture(armed, boot, header):
-    if armed.get("activation_reports"):
+    if uses_trial_clock(armed):
         armed["host_utc_after"] = int(time.time())
     boot_id = shell("cat /proc/sys/kernel/random/boot_id")
     require(boot_id != armed["boot_id"], "Still in the original Ubuntu boot")
@@ -445,7 +447,7 @@ def main():
             info["store_before"] = store_digest()
         if action == "run":
             supply = prepare_power()
-        if info.get("activation_reports"):
+        if uses_trial_clock(info):
             info["host_utc_before"] = int(time.time())
         prior = TRIAL / "armed.json"
         if prior.exists():

@@ -136,6 +136,7 @@ class DeltaTests(unittest.TestCase):
                          [f"Q8B RTC: utc={utc} counter={seconds} zone={now.zone}"])
 
     def test_rtc_utc_and_counter(self):
+        self.check_rtc(RAM + b" q8b-login-trace=1", Clock())
         for magic in (b"QFB2", b"QFD2", b"QFD3"):
             with self.subTest(magic=magic):
                 self.check_rtc(TRIAL, Clock(year=2025, month=1, day=1, hour=0, minute=0, second=0,
@@ -213,6 +214,7 @@ class DeltaTests(unittest.TestCase):
 
     def test_rtc_other_modes(self):
         for args in (RAM, ACTIVATION, b"x" + TRIAL, TRIAL + b"x", b"q8b-ram=10 " + ACTIVATION,
+                     b"q8b-login-trace=1", RAM + b" q8b-login-trace=10", RAM + b" xq8b-login-trace=1",
                      b"q8b-ram=1 boot-ui-focus3=mdmclient", b"other=" + TRIAL):
             with self.subTest(args=args):
                 clock = Clock()

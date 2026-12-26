@@ -54,17 +54,29 @@ _PID_MAX = 99999
 _ELAST = 107
 
 
+def uses_trial_clock(trial):
+    return trial.get("activation_reports") or trial.get("login_trace")
+
+
 def handoff_arguments(trial, lines):
     """Reconstruct the sole dynamic argument from the independent EFI clock reading."""
     arguments = trial["boot_args"]
+    words = arguments.split()
+    keys = [word.partition("=")[0] for word in words]
+    login = trial.get("login_trace")
+    if login and (trial.get("activation_reports") or "exc-name" in keys or "boot-ui-focus3" in keys):
+        raise ValueError("登录试验与其他诊断模式冲突")
+    if not login and "q8b-login-trace" in keys:
+        raise ValueError("登录采样参数与试验清单不符")
+
+    # Early activation manifests carried exc-name before EFI clock sampling existed.
     clocks = [line for line in lines if line.startswith("Q8B RTC:")]
-    if not trial.get("activation_reports"):
+    if not uses_trial_clock(trial):
         if clocks:
             raise ValueError("历史清单与固件时钟记录不符")
         return arguments
-    words = arguments.split()
-    keys = [word.partition("=")[0] for word in words]
-    if (len(clocks) != 1 or "exc-name=mobileactivationd" not in words or "q8b-ram=1" not in words
+    expected = "q8b-login-trace=1" if login else "exc-name=mobileactivationd"
+    if (len(clocks) != 1 or expected not in words or "q8b-ram=1" not in words
             or "q8b-rtc" in keys or len(keys) != len(set(keys)) or len(arguments) > 990):
         raise ValueError("Q8B RTC 记录与试验配置不符")
     if clocks[0] == "Q8B RTC: unavailable":
@@ -350,7 +362,7 @@ def report_clock(slots, arguments, trial):
                 reading, floor = int(utc[2]), int(utc[3])
             samples.append((int(utc[1]), int(timebase[2]) // int(timebase[1])))
     if not samples:
-        if trial.get("activation_reports"):
+        if uses_trial_clock(trial):
             print("[M4 UTC] 缺少有效的 XNU 日历与物理计数器配对样本")
         return
     print(f"[M4 UTC] 板钟回调读数={reading} 平台下限={floor} "

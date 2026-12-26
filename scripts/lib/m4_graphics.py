@@ -153,6 +153,28 @@ class SetupTrace:
     chooser_image_waits: int = 0
     chooser_render_waits: int = 0
     chooser_render_queue_waits: int = 0
+    account_samples: int = 0
+    account_first_s: Optional[int] = None
+    account_last_s: Optional[int] = None
+    switch_samples: int = 0
+    switch_first_s: Optional[int] = None
+    switch_last_s: Optional[int] = None
+    login_service_samples: int = 0
+    switch_chain_samples: int = 0
+    switch_chain_first_s: Optional[int] = None
+    switch_chain_last_s: Optional[int] = None
+
+    @property
+    def login_samples(self):
+        return self.account_samples + self.switch_samples
+
+    @property
+    def login_first_s(self):
+        return min((s for s in (self.account_first_s, self.switch_first_s) if s is not None), default=None)
+
+    @property
+    def login_last_s(self):
+        return max((s for s in (self.account_last_s, self.switch_last_s) if s is not None), default=None)
 
 
 # BootUiTraceProbe emits three rows of eight return addresses for the main
@@ -169,12 +191,37 @@ def _main_stack(role):
 
 _SETUP_STACK = _main_stack("B")
 _SERVICE_STACK = _main_stack("T")
-_CHOOSER_STACK = _main_stack("U")
-# A worker row holds PC, LR and seven frame addresses. Its continuation
-# belongs to the same worker only if both the role and the index match.
-_SERVICE_WORKER = re.compile(
-    r"^STKT#([1-9]\d*) x[1-9]\d* p-?\d+\([^\n)]*\)((?: [0-9a-fA-F]{1,16}){9})\n"
-    r"STKT#\1\+((?: [0-9a-fA-F]{1,16}){1,11})$", re.M)
+_U_STACK = _main_stack("U")  # Language Chooser, or mbsystemadministration in login traces.
+
+
+def _worker_stack(role, peer):
+    # PC, LR and seven addresses, then a continuation for this role and index.
+    return re.compile(
+        rf"^STK{role}#(?P<index>[1-9]\d*) x(?P<count>[1-9]\d*) p{peer}"
+        r"(?P<head>(?: [0-9a-fA-F]{1,16}){9})\n"
+        rf"STK{role}#(?P=index)\+" r"(?P<tail>(?: [0-9a-fA-F]{1,16}){1,11})$", re.M)
+
+
+_SERVICE_WORKER = _worker_stack("T", r"-?\d+\([^\n)]*\)")
+_LOGIN_WORKER = _worker_stack("B", r"(?P<pid>[1-9]\d*)\(mbsystemadmi\)")
+_ADMIN_SLEEP_WORKER = _worker_stack("U", r"-1\(\)")
+_LOGINWINDOW_WORKER = _worker_stack("T", r"(?P<pid>[1-9]\d*)\(authd\)")
+
+
+def _worker_groups(slot, main, pattern):
+    for worker in pattern.finditer(slot, main.end()):
+        # A group starting at thread 1 includes a worker only if it has peers.
+        if worker["index"] != "1" or worker["count"] != "1":
+            yield worker
+
+
+def _worker_frames(worker):
+    return tuple(int(addr, 16) for addr in (worker["head"] + worker["tail"]).split())
+
+
+def _sync_xpc_chain(frames, slide, chain):
+    return any(frames[i:i + len(chain)] == chain and slide + 0x184BBD594 in frames[:i]
+               for i in range(1, len(frames) - len(chain) + 1))
 
 
 def _activation_query(slot, service):
@@ -182,12 +229,58 @@ def _activation_query(slot, service):
     # and mdmclient's return from MAEGetUCRTDEPEnrollmentStateMacOSWithError.
     slide, image = int(service[2], 16), int(service[3], 16)
     chain = (slide + 0x207E8F8D4, slide + 0x207E9207C, image + 0x105170)
-    for worker in _SERVICE_WORKER.finditer(slot, service.end()):
-        frames = tuple(int(addr, 16) for addr in (worker[2] + worker[3]).split())
-        for i in range(len(frames) - 2):
-            if frames[i:i + 3] == chain and slide + 0x184BBD594 in frames[:i]:
-                return True
-    return False
+    return any(_sync_xpc_chain(_worker_frames(worker), slide, chain)
+               for worker in _SERVICE_WORKER.finditer(slot, service.end()))
+
+
+def _login_wait(slot, main, slide, image):
+    # 26C5035r Setup Assistant return sites. A snapshot can contain several
+    # matching groups, but cannot establish two different phases or peers.
+    if "(mbsystemadmi) " not in slot or main[1] == "1":
+        return None
+    if re.findall(r"^STKB p(\d+) cache\+", slot, re.M) != [main[1]]:
+        return None
+    account = tuple(image + offset for offset in (0x58560, 0x7BD1C, 0x7CFBC, 0x117350))
+    switch = tuple(image + offset for offset in (0x58B94, 0x7BEEC, 0x7CFBC, 0x117350))
+    matches = set()
+    for worker in _worker_groups(slot, main, _LOGIN_WORKER):
+        pid = worker["pid"]
+        if pid in ("1", main[1]):
+            continue
+        frames = _worker_frames(worker)
+        if _sync_xpc_chain(frames, slide, account):
+            matches.add(("account", pid))
+        if _sync_xpc_chain(frames, slide, switch):
+            matches.add(("switch", pid))
+    return matches.pop() if len(matches) == 1 else None
+
+
+def _worker_has_chain(worker, chain):
+    frames = _worker_frames(worker)
+    return any(frames[i:i + len(chain)] == chain for i in range(len(frames) - len(chain) + 1))
+
+
+def _switch_chain(slot, ui, service):
+    # In a login trace U is the Setup worker's named peer. T must be the
+    # loginwindow in this UI sample, even across a change of login session.
+    login = _SERVICE_STACK.search(slot)
+    if (not login or login[1] != ui.get("login") or login[1] in ("1", ui.get("setup"), service[1])
+            or not int(login[3], 16) or re.findall(r"^STKT p(\d+) cache\+", slot, re.M) != [login[1]]):
+        return False
+
+    # 26C5035r: sleep and its two immediate mbsystemadministration callers.
+    slide, image = int(service[2], 16), int(service[3], 16)
+    sleep = (slide + 0x1805BDE88, image + 0x138B0, image + 0xBBAC)
+    if not any(_worker_has_chain(worker, sleep) for worker in _worker_groups(slot, service, _ADMIN_SLEEP_WORKER)):
+        return False
+
+    # Synchronous XPC through AuthorizationCopyRights and both loginwindow
+    # return sites must be consecutive in the same caller's worker stack.
+    slide, image = int(login[2], 16), int(login[3], 16)
+    rights = (slide + 0x184BBD594, slide + 0x185173C84, slide + 0x1851738D4, image + 0xBB28, image + 0xB1C0)
+    peers = {worker["pid"] for worker in _worker_groups(slot, login, _LOGINWINDOW_WORKER)
+             if _worker_has_chain(worker, rights)}
+    return len(peers) == 1 and peers.isdisjoint(("1", ui.get("setup"), service[1], login[1]))
 
 
 def _render_queue_wait(slot, main):
@@ -238,7 +331,7 @@ def _chooser_registration(slot, ui, trace):
     trace.chooser_peers += 1
     # A registration query on a worker can overlap a slow draw on the main
     # thread. Require the same chooser, TH_WAIT, and a pthread condition wait.
-    main = _CHOOSER_STACK.search(slot)
+    main = _U_STACK.search(slot)
     if main and main[1] == chooser and slot.startswith("\nSTKU kern st=1 hint=14 ", main.end()):
         slide = int(main[2], 16)
         frames = tuple(int(address, 16) - slide for address in main[4].split())
@@ -274,7 +367,7 @@ def _registration_peer(slot, match, frames, slide, image):
 
 
 def diagnose_setup_trace(window, h, tag):
-    """Identify the observed 26C5035r Setup waits in valid main-thread samples."""
+    """Count observed 26C5035r Setup waits once per slot and signature."""
     trace = SetupTrace()
     # The trial manifest has no OS build. Use the mounted SystemCryptex.
     messages = _messages(window, h)
@@ -292,6 +385,27 @@ def diagnose_setup_trace(window, h, tag):
         slide, image = int(match[2], 16), int(match[3], 16)
         if not image:
             continue
+        if wait := _login_wait(slot, match, slide, image):
+            phase, pid = wait
+            if phase == "account":
+                trace.account_samples += 1
+                if trace.account_first_s is None:
+                    trace.account_first_s = seconds
+                trace.account_last_s = seconds
+            else:
+                trace.switch_samples += 1
+                if trace.switch_first_s is None:
+                    trace.switch_first_s = seconds
+                trace.switch_last_s = seconds
+            service = _U_STACK.search(slot)
+            if (service and service[1] == pid and int(service[3], 16) and pid != ui.get("chooser")
+                    and re.findall(r"^STKU p(\d+) cache\+", slot, re.M) == [pid]):
+                trace.login_service_samples += 1
+                if phase == "switch" and _switch_chain(slot, ui, service):
+                    trace.switch_chain_samples += 1
+                    if trace.switch_chain_first_s is None:
+                        trace.switch_chain_first_s = seconds
+                    trace.switch_chain_last_s = seconds
         frames = tuple(int(address, 16) for row in match.groups()[3:] for address in row.split())
         expected = (slide + 0x18A69BA0C, image + 0xC484, image + 0xB6E0)
         trace.valid_samples += 1
@@ -343,6 +457,65 @@ def has_visible_content(pixels, desktop=False):
     return different * (100 if desktop else 1000) >= count
 
 
+def _session_pids(ui):
+    # BootLog emits zero for an absent process and only tracks PIDs above 1.
+    pids = tuple(ui.get(key, "") for key in _SESSION_PROCESSES)
+    if any(pid == "1" or not re.fullmatch(r"0|[1-9][0-9]*", pid) for pid in pids):
+        raise ValueError("桌面会话 PID 记录缺失或无效")
+    return pids
+
+
+def _check_desktop(readings, frame, alert):
+    now, ui, gop = readings[-1]
+    if (any(int(ui.get(key, "0")) < 2 for key in ("ws", "login", "finder", "dock"))
+            or ui.get("setup") != "0" or ui.get("chooser") != "0"):
+        raise ValueError("桌面进程未全部运行或仍在初始设置" + alert)
+
+    shot = gop["shot"]
+    published = next(i for i, (_, _, state) in enumerate(readings) if state.get("shot") == shot)
+    if published == 0 or len(readings) - published < 6 or now - readings[published][0] < 10:
+        raise ValueError("缺少抓帧前的观测或抓帧后十秒的稳定桌面会话")
+
+    # Walk back through the entire current session. A missing PID cannot
+    # establish a transition, nor can the start of a truncated ring.
+    session = _session_pids(ui)
+    for boundary in range(len(readings) - 2, -1, -1):
+        if _session_pids(readings[boundary][1]) != session:
+            break
+    else:
+        raise ValueError("缺少可确认的桌面会话切换前观测")
+    if boundary >= published - 1:
+        raise ValueError("抓帧前后桌面会话发生切换或观测时间异常")
+
+    # The GOP counter is cumulative for this boot. BootLog samples it before
+    # exporting and reports the result on the next tick, possibly after more copies.
+    previous_copy = 0
+    previous_time = -1
+    for index, (timestamp, item, state) in enumerate(readings):
+        if index < boundary and not state:
+            continue  # No GOP row before the driver starts.
+        count = state.get("copy", "")
+        if not re.fullmatch(r"[0-9]{1,10}", count):
+            raise ValueError("缺少有效的 GOP copy 计数")
+        copies = int(count)
+        if not previous_copy <= copies <= 0xffffffff:
+            raise ValueError("GOP copy 计数回退或越界")
+        if index == boundary and frame <= copies:
+            raise ValueError("GOP 导出仍是桌面会话切换前的旧帧")
+        if index == published and not previous_copy <= frame <= copies:
+            raise ValueError("GOP 抓帧号超出导出前后两次 copy 计数范围")
+        previous_copy = copies
+        if index < boundary:
+            continue
+        # At the boundary the GOP can still name the last client after it exited.
+        if timestamp <= previous_time or (index > boundary and state.get("ws") != item["ws"]):
+            raise ValueError("抓帧前后桌面会话发生切换或观测时间异常")
+        previous_time = timestamp
+        expected_shot = shot if index >= published else "0/0/00000000"
+        if state.get("shot") != expected_shot:
+            raise ValueError("桌面抓帧前后 GOP 导出标识缺失或不一致")
+
+
 def graphics(directory: Path, window, h, trial, desktop):
     tag = trial["tag"]
     if not trial.get("display") or trial.get("profile") != "m3b-resume":
@@ -361,8 +534,8 @@ def graphics(directory: Path, window, h, trial, desktop):
         print(report)
     if not gop or gop["stage"] != "10" or int(gop["reg"]) < 1:
         raise ValueError("GOP 显示服务尚未完成注册")
-    status, frame, checksum = gop["shot"].split("/")
-    if status != "1" or int(frame) != h.get("export_generation") or not 0 < int(frame) <= int(gop["copy"]):
+    status, frame, checksum = gop.get("shot", "").split("/")
+    if status != "1" or int(frame) != h.get("export_generation") or not 0 < int(frame) <= int(gop.get("copy", "0")):
         raise ValueError("缺少本次已完成的 GOP 帧导出")
     check_export(h, 31246080)
     pixels = read_frame((directory / "display.bin").read_bytes(), tag, int(checksum, 16))
@@ -390,26 +563,28 @@ def graphics(directory: Path, window, h, trial, desktop):
               f"首次={trace.network_first_s}s 末次={trace.network_last_s}s "
               f"同一快照对端 PID 匹配的服务栈={trace.network_service_samples} "
               f"其中工作线程同步等待 getUCRTDEPEnrollmentState={trace.activation_query_samples}")
+    if trace.login_samples:
+        print(f"[M4 Setup] 工作线程同步等待 mbsystemadministration 的快照={trace.login_samples} "
+              f"首次={trace.login_first_s}s 末次={trace.login_last_s}s "
+              f"同槽 STKU 主线程 PID 匹配={trace.login_service_samples}")
+        if trace.account_samples:
+            print(f"[M4 Setup] 建账等待={trace.account_samples} "
+                  f"首次={trace.account_first_s}s 末次={trace.account_last_s}s")
+        if trace.switch_samples:
+            print(f"[M4 Setup] 会话切换等待={trace.switch_samples} "
+                  f"首次={trace.switch_first_s}s 末次={trace.switch_last_s}s")
+            interval = ""
+            if trace.switch_chain_samples:
+                interval = f" 首次={trace.switch_chain_first_s}s 末次={trace.switch_chain_last_s}s"
+            print(f"[M4 Setup] 快速用户切换三方同槽等待={trace.switch_chain_samples}{interval} "
+                  "（设置助理、mbsystemadministration sleep、loginwindow AuthorizationCopyRights）")
     if not has_visible_content(pixels, desktop):
         raise ValueError("GOP 画面接近纯色，缺少可见界面内容" + alert)
-    if not ui or int(ui["ws"]) < 2 or ui["ws"] != gop["ws"] or int(gop["open"].split("/")[0]) < 1:
+    if int(ui.get("ws", "0")) < 2 or ui["ws"] != gop.get("ws") or int(gop["open"].split("/")[0]) < 1:
         raise ValueError("缺少当前 WindowServer 打开显示服务的证据")
     if (int(gop["surface"]) < 1 or not sum(map(int, gop["cpu"].split("/")))
             or int(gop["retire"]) < 1 or int(gop["fail"])):
         raise ValueError("缺少有效 IOSurface CPU 复制与完成回调，或存在传输错误")
     if desktop:
-        keys = ("ws", "login", "finder", "dock")
-        if any(int(ui[key]) < 2 for key in keys) or ui["setup"] != "0" or ui.get("chooser") != "0":
-            raise ValueError("桌面进程未全部运行或仍在初始设置" + alert)
-        # BootLog samples the UI just before the export and publishes the
-        # completed frame number in the following sample. Check both sides.
-        published = next(i for i, (_, _, state) in enumerate(readings) if state.get("shot") == gop["shot"])
-        if published == 0 or len(readings) - published < 6 or now - readings[published][0] < 10:
-            raise ValueError("缺少抓帧前的观测或抓帧后十秒的稳定桌面会话")
-        previous_time = -1
-        for timestamp, item, state in readings[published - 1:]:
-            if (any(item.get(key) != ui[key] for key in keys) or item.get("setup") != "0" or item.get("chooser") != "0"
-                    or state.get("ws") != ui["ws"] or timestamp <= previous_time):
-                raise ValueError("抓帧前后桌面会话发生切换或观测时间异常")
-            previous_time = timestamp
+        _check_desktop(readings, int(frame), alert)
         print("[M4] 桌面进程持续运行，需查看同轮 GOP 画面确认桌面内容")

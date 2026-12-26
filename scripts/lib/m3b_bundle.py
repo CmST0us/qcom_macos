@@ -87,7 +87,7 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
     # The 447-slot log uses a four-second middle interval on extended RAM
     # trials. Older kernels retain the original all-two-second limit.
     maximum = 840 if large and uart else 600
-    if large and uart and trace == "network" and b"[Q8B] extended RAM trace period=" in kernel:
+    if large and uart and trace in ("network", "login") and b"[Q8B] extended RAM trace period=" in kernel:
         maximum = 1440
     if not 15 <= seconds <= maximum:
         raise SystemExit(f"Observation window must be in 15..{maximum} seconds for this profile")
@@ -104,9 +104,21 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
             base += " " + " ".join(LARGE_TRIAL_ARGS)
     if trace and (not uart or session != "setup" or b"process worker stacks=" not in kernel):
         raise SystemExit("UI tracing requires the diagnostic kernel, M4_UART=1 and M4_SESSION=setup")
-    if trace in ("network", "activation"):
+    service_traces = {
+        "network": "boot-ui-focus3=mdmclient",
+        "activation": "exc-name=mobileactivationd",
+        "login": "q8b-login-trace=1",
+    }
+    # EFI would append a clock even if the manifest selected an untimed trial.
+    staged_words = base.split()
+    staged_keys = {word.partition("=")[0] for word in staged_words}
+    if "q8b-login-trace" in staged_keys or service_traces["activation"] in staged_words:
+        raise SystemExit("Restage M3b without login or activation trace arguments")
+    if trace == "login" and staged_keys & {"exc-name", "boot-ui-focus3"}:
+        raise SystemExit("Restage M3b without conflicting login trace arguments")
+    if trace in service_traces:
         # One diagnostic fits in the space recovered from the built-in stack default.
-        option = "boot-ui-focus3=mdmclient" if trace == "network" else "exc-name=mobileactivationd"
+        option = service_traces[trace]
         if option.partition("=")[0].encode() not in kernel or b" kernel_stack_pages=2\0" not in kernel:
             raise SystemExit("Rebuild the Q8B kernel with the macOS trace and stack defaults")
         if trace == "activation":
@@ -166,7 +178,7 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
             raise SystemExit("Invalid Q8B mount runtime")
         if delta_base and (len(addon) > 64 * 1024**2 or b"GPUBundles/XnuCpuMetal.bundle/" not in addon):
             raise SystemExit("Missing or oversized Metal addon")
-        validate_sidecars(addon, trust, activation=trace == "activation")
+        validate_sidecars(addon, trust, activation=trace == "activation", login=trace == "login")
         extra = trust + addon + struct.pack("<2I", len(trust), len(addon))
     data = b"".join(parts) + extra + struct.pack("<4I", *map(len, parts))
     if len(data) > 256 * 1024**2:
@@ -212,6 +224,9 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
             info["activation_reports"] = True
             info["bootlog_summary"] = True
             info["bootlog_timing"] = True
+        if trace == "login":
+            info["login_trace"] = True
+            info["account_check"] = True
         if delta_base:
             info["delta_format"] = magic.decode()
             info["delta_blocks"] = len(offsets)
@@ -233,8 +248,8 @@ if __name__ == "__main__":
     parser.add_argument("--delta-base", type=Path, help="Read-only copy of the on-board ESP kernel for QFD3")
     parser.add_argument("--session", choices=("persistent", "setup"), default="persistent")
     parser.add_argument("--uart", action="store_true", help="Use the debug UART for live GOP previews and HID")
-    parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation"),
-                        help="Sample setup stacks, optionally tracing mdmclient waits or mobileactivationd exceptions")
+    parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation", "login"),
+                        help="Trace setup, registration, activation or first-user login")
     options = parser.parse_args()
     pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
          options.uart, options.trace)

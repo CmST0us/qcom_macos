@@ -15,7 +15,7 @@ import tempfile
 TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from m4_activation import IMAGE_UUID  # noqa: E402
-from m4_standalone import BOOTLOG_JOB, BOOTLOG_PROGRAM  # noqa: E402
+from m4_standalone import ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM  # noqa: E402
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
 BASE = TOP / "build/m3b/runtime"
@@ -179,19 +179,21 @@ def host_test(work, dest):
     print("[Q8B MPS] all frame pairs match", hashes.pop())
 
 
-def bootlog_service(work, jobs):
+def diagnostic_service(work, label, program, source, flags, *, user=None):
     tools = work / "helpers"
-    tools.mkdir()
-    probe = tools / Path(BOOTLOG_PROGRAM).name
+    jobs = work / "jobs"
+    tools.mkdir(parents=True)
+    jobs.mkdir()
+    probe = tools / Path(program).name
     run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
-        "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-framework", "Foundation",
-        "-I", TOP / "board/package", f'-DQ8B_ACTIVATION_UUID="{IMAGE_UUID}"',
-        BOARD / "q8b_bootlog.m", "-o", probe)
-    sign(probe, "--identifier", BOOTLOG_JOB)
-    job = dict(Label=BOOTLOG_JOB, ProgramArguments=["/" + BOOTLOG_PROGRAM], RunAtLoad=True,
+        "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", *flags, BOARD / source, "-o", probe)
+    sign(probe, "--identifier", label)
+    job = dict(Label=label, ProgramArguments=["/" + program], RunAtLoad=True,
                ProcessType="Background", LaunchOnlyOnce=True)
-    (jobs / f"{BOOTLOG_JOB}.plist").write_bytes(plistlib.dumps(job))
-    return cdhash(probe)
+    if user:
+        job["UserName"] = user
+    (jobs / f"{label}.plist").write_bytes(plistlib.dumps(job))
+    return cdhash(probe), ["Library/LaunchDaemons", jobs, str(Path(program).parent), tools]
 
 
 def write_runtime(work, out, hashes, directories):
@@ -255,12 +257,19 @@ def package(work, host):
     (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
     directories = ["GPUBundles", dest.parent, "Library/LaunchDaemons", jobs]
     write_runtime(work, OUT, hashes, directories)
-    # Only RAM activation trials stage the extra job and its corresponding hash.
+    # Each diagnostic runs one job from its own staging directory. Never add
+    # these programs to the resident bundle or another diagnostic's hash list.
+    account_flags = ["-framework", "CoreFoundation", "-framework", "OpenDirectory"]
+    probe, files = diagnostic_service(work / "login", ACCOUNT_JOB, ACCOUNT_PROGRAM,
+                                      "q8b_account_check.c", account_flags, user="nobody")
+    write_runtime(work, OUT / "login", [*hashes, probe], [*directories, *files])
     job["EnvironmentVariables"] = {"Q8B_TRIAL_CACHE": "1"}
     (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
-    probe = bootlog_service(work, jobs)
-    directories.extend([str(Path(BOOTLOG_PROGRAM).parent), work / "helpers"])
-    write_runtime(work, OUT / "activation", [*hashes, probe], directories)
+    flags = ["-fobjc-arc", "-framework", "Foundation", "-I", TOP / "board/package",
+             f'-DQ8B_ACTIVATION_UUID="{IMAGE_UUID}"']
+    probe, files = diagnostic_service(work / "activation", BOOTLOG_JOB, BOOTLOG_PROGRAM,
+                                      "q8b_bootlog.m", flags)
+    write_runtime(work, OUT / "activation", [*hashes, probe], [*directories, *files])
 
 
 if __name__ == "__main__":

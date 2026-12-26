@@ -38,7 +38,7 @@ Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` �
 
 ## M4 真机图形启动
 
-Q8B 已用板载 CPU 运行 Metal 合成器，完成 IOSurface 到 1920×1080 GOP 的半浮点转换和回读。串口 RAM 试验使用 `make m4-console M4_NET=1` 为 en0 提供 IPv4，真机已通过辅助功能、数据与隐私说明，进入创建本地 Mac 账户页。离线对照在进入网络页前等待 `mdmclient`。原版激活服务仍有 OIC 校验失败记录。用 `make m4-display-verify` 验收显示，用 `make m4-verify` 核对包含 Finder 与 Dock 的桌面会话。详见 [M4 构建、取证和诊断](./docs/m4.md)与[逐轮实测结果](./docs/milestones.md)。
+Q8B 已用板载 CPU 运行 Metal 合成器，完成 IOSurface 到 1920×1080 GOP 的半浮点转换和回读。串口 RAM 试验使用 `make m4-console M4_NET=1` 为 en0 提供 IPv4。原生设置助理提交本地账户后，快速用户切换等待约 5 分钟，选择 Log In 后重新建立图形会话并进入 macOS 软件许可页。`M4_TRACE=login` 可同时观察设置助理、账户服务、登录窗口和 WindowServer。原版激活服务仍有 OIC 校验失败记录。用 `make m4-display-verify` 验收显示，用 `make m4-verify` 核对 Finder 和 Dock 的持续运行情况。详见 [M4 构建、取证和诊断](./docs/m4.md)与[逐轮实测结果](./docs/milestones.md)。
 
 ## Q8B USB Fastboot
 

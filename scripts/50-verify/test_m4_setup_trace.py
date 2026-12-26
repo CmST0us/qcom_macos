@@ -1,4 +1,4 @@
-"""Offline Setup Assistant stack checks. Keep captured windows and PNGs read-only."""
+"""Offline desktop frame and Setup Assistant checks. Keep captures read-only."""
 from contextlib import redirect_stdout
 from io import StringIO
 import json
@@ -29,15 +29,107 @@ def stack(first=22, slide=0x11354000, image=0x10474C000):
 
 
 def capture(*stacks, messages=MOUNT):
+    return capture_slots(*(f"[q8b-ui] ws=106 login=107 setup=705\n[stacks]\n{text}" for text in stacks),
+                         messages=messages)
+
+
+def capture_slots(*rows, messages=MOUNT):
     header = dict(msg_first=1, msg_bytes=len(messages), slot_first=2,
-                  slot_blocks=1, slot_count=len(stacks), slots_written=len(stacks))
+                  slot_blocks=1, slot_count=len(rows), slots_written=len(rows))
     window = bytearray(2 * graphics.BLOCK)
     window[graphics.BLOCK:graphics.BLOCK + len(messages)] = messages
-    for index, text in enumerate(stacks):
-        slot = (f"#slot {index} t={index * 2}s tag={TAG}\n"
-                f"[q8b-ui] ws=106 login=107 setup=705\n[stacks]\n{text}\n")
+    for index, text in enumerate(rows):
+        slot = f"#slot {index} t={index * 2}s tag={TAG}\n{text}\n"
         window.extend(slot.encode().ljust(graphics.BLOCK, b"\0"))
     return window, header, TAG
+
+
+class DesktopFrameTests(unittest.TestCase):
+    desktop = "ws=106 login=109 setup=0 finder=1801 dock=1802 chooser=0"
+    setup = "ws=106 login=109 setup=699 finder=0 dock=0 chooser=0"
+    shot = "1/1266/568a1b80"
+
+    def slot(self, copies, ui=desktop, shot="0/0/00000000"):
+        return (f"[q8b-ui] {ui}\n[q8b-gop] stage=10 reg=1 ws=106 open=1/1 copy={copies} "
+                f"surface=1 cpu=0/1 retire=1 fail=0 shot={shot}")
+
+    def published(self, copies=1266):
+        return [self.slot(copies, shot=self.shot)] * 6
+
+    def verify(self, rows, *, desktop=True):
+        window, header, tag = capture_slots(*rows)
+        header.update(first_lba=31246080 - graphics.LOG_BLOCKS, window_blocks=graphics.LOG_BLOCKS,
+                      export_below=graphics.EXPORT_BLOCKS, export_blocks=graphics.EXPORT_BLOCKS,
+                      export_first=0, export_bytes=graphics.FRAME_BYTES, export_generation=1266)
+        trial = dict(tag=tag, display=True, profile="m3b-resume")
+        with patch.object(Path, "read_bytes", return_value=b""), patch.object(graphics, "read_frame"), \
+                patch.object(graphics, "write_png"), patch.object(graphics, "has_visible_content", return_value=True), \
+                redirect_stdout(StringIO()):
+            graphics.graphics(Path("."), window, header, trial, desktop)
+
+    def test_setup_frame_reused_after_process_switch(self):
+        # Round 27: the account form had already reached copy 1266 before
+        # the simulated switch. A later redraw must not rescue its export.
+        rows = [self.slot(1266, self.setup), self.slot(1266), *self.published(), self.slot(1267, shot=self.shot)]
+        self.verify(rows, desktop=False)
+        with self.assertRaisesRegex(ValueError, "旧帧"):
+            self.verify(rows)
+
+    def test_static_desktop_or_copy_during_export(self):
+        self.verify([self.slot(1265, self.setup), self.slot(1266), self.slot(1266), *self.published()])
+        self.verify([self.slot(1264, self.setup), self.slot(1265), *self.published(1267)])
+
+    def test_boot_before_gop_registration_and_desktop_restart(self):
+        previous = self.desktop.replace("login=109", "login=107")
+        self.verify(["[initproc] pid=1 name=launchd", self.slot(1265, previous),
+                     self.slot(1266), *self.published()])
+
+    def test_gop_can_retain_previous_windowserver_only_at_session_boundary(self):
+        # The GOP reports the last successful open even after that process exits.
+        boundary = self.slot(1265, "ws=0 login=0 setup=0 finder=0 dock=0 chooser=0")
+        boundary = boundary.replace("ws=106 open=", "ws=105 open=")
+        current = self.slot(1266)
+        self.verify([boundary, current, *self.published()])
+        with self.assertRaisesRegex(ValueError, "旧帧"):
+            self.verify([boundary.replace("copy=1265", "copy=1266"), current, *self.published()])
+        with self.assertRaisesRegex(ValueError, "会话发生切换"):
+            self.verify([boundary, current.replace("ws=106 open=", "ws=105 open="), *self.published()])
+
+    def test_last_session_change_sets_the_frame_floor(self):
+        for previous in (self.desktop.replace("chooser=0", "chooser=301"),
+                         self.desktop.replace("finder=1801", "finder=1550"),
+                         self.desktop.replace("dock=1802", "dock=0")):
+            with self.subTest(previous=previous), self.assertRaisesRegex(ValueError, "旧帧"):
+                self.verify([self.slot(1264, self.setup), self.slot(1265), self.slot(1266, previous),
+                             self.slot(1266), *self.published()])
+
+    def test_missing_session_or_copy_evidence(self):
+        boundary = self.slot(1265, self.setup)
+        for prefix in ([], [boundary.replace("setup=699", "")], [boundary.replace("copy=1265", "")],
+                       [boundary.replace("copy=1265", "copy=-1")], [self.slot(1265).replace("setup=0", "setup=00")],
+                       [boundary, self.slot(1265).replace("dock=1802", "")]):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                self.verify([*prefix, self.slot(1266), *self.published()])
+
+    def test_copy_bounds_and_regressions(self):
+        rows = [self.slot(1263, self.setup), self.slot(1264), self.slot(1265), *self.published(1268)]
+        for index, count in ((1, 1262), (2, 1267), (3, 1265), (4, 1267), (5, "bad")):
+            bad = rows.copy()
+            bad[index] = self.slot(count, shot=self.shot) if index >= 3 else self.slot(count)
+            with self.subTest(index=index, count=count), self.assertRaises(ValueError):
+                self.verify(bad)
+        with self.assertRaisesRegex(ValueError, "回退"):
+            self.verify([self.slot(1266, self.setup), *rows])
+
+    def test_published_frame_and_session_must_remain_stable(self):
+        rows = [self.slot(1265, self.setup), self.slot(1266), *self.published()]
+        for changed in ("1266/568a1b80", "finder=1801", "ws=106", "copy=1266"):
+            bad = rows.copy()
+            bad[4] = bad[4].replace(changed, "")
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                self.verify(bad)
+        with self.assertRaisesRegex(ValueError, "十秒"):
+            self.verify(rows[:-1])
 
 
 class SetupTraceTests(unittest.TestCase):
