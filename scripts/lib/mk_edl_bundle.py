@@ -6,9 +6,14 @@ import json
 import os
 import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 import uuid
 import zlib
 from pathlib import Path
+
+import m4_standalone
 
 EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 LINUX_DATA_GUID = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
@@ -318,12 +323,22 @@ def main() -> int:
         raise SystemExit("userdata-root.img exceeds safe userdata capacity (must keep guard + export + BootLog)")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    m3b = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
-    if args.usb_fastboot or m3b:
+    persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    m4 = cfg["Q8B_BOOT_PROFILE"] == "m4-init"
+    if m4 and (not persistent or cfg["Q8B_BOOT_MODE"] != "auto" or sector != 4096):
+        raise SystemExit("M4 requires auto boot, persistent Data and 4096-byte UFS sectors")
+    if args.usb_fastboot or persistent:
         meta = json.loads(args.esp_image.with_suffix(".json").read_text())
         if meta.get("usb_fastboot") != args.usb_fastboot or meta.get("sha256") != sha256_cached(args.esp_image):
             raise SystemExit("Rebuild the matching ESP before bundling")
-    if m3b:
+    if persistent:
+        if m4 != ("m4" in meta):
+            raise SystemExit("Rebuild the ESP for the selected M3b or M4 profile")
+        if m4:
+            if (meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
+                    or meta.get("fat_bps") != 512 or not meta.get("has_data_ramdisk")):
+                raise SystemExit("M4 requires a standalone 512-byte FAT ESP with Data")
+            m4_standalone.validate_boot_args(meta["m4"]["boot_args"])
         data = meta.get("m3b", {})
         if data.get("data_pages") != 2621440 or data.get("log_reserve_mib") != 1024:
             raise SystemExit("Rebuild the M3b ESP with the fixed Data layout")
@@ -343,13 +358,19 @@ def main() -> int:
     shutil.copyfile(lz4_license, args.out_dir / "LICENSE.lz4")
 
     ud_dst = args.out_dir / "userdata-root.img"
-    if ud_dst.is_symlink() or ud_dst.exists():
-        ud_dst.unlink()
-    if args.copy_userdata:
-        shutil.copyfile(args.userdata_image, ud_dst)
-    else:
-        rel_src = os.path.relpath(args.userdata_image.resolve(), args.out_dir.resolve())
-        ud_dst.symlink_to(rel_src)
+    with tempfile.TemporaryDirectory(dir=args.out_dir) as work:
+        candidate = Path(work) / ud_dst.name
+        if args.copy_userdata:
+            if sys.platform == "darwin":
+                # On APFS a copy-on-write clone is a standalone file even
+                # when there is less than one system image of free space.
+                subprocess.run(["cp", "-c", args.userdata_image.resolve(), candidate], check=True)
+            else:
+                shutil.copyfile(args.userdata_image, candidate)
+        else:
+            rel_src = os.path.relpath(args.userdata_image.resolve(), args.out_dir.resolve())
+            candidate.symlink_to(rel_src)
+        candidate.replace(ud_dst)
 
     write_rawprogram_and_patch(args.out_dir, sector, total_sectors, efi_first, esp_sectors,
                                ud_first, ud_img_sectors, bootlog_blocks, earlylog_lba)
@@ -384,8 +405,10 @@ def main() -> int:
         "userdata_linked": not args.copy_userdata,
         "sha256": hashes,
     }
-    if m3b:
+    if persistent:
         info["m3b"] = dict(data, store_first_lba=first)
+    if m4:
+        info["m4"] = meta["m4"]
     (args.out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     print(f"[edl-bundle] PASS: {args.out_dir} (lun=0, sector=4096, efi={efi_first}..{efi_last}, userdata={ud_first}..{ud_last})")
     return 0

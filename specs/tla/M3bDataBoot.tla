@@ -25,8 +25,13 @@ Installed(l) == [files |-> Bundle(Resident), policy |-> "ESP", initEmpty |-> (l 
                  auto |-> (l = "StandaloneEDL"),
                  order |-> IF l = "DualBootDev" THEN "Ubuntu" ELSE "AutoBoot"]
 EmptyLoad == [packed |-> 0, deleted |-> FALSE, absent |-> FALSE,
-              inputs |-> Bundle(0), reset |-> 0]
-BadPack == {"QFB2", "LZ4", "Length", "CRC", "Footer"} \cup Parts
+              delta |-> FALSE, base |-> "None", inputs |-> Bundle(0), reset |-> 0]
+BadMap == {"MapCount", "MapOffset", "MapTail"}
+BadEnvelope == {"QFB2", "LZ4", "Length", "Footer"} \cup BadMap \cup (Parts \ {"MachO"})
+BadRestored == {"CRC", "MachO"}
+BadPack == BadEnvelope \cup BadRestored
+BaseIO == {"BaseMissing", "BaseSize", "BaseRead", "BaseSeek"}
+BaseFaults == BaseIO \cup {"WrongBase"}
 DualFaults == BadPack \cup {"Backup", "NoSpace", "ArmInterrupted", "Read", "Delete", "StillPresent", "Reopen"}
 BadLayout == {"WrongLUN", "BadGPT", "RootOverlap", "MovedReserve"}
 BadHeader == {"Foreign", "BadCRC", "WrongPages"}
@@ -43,7 +48,7 @@ Cases(l) ==
   BadLayout \cup BadHeader \cup BeforeWrite \cup ResumeFaults \cup NoHandshake
   \cup {"OK", "BitmapWrite", "BitmapSync", "TornHeader", "HeaderSync",
         "AfterCommit", "Mount", "Exec", "NoService", "MountPhase", "Pid1Exit"}
-  \cup (IF l = "DualBootDev" THEN DualFaults ELSE {})
+  \cup (IF l = "DualBootDev" THEN DualFaults \cup BaseFaults ELSE {})
 
 \* Cycle 1 provisions, cycle 2 uses a fresh request or AUTO_BOOT, cycle 3
 \* represents all further ordinary standalone boots. One fault per scenario.
@@ -54,8 +59,9 @@ loader == <<bootNext, file, load, attempts>>
 disk == <<header, bitmap, clears>>
 vars == <<fixed, cycle, phase, loader, ticket, disk, evidence>>
 Dual == layout = "DualBootDev"
-Issue == CASE cycle = 1 /\ fault \notin ResumeFaults -> fault
-           [] cycle = 2 /\ fault \in ResumeFaults -> fault
+ResumeIssue == ResumeFaults \cup BaseFaults
+Issue == CASE cycle = 1 /\ fault \notin ResumeIssue -> fault
+           [] cycle = 2 /\ fault \in ResumeIssue -> fault
            [] Dual /\ cycle = 2 /\ fault = "Interrupted" -> "Replay"
            [] OTHER -> "OK"
 InitEmpty == Issue # "BlankResume" /\ (esp.initEmpty \/ cycle = 1)
@@ -105,8 +111,8 @@ Prepare ==
      \/ /\ phase = "Arm" /\ phase' = "Select"
         /\ bootNext' = (Issue # "ArmInterrupted") /\ UNCHANGED <<ticket, file>>
 
-\* One compressed QFB2 in BOOT_XNU.FLAG. Even a failed read goes through
-\* deletion. A warning can leave either result on disk.
+\* QFB2 and both delta formats are consumed before unpacking. QFD3 adds a
+\* bounded block table. Reject invalid maps before touching the baseline.
 Firmware ==
   /\ UNCHANGED <<disk, ticket, attempts>>
   /\ \/ /\ phase = "Select" /\ bootNext' = FALSE /\ UNCHANGED file
@@ -115,7 +121,9 @@ Firmware ==
                        [] OTHER -> esp.order
         /\ load' = IF esp.auto THEN [EmptyLoad EXCEPT !.inputs = esp.files] ELSE load
      \/ /\ phase = "Read" /\ phase' = "Delete"
-        /\ load' = [load EXCEPT !.packed = IF Issue = "Read" THEN 0 ELSE file]
+        /\ \E delta \in (IF Issue \in (BaseFaults \cup BadMap) THEN {TRUE} ELSE BOOLEAN) :
+             load' = [load EXCEPT !.packed = IF Issue = "Read" THEN 0 ELSE file,
+                                  !.delta = delta]
         /\ UNCHANGED <<bootNext, file>>
      \/ /\ phase = "Delete" /\ phase' = "Reopen"
         /\ file' \in CASE Issue = "Delete" -> {0, file}
@@ -129,9 +137,19 @@ Firmware ==
                     THEN "Unpack" ELSE "Reset"
         /\ UNCHANGED <<bootNext, file>>
      \/ /\ phase = "Unpack"
-        /\ phase' = IF Issue \in BadPack THEN "Reset" ELSE "Authorize"
-        /\ load' = IF Issue \in BadPack THEN load
-                   ELSE [load EXCEPT !.inputs = Bundle(load.packed)]
+        /\ phase' = CASE Issue \in BadEnvelope -> "Reset"
+                       [] load.delta -> "Restore"
+                       [] OTHER -> "Verify"
+        /\ UNCHANGED <<load, bootNext, file>>
+     \/ /\ phase = "Restore"
+        /\ phase' = IF Issue \in BaseIO THEN "Reset" ELSE "Verify"
+        /\ load' = IF Issue \in BaseIO THEN load
+                   ELSE [load EXCEPT !.base = IF Issue = "WrongBase" THEN "Wrong" ELSE "Correct"]
+        /\ UNCHANGED <<bootNext, file>>
+     \/ /\ phase = "Verify"
+        /\ phase' = IF Issue \in BadRestored \/ load.base = "Wrong" THEN "Reset" ELSE "Authorize"
+        /\ load' = IF phase' = "Authorize" THEN [load EXCEPT !.inputs = Bundle(load.packed)]
+                   ELSE load
         /\ UNCHANGED <<bootNext, file>>
 
 \* load.reset represents the effective initialization, never a data-reset
@@ -201,7 +219,7 @@ Launch ==
      \/ /\ phase = "Observe" /\ phase' = "Reset" /\ UNCHANGED bitmap
         /\ evidence' = IF Issue \in {"MountPhase", "Pid1Exit"} THEN evidence ELSE Complete
 
-NextTrial == cycle = 1 /\ fault \in ResumeFaults \cup BadHeader \cup {"OK"} \cup
+NextTrial == cycle = 1 /\ fault \in ResumeIssue \cup BadHeader \cup {"OK"} \cup
                                     (IF Dual THEN {"Interrupted"} ELSE {})
 Restart ==
   /\ UNCHANGED <<disk, ticket, file, attempts, bootNext>>
@@ -225,11 +243,12 @@ Spec == Init /\ [][Next]_vars /\ WF_vars((phase # "Ubuntu" \/ NextTrial) /\ Next
 TypeOK ==
   /\ layout \in Layouts /\ fault \in Cases(layout) /\ cycle \in 1..3
   /\ phase \in {"Inspect", "Backup", "Publish", "Arm", "Select", "Read", "Delete", "Reopen",
-                "Unpack", "Authorize", "DarwinBoot", "Open", "Clear", "SyncBitmap",
+                "Unpack", "Restore", "Verify", "Authorize", "DarwinBoot", "Open", "Clear", "SyncBitmap",
                 "WriteHeader", "SyncHeader", "Mount", "Exec", "Handshake", "Spawn",
                 "Observe", "Reset", "Ubuntu", "AutoBoot"}
   /\ bootNext \in BOOLEAN /\ file \in 0..2 /\ attempts \subseteq {1, 2}
   /\ load \in [packed : 0..2, deleted : BOOLEAN, absent : BOOLEAN,
+               delta : BOOLEAN, base : {"None", "Correct", "Wrong"},
                inputs : [Parts -> 0..Resident], reset : 0..2]
   /\ ticket \in {"None", "BackedUp", "Spent"} /\ clears \in 0..2
   /\ header \in BadHeader \cup {"Zero", "HashA", "HashB"}
@@ -253,13 +272,23 @@ OneShot ==
   /\ (bootNext => Dual /\ phase = "Select" /\ file # 0)
   /\ (~Dual => file = 0 /\ attempts = {})
   /\ (fault \in DualFaults => attempts = {})
-  /\ (Dual /\ phase \in {"Unpack", "Authorize", "DarwinBoot"} =>
+  /\ (Dual /\ phase \in {"Unpack", "Restore", "Verify", "Authorize", "DarwinBoot"} =>
         file = 0 /\ load.packed # 0 /\ load.deleted /\ load.absent /\ ~bootNext)
   /\ (phase = "DarwinBoot" =>
         /\ Issue \notin DualFaults
         /\ IF Dual THEN load.inputs = Bundle(cycle) /\ cycle \in attempts
                    ELSE load.inputs = esp.files)
   /\ (load.reset # 0 => load.reset = 1 /\ ticket = "Spent" /\ (~Dual \/ cycle = 1))
+
+DeltaSafety ==
+  /\ (load.delta => Dual)
+  /\ (phase = "Restore" => load.delta /\ Issue \notin BadEnvelope)
+  /\ (load.base # "None" => load.delta /\ load.deleted /\ load.absent /\ file = 0)
+  /\ (load.delta /\ phase \in {"Authorize", "DarwinBoot"} => load.base = "Correct")
+  /\ (Issue \in BaseFaults =>
+        /\ attempts = {1} /\ clears = 1 /\ header = "HashA" /\ bitmap = "Live"
+        /\ load.inputs = Bundle(0) /\ load.reset = 0 /\ evidence = {}
+        /\ (phase = "Ubuntu" => file = 0 /\ ~bootNext))
 
 DataSafety ==
   /\ (cycle = 1 /\ fault \in BeforeWrite \cup BadLayout \cup BadHeader \cup DualFaults => clears = 0)
@@ -280,7 +309,9 @@ WriteOrder ==
       /\ (phase' = "Delete" => phase = "Read")
       /\ (phase' = "Reopen" => phase = "Delete")
       /\ (phase' = "Unpack" => phase = "Reopen")
-      /\ (phase' = "Authorize" => phase = (IF Dual THEN "Unpack" ELSE "Select"))
+      /\ (phase' = "Restore" => phase = "Unpack" /\ load.delta)
+      /\ (phase' = "Verify" => phase = (IF load.delta THEN "Restore" ELSE "Unpack"))
+      /\ (phase' = "Authorize" => phase = (IF Dual THEN "Verify" ELSE "Select"))
       /\ (phase' = "DarwinBoot" => phase = "Authorize" /\ (~Dual \/ load.packed \notin attempts))
       /\ (phase' = "Clear" => phase = "Open" /\ ticket = "Spent")
       /\ (phase' = "WriteHeader" => phase = "SyncBitmap")

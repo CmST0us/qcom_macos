@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
+import shlex
 import struct
 import subprocess
 import sys
@@ -19,6 +21,8 @@ import zlib
 TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 import power  # noqa: E402
+from m4_graphics import (EXPORT_BLOCKS, FRAME_BLOCKS, FRAME_BYTES, LOG_BLOCKS,
+                         check_export, large_trial_args_match)  # noqa: E402
 
 TRIAL = TOP / "build/m3b/trial"
 START = TOP / "build/firmware/Q8BStart.efi"
@@ -27,6 +31,7 @@ INITIAL = BACKUPS / "initial"
 ADB = ["adb", "-s", os.environ.get("Q8B_ADB_SERIAL") or "0123456789ABCDEF"]
 BLOCK = 4096
 USER_FIRST, USER_LIMIT = 23658752, 31246080
+EXPORT_FIRST = USER_LIMIT - LOG_BLOCKS - EXPORT_BLOCKS
 PAGES = 10 * 1024**3 // BLOCK
 BITMAP = (PAGES + BLOCK * 8 - 1) // (BLOCK * 8)
 STORE_BLOCKS = 1 + BITMAP + PAGES
@@ -104,6 +109,30 @@ def store_state(info, data):
     return "m3b-resume"
 
 
+def store_digest():
+    # Complete the entire read on the board. Reject a short read even if
+    # the hashing process itself would have returned success.
+    print("Checking all persistent Data blocks", flush=True)
+    program = """
+import hashlib, sys
+offset, remaining = map(int, sys.argv[1:])
+digest = hashlib.sha256()
+with open('/dev/sda3', 'rb', buffering=0) as device:
+    device.seek(offset)
+    while remaining:
+        data = device.read(min(4 << 20, remaining))
+        if not data:
+            sys.exit('Short Data read')
+        digest.update(data)
+        remaining -= len(data)
+print(digest.hexdigest())
+"""
+    cmd = shlex.join(["python3", "-c", program, str((STORE - USER_FIRST) * BLOCK), str(STORE_BLOCKS * BLOCK)])
+    digest = shell(cmd, 240)
+    require(re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid Data digest")
+    return digest
+
+
 def backup_store(create=False):
     with tempfile.TemporaryDirectory(dir=INITIAL) as tmp:
         image = STORE_IMAGE
@@ -117,7 +146,7 @@ def backup_store(create=False):
         with gzip.open(image, "rb") as stream:
             digest = hashlib.file_digest(stream, "sha256")
             require(stream.tell() == STORE_BLOCKS * BLOCK, "Wrong Data backup length")
-        require(shell(STORE_READ + " | sha256sum", 240).split()[0] == digest.hexdigest(),
+        require(store_digest() == digest.hexdigest(),
                 "Current Data extent differs from its backup")
         if image != STORE_IMAGE:
             os.link(image, STORE_IMAGE)
@@ -144,6 +173,16 @@ def esp_backup():
 def publish(info, esp, header, dry_run):
     flag = TRIAL / "BOOT_XNU.FLAG"
     require(hashlib.sha256(flag.read_bytes()).hexdigest() == info["sha256"], "Trial payload changed")
+    with flag.open("rb") as stream:
+        magic = stream.read(4)
+    if info.get("base_sha256"):
+        require(magic in (b"QFD2", b"QFD3") and magic.decode() == info.get("delta_format", "QFD2"),
+                "Trial delta format mismatch")
+        require(esp_files(esp).get("efi/q8b/kernel.macho") == info["base_sha256"],
+                "The live ESP baseline differs from the Metal package")
+        require(magic + b" restored kernel" in START.read_bytes(), "Rebuild Q8BStart with delta support")
+    else:
+        require(magic == b"QFB2", "Trial format mismatch")
     loader = START.read_bytes()
     require(b"M3B_ONESHOT" in loader and "kernel.macho.gpuaddon".encode("utf-16-le") in loader,
             "Build QFB2-capable Q8BStart.efi first")
@@ -183,23 +222,69 @@ def esp_files(sha, out=None):
         return files
 
 
+def backup_display():
+    for offset in (0, EXPORT_BLOCKS // 2):
+        first = EXPORT_FIRST + offset
+        path = INITIAL / f"export-{first}-{first + FRAME_BLOCKS - 1}.bin"
+        if not path.exists():
+            data = read_blocks(first, FRAME_BLOCKS)
+            with tempfile.NamedTemporaryFile(dir=INITIAL, delete=False) as out:
+                out.write(data)
+            Path(out.name).replace(path)
+            require(path.read_bytes() == data, "Export backup readback failed")
+        require(path.stat().st_size == FRAME_BLOCKS * BLOCK, "Short export backup")
+
+
+def capture_display(out, armed, window):
+    reader = runpy.run_path(str(TOP / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
+    h = reader["header"](window)
+    require(h["magic"] == b"SHLOG001" and h["tag"].split(b"\0", 1)[0].decode() == armed["tag"],
+            "Stale display log")
+    if not h.get("export_bytes"):
+        print("Q8B graphics trial produced no exported frame")
+        return
+    check_export(h, USER_LIMIT)
+    frame = read_blocks(EXPORT_FIRST + h["export_first"], FRAME_BLOCKS)
+    (out / "display.bin").write_bytes(frame[:FRAME_BYTES])
+    print("Captured GOP generation", h["export_generation"], "from", EXPORT_FIRST + h["export_first"])
+
+
+def capture_early(out, early):
+    (out / "early.bin").write_bytes(early)
+    if not early.startswith(b"Q8BLOG01\n") or len(early) != 240 * BLOCK:
+        return
+    match = re.search(rb"\ntotal_bytes=(\d+)\n", early[:BLOCK])
+    if not match or int(match[1]) > len(early) - BLOCK:
+        return
+    end = BLOCK + int(match[1])
+    (out / "early.log").write_bytes(early[BLOCK:end])
+    # Newlines flush the current sector before the next header checkpoint.
+    # Retain a panic from that sector separately. Never attribute later
+    # sectors (possibly from another boot) to the current trial.
+    tail = early[end:end + (-end % BLOCK)].split(b"\0", 1)[0]
+    panic = re.search(rb"(?m)^panic\(cpu [^\r\n]+", tail)
+    if panic:
+        (out / "early-tail.log").write_bytes(tail)
+        print("Early panic after last checkpoint:", panic[0].decode(errors="replace")[:384])
+
+
 def capture(armed, boot, header):
     boot_id = shell("cat /proc/sys/kernel/random/boot_id")
     require(boot_id != armed["boot_id"], "Still in the original Ubuntu boot")
     out = TOP / "out/hardware-captures" / armed["tag"]
     out.mkdir(parents=True, exist_ok=True)
-    early = read_blocks(16, 240)
-    (out / "early.bin").write_bytes(early)
-    if early.startswith(b"Q8BLOG01\n"):
-        match = re.search(rb"\ntotal_bytes=(\d+)\n", early[:BLOCK])
-        if match and int(match[1]) <= len(early) - BLOCK:
-            (out / "early.log").write_bytes(early[BLOCK:BLOCK + int(match[1])])
-    (out / "logwin.bin").write_bytes(read_blocks(USER_LIMIT - 8192, 8192))
+    capture_early(out, read_blocks(16, 240))
+    window = read_blocks(USER_LIMIT - LOG_BLOCKS, LOG_BLOCKS)
+    (out / "logwin.bin").write_bytes(window)
     (out / "store.bin").write_bytes(header)
     sha = esp_backup()
     before = esp_files(armed["esp_before"])
     after = esp_files(sha, out)
     changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+    if armed.get("ram_trial"):
+        armed["store_after"] = store_digest()
+        require(armed["store_after"] == armed["store_before"], "Persistent Data changed during RAM trial")
+        print("Persistent Data identical before and after RAM trial", armed["store_after"])
     armed.update(boot_after=boot, boot_id_after=boot_id, esp_after=sha, changed=changed)
     (out / "trial.json").write_text(json.dumps(armed, indent=2) + "\n")
     print("Changed ESP files:", changed)
@@ -214,6 +299,11 @@ def capture(armed, boot, header):
     if "store_generation" in armed:
         generation, = struct.unpack_from("<I", header, 56)
         require(generation == armed["store_generation"], "Unexpected Data generation after boot")
+    if armed.get("base_sha256"):
+        require(armed.get("delta_format", "QFD2") + " restored kernel " in log,
+                "Missing delta baseline recovery event")
+    if armed.get("display"):
+        capture_display(out, armed, window)
     print(f"Verified Ubuntu recovery, GPT, SHNGROOT, ESP and UEFI request in {out.relative_to(TOP)}")
 
 
@@ -271,10 +361,25 @@ def cold_boot(info, url, sid, port, location):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["backup", "check", "arm", "capture", "run"])
+    parser.add_argument("action", choices=["baseline", "diagnose", "backup", "check", "arm", "capture", "run"])
     action = parser.parse_args().action
     os.umask(0o077)
-    metadata = TRIAL / ("armed.json" if action == "capture" else "trial.json")
+    if action == "baseline":
+        inspect_board()
+        check_fixed()
+        sha = esp_backup()
+        image = BACKUPS / (sha + ".img")
+        dest = TOP / "build/m4/firmware-base.macho"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            actual = Path(tmp) / dest.name
+            subprocess.run(["mcopy", "-i", image, "::/EFI/Q8B/kernel.macho", actual], check=True,
+                           env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+            require(actual.stat().st_size == 142950400, "Unexpected development ESP kernel size")
+            print(f"Delta baseline SHA256 {hashlib.sha256(actual.read_bytes()).hexdigest()}")
+            actual.replace(dest)
+        return
+    metadata = TRIAL / ("armed.json" if action in ("capture", "diagnose") else "trial.json")
     require(metadata.is_file(), f"Missing {metadata.name} for {action}")
     info = json.loads(metadata.read_text())
     require(re.fullmatch(r"m3b-[0-9a-f]{8}", info["tag"]), "Invalid trial tag")
@@ -282,9 +387,22 @@ def main():
     INITIAL.mkdir(parents=True, exist_ok=True)
     check_fixed(action == "backup")
     header = read_blocks(STORE, 1 + BITMAP)
+    if action == "diagnose":
+        from m4_diagnostics import diagnose
+        out = TOP / "out/hardware-captures" / info["tag"]
+        trial = json.loads((out / "trial.json").read_text())
+        require(not trial.get("ram_trial"), "RAM Data was released at reboot, use the captured BootLog")
+        require(trial["tag"] == info["tag"] and trial.get("display")
+                and trial["boot_id_after"] == shell("cat /proc/sys/kernel/random/boot_id"),
+                "Capture the current graphics trial before reading diagnostics")
+        require(store_state(trial, header) == "m3b-resume", "Expected committed APFS Data")
+        diagnose(out, header, trial, ADB, STORE - USER_FIRST, lambda: read_blocks(STORE, 1 + BITMAP))
+        return
     if action == "capture":
         capture(info, boot, header)
         return
+    if info.get("display"):
+        backup_display()
     profile = store_state(info, header)
     print(info["tag"], "device requires", profile, flush=True)
     if action == "backup":
@@ -293,6 +411,20 @@ def main():
         esp_backup()
         return
     require(info["profile"] == profile, f"Repack using {profile}")
+    if info.get("memory_mib", 6144) != 6144:
+        total = int(shell("awk '/^MemTotal:/ {print $2}' /proc/meminfo"))
+        require(info["memory_mib"] == 12256 and total >= 15_000_000
+                and info.get("ram_trial") == "setup" and info.get("display") and info.get("base_sha256")
+                and info.get("ram_policy") == 3 and large_trial_args_match(info["boot_args"].split()),
+                "The large fixed memory span requires the 16 GiB Q8B development target")
+    if info.get("ram_trial"):
+        args = info["boot_args"].split()
+        require(profile == "m3b-resume" and info.get("display") and info.get("base_sha256")
+                and [a for a in args if a.startswith("data-persist=")] == ["data-persist=0"]
+                and [a for a in args if a.startswith("q8b-ram=")] == ["q8b-ram=1"]
+                and [a for a in args if a.startswith("vm_compressor=")] == ["vm_compressor=2"]
+                and not any(a.startswith(("data-reset=", "data-init-empty=")) for a in args),
+                "RAM trial requires the original store with persistence disabled")
     if profile == "m3b-init":
         backup_store()
     sha = esp_backup()
@@ -301,6 +433,8 @@ def main():
                 loader_sha256=hashlib.sha256(START.read_bytes()).hexdigest())
     if action in ("arm", "run"):
         require(not (TOP / "out/hardware-captures" / info["tag"]).exists(), "Repack to obtain a fresh trial tag")
+        if info.get("ram_trial"):
+            info["store_before"] = store_digest()
         if action == "run":
             supply = prepare_power()
         prior = TRIAL / "armed.json"

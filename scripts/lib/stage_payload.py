@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import m4_standalone
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UNIXNU_DIR = REPO_ROOT / "third_party" / "UniXNU"
 BOARD_DIR = REPO_ROOT / "board"
@@ -45,12 +47,15 @@ def parse_adt_node(buf: bytes, off: int = 0):
     return (props, children), off
 
 
-def memory_map_keys(adt_bytes: bytes) -> set[str]:
+def memory_map_keys(adt_bytes: bytes, memory_mib=None) -> set[str]:
     tree, end = parse_adt_node(adt_bytes)
     if end != len(adt_bytes):
         raise RuntimeError(f"ADT trailing bytes: parsed {end}, total {len(adt_bytes)}")
     for props, children in tree[1]:
         if props.get("name", b"").rstrip(b"\0") == b"chosen":
+            if memory_mib and (props.get("darwinboot-memory-size") != struct.pack("<Q", memory_mib << 20)
+                               or props.get("darwinboot-memory-excluded") != bytes(64 * 16)):
+                raise RuntimeError("ADT memory span or EFI exclusion table mismatch")
             for cprops, _ in children:
                 if cprops.get("name", b"").rstrip(b"\0") == b"memory-map":
                     return {k for k in cprops if k != "name"}
@@ -59,7 +64,7 @@ def memory_map_keys(adt_bytes: bytes) -> set[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--profile", required=True, choices=("single", "smp", "m3b-init", "m3b-resume"))
+    ap.add_argument("--profile", required=True, choices=("single", "smp", "m3b-init", "m3b-resume", "m4-init"))
     ap.add_argument("--boot-args", required=True)
     ap.add_argument("--boot-mode", default="oneshot", choices=("auto", "oneshot"))
     ap.add_argument("--kernel", type=Path, default=UNIXNU_WORK / "kernel" / "kernel.macho")
@@ -69,6 +74,7 @@ def main() -> int:
     ap.add_argument("--mount-runtime", type=Path, help="Q8B APFS helper and its matching trust bundle")
     ap.add_argument("--unixnu-out", type=Path, default=UNIXNU_DIR / "out")
     ap.add_argument("--unique-chip-id", default="00000001")
+    ap.add_argument("--memory-mib", choices=(6144, 12256), type=int, help="Fixed Q8B memory span for M4")
     ap.add_argument("--out-dir", type=Path, default=None)
     args = ap.parse_args()
 
@@ -83,9 +89,13 @@ def main() -> int:
     if "native-ufs-coherent=0" not in args.boot_args.split():
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
 
-    if args.profile.startswith("m3b-"):
-        if not args.data_ramdisk or not args.mount_runtime:
-            raise SystemExit("M3b requires a packed Data seed and the Q8B mount runtime")
+    m4 = args.profile == "m4-init"
+    persistent = args.profile.startswith("m3b-") or m4
+    if m4 and args.boot_mode != "auto":
+        raise SystemExit("The standalone M4 profile requires auto boot")
+    if persistent:
+        if not args.data_ramdisk or not args.mount_runtime or args.trust_cache:
+            raise SystemExit("Persistent Data requires a packed seed and the mount runtime's own trust cache")
         with args.data_ramdisk.open("rb") as stream:
             header = stream.read(24)
         if header != struct.pack("<8sIIQ", b"DBRDISK1", 1, 4096, 10 * 1024**3):
@@ -94,12 +104,20 @@ def main() -> int:
         kernel = args.kernel.read_bytes()
         if data_uuid.encode() not in kernel:
             raise SystemExit("M3b kernel was built for a different Data volume")
-        if args.profile == "m3b-init" and b"data-init-empty" not in kernel:
+        if args.profile in ("m3b-init", "m4-init") and b"data-init-empty" not in kernel:
             raise SystemExit("Run make m3b-kernel to build the blank-only Data initializer")
         if any(a.startswith(("data-reset=", "log-reserve=")) for a in args.boot_args.split()):
             raise SystemExit("M3b must preserve existing overlays")
-        args.boot_args += " log-reserve=1024"
+        args.boot_args += " log-reserve=1024 apfs-boot-shim=1"
+        if m4:
+            m4_standalone.validate_kernel(kernel)
+            # Leave the GOP exclusively to the compositor after serial handoff.
+            args.boot_args = args.boot_args.replace("vc-text=1", "vc-text=0")
+            args.boot_args += " " + m4_standalone.GRAPHICS_ARGS
+            m4_standalone.validate_boot_args(args.boot_args)
         del kernel
+    elif args.mount_runtime:
+        raise SystemExit("The APFS runtime requires a persistent Data profile")
 
     # An interrupted staging cannot be mistaken for the last complete payload.
     (out_dir / "manifest.json").unlink(missing_ok=True)
@@ -111,15 +129,14 @@ def main() -> int:
     trust_out = out_dir / "kernel.macho.trustcache"
     runtime = args.mount_runtime
     if runtime:
-        if not args.profile.startswith("m3b-") or args.trust_cache or not args.data_ramdisk:
-            raise SystemExit("The APFS runtime requires an M3b Data seed and its own trust cache")
         args.trust_cache = runtime / trust_out.name
         shutil.copyfile(runtime / "kernel.macho.gpuaddon", out_dir / "kernel.macho.gpuaddon")
-        args.boot_args += " apfs-boot-shim=1"
     if args.trust_cache is not None:
         if not args.trust_cache.is_file():
             raise SystemExit(f"missing trust cache: {args.trust_cache}")
         shutil.copyfile(args.trust_cache, trust_out)
+        if m4:
+            m4_standalone.validate_runtime(out_dir, runtime / "original.trustcache")
     else:
         ipsw_tcs = [
             IPSW_DIR / "141-22106-021.dmg.trustcache",
@@ -152,6 +169,16 @@ def main() -> int:
         local=None,
     )
     ctx = config.Context(ctx_args)
+    if args.memory_mib:
+        # The tested 16 GiB board has a separate bank at 0x800000000.
+        # Use only the lower contiguous window. DarwinBoot constructs the
+        # exclusion list from the final EFI map after allocating the image.
+        adt_config = ctx.board["payload"]["adt"]
+        if (args.profile != "m3b-resume" or args.boot_mode != "oneshot" or
+                "window-auto=0" not in args.boot_args.split() or
+                adt_config.get("owned_memory_excluded_ranges") != 64):
+            raise SystemExit("Memory trials require Q8B one-shot mode and EFI range exclusions")
+        adt_config["owned_memory_size"] = hex(args.memory_mib << 20)
     dtb = devicetree.compile_hardware(ctx)
     adt = devicetree.generate(
         dtb,
@@ -166,7 +193,7 @@ def main() -> int:
     adt_path.write_bytes(adt)
 
     # Verify AdtSidecarConsistency invariant (BootPipelineLifecycle.tla)
-    mm_keys = memory_map_keys(adt)
+    mm_keys = memory_map_keys(adt, args.memory_mib)
     expected_keys = {"TrustCache", "RootPolicies"}
     if runtime:
         expected_keys.add("GpuAddon")
@@ -208,6 +235,8 @@ def main() -> int:
     if runtime:
         manifest["original_trustcache"] = sha256_file(runtime / "original.trustcache")
         manifest["data_volume_uuid"] = data_uuid
+    if args.memory_mib:
+        manifest["memory_mib"] = args.memory_mib
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"[stage] PASS: {out_dir} (memory-map={sorted(mm_keys)})")
     return 0

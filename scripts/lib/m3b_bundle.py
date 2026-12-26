@@ -14,6 +14,8 @@ import sys
 import tempfile
 import zlib
 
+from m4_graphics import LARGE_TRIAL_ARGS
+
 TOP = Path(__file__).resolve().parents[2]
 UNIXNU = TOP / "third_party/UniXNU"
 LZ4 = TOP / "third_party/lz4/lib"
@@ -44,7 +46,7 @@ def compress(data, directory):
     return buffer[:n]
 
 
-def pack(stage, out, seconds):
+def pack(stage, out, seconds, display=False, delta_base=None, session="persistent", uart=False, trace=False):
     meta = json.loads((stage / "manifest.json").read_text())
     if meta["profile"] not in ("m3b-init", "m3b-resume") or "PackedRAMDisk" not in meta["adt_memory_map"]:
         raise SystemExit("Stage an M3b profile with a packed Data seed")
@@ -69,8 +71,71 @@ def pack(stage, out, seconds):
         raise SystemExit("Restage M3b with matching blank-only initialization or resume parameters")
     if "log-reserve=1024" not in base.split():
         raise SystemExit("Restage with the 1024 MiB log reservation")
-    args = (f"{base} data-fua=1 exec-log=1 storage-probe=1 log-sys=1 "
-            f"launchdsuffix=release q8b-isa-log=1 build-tag={tag} autoreset={seconds}").encode("ascii")
+    large = meta.get("memory_mib") == 12256
+    if meta.get("memory_mib", 6144) != 6144 and (not large or session != "setup"):
+        raise SystemExit("The large Q8B memory trial requires M4_SESSION=setup")
+    # Preserve the full two-second slot history (447 slots with a 4 MiB
+    # message ring) while allowing slow first-login graphics to finish.
+    maximum = 840 if large and uart else 600
+    if not 15 <= seconds <= maximum:
+        raise SystemExit(f"Observation window must be in 15..{maximum} seconds for this profile")
+    if session != "persistent":
+        if not delta_base or not display or seconds < 100 or meta["profile"] != "m3b-resume":
+            raise SystemExit("A RAM trial requires a delta bundle, an initialized board and at least 100 seconds")
+        if [arg for arg in base.split() if arg.startswith("data-persist=")] != ["data-persist=2"]:
+            raise SystemExit("Unexpected store policy before RAM trial")
+        if b"writable RAM Data online" not in kernel:
+            raise SystemExit("Rebuild m3b-kernel with writable RAM trial support")
+        # A swap file on a RAM disk consumes wired pages under pressure.
+        base = base.replace("data-persist=2", "data-persist=0 q8b-ram=1 vm_compressor=2")
+        if large:
+            base += " " + " ".join(LARGE_TRIAL_ARGS)
+    if trace and (not uart or session != "setup" or b"process worker stacks=" not in kernel):
+        raise SystemExit("UI tracing requires the diagnostic kernel, M4_UART=1 and M4_SESSION=setup")
+    if trace == "network":
+        # Reuse the loginwindow trace slot for its setup client's XPC peer.
+        # Drop the duplicate stack setting only when the kernel provides it.
+        if b"boot-ui-focus3" not in kernel or b" kernel_stack_pages=2\0" not in kernel:
+            raise SystemExit("Rebuild the Q8B kernel with the macOS trace and stack defaults")
+        base = base.replace(" kernel_stack_pages=2 ", " boot-ui-focus3=mdmclient ")
+        if "boot-ui-focus3=mdmclient" not in base.split():
+            raise SystemExit("Unexpected M4 staging arguments for network tracing")
+    if display:
+        if meta["profile"] != "m3b-resume" or seconds < 45:
+            raise SystemExit("M4 requires a persisted Data volume and at least 45 seconds")
+        if b"[q8b-gop]" not in kernel or b"NativeLegacyDisplay" not in kernel:
+            raise SystemExit("Run make m3b-kernel to build the M4 display driver")
+        # arm_init already routes the kernel to serial. Disable console
+        # mirroring for graphical boots so only the compositor owns the GOP.
+        base = base.replace("vc-text=1", "vc-text=0")
+        base += (" offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4"
+                 " offline-legacy-gop=1 offline-legacy-cpu-present=1 offline-legacy-pm=1"
+                 " offline-legacy-validate=1 offline-legacy-transfer=1 vsync=60"
+                 " dpu-scanout=0 gop-hw-vblank=0 fb-gpu=0 fb-half=2"
+                 f" ethernet=1 log-display=1 q8b-shot={seconds - 18}")
+        base += " boot-ui-trace=1" if trace else " backlight-control=0"
+    if uart and (not delta_base or b"[q8b-uart]" not in kernel):
+        raise SystemExit("The UART console requires a delta bundle with the Q8B UART driver")
+    if delta_base:
+        if not display or b"Q8BSoftwareMetal" not in kernel:
+            raise SystemExit("A graphics delta requires a software Metal display kernel")
+        if b"aks-keybag" not in kernel:
+            raise SystemExit("Rebuild the M4 kernel with AppleKeyStoreState keybag support")
+        base += " gpu-addon=1 q8b-metal=1 ci-mps=0 aks-keybag=1"
+        if not large:
+            base += " log-gpu=1"
+        if uart:
+            base += " q8b-hid=1 q8b-uart=1"
+        else:
+            base += " q8b-hid=3" if session == "setup" else " q8b-hid=2"
+    # Omit optional hardware GPU/ISA traces to fit the loader's 990-byte command line.
+    if not large:
+        base += " q8b-isa-log=1"
+    # FUA applies to direct UFS writes only. RAM trials need the command-line space.
+    if session == "persistent":
+        base += " data-fua=1"
+    args = (f"{base} exec-log=1 storage-probe=1 log-sys=1 "
+            f"launchdsuffix=release build-tag={tag} autoreset={seconds}").encode("ascii")
     parts = (kernel, adt, seed, args)
     if len(args) > 990 or len(adt) > 16 * 1024**2 or any(not part for part in parts):
         raise SystemExit("Invalid M3b payload lengths")
@@ -80,6 +145,8 @@ def pack(stage, out, seconds):
         addon = (stage / "kernel.macho.gpuaddon").read_bytes()
         if not addon.startswith(b"NGPUADD2") or "apfs-boot-shim=1" not in base.split():
             raise SystemExit("Invalid Q8B mount runtime")
+        if delta_base and (len(addon) > 64 * 1024**2 or b"GPUBundles/XnuCpuMetal.bundle/" not in addon):
+            raise SystemExit("Missing or oversized Metal addon")
         extra = trust + addon + struct.pack("<2I", len(trust), len(addon))
     data = b"".join(parts) + extra + struct.pack("<4I", *map(len, parts))
     if len(data) > 256 * 1024**2:
@@ -87,9 +154,25 @@ def pack(stage, out, seconds):
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         work = Path(tmp)
-        packed = compress(data, work)
+        contents = data
+        magic = b"QFB2"
+        table = b""
+        if delta_base:
+            from qfb_delta import apply_offsets, baseline_offsets
+            if delta_base.stat().st_size != 142950400:
+                raise SystemExit("Unexpected baseline kernel size")
+            old = delta_base.read_bytes()
+            magic = b"QFD3"
+            offsets = baseline_offsets(kernel, old)
+            table = struct.pack(f"<I{len(offsets)}I", len(offsets), *offsets)
+            contents = apply_offsets(data, old, len(kernel), offsets)
+            if apply_offsets(contents, old, len(kernel), offsets) != data:
+                raise SystemExit("QFD3 baseline recovery mismatch")
         crc = zlib.crc32(data)
-        header = struct.pack("<4s4I", b"QFB2", len(data), len(packed), crc, request)
+        packed = table + compress(contents, work)
+        if len(packed) > 256 * 1024**2:
+            raise SystemExit("Packed trial exceeds the loader limit")
+        header = struct.pack("<4s4I", magic, len(data), len(packed), crc, request)
         blob = header + packed
         info = dict(tag=tag, profile=meta["profile"], crc32=f"{crc:08x}", bytes=len(blob),
                     sha256=hashlib.sha256(blob).hexdigest(), seed_identity=identity, data_uuid=volume_uuid,
@@ -97,6 +180,17 @@ def pack(stage, out, seconds):
                     trustcache=meta.get("original_trustcache", meta["files"]["kernel.macho.trustcache"]["sha256"]),
                     vroot=meta["files"]["kernel.macho.vroot"]["sha256"],
                     boot_args=args.decode())
+        if display:
+            info["display"] = True
+            info["memory_mib"] = meta.get("memory_mib", 6144)
+        if session != "persistent":
+            info["ram_trial"] = session
+            info["ram_policy"] = 3 if large else 2
+        if delta_base:
+            info["delta_format"] = magic.decode()
+            info["delta_blocks"] = len(offsets)
+            info["base_sha256"] = hashlib.sha256(old).hexdigest()
+            info["addon_sha256"] = hashlib.sha256(addon).hexdigest()
         (work / "BOOT_XNU.FLAG").write_bytes(blob)
         (work / "trial.json").write_text(json.dumps(info, indent=2) + "\n")
         for name in ("BOOT_XNU.FLAG", "trial.json"):
@@ -109,7 +203,12 @@ if __name__ == "__main__":
     parser.add_argument("stage", type=Path)
     parser.add_argument("--out", type=Path, default=TOP / "build/m3b/trial")
     parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--display", action="store_true", help="Enable Q8B GOP graphics and capture one scanout")
+    parser.add_argument("--delta-base", type=Path, help="Read-only copy of the on-board ESP kernel for QFD3")
+    parser.add_argument("--session", choices=("persistent", "setup"), default="persistent")
+    parser.add_argument("--uart", action="store_true", help="Use the debug UART for live GOP previews and HID")
+    parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network"),
+                        help="Sample setup stacks on a RAM trial, optionally including mdmclient")
     options = parser.parse_args()
-    if not 15 <= options.seconds <= 600:
-        parser.error("--seconds must be in 15..600")
-    pack(options.stage, options.out, options.seconds)
+    pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
+         options.uart, options.trace)

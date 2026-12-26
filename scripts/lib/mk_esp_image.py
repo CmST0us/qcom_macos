@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import m4_standalone
+
 
 def parse_kv_config(path: Path) -> dict[str, str]:
     cfg: dict[str, str] = {}
@@ -71,19 +73,28 @@ def main() -> int:
     for name in required_stage:
         if not (args.stage_dir / name).is_file():
             raise SystemExit(f"missing staged file: {args.stage_dir / name}")
-    m3b = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
-    if m3b:
+    persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    m4 = cfg["Q8B_BOOT_PROFILE"] == "m4-init"
+    if m4 and (not persistent or boot_mode != "auto" or cfg["Q8B_FLASH_LAYOUT"] != "standalone"):
+        raise SystemExit("M4 requires standalone auto boot with persistent Data")
+    if persistent:
         manifest = json.loads((args.stage_dir / "manifest.json").read_text())
         if manifest["profile"] != cfg["Q8B_BOOT_PROFILE"] or manifest["boot_mode"] != boot_mode:
-            raise SystemExit("Restage M3b for this boot profile and mode")
+            raise SystemExit(f"Restage {cfg['Q8B_BOOT_PROFILE']} for {boot_mode} boot")
         files = manifest["files"]
         for name in set(required_stage) | {"kernel.macho.gpuaddon", "scratch-data.img"}:
             if name not in files or sha256_file(args.stage_dir / name) != files[name]["sha256"]:
-                raise SystemExit(f"Missing or inconsistent M3b file {name}")
-        params = (args.stage_dir / "BOOT_ARGS.TXT").read_text().split()
+                raise SystemExit(f"Missing or inconsistent staged file {name}")
+        boot_args = (args.stage_dir / "BOOT_ARGS.TXT").read_text().removesuffix("\n")
+        params = boot_args.split()
         if ("data-init-empty=1" not in params or "log-reserve=1024" not in params
                 or any(s.startswith("data-reset=") for s in params)):
             raise SystemExit("Restage with blank-only Data initialization")
+        if m4:
+            if (manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != boot_args
+                    or set(manifest["adt_memory_map"]) != {"PackedRAMDisk", "TrustCache", "RootPolicies", "GpuAddon"}):
+                raise SystemExit("Inconsistent standalone M4 manifest")
+            m4_standalone.validate_boot_args(boot_args)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp_img = args.out.with_suffix(".img.tmp")
@@ -151,13 +162,21 @@ def main() -> int:
         "usb_fastboot": args.usb_dir is not None,
         "sha256": sha256_file(args.out),
     }
-    if m3b:
+    if persistent:
         meta["m3b"] = {
             "data_volume_uuid": manifest["data_volume_uuid"],
             "data_sha256": files["scratch-data.img"]["sha256"],
             "kernel_sha256": files["kernel.macho"]["sha256"],
             "data_pages": 10 * 1024**3 // 4096,
             "log_reserve_mib": 1024,
+        }
+    if m4:
+        meta["m4"] = {
+            "boot_args": boot_args,
+            "addon_sha256": files["kernel.macho.gpuaddon"]["sha256"],
+            "trustcache_sha256": files["kernel.macho.trustcache"]["sha256"],
+            "original_trustcache_sha256": manifest["original_trustcache"],
+            "vroot_sha256": files["kernel.macho.vroot"]["sha256"],
         }
     args.out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(f"[esp] PASS: {args.out} ({esp_mib} MiB, bps={bps}, mode={boot_mode}, flag={flag_name}, sha256={meta['sha256'][:16]}...)")

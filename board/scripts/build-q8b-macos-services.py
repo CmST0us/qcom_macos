@@ -1,113 +1,14 @@
 #!/usr/bin/env python3
 """Compile AppleKeyStoreState + SoftwareAES + FairPlayIdentity for Q8B macOS 27.3 (26C5035r)."""
 import json
-import os
-import struct
-import subprocess
-import sys
-from pathlib import Path
 
-ROOT = Path.cwd()
-DEVICE_SCRIPTS = Path(__file__).resolve().parent
-DEVICE = DEVICE_SCRIPTS.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-from kernel_target import TRIPLE
+from q8b_kernel_abi import (
+    ROOT, DEVICE_SCRIPTS, KITS, compile_cpp, llvm, object_symbols, object_vtable,
+    relocated_bindings, require, run,
+)
 
 OUT = ROOT / "build/q8b-macos-services"
 OUT.mkdir(parents=True, exist_ok=True)
-KITS = DEVICE / "package"
-
-recipe_path = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
-r = json.loads(recipe_path.read_text().strip().rstrip(","))
-sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
-llvm = Path(subprocess.check_output(["brew", "--prefix", "llvm"], text=True).strip()) / "bin"
-
-
-def run(cmd, **kw):
-    return subprocess.check_output([str(x) for x in cmd], timeout=300, **kw)
-
-
-def require(cond, msg):
-    if not cond:
-        raise SystemExit(msg)
-
-
-def compile_cpp(src, dst, extra=()):
-    cmd, args, i = [], r["arguments"], 0
-    while i < len(args):
-        value = args[i]
-        if value == r["file"]:
-            cmd.append(str(src))
-        elif value == "-o":
-            cmd += ["-o", str(dst)]
-            i += 1
-        elif value in ("-MF", "-MT", "-MJ"):
-            i += 1
-        elif value == "-Xclang" and args[i + 1].startswith("-W"):
-            i += 1
-        elif not value.startswith("-W"):
-            cmd.append(value)
-        i += 1
-    cmd += [
-        "-Os", "-Wall", "-Wextra", "-Werror",
-        "-Wno-unused-parameter", "-Wno-unnecessary-virtual-specifier",
-        "-Wno-c99-designator", "-Wno-reorder-init-list",
-        "-Wno-deprecated-enum-enum-conversion",
-        "-I", str(ROOT / ".cache/xnu-work/osfmk"),
-        *extra,
-    ]
-    run(cmd, cwd=r["directory"])
-
-
-def macho(data):
-    magic, cpu, _, _, count = struct.unpack_from("<5I", data)
-    require(magic == 0xfeedfacf and cpu == 0x100000c, "arm64 Mach-O object expected")
-    commands, segments, offset = [], [], 32
-    for _ in range(count):
-        command, size = struct.unpack_from("<2I", data, offset)
-        commands.append((command, offset, size))
-        if command == 0x19:
-            nsects = struct.unpack_from("<I", data, offset + 64)[0]
-            sections = []
-            for i in range(nsects):
-                at = offset + 72 + 80 * i
-                va, length, fileoff = struct.unpack_from("<QQI", data, at + 32)
-                sections.append({
-                    "name": data[at:at + 16].rstrip(b"\0").decode(),
-                    "va": va, "size": length, "fileoff": fileoff, "command_offset": at,
-                })
-            segments.append({"sections": sections})
-        offset += size
-    return {"commands": commands, "segments": segments}
-
-
-def object_symbols(data):
-    commands = macho(data)["commands"]
-    st = next(p for c, p, _ in commands if c == 2)
-    sy, count, strings, _ = struct.unpack_from("<4I", data, st + 8)
-    found = []
-    for i in range(count):
-        ix, kind, _, _, va = struct.unpack_from("<IBBHQ", data, sy + i * 16)
-        found.append((data[strings + ix:data.index(b"\0", strings + ix)].decode(), va, kind))
-    return found
-
-
-def object_vtable(data, found, name, count):
-    va = next(v for n, v, _ in found if n == name)
-    entries = {}
-    for segment in macho(data)["segments"]:
-        for sec in segment["sections"]:
-            if sec["va"] <= va < sec["va"] + sec["size"]:
-                ro, rc = struct.unpack_from("<2I", data, sec["command_offset"] + 56)
-                for i in range(rc):
-                    offset, bits = struct.unpack_from("<2I", data, ro + i * 8)
-                    if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
-                        entries[sec["va"] + offset] = (
-                            found[bits & 0xffffff][0],
-                            struct.unpack_from("<Q", data, sec["fileoff"] + offset)[0],
-                        )
-    return [entries.get(va + 16 + i * 8) for i in range(count)]
-
 
 # 1. AppleKeyStoreState + KeyStoreProbe
 aks_probe_obj = OUT / "KeyStoreProbe.o"
@@ -160,18 +61,7 @@ aes_used = {n for n, _, k in aes_found if k == 1 and any(c in n for c in aes_fam
 require(not (aes_used - set(aes_bindings)), f"Unbound AES imports: {sorted(aes_used - set(aes_bindings))}")
 aes_used |= {e[0] for e in aes_entries[:len(aes_slots)] if not e[0].startswith(aes_own) and any(c in e[0] for c in aes_family)}
 
-aes_text, aes_addresses = ".text\n.p2align 2\n", ""
-for name in sorted(aes_used):
-    va = aes_bindings[name]
-    if name.endswith("10gMetaClassE") or name.startswith("__ZTV"):
-        aes_addresses += f".globl {name}\n.set {name}, {va:#x}\n"
-    else:
-        aes_addresses += f".globl {name}.original\n.set {name}.original, {va:#x}\n"
-        aes_text += f".globl {name}\n{name}:\n bti c\n b {name}.original\n"
-(OUT / "aes-bindings.S").write_text(aes_text)
-(OUT / "aes-addresses.S").write_text(aes_addresses)
-for stem in ("aes-bindings", "aes-addresses"):
-    run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-c", OUT / (stem + ".S"), "-o", OUT / (stem + ".o")])
+bindings = relocated_bindings(OUT, "aes", {key: aes_bindings[key] for key in aes_used})
 
 aes_late = OUT / "NativeAES.late.o"
 run([
@@ -190,7 +80,7 @@ lib = OUT / "libQ8bMacServices.a"
 lib.unlink(missing_ok=True)
 objs = [
     keyevents_late, aks_probe_obj,
-    aes_late, OUT / "aes-bindings.o", OUT / "aes-addresses.o",
+    aes_late, *bindings,
     aes_probe_obj, fp_id_obj,
 ]
 run(["xcrun", "ar", "rcs", lib, *objs])

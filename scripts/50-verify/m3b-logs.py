@@ -6,6 +6,7 @@ import json
 import re
 import runpy
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -19,7 +20,7 @@ def preboot(text, trial, resume, errors):
     tag = trial["tag"]
     lines = text.splitlines()
     for line in lines:
-        if line.startswith(("QFB2 ", "Verified ", "BootMode:", "Ramdisk:", "BootArgs:", "DarwinBoot read", "Loader->Boot FAILED")):
+        if line.startswith(("QFD2 ", "QFD3 ", "QFB2 ", "Verified ", "BootMode:", "Ramdisk:", "BootArgs:", "DarwinBoot read", "Loader->Boot FAILED")):
             print("[UEFI]", line)
     for prefix, pattern in (
         ("Verified QFB2", r"Verified QFB2 crc32=(?:0x)?[0-9a-fA-F]{8}"),
@@ -36,6 +37,18 @@ def preboot(text, trial, resume, errors):
             or "Verified QFB2 crc32=0x" + trial["crc32"] not in lines
             or "BootArgs: " + trial["boot_args"] not in lines):
         errors.append("UEFI 交接记录与本轮发布清单不符")
+    if trial.get("base_sha256"):
+        delta = [line for line in lines if line.startswith(("QFD2 restored kernel ", "QFD3 restored kernel "))]
+        if trial.get("delta_format", "QFD2") == "QFD3":
+            kernel = re.search(r"^QFB2 kernel=(\d+) ", text, re.M)
+            count = trial.get("delta_blocks")
+            if (not kernel or not isinstance(count, int) or not 1 <= count <= 1024
+                    or count != (int(kernel[1]) + 262143) // 262144
+                    or delta != [f"QFD3 restored kernel blocks={count} base=142950400"]):
+                errors.append("QFD3 分块还原记录或内核长度不符")
+        elif (trial.get("delta_format", "QFD2") != "QFD2" or len(delta) != 1 or not re.fullmatch(
+                r"QFD2 restored kernel prefix=\d+ tail=6291456 base=142950400", delta[0])):
+            errors.append("QFD2 内核还原记录不完整")
     ids = re.findall(r"^QFB2 id=(\S+)", text, re.M)
     if ids != ["0x" + tag[4:]]:
         errors.append("QFB2 id 与 tag 不符")
@@ -48,7 +61,18 @@ def preboot(text, trial, resume, errors):
     reset = [a for a in args[0] if a.startswith(("data-reset=", "data-init-empty="))]
     if reset != ([] if resume else ["data-init-empty=1"]):
         errors.append("Data 初始化或续启参数不符")
-    for key, value in (("build-tag", tag), ("storage-probe", "1"), ("data-persist", "2"),
+    persist = "0" if trial.get("ram_trial") else "2"
+    if [a for a in args[0] if a.startswith("q8b-ram=")] != (["q8b-ram=1"] if trial.get("ram_trial") else []):
+        errors.append("内存 Data 模式与试验清单不符")
+    if trial.get("ram_policy") in (2, 3):
+        if [a for a in args[0] if a.startswith("vm_compressor=")] != ["vm_compressor=2"]:
+            errors.append("内存试验需要唯一的 vm_compressor=2")
+    if trial.get("ram_policy") == 3:
+        sys.path.insert(0, str(ROOT / "scripts/lib"))
+        from m4_graphics import large_trial_args_match
+        if trial.get("memory_mib") != 12256 or not large_trial_args_match(args[0]):
+            errors.append("大内存试验的窗口或压缩器预算不符")
+    for key, value in (("build-tag", tag), ("storage-probe", "1"), ("data-persist", persist),
                        ("log-reserve", "1024"), ("launchdsuffix", "release")):
         expected = f"{key}={value}"
         if [a for a in args[0] if a.startswith(key + "=")] != [expected]:
@@ -98,7 +122,7 @@ def checkpoints(blob, h, tag, first):
     return results
 
 
-def persistence(blob, h, tag, resume, errors):
+def persistence(blob, h, tag, resume, errors, ram=False, memory_mib=6144):
     # 只读最后一次已提交的快照，NUL 后可能仍有上一轮较长的正文。
     n = h["slots_written"] - 1
     if n < 0:
@@ -118,13 +142,26 @@ def persistence(blob, h, tag, resume, errors):
         return
     print(f"[slot {n}] {row[1]}")
     counters = dict(item.split("=", 1) for item in row[1].split()[1:])
-    state = "2" if resume else "3"
-    if counters.get("st") != state or counters.get("er") != "0" or counters.get("gpt") != "0/0":
-        errors.append(f"native_data 需要 st={state} er=0 且 GPT 检查正常")
-    if int(counters.get("lba", "0"), 16) != 28362415 or counters.get("pages") != "2621440":
-        errors.append("持久化页数或起始 LBA 与双系统 Data 布局不符")
-    if int(counters.get("wr", 0)) <= 0 or int(counters.get("cm", 0)) <= 0:
-        errors.append("native_data 缺少本轮写入和提交证据 (wr>0 cm>0)")
+    if ram:
+        if any(counters.get(k) != "0" for k in ("st", "lba", "pres", "ld", "wr", "cm", "er", "pages")):
+            errors.append("内存试验访问了持久化 Data 或计数缺失")
+        large = memory_mib == 12256
+        mem = re.search(r"^\[mem\] max=(\d+)MiB actual=(\d+)MiB sane=(\d+)MiB", slot, re.M)
+        if memory_mib not in (6144, 12256) or (large and (not mem or int(mem[3]) < 11 * 1024)):
+            errors.append("XNU 可用内存与试验窗口不符")
+        disk = re.search(r"^\[q8b-ram\] bytes=([1-9]\d*) wr=[1-9]\d* fail=0$", slot, re.M)
+        if not disk:
+            errors.append("缺少可写内存 Data 的成功证据")
+        elif int(disk[1]) > (3 if large else 2) * 1024**3:
+            errors.append("内存 Data 超过本轮驻留上限")
+    else:
+        state = "2" if resume else "3"
+        if counters.get("st") != state or counters.get("er") != "0" or counters.get("gpt") != "0/0":
+            errors.append(f"native_data 需要 st={state} er=0 且 GPT 检查正常")
+        if int(counters.get("lba", "0"), 16) != 28362415 or counters.get("pages") != "2621440":
+            errors.append("持久化页数或起始 LBA 与双系统 Data 布局不符")
+        if int(counters.get("wr", 0)) <= 0 or int(counters.get("cm", 0)) <= 0:
+            errors.append("native_data 缺少本轮写入和提交证据 (wr>0 cm>0)")
     count = 0
     for index in range(max(0, n + 1 - h["slot_count"]), n + 1):
         pos = (h["slot_first"] + index % h["slot_count"] * h["slot_blocks"]) * BLOCK
@@ -179,7 +216,7 @@ def processes(messages, stages, errors):
         errors.append("缺少 launchd 之后的服务进程 exec (PID > 1)")
 
 
-def window(blob, trial, resume, errors):
+def window(blob, trial, resume, errors, directory=None, graphics_level=None):
     tag = trial["tag"]
     # decode() 会落盘并解包导出区。只调用原解析器的内存接口。
     reader = runpy.run_path(str(READER))
@@ -216,7 +253,14 @@ def window(blob, trial, resume, errors):
     processes(text, stages, errors)
     if "[panic]" in text or "Boot task failed:" in text:
         errors.append("发现 panic 或 launchd 启动任务失败")
-    persistence(blob, h, tag, resume, errors)
+    persistence(blob, h, tag, resume, errors, bool(trial.get("ram_trial")), trial.get("memory_mib", 6144))
+    if graphics_level:
+        sys.path.insert(0, str(ROOT / "scripts/lib"))
+        from m4_graphics import graphics
+        try:
+            graphics(directory, blob, h, trial, graphics_level == "desktop")
+        except ValueError as exc:
+            errors.append(f"M4 {graphics_level} 验收失败 {exc}")
 
 
 def store(data, trial, errors):
@@ -235,6 +279,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, nargs="?")
     parser.add_argument("--tag")
+    parser.add_argument("--graphics", choices=("display", "desktop"))
     parser.add_argument("--resume", action="store_true", help="验证恢复 (st=2)，默认验证首次初始化 (st=3)")
     args = parser.parse_args()
     if not args.tag:
@@ -256,6 +301,11 @@ def main():
         parser.error("启动清单不是续启模式")
     args.resume = trial["profile"] == "m3b-resume"
     errors = []
+    if trial.get("ram_trial"):
+        if (not args.resume or not trial.get("display") or not trial.get("base_sha256")
+                or not re.fullmatch("[0-9a-f]{64}", trial.get("store_before", ""))
+                or trial.get("store_before") != trial.get("store_after")):
+            errors.append("内存试验缺少持久化 Data 全区一致性证据")
     if (not trial.get("boot_before") or trial.get("boot_before") != trial.get("boot_after")
             or not trial.get("boot_id") or not trial.get("boot_id_after")
             or trial["boot_id"] == trial["boot_id_after"] or "BootNext:" in trial["boot_after"]
@@ -269,15 +319,19 @@ def main():
                 preboot(raw.decode(errors="replace"), trial, args.resume, errors)
             elif name == "early.bin":
                 early(raw)
+                if trial.get("ram_policy") in (2, 3) and b'vm: "vm_compressor_mode" is 2' not in raw:
+                    errors.append("缺少 XNU 压缩器内存模式启动证据")
             elif name == "store.bin":
                 store(raw, trial, errors)
             else:
-                window(raw, trial, args.resume, errors)
+                window(raw, trial, args.resume, errors, args.directory, args.graphics)
         except (OSError, ValueError, KeyError, struct.error) as exc:
             errors.append(f"{name} 解析失败 {exc}")
     for error in errors:
         print(f"[FAIL] {error}")
-    print(f"[M3b] {args.tag} {'resume' if args.resume else 'init'} {'FAIL' if errors else 'PASS'}")
+    phase = "M4 " + args.graphics if args.graphics else ("M4 RAM" if trial.get("ram_trial") else "M3b")
+    mode = trial.get("ram_trial") or ("resume" if args.resume else "init")
+    print(f"[{phase}] {args.tag} {mode} {'FAIL' if errors else 'PASS'}")
     return int(bool(errors))
 
 

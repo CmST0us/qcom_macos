@@ -29,7 +29,6 @@ void (*arm64_platform_idle_resume_hook)(void *cpu_id) = 0;
 
 /* ArmCpu optional GPU/display state flags */
 volatile uint32_t native_external_display_active = 0;
-volatile uint32_t native_legacy_panel_off = 0;
 volatile uint32_t sheng_system_sleeping = 0;
 bool sheng_sched_has_active_gpu_render(void) { return false; }
 
@@ -63,11 +62,6 @@ Q8B_ZERO_DATA(native_gpu_dcvs_extra, 64);
 Q8B_ZERO_DATA(native_gpu_ifpc, 128);
 Q8B_ZERO_DATA(native_gpu_llcc, 128);
 Q8B_ZERO_DATA(native_keyboard_lid_closed, 16);
-Q8B_ZERO_DATA(native_legacy_ring, 16);
-Q8B_ZERO_DATA(native_legacy_ring_cap, 16);
-Q8B_ZERO_DATA(native_legacy_ring_count, 16);
-Q8B_ZERO_DATA(native_legacy_snap, 64 * 2 * 8);
-Q8B_ZERO_DATA(native_legacy_snap_count, 16);
 Q8B_ZERO_DATA(native_legacy_vsync_count, 16);
 Q8B_ZERO_DATA(native_legacy_vsync_ring, 16);
 Q8B_ZERO_DATA(native_tftp_stats, 64);
@@ -111,9 +105,6 @@ Q8B_ZERO_DATA(vt_paravirt_stage, 16);
 Q8B_RET_ZERO(native_dpu_ubwc_ready)
 Q8B_RET_ZERO(native_gpu_role_thread)
 Q8B_RET_ZERO(native_gpu_trace_snapshot)
-Q8B_RET_VOID(native_legacy_direct_snapshot)
-Q8B_RET_ZERO(native_legacy_phase1_e1_snapshot)
-Q8B_RET_ZERO(native_legacy_phase1_latch_snapshot)
 Q8B_RET_ZERO(native_touch_pin_level)
 Q8B_RET_NEG1(nw_awdl_diag_rxcfg)
 Q8B_RET_ZERO(nw_wifi_diag_summary)

@@ -33,6 +33,19 @@ volatile int32_t boot_reset_wdt_stats[4] = {0, 0, 0, 0};
 extern void boot_log_panic_flush(void) __attribute__((weak_import));
 extern void q8b_ufs_log_panic_dump(const char *panic_text) __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
+extern int q8b_ufs_log_early_active(void);
+
+// halt_all_cpus may request a restart before IOPlatformExpert exists.
+// Only a timed RAM trial still owning the early UFS queue can use this path.
+void q8b_early_restart(void) {
+  unsigned trial = 0, seconds = 0;
+  if (PE_halt_restart || !q8b_ufs_log_early_active() || !&q8b_ufs_log_panic_dump ||
+      !PE_parse_boot_argn("q8b-ram", &trial, sizeof trial) || trial != 1 ||
+      !PE_parse_boot_argn("autoreset", &seconds, sizeof seconds) || !seconds) return;
+  q8b_ufs_log_panic_dump(&boot_progress_panic_text ? boot_progress_panic_text : NULL);
+  if ((int32_t)q8b_psci(PsciFeatures, PsciSystemReset) >= 0)
+    (void)q8b_psci(PsciSystemReset, 0);
+}
 
 static int q8b_halt_restart(unsigned type) {
   IOLog("[q8b-power] request=%u off=%d reset=%d\n", type, g_off_ok, g_reset_ok);

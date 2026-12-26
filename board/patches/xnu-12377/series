@@ -8,3 +8,6 @@ sheng-startup-failure-log.patch
 q8b-initproc-checkpoint.patch
 q8b-ufs-serial.patch
 q8b-isa-emu.patch
+q8b-ui-process.patch
+q8b-metal-probe.patch
+q8b-console-handoff.patch

@@ -20,6 +20,9 @@ SPECS = (
     "UsbFastbootLifecycle",
     "FastbootBootLifecycle",
     "M3bDataBoot",
+    "M4Display",
+    "M4RamTrial",
+    "M4Console",
 )
 
 

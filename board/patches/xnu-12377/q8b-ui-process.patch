@@ -1,0 +1,22 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2817,6 +2817,8 @@
+ 			exec_log = value;
+ 		}
+ 		if (exec_log) {
++			extern void q8b_ui_process(int, const char *, int, unsigned);
++			q8b_ui_process(proc_getpid(p), p->p_comm, 1, 0);
+ 			printf("exec: pid %d %s\n", proc_getpid(p), p->p_comm);
+ 		}
+ 	}
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2407,6 +2407,8 @@
+ 	{
+ 		int exec_log = 0;
+ 		if (PE_parse_boot_argn("exec-log", &exec_log, sizeof(exec_log)) && exec_log) {
++			extern void q8b_ui_process(int, const char *, int, unsigned);
++			q8b_ui_process(pid, p->p_comm, 0, (unsigned)exitval);
+ 			os_reason_t reason = p->p_exit_reason;
+ 			if (reason != OS_REASON_NULL) {
+ 				char *desc = exit_reason_get_string_desc(reason);

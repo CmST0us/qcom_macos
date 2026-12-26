@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// One opt-in diagnostic worker owns the Q8B UART after ExitBootServices.
+// All reports are taps or moves, so link loss cannot leave held buttons.
+#include "Q8BUart.h"
+#include <IOKit/IOLib.h>
+#include <kern/thread.h>
+#include <libkern/zlib.h>
+#include <pexpert/pexpert.h>
+
+extern "C" unsigned q8b_ui_status(char *, unsigned);
+extern "C" void q8b_live_memory(char *, unsigned);
+extern "C" unsigned q8b_display_preview(uint16_t *, unsigned);
+extern "C" unsigned q8b_display_generation();
+extern "C" int q8b_input_report(bool, const uint8_t *);
+
+namespace {
+struct Command {
+    char magic[4], tag[8];
+    uint32_t sequence;
+    uint8_t data[8];
+    uint32_t checksum;
+};
+static_assert(sizeof(Command) == 28, "Q8B console request size");
+char tag[16];
+uint32_t sequence;
+
+bool sendBytes(const uint8_t *bytes, unsigned count) {
+    unsigned stalled = 0;
+    while (count) {
+        unsigned sent = q8b_uart_write(bytes, count);
+        if (!sent) {
+            if (++stalled > 4) return false;
+            IOSleep(2);
+            continue;
+        }
+        stalled = 0;
+        bytes += sent;
+        count -= sent;
+    }
+    return true;
+}
+
+bool line(const char *message) {
+    char text[672];
+    int n = snprintf(text, sizeof text, "Q8B %s %s\r\n", tag, message);
+    return n > 0 && (unsigned)n < sizeof text && sendBytes((const uint8_t *)text, (unsigned)n);
+}
+
+// The kernel zlib requires a caller-owned workspace. Restrict it to a
+// single, bounded allocation for one deflate stream at a time.
+struct Scratch {
+    uint8_t *base;
+    size_t used;
+    static constexpr size_t bytes = 320 * 1024;
+    static voidpf allocate(voidpf context, uInt count, uInt size) {
+        auto *scratch = static_cast<Scratch *>(context);
+        size_t n = (size_t)count * size;
+        if (!n || n > bytes - scratch->used) return nullptr;
+        auto *data = scratch->base + scratch->used;
+        scratch->used += (n + 15) & ~(size_t)15;
+        return data;
+    }
+    static void recycle(voidpf, voidpf) {}
+};
+
+unsigned encode(const uint8_t *source, unsigned size, uint8_t *dest, unsigned capacity) {
+    Scratch scratch = {static_cast<uint8_t *>(IOMallocZero(Scratch::bytes)), 0};
+    if (!scratch.base) return 0;
+    z_stream stream = {};
+    stream.opaque = &scratch;
+    stream.zalloc = Scratch::allocate;
+    stream.zfree = Scratch::recycle;
+    stream.next_in = const_cast<Bytef *>(source);
+    stream.avail_in = size;
+    stream.next_out = dest;
+    stream.avail_out = capacity;
+    unsigned written = 0;
+    if (deflateInit2(&stream, Z_BEST_SPEED, Z_DEFLATED, 15, 7, Z_DEFAULT_STRATEGY) == Z_OK) {
+        if (deflate(&stream, Z_FINISH) == Z_STREAM_END) written = (unsigned)stream.total_out;
+        deflateEnd(&stream);
+    }
+    IOFree(scratch.base, Scratch::bytes);
+    return written;
+}
+
+bool preview(unsigned scale) {
+    if (scale != 3 && scale != 6) return false;
+    const unsigned size = (1920 / scale) * (1080 / scale) * 2;
+    const unsigned capacity = size + 4096;
+    auto *pixels = static_cast<uint16_t *>(IOMallocData(size));
+    if (!pixels) return false;
+    unsigned frame = 0;
+    for (unsigned attempt = 0; !frame && attempt < 15; ++attempt) {
+        frame = q8b_display_preview(pixels, scale);
+        if (!frame) IOSleep(11);
+    }
+    auto *output = frame ? static_cast<uint8_t *>(IOMallocData(capacity)) : nullptr;
+    unsigned length = output ? encode((const uint8_t *)pixels, size, output, capacity) : 0;
+    IOFreeData(pixels, size);
+    bool ok = false;
+    if (length) {
+        char header[96];
+        snprintf(header, sizeof header, "FRAME %u %u %u %u %u %08x",
+                 sequence, frame, 1920 / scale, 1080 / scale, length, (unsigned)crc32(0, output, length));
+        ok = line(header) && sendBytes(output, length);
+        sendBytes((const uint8_t *)"\r\n", 2);
+    }
+    if (output) IOFreeData(output, capacity);
+    return ok;
+}
+
+bool dispatch(const uint8_t *data) {
+    if (data[0] == 3) return preview(data[1]);
+    uint8_t report[8] = {};
+    if (data[0] == 1) {
+        if (data[2] < 4 || data[2] > 0x65) return false;
+        report[0] = data[1];
+        report[2] = data[2];
+        int rc = q8b_input_report(false, report);
+        IOSleep(25);
+        report[0] = report[2] = 0;
+        return q8b_input_report(false, report) == 0 && !rc;
+    }
+    if (data[0] == 2) {
+        if (data[1] > 7 || (data[3] | data[5]) & 0x80 || data[6] == 0x80) return false;
+        memcpy(report, data + 1, 6);
+        int rc = q8b_input_report(true, report);
+        if (!report[0]) return rc == 0;
+        IOSleep(35);
+        report[0] = report[5] = 0;
+        return q8b_input_report(true, report) == 0 && !rc;
+    }
+    return false;
+}
+
+void receive(const uint8_t *data, unsigned length) {
+    static Command request;
+    static unsigned used;
+    auto *raw = reinterpret_cast<uint8_t *>(&request);
+    for (unsigned i = 0; i < length; ++i) {
+        raw[used++] = data[i];
+        if (used < sizeof request) continue;
+        if (memcmp(request.magic, "Q8I1", 4) || memcmp(request.tag, tag + 4, 8) ||
+            crc32(0, raw, sizeof request - 4) != request.checksum) {
+            memmove(raw, raw + 1, --used);
+            continue;
+        }
+        used = 0;
+        if (request.sequence <= sequence) continue;
+        sequence = request.sequence;
+        bool ok = dispatch(request.data);
+        char ack[48];
+        snprintf(ack, sizeof ack, "ACK %u %s", sequence, ok ? "OK" : "ERR");
+        line(ack);
+    }
+}
+
+void console(void *, wait_result_t) {
+    if (q8b_uart_init()) {
+        uint8_t bytes[64];
+        unsigned failures = 0;
+        for (unsigned round = 0; failures < 3; ++round) {
+            if (round % 300 == 0) {
+                char ui[256], memory[352], message[640];
+                q8b_ui_status(ui, sizeof ui);
+                q8b_live_memory(memory, sizeof memory);
+                snprintf(message, sizeof message, "LIVE %u %s frame=%u %s",
+                         sequence, ui, q8b_display_generation(), memory);
+                failures = line(message) ? 0 : failures + 1;
+            }
+            unsigned n = q8b_uart_read(bytes, sizeof bytes);
+            if (n) receive(bytes, n);
+            IOSleep(10);
+        }
+    }
+    thread_terminate(current_thread());
+}
+}
+
+extern "C" void q8b_console_init() {
+    unsigned enabled = 0, hid = 0;
+    if (!PE_parse_boot_argn("q8b-uart", &enabled, sizeof enabled) || enabled != 1 ||
+        !PE_parse_boot_argn("q8b-hid", &hid, sizeof hid) || hid != 1) return;
+    static bool scheduled = false;
+    if (__atomic_exchange_n(&scheduled, true, __ATOMIC_RELAXED)) return;
+    if (!PE_parse_boot_argn("build-tag", tag, sizeof tag) || strlen(tag) != 12 || strncmp(tag, "m3b-", 4)) return;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(console, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}

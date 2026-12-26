@@ -14,8 +14,12 @@ envsetup.sh + configs/*_defconfig
         ├─ L3 30-storage policies / userdata-root.img (SHNGROOT v2) / stage_payload.py (ADT parity)
         ├─ L4 40-image   mk_esp_image.py (512 MiB FAT32 bps=512) + mk_edl_bundle.py (GPT + rawprogram0.xml + patch0.xml)
         ├─ L5 50-flash   out/release/<target>/flash-{edl,fastboot}.sh (及可选 flash-adb-dev)
-        └─ L6 60-verify  qemu-smoke.sh (直接启动独立 esp.img) + verify_tla_conformance.py (3x TLC + 静态审计)
+        └─ L6 60-verify  qemu-smoke.sh (直接启动独立 esp.img) + verify_tla_conformance.py (10 个模型 + 静态核对)
 ```
+
+## M4 图形启动
+
+宿主工具链使用选定系统的 ABI 数据构建板级图形与输入驱动，并签署本地渲染服务。Docker 负责载荷、差量压缩、启动器和刷机包。独立 ESP 直接携带完整内核。双系统开发 ESP 余量有限，QFD3 以 256 KiB 为单位从只读基线选择对应块，适应链接时的代码移位。偏移表只描述内核，其他段保留原文。加载器也支持按首尾对齐的旧 QFD2。还原后按完整 QFB2 内容核对 CRC32。目标、诊断和回读格式见 [M4 图形启动](./m4.md)。
 
 ## 独立刷机包结构（`out/release/<target>/`）
 

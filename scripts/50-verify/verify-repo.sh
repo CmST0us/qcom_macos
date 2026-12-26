@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
+python="${Q8B_PYTHON:-python3}"
+require_cmd "$python"
 
 log "1/5 Shell 语法检查 (bash -n)"
 while IFS= read -r -d '' shfile; do
@@ -10,11 +12,11 @@ bash -n "$REPO_ROOT/envsetup.sh"
 
 log "2/5 Python 语法检查 (py_compile)"
 while IFS= read -r -d '' pyfile; do
-  python3 -m py_compile "$pyfile"
+  "$python" -m py_compile "$pyfile"
 done < <(find "$SCRIPTS_DIR" "$BOARD_DIR/scripts" -name '*.py' -type f -print0)
 
 log "3/5 路径卫生检查（禁止硬编码宿主绝对路径与排泄区反向引用）"
-python3 - "$REPO_ROOT" <<'PY'
+"$python" - "$REPO_ROOT" <<'PY'
 import re, sys
 from pathlib import Path
 
@@ -67,8 +69,13 @@ if bad:
 print("[hygiene] PASS: zero forbidden host paths or scratch-dir references")
 PY
 
-log "4/5 ISA 模拟器单测 & UEFI 独立编译"
+log "4/5 ISA、UART、差量载荷、M4 独立包测试和 UEFI 编译"
 bash "$SCRIPTS_DIR/20-kernel/test-isa-emu.sh"
+mkdir -p "$BUILD_DIR/m4"
+"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_uart.cpp" -o "$BUILD_DIR/m4/test-uart"
+"$BUILD_DIR/m4/test-uart"
+"$python" -B "$REPO_ROOT/firmware/loader/test_qfb_delta.py"
+"$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m4_*.py'
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh"
 
 log "5/5 TLA+ 模型穷举检验与代码静态一致性核验"

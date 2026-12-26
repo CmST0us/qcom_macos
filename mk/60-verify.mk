@@ -35,4 +35,13 @@ verify-tla:
 	@$(call RUN_IN_ENV,bash ./scripts/50-verify/verify-tla.sh)
 
 verify-repo:
-	@$(call RUN_IN_ENV,bash ./scripts/50-verify/verify-repo.sh)
+	@$(call RUN_IN_ENV,Q8B_PYTHON="$(M3B_PYTHON)" bash ./scripts/50-verify/verify-repo.sh)
+
+.PHONY: m4-display-verify m4-verify
+m4-display-verify m4-verify:
+	@"$(Q8B_PYTHON)" ./scripts/50-verify/m3b-logs.py --graphics $(if $(filter m4-verify,$@),desktop,display) $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
+
+.PHONY: qemu-m4
+qemu-m4: override M3B_PROFILE = m3b-resume
+qemu-m4: qemu-m3b
+	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile m3b-resume --boot-mode m3b-bad-base --timeout 30)

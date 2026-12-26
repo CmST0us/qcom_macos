@@ -23,14 +23,14 @@ require_cmd python3
 
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
 case "$PROFILE" in
-  single|smp|m3b-init|m3b-resume) ;;
+  single|smp|m3b-init|m3b-resume|m4-init) ;;
   *) die "未知 QEMU profile $PROFILE" ;;
 esac
 QEMU_DIR="$BUILD_DIR/qemu/$PROFILE"
 M3B=0
 case "$BOOT_MODE" in
   usb-boot|usb-bad-crc) QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
-  m3b|m3b-bad-crc|m3b-truncated) M3B=1; QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
+  m3b|m3b-bad-crc|m3b-truncated|m3b-bad-base) M3B=1; QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
 esac
 rm -rf "$QEMU_DIR"
 mkdir -p "$QEMU_DIR"
@@ -58,7 +58,53 @@ else
   [ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
   [ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
 
-  CONTENT_MIB=$(du -sm "$STAGE_DIR" | awk '{print $1}')
+  FLAG_NAME="BOOT_XNU.FLAG"
+  if [ "$M3B" = 1 ]; then
+    CONTENT_MIB=$(python3 - "$BUILD_DIR" "$QEMU_DIR" "$PROFILE" "$BOOT_MODE" <<'PY'
+import hashlib, json, shutil, sys
+from pathlib import Path
+
+build, dest = map(Path, sys.argv[1:3])
+profile, mode = sys.argv[3:]
+src = build / "m3b/trial"
+info = json.loads((src / "trial.json").read_text())
+payload = bytearray((src / "BOOT_XNU.FLAG").read_bytes())
+if info["profile"] != profile or hashlib.sha256(payload).hexdigest() != info["sha256"]:
+    raise SystemExit("Repack the requested M3b profile")
+if info.get("base_sha256"):
+    if payload[:4] not in (b"QFD2", b"QFD3") or payload[:4].decode() != info.get("delta_format", "QFD2"):
+        raise SystemExit("Delta payload and trial baseline metadata disagree")
+    (dest / "delta-format").write_bytes(payload[:4])
+elif payload[:4] != b"QFB2":
+    raise SystemExit("Expected a complete QFB2 payload without a baseline")
+files = [build / "m3b/runtime/original.trustcache", build / "m3b" / profile / "kernel.macho.vroot"]
+if info.get("base_sha256"):
+    base = dest / "kernel.macho"
+    shutil.copyfile(build / "m4/firmware-base.macho", base)
+    if base.stat().st_size != 142950400 or hashlib.sha256(base.read_bytes()).hexdigest() != info["base_sha256"]:
+        raise SystemExit("Delta baseline size or SHA256 mismatch")
+    if mode == "m3b-bad-base":
+        # Change a reserved Mach-O header byte only in the private QEMU copy.
+        with base.open("r+b") as f:
+            f.seek(28)
+            changed = f.read(1)[0] ^ 1
+            f.seek(28)
+            f.write(bytes([changed]))
+    files.append(base)
+elif mode == "m3b-bad-base":
+    raise SystemExit("m3b-bad-base requires a delta trial")
+if mode == "m3b-bad-crc":
+    payload[12] ^= 1
+if mode == "m3b-truncated":
+    payload = payload[:1]
+(dest / "BOOT_XNU.FLAG").write_bytes(payload)
+content = len(payload) + sum(path.stat().st_size for path in files)
+print((content + 1024**2 - 1) // 1024**2)
+PY
+    )
+  else
+    CONTENT_MIB=$(du -sm "$STAGE_DIR" | awk '{print $1}')
+  fi
   ESP_MIB=$((CONTENT_MIB + 64))
   if [ "$ESP_MIB" -lt 224 ]; then ESP_MIB=224; fi
   dd if=/dev/zero of="$ESP_IMG" bs=1048576 count="$ESP_MIB" status=none
@@ -69,26 +115,13 @@ else
   if [ "$M3B" = 1 ]; then
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$BUILD_DIR/m3b/runtime/original.trustcache" ::/EFI/Q8B/kernel.macho.trustcache
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/kernel.macho.vroot" ::/EFI/Q8B/
+    if [ -f "$QEMU_DIR/kernel.macho" ]; then
+      MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/kernel.macho" ::/EFI/Q8B/
+    fi
   else
     copy_qemu_sidecars "$STAGE_DIR" "$ESP_IMG" "$BOOT_MODE"
   fi
-  FLAG_NAME="BOOT_XNU.FLAG"
-  if [ "$M3B" = 1 ]; then
-    python3 - "$BUILD_DIR/m3b/trial" "$QEMU_DIR/$FLAG_NAME" "$PROFILE" "$BOOT_MODE" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-src, dest = map(Path, sys.argv[1:3])
-info = json.loads((src / "trial.json").read_text())
-payload = bytearray((src / "BOOT_XNU.FLAG").read_bytes())
-if info["profile"] != sys.argv[3] or hashlib.sha256(payload).hexdigest() != info["sha256"]:
-    raise SystemExit("Repack the requested M3b profile")
-if sys.argv[4] == "m3b-bad-crc":
-    payload[12] ^= 1
-if sys.argv[4] == "m3b-truncated":
-    payload = payload[:1]
-dest.write_bytes(payload)
-PY
-  elif [ "$BOOT_MODE" = usb-boot ]; then
+  if [ "$BOOT_MODE" = usb-boot ]; then
     # Exercise the Linux publisher against test files. The simulated ESP has
     # no resident kernel, so a successful DarwinBoot handoff requires RAM I/O.
     [ "$(uname -s)" = Linux ] || die "请在 Linux 或 Q8B_BACKEND=docker 下运行 qemu-usb-boot"
@@ -100,7 +133,7 @@ PY
     (cd "$QEMU_DIR" && ./test_usb_boot "$STAGE_DIR/kernel.macho")
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/esp/EFI/Q8B/FBBOOT.LZ4" ::/EFI/Q8B/
     FLAG_NAME="AUTO_BOOT.FLAG"
-  else
+  elif [ "$M3B" = 0 ]; then
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/kernel.macho" ::/EFI/Q8B/
     if [ "$BOOT_MODE" = "auto" ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
       FLAG_NAME="AUTO_BOOT.FLAG"
@@ -180,17 +213,23 @@ vars_path.write_bytes(bytes(64 * 1024 * 1024))
 PY
 
 log "启动 QEMU AAVMF 烟雾测试 (profile=$PROFILE, boot_mode=$BOOT_MODE, timeout=${TIMEOUT_S}s)"
-python3 - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" "$BOOT_MODE" <<'PY'
-import os, subprocess, sys, time
+python3 - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" "$BOOT_MODE" "$BUILD_DIR" <<'PY'
+import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 edk2, vars_fd, disk, log_path, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]), float(sys.argv[5])
-expect_rejection = sys.argv[6] in ("m3b-bad-crc", "m3b-truncated")
+expect_rejection = sys.argv[6] in ("m3b-bad-crc", "m3b-truncated", "m3b-bad-base")
+span_mib = None
+if sys.argv[6].startswith("m3b"):
+    trial = json.loads((Path(sys.argv[7]) / "m3b/trial/trial.json").read_text())
+    span_mib = trial.get("memory_mib")
+    if span_mib not in (None, 6144, 12256):
+        raise SystemExit("Unknown Q8B physical memory span")
 cmd = [
     "qemu-system-aarch64",
     "-M", "virt",
     "-cpu", "max,pauth-impdef=on",
-    "-m", "8192",
+    "-m", "16384" if span_mib == 12256 else "8192",
     "-nic", "none",
     "-nographic",
     "-monitor", "none",
@@ -227,6 +266,11 @@ if expect_rejection:
     if "hand-off to the kernel" in txt:
         raise SystemExit("Corrupt request reached XNU")
     sys.exit(0)
+if span_mib:
+    owned = re.search(r"DARWINBOOT: ARM64 [^\r\n]* owned=(0x[0-9A-Fa-f]+)", txt)
+    if not owned or int(owned[1], 16) != span_mib << 20:
+        print(txt[-1900:], file=sys.stderr)
+        raise SystemExit("DarwinBoot did not hand off the requested memory span")
 for needle in ("DARWINBOOT: inputs validated; exiting boot services", "DARWINBOOT: hand-off to the kernel"):
     if needle not in txt:
         print(txt[-2500:], file=sys.stderr)
@@ -242,14 +286,23 @@ cat "$PREBOOT_LOG"
 if [ "$M3B" = 1 ]; then
   list=$(MTOOLS_SKIP_CHECK=1 mdir -b -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/)
   if grep -qi 'BOOT_XNU.FLAG' <<< "$list"; then die "一次性 M3b 请求未消费"; fi
+  if [ -f "$QEMU_DIR/kernel.macho" ]; then
+    MTOOLS_SKIP_CHECK=1 mtype -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/kernel.macho | cmp - "$QEMU_DIR/kernel.macho"
+    if [ "$BOOT_MODE" != m3b-truncated ]; then
+      delta_format="$(cat "$QEMU_DIR/delta-format")"
+      grep -q "$delta_format restored kernel " "$PREBOOT_LOG" || die "缺少 $delta_format 基线还原记录"
+    fi
+  fi
   if [ "$BOOT_MODE" != m3b ]; then
     grep -q 'Discarded boot request' "$PREBOOT_LOG" || die "缺少拒绝记录"
-    if grep -Eq 'BootMode:|Install M3b|Loader->Boot' "$PREBOOT_LOG"; then die "损坏请求进入启动路径"; fi
-    if [ "$BOOT_MODE" = m3b-bad-crc ]; then grep -q 'Rejected corrupt or invalid QFB2' "$PREBOOT_LOG"; fi
+    if grep -Eq 'Verified QFB2|BootMode:|Install M3b|Loader->Boot' "$PREBOOT_LOG"; then die "损坏请求进入启动路径"; fi
+    if [ "$BOOT_MODE" != m3b-truncated ]; then grep -q 'Rejected corrupt or invalid QFB2' "$PREBOOT_LOG"; fi
     log "PASS: $BOOT_MODE consumed and rejected before DarwinBoot"
     exit 0
   fi
   grep -q 'BootMode: M3B_ONESHOT' "$PREBOOT_LOG" || die "未使用 M3b 临时内核"
+  grep -q 'QFB2 id=' "$PREBOOT_LOG" || die "缺少 QFB2 请求 ID"
+  grep -q 'Verified QFB2 crc32=' "$PREBOOT_LOG" || die "缺少 QFB2 校验记录"
   grep -q 'ArgsSource: QFB2' "$PREBOOT_LOG" || die "未读取 QFB2 引导参数"
   grep -q 'DarwinBoot read entire QFB2 kernel from memory' "$PREBOOT_LOG" || die "未完整读取 QFB2 内核"
   grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "缺少 Data"
@@ -273,5 +326,19 @@ elif [ "$BOOT_MODE" = usb-boot ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
 elif [ "$BOOT_MODE" = "auto" ]; then
   grep -q "BootMode: STANDALONE_AUTO" "$PREBOOT_LOG" || die "XNU_PREBOOT.LOG 未记录 BootMode: STANDALONE_AUTO"
   MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/ | grep -qi "AUTO_BOOT" || die "AUTO_BOOT.FLAG 被意外删除！"
+  if [ "$PROFILE" = m4-init ]; then
+    grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "M4 未读取常驻引导参数"
+    grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "M4 缺少 Data"
+    python3 -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from m4_standalone import validate_boot_args
+
+lines = Path(sys.argv[2]).read_text().splitlines()
+args = next((line.removeprefix("BootArgs: ") for line in lines if line.startswith("BootArgs: ")), "")
+validate_boot_args(args)
+PY
+  fi
   log "PASS: STANDALONE_AUTO verified and AUTO_BOOT.FLAG preserved"
 fi

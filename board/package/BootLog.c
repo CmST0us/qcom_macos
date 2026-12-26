@@ -142,6 +142,7 @@ extern uint32_t boot_cache_input_ready(void) __attribute__((weak_import));
 
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
 extern void boot_process_start(void);
+extern unsigned q8b_footprint_status(char *, unsigned);
 #endif
 
 extern int native_ufs_log_open(uint64_t *, uint64_t *, const char **) __attribute__((weak_import));
@@ -181,6 +182,7 @@ extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
+extern volatile uint64_t native_ram_block_resident_bytes, native_ram_block_writes, native_ram_block_failures;
 extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt_after __attribute__((weak_import));
@@ -550,7 +552,7 @@ static char boot_log_reset_probe_text[240], boot_log_reset_result[120], boot_log
 struct boot_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
 extern struct boot_log_msgbuf *msgbufp;
 
-enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 128, LogSlotFirst = LogMsgFirst + LogMsgBlocks,
+enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 1024, LogSlotFirst = LogMsgFirst + LogMsgBlocks,
       LogSlotBlocks = 16, LogPeriodMs = 2000,
       // LogSteadyPeriodMs stays at the 2 s period: cd52-oc reset hard 0.3 s after its first 30 s steady sleep began, and the
       // log kept nothing of the last seconds. Relax it again only once desktop sessions run stable for long.
@@ -788,6 +790,11 @@ extern uint64_t sheng_prof_ring[1024] __attribute__((weak_import));
 extern uint32_t sheng_prof_head __attribute__((weak_import));
 extern uint32_t sheng_prof_cpu[8] __attribute__((weak_import));
 extern void proc_name(int pid, char *buf, int size);
+extern unsigned q8b_display_status(char *, unsigned);
+extern unsigned q8b_input_status(char *, unsigned);
+extern void q8b_input_tick(unsigned, int);
+extern unsigned q8b_uart_status(char *, unsigned);
+extern void q8b_display_export(unsigned, const char *);
 // Run-time blocks: the kernel's __DATA has no room for these (prelink: native __DATA overlaps a retained segment).
 static uint64_t *prof_snap, *prof_rank;
 static char *compose_spawn;
@@ -803,6 +810,61 @@ static void prof_sort(uint64_t *v, size_t n) {
 static uint32_t log_gpu_on, log_display_on;
 // diag=1 (the writer sets these once): the slot's head line names it and the diagnostic export's time.
 static uint32_t log_diag_on, log_diag_export_at;
+// Only observe process transitions. Keep the UFS writer out of proc_iterate.
+enum { UiCount = 8 };
+static int q8b_ui_pids[UiCount];
+static unsigned q8b_ui_execs, q8b_ui_exits;
+static unsigned q8b_ui_wait_status[UiCount];
+static int ui_pid(unsigned index) {
+  return __atomic_load_n(&q8b_ui_pids[index], __ATOMIC_ACQUIRE);
+}
+
+unsigned q8b_ui_status(char *row, unsigned cap) {
+  return (unsigned)snprintf(row, cap,
+      "[q8b-ui] ws=%d login=%d setup=%d finder=%d dock=%d systemui=%d render=%d chooser=%d exec=%u exit=%u"
+      " wsstatus=%u loginstatus=%u setupstatus=%u",
+      ui_pid(0), ui_pid(1), ui_pid(2), ui_pid(3), ui_pid(4), ui_pid(5), ui_pid(6), ui_pid(7),
+      __atomic_load_n(&q8b_ui_execs, __ATOMIC_RELAXED), __atomic_load_n(&q8b_ui_exits, __ATOMIC_RELAXED),
+      __atomic_load_n(&q8b_ui_wait_status[0], __ATOMIC_RELAXED),
+      __atomic_load_n(&q8b_ui_wait_status[1], __ATOMIC_RELAXED),
+      __atomic_load_n(&q8b_ui_wait_status[2], __ATOMIC_RELAXED));
+}
+
+void q8b_live_memory(char *row, unsigned cap) {
+  // This board uses 16 KiB pages. Keep the UART independent of the UFS writer.
+  int n = snprintf(row, cap, "free=%u wire=%u ram=%llu fail=%llu",
+           &vm_page_free_count ? vm_page_free_count / 64 : 0,
+           &vm_page_wire_count ? vm_page_wire_count / 64 : 0,
+           (unsigned long long)(native_ram_block_resident_bytes >> 20),
+           (unsigned long long)native_ram_block_failures);
+#if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
+  if (n > 0 && (unsigned)n + 1 < cap && q8b_footprint_status(row + n + 1, cap - n - 1))
+    row[n] = ' ';
+#else
+  (void)n;
+#endif
+}
+
+void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
+  if (!log_display_on || pid <= 1) return;
+  const char *names[UiCount] = {"WindowServer", "loginwindow", "Setup Assistant",
+                                "Finder", "Dock", "SystemUIServer", "q8b-renderd", "Language Chooser"};
+  for (unsigned i = 0; i < UiCount; ++i) {
+    // macOS reaps the old xpcproxy image *after* the target exec with the same PID.
+    // The exiting image must match the observed service as well as its PID.
+    if (strcmp(name, names[i])) continue;
+    if (activated) {
+      __atomic_fetch_add(&q8b_ui_execs, 1u, __ATOMIC_RELAXED);
+      __atomic_store_n(&q8b_ui_pids[i], pid, __ATOMIC_RELEASE);
+    } else {
+      __atomic_fetch_add(&q8b_ui_exits, 1u, __ATOMIC_RELAXED);
+      if (__atomic_compare_exchange_n(&q8b_ui_pids[i], &pid, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        __atomic_store_n(&q8b_ui_wait_status[i], status, __ATOMIC_RELAXED);
+    }
+    break;
+  }
+}
+
 // Where the writer's round is: the step (set before every call that leaves this file, so a round that never ends names the call it is
 // in), the round's start in log ticks (0 between rounds) and the step's start. The round watch (round_watch) and the panic flush read
 // them; the [log round] row gives each round's time.
@@ -826,6 +888,20 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     proc_name(1, name, sizeof name);
     snprintf(row, sizeof row, "[initproc] pid=1 name=%s", name[0] ? name : "pending");
     at = put(out, at, cap, row, sizeof row);
+  }
+  if (log_display_on) {
+    char row[512] = {0};
+    if (q8b_display_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (q8b_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (q8b_uart_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    q8b_ui_status(row, sizeof row);
+    at = put(out, at, cap, row, sizeof row);
+#if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
+    if (q8b_footprint_status(row, sizeof row)) {
+      at = put(out, at, cap, "[q8b-footprint]", 16);
+      at = put(out, at, cap, row, sizeof row);
+    }
+#endif
   }
   {
     uint64_t frequency, virtual_counter, second = 0;
@@ -869,7 +945,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
   }
   // The Data store's counters (NativeRamBlock), a row of their own: the ext slots they once shared are taken by other kits.
-  if (&native_data_persist_state && native_data_persist_state) {
+  if (&native_data_persist_state && (native_data_persist_state || log_display_on)) {
     char row[400];
     snprintf(row, sizeof row, boot_log_dc_fmt_31, native_data_persist_state,
              native_data_persist_header, native_data_persist_gpt, native_data_persist_gpt_after, (unsigned long long)native_data_persist_first_lba,
@@ -877,6 +953,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              (unsigned long long)native_data_persist_syncs, (unsigned long long)native_data_persist_errors, (unsigned long long)native_data_persist_pages);
     at = put(out, at, cap, "[data]", 8);
     at = put(out, at, cap, row, sizeof row);
+    if (!native_data_persist_state) {
+      snprintf(row, sizeof row, "[q8b-ram] bytes=%llu wr=%llu fail=%llu",
+               (unsigned long long)native_ram_block_resident_bytes,
+               (unsigned long long)native_ram_block_writes,
+               (unsigned long long)native_ram_block_failures);
+      at = put(out, at, cap, row, sizeof row);
+    }
     // Disk requests (count/MiB/ms, gate wait, longest in us), synchronize (count/ms/bitmap blocks, timer-started), store commands.
     if (&native_data_io_reads && &native_data_write_back) {
       uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
@@ -2964,7 +3047,7 @@ static uint32_t log_group_on;
 static const char boot_log_tag_obs3[] __attribute__((section("__DATA_CONST,__const"))) = "obs3";
 static const struct {const char *prefix; uint8_t group;} log_tags[] = {
   {"gpu dcvs", LogPower}, {"gpu", LogGpu}, {"ring", LogGpu}, {"ib]", LogGpu}, {"fence", LogGpu}, {"metal", LogGpu}, {"mfb", LogGpu},
-  {boot_log_tag_obs3, LogGpu}, {"bo ", LogGpu}, {"mem]", LogGpu}, {"maint", LogGpu}, {"submit us", LogGpu}, {"vm ", LogGpu}, {"import", LogGpu}, {"walk", LogGpu}, {"coherence", LogGpu},
+  {boot_log_tag_obs3, LogGpu}, {"bo ", LogGpu}, {"mem]", LogSys}, {"maint", LogGpu}, {"submit us", LogGpu}, {"vm ", LogGpu}, {"import", LogGpu}, {"walk", LogGpu}, {"coherence", LogGpu},
   {"display", LogDisplay}, {"direct scanout", LogDisplay}, {"scanout", LogDisplay}, {"dpu", LogDisplay}, {"swap", LogDisplay},
   {"wifi", LogWifi}, {"qrtr", LogWifi},
   {"audio", LogAudio}, {"mic", LogAudio}, {"amps", LogAudio}, {"adsp", LogAudio},
@@ -2991,7 +3074,8 @@ static size_t log_groups_filter(char *text, size_t length) {
     size_t end = in; while (end < length && text[end] != '\n') ++end;
     const size_t line = end - in + (end < length ? 1 : 0);
     if (text[in] == '[') {
-      keep = !strncmp(text + in, "[panic]", 7) || (log_diag_on && !strncmp(text + in, "[diag]", 6)) ||
+      keep = !strncmp(text + in, "[panic]", 7) || (log_gpu_on && !strncmp(text + in, "[mem]", 5)) ||
+             (log_diag_on && !strncmp(text + in, "[diag]", 6)) ||
              (log_group_on >> log_tag_group(text + in + 1)) & 1;
     } else if (text[in] == '#') keep = 1;
     if (keep) {if (out != in) memmove(text + out, text + in, line); out += line;}
@@ -3002,7 +3086,7 @@ static size_t log_groups_filter(char *text, size_t length) {
 }
 
 // diag=1: the kernel messages a latency analysis needs (bl_latency_message) are copied into the slot of the round that saw them,
-// under "[diag msgs]". The message area keeps only the newest 512 KiB of the stream, while the
+// under "[diag msgs]". The message area keeps only the newest 4 MiB of the stream, while the
 // slot ring holds slot_count rounds, longer than a run, so these lines survive a full message area. Taken from the stream ring
 // between the last complete line already scanned and the newest newline; a line still being written waits for the next round.
 static uint64_t diag_msg_scan;   // stream offset of the first byte not scanned yet
@@ -3274,6 +3358,10 @@ static void writer(void *arg, wait_result_t result) {
     h.diag_first = diag_first; h.diag_bytes = diag_bytes;
     IOLockUnlock(export_lock);
     if (writer_lock) IOLockUnlock(writer_lock);
+    if (log_display_on) {
+      q8b_input_tick(now, ui_pid(7));
+      q8b_display_export(now, h.tag);
+    }
     LOG_AT("diag tick");
     if (diag == 1 && &boot_diag_shot_tick) boot_diag_shot_tick(now);
     LOG_AT("diag start");
@@ -3506,11 +3594,8 @@ void boot_log_tick(unsigned now) {
     checkpoint_buffer = IOMallocAligned(LogBlock, LogBlock);
   }
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
-  uint32_t diag = 0;
-  // The process stack worker: with diag=1, or on its own with boot-ui-trace=1 (the worker checks that switch).
-  uint32_t trace = 0;
-  if ((PE_parse_boot_argn("diag", &diag, sizeof diag) && diag == 1) ||
-      (PE_parse_boot_argn("boot-ui-trace", &trace, sizeof trace) && trace == 1)) boot_process_start();
+  // The worker independently selects stack tracing and UART memory sampling.
+  boot_process_start();
 #endif
   thread_t thread;
   if (kernel_thread_start_priority(writer, 0, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) thread_deallocate(thread);

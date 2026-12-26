@@ -132,6 +132,16 @@ FlushBootLogOnPanic ==
   /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, q8bReady, bootLogWasActive,
                  smmuSpan, cb0BypassIntact, panicOccurred, panicDumped, resetKind>>
 
+\* A timed RAM trial can fail before IOPlatformExpert is ready. The early
+\* logger already owns its queue and can finish its dump without a rebind.
+DumpBeforePlatform ==
+  /\ panicOccurred /\ ~panicDumped /\ owner = "EarlyLog"
+  /\ q8bReady /\ utrlRunning /\ ~doorbellBusy /\ ~bootLogWasActive
+  /\ panicDumped' = TRUE
+  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, q8bReady, bootLogState,
+                 bootLogWasActive, smmuSpan, cb0BypassIntact, panicOccurred,
+                 bootLogFlushed, resetKind>>
+
 \* BootReset.c Step 2: quiesce UTRL (if running) and rebind q8b_ufs_log_panic_dump()
 QuiesceForPanicDump ==
   /\ panicOccurred
@@ -201,6 +211,7 @@ Next ==
   \/ OpenBootLog
   \/ TriggerPanic
   \/ FlushBootLogOnPanic
+  \/ DumpBeforePlatform
   \/ QuiesceForPanicDump
   \/ DumpPanicToEarlyLog
   \/ PsciResetAfterPanic

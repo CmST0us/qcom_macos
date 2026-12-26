@@ -1,5 +1,9 @@
 .PHONY: flash-edl flash-fastboot flash-adb-dev boot-once harvest
 
+.PHONY: m4-console
+m4-console:
+	@"$(Q8B_PYTHON)" -u ./scripts/40-deploy/m4-console.py
+
 .PHONY: m3b-backup m3b-check m3b-arm m3b-capture m3b-run
 m3b-backup m3b-check m3b-arm m3b-capture m3b-run:
 	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/m3b-device.py $(patsubst m3b-%,%,$@)
@@ -24,3 +28,7 @@ boot-once:
 
 harvest:
 	@bash "$(Q8B_TOP)/scripts/40-deploy/harvest-logs.sh" $(FLASH_ARGS)
+
+.PHONY: m4-diagnose
+m4-diagnose:
+	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/m3b-device.py diagnose

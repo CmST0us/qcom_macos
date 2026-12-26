@@ -328,8 +328,8 @@ static void con_puts(EFI_SYSTEM_TABLE *st, const CHAR16 *s) {
         st->ConOut->OutputString(st->ConOut, (CHAR16 *)s);
 }
 
-static EFI_STATUS read_file_limit(EFI_BOOT_SERVICES *BS, EFI_FILE_PROTOCOL *root,
-                                  const CHAR16 *path, void **out_buf, UINTN *out_sz, UINTN limit) {
+static EFI_STATUS open_file_limit(EFI_FILE_PROTOCOL *root, const CHAR16 *path, UINTN limit,
+                                  EFI_FILE_PROTOCOL **file, UINTN *size) {
     EFI_FILE_PROTOCOL *f = NULL;
     EFI_STATUS st = root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ, 0);
     if (EFI_ERROR(st)) return st;
@@ -339,22 +339,33 @@ static EFI_STATUS read_file_limit(EFI_BOOT_SERVICES *BS, EFI_FILE_PROTOCOL *root
     UINTN info_sz = sizeof(info_buf);
     EFI_GUID fi_guid = gEfiFileInfoGuid;
     st = f->GetInfo(f, &fi_guid, &info_sz, &info_buf);
-    if (EFI_ERROR(st)) { f->Close(f); return st; }
+    if (st != EFI_SUCCESS) { f->Close(f); return st; }
 
-    if (info_sz < offsetof(EFI_FILE_INFO, FileName) || (info_buf.info.Attribute & EFI_FILE_DIRECTORY) ||
+    if (info_sz < offsetof(EFI_FILE_INFO, FileName) || info_sz > sizeof(info_buf) ||
+        (info_buf.info.Attribute & EFI_FILE_DIRECTORY) ||
         !info_buf.info.FileSize || info_buf.info.FileSize > limit) {
         f->Close(f);
         return EFI_UNSUPPORTED;
     }
-    UINT64 fsz = info_buf.info.FileSize;
+    *file = f;
+    *size = info_buf.info.FileSize;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS read_file_limit(EFI_BOOT_SERVICES *BS, EFI_FILE_PROTOCOL *root,
+                                  const CHAR16 *path, void **out_buf, UINTN *out_sz, UINTN limit) {
+    EFI_FILE_PROTOCOL *f = NULL;
+    UINTN fsz;
+    EFI_STATUS st = open_file_limit(root, path, limit, &f, &fsz);
+    if (st != EFI_SUCCESS) return st;
     void *buf = NULL;
-    st = BS->AllocatePool(EfiLoaderData, (UINTN)fsz, &buf);
+    st = BS->AllocatePool(EfiLoaderData, fsz, &buf);
     if (EFI_ERROR(st) || !buf) { f->Close(f); return EFI_ERROR(st) ? st : EFI_OUT_OF_RESOURCES; }
 
-    UINTN rsz = (UINTN)fsz;
+    UINTN rsz = fsz;
     st = f->Read(f, &rsz, buf);
     f->Close(f);
-    if (EFI_ERROR(st) || rsz != (UINTN)fsz) {
+    if (EFI_ERROR(st) || rsz != fsz) {
         BS->FreePool(buf);
         return EFI_ERROR(st) ? st : EFI_BUFFER_TOO_SMALL;
     }
@@ -400,8 +411,14 @@ static EFI_STATUS copy_trial_file(EFI_BOOT_SERVICES *bs, struct kernel_file *fil
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS split_bundle(struct kernel_volume *volume, UINT8 *data, UINTN size,
-                               struct trial_inputs *trial, LOGBUF *lb) {
+struct bundle_layout {
+    struct fb_bundle_sizes lengths;
+    struct fb_bundle_runtime runtime;
+};
+
+/* The entire suffix is literal for both delta versions. Check both size tables before
+ * using any untrusted offset or reading the installed kernel. */
+static EFI_STATUS inspect_bundle(const UINT8 *data, UINTN size, struct bundle_layout *layout) {
     struct fb_bundle_sizes lengths;
     if (size < sizeof(lengths)) return EFI_INVALID_PARAMETER;
     memcpy(&lengths, data + size - sizeof(lengths), sizeof(lengths));
@@ -410,26 +427,126 @@ static EFI_STATUS split_bundle(struct kernel_volume *volume, UINT8 *data, UINTN 
         !lengths.kernel || !lengths.adt || lengths.adt > 16 * 1024 * 1024 ||
         lengths.seed < 32 || !lengths.args || lengths.args > 990) return EFI_INVALID_PARAMETER;
 
-    UINT8 *adt = data + lengths.kernel;
-    UINT8 *seed = adt + lengths.adt;
-    UINT8 *args = seed + lengths.seed;
+    const UINT8 *seed = data + lengths.kernel + lengths.adt;
+    const UINT8 *args = seed + lengths.seed;
     for (UINTN i = 0; i < 8; i++) if (seed[i] != "DBRDISK1"[i]) return EFI_INVALID_PARAMETER;
     for (UINTN i = 0; i < lengths.args; i++) {
         if (args[i] < 0x20 || args[i] > 0x7e) return EFI_INVALID_PARAMETER;
     }
-    /* All bytes after the kernel have independent owners. DarwinBoot closes
-     * the kernel file before it opens the ADT or consumes the seed. */
-    EFI_BOOT_SERVICES *bs = volume->bs;
+    struct fb_bundle_runtime rt = {0};
     UINTN extra = size - sizeof(lengths) - (UINTN)base;
     if (extra) {
-        struct fb_bundle_runtime rt;
         if (extra < sizeof(rt)) return EFI_INVALID_PARAMETER;
-        memcpy(&rt, data + base + extra - sizeof(rt), sizeof(rt));
+        memcpy(&rt, data + size - sizeof(lengths) - sizeof(rt), sizeof(rt));
         if ((UINT64)rt.trust + rt.addon != extra - sizeof(rt) ||
             rt.trust < 8 || rt.trust > 16 * 1024 * 1024 ||
             rt.addon < 24 || rt.addon > 64 * 1024 * 1024) return EFI_INVALID_PARAMETER;
-        if (EFI_ERROR(copy_trial_file(bs, &volume->trust, data + base, rt.trust)) ||
-            EFI_ERROR(copy_trial_file(bs, &volume->addon, data + base + rt.trust, rt.addon)))
+    }
+    layout->lengths = lengths;
+    layout->runtime = rt;
+    return EFI_SUCCESS;
+}
+
+#define QFD2_BASE_SIZE 142950400u
+#define QFD2_TAIL_SIZE (6u * 1024u * 1024u)
+
+static EFI_STATUS xor_from_file(EFI_FILE_PROTOCOL *file, UINT8 *dest, UINTN length,
+                                UINT8 *scratch, UINTN capacity) {
+    while (length) {
+        UINTN count = length < capacity ? length : capacity;
+        UINTN read = count;
+        EFI_STATUS st = file->Read(file, &read, scratch);
+        if (st != EFI_SUCCESS) return st;
+        if (read != count) return EFI_DEVICE_ERROR;
+        for (UINTN i = 0; i < count; i++) dest[i] ^= scratch[i];
+        dest += count;
+        length -= count;
+    }
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS restore_mapped(EFI_FILE_PROTOCOL *file, UINT8 *kernel, UINTN size,
+                                 const UINT32 *offsets, UINTN count, UINT8 *scratch, UINTN capacity) {
+    UINTN cursor = 0;
+    for (UINTN i = 0; i < count; ++i) {
+        UINTN length = size < FB_DELTA_BLOCK ? size : FB_DELTA_BLOCK;
+        if (offsets[i] != cursor) {
+            if (!file->SetPosition) return EFI_UNSUPPORTED;
+            EFI_STATUS st = file->SetPosition(file, offsets[i]);
+            if (st != EFI_SUCCESS) return st;
+        }
+        EFI_STATUS st = xor_from_file(file, kernel, length, scratch, capacity);
+        if (st != EFI_SUCCESS) return st;
+        cursor = offsets[i] + length;
+        kernel += length;
+        size -= length;
+    }
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS restore_delta(EFI_FILE_PROTOCOL *root, UINT8 *kernel, UINTN kernel_size,
+                                UINT8 *scratch, UINTN capacity, const UINT32 *offsets, UINTN count, LOGBUF *lb) {
+    if (offsets) {
+        if (count != (kernel_size + FB_DELTA_BLOCK - 1) / FB_DELTA_BLOCK || offsets[0])
+            return EFI_INVALID_PARAMETER;
+        for (UINTN i = 0; i < count; ++i) {
+            UINTN length = kernel_size - i * FB_DELTA_BLOCK;
+            if (length > FB_DELTA_BLOCK) length = FB_DELTA_BLOCK;
+            if (offsets[i] > QFD2_BASE_SIZE - length) return EFI_INVALID_PARAMETER;
+        }
+    }
+    EFI_FILE_PROTOCOL *file = NULL;
+    UINTN base_size;
+    EFI_STATUS st = open_file_limit(root, Q8B_KERNEL_PATH, QFD2_BASE_SIZE, &file, &base_size);
+    if (st != EFI_SUCCESS) return st;
+    if (base_size != QFD2_BASE_SIZE) {
+        file->Close(file);
+        return EFI_UNSUPPORTED;
+    }
+    if (offsets) {
+        st = restore_mapped(file, kernel, kernel_size, offsets, count, scratch, capacity);
+        EFI_STATUS closed = file->Close(file);
+        if (st != EFI_SUCCESS) return st;
+        if (closed != EFI_SUCCESS) return closed;
+        lb_str(lb, "QFD3 restored kernel blocks="); lb_dec(lb, count);
+        lb_str(lb, " base="); lb_dec(lb, base_size); lb_str(lb, "\r\n");
+        return EFI_SUCCESS;
+    }
+    /* The prelinked tables move with the end of the Mach-O. The base ranges
+     * may overlap when the new kernel grows, so seek to the exact tail. */
+    UINTN tail = kernel_size >= QFD2_TAIL_SIZE && base_size >= QFD2_TAIL_SIZE ? QFD2_TAIL_SIZE : 0;
+    UINTN prefix = kernel_size - tail;
+    if (prefix > base_size) prefix = base_size;
+    if (capacity > 1024 * 1024) capacity = 1024 * 1024;
+    st = xor_from_file(file, kernel, prefix, scratch, capacity);
+    if (st == EFI_SUCCESS && tail) {
+        if (prefix != base_size - tail)
+            st = file->SetPosition ? file->SetPosition(file, base_size - tail) : EFI_UNSUPPORTED;
+        if (st == EFI_SUCCESS)
+            st = xor_from_file(file, kernel + kernel_size - tail, tail, scratch, capacity);
+    }
+    EFI_STATUS closed = file->Close(file);
+    if (st != EFI_SUCCESS) return st;
+    if (closed != EFI_SUCCESS) return closed;
+    lb_str(lb, "QFD2 restored kernel prefix="); lb_dec(lb, prefix);
+    lb_str(lb, " tail="); lb_dec(lb, tail);
+    lb_str(lb, " base="); lb_dec(lb, base_size); lb_str(lb, "\r\n");
+    return EFI_SUCCESS;
+}
+
+/* All bytes after the kernel have independent owners. DarwinBoot closes
+ * the kernel file before it opens the ADT or consumes the seed. */
+static EFI_STATUS split_bundle(struct kernel_volume *volume, const struct bundle_layout *layout,
+                               struct trial_inputs *trial, LOGBUF *lb) {
+    EFI_BOOT_SERVICES *bs = volume->bs;
+    struct fb_bundle_sizes lengths = layout->lengths;
+    struct fb_bundle_runtime rt = layout->runtime;
+    UINT8 *adt = volume->kernel.data + lengths.kernel;
+    UINT8 *seed = adt + lengths.adt;
+    if (rt.trust) {
+        UINT8 *trust = seed + lengths.seed + lengths.args;
+        if (EFI_ERROR(copy_trial_file(bs, &volume->trust, trust, rt.trust)) ||
+            EFI_ERROR(copy_trial_file(bs, &volume->addon, trust + rt.trust, rt.addon)))
             return EFI_OUT_OF_RESOURCES;
         lb_str(lb, "QFB2 trust="); lb_dec(lb, rt.trust);
         lb_str(lb, " addon="); lb_dec(lb, rt.addon); lb_str(lb, "\r\n");
@@ -439,7 +556,6 @@ static EFI_STATUS split_bundle(struct kernel_volume *volume, UINT8 *data, UINTN 
     if (EFI_ERROR(bs->AllocatePool(EfiLoaderData, (UINTN)lengths.seed + lengths.args, &sidecar)) || !sidecar)
         return EFI_OUT_OF_RESOURCES;
     bs->CopyMem(sidecar, seed, (UINTN)lengths.seed + lengths.args);
-    volume->kernel.length = lengths.kernel;
     trial->seed = sidecar;
     trial->seed_size = lengths.seed;
     trial->args = (char *)sidecar + lengths.seed;
@@ -450,11 +566,27 @@ static EFI_STATUS split_bundle(struct kernel_volume *volume, UINT8 *data, UINTN 
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS unpack_kernel(struct kernel_volume *volume, const struct fb_payload *p,
+static EFI_STATUS unpack_kernel(EFI_FILE_PROTOCOL *root, struct kernel_volume *volume, struct fb_payload *p,
                                 UINTN size, struct trial_inputs *trial, LOGBUF *lb) {
     if (!fb_payload_valid(p, size)) return EFI_INVALID_PARAMETER;
-    int bundle = p->magic == FB_BUNDLE_MAGIC;
+    int mapped = p->magic == FB_MAPPED_MAGIC;
+    int delta = p->magic == FB_DELTA_MAGIC || mapped;
+    int bundle = p->magic == FB_BUNDLE_MAGIC || delta;
     if (bundle != (trial != NULL)) return EFI_INVALID_PARAMETER;
+    UINT8 *stream = p->packed;
+    UINTN stream_size = p->packed_size;
+    const UINT32 *offsets = NULL;
+    UINT32 count = 0;
+    if (mapped) {
+        if (stream_size < sizeof(count)) return EFI_INVALID_PARAMETER;
+        memcpy(&count, stream, sizeof(count));
+        if (!count || count > FB_KERNEL_LIMIT / FB_DELTA_BLOCK) return EFI_INVALID_PARAMETER;
+        UINTN table_size = (1u + count) * sizeof(UINT32);
+        if (table_size >= stream_size) return EFI_INVALID_PARAMETER;
+        offsets = (const UINT32 *)(stream + sizeof(count));
+        stream += table_size;
+        stream_size -= table_size;
+    }
     lb_str(lb, bundle ? "QFB2 id=" : "USB boot id="); lb_hex(lb, p->request_id, 8);
     lb_str(lb, bundle ? " unpacked=" : " kernel="); lb_dec(lb, p->kernel_size);
     lb_str(lb, " lz4="); lb_dec(lb, p->packed_size); lb_str(lb, "\r\n");
@@ -463,30 +595,44 @@ static EFI_STATUS unpack_kernel(struct kernel_volume *volume, const struct fb_pa
     EFI_BOOT_SERVICES *bs = volume->bs;
     EFI_STATUS st = bs->AllocatePool(EfiLoaderData, p->kernel_size, &data);
     if (EFI_ERROR(st) || !data) return EFI_OUT_OF_RESOURCES;
-    int decoded = LZ4_decompress_safe((const char *)p->packed, data, p->packed_size, p->kernel_size);
+    int decoded = LZ4_decompress_safe((const char *)stream, data, (int)stream_size, p->kernel_size);
+    struct bundle_layout layout = {0};
+    if (decoded != (int)p->kernel_size) goto corrupt;
+    if (bundle && inspect_bundle(data, p->kernel_size, &layout) != EFI_SUCCESS) goto corrupt;
+    if (delta) {
+        /* The nonempty LZ4 block is no longer needed. Reuse it for bounded
+         * reads from the same ESP that supplied the consumed request. */
+        st = restore_delta(root, data, layout.lengths.kernel, stream, stream_size, offsets, count, lb);
+        if (st != EFI_SUCCESS) {
+            log_status(lb, mapped ? "QFD3 read kernel.macho" : "QFD2 read kernel.macho", st);
+            goto corrupt;
+        }
+    }
     UINT32 crc = 0;
     const UINT8 *kernel = NULL;
     size_t length = 0;
-    if (decoded != (int)p->kernel_size || !bs->CalculateCrc32 ||
-        bs->CalculateCrc32(data, p->kernel_size, &crc) != EFI_SUCCESS || crc != p->kernel_crc32) {
-        bs->FreePool(data);
-        lb_str(lb, bundle ? "Rejected corrupt or invalid QFB2\r\n" :
-                            "Rejected corrupt or invalid USB kernel\r\n");
-        return EFI_DEVICE_ERROR;
-    }
+    if (!bs->CalculateCrc32 || bs->CalculateCrc32(data, p->kernel_size, &crc) != EFI_SUCCESS ||
+        crc != p->kernel_crc32) goto corrupt;
+    UINTN kernel_size = bundle ? layout.lengths.kernel : p->kernel_size;
+    if (fb_boot_image(data, kernel_size, &kernel, &length, NULL, 0) ||
+        kernel != data || length != kernel_size) goto corrupt;
     volume->kernel.data = data;
-    volume->kernel.length = p->kernel_size;
+    volume->kernel.length = kernel_size;
     if (bundle) {
-        st = split_bundle(volume, data, p->kernel_size, trial, lb);
+        st = split_bundle(volume, &layout, trial, lb);
         if (st != EFI_SUCCESS) return st;
     }
-    if (fb_boot_image(data, volume->kernel.length, &kernel, &length, NULL, 0) ||
-        kernel != data || length != volume->kernel.length) return EFI_INVALID_PARAMETER;
     lb_str(lb, bundle ? "Verified QFB2 crc32=" : "Verified USB Mach-O crc32=");
     lb_hex(lb, crc, 8); lb_str(lb, "\r\n");
     volume->on_read = bundle ? record_bundle_read : record_kernel_read;
     volume->log = lb;
     return EFI_SUCCESS;
+
+corrupt:
+    bs->FreePool(data);
+    lb_str(lb, bundle ? "Rejected corrupt or invalid QFB2\r\n" :
+                        "Rejected corrupt or invalid USB kernel\r\n");
+    return EFI_DEVICE_ERROR;
 }
 
 static enum usb_request consume_boot_request(EFI_FILE_PROTOCOL *root, struct kernel_volume *volume,
@@ -512,7 +658,7 @@ static enum usb_request consume_boot_request(EFI_FILE_PROTOCOL *root, struct ker
     log_status(lb, trial ? "Reopen BOOT_XNU.FLAG (expect EFI_NOT_FOUND)" :
                "Reopen FBBOOT.LZ4 (expect EFI_NOT_FOUND)", check);
     if (st == EFI_SUCCESS && removed == EFI_SUCCESS && check == EFI_NOT_FOUND) {
-        st = unpack_kernel(volume, packed, size, trial, lb);
+        st = unpack_kernel(root, volume, packed, size, trial, lb);
         log_status(lb, trial ? "Unpack QFB2" : "Unpack FBBOOT.LZ4", st);
     }
     if (packed) volume->bs->FreePool(packed);

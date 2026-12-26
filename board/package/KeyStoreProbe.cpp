@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Mutually exclusive offline probes: unchanged target keystore loading, or
-// ephemeral notification-only service. Neither supplies keys or unlock state.
+// The board selects the UniXNU software keystore or the original service.
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSKext.h>
@@ -142,6 +141,11 @@ int native_aks_passcode_reset(void) {
 }
 #ifdef SHENG_HAVE_AKS_KEYBAG_FILE
 static IOLock *volatile gKeybagLock = nullptr;
+static bool trace_keybag_setup(void) {
+    unsigned trace = 0;
+    return PE_parse_boot_argn("boot-ui-trace", &trace, sizeof trace) && trace == 1;
+}
+
 static IOLock *keybag_lock_get(void) {
     IOLock *lk = __atomic_load_n(&gKeybagLock, __ATOMIC_ACQUIRE);
     if (!lk) {
@@ -213,13 +217,18 @@ static void native_aks_keybag_try_load(void) {
     }
     memset(buf, 0, kDual);
     int err = unixnu::aks_keybag_file::loadDualSlots(native_owner_data_device, buf);
+    int32_t result = kIOReturnNotReady;
     if (err == 0 || err == ENOENT) {
-        (void)native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
+        result = native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
     } else {
         // Any non-ENOENT error (e.g. bad permissions/device/read failure) leaves keybag uninitialized/closed.
         __atomic_store_n(&gKeybagLoaded, 2u, __ATOMIC_RELEASE);
     }
     native_aks_keybag_free_scratch(buf, kDual);
+    if (trace_keybag_setup()) {
+        printf("[Q8B] AKS Data stage=%d read=%d load=0x%x\n",
+               native_owner_data_stage, err, static_cast<unsigned>(result));
+    }
 }
 #endif
 static void aks_publish(void) {
@@ -324,6 +333,14 @@ void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_
         __atomic_store_n(&slot->seq, 0u, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQ_REL);
         const int32_t pid = &proc_selfpid ? proc_selfpid() : 0;
+#ifdef SHENG_HAVE_AKS_KEYBAG_FILE
+        // Only the two initial state queries. Keep credentials and buffers out of BootLog.
+        if (selector == 84 && scalar_in_count == 4 && (scalar_in0 == 17 || scalar_in0 == 26) &&
+            trace_keybag_setup()) {
+            printf("[Q8B] AKS query pid=%d op=%u rc=0x%x\n",
+                   pid, static_cast<unsigned>(scalar_in0), static_cast<unsigned>(result));
+        }
+#endif
         __atomic_store_n(&slot->pid, pid, __ATOMIC_RELAXED);
         __atomic_store_n(&slot->selector, selector, __ATOMIC_RELAXED);
         __atomic_store_n(&slot->in_count, scalar_in_count, __ATOMIC_RELAXED);

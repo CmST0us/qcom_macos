@@ -6,7 +6,7 @@
  *   FEAT_FlagM2  : AXFLAG, XAFLAG
  *   FEAT_JSCVT   : FJCVTZS Wd, Dn
  *   FEAT_FRINTTS : FRINT32Z/X, FRINT64Z/X (scalar S/D and vector 2S/4S/2D)
- *   MRS DIT      : EL0 read of the saved PSTATE.DIT bit
+ *   EL0 DIT/SB   : optional timing-mode API fallback for the Armv8.2 CPUs
  * Compiled with -mgeneral-regs-only (zero FP/NEON instructions inside the emulator).
  */
 #include <stdint.h>
@@ -284,12 +284,23 @@ int q8b_isa_emu_step(uint32_t w, struct q8b_emu_io *io) {
     io->gpr_val = 0ULL;
     io->write_cpsr = 0U;
 
-    /* MRS Xt, DIT. Report the actual exception frame's DIT field. The
-     * feature register and writes to PSTATE remain hardware-defined. */
+    /* The macOS arm64e build of libplatform assumes v8.4 or newer. Match
+     * its optional timing API on cores without DIT: report only real saved
+     * state and use its portable speculation barrier. Never advertise DIT
+     * or invent an enabled bit. Only undefined EL0 instructions get here. */
     if ((w & 0xffffffe0U) == 0xd53b42a0U && (io->cpsr & 0x1fU) == 0) {
         io->gpr_rd = w & 31U;
         io->write_gpr = io->gpr_rd != 31U;
         io->gpr_val = io->cpsr & (1U << 24);
+        __atomic_fetch_add(&q8b_isa_emu_count, 1ULL, __ATOMIC_RELAXED);
+        return 1;
+    }
+
+    if ((io->cpsr & 0x1fU) == 0 && (w == 0xd50330ffU ||
+        ((w == 0xd503415fU || w == 0xd503405fU) && !(io->cpsr & (1U << 24))))) {
+        /* SB, or the immediate timing-mode requests. An unavailable
+         * hardware feature stays unavailable. Preserve all exception state. */
+        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
         __atomic_fetch_add(&q8b_isa_emu_count, 1ULL, __ATOMIC_RELAXED);
         return 1;
     }

@@ -398,6 +398,10 @@ struct q8b_msgbuf {
 extern struct q8b_msgbuf *msgbufp;
 static volatile int q8b_panic_dumped = 0;
 
+int q8b_ufs_log_early_active(void) {
+    return q8b_ready && !q8b_panic_dumped;
+}
+
 void q8b_ufs_log_panic_dump(const char *panic_text) {
     if (__atomic_exchange_n(&q8b_panic_dumped, 1, __ATOMIC_ACQ_REL)) return;
     __asm__ volatile("msr daifset, #2" ::: "memory");

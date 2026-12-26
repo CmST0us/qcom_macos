@@ -1,0 +1,18 @@
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -117,5 +117,7 @@
+ 	int old_cons_ops = cons_ops_index;
+ 
+-	if (serial_console_enabled) {
++	/* On arm64 the selected console is read-only after lockdown.
++	 * GOP handoff can reselect the early boot serial console. */
++	if (serial_console_enabled && old_cons_ops != SERIAL_CONS_OPS) {
+ 		cons_ops_index = SERIAL_CONS_OPS;
+ 	}
+@@ -136,5 +138,5 @@
+ 		squawked = TRUE;
+ 		printf("switch_to_old_console: unknown ops %d\n", ops);
+-	} else {
++	} else if (cons_ops_index != ops) {
+ 		cons_ops_index = ops;
+ 	}

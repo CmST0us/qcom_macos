@@ -1,0 +1,15 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9997,6 +9997,10 @@
+ 	vnode_t probe = NULLVP;
+ 	native_gpu_addon_stage = 1;
+-	native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
+-	    vfs_context_current());
++	uint32_t cpu_metal = 0;
++	PE_parse_boot_argn("q8b-metal", &cpu_metal, sizeof(cpu_metal));
++	const char *info_plist = cpu_metal == 1 ?
++	    "/Library/GPUBundles/XnuCpuMetal.bundle/Contents/Info.plist" :
++	    "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist";
++	native_gpu_addon_status = vnode_lookup(info_plist, 0, &probe, vfs_context_current());
+ 	if (!native_gpu_addon_status) {
+ 		vnode_put(probe);

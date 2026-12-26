@@ -27,6 +27,7 @@ include = [
   "VirtioMmioBlock",
   "RamBlock",
   "SoftwareAES",
+  "GopFramebuffer",
   "AppleKeyStoreState",
 ]
 
@@ -44,10 +45,13 @@ archives = [
   "component:RamBlock",
   "component:AppleKeyStoreState",
   "device:scripts/build-q8b-macos-services.py",
+  "device:scripts/build-q8b-display.py",
+  "device:scripts/build-q8b-ethernet.py",
   "device:scripts/build-q8b-stubs.py",
 ]
 
 [kernel.embedded_components]
+GopFramebuffer = "device:scripts/build-q8b-display.py"
 SoftwareAES = "device:scripts/build-q8b-macos-services.py"
 
 [device_tree]
@@ -82,7 +86,7 @@ target = "macos27"
 build = "26C5035r"
 gpu_addon = false
 data_seed_tool = "scripts/make-macos-data-seed.py"
-skip_setup = true
+skip_setup = false
 data_gib = 10
 boot_shims = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
@@ -108,6 +112,8 @@ vmm-present = 1
 "kern.maxvnodes" = 32768
 
 [adt.chosen.u32]
+display-rotation = 0
+display-scale = 1
 kernel-ctrr-to-be-enabled = 0
 
 [package]

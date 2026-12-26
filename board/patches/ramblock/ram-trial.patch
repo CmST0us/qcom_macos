@@ -1,0 +1,64 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -22,4 +22,5 @@
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
++#include "Q8BRamTrial.h"
+
+ extern "C" {
+@@ -80,4 +81,5 @@
+   SeedDisk big = {};
+   bool isBig = false;
++  Q8BRamTrial trial;
+   uint8_t seedHash[32] = {};
+   persist::Overlay overlay;
+@@ -246,4 +248,5 @@
+     if (storeAttached) { IOLockUnlock(gate); return; }
+     storeAttached = true;
++    if (trial.enabled()) { IOLockUnlock(gate); return; }
+     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
+     if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+@@ -429,4 +432,12 @@
+     seedIdentity(big,context,[](SHA256_CTX &c){SHA256_Init(&c);},[](SHA256_CTX &c,const void *p,size_t n){SHA256_Update(&c,p,n);},
+                  [](SHA256_CTX &c,uint8_t *out){SHA256_Final(out,&c);},seedHash);
++    unsigned requested = 0, compressor = 0;
++    if (PE_parse_boot_argn("q8b-ram", &requested, sizeof requested) && requested == 1) {
++      if (logical != (10ULL << 30) || !&native_ufs_store_mode || native_ufs_store_mode() != 0 ||
++          !PE_parse_boot_argn("vm_compressor", &compressor, sizeof compressor) || compressor != 2) return false;
++      const uint64_t budget = gPhysSize >= (11ULL << 30) ? (3ULL << 30) : (2ULL << 30);
++      if (!trial.open(big, budget)) return false;
++      IOLog("[Q8B] writable RAM Data online, LZ4 budget=%llu\n", budget);
++    }
+     memory=nullptr;
+   }else{
+@@ -512,5 +523,5 @@
+   }
+   uint64_t actual;bool noMemory=false;
+-  if(isBig && !direct) {
++  if(isBig && !direct && !trial.enabled()) {
+     // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what
+     // attaches the store) a disk this size is read from its seed alone; it has no volatile mode, so writes wait.
+@@ -546,6 +557,8 @@
+     } ops={buffer};
+     bool write=buffer->getDirection()==kIODirectionOut;
+-    {
+-    actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);
++    if (trial.enabled()) {
++      actual = trial.transfer(write, block * 512, bytes, ops, noMemory);
++    } else {
++      actual = ramSparseIO(sparse, write, block * 512, bytes, ops, noMemory);
+     }
+     if(!direct && write && actual==bytes && overlay.active && !overlay.readOnly){
+@@ -564,5 +577,5 @@
+     if(write)__atomic_fetch_add(&native_ram_block_writes,1,__ATOMIC_RELAXED);
+     else __atomic_fetch_add(&native_ram_block_reads,1,__ATOMIC_RELAXED);
+-    native_ram_block_resident_bytes=isBig?big.resident:sparse.resident;
++    native_ram_block_resident_bytes = trial.enabled() ? trial.resident() : (isBig ? big.resident : sparse.resident);
+   }else if (buffer->getDirection() == kIODirectionIn) {
+     actual = buffer->writeBytes(0, memory + block * 512, bytes);
+@@ -658,4 +671,5 @@
+ void NativeRamBlock::free()
+ {
++  trial.close();
+   if (flushCall) { thread_call_cancel_wait(flushCall); thread_call_free(flushCall); flushCall = nullptr; }
+   if (dirtyBits) { IOFree(dirtyBits, dirtyBytes); dirtyBits = nullptr; dirtyBytes = 0; overlay.dirty = nullptr; }

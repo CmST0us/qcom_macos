@@ -34,7 +34,11 @@ q8b_flash fastboot --yes
 
 ## M3b 真机启动
 
-Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` 并启动 `notifyd`、`logd`、`opendirectoryd`、`securityd` 和 `WindowServer`。三轮完整续启观察分别持续 100、100、120 秒。图形登录仍停在 `loginwindow` 的 DIT 指令。见 [M3b 构建、双系统试启动与验收](./docs/m3b.md)和[真机记录](./docs/milestones.md)。
+Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` 并启动 `notifyd`、`logd`、`opendirectoryd`、`securityd` 和 `WindowServer`。三轮完整续启观察分别持续 100、100、120 秒。见 [M3b 构建、双系统试启动与验收](./docs/m3b.md)和[真机记录](./docs/milestones.md)。
+
+## M4 真机图形启动
+
+Q8B 已用板载 CPU 运行 Metal 合成器，完成 IOSurface 到 1920×1080 GOP 的半浮点转换和回读。通过 `make m4-console` 已在真机上选择地区、设置新设备并进入辅助功能页。当前等待网络设置的设备注册查询。用 `make m4-display-verify` 验收显示，用 `make m4-verify` 核对包含 Finder 与 Dock 的桌面会话。详见 [M4 构建、取证和诊断](./docs/m4.md)与[逐轮实测结果](./docs/milestones.md)。
 
 ## Q8B USB Fastboot
 
@@ -91,11 +95,11 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 | 路径 | 职责 | Git 跟踪 |
 | --- | --- | --- |
 | `./envsetup.sh` · `./Makefile` · `./mk/*.mk` | Buildroot/Yocto 入口、分层规则与 Docker/Host 调度 | 是 |
-| `./configs/*_defconfig` | 声明式目标配置（独立 EDL / 单核 / M3b / 双系统开发） | 是 |
+| `./configs/*_defconfig` | 声明式目标配置（独立 EDL / 单核 / M3b / M4 / 双系统开发） | 是 |
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
 | `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |
 | `./firmware/` | AArch64 UEFI 探针、Q8BStart、Fastboot 和临时内核交接 | 是 |
-| `./specs/tla/` | [7 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot、临时启动与 Data 续启 | 是 |
+| `./specs/tla/` | [10 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot、临时启动、Data 续启、图形传输、内存试验和串口 | 是 |
 | `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `q8b.sh` | 是 |
 | `./docs/` | [硬件清单](./docs/hardware-inventory.md)、[架构说明](./docs/architecture.md)、[里程碑](./docs/milestones.md) | 是 |
 | `./third_party/pins.json` | 锁定 `UniXNU`、`UniXNU-sheng` 和 LZ4 精确 commit | 是 |

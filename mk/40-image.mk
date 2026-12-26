@@ -1,4 +1,7 @@
-.PHONY: esp-image edl-bundle fastboot-bundle
+.PHONY: esp-image edl-bundle fastboot-bundle test-m4-standalone
+
+test-m4-standalone:
+	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" -B ./scripts/50-verify/test_m4_standalone.py)
 
 ifeq ($(Q8B_USB_FASTBOOT),1)
 esp-image: usb-fastboot

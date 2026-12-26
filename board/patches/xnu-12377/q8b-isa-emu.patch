@@ -78,7 +78,7 @@
 +			proc_t p = current_proc();
 +			if (p &&
 +			    __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 24) {
-+				printf("[Q8B] undefined pid=%d name=%s insn=%08x\n", proc_pid(p), proc_best_name(p), instr);
++				printf("[Q8B] undefined pid=%d name=%s insn=%08x pc=%llx\n", proc_pid(p), proc_best_name(p), instr, (uint64_t)get_saved_state_pc(state));
 +			}
 +		}
 +	}

@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// One unprivileged local renderer per Metal device. The worker only accepts
+// commands from its assigned IOAccelerator channel. Paths are fixed at build.
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/mman.h>
+#include "q8b_render_channel.h"
+#include "render_worker.inc"
+
+#ifndef Q8B_RENDER_CONTENTS
+#define Q8B_RENDER_CONTENTS "/Library/GPUBundles/XnuCpuMetal.bundle/Contents"
+#endif
+#define Q8B_FRAMEWORKS Q8B_RENDER_CONTENTS "/Frameworks/"
+#define Q8B_RENDERD Q8B_RENDER_CONTENTS "/Helpers/q8b-renderd"
+
+static Xm2vDevice *open_renderer(void) {
+    // Mirror Mesa's os_jit_allowed probe to distinguish a refused JIT
+    // allocation from a real Vulkan device or host allocation failure.
+    size_t page = (size_t)getpagesize();
+    void *probe = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (probe == MAP_FAILED) {
+        os_log_error(OS_LOG_DEFAULT, "Q8B renderer: MAP_JIT errno=%d", errno);
+    } else {
+        munmap(probe, page);
+        os_log(OS_LOG_DEFAULT, "Q8B renderer: Mesa JIT mapping available");
+    }
+    void *driver = dlopen(Q8B_FRAMEWORKS "libvulkan_lvp.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!driver) {
+        os_log_error(OS_LOG_DEFAULT, "Q8B renderer: driver failed %{public}s", dlerror());
+        return NULL;
+    }
+    int32_t (*negotiate)(uint32_t *) = dlsym(driver, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    void *get_instance = dlsym(driver, "vk_icdGetInstanceProcAddr");
+    uint32_t version = 7;
+    if (!negotiate || negotiate(&version) || version < 7 || !get_instance) return NULL;
+    Xm2vDevice *device = xm2v_device_open_direct(Q8B_FRAMEWORKS "libvulkan.1.dylib", get_instance, NULL, NULL);
+    if (device) {
+        os_log(OS_LOG_DEFAULT, "Q8B renderer: device ready pid=%d", getpid());
+    } else {
+        os_log_error(OS_LOG_DEFAULT, "Q8B renderer: initialization failed %{public}s", xm2v_last_error());
+    }
+    return device;
+}
+
+#ifndef Q8B_RENDER_HOST_TEST
+static int supervise(void) {
+    if (geteuid() == 0) return 1;
+    io_connect_t manager;
+    if (render_open(kRenderManager, &manager) != KERN_SUCCESS) {
+        os_log_error(OS_LOG_DEFAULT, "Q8B renderer: manager open failed");
+        return 1;
+    }
+    os_log(OS_LOG_DEFAULT, "Q8B renderer: manager active uid=%d", getuid());
+    unsigned active = 0;
+    uint64_t pending;
+    while (render_query(manager, 1, &pending)) {
+        int status;
+        pid_t exited;
+        while ((exited = waitpid(-1, &status, WNOHANG)) > 0) {
+            if (active) --active;
+            if (status) os_log_error(OS_LOG_DEFAULT, "Q8B renderer: worker %d exit=%#x", exited, status);
+        }
+        if (pending && active < 32) {
+            pid_t child;
+            char *argv[] = {Q8B_RENDERD, "--worker", NULL};
+            char *env[] = {"PATH=/usr/bin:/bin", "LP_NUM_THREADS=3", "MESA_SHADER_CACHE_DISABLE=true", NULL};
+            int rc = posix_spawn(&child, argv[0], NULL, NULL, argv, env);
+            if (rc) {
+                os_log_error(OS_LOG_DEFAULT, "Q8B renderer: posix_spawn failed %d", rc);
+                usleep(250000);
+            } else {
+                ++active;
+            }
+        }
+        usleep(pending ? 50000 : 25000);
+    }
+    IOServiceClose(manager);
+    return 1;
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifndef Q8B_RENDER_HOST_TEST
+    if (argc == 1) return supervise();
+    if (argc != 2 || strcmp(argv[1], "--worker") || geteuid() == 0) return 1;
+#endif
+    if (!render_connect(kRenderWorker)) return 1;
+    serve();
+    return 0;
+}

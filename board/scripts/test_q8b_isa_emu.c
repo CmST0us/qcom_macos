@@ -289,7 +289,7 @@ static void test_frint(void) {
     __asm__ volatile("msr fpcr, %0" :: "r"(orig_fpcr));
 }
 
-static void test_dit_read(void) {
+static void test_optional_timing(void) {
     for (unsigned bit = 0; bit <= 1; bit++) {
         for (unsigned rd = 0; rd < 32; rd++) {
             uint32_t saved = 0xa0000000U | (bit << 24);
@@ -301,8 +301,22 @@ static void test_dit_read(void) {
             }
         }
     }
+    const uint32_t optional[] = {0xd503415fU, 0xd503405fU, 0xd50330ffU};
+    for (unsigned i = 0; i < sizeof optional / sizeof optional[0]; i++) {
+        struct q8b_emu_io state = {.cpsr = 0xa0000000U};
+        if (!q8b_isa_emu_step(optional[i], &state) || state.write_gpr ||
+            state.write_cpsr || state.cpsr != 0xa0000000U ||
+            !q8b_isa_emu_step(0xd53b42a8U, &state) || state.gpr_val != 0) {
+            fprintf(stderr, "FAIL optional timing fallback %08x\n", optional[i]);
+            failures++;
+        }
+        state.cpsr = 5;
+        if (q8b_isa_emu_step(optional[i], &state)) failures++;
+        state.cpsr = 1U << 24;
+        if (i < 2 && q8b_isa_emu_step(optional[i], &state)) failures++;
+    }
     struct q8b_emu_io io = {0};
-    if (q8b_isa_emu_step(0xd51b42a8U, &io) || q8b_isa_emu_step(0xd53b42c8U, &io)) {
+    if (q8b_isa_emu_step(0xd503425fU, &io) || q8b_isa_emu_step(0xd51b42a8U, &io) || q8b_isa_emu_step(0xd53b42c8U, &io)) {
         fprintf(stderr, "FAIL unrelated system register access\n");
         failures++;
     }
@@ -314,7 +328,7 @@ static void test_dit_read(void) {
 }
 
 int main(void) {
-    test_dit_read();
+    test_optional_timing();
     test_sha3_sha512();
     test_flagm2();
     test_fjcvtzs();
@@ -323,6 +337,6 @@ int main(void) {
         fprintf(stderr, "FAILED: %d mismatches\n", failures);
         return 1;
     }
-    printf("PASS: 100%% bit-exact differential match against Apple Silicon hardware!\n");
+    printf("PASS: ISA differential tests and unavailable-feature checks\n");
     return 0;
 }

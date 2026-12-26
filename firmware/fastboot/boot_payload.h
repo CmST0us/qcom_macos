@@ -9,9 +9,17 @@
 #define FB_KERNEL_LIMIT (256u * 1024u * 1024u)
 #define FB_PAYLOAD_MAGIC 0x31424651u  /* QFB1 */
 #define FB_BUNDLE_MAGIC  0x32424651u  /* QFB2 */
+#define FB_DELTA_MAGIC   0x32444651u  /* QFD2 */
+#define FB_MAPPED_MAGIC  0x33444651u  /* QFD3 */
+#define FB_DELTA_BLOCK   (256u * 1024u)
 
 /* QFB2 encodes kernel | ADT | DBRDISK1 | boot args | sizes in a single
- * checksummed LZ4 block. All lengths are little endian, excluding the footer. */
+ * checksummed LZ4 block. All lengths are little endian, excluding the footer.
+ * QFD2 XORs the kernel with the installed Mach-O. Align the final 6 MiB by
+ * end when both kernels fit it, and the preceding overlap by start.
+ * QFD3 prefixes the LZ4 stream with a little-endian uint32 count and one
+ * uint32 baseline offset per FB_DELTA_BLOCK of kernel, first offset zero.
+ * packed_size includes this table. Size and CRC32 cover restored QFB2. */
 struct fb_bundle_sizes {
     uint32_t kernel, adt, seed, args;
 };
@@ -35,7 +43,9 @@ struct fb_payload {
 _Static_assert(sizeof(struct fb_payload) == 20, "FBBOOT.LZ4 header size");
 
 static inline int fb_payload_valid(const struct fb_payload *p, size_t size) {
-    return p && size > sizeof(*p) && (p->magic == FB_PAYLOAD_MAGIC || p->magic == FB_BUNDLE_MAGIC) &&
+    return p && size > sizeof(*p) &&
+           (p->magic == FB_PAYLOAD_MAGIC || p->magic == FB_BUNDLE_MAGIC ||
+            p->magic == FB_DELTA_MAGIC || p->magic == FB_MAPPED_MAGIC) &&
            p->kernel_size && p->kernel_size <= FB_KERNEL_LIMIT &&
            p->packed_size == size - sizeof(*p) && p->packed_size <= FB_KERNEL_LIMIT;
 }

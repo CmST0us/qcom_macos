@@ -8,7 +8,9 @@
 | M2：XNU 内核与早期设施 | 真机通过 | 编通 `16 KiB` `arm64e` XNU `12377.121.6` + 80 kext，打通轮询 UFSHCI 日志（`LBA 16..255`）与 `q8b_isa_emu.c` |
 | M3a：存储栈 + SMP（单核/8 核） | 真机通过 | Run 5a R2（单核）与 Run 5b R2（8 核原生 `ICC_SGI1R_EL1`）均完整挂载 `Macintosh HD` / `SystemOS` / `App`，`SHLOG001` v5 `rounds=2 write_errors=0`，停在预期门禁 `offline scratch Data mount failed: 2` |
 | M3b 持久化 Data 与 PID 1 | 真机通过 | 8 核续启，原版 `/sbin/launchd` 完成握手，挂载任务正常退出，末轮连续 60 次观测到 PID 1 为 launchd。 |
-| 工程化重构（Buildroot/Docker + 独立 EDL 包） | 本地 + Docker 通过 | `envsetup.sh`、`Makefile` + `mk/*.mk`、`docker/Dockerfile`、`AUTO_BOOT.FLAG` 独立 512 MiB `esp.img`、LUN 0 `rawprogram0.xml`/`patch0.xml` 与 7 份 TLA+ 规约 |
+| M4 图形合成与显示 | 真机通过 | 1920×1080 GOP 回读、串口键鼠、设置助理地区选择、迁移、语言与辅助功能交互均有真机记录。 |
+| M4 桌面会话 | 进行中 | 设置助理在打开网络设置页前等待 `mdmclient` 的设备注册查询。Finder 和 Dock 尚未启动。 |
+| 工程化重构（Buildroot/Docker + 独立 EDL 包） | 本地 + Docker 通过 | `envsetup.sh`、`Makefile` + `mk/*.mk`、`docker/Dockerfile`、`AUTO_BOOT.FLAG` 独立 512 MiB `esp.img`、LUN 0 `rawprogram0.xml`/`patch0.xml` 与 10 份 TLA+ 规约 |
 
 ## USB Fastboot 真机验收（2026-12-26）
 
@@ -56,8 +58,43 @@ Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BSt
 
 最后两轮内核 SHA-256 为 `cff5347ff7324fe46a0a9f2463eb9818c8dc2615d21078303bed0b1578b975f4`。最终发布包包含独立根镜像，EDL 和整分区 Fastboot 入口完成预演，QEMU 通过独立交权、USB QFB1、TCP4 内存启动和双系统 QFB2 正反例。
 
-## M4–M5 路线图
+## M4 真机图形启动（2026-12-26）
 
-- 图形登录的当前阻塞是 `loginwindow` 读取 DIT 后执行 `MSR DIT, #1`（`0xd503415f`）触发 SIGILL。SC8280XP 真机的 Linux CPU 特性列表未报告 DIT。板级支持只读取保存的 PSTATE.DIT，写入仍由硬件处理。
-- **M4**：GOP `0xc6200000`（`1920×1080` BGRA）macOS 桌面与 `QcomDwc3` USB。
-- **M5**：原生 MDSS DPU 与 Adreno 690 GPU 加速。
+[重现命令和图形链路](./m4.md)使用与 M3b 相同的启动分区和 Data 身份。双系统试验使用 QFD2 或 QFD3 压缩包，UEFI 从常驻内核还原本轮内核，整包 CRC32 一致后交给 DarwinBoot。
+
+| 标签 | 真机结果 |
+| --- | --- |
+| `m3b-edd84187` | GOP、IOSurfaceRoot 和离线 en0 已注册。WindowServer 缺少 Metal 设备，loginwindow 在请求启用 DIT 时收到 SIGILL。 |
+| `m3b-32db98f0` | 兼容可选 DIT 与 SB 后 loginwindow 持续运行。WindowServer 的沙盒限制进程内 JIT。 |
+| `m3b-70e8f728` | IOKit 共享环就绪。dyld 拒绝渲染服务依赖路径中的 `@rpath`。 |
+| `m3b-61f5ba27` | 固定依赖路径后管理进程配对成功。Mesa 的 JIT 能力检查失败。 |
+| `m3b-6c56d20d` | 自有服务使用 `allow-jit` 后创建 llvmpipe 设备。LLVM 默认代码页执行失败。 |
+| `m3b-c059d5a1` | MCJIT 使用 `MAP_JIT`，已开始显示交换。串口交接重复写只读变量，约 42 秒时 panic。 |
+| `m3b-581a625d` | 串口交接幂等化。180 秒时 WindowServer 147、loginwindow 150，完成 2,172 帧，第 1,941 帧为配对引导，Adler-32 为 `54b2c4cf`。 |
+| `m3b-b51c83de` | 两个 IOHID 设备均打开。第 30.193 秒执行 Language Chooser，指针到达 (720, 540)。186 秒内完成 2,709 帧，截图为第 2,385 帧，Adler-32 为 `5e3d4036`。 |
+| `m3b-c1da1c5b` | 10 GiB 大容量 RamBlock 只支持持久化直写，首次内存试验的数据写入失败，未能显示。 |
+| `m3b-45284f11` | 内存试验显式使用可写稀疏页，1 个回车进入语言选择页，146 秒内 14,739 次内存盘写入无错误。 |
+| `m3b-d8b7b6d9` | UEFI 交权后串口回传图形进程、GOP 预览，键鼠报告 9 份。220 秒内 UART 发送 149,593 字节，接收 476 字节，错误和超时均为零。 |
+| `m3b-f7d34d99` | 串口选中简体中文。内存盘创建 swapfile0 后驻留量迅速增长，4 KiB 分配区耗尽，发生 panic。原有 SHNGDATA 全区摘要一致。 |
+| `m3b-712f109e` | 压缩器模式 2，分块分配内存盘。202 秒时启动 Setup Assistant，348 秒时 WindowServer 与 loginwindow 更换 PID，376 秒时内存盘首次报满。600 秒时完成 8,586 帧，内存盘写入失败 57,189 次，本轮验收失败。恢复后持久化 Data 全区摘要一致。 |
+| `m3b-d3ac5d9f` | DarwinBoot 交付 12,256 MiB 固定窗口，XNU 初始化 769,094 个页条目。压缩器沿用默认预算，`kmem_range_init` 在分配 `kmem_data_shared_range` 时 panic。冷启动回 Ubuntu 后从早期日志当前扇区收回 panic，持久化 Data 摘要一致，拒绝了上轮显示日志。 |
+| `m3b-4552632b` | 压缩池 2.5 GiB，XNU 可用内存 13,371 MiB。351.7 秒时渲染管理进程因压缩空间不足退出，多名渲染进程随后收到 SIGTERM。430.9 秒时 WindowServer 以 `Metal failed to load fragment function` 退出。复启后回读到简体中文语言选择页，第 6,047 帧。1 MiB 消息环丢失了早期启动证据。 |
+| `m3b-3e1179dc` | 压缩池 4.5 GiB，4 MiB 日志环。WindowServer 106、loginwindow 107 和设置助理 713 保持到 530 秒。语言选择进程结束时，退出的渲染进程 340 释放约 4 GiB。405 秒时实验盘分配 0x3f010 字节失败，累计 2,205 次错误。GPU 日志分组关闭时系统内存行也被过滤。本轮验收失败。 |
+| `m3b-9cfb52e4` | 稀疏实验盘启用 LZ4。600 秒内 25,237 次写入无错误，300 次连续采样观察到 launchd。启用 Mesa 快速编译试验选项后，渲染进程 372 和语言选择器 322 均收到 SIGSEGV。第 8 帧只有指针，图形会话失败。后续恢复默认优化。 |
+| `m3b-c2392b7c` | QFD3 首轮，546 个分块，54,758,383 字节。840 秒运行期内观察到 420 次连续 launchd 采样，压缩实验盘完成 38,825 次写入，失败为零，驻留 1,344 MiB。WindowServer 106、loginwindow 107 和设置助理 667 一直保持到结束。最后回读第 4,245 帧，只有深色背景和指针。RAM 验收通过，桌面验收失败，恢复后 SHNGDATA 全区摘要一致。 |
+| `m3b-1d085297` | 540 秒内 270 次连续 launchd 采样，实验盘 38,862 次写入、零错误。第 336 至 540 秒，设置助理 PID 705 连续 103 份完整主线程栈命中 `MacBuddyAppDelegate.showSecurityRepairAlert` 和 `NSAlert.runModal`。原版镜像中的文案键为 `NO_OWNERS_ALERT_TITLE`。最后第 4,944 帧只有深色背景和指针。上板参数缺少同版上游的 `aks-keybag=1`，主机用同一驱动复现了两项初装状态查询均返回不支持。 |
+| `m3b-fb7c0550` | 启用软件密钥包，空槽加载成功。设置助理 PID 747 查询所有者得到 NotFound，状态查询成功。244 份有效样本中恢复弹窗完整命中和截断均为零。英语初装经美国地区、新设备、书写与口述语言进入辅助功能。第 620 至 840 秒，主线程连续 111 次等待 `mdmclient` PID 189。第 6,219 帧通过显示验收，桌面验收失败。420 次连续 launchd 采样，实验盘 42,449 次写入、零错误，恢复后 SHNGDATA 全区摘要一致。 |
+
+本轮串口 51 个请求都收到成功响应，包含 33 份预览和 18 次输入。WindowServer 106 与渲染进程 248 配对，设置助理 747 与渲染进程 819 配对。五个额外渲染进程以状态 `0x100` 退出，其中两个记录到启动时无待配对客户。两个已配对的核心渲染进程一直存活，6,275 帧全部完成复制和回收。
+
+设置助理在 `HowDoYouConnectController.willBecomeVisible` 中发起设备注册状态查询，等待同步 XPC 回复。可在 `slots.txt` 对照主线程 `STKB` 与相同 PID 的 `mdmclient` 线程组。当前 `en0` 仅提供系统时钟依赖所需的接口身份，链路关闭。现有四个采样角色缺少服务端调用栈，仍需确认服务端的下游依赖。
+
+## 后续适配顺序
+
+| 阶段 | 工作内容 | 真机验收 |
+| --- | --- | --- |
+| M4 用户会话 | 保留系统 WindowServer、loginwindow、Finder 和 Dock。用 CPU Metal 完成渲染，用串口观察可重复的输入和绘制。 | 一轮启动内对齐 PID、抓帧和回读校验。观察 Finder、Dock 持续运行与可辨认的桌面，实测切换窗口。 |
+| M4 日常启动 | 处理首次设置、用户持久化、冷启动、板载显示输出和实体键鼠。固件 framebuffer、原生外接显示与物理 USB 在各自链路上取证。 | 冷启动复用原有用户和卷，显示器看到相同画面，实体键鼠可操作。独立 EDL/Fastboot 包在专用安装目标上复测。 |
+| M5 原生驱动 | 先完成 SC8280XP 的时钟、电源、DMA 和中断交接，再依次接入 MDSS、Adreno 690、联网和音频设备。 | 显示模式与热插拔、GPU 输出和 CPU 基准逐帧核对、网卡真实双向通信、音频回放与休眠恢复分别实测。 |
+
+串口与 UFS 诊断通道保留到原生驱动能独立排障。硬件加速用同一组 Core Animation 场景同软件输出比对。TLA+ 用于设计期复核所有权、错误恢复和发布顺序。

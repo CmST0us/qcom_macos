@@ -20,6 +20,66 @@ void proc_iterate(unsigned,int (*)(proc_t,void *),void *,int (*)(proc_t,void *),
 #define PROC_RETURNED 0
 #define PROC_ALLPROCLIST (1U<<0)
 #define PROC_NOWAITTRANS (1U<<2)
+
+// Read task ledgers while proc_iterate holds the process reference. Sampling
+// runs in the probe thread, never in a display, UART or storage callback.
+extern uint32_t vm_compressor_pages_compressed(void);
+extern uint32_t vm_compressor_pool_size(void);
+extern uint32_t c_segment_pages_compressed_limit;
+struct q8b_footprints {
+    uint64_t ws, setup, chooser, workers, largest;
+    unsigned count, largest_pid, tasks, sample;
+};
+static struct q8b_footprints footprints;
+static unsigned footprint_lock;
+
+static int q8b_account_task(proc_t proc, void *context) {
+    struct q8b_footprints *sample = context;
+    task_t task = proc_task(proc);
+    if (!task || proc_pid(proc) <= 0) return PROC_RETURNED;
+    const char *name = proc_best_name(proc);
+    uint64_t size = get_task_phys_footprint(task);
+    ++sample->tasks;
+    if (size > sample->largest) {
+        sample->largest = size;
+        sample->largest_pid = (unsigned)proc_pid(proc);
+    }
+    if (!strcmp(name, "q8b-renderd")) {
+        sample->workers += size;
+        ++sample->count;
+    } else if (!strcmp(name, "WindowServer")) {
+        sample->ws += size;
+    } else if (!strcmp(name, "Setup Assistant")) {
+        sample->setup += size;
+    } else if (!strcmp(name, "Language Chooser")) {
+        sample->chooser += size;
+    }
+    return PROC_RETURNED;
+}
+
+void q8b_footprint_capture(void) {
+    struct q8b_footprints sample = {0};
+    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, q8b_account_task, &sample, NULL, NULL);
+    if (__atomic_exchange_n(&footprint_lock, 1, __ATOMIC_ACQUIRE)) return;
+    sample.sample = footprints.sample + 1;
+    footprints = sample;
+    __atomic_store_n(&footprint_lock, 0, __ATOMIC_RELEASE);
+}
+
+unsigned q8b_footprint_status(char *row, unsigned cap) {
+    if (__atomic_exchange_n(&footprint_lock, 1, __ATOMIC_ACQUIRE)) return 0;
+    struct q8b_footprints sample = footprints;
+    __atomic_store_n(&footprint_lock, 0, __ATOMIC_RELEASE);
+    if (!sample.sample) return 0;
+    return (unsigned)snprintf(row, cap,
+        "pass=%u tasks=%u top=%u topmb=%u wsmb=%u setupmb=%u langmb=%u renderers=%u rendermb=%u"
+        " pool=%u compressed=%u limit=%u",
+        sample.sample, sample.tasks, sample.largest_pid, (unsigned)(sample.largest >> 20),
+        (unsigned)(sample.ws >> 20), (unsigned)(sample.setup >> 20), (unsigned)(sample.chooser >> 20),
+        sample.count, (unsigned)(sample.workers >> 20), vm_compressor_pool_size() / 64,
+        vm_compressor_pages_compressed() / 64, c_segment_pages_compressed_limit / 64);
+}
+
 char boot_process_rows[10][120];
 extern void boot_ui_trace_begin(void) __attribute__((weak_import));
 extern void boot_ui_trace_task(task_t,unsigned,int,const char *,unsigned) __attribute__((weak_import));
@@ -95,6 +155,17 @@ void boot_process_capture(void) {
  if(__atomic_exchange_n(&boot_process_busy,1,__ATOMIC_ACQUIRE))return;
  __atomic_fetch_add(&boot_process_attempts,1,__ATOMIC_RELAXED);
  if(!chrono_focus_initialized) {
+  // The standard UI probe names iPadOS services. For an explicitly traced
+  // Q8B setup volume use the macOS roles, including the names with spaces
+  // that cannot be passed as a boot argument.
+  unsigned trial = 0;
+  if (PE_parse_boot_argn("q8b-ram", &trial, sizeof trial) && trial == 1) {
+   targets[1] = "Setup Assistant";
+   targets[2] = "WindowServer";
+   targets[3] = "loginwindow";
+   targets[4] = "Language Chooser";
+   trace_slot[3] = trace_slot[4] = 1;
+  }
   unsigned focus=0;PE_parse_boot_argn("boot-ui-chrono",&focus,sizeof(focus));
   if(focus==1){targets[1]="chronod";targets[3]="backboardd";}
   // boot-ui-focus=<process> replaces the sampled second slot; the chronod flag above stays as a fallback.
