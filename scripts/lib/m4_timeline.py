@@ -14,8 +14,11 @@ CAPTURES = ROOT / "out/hardware-captures"
 READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
 _USER_LIMIT = 31246080
 _MESSAGE_TAG = re.compile(rb"(?<![\w-])build-tag=([^\s\x00]*)")
-_CREATE = re.compile(rb"\bapfs_keybag_create:[0-9]+: failed to add apfs unlock records range "
-                     rb"in nx keybag, err = (-?[0-9]+)?")
+# The kernel can concatenate an event directly after another message.
+# Match the fixed diagnostic first, then check its errno and terminator.
+_CREATE = re.compile(rb"apfs_keybag_create:\d+: failed to add apfs unlock records"
+                     rb"(?: range in nx keybag, err = (-?\d+))?")
+_GET = re.compile(rb"apfs_keybag_get:\d+: failed to get apfs volume keybag(?:, err = (-?\d+))?")
 _ACCOUNT = re.compile(rb"(exec|exit): pid ([0-9]+) q8b-account\b")
 _GOP = re.compile(rb"\[Q8B\] GOP frame=([0-9]+) export=1 adler32=([0-9a-f]{8})\n")
 
@@ -195,13 +198,13 @@ def _timestamp(messages, event, last_sample_s):
     return seconds
 
 
-def _apfs_errors(messages, last_sample_s):
+def _apfs_errors(messages, last_sample_s, pattern):
     count = 0
     first_s = previous_s = None
     other_errno = None
-    for event in _CREATE.finditer(messages):
+    for event in pattern.finditer(messages):
         if not event[1] or not messages.startswith((b"\n", b"\r\n"), event.end()):
-            raise ValueError("APFS 创建错误记录被截断")
+            raise ValueError("APFS 卷记录错误被截断")
         seconds = _timestamp(messages, event, last_sample_s)
         if seconds is not None:
             if previous_s is not None and seconds < previous_s:
@@ -215,6 +218,21 @@ def _apfs_errors(messages, last_sample_s):
             first_s = seconds
         count += 1
     return count, first_s, other_errno
+
+
+def volume_errors(messages, last_sample_s):
+    result = {}
+    for stage, pattern in (("create", _CREATE), ("get", _GET)):
+        count, first, other = _apfs_errors(messages, last_sample_s, pattern)
+        result[f"apfs_{stage}_err6_count"] = count
+        result[f"apfs_{stage}_err6_s"] = first
+        result[f"other_apfs_{stage}_errno"] = other
+    return result
+
+
+def has_volume_error(row):
+    return any(row.get(f"apfs_{stage}_err6_count") or row.get(f"other_apfs_{stage}_errno")
+               for stage in ("create", "get"))
 
 
 def _account(messages, expected, last_sample_s):
@@ -246,6 +264,7 @@ def _account(messages, expected, last_sample_s):
 
 def _login_events(messages, expected):
     result = dict(loginlog_up_s=None, od_unlock_write_error_s=None, od_unlock_read_error_s=None,
+                  od_change_success_s=None, pam_account_s=None, session_authenticated_s=None,
                   od5103_s=None, pam9_s=None, pam9_last_s=None, other_login_failure_kind=None)
     if not expected and loginlog._PREFIX.encode() not in messages:
         return result
@@ -257,7 +276,13 @@ def _login_events(messages, expected):
     result["loginlog_up_s"] = int(loginlog._HEADER.fullmatch(lines[0])[2])
     for line in lines[1:]:
         _, kind, code, _, first, last = map(int, loginlog._ROW.fullmatch(line).groups())
-        if kind == 24:
+        if kind == 3:
+            key = "od_change_success_s"
+        elif kind == 8:
+            key = "pam_account_s"
+        elif kind == 20:
+            key = "session_authenticated_s"
+        elif kind == 24:
             key = "od_unlock_write_error_s"
         elif kind == 25:
             key = "od_unlock_read_error_s"
@@ -269,7 +294,7 @@ def _login_events(messages, expected):
         else:
             # Keep explicit errors distinct from progress, missing-record
             # observations and the change-restriction log template.
-            if kind not in (3, 6, 8, 20, 26, 29) and result["other_login_failure_kind"] is None:
+            if kind not in (6, 26, 29) and result["other_login_failure_kind"] is None:
                 result["other_login_failure_kind"] = kind
             continue
         if result[key] is None or first < result[key]:
@@ -284,8 +309,7 @@ def summarize_window(trial: dict, blob: bytes) -> dict:
     result = dict(tag=tag, duration_s=header["uptime_s"])
     result.update(_snapshots(tag, timer, blob, header, messages))
     last_sample_s = result["last_sample_s"]
-    count, first, other = _apfs_errors(messages, last_sample_s)
-    result.update(apfs_create_err6_count=count, apfs_create_err6_s=first, other_apfs_create_errno=other)
+    result.update(volume_errors(messages, last_sample_s))
     result.update(_login_events(messages, trial.get("login_log")))
     if result["loginlog_up_s"] is not None and result["loginlog_up_s"] > result["last_sample_s"]:
         raise ValueError("登录汇总时间超出系统采样范围")

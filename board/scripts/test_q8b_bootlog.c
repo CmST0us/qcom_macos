@@ -14,7 +14,7 @@
 static unsigned feed(struct q8b_login_progress *progress, const char *chunk) {
     unsigned latest = 0;
     for (; *chunk; ++chunk) {
-        const unsigned error = q8b_apfs_progress(progress, (unsigned char)*chunk);
+        const unsigned error = q8b_apfs_progress(progress, (unsigned char)*chunk, q8b_apfs_create_marker);
         if (error) latest = error;
     }
     return latest;
@@ -33,6 +33,14 @@ static void test_progress(void) {
     }
     assert(!feed(&progress, prefix));
     assert(feed(&progress, "60\r\n") == 60);
+
+    struct q8b_login_progress read_progress = {0};
+    const char *get = "apfs_keybag_get:2822: failed to get apfs volume keybag, err = 6\n";
+    assert(!feed(&progress, get));
+    for (; *get; ++get) {
+        const unsigned result = q8b_apfs_progress(&read_progress, (unsigned char)*get, q8b_apfs_get_marker);
+        assert(result == (*get == '\n' ? 6u : 0u));
+    }
 }
 
 int main(void) {

@@ -102,14 +102,14 @@ class RoleSeedTests(unittest.TestCase):
             self.assertGreater(len(kwargs["input"]), 48)
             self.peer["Name"] = command[5]
             self.container["Volumes"] = [self.volume, self.peer]
-            return b""
-        if command == REMOVE:
-            self.container["Volumes"] = [self.volume]
             with self.raw.open("r+b") as stream:
                 stream.seek(1264)
                 stream.write(struct.pack("<Q", 4))
             return b""
-        if command == CHECK:
+        if command == REMOVE:
+            self.container["Volumes"] = [self.volume]
+            return b""
+        if command in (CHECK, [*CHECK[:-1], "/dev/rdisk10s1"], [*CHECK[:-1], "-M", CHECK[-1]]):
             self.assertFalse(self.media["Writable"])
             self.assertEqual(self.raw.name, "restored.raw")
             with self.raw.open("rb") as stream:
@@ -139,15 +139,32 @@ class RoleSeedTests(unittest.TestCase):
         self.assertNotEqual(report["seed_identity"], report["ram_seed_identity"])
         self.assertNotEqual(report["store_seed_sha256"], report["ram_seed_sha256"])
 
-    def container_build(self):
-        def validate(original, candidate):
+    def container_build(self, retain=False):
+        def validate(original, candidate, *, allow_sibling):
+            self.assertEqual(allow_sibling, retain)
             self.assertEqual(original, fixture())
             self.assertNotEqual(original, candidate)
             return str(VOLUME).upper()
 
         layout = SimpleNamespace(validate_container_seed=validate)
         with patch.dict(sys.modules, m4_seed_layout=layout):
-            return role.build(self.output, container_trial=True)
+            return role.build(self.output, container_trial=True, retain_sibling=retain)
+
+    def test_retained_sibling_is_locked_and_data_checked_independently(self):
+        self.container_build(retain=True)
+        self.assertNotIn(REMOVE, self.calls)
+        self.assertNotIn(CHANGE, self.calls)
+        self.assertEqual(self.calls.count(DETACH), 2)
+        self.assertIn([*CHECK[:-1], "/dev/rdisk10s1"], self.calls)
+        self.assertIn([*CHECK[:-1], "-M", CHECK[-1]], self.calls)
+        self.assertEqual(self.source.read_bytes(), fixture())
+
+    def test_locked_sibling_cannot_mask_a_bad_data_volume(self):
+        self.failure = [*CHECK[:-1], "/dev/rdisk10s1"]
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.container_build(retain=True)
+        self.assertEqual(self.calls[-1], DETACH)
+        self.assertFalse(self.output.exists())
 
     def test_container_trial_verifies_actual_restored_payload_read_only(self):
         result = self.container_build()

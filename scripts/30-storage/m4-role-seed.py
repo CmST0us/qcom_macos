@@ -46,7 +46,7 @@ def read_dbr(path):
         return source.read()
 
 
-def inspect_seed(data, original=None):
+def inspect_seed(data, original=None, *, retain_sibling=False):
     size, extents = packed_ramdisk.regions(data)
     if size != 10 * 1024**3 or not extents or extents[0][0] != 0 or extents[0][1][32:36] != b"NXSB":
         raise ValueError("Require a 10 GiB Q8B APFS container")
@@ -55,7 +55,7 @@ def inspect_seed(data, original=None):
         volume = seed_uuid(UNIXNU, SimpleNamespace(read_bytes=lambda: data))
     else:
         from m4_seed_layout import validate_container_seed
-        volume = validate_container_seed(original, data)
+        volume = validate_container_seed(original, data, allow_sibling=retain_sibling)
     identity = packed_ramdisk.seed_identity(size, extents)
     return Layout(size, container, volume), extents, identity, hashlib.sha256(data).hexdigest()
 
@@ -150,7 +150,7 @@ def attach(raw, expected, *, writable=True):
         subprocess.check_output(["hdiutil", "detach", verified])
 
 
-def initialize_container(raw, store, reference, expected, device):
+def initialize_container(raw, store, reference, expected, device, retain_sibling):
     # Ask the OS to initialize container storage on the private clone. The
     # empty sibling has no user data. Data itself is never reformatted.
     name = "Q8BTrial-" + secrets.token_hex(12)
@@ -159,8 +159,11 @@ def initialize_container(raw, store, reference, expected, device):
                             input=secrets.token_urlsafe(48).encode() + b"\n", timeout=60)
     current, sibling = checked_volumes(raw, store, reference, expected, [], sibling=name)
     if current != device or checked_volumes(raw, store, reference, expected, [], sibling=name) != (device, sibling):
-        raise ValueError("Temporary APFS volume changed before removal")
+        raise ValueError("Temporary APFS volume changed during initialization")
+    if retain_sibling:
+        return name, sibling[1]
     subprocess.check_output(["diskutil", "apfs", "deleteVolume", sibling[0]], timeout=60)
+    return None, None
 
 
 def write_image(path, layout, extents):
@@ -171,12 +174,14 @@ def write_image(path, layout, extents):
             stream.write(data)
 
 
-def build(output, *, container_trial=False):
+def build(output, *, container_trial=False, retain_sibling=False):
     if os.path.lexists(output):
         raise FileExistsError("Output path already exists")
     source = read_dbr(ROOT / "dl/q8b-m3b/data.dbr")
     expected, extents, original, digest = inspect_seed(source)
+    container_trial = container_trial or retain_sibling
     roles = [] if container_trial else ["Data"]
+    sibling_name = sibling_uuid = None
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="m4-role-", dir=output.parent.resolve()) as scratch:
         raw = Path(scratch) / "seed.raw"
@@ -185,41 +190,59 @@ def build(output, *, container_trial=False):
         with attach(raw, expected) as (store, reference):
             device, _ = checked_volumes(raw, store, reference, expected, [])
             if container_trial:
-                initialize_container(raw, store, reference, expected, device)
+                sibling_name, sibling_uuid = initialize_container(raw, store, reference, expected, device,
+                                                                   retain_sibling)
             else:
                 subprocess.check_output(["diskutil", "apfs", "changeVolumeRole", device, "D"])
-            if checked_volumes(raw, store, reference, expected, roles) != (device, None):
+            current, peer = checked_volumes(raw, store, reference, expected, roles, sibling=sibling_name)
+            if current != device or (peer and peer[1] != sibling_uuid):
                 raise ValueError("APFS Data device changed")
         candidate = Path(scratch) / "data.dbr"
         packed_ramdisk.pack(raw, candidate)
-        actual, packed, identity, encoded = inspect_seed(read_dbr(candidate), source if container_trial else None)
+        actual, packed, identity, encoded = inspect_seed(read_dbr(candidate), source if container_trial else None,
+                                                        retain_sibling=retain_sibling)
         if actual != expected or identity == original or encoded == digest:
             raise ValueError("Require matching APFS UUIDs and a distinct seed")
         if container_trial:
-            # The packed payload must be a clean, single-volume image.
-            # Validate the actual DBR round trip with the operating system.
+            # Check the actual packed payload after a read-only round trip.
             if not struct.unpack_from("<Q", packed[0][1], 1264)[0] & 4:  # nx_flags, NX_CRYPTO_SW
                 raise ValueError("APFS container initialization was not retained")
             restored = Path(scratch) / "restored.raw"
             write_image(restored, expected, packed)
             with attach(restored, expected, writable=False) as (store, reference):
-                checked_volumes(restored, store, reference, expected, roles, writable=False)
-                subprocess.check_output(["/sbin/fsck_apfs", "-n", "/dev/r" + store], timeout=120)
+                data, peer = checked_volumes(restored, store, reference, expected, roles,
+                                             sibling=sibling_name, writable=False)
+                if retain_sibling:
+                    if not peer or peer[1] != sibling_uuid:
+                        raise ValueError("Restored APFS sibling changed")
+                    # Check Data fully, then all container metadata including
+                    # the locked volume without requesting its passphrase.
+                    subprocess.check_output(["/sbin/fsck_apfs", "-n", "/dev/r" + data], timeout=120)
+                    subprocess.check_output(["/sbin/fsck_apfs", "-n", "-M", "/dev/r" + store], timeout=120)
+                else:
+                    subprocess.check_output(["/sbin/fsck_apfs", "-n", "/dev/r" + store], timeout=120)
         candidate.chmod(0o600)
         # Atomic no-clobber publication, including racing symlinks and directories.
         os.link(candidate, output)
-    return dict(container_uuid=expected.container, volume_uuid=expected.volume, role="Data" if roles else "None",
-                seed_identity=original, ram_seed_identity=identity,
-                store_seed_sha256=digest, ram_seed_sha256=encoded)
+    report = dict(container_uuid=expected.container, volume_uuid=expected.volume, role="Data" if roles else "None",
+                  seed_identity=original, ram_seed_identity=identity,
+                  store_seed_sha256=digest, ram_seed_sha256=encoded)
+    if retain_sibling:
+        report["locked_sibling_uuid"] = sibling_uuid
+    return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--initialize-container", action="store_true",
-                        help="Exercise APFS container initialization while retaining the original unassigned role")
+    trial = parser.add_mutually_exclusive_group()
+    trial.add_argument("--initialize-container", action="store_true",
+                       help="Exercise APFS container initialization while retaining the original unassigned role")
+    trial.add_argument("--retain-sibling", action="store_true",
+                       help="Keep the empty locked sibling in the RAM-only first-install image")
     args = parser.parse_args()
     try:
-        print(json.dumps(build(args.output, container_trial=args.initialize_container), indent=2))
+        print(json.dumps(build(args.output, container_trial=args.initialize_container,
+                               retain_sibling=args.retain_sibling), indent=2))
     except (Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

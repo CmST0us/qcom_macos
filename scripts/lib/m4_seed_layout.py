@@ -1,6 +1,7 @@
-"""Read the active Data superblock of a clean, single-volume Q8B DBRDISK1 seed."""
+"""Check the active Data superblock and optional locked sibling in a Q8B RAM seed."""
 from bisect import bisect_right
 from pathlib import Path
+import re
 import runpy
 from struct import unpack_from
 import sys
@@ -64,6 +65,7 @@ def _checkpoint(read, nx, xid):
     map_addr, mapping = current[CHECKPOINT_MAP]
     # The block-zero copy can have different counters and no checkpoint indices.
     if (checkpoint[8:128] != nx[8:128] or checkpoint[152:984] != nx[152:984] or
+            checkpoint[1264:1312] != nx[1264:1312] or
             (any(nx[128:152]) and nx[128:152] != checkpoint[128:152])):
         raise ValueError("Checkpoint disagrees with block zero")
     next_desc, next_data, index, length, start, used = unpack_from("<6I", checkpoint, 128)
@@ -86,7 +88,7 @@ def _checkpoint(read, nx, xid):
     return range(base, base + count), range(data, data + capacity)
 
 
-def _volume(read, omap_addr, xid, slot, oid):
+def _volumes(read, omap_addr, xid, slots):
     omap = read(omap_addr)
     omap_xid = _header(omap, omap_addr, 0x4000000B)
     if (omap_xid > xid or unpack_from("<4I", omap, 32) != (1, 0, BTREE, BTREE) or any(omap[56:88])):
@@ -94,30 +96,35 @@ def _volume(read, omap_addr, xid, slot, oid):
     root_addr, = unpack_from("<Q", omap, 48)
     root = read(root_addr)
     tree_xid = _header(root, root_addr, BTREE, 0xB)
-    # Fixed-size root/leaf with one mapping. Values count backwards from btree_info_t.
+    # One fixed-size leaf. Values count backwards from btree_info_t.
     end = PAGE - 40
     flags, level, keys, toc, length, free, space = unpack_from("<HHI4H", root, 32)
-    if (tree_xid > omap_xid or (flags, level, keys, toc) != (7, 0, 1, 0) or
-            not length or length % 8 or
-            unpack_from("<6IQQ", root, end) != (0x12, PAGE, 16, 16, 16, 16, 1, 1)):
+    if (tree_xid > omap_xid or (flags, level, keys, toc) != (7, 0, len(slots), 0) or
+            length < keys * 4 or length % 8 or
+            unpack_from("<6IQQ", root, end) != (0x12, PAGE, 16, 16, 16, 16, keys, 1)):
         raise ValueError("Require a single fixed-size APFS object map leaf")
-    key, value = unpack_from("<HH", root, 56)
     first = 56 + length
-    if (key % 16 or value % 16 or key + 16 > free or value < 16 or
-            first + free + space > end - value):
-        raise ValueError("Invalid APFS object map offsets")
-    mapped_oid, tx = unpack_from("<QQ", root, first + key)
-    flags, size, addr = unpack_from("<IIq", root, end - value)
-    if mapped_oid != oid or not 0 < tx <= tree_xid or flags or size != PAGE:
-        raise ValueError("Invalid Data volume mapping")
-    volume = read(addr)
-    if (_header(volume, oid, 0xD) != tx or unpack_from("<4sI", volume, 32) != (b"APSB", slot) or
-            not any(volume[240:256]) or volume[704:709] != b"Data\0"):
-        raise ValueError("Invalid Data volume superblock")
-    return volume
+    volumes = []
+    for index, (slot, oid) in enumerate(slots):
+        key, value = unpack_from("<HH", root, 56 + index * 4)
+        if (key % 16 or value % 16 or key + 16 > free or value < 16 or
+                first + free + space > end - value):
+            raise ValueError("Invalid APFS object map offsets")
+        mapped_oid, tx = unpack_from("<QQ", root, first + key)
+        flags, size, addr = unpack_from("<IIq", root, end - value)
+        if mapped_oid != oid or not 0 < tx <= tree_xid or flags or size != PAGE:
+            raise ValueError("Invalid APFS volume mapping")
+        volume = read(addr)
+        if (_header(volume, oid, 0xD) != tx or unpack_from("<4sI", volume, 32) != (b"APSB", slot) or
+                not any(volume[240:256])):
+            raise ValueError("Invalid APFS volume superblock")
+        volumes.append(volume)
+    if volumes[0][704:709] != b"Data\0":
+        raise ValueError("Missing Data volume")
+    return volumes
 
 
-def _layout(blob):
+def _layout(blob, *, allow_sibling=False):
     if not isinstance(blob, bytes):
         raise ValueError("Require DBRDISK1 bytes")
     size, extents = packed_ramdisk.regions(blob)
@@ -143,10 +150,9 @@ def _layout(blob):
             not any(nx[72:88]) or next_xid != xid + 1 or unpack_from("<II", nx, 176) != (0, 20)):
         raise ValueError("Invalid Q8B APFS container superblock")
     slots = [(i, oid) for i, oid in enumerate(unpack_from("<100Q", nx, 184)) if oid]
-    if len(slots) != 1:
-        raise ValueError("Require exactly one active APFS volume")
-    slot, oid = slots[0]
-    if slot >= 20 or not 1024 <= oid < next_oid:
+    if len(slots) != 1 and not (allow_sibling and len(slots) == 2):
+        raise ValueError("Unexpected APFS volume count")
+    if any(slot >= 20 or not 1024 <= oid < next_oid for slot, oid in slots):
         raise ValueError("Invalid APFS volume index or identifier")
     descriptors, data = _checkpoint(read, nx, xid)
 
@@ -156,13 +162,25 @@ def _layout(blob):
         return read(addr)
 
     omap_addr, = unpack_from("<Q", nx, 160)
-    return nx[72:88], xid, _volume(object_page, omap_addr, xid, slot, oid)
+    volumes = _volumes(object_page, omap_addr, xid, slots)
+    if len(volumes) == 2:
+        # diskutil created one empty, encrypted, role-less sibling. Only
+        # inspect allocation metadata. Its contents stay locked.
+        peer = volumes[1]
+        start, blocks = unpack_from("<qQ", nx, 1296)
+        if (slots[0][0] != 0 or slots[1][0] != 1 or slots[1][1] <= slots[0][1] or
+                not re.fullmatch(rb"Q8BTrial-[0-9a-f]{24}\0", peer[704:738]) or
+                volumes[0][240:256] == peer[240:256] or unpack_from("<H", peer, 964)[0] or
+                unpack_from("<Q", peer, 264)[0] != 8 or not unpack_from("<Q", nx, 1264)[0] & 4 or
+                blocks != 1 or not 0 < start < BLOCKS or start in descriptors or start in data):
+            raise ValueError("Invalid APFS trial sibling or container allocation")
+    return nx[72:88], xid, volumes[0]
 
 
-def validate_container_seed(original: bytes, candidate: bytes) -> str:
+def validate_container_seed(original: bytes, candidate: bytes, *, allow_sibling=False) -> str:
     """Require the same container and byte-identical active Data APSB in both packed seeds."""
     container, xid, volume = _layout(original)
-    other, tx, active = _layout(candidate)
+    other, tx, active = _layout(candidate, allow_sibling=allow_sibling)
     if other != container or tx < xid or active != volume:
         raise ValueError("RAM seed changed the APFS container, rolled back, or changed Data")
     return str(UUID(bytes=bytes(volume[240:256]))).upper()

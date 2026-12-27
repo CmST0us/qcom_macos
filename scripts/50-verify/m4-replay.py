@@ -49,7 +49,7 @@ def host_timing(tag):
             or (report["passed"] and len(observed) != len(order))):
         raise ValueError("本轮计时记录缺失或顺序异常")
     result = dict(goal=report["goal"], passed=report["passed"], total_s=times["finished"])
-    for key in ("published", "uart", "page_account", "createerr", "acctdone"):
+    for key in ("published", "uart", "page_account", "createerr", "geterr", "acctdone"):
         if key in times:
             result[key + "_s"] = times[key]
     for key, start, end in (("shutdown_s", "poweroff", "usb_gone"), ("capture_s", "adb", "saved")):
@@ -70,13 +70,23 @@ def print_row(item):
     creation = value("apfs_create_err6_s")
     if item["apfs_create_err6_count"] and item["apfs_create_err6_s"] is None:
         creation = "有记录，时间缺失"
+    reading = value("apfs_get_err6_s")
+    if item["apfs_get_err6_count"] and item["apfs_get_err6_s"] is None:
+        reading = "有记录，时间缺失"
     print(f"{item['tag']}  {item['duration_s']}s  "
           f"语言={value('chooser_s')}  设置={value('setup_stable_s')}  "
-          f"账户退出码={value('account_exit_code')}  APFS6={creation}  "
+          f"账户退出码={value('account_exit_code')}  APFS创建6={creation}  APFS读取6={reading}  "
           f"OD5103={value('od5103_s')}  PAM9={value('pam9_s')}  "
           f"桌面四进程={value('four_processes_s')}  GOP帧={value('gop_frame')}")
-    if item.get("other_apfs_create_errno") or item.get("other_login_failure_kind"):
-        print(f"  其他错误  APFS errno={value('other_apfs_create_errno')}  "
+    stages = (("od_unlock_write_error_s", "OD 写卷记录失败"), ("od_unlock_read_error_s", "OD 读卷记录失败"),
+              ("od_change_success_s", "OD 改密成功"), ("pam_account_s", "PAM 开始账户检查"),
+              ("session_authenticated_s", "会话认证标志设置成功"))
+    observed = [f"{label}={value(key)}s" for key, label in stages if item.get(key) is not None]
+    if observed:
+        print("  " + "  ".join(observed))
+    if item.get("other_apfs_create_errno") or item.get("other_apfs_get_errno") or item.get("other_login_failure_kind"):
+        print(f"  其他错误  APFS 创建 errno={value('other_apfs_create_errno')}  "
+              f"APFS 读取 errno={value('other_apfs_get_errno')}  "
               f"登录事件类别={value('other_login_failure_kind')}")
     if timing := item.get("host"):
         stages = (("published_s", "发布"), ("shutdown_s", "关机至USB断开"), ("capture_s", "回收"),

@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts/lib"))
 from m3b_trial import TRIAL, stage_trial, trial_lock  # noqa: E402
 from m4_guide import SetupGuide  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
-from m4_timeline import CAPTURES, summarize, summarize_window  # noqa: E402
+from m4_timeline import CAPTURES, has_volume_error, summarize, summarize_window  # noqa: E402
 
 DEVICE = runpy.run_path(str(Path(__file__).with_name("m3b-device.py")))
 CONSOLE = runpy.run_path(str(Path(__file__).with_name("m4-console.py")))
@@ -31,8 +31,8 @@ GUIDES = ("off", "chooser", "form")
 def parameters(goal, seconds, seed):
     if goal == "desktop" and not seed:
         raise ValueError("桌面短测需要已配置管理员的 M4_RAM_SEED")
-    if seed and goal not in ("account", "desktop", "full"):
-        raise ValueError("独立试验种子仅用于 account、desktop 或 full")
+    if seed and goal not in ("display", "account", "desktop", "full"):
+        raise ValueError("独立试验种子仅用于 display、account、desktop 或 full")
     if seed and (not re.fullmatch(r"[a-zA-Z0-9_./-]+", seed) or Path(seed).is_absolute()
                  or ".." in Path(seed).parts or not (ROOT / seed).is_file()
                  or not (ROOT / seed).resolve().is_relative_to(ROOT)):
@@ -93,7 +93,7 @@ class Timing:
     def live(self, row):
         self.record("uart")
         fields = dict(re.findall(rb"\b([a-z0-9]+)=(\d+)\b", row))
-        for key in ("frame", "chooser", "setup", "createerr", "acctdone", "finder", "dock"):
+        for key in ("frame", "chooser", "setup", "createerr", "geterr", "acctdone", "finder", "dock"):
             if fields.get(key.encode(), b"0") != b"0":
                 self.record(key)
 
@@ -181,7 +181,7 @@ def check_goal(goal, row):
         expected = {"account": 0, "desktop": 17, "signin": 18, "full": 0}[goal]
         if row["account_exit_code"] != expected:
             raise ValueError(f"账户观察器需要退出码 {expected}")
-        if (row["apfs_create_err6_count"] or row.get("other_apfs_create_errno")
+        if (has_volume_error(row)
                 or row.get("other_login_failure_kind") or row.get("od_unlock_read_error_s") is not None
                 or row["od_unlock_write_error_s"] is not None
                 or row["od5103_s"] is not None or row["pam9_s"] is not None):

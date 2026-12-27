@@ -795,8 +795,9 @@ struct q8b_volume_counts {
 static struct q8b_volume_counts ioctl_counts, bio_counts, mapping_counts;
 static unsigned mapping_status;
 int q8b_volume_trace;
-static struct q8b_login_progress login_progress;
-static unsigned volume_create_errno, account_done, account_status;
+static struct q8b_login_progress create_progress, get_progress;
+static unsigned volume_create_errno, volume_get_errno, account_done, account_status;
+static struct q8b_volume_counts open_counts, fsync_counts, blockmap_counts;
 
 static void volume_count(struct q8b_volume_counts *counts, unsigned failed) {
   __atomic_fetch_add(&counts->calls, 1, __ATOMIC_RELAXED);
@@ -807,6 +808,9 @@ static void volume_count(struct q8b_volume_counts *counts, unsigned failed) {
 }
 
 void q8b_volume_ioctl(unsigned enxio) { volume_count(&ioctl_counts, enxio); }
+void q8b_volume_open(unsigned enxio) { volume_count(&open_counts, enxio); }
+void q8b_volume_fsync(unsigned enxio) { volume_count(&fsync_counts, enxio); }
+void q8b_volume_blockmap(unsigned enxio) { volume_count(&blockmap_counts, enxio); }
 void q8b_volume_bio(unsigned enxio) { volume_count(&bio_counts, enxio); }
 void q8b_volume_mapping(unsigned status) {
   if (status) __atomic_store_n(&mapping_status, status, __ATOMIC_RELAXED);
@@ -914,9 +918,10 @@ unsigned q8b_ui_status(char *row, unsigned cap) {
       __atomic_load_n(&activation_status, __ATOMIC_RELAXED));
   if (q8b_volume_trace && n > 0 && (unsigned)n < cap) {
     const unsigned done = __atomic_load_n(&account_done, __ATOMIC_ACQUIRE);
-    n += snprintf(row + n, cap - (unsigned)n, " createerr=%u acctdone=%u acctstatus=%u",
+    n += snprintf(row + n, cap - (unsigned)n, " createerr=%u acctdone=%u acctstatus=%u geterr=%u",
                   __atomic_load_n(&volume_create_errno, __ATOMIC_RELAXED), done,
-                  done ? __atomic_load_n(&account_status, __ATOMIC_RELAXED) : 0u);
+                  done ? __atomic_load_n(&account_status, __ATOMIC_RELAXED) : 0u,
+                  __atomic_load_n(&volume_get_errno, __ATOMIC_RELAXED));
   }
   return (unsigned)n;
 }
@@ -1016,6 +1021,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       volume_row(row, sizeof row, "bio", &bio_counts);
       at = put(out, at, cap, row, sizeof row);
       volume_row(row, sizeof row, "mapping", &mapping_counts);
+      at = put(out, at, cap, row, sizeof row);
+      volume_row(row, sizeof row, "open", &open_counts);
+      at = put(out, at, cap, row, sizeof row);
+      volume_row(row, sizeof row, "fsync", &fsync_counts);
+      at = put(out, at, cap, row, sizeof row);
+      volume_row(row, sizeof row, "blockmap", &blockmap_counts);
       at = put(out, at, cap, row, sizeof row);
     }
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
@@ -3135,8 +3146,10 @@ static struct {const char *bufc; int size, bufx, synced; uint64_t head, written;
 static void msg_append(uint8_t c) {
   if (!c) return;
   if (q8b_volume_trace) {
-    unsigned error = q8b_apfs_progress(&login_progress, c);
+    unsigned error = q8b_apfs_progress(&create_progress, c, q8b_apfs_create_marker);
     if (error) __atomic_store_n(&volume_create_errno, error, __ATOMIC_RELAXED);
+    error = q8b_apfs_progress(&get_progress, c, q8b_apfs_get_marker);
+    if (error) __atomic_store_n(&volume_get_errno, error, __ATOMIC_RELAXED);
   }
   const uint64_t cap = (uint64_t)LogMsgBlocks * LogBlock;
   boot_log_msg_ring[msg_stream.head % cap] = c;
@@ -3152,7 +3165,8 @@ static uint64_t msg_stream_round(uint32_t *resyncs) {
   if (x < 0 || x >= size) x = 0;
   if (!msg_stream.synced || msg_stream.bufc != m->msg_bufc || msg_stream.size != size) {
     if (msg_stream.synced) ++*resyncs;
-    login_progress = (struct q8b_login_progress){0};
+    create_progress = (struct q8b_login_progress){0};
+    get_progress = (struct q8b_login_progress){0};
     const int window = (int)(LogMsgBlocks * LogBlock);
     for (int i = size > window ? size - window : 0; i < size; ++i) msg_append((uint8_t)m->msg_bufc[(x + i) % size]);
     msg_stream.bufc = m->msg_bufc; msg_stream.size = size; msg_stream.synced = 1;

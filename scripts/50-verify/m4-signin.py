@@ -21,6 +21,7 @@ COMPONENTS = ("kernel_sha256", "loader_sha256", "addon_sha256", "base_sha256", "
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 import m4_graphics as graphics  # noqa: E402
 import m4_login as login  # noqa: E402
+import m4_timeline as timeline  # noqa: E402
 from m4_loginlog import report_loginlog  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
 
@@ -120,22 +121,25 @@ def check_account(messages, expected):
         raise ValueError(f"需要 q8b-account 正常退出且退出码为 {expected}")
 
 
-def confirmed_late_authorization(messages, starts, waits, desktop):
+def confirmed_authorization(messages, starts, waits, desktop):
     # 仅延伸 authorizationhos 的启动窗口。登录页及另外两个辅助进程仍须在末次等待时成立。
     launches = login._direct_launches(messages, starts, (waits[0], desktop))
     if not launches or any(launches[name][0] > waits[-1].micros for name in ("SecurityAgent", "UserSelector")):
         return False
     times = launches["authorizationhos"]
-    if len(times) != 1 or times[0] <= waits[-1].micros:
+    if len(times) != 1:
         return False
-    # kind=20 按整秒聚合。只接受同一 loginwindow 在启动后、首个桌面进程出现前的明确成功。
-    if not re.search(rb"\[Q8B\] loginlog status=0 [^\n]+ login=[1-9]\d*\n", messages):
-        return False
-    successes = re.findall(rb"\[Q8B\] loginlog pid=(\d+) kind=20 code=0 n=(\d+) first=(\d+) last=(\d+)\n", messages)
+    # 第 35 轮汇总为空，授权进程已在末次等待前启动。晚于等待的启动必须有明确成功记录。
+    successes = re.findall(rb"\[Q8B\] loginlog pid=(\d+) kind=20 code=(\d+) n=(\d+) first=(\d+) last=(\d+)\n", messages)
+    if not successes:
+        return times[0] <= waits[-1].micros
+    # 两条路径的成功记录都须属于同一 loginwindow，且整秒落在授权启动和首次桌面观测之间。
     if len(successes) != 1:
         return False
-    pid, count, first, last = successes[0]
-    if pid.decode() != desktop.pair[1] or count != b"1" or first != last:
+    if not re.search(rb"\[Q8B\] loginlog status=0 [^\n]+ login=[1-9]\d*\n", messages):
+        return False
+    pid, code, count, first, last = successes[0]
+    if pid.decode() != desktop.pair[1] or code != b"0" or count != b"1" or first != last:
         return False
     second = int(first)
     return times[0] <= second * 1_000_000 and (second + 1) * 1_000_000 <= desktop.micros
@@ -178,13 +182,9 @@ def check_direct(slots, messages):
             waits.append(sample)
         previous = sample
     # 授权等待和辅助进程只能证明到达登录页。是否手动输入密码由观察者确认。
-    if desktop and len(waits) >= 2 and len({sample.authd for sample in waits}) == 1:
-        # _direct_launches 会消耗 starts，补验时仍需独立核对两个进程的启动区间。
-        if login._direct_launches(messages, starts.copy(), waits):
-            return
-        if confirmed_late_authorization(messages, starts, waits, desktop):
-            return
-    raise ValueError("缺少同一会话从授权页等待到桌面的直接登录证据")
+    if (not desktop or len(waits) < 2 or len({sample.authd for sample in waits}) != 1
+            or not confirmed_authorization(messages, starts, waits, desktop)):
+        raise ValueError("缺少同一会话从授权页等待到桌面的直接登录证据")
 
 
 def check_storage(slots, identity):
@@ -212,7 +212,25 @@ def check_storage(slots, identity):
         raise ValueError("缺少持久卷接管记录")
 
 
-def check_session(blob, header, messages, tag, first, *, identity):
+def slot_clock(slot):
+    clocks = login._CLOCK.findall(slot)
+    if (len(clocks) != 1 or slot.count("[timebase]") != 1
+            or slot.count(" absolute=") != 1 or slot.count(" second=") != 1):
+        raise ValueError("登录汇总缺少唯一的系统时钟")
+    return tuple(map(int, clocks[0]))
+
+
+def check_apfs(messages, slots):
+    if not slots:
+        raise ValueError("缺少 APFS 状态快照")
+    absolute, frequency = slot_clock(slots[-1][3])
+    errors = timeline.volume_errors(messages, absolute / frequency)
+    if timeline.has_volume_error(errors) or any(
+            ui.get(field, "0") != "0" for _, ui, _, _ in slots for field in ("createerr", "geterr")):
+        raise ValueError("APFS 卷记录创建或读取失败")
+
+
+def check_session(blob, header, messages, tag, first, *, identity, autoreset=None):
     if (header["magic"] != b"SHLOG001" or header["tag"].split(b"\0", 1)[0] != tag.encode()
             or not header["boot_id"] or header["write_errors"]
             or not 0 < header["slots_written"] <= header["slot_count"]
@@ -230,31 +248,44 @@ def check_session(blob, header, messages, tag, first, *, identity):
     if any(int(kind) not in (3, 6, 8, 20) for kind in kinds):
         raise ValueError("登录汇总包含无法排除的失败事件")
     slots = list(graphics._slots(blob, header, tag))
+    check_apfs(messages, slots)
     check_storage(slots, identity)
     if not first:
         check_direct(slots, messages)
-    check_desktop_transition(slots, first, int(uptime[1]))
+    check_desktop_transition(slots, first, int(uptime[1]), autoreset=autoreset)
 
 
-def check_desktop_transition(slots, first, uptime):
+def check_desktop_transition(slots, first, uptime, *, autoreset=None):
     setup_seen = False
-    for _, ui, _, slot in slots:
-        ws, window, setup, chooser, finder, dock = graphics._session_pids(ui)
+    previous = None
+    desktop_start = None
+    last = 0
+    for seconds, ui, _, slot in slots:
+        # verify_desktop 已核实有序关机。与图形验收使用相同的末段会话边界。
+        if graphics._ORDERLY_REBOOT.search(slot):
+            continue
+        session = graphics._session_pids(ui)
+        ws, window, setup, chooser, finder, dock = session
         if finder == dock == "0":
             setup_seen = setup_seen or setup != "0"
-            continue
-        if first and not setup_seen:
+        elif first and not setup_seen:
             raise ValueError("首次桌面之前缺少设置助理快照")
-        if "0" in (ws, window, finder, dock) or setup != "0" or chooser != "0":
-            continue
-        # up 是系统运行整秒。BootLog 的相对秒数从写入器启动时才开始计时。
-        clocks = login._CLOCK.findall(slot)
-        if len(clocks) == 1 and slot.count("[timebase]") == 1:
-            absolute, frequency = map(int, clocks[0])
-            if 0 < absolute <= uptime * frequency:
-                return
-        break
-    raise ValueError("登录汇总未覆盖首次完整桌面快照或缺少有效时钟")
+        # BootLog 的 t 从写入器启动时起算。保留原始 tick，避免整秒边界丢失精度。
+        absolute, frequency = slot_clock(slot)
+        if previous is None:
+            origin = absolute
+            rate = frequency
+        if absolute <= last or frequency != rate or abs(absolute - origin - seconds * rate) >= rate:
+            raise ValueError("登录汇总与快照的系统时钟不一致")
+        if session != previous:
+            complete = "0" not in (ws, window, finder, dock) and setup == chooser == "0"
+            desktop_start = absolute if complete else None
+        previous, last = session, absolute
+    # q8b_loginlog.m 在 autoreset - 50 秒后开始枚举，up 是枚举结束时刻。
+    # 双轮入口使用清单给出的最早查询时刻，避免把枚举期间才出现的桌面算入覆盖范围。
+    cutoff = autoreset - 50 if autoreset is not None else uptime
+    if desktop_start is None or not desktop_start <= cutoff * rate <= uptime * rate <= last:
+        raise ValueError("登录汇总未覆盖末段连续桌面首槽或超出本轮采样范围")
 
 
 def home_identity(trial, header):
@@ -274,6 +305,7 @@ def home_identity(trial, header):
 
 
 def check_volumes(first, second):
+    """返回已配对的两轮清单，分别保留各自的观察窗口。"""
     if first == second:
         raise ValueError("需要两份不同标签的独立采集")
     initial, resumed = manifest(first), manifest(second)
@@ -287,14 +319,15 @@ def check_volumes(first, second):
         raise ValueError("两轮 SHNGDATA 卷头发生变化或已提交页丢失")
     if home_identity(initial, stores[0]) != home_identity(resumed, stores[1]):
         raise ValueError("续启后的主目录文件标识发生变化")
-    return initial["seed_identity"]
+    return initial, resumed
 
 
 def verify(first, second):
-    identity = check_volumes(first, second)
+    trials = check_volumes(first, second)
     reader = runpy.run_path(str(ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
     boot_ids = set()
-    for tag in (first, second):
+    for trial in trials:
+        tag, autoreset = timeline._metadata(trial)
         verify_desktop(tag)
         blob = (CAPTURES / tag / "logwin.bin").read_bytes()
         if len(blob) != reader["LOG_BLOCKS"] * graphics.BLOCK:
@@ -303,7 +336,8 @@ def verify(first, second):
         if header["boot_id"] in boot_ids:
             raise ValueError("两份 SHLOG001 复用了相同的启动标识")
         boot_ids.add(header["boot_id"])
-        check_session(blob, header, reader["messages"](blob, header), tag, tag == first, identity=identity)
+        check_session(blob, header, reader["messages"](blob, header), tag, tag == first,
+                      identity=trial["seed_identity"], autoreset=autoreset)
 
 
 def main(argv=None):

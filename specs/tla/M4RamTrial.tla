@@ -28,7 +28,8 @@ SigninArgsFaults == {"InitProfile", "NoFua", "NoUart", "NoKernel", "NoPolicy", "
 HeaderFaults == {"Uninitialized", "EmptyBitmap", "BadHeader", "ZeroGeneration"}
 SigninRunFaults == {"UnchangedDigest", "WrongGenerationAfter", "WrongAccount", "LabAccount",
                     "NoLoginSummary", "LoginFailure", "RamSample", "WrongFlow", "NoDesktop",
-                    "Unobserved", "SameBoot"}
+                    "Unobserved", "SameBoot", "RawVolumeError", "LateDesktop",
+                    "OtherSession", "LateAuth"}
 \* Each capture can pass on its own. Only the ordered pair exposes these faults.
 PairFaults == {"DigestGap", "Rollback", "SeedGap", "UuidGap", "GenerationGap", "BootGap",
                "BootReplay", "OrderGap", "TagReplay", "LogReplay", "OtherUser"}
@@ -268,6 +269,13 @@ Capture ==
      summary |-> CASE fault = "NoLoginSummary" -> "Missing"
                    [] fault = "LoginFailure" -> "Failure"
                    [] OTHER -> "Complete",
+     \* The kernel and the login collector are independent. A complete
+     \* summary can miss a storage error or the final desktop session.
+     volumeError |-> fault = "RawVolumeError",
+     desktopStart |-> IF fault = "LateDesktop" THEN 51 ELSE 48,
+     queryStart |-> Seconds - 50,
+     loginPid |-> 10, authPid |-> IF fault = "OtherSession" THEN 11 ELSE 10,
+     authSecond |-> IF fault = "LateAuth" THEN 48 ELSE 47,
      storeMode |-> IF fault = "RamSample" THEN 0 ELSE NativeMode,
      flow |-> CASE fault = "NoDesktop" -> "LoginWindow"
                 [] fault = "WrongFlow" -> IF Round = 1 THEN "Direct" ELSE "Setup"
@@ -277,8 +285,12 @@ Capture ==
                         [] fault = "OtherUser" -> "Other"
                         [] OTHER -> "NewUser"]
 UfsEvidence == target = "UFS" /\ stats.commits > 0 /\ stats.fail = 0
+SessionEvidence(c) ==
+    /\ ~c.volumeError /\ c.desktopStart <= c.queryStart
+    /\ c.authPid = c.loginPid /\ c.authSecond + 1 <= c.desktopStart
 SigninEvidence ==
     /\ UfsEvidence /\ StoreAfter = StoreSeed /\ GenerationAfter = Generation
+    /\ SessionEvidence(Capture)
     /\ before # "Missing" /\ After # "Missing" /\ before # After
     /\ Capture.bootIn # Capture.bootOut
     /\ Capture.account = (IF Round = 1 THEN 0 ELSE 18)
@@ -364,11 +376,13 @@ SigninContinuity ==
           /\ history[1].identity = [seed |-> "SeedA", uuid |-> "Kernel", generation |-> 1]
           /\ history[1].account = 0 /\ history[1].flow = "Setup" /\ history[1].observedUser = "NewUser"
           /\ history[1].storeMode = 2 /\ history[1].summary = "Complete"
+          /\ SessionEvidence(history[1])
           /\ (stats.wr = 0 => media.UFS = history[1].finish))
     /\ (signin /\ accepted =>
           /\ Round = 2 /\ before = history[1].finish /\ After = media.UFS /\ After = "WrittenAgain"
           /\ Capture.identity = history[1].identity /\ Capture.account = 18 /\ Capture.flow = "Direct"
           /\ Capture.storeMode = 2 /\ Capture.summary = "Complete"
+          /\ SessionEvidence(Capture)
           /\ Capture.observedUser = history[1].observedUser
           /\ <<history[1].bootIn, history[1].bootOut, Capture.bootIn, Capture.bootOut>> = <<1, 2, 2, 3>>
           /\ history[1].tag # Capture.tag /\ history[1].logId # Capture.logId)

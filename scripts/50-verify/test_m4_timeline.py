@@ -22,6 +22,7 @@ BLOCK = READER["BLOCK"]
 TAG = "m3b-abcdef01"
 TRIAL = dict(tag=TAG, boot_args=f"build-tag={TAG} autoreset=8", login_log=True, account_check=True)
 CREATE = b"apfs_keybag_create:3781: failed to add apfs unlock records range in nx keybag, err = 6"
+GET = b"apfs_keybag_get:2822: failed to get apfs volume keybag, err = 6"
 ACCOUNT = b"[ 13.6]: exec: pid 42 q8b-account\n[ 16.75]: exit: pid 42 q8b-account status 0x1200\n"
 GOP = b"[Q8B] GOP frame=12 export=1 adler32=1234abcd\n"
 SUMMARY = (
@@ -80,12 +81,34 @@ class TimelineTests(unittest.TestCase):
             tag=TAG, duration_s=8, chooser_s=13.125, setup_s=15.125, setup_stable_s=19.125,
             four_processes_s=21.125, gop_export_s=19.125, gop_frame=12, last_sample_s=21.125,
             apfs_create_err6_count=2, apfs_create_err6_s=15.226583, other_apfs_create_errno=60,
-            other_login_failure_kind=None,
+            apfs_get_err6_count=0, apfs_get_err6_s=None, other_apfs_get_errno=None,
+            other_login_failure_kind=None, od_change_success_s=None, pam_account_s=None, session_authenticated_s=None,
             od_unlock_write_error_s=15, od_unlock_read_error_s=16,
             od5103_s=15, pam9_s=17, pam9_last_s=19, loginlog_up_s=20,
             account_exit_code=18, account_exit_s=16.75))
         self.assertEqual(json.loads(json.dumps(result, allow_nan=False)), result)
         self.assertEqual(trial, dict(TRIAL, unused="fixture-only"))
+
+    def test_get_failure_can_precede_setup_and_be_joined_to_a_previous_line(self):
+        messages = b"[ 13.01]: " + GET + b"\ncontinued" + GET + b"\n" + ACCOUNT + GOP + SUMMARY
+        row = timeline.summarize_window(TRIAL, window(messages=messages))
+        self.assertEqual(row["apfs_get_err6_count"], 2)
+        self.assertEqual(row["apfs_get_err6_s"], 13.01)
+        self.assertEqual(row["apfs_create_err6_count"], 0)
+        self.assertTrue(timeline.has_volume_error(row))
+        for truncated in (GET, GET + b"junk\n", GET.partition(b", err")[0]):
+            with self.subTest(truncated=truncated), self.assertRaisesRegex(ValueError, "APFS"):
+                timeline.summarize_window(TRIAL, window(messages=messages + truncated))
+
+    def test_success_events_do_not_hide_a_separate_write_failure(self):
+        messages = MESSAGES.replace(b"kind=7 code=9", b"kind=8 code=0")
+        messages = messages.replace(b"kind=25 code=6", b"kind=3 code=0").replace(b"kind=23 code=5103", b"kind=20 code=0")
+        row = timeline.summarize_window(TRIAL, window(messages=messages))
+        self.assertEqual(row["od_unlock_write_error_s"], 15)
+        self.assertEqual(row["od_change_success_s"], 16)
+        self.assertEqual(row["pam_account_s"], 17)
+        self.assertEqual(row["session_authenticated_s"], 15)
+        self.assertIsNone(row["pam9_s"])
 
     def test_other_explicit_login_errors_are_not_reported_as_absent(self):
         messages = MESSAGES.replace(b"kind=7 code=9", b"kind=7 code=12")
@@ -322,6 +345,12 @@ class LocalCaptureTests(unittest.TestCase):
                 setup_stable_s=161.291972, gop_frame=6026, gop_export_s=1185.705625,
                 apfs_create_err6_count=1, apfs_create_err6_s=404.54267, loginlog_up_s=1156,
                 od_unlock_write_error_s=404, od5103_s=404, pam9_s=411, pam9_last_s=1036, account_exit_code=0),
+            "m3b-7a0823ff": dict(
+                duration_s=856, last_sample_s=869.853535, chooser_s=47.158431, setup_s=147.22507,
+                setup_stable_s=151.227799, gop_frame=5376, gop_export_s=705.678392,
+                apfs_create_err6_count=0, apfs_get_err6_count=17, apfs_get_err6_s=22.414038,
+                loginlog_up_s=677, od_unlock_write_error_s=410, od5103_s=410, pam9_s=416,
+                pam9_last_s=416, account_exit_code=0),
         }
         for tag, expected in captures.items():
             with self.subTest(tag=tag):
@@ -329,7 +358,8 @@ class LocalCaptureTests(unittest.TestCase):
                 if not directory.exists():
                     self.skipTest("需要本地采集")
                 row = timeline.summarize(tag)
-                self.assertEqual({k: v for k, v in row.items() if v is not None}, dict(tag=tag, **expected))
+                self.assertEqual({k: v for k, v in row.items() if v is not None},
+                                 {"tag": tag, "apfs_get_err6_count": 0, **expected})
                 if tag in ("m3b-8c5a14e3", "m3b-a8e438df"):
                     self.assertIsNone(row["account_exit_s"])
                 trial = json.loads((directory / "trial.json").read_bytes())

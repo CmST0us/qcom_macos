@@ -180,6 +180,9 @@ def login_progress(display):
     notes = []
     if 0 < error <= 255:
         notes.append(f"APFS 创建卷解锁记录失败，errno={error}")
+    read = re.search(rb" geterr=(\d{1,3})(?: |$)", display)
+    if read and 0 < int(read[1]) <= 255:
+        notes.append(f"APFS 读取卷密钥包失败，errno={int(read[1])}")
     if done:
         if not status & 255 and status <= 0xff00:
             notes.append(f"账户观察器退出码 {status >> 8}")

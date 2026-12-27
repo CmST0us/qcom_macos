@@ -42,7 +42,17 @@
 
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
-@@ -4151,6 +4151,18 @@
+@@ -3807,3 +3807,9 @@
+ 	_err = (*vp->v_op[vnop_open_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(open, vnode_t, vp);
++
++	extern int q8b_volume_trace;
++	if (__improbable(q8b_volume_trace) && (vp->v_type == VBLK || vp->v_type == VCHR)) {
++		extern void q8b_volume_open(unsigned);
++		q8b_volume_open(_err == ENXIO);
++	}
+
+@@ -4151,6 +4157,18 @@
  	_err = (*vp->v_op[vnop_ioctl_desc.vdesc_offset])(&a);
  	DTRACE_FSINFO(ioctl, vnode_t, vp);
 
@@ -60,6 +70,26 @@
 +
  	return _err;
  }
+
+@@ -4382,3 +4400,9 @@
+ 	_err = (*vp->v_op[vnop_fsync_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(fsync, vnode_t, vp);
++
++	extern int q8b_volume_trace;
++	if (__improbable(q8b_volume_trace)) {
++		extern void q8b_volume_fsync(unsigned);
++		q8b_volume_fsync(_err == ENXIO);
++	}
+
+@@ -6393,3 +6417,9 @@
+ 	_err = (*vp->v_op[vnop_blockmap_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(blockmap, vnode_t, vp);
++
++	extern int q8b_volume_trace;
++	if (__improbable(q8b_volume_trace)) {
++		extern void q8b_volume_blockmap(unsigned);
++		q8b_volume_blockmap(_err == ENXIO);
++	}
 
 --- a/bsd/vfs/vfs_bio.c
 +++ b/bsd/vfs/vfs_bio.c

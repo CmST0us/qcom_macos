@@ -63,8 +63,70 @@ def packed(pages, corrupt=None):
     return header + table + payload
 
 
+def with_sibling():
+    pages = fixture(8)
+    for address in (0, DESC + 1):
+        pack_into("<Q", pages[address], 192, 1027)
+        pack_into("<Q", pages[address], 1264, 4)
+        pack_into("<qQ", pages[address], 1296, 87, 1)
+    root = pages[ROOT]
+    pack_into("<I", root, 36, 2)
+    pack_into("<HH", root, 60, 16, 32)
+    pack_into("<QQ", root, 520, 1027, 7)
+    pack_into("<IIq", root, 4024, 0, PAGE, VOLUME + 1)
+    pack_into("<Q", root, 4080, 2)
+    peer = pages[VOLUME + 1] = pages[VOLUME].copy()
+    pack_into("<QQ", peer, 8, 1027, 7)
+    pack_into("<I", peer, 36, 1)
+    peer[240:256] = UUID(int=3).bytes
+    pack_into("<Q", peer, 264, 8)
+    peer[704:738] = b"Q8BTrial-" + b"a" * 24 + b"\0"
+    return pages
+
+
 class ContainerSeedTests(unittest.TestCase):
     original = packed(fixture())
+
+    def test_bundle_resolves_current_volume_even_if_uuid_scan_would_see_only_one(self):
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "lib"), *sys.path]):
+            from m3b_bundle import packed_ramdisk, ram_volume_uuid
+
+        pages = with_sibling()
+        candidate = packed(pages)
+        _, extents = packed_ramdisk.regions(candidate)
+        self.assertEqual(ram_volume_uuid(self.original, candidate, extents, True), str(UUID_DATA).upper())
+        with self.assertRaises(SystemExit):
+            ram_volume_uuid(self.original, candidate, extents, False)
+        pages[VOLUME + 1][240:256] = UUID_DATA.bytes
+        candidate = packed(pages)
+        _, extents = packed_ramdisk.regions(candidate)
+        with self.assertRaises(SystemExit):
+            ram_volume_uuid(self.original, candidate, extents, True)
+
+    def test_allocation_must_match_active_checkpoint(self):
+        pages = with_sibling()
+        pack_into("<Q", pages[DESC + 1], 1304, 0)
+        with self.assertRaises(ValueError):
+            validate_container_seed(self.original, packed(pages), allow_sibling=True)
+
+    def test_locked_sibling_requires_explicit_ram_trial_and_unchanged_data(self):
+        candidate = packed(with_sibling())
+        with self.assertRaises(ValueError):
+            validate_container_seed(self.original, candidate)
+        self.assertEqual(validate_container_seed(self.original, candidate, allow_sibling=True),
+                         str(UUID_DATA).upper())
+        for addr, offset, fmt, value in (
+                (VOLUME, 964, "H", 64), (VOLUME + 1, 264, "Q", 1),
+                (VOLUME + 1, 704, "4s", b"Data"), (VOLUME + 1, 964, "H", 64),
+                (VOLUME + 1, 240, "16s", UUID_DATA.bytes), (VOLUME + 1, 36, "I", 0),
+                (0, 1304, "Q", 0), (0, 1296, "q", DESC), (0, 1264, "Q", 0),
+                (0, 200, "Q", 1028), (ROOT, 60, "H", 0), (ROOT, 62, "H", 16)):
+            pages = with_sibling()
+            pack_into("<" + fmt, pages[addr], offset, value)
+            if addr == 0:
+                pages[DESC + 1] = pages[0].copy()
+            with self.subTest(address=addr, offset=offset), self.assertRaises(ValueError):
+                validate_container_seed(self.original, packed(pages), allow_sibling=True)
 
     def test_only_active_mapping_counts_across_wrapped_checkpoint(self):
         pages = fixture(10, 7)

@@ -224,12 +224,19 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(report["passed"])
 
     def test_ordinary_directory_success_cannot_hide_failure(self):
-        for key in ("apfs_create_err6_count", "other_apfs_create_errno", "other_login_failure_kind",
+        for key in ("apfs_create_err6_count", "other_apfs_create_errno", "apfs_get_err6_count",
+                    "other_apfs_get_errno", "other_login_failure_kind",
                     "od_unlock_write_error_s", "od_unlock_read_error_s", "od5103_s", "pam9_s"):
             with self.subTest(key), self.assertRaises(ValueError):
                 CYCLE["check_goal"]("account", dict(self.stats, **{key: 1}))
 
     def test_profile_bounds_and_seed_isolation(self):
+        seed = "dl/q8b-m3b/early.dbr"
+        with patch.object(Path, "is_file", return_value=True):
+            short = self.params("display", 120, seed)
+        self.assertEqual(short["M4_SESSION"], "setup")
+        self.assertEqual(short["M4_RAM_FIRST_INSTALL"], 1)
+        self.assertEqual(short["M4_TRACE"], "auth")
         self.assertEqual(self.params("signin", 300, "")["M4_SESSION"], "signin")
         for goal, seconds, seed in (("display", 99, ""), ("setup", 841, ""), ("account", 1441, ""),
                                     ("signin", 300, "other"), ("desktop", 300, ""),

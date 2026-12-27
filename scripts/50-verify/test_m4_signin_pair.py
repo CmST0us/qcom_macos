@@ -16,6 +16,7 @@ import zlib
 from test_m4_login import DIRECT, DIRECT_MESSAGES, RAM, SLOTS, configured_slot
 from test_m4_loginlog import EVENT as PAM_FAILURE, HEADER as PAM_HEADER
 from test_m4_setup_trace import TAG, capture_slots, graphics
+from test_m4_timeline import CREATE
 
 
 signin = importlib.import_module("m4-signin")
@@ -25,15 +26,23 @@ OBSERVED = ["--observed-setup", TAG, "--observed-login", SECOND]
 BLOCK = graphics.BLOCK
 STORE = "[data]\nD st=2 hdr=0 gpt=0/0 lba=1b0c6af pres=1 ld=1 wr=2 cm=1 er=0 pages=2621440"
 SUMMARY = b"[Q8B] loginlog status=0 up=90 scanned=0 count=0 od=0 host=0 agent=0 login=0\n"
+SUCCESS = (b"[Q8B] loginlog status=0 up=63 scanned=1 count=1 od=0 host=0 agent=0 login=1\n"
+           b"[Q8B] loginlog pid=217 kind=20 code=0 n=1 first=57 last=57\n")
 ACCOUNT = b"exec: pid 251 q8b-account\nexit: pid 251 q8b-account status "
-DESKTOP = configured_slot(58, stack="").replace("finder=0 dock=0", "finder=755 dock=753")
 
 
-def trial(index):
+def desktop_slot(second):
+    return configured_slot(second, stack="").replace("finder=0 dock=0", "finder=755 dock=753")
+
+
+DESKTOP = desktop_slot(58)
+
+
+def trial(index, *, seconds=100):
     tag = (TAG, SECOND)[index]
     args = (f"build-tag={tag} data-persist=2 data-fua=1 q8b-login-trace=2 storage-probe=1 "
             "log-reserve=1024 launchdsuffix=release vm_compressor=2 q8b-uart=1 q8b-hid=1 "
-            "boot-ui-trace=1 ethernet=1 aks-keybag=1 window-auto=0 autoreset=100 q8b-shot=70 "
+            f"boot-ui-trace=1 ethernet=1 aks-keybag=1 window-auto=0 autoreset={seconds} q8b-shot={seconds - 30} "
             + " ".join(graphics.LARGE_TRIAL_ARGS))
     boot = "BootCurrent: 0001\nBootOrder: 0001,000A"
     return dict(tag=tag, boot_args=args, profile="m3b-resume", persistent_login=True, memory_mib=12256,
@@ -47,16 +56,16 @@ def trial(index):
                 data_uuid=str(UUID(int=4)), store_generation=1, seed_identity="a" * 64)
 
 
-def session(first, *, rows=None, messages=None, **changes):
+def session(first, *, rows=None, messages=None, autoreset=None, **changes):
     if rows is None:
-        rows = (*(SLOTS if first else DIRECT), DESKTOP)
+        rows = (*(SLOTS if first else DIRECT), *(desktop_slot(t) for t in range(58, 91, 2)))
     if messages is None:
         messages = (b"" if first else DIRECT_MESSAGES) + ACCOUNT + (b"0\n" if first else b"0x1200\n") + SUMMARY
     window, header, tag = capture_slots(*(row.replace(RAM, STORE) for row in rows), messages=messages)
     header.update(magic=b"SHLOG001", boot_id=123, tag=tag.encode(), write_errors=0,
                   msg_mode=1, msg_head=len(messages), msg_resyncs=0)
     header.update(changes)
-    signin.check_session(window, header, messages, tag, first, identity="a" * 64)
+    signin.check_session(window, header, messages, tag, first, identity="a" * 64, autoreset=autoreset)
 
 
 class SigninPairTests(unittest.TestCase):
@@ -148,7 +157,22 @@ class SigninPairTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "登录汇总"):
                 session(True, messages=ACCOUNT + b"0\n" + bad)
 
-    def test_summary_must_cover_the_first_complete_desktop_on_both_boots(self):
+    def test_raw_apfs_errors_are_independent_of_the_login_summary(self):
+        for first, prefix in ((True, ACCOUNT + b"0\n"), (False, DIRECT_MESSAGES + ACCOUNT + b"0x1200\n")):
+            messages = prefix + SUMMARY
+            session(first, messages=messages + CREATE[:-1] + b"0\n")
+            for error in (CREATE + b"\n", b"[ 57.1]: " + CREATE + b"0\r\n", CREATE[:-1] + b"-5\n",
+                          b"apfs_keybag_get:2822: failed to get apfs volume keybag, err = 6\n",
+                          CREATE, CREATE[:-1], CREATE + b"junk\n", CREATE.partition(b", err")[0]):
+                with self.subTest(first=first, error=error), self.assertRaisesRegex(ValueError, "APFS"):
+                    session(first, messages=messages + error)
+        for code in ("6", "22", ""):
+            row = DESKTOP.replace("setupstatus=0", f"setupstatus=0 createerr={code}")
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "APFS"):
+                session(True, rows=(*SLOTS, row, desktop_slot(60)),
+                        messages=ACCOUNT + b"0\n" + SUMMARY.replace(b"up=90", b"up=60"))
+
+    def test_summary_must_cover_a_complete_desktop_on_both_boots(self):
         # The desktop at system uptime 58s has BootLog t=8s or t=10s.
         for first, prefix in ((True, ACCOUNT + b"0\n"), (False, DIRECT_MESSAGES + ACCOUNT + b"0x1200\n")):
             for uptime in (b"52", b"57"):
@@ -156,7 +180,7 @@ class SigninPairTests(unittest.TestCase):
                     session(first, messages=prefix + SUMMARY.replace(b"up=90", b"up=" + uptime))
             session(first, messages=prefix + SUMMARY.replace(b"up=90", b"up=58"))
         partial = DESKTOP.replace("finder=755", "finder=0")
-        complete = configured_slot(60, stack="").replace("finder=0 dock=0", "finder=755 dock=753")
+        complete = desktop_slot(60)
         with self.assertRaisesRegex(ValueError, "登录汇总"):
             session(False, rows=(*DIRECT, partial, complete),
                     messages=DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + SUMMARY.replace(b"up=90", b"up=59"))
@@ -167,23 +191,73 @@ class SigninPairTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "登录汇总"):
                 session(True, rows=(*SLOTS, invalid))
 
+    def test_summary_covers_the_final_uninterrupted_desktop_and_ends_within_the_boot(self):
+        for first, earlier, prefix in ((True, SLOTS, ACCOUNT + b"0\n"),
+                                       (False, DIRECT, DIRECT_MESSAGES + ACCOUNT + b"0x1200\n")):
+            for middle in (desktop_slot(60).replace("finder=755", "finder=777"),
+                           desktop_slot(60).replace("dock=753", "dock=0")):
+                rows = (*earlier, DESKTOP, middle, desktop_slot(62), desktop_slot(64))
+                for up in (b"61", b"65"):
+                    with self.subTest(first=first, up=up), self.assertRaisesRegex(ValueError, "登录汇总"):
+                        session(first, rows=rows, messages=prefix + SUMMARY.replace(b"up=90", b"up=" + up))
+                session(first, rows=rows, messages=prefix + SUMMARY.replace(b"up=90", b"up=62"))
+            for tail in (DESKTOP, desktop_slot(60).replace("second=24000000", "second=12000000"),
+                         desktop_slot(60).replace("dock=753", "dock=0")):
+                with self.subTest(first=first, tail=tail), self.assertRaisesRegex(ValueError, "登录汇总"):
+                    session(first, rows=(*earlier, DESKTOP, tail),
+                            messages=prefix + SUMMARY.replace(b"up=90", b"up=58"))
+
+    def test_desktop_must_be_present_when_the_query_can_start(self):
+        # A query starting at 60s and finishing at 63s cannot establish coverage of a replacement at 62s.
+        for first, earlier, prefix in ((True, SLOTS, ACCOUNT + b"0\n"),
+                                       (False, DIRECT, DIRECT_MESSAGES + ACCOUNT + b"0x1200\n")):
+            messages = prefix + SUMMARY.replace(b"up=90", b"up=63")
+            changed = desktop_slot(60).replace("finder=755", "finder=777")
+            rows = (*earlier, DESKTOP, changed, desktop_slot(62), desktop_slot(64))
+            session(first, rows=rows, messages=messages, autoreset=112)
+            for timer in (110, 114):
+                with self.subTest(first=first, timer=timer), self.assertRaisesRegex(ValueError, "登录汇总"):
+                    session(first, rows=rows, messages=messages, autoreset=timer)
+
+    def test_shutdown_does_not_replace_the_desktop_or_extend_summary_coverage(self):
+        reset = "\n[reset]\nq8b-psci off=1 reset=1\nautoreset: orderly reboot started"
+        rows = (*DIRECT, DESKTOP, desktop_slot(60), configured_slot(62, stack="") + reset)
+        prefix = DIRECT_MESSAGES + ACCOUNT + b"0x1200\n"
+        session(False, rows=rows, messages=prefix + SUMMARY.replace(b"up=90", b"up=60"))
+        with self.assertRaisesRegex(ValueError, "登录汇总"):
+            session(False, rows=rows, messages=prefix + SUMMARY.replace(b"up=90", b"up=61"))
+
+    def test_ordinary_authorization_rejects_unrelated_or_ambiguous_success(self):
+        prefix = DIRECT_MESSAGES + ACCOUNT + b"0x1200\n"
+        session(False, messages=prefix + SUCCESS)
+        repeated = SUCCESS.replace(b"scanned=1", b"scanned=2").replace(b"login=1", b"login=2")
+        for bad in (SUCCESS.replace(b"pid=217", b"pid=218"), SUCCESS.replace(b"=57", b"=53"),
+                    SUCCESS.replace(b"=57", b"=58"), SUCCESS.replace(b"agent=0 login=1", b"agent=1 login=0"),
+                    repeated.replace(b"n=1 first", b"n=2 first")):
+            with self.subTest(summary=bad), self.assertRaisesRegex(ValueError, "直接登录"):
+                session(False, messages=prefix + bad)
+        with self.assertRaisesRegex(ValueError, "直接登录"):
+            session(False, messages=prefix + b"[ 57.000000]: exec: pid 406 authorizationhos\n" + SUCCESS)
+        with self.assertRaisesRegex(ValueError, "登录汇总"):
+            session(False, messages=prefix + SUCCESS.replace(b"up=63", b"up=91"))
+        with self.assertRaisesRegex(ValueError, "失败事件"):
+            session(False, messages=prefix + SUCCESS.replace(b"kind=20", b"kind=29"))
+
     def test_authorization_between_last_wait_and_desktop_needs_same_session_success(self):
         # Leave the earlier UserSelector launch in place and keep events in time order.
         events = DIRECT_MESSAGES.partition(b"[ 56.000000]")[0] + ACCOUNT + b"0x1200\n"
-        success = (b"[Q8B] loginlog status=0 up=63 scanned=1 count=1 od=0 host=0 agent=0 login=1\n"
-                   b"[Q8B] loginlog pid=217 kind=20 code=0 n=1 first=57 last=57\n")
         session(False, messages=events.replace(b"53.500000", b"56.000000") + SUMMARY)
         late = events.replace(b"53.500000", b"56.000001")
-        session(False, messages=late + success)
-        for bad in (SUMMARY, success.replace(b"pid=217", b"pid=218"), success.replace(b"kind=20", b"kind=8"),
-                    success.replace(b"agent=0 login=1", b"agent=1 login=0"),
-                    success.replace(b"=57", b"=56"), success.replace(b"=57", b"=58")):
+        session(False, messages=late + SUCCESS)
+        for bad in (SUMMARY, SUCCESS.replace(b"pid=217", b"pid=218"), SUCCESS.replace(b"kind=20", b"kind=8"),
+                    SUCCESS.replace(b"agent=0 login=1", b"agent=1 login=0"),
+                    SUCCESS.replace(b"=57", b"=56"), SUCCESS.replace(b"=57", b"=58")):
             with self.subTest(summary=bad), self.assertRaisesRegex(ValueError, "直接登录"):
                 session(False, messages=late + bad)
         for invalid in (late.replace(b"56.000001", b"58.000001"), late.replace(b"SecurityAgent", b"other"),
                         late.replace(b"UserSelector", b"other")):
             with self.subTest(events=invalid), self.assertRaisesRegex(ValueError, "直接登录"):
-                session(False, messages=invalid + success)
+                session(False, messages=invalid + SUCCESS)
 
     def test_ambiguous_authentication_failures_and_unknown_build_are_unproven(self):
         failure = (PAM_HEADER + PAM_FAILURE).encode()
@@ -191,10 +265,11 @@ class SigninPairTests(unittest.TestCase):
             session(False, messages=DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + failure)
         with self.assertRaisesRegex(ValueError, "26C5035r"):
             session(False, messages=DIRECT_MESSAGES.replace(b"26C5035r", b"other") + ACCOUNT + b"0x1200\n" + SUMMARY)
-        success = failure.replace(b"kind=7 code=9", b"kind=20 code=0")
-        session(False, messages=DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + success)
+        unrelated = failure.replace(b"kind=7 code=9", b"kind=20 code=0")
+        with self.assertRaises(ValueError):
+            session(False, messages=DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + unrelated)
         with self.assertRaisesRegex(ValueError, "直接登录"):
-            session(False, rows=(*DIRECT[:3], DESKTOP), messages=DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + success)
+            session(False, rows=(*DIRECT[:3], DESKTOP), messages=DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + SUCCESS)
 
     def test_observer_must_confirm_both_matching_tags(self):
         with patch.object(signin, "verify"), redirect_stdout(StringIO()) as output:
@@ -209,7 +284,10 @@ class SigninPairTests(unittest.TestCase):
 
 def write_capture(root, index):
     """Build synthetic inputs for the actual m3b-logs subprocess, including a GOP test pattern."""
-    info = trial(index)
+    # Different observation windows require the verifier to use each boot's own timer.
+    seconds = 112 if index else 140
+    rounds = 1 + seconds // 2
+    info = trial(index, seconds=seconds)
     tag = info["tag"]
     path = root / tag
     path.mkdir()
@@ -245,15 +323,17 @@ def write_capture(root, index):
                 b"[Q8B] persistent login period=2000 ms\n"
                 b"owner Data: GPU addon 16 files, 0 written, 16 same, 0 failed (0); "
                 b"GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 200 q8b-renderd\n")
-    messages += (DIRECT_MESSAGES if index else b"exec: pid 705 Setup Assistant\n")
-    messages += ACCOUNT + (b"0x1200\n" if index else b"0\n") + SUMMARY
+    if index:
+        messages += DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + SUCCESS
+    else:
+        messages += b"exec: pid 705 Setup Assistant\n" + ACCOUNT + b"0\n" + SUMMARY
     blocks = reader["LOG_BLOCKS"]
     window = bytearray(blocks * BLOCK)
     header_bytes = sum(reader[name].size for name in ("HEADER", "EXPORT", "EXPORT3", "DIAG4", "MSG5"))
     header = dict(magic=b"SHLOG001", version=5, header_bytes=header_bytes, boot_id=index + 1,
                   first_lba=31246080 - blocks, window_blocks=blocks, msg_first=1, msg_blocks=1,
-                  msg_bytes=len(messages), slot_first=2, slot_blocks=1, slot_count=51,
-                  slots_written=51, uptime_s=100, rounds=51, write_errors=0, gpt_open=0,
+                  msg_bytes=len(messages), slot_first=2, slot_blocks=1, slot_count=rounds,
+                  slots_written=rounds, uptime_s=seconds, rounds=rounds, write_errors=0, gpt_open=0,
                   gpt_last=0, state=2, tag=tag.encode())
     reader["HEADER"].pack_into(window, 0, *(header[key] for key in reader["FIELDS"]))
     struct.pack_into("<11I", window, reader["HEADER"].size, 0, graphics.EXPORT_BLOCKS, graphics.FRAME_BYTES,
@@ -261,11 +341,12 @@ def write_capture(root, index):
     window[BLOCK:BLOCK + len(messages)] = messages
     rows = DIRECT if index else SLOTS
     published = f"1/12/{zlib.adler32(pixels):08x}"
-    for number in range(51):
-        ui = rows[number] if number < len(rows) else DESKTOP
+    for number in range(header["slots_written"]):
+        ui = rows[number] if number < len(rows) else desktop_slot(58 + 2 * (number - len(rows)))
         ws = ui.split("ws=")[1].split()[0]
-        shot = published if number >= 35 else "0/0/00000000"
-        copies = 12 if number >= 35 else 11
+        exported = 2 * number >= seconds - 30
+        shot = published if exported else "0/0/00000000"
+        copies = 12 if exported else 11
         slot = (f"#slot {number} t={2 * number}s tag={tag}\n[initproc] pid=1 name=launchd\n"
                 "[mem] max=12256MiB actual=12256MiB sane=12000MiB\n"
                 "A files=16 wr=0 same=16 fail=0 err=0 mount=5/0 mount2=0/-1\n"
@@ -291,15 +372,17 @@ class SigninIntegrationTests(unittest.TestCase):
         self.assertIn(b"loginlog status=0 up=798 scanned=0 count=0 ", messages)
         slots = list(graphics._slots(blob, header, tag))
         signin.check_direct(slots, messages)
-        signin.check_desktop_transition(slots, first=False, uptime=798)
+        signin.check_desktop_transition(slots, first=False, uptime=798, autoreset=840)
 
     def test_round_37_38_home_persists_even_when_password_login_fails(self):
         tags = ("m3b-ada15515", "m3b-eb49e8af")
         if not all((signin.CAPTURES / tag / "volume-state.json").is_file() for tag in tags):
             self.skipTest("Requires both local UFS login captures")
-        trial_identity = signin.check_volumes(*tags)
+        trials = signin.check_volumes(*tags)
         reader = runpy.run_path(str(signin.ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
-        for index, tag in enumerate(tags):
+        for index, trial in enumerate(trials):
+            tag, autoreset = signin.timeline._metadata(trial)
+            trial_identity = trial["seed_identity"]
             blob = (signin.CAPTURES / tag / "logwin.bin").read_bytes()
             header = reader["header"](blob)
             messages = reader["messages"](blob, header)
@@ -307,6 +390,11 @@ class SigninIntegrationTests(unittest.TestCase):
             self.assertEqual(messages.count(b"kind=7 code=9 "), 2 - index)
             self.assertEqual(messages.count(b"kind=23 code=5103 "), 1 - index)
             slots = list(graphics._slots(blob, header, tag))
+            if index == 0:
+                with self.assertRaisesRegex(ValueError, "APFS"):
+                    signin.check_apfs(messages, slots)
+            else:
+                signin.check_apfs(messages, slots)
             signin.check_storage(slots, trial_identity)
             when, ui, gop, early = slots[0]
             damaged = early.replace("wr=0 fail=0", "wr=1 fail=0")
@@ -316,7 +404,8 @@ class SigninIntegrationTests(unittest.TestCase):
             self.assertEqual(any(ui["setup"] != "0" for _, ui, _, _ in slots), index == 0)
             self.assertTrue(all(ui["finder"] == ui["dock"] == "0" for _, ui, _, _ in slots))
             with self.assertRaisesRegex(ValueError, "失败事件"):
-                signin.check_session(blob, header, messages, tag, index == 0, identity=trial_identity)
+                signin.check_session(blob, header, messages, tag, index == 0,
+                                     identity=trial_identity, autoreset=autoreset)
 
     def test_partial_runtime_is_rejected_even_if_renderd_started(self):
         check = runpy.run_path(str(signin.VERIFY))["check_login_runtime"]

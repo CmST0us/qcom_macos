@@ -150,6 +150,12 @@ class M4Console(unittest.TestCase):
         self.assertEqual(self.output.count("账户观察器退出码 0"), 1)
         self.assertIn("ACK 1 OK", self.output)
 
+    def test_read_failure_without_create_failure_is_reported_once(self):
+        state = "LIVE 0 [q8b-ui] ws=106 createerr=0 acctdone=0 acctstatus=0 geterr=6 frame=45"
+        self.replay(live(0), row(state), row(state))
+        self.assertEqual(self.output.count("APFS 读取卷密钥包失败，errno=6"), 1)
+        self.assertNotIn("APFS 创建卷解锁记录失败", self.output)
+
     def test_old_live_fragmented_frame_and_consecutive_sizes(self):
         first = frame(8)
         packets = self.replay(live(7), "sma", "ll\nframe\n", live(7) + row("ACK 7 OK"),
