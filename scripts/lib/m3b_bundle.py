@@ -18,7 +18,8 @@ from m3b_trial import TRIAL, pending_trial
 from m4_graphics import LARGE_TRIAL_ARGS
 from m4_ram import configured_seed, snapshot_mode
 from m4_signin import persistent_login
-from m4_standalone import validate_auth_kernel, validate_renderer, validate_sidecars
+from m4_standalone import (METAL_CONTENTS, validate_auth_kernel, validate_gpu_addon as validate_gpu_addon,
+                           validate_original_trust, validate_renderer, validate_sidecars)
 
 TOP = Path(__file__).resolve().parents[2]
 UNIXNU = TOP / "third_party/UniXNU"
@@ -70,14 +71,16 @@ def compress(data, directory):
 
 
 def pack(stage, out, seconds, display=False, delta_base=None, session="persistent", uart=False, trace=False,
-         ram_seed=None, *, first_install=False, snapshot=None, usb=False):
+         ram_seed=None, *, first_install=False, snapshot=None, usb=False, gpu=0):
     with pending_trial(out) as work:
         build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed,
-                      first_install, snapshot, usb=usb)
+                      first_install, snapshot, usb=usb, gpu=gpu)
 
 
 def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install=False,
-                  snapshot=None, *, usb=False):
+                  snapshot=None, *, usb=False, gpu=0):
+    if type(gpu) is not int or gpu not in range(5):
+        raise SystemExit("M5_GPU must be 0, 1, 2, 3 or 4")
     meta = json.loads((stage / "manifest.json").read_text())
     if meta["profile"] not in ("m3b-init", "m3b-resume") or "PackedRAMDisk" not in meta["adt_memory_map"]:
         raise SystemExit("Stage an M3b profile with a packed Data seed")
@@ -90,12 +93,16 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit(f"Staging checksum mismatch for {name}")
         staged[name] = payload
     kernel = staged["kernel.macho"]
-    if usb:
-        if (meta.get("boot_mode") != "oneshot" or session != "setup" or not uart
-                or not display or not delta_base or snapshot):
-            raise SystemExit("M4_USB=1 requires one-shot RAM graphics with UART and no snapshot")
-        if b"[q8b-usb]" not in kernel:
-            raise SystemExit("Rebuild m3b-kernel with USB host support (missing [q8b-usb])")
+    kernel_target = "m5-kernel" if gpu else "m3b-kernel"
+    if (usb or gpu) and (meta.get("boot_mode") != "oneshot" or session != "setup" or not uart
+                         or not display or not delta_base or snapshot):
+        raise SystemExit("M4_USB and M5_GPU require one-shot RAM graphics with UART and no snapshot")
+    if usb and b"[q8b-usb]" not in kernel:
+        raise SystemExit(f"Rebuild {kernel_target} with USB host support (missing [q8b-usb])")
+    if gpu and (trace != "auth" or meta.get("memory_mib") != 12256 or meta["profile"] != "m3b-resume"):
+        raise SystemExit("M5_GPU requires an m3b-resume auth trial with 12256 MiB")
+    if (b"[q8b-gpu]" in kernel) != bool(gpu):
+        raise SystemExit(f"Kernel marker [q8b-gpu] does not match M5_GPU={gpu}, restage with {kernel_target}")
     adt = staged["kernel.macho.adt"]
     seed = staged["scratch-data.img"]
     logical, regions = packed_ramdisk.regions(seed)
@@ -166,7 +173,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         if [arg for arg in base.split() if arg.startswith("data-persist=")] != ["data-persist=2"]:
             raise SystemExit("Unexpected store policy before RAM trial")
         if b"writable RAM Data online" not in kernel:
-            raise SystemExit("Rebuild m3b-kernel with writable RAM trial support")
+            raise SystemExit(f"Rebuild {kernel_target} with writable RAM trial support")
         base = base.replace("data-persist=2", "data-persist=0 q8b-ram=1")
     if session in ("setup", "signin"):
         # Hold the same compressor budget in RAM and UFS trials. Keep swap
@@ -190,6 +197,8 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     staged_keys = {word.partition("=")[0] for word in staged_words}
     if "q8b-usb" in staged_keys:
         raise SystemExit("Restage M3b without a q8b-usb selector")
+    if staged_keys & {"q8b-gpu", "q8b-metal"}:
+        raise SystemExit("Restage M3b without q8b-gpu or q8b-metal selectors")
     if "q8b-login-trace" in staged_keys or service_traces["activation"] in staged_words:
         raise SystemExit("Restage M3b without login or activation trace arguments")
     if kernel_trace == "login" and staged_keys & {"exc-name", "boot-ui-focus3", "q8b-rtc"}:
@@ -213,7 +222,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         if meta["profile"] != "m3b-resume" or seconds < 45:
             raise SystemExit("M4 requires a persisted Data volume and at least 45 seconds")
         if b"[q8b-gop]" not in kernel or b"NativeLegacyDisplay" not in kernel:
-            raise SystemExit("Run make m3b-kernel to build the M4 display driver")
+            raise SystemExit(f"Run make {kernel_target} to build the M4 display driver")
         # arm_init already routes the kernel to serial. Disable console
         # mirroring for graphical boots so only the compositor owns the GOP.
         base = base.replace("vc-text=1", "vc-text=0")
@@ -229,11 +238,11 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if uart and (not delta_base or b"[q8b-uart]" not in kernel):
         raise SystemExit("The UART console requires a delta bundle with the Q8B UART driver")
     if delta_base:
-        if not display or b"Q8BSoftwareMetal" not in kernel:
-            raise SystemExit("A graphics delta requires a software Metal display kernel")
+        if not display or (gpu != 4 and b"Q8BSoftwareMetal" not in kernel):
+            raise SystemExit("A graphics delta requires a matching Metal display kernel")
         if b"aks-keybag" not in kernel:
             raise SystemExit("Rebuild the M4 kernel with AppleKeyStoreState keybag support")
-        base += " gpu-addon=1 q8b-metal=1 ci-mps=0 aks-keybag=1"
+        base += f" gpu-addon=1 q8b-metal={2 if gpu == 4 else 1} ci-mps=0 aks-keybag=1"
         if not large:
             base += " log-gpu=1"
         if uart:
@@ -246,11 +255,14 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     # FUA applies to direct UFS writes only. RAM trials need the command-line space.
     if session != "setup":
         base += " data-fua=1"
-    if usb:
+    if usb or gpu:
         # NativeGOPPresenter defaults to CPU presentation and NativeLegacyDisplay
         # enables power management by default. Keep the explicit phase for LegacyDisplayProbe.
         base = base.replace(" fb-gpu=0 ", " ").replace(" offline-legacy-pm=1 ", " ")
+    if usb:
         base += " q8b-usb=1"
+    if gpu:
+        base += f" q8b-gpu={gpu}"
     if snapshot:
         if (snapshot not in ("save", "restore") or session != "setup" or trace != "auth" or
                 first_install or meta.get("boot_mode") != "oneshot" or
@@ -277,13 +289,16 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         addon = staged["kernel.macho.gpuaddon"]
         if not addon.startswith(b"NGPUADD2") or "apfs-boot-shim=1" not in base.split():
             raise SystemExit("Invalid Q8B mount runtime")
-        if delta_base and (len(addon) > 64 * 1024**2 or b"GPUBundles/XnuCpuMetal.bundle/" not in addon):
-            raise SystemExit("Missing or oversized Metal addon")
-        if signin:
-            trial_flags["addon_files"] = validate_renderer(addon, trust, auth=True, trial_flags=trial_flags)
+        if signin or gpu in (3, 4):
+            trial_flags["addon_files"] = validate_renderer(addon, trust, auth=True, trial_flags=trial_flags,
+                                                           gpu_mode=gpu)
+            if gpu:
+                validate_original_trust(trust, meta.get("original_trustcache"))
         else:
-            validate_sidecars(addon, trust, activation=trace == "activation", login=trace == "login",
-                              auth=trace == "auth", trial_flags=trial_flags)
+            files = validate_sidecars(addon, trust, activation=trace == "activation", login=trace == "login",
+                                      auth=trace == "auth", trial_flags=trial_flags, gpu_mode=gpu)
+            if delta_base and not any(path.startswith(METAL_CONTENTS) for path in files):
+                raise SystemExit("Missing XnuCpuMetal addon")
         extra = trust + addon + struct.pack("<2I", len(trust), len(addon))
     data = b"".join(parts) + extra + struct.pack("<4I", *map(len, parts))
     if len(data) > 256 * 1024**2:
@@ -342,6 +357,10 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if trace == "auth":
         info["login_log"] = True
     info.update(trial_flags)
+    if gpu:
+        info["gpu_mode"] = gpu
+        if gpu >= 3 and b"drained=%u/%u errors=%u" in kernel:
+            info["gpu_drain_report"] = True
     if delta_base:
         info["delta_format"] = magic.decode()
         info["delta_blocks"] = len(offsets)
@@ -373,9 +392,11 @@ if __name__ == "__main__":
     parser.add_argument("--first-install", action="store_true", help="Expect an empty alternate Data image")
     parser.add_argument("--uart", action="store_true", help="Use the debug UART for live GOP previews and HID")
     parser.add_argument("--usb", action="store_true", help="Enable the native USB host for one-shot UART RAM graphics")
+    parser.add_argument("--gpu", choices=("0", "1", "2", "3", "4"), default="0",
+                        help="Adreno trial: 0 off, 1 power/SMMU, 2 CP, 3 Turnip, 4 NativeMetal")
     parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation", "login", "auth"),
                         help="Trace setup, registration, activation or first-user login with optional public logs")
     options = parser.parse_args()
     pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
          options.uart, options.trace, options.ram_seed, first_install=options.first_install, snapshot=options.snapshot,
-         usb=options.usb)
+         usb=options.usb, gpu=int(options.gpu))

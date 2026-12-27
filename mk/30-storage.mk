@@ -8,6 +8,9 @@ M4_TRACE ?= 0
 M4_TRACE_MODE = $(strip $(M4_TRACE))
 M4_RUNTIME = build/m4/runtime$(if $(filter activation login auth,$(M4_TRACE_MODE)),/$(M4_TRACE_MODE))
 M4_MEMORY_MIB ?= 6144
+# The dedicated build target defaults to native. M4 trials remain opt-in.
+M5_RUNTIME_MODE := $(if $(filter undefined,$(origin M5_GPU)),4,$(M5_GPU))
+M5_GPU ?= 0
 .PHONY: m3b-seed m3b-stage m3b-pack m4-lab-seed m4-role-seed m4-container-seed m4-sibling-seed m4-group-seed
 m3b-seed:
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh
@@ -40,6 +43,16 @@ test-m4-render: m4-lavapipe
 m4-runtime: m4-lavapipe
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" "$(Q8B_PYTHON)" ./scripts/30-storage/build-m4-runtime.py
 
+.PHONY: m5-turnip m5-native m5-runtime
+m5-turnip:
+	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_PYTHON="$(Q8B_PYTHON)" bash ./scripts/30-storage/build-m5-turnip.sh
+
+m5-native:
+	@Q8B_DL_DIR="$(Q8B_DL_DIR)" python3.12 -B ./scripts/30-storage/build-m5-nativemetal.py
+
+m5-runtime: m3b-runtime $(if $(filter 3,$(M5_RUNTIME_MODE)),m5-turnip,$(if $(filter 4,$(M5_RUNTIME_MODE)),m5-native))
+	@Q8B_DL_DIR="$(Q8B_DL_DIR)" "$(Q8B_PYTHON)" -B ./scripts/30-storage/build-m4-runtime.py --gpu "$(M5_RUNTIME_MODE)"
+
 # Hold the host device lock across staging and packing. The child make writes
 # a private directory, so it cannot accidentally publish a half-built trial.
 M3B_SUBMAKE := $(MAKE)
@@ -50,6 +63,35 @@ m3b-pack m4-gop-pack m4-pack:
 ifneq ($(filter _m3b-pack _m4-gop-pack _m4-pack,$(MAKECMDGOALS)),)
 ifeq ($(strip $(M3B_TRIAL_DIR)),)
 $(error Use m3b-pack, m4-gop-pack or m4-pack to allocate a private trial directory)
+endif
+ifneq ($(M5_GPU),0)
+M4_GOAL ?= display
+ifneq ($(words $(M5_GPU)),1)
+$(error M5_GPU must be one of 0, 1, 2, 3 or 4)
+endif
+ifneq ($(M5_GPU),$(filter 1 2 3 4,$(M5_GPU)))
+$(error M5_GPU must be one of 0, 1, 2, 3 or 4)
+endif
+ifneq ($(MAKECMDGOALS) $(M4_SESSION) $(M4_TRACE_MODE) $(M4_UART) $(M4_MEMORY_MIB),_m4-pack setup auth 1 12256)
+$(error M5_GPU requires m4-pack M4_SESSION=setup M4_TRACE=auth M4_UART=1 M4_MEMORY_MIB=12256)
+endif
+ifeq ($(M4_GOAL),desktop)
+ifeq ($(strip $(M4_RAM_SEED)),)
+$(error M5_GPU desktop requires M4_RAM_SEED)
+endif
+else ifneq ($(M4_GOAL),display)
+$(error M5_GPU requires M4_GOAL=display or desktop)
+endif
+ifneq ($(strip $(M4_SNAPSHOT)),)
+$(error M5_GPU conflicts with M4_SNAPSHOT)
+endif
+ifeq ($(M5_GPU),3)
+override M4_RUNTIME := build/m5/turnip-runtime/auth
+else ifeq ($(M5_GPU),4)
+override M4_RUNTIME := build/m5/native-runtime/auth
+else
+override M4_RUNTIME := build/m4/runtime/auth
+endif
 endif
 ifeq ($(M4_USB),1)
 ifneq ($(MAKECMDGOALS) $(M4_SESSION) $(M4_UART),_m4-pack setup 1)
@@ -71,12 +113,14 @@ _m4-gop-pack: m3b-stage
 _m4-pack:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile m3b-resume \
 		--boot-mode oneshot --out-dir build/m3b/m3b-resume --mount-runtime "$(M4_RUNTIME)" --memory-mib "$(M4_MEMORY_MIB)" \
+		$(if $(filter-out 0,$(M5_GPU)),--adreno-kernel,) \
 		$(if $(filter activation,$(M4_TRACE_MODE)),--trial-bootlog,) $(if $(filter login,$(M4_TRACE_MODE)),--trial-account,) \
 		$(if $(filter auth,$(M4_TRACE_MODE)),--trial-auth,) \
 		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))
 	@$(call RUN_IN_ENV,$(M3B_BUNDLE) build/m3b/m3b-resume \
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \
 		$(if $(filter 1,$(M4_USB)),--usb,) \
+		$(if $(filter-out 0,$(M5_GPU)),--gpu "$(M5_GPU)",) \
 		$(if $(M4_RAM_SEED),--ram-seed "$(M4_RAM_SEED)",) \
 		$(if $(M4_SNAPSHOT),--snapshot "$(M4_SNAPSHOT)",) \
 		$(if $(filter 1,$(M4_RAM_FIRST_INSTALL)),--first-install,) \
@@ -99,5 +143,6 @@ make-data-seed:
 stage:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(Q8B_BOOT_PROFILE)" \
 		--boot-mode "$(Q8B_BOOT_MODE)" --out-dir "build/stage/$(Q8B_STAGE_NAME)" \
+		$(if $(filter m5-init,$(Q8B_BOOT_PROFILE)),--memory-mib 12256,) \
 		$(if $(filter 1,$(M4_USB)),--usb-host,) \
 		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))

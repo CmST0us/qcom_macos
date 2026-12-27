@@ -302,7 +302,7 @@ def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, gu
                     continue
                 log.write(row + b"\n")
                 log.flush()
-                if re.fullmatch(rb"USB point=\d{1,3}", body):
+                if re.fullmatch(rb"(USB|GPU) point=\d{1,3}|\[q8b-gpu\] [a-z0-9=/ .-]+", body):
                     print(body.decode())
                     continue
                 state = re.fullmatch(rb"LIVE (\d{1,10}) (\[q8b-ui\] [a-z0-9= ]+)", body)

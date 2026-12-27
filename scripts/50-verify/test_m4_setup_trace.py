@@ -334,6 +334,48 @@ class SetupTraceTests(unittest.TestCase):
         unrelated = capture(screen, screen, stopped.replace("[reset]", "[other]"))
         self.assertEqual(len(list(graphics.samples(*unrelated, autoreset=2))), 3)
 
+    def test_native_dock_quit_requires_the_two_exact_exit_stacks(self):
+        before = "[q8b-ui] ws=106 login=108 setup=0 finder=722 dock=720 chooser=0\n"
+        screen = "[q8b-gop] shot=1/42/00000000 fail=0"
+        deadline = before + "[timebase] absolute=48000000 second=24000000\n" + screen
+        stopped = ("[q8b-ui] ws=0 login=108 setup=0 finder=722 dock=0 chooser=0 wsstatus=0\n"
+                   + screen + "\n[reset]\nq8b-psci off=1 reset=1\nautoreset: orderly reboot started")
+        messages = (MOUNT + b"\nexec: pid 106 WindowServer\nexec: pid 720 Dock\n"
+                    b"[  2.190000]: System shutdown initiated by kernel - launchd got a SIGTERM\n"
+                    + graphics._SHUTDOWN_EVENT + b"\n"
+                    b"exit-trace: pid 106 WindowServer status 0 cache+22bc000 frames "
+                    b"18280c5dc 18288a9c4 184a321d8 184a32104 184b94428 184a32844 184a327a0 184a33190 184a32fd4\n"
+                    b"exit: pid 106 WindowServer status 0\n"
+                    b"exit-trace: pid 720 Dock status 1 cache+22bc000 frames "
+                    b"18280c5dc 18288a9c4 10030cef8 10030b6f8 1002e6230 182774f90 0 0 0\n"
+                    b"exit: pid 720 Dock status 0x100\n"
+                    b"[Subsystem: launchd] [Event: shutdown] shutdown DOMAIN_DEACTIVATE -> WRITE_DISABLED\n")
+
+        def verify(log, native=True, **changes):
+            blob, header, tag = capture_slots(before + screen, deadline, stopped, messages=log)
+            header.update(state=2, write_errors=0, msg_head=len(log))
+            header.update(changes)
+            return list(graphics.samples(blob, header, tag, autoreset=2, native_desktop=native))
+
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(len(verify(messages)), 2)
+        self.assertIn("Dock 退出码 1", output.getvalue())
+        for kwargs in (dict(native=False), dict(msg_head=len(messages) + 1), dict(write_errors=1)):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "Dock"):
+                verify(messages, **kwargs)
+        for old, bad in ((b"26C5035r", b"26C5036a"), (b"2.190000", b"1.190000"),
+                         (b"10030cef8", b"10030cef4"), (b"1002e6230", b"1002e6234"),
+                         (b"184a321d8", b"184a321dc"), (b"status 1 cache+", b"status 0 cache+"),
+                         (b"exit-trace: pid 720 ", b"exit-trace: pid 721 "), (b"WRITE_DISABLED", b""),
+                         (b"Dock status 0x100\n", b"Dock status 0x100 reason 2:9 flags 0\n"),
+                         (b"WindowServer status 0\n", b"WindowServer status 0xb\n")):
+            with self.subTest(change=old), self.assertRaises(ValueError):
+                verify(messages.replace(old, bad))
+        for duplicate in (b"exec: pid 720 Dock\n", b"exit: pid 720 Dock status 0x100\n"):
+            with self.assertRaises(ValueError):
+                verify(messages + duplicate)
+
     def test_activation_counter_status(self):
         self.assertIsNone(graphics.activation_status({}))
         self.assertIsNone(graphics.activation_status(dict(actruns="1", actexits="1", actstatus="?")))

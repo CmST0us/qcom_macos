@@ -14,23 +14,13 @@ import zlib
 from pathlib import Path
 
 import m4_standalone
+from mk_esp_image import m5_metadata, parse_kv_config, read_m5_esp, sha256_file, validate_m5_layout
 
 EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 LINUX_DATA_GUID = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
 DISK_GUID = uuid.UUID("8A4E5138-4200-4D41-834F-533237323032").bytes_le
 EFI_PART_GUID = uuid.UUID("B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA").bytes_le
 USERDATA_PART_GUID = uuid.UUID("91A50C01-7D42-4888-9F1A-2B3C4D5E6F70").bytes_le
-
-
-def parse_kv_config(path: Path) -> dict[str, str]:
-    cfg: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        cfg[k.strip()] = v.strip()
-    return cfg
 
 
 def crc32(data: bytes) -> int:
@@ -282,6 +272,24 @@ echo "[flash-fastboot] DONE"
 '''
 
 
+def validate_m5_esp(image, meta, *, usb_host):
+    size = image.stat().st_size
+    with image.open("rb") as stream:
+        bpb = stream.read(512)
+    if (size % 4096 or len(bpb) != 512 or struct.unpack_from("<H", bpb, 11)[0] != 512
+            or meta.get("bytes") != size or meta.get("sectors_4k") != size // 4096
+            or meta.get("mib") != size // (1 << 20)):
+        raise SystemExit("M5 ESP size or FAT sector size mismatch")
+    staged = read_m5_esp(image, usb_fastboot=meta["usb_fastboot"])
+    data = meta["m3b"]
+    graphics = meta["m5"]
+    actual = m5_metadata(staged, graphics["original_trustcache_sha256"], data["data_volume_uuid"], usb_host=usb_host)
+    if (actual != graphics or any(type(graphics[k]) is not type(v) for k, v in actual.items())
+            or data["data_sha256"] != hashlib.sha256(staged["scratch-data.img"]).hexdigest()
+            or data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"]).hexdigest()):
+        raise SystemExit("M5 ESP contents do not match the graphics or Data metadata")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, required=True)
@@ -295,6 +303,11 @@ def main() -> int:
 
     cfg = parse_kv_config(args.config)
     layout = cfg["Q8B_FLASH_LAYOUT"]
+    profile = cfg["Q8B_BOOT_PROFILE"]
+    resident = profile in m4_standalone.RESIDENT_PROFILES
+    native = profile == "m5-init"
+    if native:
+        validate_m5_layout(cfg)
     if layout != "standalone":
         raise SystemExit(f"edl-bundle requires Q8B_FLASH_LAYOUT=standalone (got {layout}); dualboot preserves Ubuntu on sda2")
 
@@ -325,23 +338,27 @@ def main() -> int:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
-    m4 = cfg["Q8B_BOOT_PROFILE"] == "m4-init"
-    if args.usb_host and not m4:
-        raise SystemExit("USB host requires a standalone M4 image")
-    if m4 and (not persistent or cfg["Q8B_BOOT_MODE"] != "auto" or sector != 4096):
-        raise SystemExit("M4 requires auto boot, persistent Data and 4096-byte UFS sectors")
+    if args.usb_host and not resident:
+        raise SystemExit("USB host requires a standalone graphics image")
+    if resident and (not persistent or cfg["Q8B_BOOT_MODE"] != "auto" or sector != 4096):
+        raise SystemExit("Resident graphics require auto boot, persistent Data and 4096-byte UFS sectors")
+    digest = sha256_file if native else sha256_cached
     if args.usb_fastboot or persistent:
         meta = json.loads(args.esp_image.with_suffix(".json").read_text())
-        if meta.get("usb_fastboot") != args.usb_fastboot or meta.get("sha256") != sha256_cached(args.esp_image):
+        esp_sha = digest(args.esp_image)
+        if meta.get("usb_fastboot") is not args.usb_fastboot or meta.get("sha256") != esp_sha:
             raise SystemExit("Rebuild the matching ESP before bundling")
     if persistent:
-        if m4 != ("m4" in meta):
-            raise SystemExit("Rebuild the ESP for the selected M3b or M4 profile")
-        if m4:
+        if (profile == "m4-init") != ("m4" in meta) or native != ("m5" in meta):
+            raise SystemExit("Rebuild the ESP for the selected M3b, M4 or M5 profile")
+        if resident:
             if (meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
                     or meta.get("fat_bps") != 512 or not meta.get("has_data_ramdisk")):
-                raise SystemExit("M4 requires a standalone 512-byte FAT ESP with Data")
-            m4_standalone.validate_boot_args(meta["m4"]["boot_args"], usb_host=args.usb_host)
+                raise SystemExit("Resident graphics require a standalone 512-byte FAT ESP with Data")
+            if native:
+                validate_m5_esp(args.esp_image, meta, usb_host=args.usb_host)
+            else:
+                m4_standalone.validate_boot_args(meta["m4"]["boot_args"], usb_host=args.usb_host)
         data = meta.get("m3b", {})
         if data.get("data_pages") != 2621440 or data.get("log_reserve_mib") != 1024:
             raise SystemExit("Rebuild the M3b ESP with the fixed Data layout")
@@ -355,8 +372,12 @@ def main() -> int:
     (args.out_dir / "zero_4k.bin").write_bytes(bytes(sector))
 
     esp_dst = args.out_dir / "esp.img"
-    esp_dst.unlink(missing_ok=True)
-    shutil.copyfile(args.esp_image, esp_dst)
+    with tempfile.TemporaryDirectory(dir=args.out_dir) as work:
+        candidate = Path(work) / esp_dst.name
+        shutil.copyfile(args.esp_image, candidate)
+        if native and sha256_file(candidate) != esp_sha:
+            raise SystemExit("M5 ESP changed during packaging")
+        candidate.replace(esp_dst)
     lz4_license = Path(__file__).resolve().parents[2] / "third_party/lz4/lib/LICENSE"
     shutil.copyfile(lz4_license, args.out_dir / "LICENSE.lz4")
 
@@ -384,10 +405,11 @@ def main() -> int:
         fp.chmod(0o755)
 
     hashes = {}
-    hashes["LICENSE.lz4"] = sha256_cached(args.out_dir / "LICENSE.lz4")
-    for fname in ("gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "esp.img", "rawprogram0.xml", "patch0.xml", "flash-edl.sh", "flash-fastboot.sh"):
-        hashes[fname] = sha256_cached(args.out_dir / fname)
-    hashes["userdata-root.img"] = sha256_cached(args.userdata_image)
+    hashes["LICENSE.lz4"] = digest(args.out_dir / "LICENSE.lz4")
+    hashes["esp.img"] = esp_sha if native else sha256_cached(esp_dst)
+    for fname in ("gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawprogram0.xml", "patch0.xml", "flash-edl.sh", "flash-fastboot.sh"):
+        hashes[fname] = digest(args.out_dir / fname)
+    hashes["userdata-root.img"] = digest(ud_dst if native else args.userdata_image)
 
     sums_lines = [f"{hashes[k]}  {k}" for k in sorted(hashes)]
     (args.out_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
@@ -410,7 +432,9 @@ def main() -> int:
     }
     if persistent:
         info["m3b"] = dict(data, store_first_lba=first)
-    if m4:
+    if native:
+        info["m5"] = meta["m5"]
+    elif resident:
         info["m4"] = meta["m4"]
     (args.out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     print(f"[edl-bundle] PASS: {args.out_dir} (lun=0, sector=4096, efi={efi_first}..{efi_last}, userdata={ud_first}..{ud_last})")

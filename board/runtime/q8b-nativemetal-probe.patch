@@ -1,0 +1,57 @@
+--- a/tests/nm_a690_e2e_host.cpp
++++ b/tests/nm_a690_e2e_host.cpp
+@@ -39,4 +39,13 @@
+ #include <objc/runtime.h>
+ #include "air_to_nir/air_to_nir_cabi.h"
++#include "cleanroom_sibling_mtlb_fixture.hpp"
++#include "NativeAdrenoABI.h"
++static_assert(NativeAdrenoAbiVersion == 2 && NativeAdrenoMethodQuery == 1 &&
++              NativeAdrenoMethodGetStatus == 8 && NativeAdrenoMethodGetDeviceInfo == 15 &&
++              NativeAdrenoMethodSubmitManifestFlex == 21);
++static_assert(sizeof(NativeAdrenoAbiPriority) == 8 && sizeof(NativeAdrenoAbiNote) == 128);
++static_assert(NM_GOP_SCANOUT_WIDTH == 1920 && NM_GOP_SCANOUT_HEIGHT == 1080 &&
++              NM_GOP_SCANOUT_REFRESH_HZ == 60 && NM_GOP_SCANOUT_STRIDE_BYTES == 7680 &&
++              NM_GOP_SCANOUT_TOTAL_BYTES == 8294400);
+ #endif
+ 
+@@ -611,4 +620,5 @@
+     assert(cls != Nil);
+ 
++    assert(class_getInstanceMethod(cls, sel_registerName("initWithAcceleratorPort:")) != nullptr);
+     // 2. Verify live AIR compiler accepts A690 (0x06090000) and rejects A740 (0x43050a01).
+     auto air_create = reinterpret_cast<decltype(&::nm_air_compiler_create)>(dlsym(handle, "nm_air_compiler_create"));
+@@ -619,4 +629,34 @@
+     NmAirCompiler *c690 = nullptr;
+     assert(air_create(kChipIdA690, &c690) == NM_AIR_OK && c690 != nullptr);
++    // Compile a clean-room AIR fragment and its two linked functions through the signed image.
++    using namespace nm_test_fixture;
++    const auto mtlb = build_synthetic_mtlb({
++        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
++        {"ColorConvert_f32", 4, kBcSiblingV1, sizeof(kBcSiblingV1), true},
++        {"ScaleAlpha", 4, kBcTransitiveHelper, sizeof(kBcTransitiveHelper), true},
++    });
++    auto compile = reinterpret_cast<decltype(&::nm_air_compile)>(dlsym(handle, "nm_air_compile"));
++    auto release = reinterpret_cast<decltype(&::nm_air_shader_free)>(dlsym(handle, "nm_air_shader_free"));
++    assert(compile && release);
++    NmAirCompileRequest req{};
++    req.metallib_bytes = mtlb.data();
++    req.metallib_size = mtlb.size();
++    req.function_name = "fragment_main";
++    req.flags = NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM |
++                NM_AIR_FLAG_CAPTURE_NIR | NM_AIR_FLAG_VERIFY_MTLB_SHA;
++    NmAirCompiledShader shader{};
++    const auto status = compile(c690, &req, &shader);
++    if (status != NM_AIR_OK) {
++        std::fprintf(stderr, "AIR failed (%d): %s\n", status,
++                     shader.error_detail_utf8 ? shader.error_detail_utf8 : "");
++        return 3;
++    }
++    assert(shader.reflection.chip_id == kChipIdA690 && shader.reflection.stage == NM_AIR_STAGE_FRAGMENT);
++    assert(shader.nir_utf8 && shader.nir_bytes && shader.ir3_bytes && shader.ir3_byte_count);
++    assert(shader.reflection.binary_bytes == shader.ir3_byte_count);
++    assert(shader.disasm_utf8 && shader.disasm_bytes && std::strstr(shader.disasm_utf8, "mad.f32"));
++    std::printf("A690 fragment MTLB=%zu NIR=%zu IR3=%zu disasm=%zu\n",
++                mtlb.size(), shader.nir_bytes, shader.ir3_byte_count, shader.disasm_bytes);
++    release(&shader);
+     air_destroy(c690);
+ 

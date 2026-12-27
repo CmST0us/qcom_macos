@@ -25,6 +25,7 @@ SPECS = (
     "M4Console",
     "M4BenchCycle",
     "M4Snapshot",
+    "M5Adreno",
 )
 
 

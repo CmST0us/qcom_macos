@@ -28,11 +28,15 @@ def require(cond, msg):
         raise SystemExit(msg)
 
 
-def compile_cpp(src, dst, extra=()):
-    cmd, args, i = [], r["arguments"], 0
+def compile_kernel(src, dst, extra=()):
+    recipe = r
+    if src.suffix == ".c":
+        c_recipe = recipe_path.parents[2] / "bsd/DEVELOPMENT/bsd_init.o.json"
+        recipe = json.loads(c_recipe.read_text().strip().rstrip(","))
+    cmd, args, i = [], recipe["arguments"], 0
     while i < len(args):
         value = args[i]
-        if value == r["file"]:
+        if value == recipe["file"]:
             cmd.append(str(src))
         elif value == "-o":
             cmd += ["-o", str(dst)]
@@ -52,7 +56,10 @@ def compile_cpp(src, dst, extra=()):
         "-I", str(ROOT / ".cache/xnu-work/osfmk"),
         *extra,
     ]
-    run(cmd, cwd=r["directory"])
+    run(cmd, cwd=recipe["directory"])
+
+
+compile_cpp = compile_kernel
 
 
 def macho(data):

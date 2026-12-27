@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from m4_ram import configured_seed, snapshot_mode  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
+from m4_standalone import M5_AUTH_FILES  # noqa: E402
 
 READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
 BLOCK = 4096
@@ -171,19 +172,46 @@ def check_snapshot(trial, messages):
     print(f"[M4 快照] {mode} 来源 {source}，{records} 组，{size} 字节，Data 文件标记已确认")
 
 
-def check_login_runtime(slot, messages, expected):
-    # An interrupted installation can leave old files and still start renderd.
+def runtime_gpu_mode(trial):
+    words = trial["boot_args"].split()
+    selectors = [word for word in words if word.partition("=")[0] == "q8b-gpu"]
+    metal = [word for word in words if word.partition("=")[0] == "q8b-metal"]
+    if "gpu_mode" not in trial:
+        if selectors or "q8b-metal=2" in metal:
+            raise ValueError("GPU 运行组件缺少试验模式")
+        return 0
+    mode = trial["gpu_mode"]
+    if (type(mode) is not int or mode not in range(1, 5) or selectors != [f"q8b-gpu={mode}"]
+            or metal != [f"q8b-metal={2 if mode == 4 else 1}"]):
+        raise ValueError("GPU 运行组件与启动参数不符")
+    if mode in (3, 4) and (trial.get("ram_trial") != "setup" or "snapshot" in trial
+                           or any(trial.get(key) is not True for key in
+                                  ("login_trace", "account_check", "account_policy", "login_log"))):
+        raise ValueError("硬件 Metal 需要完整的 RAM auth 组件")
+    return mode
+
+
+def check_login_runtime(slot, messages, expected, *, gpu_mode=0):
+    # An interrupted installation can leave old files and still launch helpers.
     rows = re.findall(r"^A files=(-?\d+) wr=(\d+) same=(\d+) fail=0 err=0 mount=5/0(?: |$)", slot, re.M)
     if len(rows) != 1 or slot.count("A files=") != 1:
         raise ValueError("图形组件安装记录缺失、重复或失败")
     files, written, same = map(int, rows[0])
-    if files != expected or written + same != files:
+    if type(expected) is not int or not 0 < expected <= 4096 or files != expected or written + same != files:
         raise ValueError("图形组件安装数量与一次性包不符")
+    if gpu_mode in M5_AUTH_FILES and files != len(M5_AUTH_FILES[gpu_mode]):
+        raise ValueError("图形组件安装数量与 GPU 模式不符")
     report = re.findall(r"owner Data: GPU addon (\d+) files, (\d+) written, (\d+) same, "
                         r"0 failed \(0\); GPUBundles stage 5, status 0, protected [1-9]\d* \(0\)", messages)
-    if report != rows or not re.search(r"exec: pid [1-9]\d* q8b-renderd\b", messages):
-        raise ValueError("组件保护、挂载或渲染服务启动记录不完整")
-    print(f"[M4 UFS] 运行组件 {files} 项，写入 {written} 项，复用 {same} 项")
+    renderd = re.search(r"exec: pid [1-9]\d* q8b-renderd\b", messages)
+    if report != rows or bool(renderd) != (gpu_mode != 4):
+        raise ValueError("组件保护、挂载或渲染服务启动记录与运行模式不符")
+    if gpu_mode in (3, 4):
+        probes = re.findall(r"exec: pid ([1-9]\d*) q8b-metal-test$", messages, re.M)
+        if len(probes) != 1 or not 1 < int(probes[0]) <= 99999:
+            raise ValueError("缺少唯一的 q8b-metal-test 启动记录")
+    label = f"M5 GPU={gpu_mode}" if gpu_mode else "M4 UFS"
+    print(f"[{label}] 运行组件 {files} 项，写入 {written} 项，复用 {same} 项")
 
 
 def persistence(blob, h, tag, resume, errors, ram=False, memory_mib=6144, ram_identity=None,
@@ -389,12 +417,14 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
     if not configured and trial.get("ram_trial") and trial.get("ram_seed_report"):
         ram_identity = trial["seed_identity"]
     signin = persistent_login(trial)
+    gpu_mode = runtime_gpu_mode(trial)
     if signin and "[Q8B] persistent login period=" not in text:
         errors.append("内核未确认持久化登录模式")
-    if signin:
+    if signin or gpu_mode in (3, 4):
         last = (h["slot_first"] + (h["slots_written"] - 1) % h["slot_count"] * h["slot_blocks"]) * BLOCK
         slot = blob[last:last + h["slot_blocks"] * BLOCK].split(b"\0", 1)[0].decode(errors="replace")
-        check_login_runtime(slot, text, trial.get("addon_files", 16))
+        expected = trial.get("addon_files", 16 if signin else None)
+        check_login_runtime(slot, text, expected, gpu_mode=gpu_mode)
     if trial.get("account_check") and trial.get("login_trace") and (trial.get("ram_trial") == "setup" or signin):
         provisioned = bool(configured) and not trial.get("ram_first_install")
         print("[M4 账户]", account_status(text, policy=trial.get("account_policy") is True,

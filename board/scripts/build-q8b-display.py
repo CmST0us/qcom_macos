@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Adapted from UniXNU-sheng build-gop-legacy-display-27.py. See ../UNIXNU-LICENSE.
-"""Build only the GOP path for the Q8B macOS kernel collection."""
+"""Build the Q8B GOP display and selected graphics backend for macOS."""
 import hashlib
 import json
 import os
@@ -16,6 +16,8 @@ from q8b_hid import build_input
 from q8b_usb import build_usb
 
 BUILD = "26C5035r"
+adreno = os.getenv("Q8B_BUILD_ADRENO") == "1"
+graphics_flags = ["-DQ8B_BUILD_ADRENO=1"] if adreno else []
 require(ARCH == "arm64e" and os.environ["UNIXNU_IPSW_BUILD"] == BUILD
         and os.environ["UNIXNU_XNU_TARGET"] == "macosx", "Q8B display requires macOS 26C5035r arm64e")
 OUT = ROOT / "build/native-legacy-display"
@@ -158,7 +160,7 @@ objects = [late, *relocated_bindings(OUT, "original", bindings)]
 sources = [KITS / name for name in ("Q8BDisplay.cpp", "Q8BSurface.cpp", "Q8BUart.cpp", "Q8BConsole.cpp")]
 for source in sources:
     dest = OUT / (source.stem + ".o")
-    compile_cpp(source, dest)
+    compile_cpp(source, dest, graphics_flags)
     objects.append(dest)
 
 # IOAccelerator is an IOService subclass with the same operational slots.
@@ -172,7 +174,7 @@ require(plan["kernelcache_sha256"] == abi["kernelcache_sha256"] and
 metal = KITS / "Q8BSoftwareMetal.cpp"
 sources.append(metal)
 metal_obj = OUT / "Q8BSoftwareMetal.o"
-compile_cpp(metal, metal_obj)
+compile_cpp(metal, metal_obj, graphics_flags)
 metal_raw = metal_obj.read_bytes()
 metal_syms = object_symbols(metal_raw)
 metal_vt = object_vtable(metal_raw, metal_syms, "__ZTV16Q8BSoftwareMetal", BASE + 1)
@@ -198,6 +200,9 @@ sources.append(KITS / "Q8BInput.cpp")
 usb_objects, usb_abi = build_usb(OUT, BUILD, abi["kernelcache_sha256"], slide)
 objects.extend(usb_objects)
 sources.append(KITS / "Q8BUsb.cpp")
+if adreno:
+    from q8b_adreno import build_adreno
+    objects.extend(build_adreno())
 for obj in objects:
     member = obj.read_bytes()
     check_object(member, obj.name)
@@ -219,6 +224,8 @@ inputs.append(ROOT / "kits/q8b/Q8BUart.h")
 inputs.append(ROOT / "kits/q8b/Q8BEthernet.h")
 inputs += sorted((ROOT / "kits/q8b").glob("Q8BRender*.h"))
 inputs += sorted((ROOT / "kits/q8b").glob("Q8BUsb*.h"))
+if adreno:
+    inputs.append(ROOT / "build/q8b-adreno/build-report.json")
 report = {
     "archive_sha256": digest(archive),
     "source_sha256": {str(path.relative_to(ROOT)): digest(path) for path in inputs},

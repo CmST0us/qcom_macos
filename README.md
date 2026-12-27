@@ -48,6 +48,12 @@ Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` �
 
 在一次性 RAM 试验或 `m4-init` 独立包中加 `M4_USB=1` 启用 USB-A 主机。第 80 轮用实体无线键鼠登录预置管理员桌面，原生 HID 队列收到键盘与指针事件，串口键鼠报告为零。命令和验收方法见 [USB-A 主机和实体键鼠](./docs/m4.md#usb-a-主机和实体键鼠)。
 
+## M5 Adreno 690 原生 Metal
+
+Q8B 已用 `NativeAdrenoMetal` 在真机上运行 WindowServer 和 Finder。应用通过系统 Metal API 编译着色器，经 IOKit 提交到 Adreno 690。自测覆盖 Blit、MPS、现场编译的计算核及绘图管线。HDMI 沿用固件 GOP，CPU 负责最终的帧缓冲复制。
+
+构建入口为 `make m5-firmware ADB_SERIAL="$ADB_SERIAL"`、`make m5-kernel` 和 `make M5_GPU=4 m5-runtime`。双系统开发板选择独立 RAM 试验。专用安装目标选择 `q8b_macos27_edl_m5_defconfig`。见 [M5 构建、实机验证和适用范围](./docs/m5.md)。
+
 ## Q8B USB Fastboot
 
 `Q8BStart.efi` 从 ESP 加载 Linux EFI stub、板级 DTB 和包含静态 PID 1 的 initramfs。Linux DWC3 驱动接管 USB1，FunctionFS 通过 Bulk 端点收发 Fastboot。USB 和 UEFI TCP4 共享 [Fastboot 解析器](./firmware/fastboot/fb_proto.c)。USB 服务只挂载 ESP，Ubuntu 与 macOS 根分区都可以离线。

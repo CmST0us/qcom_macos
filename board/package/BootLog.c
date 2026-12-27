@@ -541,10 +541,12 @@ extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int reboot_kernel(int howto, char *message);
 extern void q8b_usb_shutdown(void);
+extern void q8b_gpu_shutdown(void) __attribute__((weak_import));
 // The orderly reboot of autoreset-clean (below): RB_AUTOBOOT, not RB_QUICK, so every process gets SIGTERM before the restart.
 static void clean_reboot(void *arg, wait_result_t result) {
   (void)arg; (void)result;
   q8b_usb_shutdown();
+  if (&q8b_gpu_shutdown) q8b_gpu_shutdown();
   reboot_kernel(0 /* RB_AUTOBOOT */, (char *)"autoreset");
 }
 extern int boot_reset_watchdog(uint32_t, char *, unsigned) __attribute__((weak_import));
@@ -973,6 +975,8 @@ extern void proc_name(int pid, char *buf, int size);
 extern unsigned q8b_display_status(char *, unsigned);
 extern unsigned q8b_input_status(char *, unsigned);
 extern unsigned q8b_usb_status(char *, unsigned);
+extern unsigned q8b_gpu_status(char *, unsigned) __attribute__((weak_import));
+extern void q8b_gpu_test_process(int, int, unsigned) __attribute__((weak_import));
 extern void q8b_input_tick(unsigned, int);
 extern unsigned q8b_uart_status(char *, unsigned);
 extern void q8b_display_export(unsigned, const char *);
@@ -1051,6 +1055,10 @@ void q8b_live_memory(char *row, unsigned cap) {
 
 void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
   if (!log_display_on || pid <= 1) return;
+  if (!strcmp(name, "q8b-metal-test") && &q8b_gpu_test_process) {
+    q8b_gpu_test_process(pid, activated, status);
+    return;
+  }
   if (q8b_volume_trace && !activated && !strcmp(name, "q8b-account")) {
     __atomic_store_n(&account_status, status, __ATOMIC_RELAXED);
     __atomic_store_n(&account_done, 1u, __ATOMIC_RELEASE);
@@ -1112,6 +1120,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     if (q8b_display_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_usb_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (&q8b_gpu_status && q8b_gpu_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_uart_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     q8b_ui_status(row, sizeof row);
     at = put(out, at, cap, row, sizeof row);

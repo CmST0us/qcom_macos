@@ -362,6 +362,13 @@ class TimelineTests(unittest.TestCase):
         messages = MESSAGES.replace(b"16.75", b"21.125")
         self.assertEqual(timeline.summarize_window(TRIAL, window(messages=messages))["account_exit_s"], 21.125)
 
+    def test_account_start_after_sandbox_path(self):
+        prefix = b"Sandbox: mobileassetd(165) deny(1) file-read-metadata /private/var/root/Library"
+        messages = MESSAGES.replace(b"exec: pid 42", prefix + b"exec: pid 42")
+        self.assertEqual(timeline.summarize_window(TRIAL, window(messages=messages))["account_exit_code"], 18)
+        with self.assertRaises(ValueError):
+            timeline.summarize_window(TRIAL, window(messages=messages.replace(b"Libraryexec", b"Librarynoexec")))
+
     def test_account_exit_can_follow_a_joined_kernel_record(self):
         for prefix in (b"[ 16.75]: ", b""):
             messages = MESSAGES.replace(b"[ 16.75]: ", prefix + b"service: 7 state: finished")

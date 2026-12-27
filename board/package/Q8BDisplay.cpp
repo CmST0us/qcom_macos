@@ -18,10 +18,13 @@ extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern void native_legacy_display_static_init() __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern IOService *native_legacy_display_allocate();
 extern void q8b_ethernet_init();
-extern void q8b_metal_init();
+extern bool q8b_metal_init();
 extern void q8b_input_init();
 extern void q8b_console_init();
 extern void q8b_usb_init();
+#ifdef Q8B_BUILD_ADRENO
+extern void q8b_gpu_init();
+#endif
 extern volatile uint32_t native_legacy_formats[10];
 
 static IOService *panel;
@@ -128,6 +131,9 @@ void native_legacy_display_late_probe() {
     q8b_input_init();
     q8b_console_init();
     q8b_usb_init();
+#ifdef Q8B_BUILD_ADRENO
+    q8b_gpu_init();
+#endif
     if (!panel || stage != 3) return;
     if (surfaceReady()) {
         step(4);

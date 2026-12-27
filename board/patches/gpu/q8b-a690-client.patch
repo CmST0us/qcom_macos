@@ -1,0 +1,40 @@
+--- a/NativeAdrenoGpuContext.h
++++ b/NativeAdrenoGpuContext.h
+@@ -78,6 +78,7 @@
+     bool ready() const {return ready_;}
+     /* The GPU address size of every table of this bank (ias). */
+     unsigned inputBits() const {return input_bits_;}
++    unsigned outputBits() const {return ready_ ? unsigned(smmu_.arena()->config.output_bits) : 0;}
+     const NativeAdrenoMemory &buffer(unsigned index) const {return buffers_[index];}
+     const NativeAdrenoMemory &zeroPage() const {return zero_page_;}
+     NativeAdrenoVm *vm() {return ready_?&vm_:nullptr;}
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -876,6 +876,7 @@
+     preempt_on_=true;
+     return kIOReturnSuccess;
+ }
++extern "C" void q8b_gpu_job_done(int32_t pid, uint64_t queue, uint32_t fence);
+ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
+ {
+     IOReturn status=kIOReturnSuccess;
+@@ -915,6 +916,9 @@
+             native_adreno_tl_count=n+1;
+         }
+     }
++    // Only after the hardware wait, reference retirement and CPU acquire.
++    // Dropped jobs return above. Boot fences never have a client job.
++    q8b_gpu_job_done(job.owner, job.queue, job.fence);
+     job.reset();return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoSubmit::detach()
+@@ -1288,6 +1292,9 @@
+ }
+ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock *clock,uint32_t waited)
+ {
++    // Q8B has one A690 ring. Leave recovery to the board owner. In
++    // particular a poll timeout must never start the A7xx BV/GBIF sequence.
++    if (table_mode_ == 1) return;
+     const uint32_t next=observed+1;   /* the fence the CP is working on */
+     const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;
+     /* The ring that fence's job ran on; the first ring when the fence is not one of this submit object's. */

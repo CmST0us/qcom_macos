@@ -1,0 +1,180 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1,6 +1,6 @@
+ #include "tu_frame_diagnostic.h"
+ /*
+- * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
++ * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 2).
+  * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
+  * SPDX-License-Identifier: MIT
+  */
+@@ -23,6 +23,7 @@
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "util/rb_tree.h"
++#undef NSEC_PER_SEC /* dispatch/time.h and Mesa use different integer types. */
+ #include "util/timespec.h"
+ #include "util/u_debug.h"
+ #include "util/u_vector.h"
+@@ -36,8 +37,7 @@
+ #include "tu_queue.h"
+ #include "tu_rmv.h"
+
+-/* 'NTNL': first word of a tunnelled call, as served by the driver (NativeAdrenoPublish.cpp). */
+-#define DW_TUNNEL_MAGIC 0x4e544e4cu
++static_assert(NativeAdrenoAbiVersion == 2, "Q8B requires NativeAdreno ABI v2");
+
+ /* One GPU per process: the kernel service has a single connection slot, so the connection and the fence bookkeeping are
+  * process state rather than per tu_device state. */
+@@ -48,12 +48,6 @@
+    /* Fences of the submissions still possibly in flight, oldest first (the kernel keeps at most eight jobs). */
+    uint32_t inflight[8];
+    unsigned inflight_count;
+-   /* Transport. On the tablet a sandboxed process (the Metal plugin inside SpringBoard) reaches the driver through the AGX accelerator
+-    * service with open type 0x4147, and the sandbox profile decides which external-method selector numbers are admitted, so every ABI
+-    * method travels as {magic, method, payload} through one admitted selector (the same tunnel the plugin's own test uses). Direct
+-    * selectors (selector = ABI method) stay available for an unrestricted process that opens NativeAdrenoGpuPublished. */
+-   bool tunnel;
+-   uint32_t selector;
+    uint32_t last_fence;
+    NativeAdrenoAbiDeviceInfo info;
+    NativeAdrenoAbiParams params;
+@@ -221,49 +215,26 @@
+         size_t out_size)
+ {
+    size_t out_bytes = out_size;
+-   if (!dw.tunnel)
+-      return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
+-                                       out_size ? &out_bytes : NULL);
+-   static_assert(8 + sizeof(NativeAdrenoAbiSubmitManifest) <= 4096,
+-                 "NativeAdrenoAbiSubmitManifest tunnel fits in 4096 B inline IOKit call");
+-   uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitManifest)];
+-   if (in_size > sizeof(NativeAdrenoAbiSubmitManifest))
++   kern_return_t kr = IOConnectCallStructMethod(dw.conn, method, in, in_size,
++                                                out_size ? out : NULL,
++                                                out_size ? &out_bytes : NULL);
++   if (kr == KERN_SUCCESS && out_size && out_bytes != out_size)
+       return kIOReturnBadArgument;
+-   const uint32_t header[2] = {DW_TUNNEL_MAGIC, method};
+-   memcpy(buffer, header, sizeof(header));
+-   if (in_size)
+-      memcpy(buffer + sizeof(header), in, in_size);
+-   return IOConnectCallStructMethod(dw.conn, dw.selector, buffer, sizeof(header) + in_size, out_size ? out : NULL,
+-                                    out_size ? &out_bytes : NULL);
+-}
+-
+-/* Finds an admitted selector: the driver answers a tunnel probe (method 0xffffffff) with success for every selector the sandbox lets through. */
+-static bool
+-dw_probe_selector(void)
+-{
+-   const uint32_t header[2] = {DW_TUNNEL_MAGIC, 0xffffffffu};
+-   for (uint32_t s = 0; s < 256; s++) {
+-      if (IOConnectCallStructMethod(dw.conn, s, header, sizeof(header), NULL, NULL) == KERN_SUCCESS) {
+-         dw.selector = s;
+-         return true;
+-      }
+-   }
+-   return false;
++   return kr;
+ }
+
+ static VkResult
+ dw_open_connection(struct tu_instance *instance)
+ {
+-   /* TU_DARWIN_SERVICE names the IOKit service (default: the AGX accelerator the original Metal discovery finds), TU_DARWIN_OPEN_TYPE its open
+-    * type (default 0x4147, the type the driver serves to the plugin). NativeAdrenoGpuPublished with type 0 is the unsandboxed direct form. */
++   /* q8b-renderd opens the board service directly. Type 0 is reserved for GL surfaces. */
+    const char *service_name = getenv("TU_DARWIN_SERVICE");
++   const char *type_text = getenv("TU_DARWIN_OPEN_TYPE");
+    if (!service_name || !*service_name)
+-      service_name = "IOAcceleratorES";
+-   const char *type_text = getenv("TU_DARWIN_OPEN_TYPE");
+-   uint32_t open_type = type_text && *type_text ? (uint32_t)strtoul(type_text, NULL, 0) : 0x4147u;
+-   const bool direct = !strcmp(service_name, "NativeAdrenoGpuPublished");
+-   if (direct && !(type_text && *type_text))
+-      open_type = 0;
++      service_name = "NativeAdrenoGpuPublished";
++   if (strcmp(service_name, "NativeAdrenoGpuPublished") ||
++       (type_text && *type_text && strcmp(type_text, "0x4147")))
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   const uint32_t open_type = 0x4147u;
+    io_service_t service = IOServiceGetMatchingService(
+       kIOMainPortDefault, IOServiceMatching(service_name));
+    if (!service)
+@@ -275,18 +246,14 @@
+       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                                "IOServiceOpen(%s, 0x%x) failed: 0x%x", service_name, open_type, kr);
+    }
+-   dw.tunnel = !direct;
+-   if (dw.tunnel && !dw_probe_selector()) {
+-      IOServiceClose(dw.conn);
+-      dw.conn = 0;
+-      return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "no external-method selector is admitted for this process");
+-   }
+-
+    kr = dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
+    if (kr == KERN_SUCCESS && dw.params.abi_version != NativeAdrenoAbiVersion)
+       kr = kIOReturnUnsupported;
+    if (kr == KERN_SUCCESS)
+       kr = dw_call(NativeAdrenoMethodGetDeviceInfo, NULL, 0, &dw.info, sizeof(dw.info));
++   /* Match the FD690 family, including its patch revision, on both opens. */
++   if (kr == KERN_SUCCESS && (dw.info.chip_id & 0xffffff00u) != 0x06090000u)
++      kr = kIOReturnUnsupported;
+    if (kr != KERN_SUCCESS) {
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+@@ -2618,10 +2585,6 @@
+    device->dev_id.gpu_id = ((info->chip_id >> 24) & 0xff) * 100 +
+                            ((info->chip_id >> 16) & 0xff) * 10 +
+                            ((info->chip_id >> 8) & 0xff);
+-   /* The chip id decodes to the Adreno family only for kgsl-style ids; the freedreno device table matches this chip by
+-    * chip id (0x43050a01) alone. */
+-   if (info->chip_id == 0x43050a01)
+-      device->dev_id.gpu_id = 740;
+    device->gmem_size = debug_get_num_option("TU_GMEM", info->gmem_bytes);
+    device->gmem_base = info->gmem_base;
+    device->uche_trap_base = info->uche_trap_base;
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -203,6 +203,8 @@
+       device->info->props.has_ray_intersection &&
+       (!device->info->props.has_sw_fuse || device->has_raytracing);
+
++   /* NativeAdreno has IOConnect mappings and fences, with no DRM or dma-buf FDs. */
++   const bool has_fds = device->local_fd >= 0;
+    *ext = (struct vk_device_extension_table) { .table = {
+       .KHR_8bit_storage = device->info->props.storage_8bit,
+       .KHR_16bit_storage = device->info->props.storage_16bit,
+@@ -225,11 +227,11 @@
+       .KHR_dynamic_rendering = true,
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_external_fence = true,
+-      .KHR_external_fence_fd = true,
++      .KHR_external_fence_fd = has_fds,
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = true,
++      .KHR_external_memory_fd = has_fds,
+       .KHR_external_semaphore = true,
+-      .KHR_external_semaphore_fd = true,
++      .KHR_external_semaphore_fd = has_fds,
+       .KHR_format_feature_flags2 = true,
+       .KHR_fragment_shading_rate = device->info->props.has_attachment_shading_rate,
+       .KHR_get_memory_requirements2 = true,
+@@ -328,7 +330,7 @@
+       .EXT_extended_dynamic_state = true,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+-      .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_dma_buf = has_fds,
+       .EXT_external_memory_host = device->has_host_import,
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+@@ -356,7 +358,7 @@
+       .EXT_mutable_descriptor_type = true,
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
+-      .EXT_physical_device_drm = !is_kgsl(device->instance),
++      .EXT_physical_device_drm = has_fds && !is_kgsl(device->instance),
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+ #ifdef TU_USE_WSI_PLATFORM

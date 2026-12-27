@@ -29,7 +29,11 @@ WINDOWS = {"display": 150, "setup": 300, "account": 720, "desktop": 300, "signin
 GUIDES = ("off", "chooser", "form")
 
 
-def parameters(goal, seconds, seed, *, snapshot="", usb="0"):
+def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0"):
+    if gpu not in ("0", "1", "2", "3", "4"):
+        raise ValueError("M5_GPU 需要为 0、1、2、3 或 4")
+    if gpu != "0" and (goal not in ("display", "desktop") or snapshot):
+        raise ValueError("M5_GPU 仅用于关闭快照的 display 或 desktop RAM 试验")
     if usb not in ("0", "1"):
         raise ValueError("M4_USB 需要为 0 或 1")
     if usb == "1" and (goal not in ("display", "desktop") or snapshot):
@@ -50,7 +54,7 @@ def parameters(goal, seconds, seed, *, snapshot="", usb="0"):
     if not 100 <= seconds <= maximum:
         raise ValueError(f"{goal} 试验观察窗口为 100–{maximum} 秒")
     return {"M4_GOAL": goal, "M4_SESSION": "signin" if goal == "signin" else "setup",
-            "M4_USB": int(usb), "M4_SNAPSHOT": snapshot,
+            "M4_USB": int(usb), "M5_GPU": int(gpu), "M4_SNAPSHOT": snapshot,
             "M4_TRACE": trace, "M4_UART": 1, "M4_MEMORY_MIB": 12256, "M3B_SECONDS": seconds,
             "M4_RAM_SEED": seed, "M4_RAM_FIRST_INSTALL": int(bool(seed) and goal != "desktop")}
 
@@ -128,6 +132,27 @@ class Timing:
         print("[M4 计时]", path.relative_to(ROOT))
 
 
+def check_gpu_trial(trial, words, gpu):
+    selectors = [word for word in words if word.partition("=")[0] == "q8b-gpu"]
+    metal = [word for word in words if word.partition("=")[0] == "q8b-metal"]
+    if (trial.get("metal_device_check", False) is not (gpu == 4)
+            or trial.get("metal_shader_test", False) is not (gpu == 4)
+            or trial.get("gpu_drain_report", False) is not (gpu in (3, 4))):
+        raise ValueError("M5_GPU 自测或关机回执能力与内核和图形组件不符，请重新构建")
+    if not gpu:
+        if "gpu_mode" in trial or selectors or (metal and metal != ["q8b-metal=1"]):
+            raise ValueError("M5_GPU=0 的试验清单含有未授权的 GPU 配置")
+        return
+    if (type(trial.get("gpu_mode")) is not int or trial["gpu_mode"] != gpu
+            or selectors != [f"q8b-gpu={gpu}"] or metal != [f"q8b-metal={2 if gpu == 4 else 1}"]):
+        raise ValueError("试验清单与 M5_GPU 选择不一致")
+    required = {"q8b-ram=1", "data-persist=0", "q8b-login-trace=1", "q8b-uart=1"}
+    if (trial.get("memory_mib") != 12256 or trial.get("display") is not True
+            or trial.get("login_log") is not True or not required.issubset(words)
+            or len({word.partition("=")[0] for word in words}) != len(words)):
+        raise ValueError("M5_GPU 需要 12256 MiB、串口和 auth 诊断的 RAM 图形试验")
+
+
 def prepare(config, jobs, timing, preflight):
     with stage_trial(TRIAL) as work:
         make("_m4-pack", "M3B_TRIAL_DIR=" + str(work.relative_to(ROOT)),
@@ -141,12 +166,15 @@ def prepare(config, jobs, timing, preflight):
         usb = [word for word in words if word.partition("=")[0] == "q8b-usb"]
         if usb != (["q8b-usb=1"] if config.get("M4_USB") else []):
             raise ValueError("试验清单与 M4_USB 选择不一致")
+        gpu = config.get("M5_GPU", 0)
+        check_gpu_trial(trial, words, gpu)
         if (CAPTURES / trial["tag"]).exists():
             raise ValueError("本次试验标签已被使用，请重新打包")
         if snapshot_mode(trial) != (config.get("M4_SNAPSHOT") or None):
             raise ValueError("试验清单与快照选择不一致")
         if not (trial.get("uart_ethernet") and trial.get("shot_stats") and trial.get("live_progress")):
-            raise ValueError("请执行 make m3b-kernel，更新串口网络、实时观察和抓帧统计")
+            target = "m5-kernel" if gpu else "m3b-kernel"
+            raise ValueError(f"请执行 make {target}，更新串口网络、实时观察和抓帧统计")
         if config["M4_SESSION"] == "signin":
             if not persistent_login(trial):
                 raise ValueError("需要已初始化的持久卷登录配置")
@@ -263,7 +291,8 @@ def main():
     seconds = default_seconds if args.seconds is None else args.seconds
     try:
         config = parameters(args.goal, seconds, os.getenv("M4_RAM_SEED", ""),
-                            snapshot=os.getenv("M4_SNAPSHOT", ""), usb=os.getenv("M4_USB", "0"))
+                            snapshot=os.getenv("M4_SNAPSHOT", ""), usb=os.getenv("M4_USB", "0"),
+                            gpu=os.getenv("M5_GPU", "0"))
         if not args.preflight:
             check_bench(DEVICE["ADB"][-1], os.getenv("Q8B_POWER_PORT", "3"))
         with redirect_stdout(BenchOutput(sys.stdout)):

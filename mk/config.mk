@@ -12,8 +12,8 @@ $(error M4_USB must be 0 or 1)
 endif
 endif
 Q8B_STAGE_NAME := $(Q8B_BOOT_PROFILE)
-ifeq ($(Q8B_BOOT_PROFILE)-$(M4_USB),m4-init-1)
-Q8B_STAGE_NAME := m4-init-host
+ifneq ($(filter m4-init-1 m5-init-1,$(Q8B_BOOT_PROFILE)-$(M4_USB)),)
+Q8B_STAGE_NAME := $(Q8B_BOOT_PROFILE)-host
 Q8B_TARGET_NAME := $(Q8B_TARGET_NAME)-host
 endif
 

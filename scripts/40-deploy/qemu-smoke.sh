@@ -23,7 +23,7 @@ require_cmd python3
 
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
 case "$PROFILE" in
-  single|smp|m3b-init|m3b-resume|m4-init) ;;
+  single|smp|m3b-init|m3b-resume|m4-init|m5-init) ;;
   *) die "未知 QEMU profile $PROFILE" ;;
 esac
 QEMU_DIR="$BUILD_DIR/qemu/$PROFILE"
@@ -32,6 +32,12 @@ case "$BOOT_MODE" in
   usb-boot|usb-bad-crc) QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
   m3b|m3b-bad-crc|m3b-truncated|m3b-bad-base) M3B=1; QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
 esac
+if [ "$PROFILE" = m5-init ]; then
+  case "$BOOT_MODE" in
+    auto|usb-boot|usb-bad-crc) ;;
+    *) die "m5-init 需要常驻引导或 USB 救援测试" ;;
+  esac
+fi
 if [ "$M3B" = 1 ]; then
   umask 077
   # Disposable Data can be present even in rejected or consumed FAT requests.
@@ -52,6 +58,28 @@ if [ -n "$ESP_INPUT" ]; then
   cp "$ESP_INPUT" "$ESP_IMG"
   ESP_BYTES=$(wc -c < "$ESP_IMG" | tr -d ' ')
   ESP_MIB=$((ESP_BYTES / 1048576))
+  if [ "$PROFILE" = m5-init ]; then
+    python3 -B - "$SCRIPTS_DIR/lib" "$ESP_INPUT" "$ESP_IMG" <<'PY'
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from m4_standalone import M5_MEMORY_MIB, validate_boot_args
+from mk_esp_image import sha256_file, run_mtools
+
+meta = json.loads(Path(sys.argv[2]).with_suffix(".json").read_text())
+image = Path(sys.argv[3])
+graphics = meta.get("m5", {})
+if ("m4" in meta or graphics.get("gpu_mode") != 4 or graphics.get("memory_mib") != M5_MEMORY_MIB
+        or meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
+        or meta.get("bytes") != image.stat().st_size or meta.get("sha256") != sha256_file(image)):
+    raise SystemExit("M5 QEMU input does not match the resident ESP metadata")
+args = run_mtools(["mcopy", "-i", str(image), "::/EFI/Q8B/BOOT_ARGS.TXT", "-"]).removesuffix("\n")
+if args != graphics["boot_args"] or type(graphics.get("usb_host")) is not bool:
+    raise SystemExit("M5 QEMU arguments differ from the resident ESP metadata")
+validate_boot_args(args, gpu_mode=4, usb_host=graphics["usb_host"])
+PY
+  fi
 else
   require_cmd mformat "brew install mtools"
   require_cmd mmd "brew install mtools"
@@ -218,14 +246,19 @@ vars_path.write_bytes(bytes(64 * 1024 * 1024))
 PY
 
 log "启动 QEMU AAVMF 烟雾测试 (profile=$PROFILE, boot_mode=$BOOT_MODE, timeout=${TIMEOUT_S}s)"
-python3 - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" "$BOOT_MODE" "$BUILD_DIR" <<'PY'
+python3 -B - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" "$BOOT_MODE" "$BUILD_DIR" "$PROFILE" "$SCRIPTS_DIR/lib" <<'PY'
 import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 edk2, vars_fd, disk, log_path, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]), float(sys.argv[5])
 expect_rejection = sys.argv[6] in ("m3b-bad-crc", "m3b-truncated", "m3b-bad-base")
+native = sys.argv[8] == "m5-init"
 span_mib = None
-if sys.argv[6].startswith("m3b"):
+if native:
+    sys.path.insert(0, sys.argv[9])
+    from m4_standalone import M5_MEMORY_MIB, validate_m5_handoff
+    span_mib = M5_MEMORY_MIB
+elif sys.argv[6].startswith("m3b"):
     trial = json.loads((Path(sys.argv[7]) / "m3b/trial/trial.json").read_text())
     span_mib = trial.get("memory_mib")
     if span_mib not in (None, 6144, 12256):
@@ -281,6 +314,8 @@ if span_mib:
             print(report.stdout.decode(errors="replace")[-1900:], file=sys.stderr)
         print(txt[-1900:], file=sys.stderr)
         raise SystemExit("DarwinBoot did not hand off the requested memory span")
+if native:
+    validate_m5_handoff(txt)
 for needle in ("DARWINBOOT: inputs validated; exiting boot services", "DARWINBOOT: hand-off to the kernel"):
     if needle not in txt:
         print(txt[-2500:], file=sys.stderr)
@@ -352,18 +387,26 @@ elif [ "$BOOT_MODE" = usb-boot ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
 elif [ "$BOOT_MODE" = "auto" ]; then
   grep -q "BootMode: STANDALONE_AUTO" "$PREBOOT_LOG" || die "XNU_PREBOOT.LOG 未记录 BootMode: STANDALONE_AUTO"
   MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/ | grep -qi "AUTO_BOOT" || die "AUTO_BOOT.FLAG 被意外删除！"
-  if [ "$PROFILE" = m4-init ]; then
-    grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "M4 未读取常驻引导参数"
-    grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "M4 缺少 Data"
-    python3 -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" <<'PY'
+  if [[ "$PROFILE" == m4-init || "$PROFILE" == m5-init ]]; then
+    grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "$PROFILE 未读取常驻引导参数"
+    grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "$PROFILE 缺少 Data"
+    python3 -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" "$PROFILE" "$ESP_IMG" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from m4_standalone import validate_boot_args
+from m4_standalone import RESIDENT_PROFILES, validate_boot_args
 
 lines = Path(sys.argv[2]).read_text().splitlines()
-args = next((line.removeprefix("BootArgs: ") for line in lines if line.startswith("BootArgs: ")), "")
-validate_boot_args(args)
+args = [line.removeprefix("BootArgs: ") for line in lines if line.startswith("BootArgs: ")]
+if len(args) != 1:
+    raise SystemExit("Expected a single resident BootArgs line")
+mode = RESIDENT_PROFILES[sys.argv[3]]
+validate_boot_args(args[0], gpu_mode=mode)
+if mode == 4:
+    from mk_esp_image import run_mtools
+    source = run_mtools(["mcopy", "-i", sys.argv[4], "::/EFI/Q8B/BOOT_ARGS.TXT", "-"])
+    if args[0] != source.removesuffix("\n"):
+        raise SystemExit("M5 QEMU handoff differs from the resident ESP arguments")
 PY
   fi
   log "PASS: STANDALONE_AUTO verified and AUTO_BOOT.FLAG preserved"

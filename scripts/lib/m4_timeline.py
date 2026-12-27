@@ -359,6 +359,12 @@ def _account(messages, expected, last_sample_s):
     for event in events:
         prefix = messages[messages.rfind(b"\n", 0, event.start()) + 1:event.start()]
         if re.search(rb"\w\Z", prefix):
+            # 第 86 轮内核将 Sandbox 路径和 exec 连成同一行。仅接受完整
+            # 的拒绝记录，仍须通过上方的同 PID 独立退出核验。
+            if event[1] == b"exec" and re.fullmatch(
+                    rb"\[ *\d+\.\d+\]: Sandbox: [A-Za-z0-9_.-]+\(\d+\) deny\(\d+\) "
+                    rb"file-read-metadata /private/var/root/Library", prefix):
+                continue
             # 第 35、36、38 轮的退出紧接多字段内核记录，仍须与独立启动记录配对。
             if event[1] != b"exit" or len(re.findall(rb"\b\w+: ", prefix)) < 2:
                 raise ValueError("账户观察器事件名称无效")

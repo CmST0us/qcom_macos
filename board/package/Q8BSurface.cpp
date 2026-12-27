@@ -63,9 +63,11 @@ bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
 bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
 bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *) { return false; }
 bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) { return false; }
+#ifndef Q8B_BUILD_ADRENO
 void native_adreno_register_display_wake(void (*)(void *), void *) {}
 void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
 void native_adreno_disarm_display_watch() {}
+#endif
 void native_adreno_scanout_released() {}
 void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
 bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {

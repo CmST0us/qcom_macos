@@ -183,6 +183,11 @@ void boot_process_capture(int trace_activation) {
    unsigned login = 0;
    if (persistent_login || (!trace_activation && PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1))
     targets[4] = "mbsystemadministration";
+   // In accelerated trials the initial Metal call can block before any
+   // Setup Assistant process exists. Sample it alongside WindowServer.
+   unsigned gpu = 0;
+   if (trial == 1 && PE_parse_boot_argn("q8b-gpu", &gpu, sizeof gpu) && (gpu == 3 || gpu == 4))
+    targets[1] = "q8b-metal-test";
    trace_slot[3] = trace_slot[4] = 1;
   }
   unsigned focus=0;PE_parse_boot_argn("boot-ui-chrono",&focus,sizeof(focus));

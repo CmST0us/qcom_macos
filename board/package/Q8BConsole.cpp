@@ -14,6 +14,9 @@
 extern "C" unsigned q8b_ui_status(char *, unsigned);
 extern "C" void q8b_live_memory(char *, unsigned);
 extern "C" void q8b_usb_live(char *, unsigned);
+#ifdef Q8B_BUILD_ADRENO
+extern "C" unsigned q8b_gpu_status(char *, unsigned);
+#endif
 extern "C" unsigned q8b_display_preview(uint16_t *, unsigned);
 extern "C" unsigned q8b_display_generation();
 extern "C" int q8b_input_report(bool, const uint8_t *);
@@ -28,7 +31,23 @@ struct Command {
 static_assert(sizeof(Command) == 28, "Q8B console request size");
 char tag[16];
 uint32_t sequence;
-unsigned usbPoint, usbSent;
+struct Checkpoint {
+    unsigned current, sent;
+
+    void update(unsigned point) {
+        if (!tag[0]) return;
+        __atomic_store_n(&current, point, __ATOMIC_RELEASE);
+        for (unsigned i = 0; i < 50; ++i) {
+            if (__atomic_load_n(&sent, __ATOMIC_ACQUIRE) == point) return;
+            IOSleep(2);
+        }
+    }
+    void transmit(const char *source);
+};
+Checkpoint usbProgress;
+#ifdef Q8B_BUILD_ADRENO
+Checkpoint gpu;
+#endif
 
 bool sendBytes(const uint8_t *bytes, unsigned count) {
     unsigned stalled = 0;
@@ -50,6 +69,21 @@ bool line(const char *message) {
     char text[1024];
     int n = snprintf(text, sizeof text, "Q8B %s %s\r\n", tag, message);
     return n > 0 && (unsigned)n < sizeof text && sendBytes((const uint8_t *)text, (unsigned)n);
+}
+
+void Checkpoint::transmit(const char *source) {
+    const unsigned point = __atomic_load_n(&current, __ATOMIC_ACQUIRE);
+    if (!point || point == __atomic_load_n(&sent, __ATOMIC_RELAXED)) return;
+#ifdef Q8B_BUILD_ADRENO
+    if (this == &gpu && (point == 55 || point == 59)) {
+        // Platform reset may preempt the next periodic heartbeat.
+        char result[512];
+        if (q8b_gpu_status(result, sizeof result) && !line(result)) return;
+    }
+#endif
+    char checkpoint[48];
+    snprintf(checkpoint, sizeof checkpoint, "%s point=%u", source, point);
+    if (line(checkpoint)) __atomic_store_n(&sent, point, __ATOMIC_RELEASE);
 }
 
 // Serial Ethernet is an optional peer on the same diagnostic UART. The
@@ -265,12 +299,10 @@ void console(void *, wait_result_t) {
         uint64_t heartbeat = 0;
         while (failures < 3) {
             uint64_t now = mach_absolute_time();
-            const unsigned point = __atomic_load_n(&usbPoint, __ATOMIC_ACQUIRE);
-            if (point && point != __atomic_load_n(&usbSent, __ATOMIC_RELAXED)) {
-                char checkpoint[48];
-                snprintf(checkpoint, sizeof checkpoint, "USB point=%u", point);
-                if (line(checkpoint)) __atomic_store_n(&usbSent, point, __ATOMIC_RELEASE);
-            }
+            usbProgress.transmit("USB");
+#ifdef Q8B_BUILD_ADRENO
+            gpu.transmit("GPU");
+#endif
             if (networkUntil && now >= networkUntil) networkDown();
             if (now >= heartbeat) {
                 char ui[384], memory[352], message[960], net[88] = {}, usb[96] = {};
@@ -283,6 +315,9 @@ void console(void *, wait_result_t) {
                 snprintf(message, sizeof message, "LIVE %u %s%s frame=%u %s%s",
                          sequence, ui, usb, q8b_display_generation(), memory, net);
                 failures = line(message) ? 0 : failures + 1;
+#ifdef Q8B_BUILD_ADRENO
+                if (!failures && q8b_gpu_status(message, sizeof message)) line(message);
+#endif
                 clock_interval_to_deadline(3, NSEC_PER_SEC, &heartbeat);
             }
             unsigned n = q8b_uart_read(bytes, sizeof bytes);
@@ -299,13 +334,11 @@ void console(void *, wait_result_t) {
 // Keep UART writes on the console thread. A missing console cannot stall the
 // USB worker. Each point is emitted once, before the next hardware transition.
 extern "C" void q8b_usb_point(unsigned point) {
-    if (!tag[0]) return;
-    __atomic_store_n(&usbPoint, point, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < 50; ++i) {
-        if (__atomic_load_n(&usbSent, __ATOMIC_ACQUIRE) == point) break;
-        IOSleep(2);
-    }
+    usbProgress.update(point);
 }
+#ifdef Q8B_BUILD_ADRENO
+extern "C" void q8b_gpu_point(unsigned point) { gpu.update(point); }
+#endif
 
 extern "C" void q8b_console_init() {
     unsigned enabled = 0, hid = 0;

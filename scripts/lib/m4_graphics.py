@@ -104,7 +104,75 @@ def _messages(window, h):
     return messages
 
 
-def _check_shutdown(window, h, before, after):
+def _dock_quit_26c5035r(header, running, stopping, before, after, last_slot):
+    """Identify the Dock main-loop exit seen on kernel-initiated reboot."""
+    if (not last_slot or header.get("state") != 2 or header.get("write_errors") != 0
+            or header["slots_written"] > header["slot_count"]
+            or header.get("msg_head") != header["msg_bytes"]
+            or after.get("ws") != "0" or after.get("dock") != "0"
+            or after.get("wsstatus") != "0" or _SHUTDOWN_EVENT in stopping):
+        return False
+    builds = re.findall(rb"mount-complete volume FizzSeedUpdate(\w+)\.arm64eSystemCryptex,", running)
+    if set(builds) != {b"26C5035r"}:
+        return False
+    ws, dock = before.get("ws", ""), before.get("dock", "")
+    if ws == dock or any(not pid.isdecimal() or int(pid) <= 1 for pid in (ws, dock)):
+        return False
+    for name, pid in (("WindowServer", ws), ("Dock", dock)):
+        starts = rb"exec: pid (\d+) " + name.encode() + rb"\n"
+        if re.findall(starts, running + stopping) != [pid.encode()] or not re.search(starts, running):
+            return False
+        if (f"exit: pid {pid} {name} ".encode() in running
+                or stopping.count(f"exit: pid {pid} {name} ".encode()) != 1):
+            return False
+
+    # Both exit() calls must follow the deadline and launchd's COMMITTED
+    # transition. The shared-cache slide and the Dock image slide differ.
+    from m4_login import _CLOCK
+    clocks = _CLOCK.findall(last_slot)
+    shutdown = re.findall(rb"\[ *(\d+)\.(\d{6})\]: [^\n]*System shutdown initiated by kernel"
+                          rb" - launchd got a SIGTERM\n", running)
+    if len(clocks) != 1 or len(shutdown) != 1:
+        return False
+    absolute, second = map(int, clocks[0])
+    reboot_us = int(shutdown[0][0]) * 1_000_000 + int(shutdown[0][1])
+    if absolute <= 0 or absolute * 1_000_000 > reboot_us * second:
+        return False
+    disabled = b"[Subsystem: launchd] [Event: shutdown] shutdown DOMAIN_DEACTIVATE -> WRITE_DISABLED\n"
+    shutdown_body, complete, _ = stopping.partition(disabled)
+    if not complete:
+        return False
+
+    def exit_trace(pid, name, status):
+        prefix = f"exit-trace: pid {pid} {name} ".encode()
+        suffix = f"status {status} ".encode() + rb"cache\+([0-9a-f]+) frames ((?:[0-9a-f]+ ){8}[0-9a-f]+)\n"
+        if prefix in running or stopping.count(prefix) != 1:
+            return None
+        return re.search(re.escape(prefix) + suffix, shutdown_body)
+
+    server = exit_trace(ws, "WindowServer", 0)
+    client = exit_trace(dock, "Dock", 1)
+    if not server or not client or server[1] != client[1]:
+        return False
+    server_exit = shutdown_body.find(f"exit: pid {ws} WindowServer status 0\n".encode())
+    dock_exit = shutdown_body.find(f"exit: pid {dock} Dock status 0x100\n".encode())
+    if not server.end() <= server_exit < client.start() < client.end() <= dock_exit:
+        return False
+    slide = int(server[1], 16)
+    frames = [int(value, 16) - slide for value in server[2].split()]
+    # libc exit -> SkyLight perform_server_shutdown / CGXPerformServerShutdown.
+    if frames[:5] != [0x1805505DC, 0x1805CE9C4, 0x1827761D8, 0x182776104, 0x1828D8428]:
+        return False
+    frames = [int(value, 16) for value in client[2].split()]
+    # Dock 2571.2.4 arm64e returns !logoutNoReturn from its main loop.
+    # Check the call sites in the same aligned image, followed by dyld start.
+    base = frames[2] - 0x2CEF8
+    return (0x100000000 <= base < 0x180000000 and base % 16384 == 0
+            and frames == [slide + 0x1805505DC, slide + 0x1805CE9C4, base + 0x2CEF8,
+                           base + 0x2B6F8, base + 0x6230, slide + 0x1804B8F90, 0, 0, 0])
+
+
+def _check_shutdown(window, h, before, after, *, native_slot=None):
     # Starting the restart thread can fail. Require launchd's independent
     # confirmation and account for every session process that disappeared.
     running, event, stopping = _messages(window, h).partition(_SHUTDOWN_EVENT)
@@ -119,25 +187,31 @@ def _check_shutdown(window, h, before, after):
         status = rb"(?:0|0x9|0xf)(?: reason \d+:\d+ flags (?:0x[0-9a-f]+|0)[^\n]*)?\n"
         if (not pid or pid == "0" or after.get(key) != "0" or prefix in running
                 or stopping.count(prefix) != 1 or not re.search(re.escape(prefix) + status, stopping)):
+            if key == "dock" and _dock_quit_26c5035r(h, running, stopping, before, after, native_slot):
+                print("[M5 关机告警] Dock 退出码 1，已核实系统关机、WindowServer 正常退出与 Dock 主循环退出栈")
+                continue
             raise ValueError(f"无法确认 {name} 在有序关机时退出")
 
 
-def samples(window, h, tag, *, autoreset=None):
+def samples(window, h, tag, *, autoreset=None, native_desktop=False):
     """Keep the sample that triggers the timer, then exclude only confirmed teardown."""
     previous, shot, session = -1, None, {}
     shutdown = False
+    last_slot = None
     for seconds, ui, gop, slot in _slots(window, h, tag):
         if autoreset and _ORDERLY_REBOOT.search(slot):
             # BootLog records the restart only after committing the timer round.
             if previous < autoreset or seconds <= previous or gop.get("shot") != shot or gop.get("fail") != "0":
                 raise ValueError("定时关机记录与最后一次图形观测不符")
-            _check_shutdown(window, h, session, ui)
+            _check_shutdown(window, h, session, ui, native_slot=last_slot)
             shutdown = True
             previous, session = seconds, ui
             continue
         if shutdown:
             raise ValueError("有序关机后的图形快照缺少关机标记")
         previous, shot, session = seconds, gop.get("shot"), ui
+        if native_desktop:
+            last_slot = slot
         yield seconds, ui, gop
 
 
@@ -647,7 +721,9 @@ def graphics(directory: Path, window, h, trial, desktop):
         raise ValueError("需要 M4 续启试验记录")
     timers = re.findall(r"(?:^| )autoreset=(\d+)(?= |$)", trial.get("boot_args", ""))
     autoreset = int(timers[0]) if len(timers) == 1 else None
-    readings = list(samples(window, h, tag, autoreset=autoreset))
+    native = (desktop and trial.get("gpu_mode") == 4 and trial.get("gpu_drain_report") is True
+              and trial.get("metal_shader_test") is True)
+    readings = list(samples(window, h, tag, autoreset=autoreset, native_desktop=native))
     if not readings:
         raise ValueError("缺少图形观测")
     now, ui, gop = readings[-1]
@@ -660,13 +736,16 @@ def graphics(directory: Path, window, h, trial, desktop):
     if not gop or gop["stage"] != "10" or int(gop["reg"]) < 1:
         raise ValueError("GOP 显示服务尚未完成注册")
     status, frame, checksum = gop.get("shot", "").split("/")
+    from m5_gpu import check_gpu
     if status != "1" or int(frame) != h.get("export_generation") or not 0 < int(frame) <= int(gop.get("copy", "0")):
+        check_gpu(trial, _slots(window, h, tag), now)
         raise ValueError("缺少本次已完成的 GOP 帧导出")
     check_export(h, 31246080)
     pixels = read_frame((directory / "display.bin").read_bytes(), tag, int(checksum, 16))
     png = directory / "display.png"
     write_png(png, pixels)
     print(f"[GOP] {WIDTH}x{HEIGHT} frame={frame} adler32={checksum} {png}")
+    check_gpu(trial, _slots(window, h, tag), now, directory=directory)
     if "q8b-usb=1" in trial.get("boot_args", "").split():
         check_usb(window, h, tag, now)
     trace = diagnose_setup_trace(window, h, tag)

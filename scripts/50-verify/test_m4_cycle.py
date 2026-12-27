@@ -19,6 +19,7 @@ with patch.object(sys, "path", sys.path.copy()):
     REPLAY = runpy.run_path(str(ROOT / "scripts/50-verify/m4-replay.py"))
 
 TAG = "m3b-1234abcd"
+RAM_ARGS = "autoreset=300 q8b-ram=1 data-persist=0 q8b-uart=1 q8b-hid=1"
 
 
 class CycleTests(unittest.TestCase):
@@ -27,6 +28,7 @@ class CycleTests(unittest.TestCase):
         self.trial = self.root / "trial"
         self.captures = self.root / "captures"
         self.calls = []
+        self.trial_changes = {}
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.rendezvous = threading.Barrier(2, timeout=4)
         self.cycle = CYCLE["cycle"]
@@ -35,7 +37,8 @@ class CycleTests(unittest.TestCase):
                           od_unlock_write_error_s=None, setup_stable_s=157)
         self.enterContext(patch.dict(
             self.cycle.__globals__, ROOT=self.root, TRIAL=self.trial, CAPTURES=self.captures,
-            make=self.make, DEVICE={"execute": self.device, "store_digest": self.read_data,
+            make=self.make, DEVICE={"ADB": ["fixture"], "BENCH_SERIAL": "fixture",
+                                    "execute": self.device, "store_digest": self.read_data,
                                     "BenchShutdown": CYCLE["DEVICE"]["BenchShutdown"]},
             CONSOLE={"session": self.console, "monitor": self.monitor},
             REPORT={"print_row": lambda item: None}, summarize=lambda tag: self.stats,
@@ -49,18 +52,32 @@ class CycleTests(unittest.TestCase):
             work = self.root / args[0].split("=", 1)[1]
             self.assertIn("M4_SESSION=setup", args)
             self.assertIn("M3B_SECONDS=300", args)
+            gpu = int(dict(arg.split("=", 1) for arg in args)["M5_GPU"])
             trial = dict(tag=TAG, profile="m3b-resume", delta_format="QFD3",
-                         ram_trial="setup", boot_args="autoreset=300 q8b-ram=1 data-persist=0 q8b-uart=1 q8b-hid=1",
-                         uart_ethernet=True,
+                         ram_trial="setup", boot_args=RAM_ARGS, uart_ethernet=True,
                          shot_stats=True, live_progress=True)
+            if gpu:
+                self.assertIn("M4_TRACE=auth", args)
+                self.assertIn("M4_MEMORY_MIB=12256", args)
+                self.assertIn("M4_UART=1", args)
+                trial.update(display=True, memory_mib=12256, login_log=True)
+                if gpu in (3, 4):
+                    trial["gpu_drain_report"] = True
+                if gpu == 4:
+                    trial["metal_shader_test"] = True
+                    trial["metal_device_check"] = True
+                trial["boot_args"] += f" q8b-login-trace=1 q8b-gpu={gpu} q8b-metal={2 if gpu == 4 else 1}"
+                if self.error != "missing_gpu":
+                    trial["gpu_mode"] = gpu
             if "M4_USB=1" in args and self.error != "missing_usb":
                 trial["boot_args"] += " q8b-usb=1"
+            trial.update(self.trial_changes)
             (work / "trial.json").write_text(json.dumps(trial))
             (work / "BOOT_XNU.FLAG").write_bytes(b"fixture")
         elif target == "-j4":
             self.assertEqual(args, ("qemu-m4", "m4-slirp"))
             self.rendezvous.wait()
-        elif target == "m4-display-verify":
+        elif target in ("m4-display-verify", "m4-verify"):
             self.assertEqual(args, ("M3B_TAG=" + TAG,))
         else:
             self.fail(target)
@@ -161,30 +178,143 @@ class CycleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "M4_USB"):
             self.params("display", 180, "", usb="2")
 
-    def pack_recipe(self, backend, config):
+    def test_gpu_is_opt_in_for_display_and_desktop_without_snapshots(self):
+        self.assertEqual(self.params("display", 180, "")["M5_GPU"], 0)
+        for gpu in ("", "-1", "5", "01", "1 2", "true"):
+            with self.subTest(gpu=gpu), self.assertRaisesRegex(ValueError, "M5_GPU"):
+                self.params("display", 180, "", gpu=gpu)
+        for goal in ("setup", "account", "full", "signin"):
+            with self.subTest(goal=goal), self.assertRaisesRegex(ValueError, "M5_GPU"):
+                self.params(goal, 300, "", gpu="1")
+        for snapshot in ("save", "restore"):
+            with self.assertRaisesRegex(ValueError, "M5_GPU"):
+                self.params("display", 180, "", gpu="2", snapshot=snapshot)
+
+    def test_gpu_display_uses_the_requested_mode_and_display_verifier(self):
+        with patch.dict(os.environ, {"M5_GPU": "3", "M3B_SECONDS": "300"}, clear=True), \
+                patch.object(sys, "argv", ["m4-cycle.py"]), patch("os.umask"):
+            CYCLE["main"]()
+        self.assertEqual(json.loads((self.trial / "trial.json").read_bytes())["gpu_mode"], 3)
+        self.assertEqual(self.calls[-1], "m4-display-verify")
+
+    def test_gpu_desktop_with_usb_uses_the_desktop_verifier(self):
+        (self.root / "lab.dbr").touch()
+        self.stats["account_exit_code"] = 17
+        config = self.params("desktop", 300, "lab.dbr", gpu="4", usb="1")
+        self.cycle("desktop", config, 4, False)
+        self.assertEqual(self.calls[-1], "m4-verify")
+        self.assertIn("connected", self.calls)
+
+    def test_gpu_mismatch_stops_before_preflight_and_publication(self):
+        login = RAM_ARGS + " q8b-login-trace=1 q8b-metal=1"
+        for gpu, change in (
+                ("0", dict(gpu_mode=0)), ("0", dict(gpu_mode=None)), ("0", dict(boot_args=RAM_ARGS + " q8b-gpu=0")),
+                ("0", dict(boot_args=RAM_ARGS + " q8b-metal=2")), ("1", dict(gpu_mode=True)),
+                ("1", dict(gpu_mode=1.0)), ("1", dict(gpu_mode="1")), ("1", dict(gpu_mode=2)),
+                ("1", dict(boot_args=login)), ("1", dict(boot_args=login + " q8b-gpu=2")),
+                ("1", dict(boot_args=login + " q8b-gpu=1 q8b-gpu=1")), ("4", dict(boot_args=login + " q8b-gpu=4")),
+                ("2", dict(memory_mib=6144)), ("3", dict(login_log=False)), ("3", {}),
+                ("4", dict(metal_shader_test=False)), ("4", dict(metal_device_check=False)),
+                ("4", dict(gpu_drain_report=False)),
+                ("3", dict(metal_shader_test=True)), ("4", dict(metal_shader_test=1))):
+            self.calls.clear()
+            self.trial_changes = change
+            self.error = None if change else "missing_gpu"
+            with self.subTest(gpu=gpu, change=change), self.assertRaisesRegex(ValueError, "M5_GPU"):
+                self.cycle("display", self.params("display", 300, "", gpu=gpu), 4, True)
+            self.assertEqual(self.calls, ["_m4-pack"])
+            self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
+            self.assertFalse((self.trial / "trial.json").exists())
+
+    def pack_recipe(self, backend, config, target="_m4-pack"):
         return subprocess.run(
-            ["make", "--no-print-directory", "-n", "_m4-pack", "M3B_TRIAL_DIR=trial",
+            ["make", "--no-print-directory", "-n", target, "M3B_TRIAL_DIR=trial",
              f"Q8B_BACKEND={backend}", *(f"{key}={value}" for key, value in config.items())],
             cwd=ROOT, env={"PATH": os.defpath}, capture_output=True, text=True)
+
+    def pack_commands(self, backend, config):
+        result = self.pack_recipe(backend, config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = []
+        for line in result.stdout.splitlines():
+            command = shlex.split(line)
+            if backend == "docker":
+                self.assertEqual(command[:2], ["docker", "run"])
+                self.assertEqual(command[-3:-1], ["bash", "-lc"])
+                command = shlex.split(command[-1])
+            commands.append(command)
+        return commands
 
     def test_make_passes_usb_inside_the_host_and_docker_bundle_commands(self):
         (self.root / "lab.dbr").touch()
         for backend in ("host", "docker"):
             for goal, seed, usb in (("display", "", "0"), ("display", "", "1"), ("desktop", "lab.dbr", "1")):
                 with self.subTest(backend=backend, goal=goal, usb=usb):
-                    result = self.pack_recipe(backend, self.params(goal, 180, seed, usb=usb))
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    command = shlex.split(result.stdout.splitlines()[-1])
-                    if backend == "docker":
-                        self.assertEqual(command[:2], ["docker", "run"])
-                        self.assertEqual(command[-3:-1], ["bash", "-lc"])
-                        command = shlex.split(command[-1])
+                    _, command = self.pack_commands(backend, self.params(goal, 180, seed, usb=usb))
                     self.assertEqual(command[1], "./scripts/lib/m3b_bundle.py")
                     self.assertEqual(command.count("--usb"), int(usb))
                     self.assertIn("--display", command)
                     self.assertIn("--uart", command)
                     self.assertEqual(command[command.index("--session") + 1], "setup")
                     self.assertEqual("--ram-seed" in command, bool(seed))
+
+    def test_dedicated_native_build_keeps_both_kernel_targets(self):
+        recipe = subprocess.run(
+            ["make", "--no-print-directory", "-n", "m3b-kernel", "kernel", "m5-runtime",
+             "Q8B_CONFIG=q8b_macos27_edl_m5_defconfig", "Q8B_BACKEND=host"],
+            cwd=ROOT, env={"PATH": os.defpath}, capture_output=True, text=True, check=True)
+        self.assertEqual(recipe.stdout.count("build-m3b.sh"), 2)
+        self.assertIn('Q8B_BUILD_ADRENO="0"', recipe.stdout)
+        self.assertIn('Q8B_BUILD_ADRENO="1"', recipe.stdout)
+        self.assertIn('build-m5-nativemetal.py', recipe.stdout)
+        self.assertIn('--gpu "4"', recipe.stdout)
+        turnip = self.pack_recipe("host", {"M5_GPU": 3}, "m5-runtime")
+        self.assertEqual(turnip.returncode, 0, turnip.stderr)
+        self.assertIn("build-m5-turnip.sh", turnip.stdout)
+        self.assertIn('--gpu "3"', turnip.stdout)
+
+    def test_make_selects_the_kernel_and_runtime_without_moving_the_qemu_stage(self):
+        (self.root / "lab.dbr").touch()
+        runtimes = ("build/m4/runtime/auth", "build/m4/runtime/auth", "build/m4/runtime/auth",
+                    "build/m5/turnip-runtime/auth", "build/m5/native-runtime/auth")
+        for backend in ("host", "docker"):
+            for gpu, runtime in enumerate(runtimes):
+                with self.subTest(backend=backend, gpu=gpu):
+                    goal, seed = ("desktop", "lab.dbr") if gpu == 4 else ("display", "")
+                    config = self.params(goal, 180, seed, usb="1", gpu=str(gpu))
+                    if not gpu:
+                        del config["M5_GPU"]
+                    stage, bundle = self.pack_commands(backend, config)
+                    self.assertEqual(stage[stage.index("--profile") + 1], "m3b-resume")
+                    self.assertEqual(stage[stage.index("--boot-mode") + 1], "oneshot")
+                    self.assertEqual(stage[stage.index("--out-dir") + 1], "build/m3b/m3b-resume")
+                    self.assertEqual(stage[stage.index("--mount-runtime") + 1], runtime)
+                    self.assertIn("--trial-auth", stage)
+                    self.assertEqual(stage.count("--adreno-kernel"), int(bool(gpu)))
+                    self.assertIn("build/m3b/m3b-resume", bundle)
+                    self.assertIn("--usb", bundle)
+                    self.assertEqual(bundle[bundle.index("--trace") + 1], "auth")
+                    self.assertEqual(bundle.count("--gpu"), int(bool(gpu)))
+                    if gpu:
+                        self.assertEqual(bundle[bundle.index("--gpu") + 1], str(gpu))
+
+    def test_direct_make_rejects_invalid_gpu_before_staging(self):
+        config = self.params("display", 180, "", gpu="1")
+        for target in ("_m3b-pack", "_m4-gop-pack"):
+            with self.subTest(target=target):
+                result = self.pack_recipe("host", config, target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("M5_GPU", result.stderr)
+                self.assertNotIn("stage-payload.sh", result.stdout)
+        for change in (dict(M5_GPU=""), dict(M5_GPU="1 2"), dict(M5_GPU=5), dict(M5_GPU="01"), dict(M5_GPU="3 "),
+                       dict(M4_SESSION="signin"), dict(M4_TRACE="login"), dict(M4_UART=0),
+                       dict(M4_MEMORY_MIB=6144), dict(M4_GOAL="account"), dict(M4_GOAL="desktop"),
+                       dict(M4_SNAPSHOT="restore")):
+            with self.subTest(change=change):
+                result = self.pack_recipe("docker", dict(config, **change))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("M5_GPU", result.stderr)
+                self.assertNotIn("docker run", result.stdout)
 
     def test_direct_make_rejects_incompatible_usb_before_docker_staging(self):
         config = self.params("display", 180, "", usb="1")

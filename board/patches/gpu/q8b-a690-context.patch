@@ -1,0 +1,462 @@
+--- a/NativeAdrenoGmuContext.cpp
++++ b/NativeAdrenoGmuContext.cpp
+@@ -21,19 +21,15 @@
+     if(!report)return kIOReturnBadArgument;
+     *report={};
+     if(used_)return kIOReturnBusy;
+-    if(!io || bank>63 || !asid || asid>0xffff || slot>127)return kIOReturnBadArgument;
++    if(!io || bank!=1 || !asid || asid>0xffff || slot>127 || sid!=5)return kIOReturnBadArgument;
++    const ArmSmmu4KStream route{slot,sid,NativeAdrenoSmmuContext::StreamMask};
+     used_=true;
+     IOReturn status=kIOReturnSuccess;
+     auto step=[&](Step s) {report->step=s;if(progress)progress(s);};
+     step(Allocate);
+-    /* Stage-1 output size is ID2.OAS, as arm_smmu_init_domain_context uses smmu->ipa_size; tables and
+-     * payloads must then lie below it. 40 bits is this driver's own allocation ceiling. */
+-    static const uint8_t oas_bits[16]={32,36,40,42,44,48};
+-    if(io->read32(io->cookie,0x28,&report->id2))status=kIOReturnIOError;
++    if(!io->read32 || io->register_bytes<0x2c || io->read32(io->cookie,0x28,&report->id2))status=kIOReturnIOError;
+     else {
+-        const unsigned code=(report->id2>>4)&15;
+-        report->output_bits=code<6?oas_bits[code]:0;
+-        if(report->output_bits>40)report->output_bits=40;
++        report->output_bits=NativeAdrenoSmmuOutputBits(report->id2);
+         if(!report->output_bits)status=kIOReturnUnsupported;
+     }
+     if(!status)status=gmu_.allocate(NativeAdrenoGmuDefaultSizes(),report->output_bits);
+@@ -45,7 +41,8 @@
+     }
+     if(!status) {
+         step(Program);
+-        status=smmu_.program(io);
++        status=smmu_.programForStreams(io,&route,1);
++        report->route_status=smmu_.attachStatus();
+         const ArmSmmu4KProgramResult *p=smmu_.programResult();
+         report->program_phase=p->phase;report->program_writes=p->writes;
+         report->program_readback_valid=p->readback_valid;report->program_enabled=p->enabled;
+@@ -64,7 +61,6 @@
+     }
+     if(!status) {
+         step(Attach);
+-        const ArmSmmu4KStream route{slot,sid};
+         status=smmu_.attach(&route,1);
+         const ArmSmmu4KStreamResult *s=smmu_.streamResult();
+         report->route_status=smmu_.attachStatus();
+@@ -79,6 +75,7 @@
+         step(Map);
+         status=gmu_.mapInto(&vm_);
+         report->spans=uint32_t(vm_.spanCount());
++        if(!status)status=smmu_.observe();
+     }
+     if(!status) {
+         step(Ready);
+@@ -98,11 +95,16 @@
+     static ArmSmmu4KIo io;
+     NativeAdrenoGmuContext *&context=board_context;
+     if(!report || context || !smmu || !bytes || sid>0xffff)return kIOReturnBadArgument;
++    if(NativeAdrenoCpuPageBytes()!=16384)return kIOReturnUnsupported;
+     mmio={reinterpret_cast<volatile unsigned char *>(smmu),bytes};
+     if(ArmSmmu4KBindMmio(&mmio,&io)!=ArmSmmu4KSuccess)return kIOReturnBadArgument;
+     context=new NativeAdrenoGmuContext;
+     if(!context)return kIOReturnNoMemory;
+     return context->bringUp(&io,bank,asid,slot,uint16_t(sid),progress,report);
++}
++extern "C" NativeAdrenoGmuContext *NativeAdrenoGmuContextObject()
++{
++    return board_context && board_context->ready()?board_context:nullptr;
+ }
+ extern "C" IOReturn NativeAdrenoGmuContextPayloads(NativeAdrenoGmuPayload out[5])
+ {
+--- a/NativeAdrenoGmuContext.h
++++ b/NativeAdrenoGmuContext.h
+@@ -17,7 +17,7 @@
+     uint32_t program_phase,program_writes,program_readback_valid,program_enabled;
+     uint32_t route_phase,route_writes,routes_verified;
+     uint32_t id1,id2;               /* id2 is read before any allocation */
+-    uint32_t output_bits;           /* from ID2.OAS, capped at 40 */
++    uint32_t output_bits;           /* min(ID2.IAS, ID2.OAS, 40 bits) */
+     uint32_t program_status,route_status;   /* ArmSmmu4KStatus of program/attach */
+     uint32_t sctlr,cbar,smr,s2cr;   /* register readback after the last step reached */
+     uint64_t ttbr0;
+@@ -50,10 +50,10 @@
+ extern "C" IOReturn NativeAdrenoGmuContextBringup(volatile uint8_t *smmu,size_t bytes,
+     unsigned bank,unsigned asid,unsigned slot,unsigned sid,void (*progress)(uint32_t),
+     NativeAdrenoGmuContextReport *report);
+-/* The payloads of the context the board entry built, in ShengGmuConfig order (icache, dummy, debug,
+- * log, hfi): physical base, size and GMU address of each physically contiguous object. Only after
+- * that context reached Ready. The GMU maps them Normal non-cacheable (MAIR index 0), as Linux maps
+- * the GMU buffers without IOMMU_CACHE; the caller gives the CPU a matching non-cacheable view. */
++/* Ready only. Use allocator().icache()/dummy()/debug()/log()/hfi().mapping()
++ * for the original, verified write-combined CPU views. */
++extern "C" NativeAdrenoGmuContext *NativeAdrenoGmuContextObject();
++/* Physical base, logical size and GMU address in icache, dummy, debug, log, hfi order. */
+ struct NativeAdrenoGmuPayload {uint64_t physical,bytes,iova;};
+ extern "C" IOReturn NativeAdrenoGmuContextPayloads(NativeAdrenoGmuPayload out[5]);
+ #endif
+--- a/NativeAdrenoGmuMemory.cpp
++++ b/NativeAdrenoGmuMemory.cpp
+@@ -27,8 +27,9 @@
+         {&log_,sizes.log,&layout_.log_iova,GmuUncachedBase+sizes.dummy},
+         {&hfi_,sizes.hfi,&layout_.hfi_iova,GmuUncachedBase+sizes.dummy+sizes.log}};
+     for(const Selection &selection:selections) {
+-        const IOReturn status=selection.memory->allocate(static_cast<size_t>(selection.bytes),
++        IOReturn status=selection.memory->allocate(static_cast<size_t>(selection.bytes),
+             address_bits,true,static_cast<size_t>(selection.bytes));
++        if(!status)status=selection.memory->prepareBootWriteCombined();
+         if(status) {
+             (void)releaseAll();
+             return status;
+--- a/NativeAdrenoGpuContext.cpp
++++ b/NativeAdrenoGpuContext.cpp
+@@ -16,18 +16,18 @@
+     if(!report)return kIOReturnBadArgument;
+     *report={};
+     if(used_)return kIOReturnBusy;
+-    if(!io || !slots || !sids || bank>63 || !asid || asid>0xffff || slots[0]>127 || slots[1]>127 ||
+-        slots[0]==slots[1])return kIOReturnBadArgument;
++    if(!io || !slots || !sids || bank!=0 || !asid || asid>0xffff || slots[0]>127 || slots[1]>127 ||
++        slots[0]==slots[1] || sids[0]!=0 || sids[1]!=1)return kIOReturnBadArgument;
++    const ArmSmmu4KStream routes[2]={
++        {slots[0],sids[0],NativeAdrenoSmmuContext::StreamMask},
++        {slots[1],sids[1],NativeAdrenoSmmuContext::StreamMask}};
+     used_=true;kernel_asid_=asid;
+     IOReturn status=kIOReturnSuccess;
+     auto step=[&](Step s) {report->step=s;if(progress)progress(s);};
+     step(Allocate);
+-    static const uint8_t oas_bits[16]={32,36,40,42,44,48};
+-    if(io->read32(io->cookie,0x28,&report->id2))status=kIOReturnIOError;
++    if(!io->read32 || io->register_bytes<0x2c || io->read32(io->cookie,0x28,&report->id2))status=kIOReturnIOError;
+     else {
+-        const unsigned code=(report->id2>>4)&15;
+-        report->output_bits=code<6?oas_bits[code]:0;
+-        if(report->output_bits>40)report->output_bits=40;
++        report->output_bits=NativeAdrenoSmmuOutputBits(report->id2);
+         if(!report->output_bits)status=kIOReturnUnsupported;
+         /* Stage-1 input size: smmu->va_size from ID2.UBS (arm_smmu_init_domain_context: ias = smmu->va_size for AArch64 stage 1). */
+         input_bits_=NativeAdrenoSmmuInputBits(report->id2);
+@@ -39,6 +39,8 @@
+          * them. Every process table maps all of them: cleaning their 8548 KiB at each submission was 351 of a submission's 579 us
+          * (macOS run61). */
+         if(!status)status=buffers_[i].declareSynchronized();
++        /* SQE, RB0, memptrs, power-up list and scratch use mapping() directly. */
++        if(!status && i<5)status=buffers_[i].prepareBootWriteCombined();
+         buffers_[i].declareShared();
+     }
+     if(!status) {
+@@ -54,7 +56,8 @@
+     }
+     if(!status) {
+         step(Program);
+-        status=smmu_.program(io);
++        status=smmu_.programForStreams(io,routes,2);
++        report->route_status=smmu_.attachStatus();
+         const ArmSmmu4KProgramResult *p=smmu_.programResult();
+         report->program_phase=p->phase;report->program_writes=p->writes;
+         report->program_readback_valid=p->readback_valid;report->program_enabled=p->enabled;
+@@ -63,7 +66,6 @@
+     }
+     if(!status) {
+         step(Attach);
+-        const ArmSmmu4KStream routes[2]={{slots[0],sids[0]},{slots[1],sids[1]}};
+         status=smmu_.attach(routes,2);
+         const ArmSmmu4KStreamResult *s=smmu_.streamResult();
+         report->route_status=smmu_.attachStatus();
+@@ -84,6 +86,7 @@
+         for(unsigned i=0;!status && i<GpuBufferCount;++i)
+             status=vm_.map(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&handles_[i]);
+         report->spans=uint32_t(vm_.spanCount());
++        if(!status)status=smmu_.observe();
+     }
+     if(!status) {
+         step(Ready);
+@@ -185,8 +188,9 @@
+     if(!kit_status || !out)return kIOReturnBadArgument;
+     if(!ready_)return kIOReturnNotReady;
+     NativeAdrenoSmmuContext &smmu=const_cast<NativeAdrenoSmmuContext &>(smmu_);
+-    ArmSmmu4KProgramResult r{};
+-    const ArmSmmu4KStatus status=ArmSmmu4KObserveOwnedContext(smmu.ioHandle(),smmu.streamsHandle()->bank,smmu.configHandle(),&r);
++    ArmSmmu4KStreamResult routes{};
++    const ArmSmmu4KStatus status=ArmSmmu4KObserveStreams(smmu.ioHandle(),smmu.streamsHandle(),smmu.configHandle(),&routes);
++    const ArmSmmu4KProgramResult &r=routes.context;
+     *kit_status=uint32_t(status);
+     const ArmSmmu4KContextImage &v=r.readback;
+     out[0]=v.sctlr;out[1]=v.tcr;out[2]=v.tcr2;out[3]=v.mair0;out[4]=uint32_t(v.ttbr1);out[5]=uint32_t(v.ttbr1>>32);out[6]=v.cbar;
+@@ -263,6 +267,7 @@
+     static ArmSmmu4KMmio mmio;
+     static ArmSmmu4KIo io;
+     if(!report || board_gpu_context || !smmu || !bytes || sid0>0xffff || sid1>0xffff)return kIOReturnBadArgument;
++    if(NativeAdrenoCpuPageBytes()!=16384)return kIOReturnUnsupported;
+     mmio={reinterpret_cast<volatile unsigned char *>(smmu),bytes};
+     if(ArmSmmu4KBindMmio(&mmio,&io)!=ArmSmmu4KSuccess)return kIOReturnBadArgument;
+     board_gpu_context=new NativeAdrenoGpuContext;
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -213,7 +213,9 @@
+     const size_t cpu=NativeAdrenoCpuPageBytes();
+     uint64_t limit=UINT64_C(1)<<bits;
+     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
+-    if(contiguous)options|=kIOMemoryPhysicallyContiguous;
++    /* A 4 KiB object has its own full CPU page. Only multi-page exports
++     * need the contiguous allocator. takeSegments still verifies every PA. */
++    if(contiguous && backing>cpu)options|=kIOMemoryPhysicallyContiguous;
+     descriptor_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,backing,(limit-1)&~uint64_t(cpu-1));
+     if(!descriptor_) {noteKernelFailure(1,kIOReturnNoMemory,bytes,bits,contiguous);return kIOReturnNoMemory;}
+     status=descriptor_->prepare();
+@@ -613,6 +615,22 @@
+     if(status)return status;
+     write_combined_=true;return kIOReturnSuccess;
+ }
++IOReturn NativeAdrenoMemory::prepareBootWriteCombined()
++{
++    /* Cache attributes belong to full CPU pages, even for a 4 KiB fence.
++     * Only owned kernel mappings with complete backing may enter this path. */
++    if(!mapping_ || !backing_spans_ || !backing_span_count_ ||
++        backing_bytes_!=backingAllocationBytes(bytes_))return kIOReturnBadArgument;
++    IOReturn status=makeWriteCombined();
++    if(status)return status;
++    if(!writeCombined() || !reassertable())return kIOReturnNotReady;
++    /* NativeAdrenoReassertWriteCombined compares VM_WIMG_WCOMB for every
++     * backing page. Any attempted repair means the original switch failed. */
++    uint32_t resets=0;
++    status=reassertWriteCombined(&resets);
++    if(status)return status;
++    return resets?kIOReturnIOError:kIOReturnSuccess;
++}
+ IOReturn NativeAdrenoMemory::declareSynchronized()
+ {
+     if(!descriptor_ || system_ || imported_ || borrowed_ || !prepared_ || quarantined_ || device_references_ || !mapping_ || !span_count_)
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -167,6 +167,8 @@
+     /* After allocate(), before any device or client mapping: cleans and invalidates the pages and makes every CPU mapping of them
+      * write-combined, so publishForDevice/acquireDeviceWrites have nothing left to do. release() restores the default attribute. */
+     IOReturn makeWriteCombined();
++    /* Q8B boot buffers are accessed through their original wired mapping. */
++    IOReturn prepareBootWriteCombined();
+     bool writeCombined() const {return write_combined_;}
+     /* The driver's own kernel-mapped buffer whose users keep the device's view current themselves, as a driver of a non-coherent device
+      * does with dma_sync_single_for_device and dma_sync_single_for_cpu: whoever stores into it through a cacheable mapping cleans what
+--- a/NativeAdrenoSmmuContext.cpp
++++ b/NativeAdrenoSmmuContext.cpp
+@@ -17,6 +17,17 @@
+         .asid=asid,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+     tables_=tables;bank_=bank;poll_budget_=poll_budget;prepared_=true;
+     return kIOReturnSuccess;
++}
++IOReturn NativeAdrenoSmmuContext::programForStreams(const ArmSmmu4KIo *io,
++    const ArmSmmu4KStream *routes,unsigned count)
++{
++    if(!prepared_ || programmed_ || poisoned_)return kIOReturnBadArgument;
++    attach_status_=ArmSmmu4KCheckFaultedStreams(io,routes,count,bank_,&routes_);
++    if(attach_status_!=ArmSmmu4KSuccess) {
++        poisoned_=true;
++        return kIOReturnIOError;
++    }
++    return program(io);
+ }
+ IOReturn NativeAdrenoSmmuContext::program(const ArmSmmu4KIo *io)
+ {
+@@ -42,6 +53,11 @@
+ IOReturn NativeAdrenoSmmuContext::observe() const
+ {
+     if(!programmed_ || poisoned_)return kIOReturnBadArgument;
++    if(attached_) {
++        ArmSmmu4KStreamResult routes{};
++        return ArmSmmu4KObserveStreams(&io_,&streams_,&config_,&routes)==ArmSmmu4KSuccess?
++            kIOReturnSuccess:kIOReturnIOError;
++    }
+     ArmSmmu4KProgramResult result{};
+     return ArmSmmu4KObserveOwnedContext(&io_,bank_,&config_,&result)==ArmSmmu4KSuccess?
+         kIOReturnSuccess:kIOReturnIOError;
+--- a/NativeAdrenoSmmuContext.h
++++ b/NativeAdrenoSmmuContext.h
+@@ -26,18 +26,23 @@
+     ArmSmmu4KStatus program_status_=ArmSmmu4KSuccess,attach_status_=ArmSmmu4KSuccess;
+     bool prepared_=false,programmed_=false,attached_=false,poisoned_=false;
+ public:
++    /* SC8280XP GPU and GMU TBU aliases share a stream match per base SID. */
++    static constexpr uint16_t StreamMask=0x0c00;
+     NativeAdrenoSmmuContext()=default;
+     ~NativeAdrenoSmmuContext()=default;
+     NativeAdrenoSmmuContext(const NativeAdrenoSmmuContext &)=delete;
+     NativeAdrenoSmmuContext &operator=(const NativeAdrenoSmmuContext &)=delete;
+     /* iova/bytes describe the aperture in the chosen region; leaf_budget bounds its mapped pages (the aperture's own page count).
+      * input_bits: the region's input size (NativeAdrenoSmmuInputBits of ID2); output_bits: the context's output size, at most the
+-     * SMMU's ID2.OAS (Linux uses OAS for stage 1). tables must be empty: prepare takes the root from them. */
++     * SMMU's ID2.IAS and ID2.OAS. Tables must be empty: prepare takes the root from them. */
+     IOReturn prepare(NativeAdrenoTablePages *tables,unsigned upper,uint64_t iova,uint64_t bytes,
+         size_t leaf_budget,unsigned bank,unsigned asid,unsigned poll_budget,unsigned output_bits,unsigned input_bits);
++    /* Check all prospective stream matches under the board's lease before
++     * enabling this bank. Attachment checks them again before publishing. */
++    IOReturn programForStreams(const ArmSmmu4KIo *,const ArmSmmu4KStream *,unsigned count);
+     /* Reads actual IDs, programs and enables exactly this bank. */
+     IOReturn program(const ArmSmmu4KIo *);
+-    /* Attach the caller's exact stream routes to the programmed bank. */
++    /* Attach the caller's stream routes to the programmed bank. */
+     IOReturn attach(const ArmSmmu4KStream *,size_t count);
+     /* Read-only observation of the owned enabled context. */
+     IOReturn observe() const;
+--- a/NativeAdrenoSmmuMemory.cpp
++++ b/NativeAdrenoSmmuMemory.cpp
+@@ -15,6 +15,15 @@
+     static const uint8_t bits[5]={32,36,40,42,44};
+     const unsigned code=(id2>>8)&15;
+     return code<5?bits[code]:48;
++}
++unsigned NativeAdrenoSmmuOutputBits(uint32_t id2)
++{
++    /* arm_smmu_init_domain_context uses IAS for stage 1 output. The walker
++     * is constrained by OAS and the XNU allocator is capped at 40 bits. */
++    const unsigned ias=id2&15, oas=(id2>>4)&15;
++    if(ias>5 || oas>5)return 0;
++    static const uint8_t bits[]={32,36,40,40,40,40};
++    return bits[ias<oas?ias:oas];
+ }
+ size_t NativeAdrenoTablePages::lowerBound(uint64_t physical) const
+ {
+@@ -51,9 +60,10 @@
+         if(self->pages_)IODeleteData(self->pages_,Page,self->capacity_);
+         self->pages_=made;self->capacity_=size;
+     }
+-    /* A complete, exclusively owned CPU page backs one 4 KiB GPU SMMU table page. */
++    /* A single wired CPU page is contiguous by construction. Different
++     * table pages can be scattered, including on 16 KiB kernels. */
+     IOBufferMemoryDescriptor *page=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-        static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|kIOMemoryPhysicallyContiguous,
++        static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone),
+         bytes,(self->limit_-1)&~uint64_t(bytes-1));
+     if(!page) {native_adreno_table_pages[3]=native_adreno_table_pages[3]+1;return 1;}
+     if(page->prepare()!=kIOReturnSuccess) {page->release();native_adreno_table_pages[3]=native_adreno_table_pages[3]+1;return 1;}
+--- a/NativeAdrenoSmmuMemory.h
++++ b/NativeAdrenoSmmuMemory.h
+@@ -53,4 +53,6 @@
+ /* The stage-1 input size of a context: ID2.UBS as arm_smmu_device_cfg_probe reads it (arm_smmu_id_size_to_bits, 48 for any larger
+  * code), the 4 KiB granule's 48-bit maximum (io-pgtable-arm arm_lpae_restrict_pgsizes). 0 for an unreadable ID2. */
+ unsigned NativeAdrenoSmmuInputBits(uint32_t id2);
++/* Stage 1 outputs and table storage must fit both IPA and physical addresses. */
++unsigned NativeAdrenoSmmuOutputBits(uint32_t id2);
+ #endif
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -101,29 +101,25 @@
+     }
+ };
+ }
+-/* The SMMU's global fault status set while the routes and the global configuration read as they should: the GPU's own access
+- * faulted (a job's bad address), which the hang check ends and clears (NativeAdrenoGpuContext::endFault). It says nothing about
+- * this address space's tables, so the operation goes on; taking the address space out of use here failed whichever process
+- * mapped or attached next (seven of them in one run, the render server among them). Counted with the status word. */
++/* A pending fault stops the stream scan early. Record it and fail closed
++ * until the board owner has handled the fault and verified the routes. */
+ extern "C" {volatile uint32_t native_adreno_global_fault[4];}
+-ArmSmmu4KStatus NativeAdrenoVm::notOurFault(ArmSmmu4KStatus status,uint32_t word)
+-{
+-    if(status!=ArmSmmu4KFault)return status;
+-    native_adreno_global_fault[0]=native_adreno_global_fault[0]+1;native_adreno_global_fault[1]=word;
+-    return ArmSmmu4KSuccess;
+-}
+ /* Transient SMMU observe diagnostics for concurrent CP_SMMU_TABLE_UPDATE read races:
+  * [0]=recoveries [1]=total_attempts [2]=max_attempts [3]=last_scr0 [4]=last_tcr
+  * [5]=last_tcr2 [6]=last_sctlr [7]=last_cbar [8]=last_cba2r [9]=last_mair0
+  * [10]=last_streams_verified [11]=last_phase_flags */
+ extern "C" {volatile uint32_t native_adreno_smmu_observe_diag[12];}
+ static ArmSmmu4KStatus observeStreamsChecked(const ArmSmmu4KIo *io,const ArmSmmu4KStreamState *s,
+-    const ArmSmmu4KContextConfig *c,ArmSmmu4KStreamResult *routes,bool all_streams)
++    const ArmSmmu4KContextConfig *c,ArmSmmu4KStreamResult *routes)
+ {
+     auto run=[&]() -> ArmSmmu4KStatus {
+-        return all_streams?ArmSmmu4KObserveStreams(io,s,c,routes):ArmSmmu4KObserveOwnedStreams(io,s,c,routes);
++        return ArmSmmu4KObserveStreams(io,s,c,routes);
+     };
+     ArmSmmu4KStatus status=run();
++    if(status==ArmSmmu4KFault) {
++        native_adreno_global_fault[0]=native_adreno_global_fault[0]+1;
++        native_adreno_global_fault[1]=routes->global_fault;
++    }
+     if(status!=ArmSmmu4KStateMismatch || !c || !c->ttbr0_switched)return status;
+     /* With in-ring per-process TTBR0 switching (CP_SMMU_TABLE_UPDATE), the GPU CP can briefly
+      * update CB0 TCR/SCTLR while another CPU thread runs observe*(). Re-observe across a bounded
+@@ -143,7 +139,7 @@
+     native_adreno_smmu_observe_diag[8]=first.context.readback.cba2r;
+     native_adreno_smmu_observe_diag[9]=first.context.readback.mair0;
+     native_adreno_smmu_observe_diag[10]=first.streams_verified;
+-    native_adreno_smmu_observe_diag[11]=(first.context.phase&0xffu)|(all_streams?0x100u:0u)|
++    native_adreno_smmu_observe_diag[11]=(first.context.phase&0xffu)|0x100u|
+         (status==ArmSmmu4KSuccess?0x1000u:0u);
+     if(status==ArmSmmu4KSuccess) {
+         __atomic_add_fetch(&native_adreno_smmu_observe_diag[0],1u,__ATOMIC_RELAXED);
+@@ -156,33 +152,19 @@
+ }
+ ArmSmmu4KStatus NativeAdrenoVm::observe() const
+ {
+-    ArmSmmu4KStreamResult routes;
+-    ArmSmmu4KStatus status=notOurFault(observeStreamsChecked(&io_,streams_,context_,&routes,true),routes.global_fault);if(status)return status;
++    ArmSmmu4KStatus status=observeStreamsOnly();
++    if(status)return status;
+     ArmSmmu4KLiveRegion lower=region(0),upper=region(1);ArmSmmu4KLiveResult audit;
+     status=ArmSmmu4KLiveAuditContext(context_,lower.arena?&lower:nullptr,upper.arena?&upper:nullptr,&audit);
+     if(status)return status;
+-    return notOurFault(observeStreamsChecked(&io_,streams_,context_,&routes,true),routes.global_fault);
+-}
+-/* Global policy, the context image and the owned routes only. The scan of every other slot for a conflicting route read each
+- * SMR/S2CR of the SMMU twice per map and unmap (int-152: 0.75 ms a pass, 1.3 s of the 3.2 s of 807 maps); observe(), which
+- * observeCheap runs every 64 operations, keeps that scan. */
++    return observeStreamsOnly();
++}
++/* Ten groups on SC8280XP. Check every route before each table transaction,
++ * including a foreign slot that may now match one of the TBU aliases. */
+ ArmSmmu4KStatus NativeAdrenoVm::observeStreamsOnly() const
+ {
+     ArmSmmu4KStreamResult routes;
+-    return observeStreamsChecked(&io_,streams_,context_,&routes,false);
+-}
+-/* Every 64th table operation scans the SMMU's routes for a conflict with the owned ones; the ones between read no SMMU register
+- * before the table transaction (int-159: a map read the owned routes before and after its transaction, 0.4 ms of its 1.7 ms). The
+- * tables are not walked here: attach proved them whole and each transaction proves what it changes (i557u: a whole walk of both
+- * regions every 64th operation stalled a map 37 ms). */
+-ArmSmmu4KStatus NativeAdrenoVm::observeCheap()
+-{
+-    if(++since_audit_>=64) {
+-        since_audit_=0;
+-        ArmSmmu4KStreamResult routes;
+-        return notOurFault(observeStreamsChecked(&io_,streams_,context_,&routes,true),routes.global_fault);
+-    }
+-    return ArmSmmu4KSuccess;
++    return observeStreamsChecked(&io_,streams_,context_,&routes);
+ }
+ /* Address spaces taken out of use (failAt): how many, then the last one's status, source line and whether it was a process's. */
+ extern "C" {volatile uint32_t native_adreno_vm_fail[4];}
+@@ -476,7 +458,7 @@
+     IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability,exclusive,owns_any);if(checked)return checked;
+     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
+     clock.lap(0,5); /* Previously omitted preflight; map slot 5 was unused. */
+-    ArmSmmu4KStatus status=observeCheap();if(status)return fail(status);
++    ArmSmmu4KStatus status=observeStreamsOnly();if(status)return fail(status);
+     clock.lap(0,1);
+     if(!index_.reserve(objects_+1))return kIOReturnNoMemory;   /* the handle's index cell is had before anything changes */
+     checked=memory->holdForDevice();if(checked)return checked;
+@@ -550,7 +532,7 @@
+     Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
+     if(record->jobs || record->maint_pins)return kIOReturnBusy;
+     PhaseClock clock;
+-    ArmSmmu4KStatus status=observeCheap();
++    ArmSmmu4KStatus status=observeStreamsOnly();
+     native_adreno_trace_stage=11;
+     if(status)return fail(status);
+     clock.lap(1,1);
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -188,12 +188,8 @@
+      * the table), the mapping's own for its unmap. The whole-verification update of a region is its first, which finds it empty. */
+     ArmSmmu4KLiveRegion region(unsigned,const ArmSmmu4KRange *ranges=nullptr,size_t count=0) const;
+     ArmSmmu4KStatus observe() const;
+-    /* The route check alone: the table walk is the update's own (it verifies every region before the first store and after the last), so
+-     * map/unmap pay a full extra audit only every 64th operation (int-139: 4 full walks of the 2 GiB aperture made every map 70 ms). */
++    /* Recheck all stream routes, leaving the table walk to the live updater. */
+     ArmSmmu4KStatus observeStreamsOnly() const;
+-    ArmSmmu4KStatus observeCheap();
+-    static ArmSmmu4KStatus notOurFault(ArmSmmu4KStatus,uint32_t word);
+-    unsigned since_audit_=0;
+     IOReturn failAt(ArmSmmu4KStatus,unsigned line);
+     Mapping *find(uint64_t);
+     const Mapping *find(uint64_t) const;

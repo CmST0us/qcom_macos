@@ -26,12 +26,15 @@
 | UFS QMP PHY | `0x01d87000` / `0x1000` | — | 与 `ufshc@1d84000` 配对 |
 | Apps SMMU（MMU-500） | `0x15000000` / **`0x100000`** | 全局 SPI `0x40, 0x41` | `IDR0=0x4c017ea2`、`IDR1=0x6000006e`（`pages=128`, `banks=110`）、`IDR2=0x5111`（36-bit IAS/OAS/UBS） |
 | UFS 固件上下文 | `CB[0]` @ `0x15080000` | — | `SMR[0]=0x800000e0`、`S2CR[0]=0x0`、`CBA2R=0x1`（VA64）、`SCTLR=0x0a9f00e0`（bypass） |
-| GOP 帧缓冲 | `0xc6200000` / `0x7e9000` | — | `1920×1080`，`stride=1920`，BGRA（`fmt=1`） |
+| GOP 帧缓冲 | `0xc6200000` / `0x7e9000` | — | `1920×1080`，`stride=1920`，BGRA（`fmt=1`）。板主已确认外接 HDMI 显示器能看到 macOS 画面 |
+| Adreno 690 | `0x03d00000` / `0x40000` | SPI 300 | 芯片 ID `0x06090000`，GMEM 4 MiB |
+| GPU GMU | `0x03d6a000` / `0x34000` | SPI 304、305 | GPUCC 位于窗口偏移 `0x26000`。RSCC `0x03de0000`，PDC `0x0b290000` |
+| GPU SMMU | `0x03da0000` / `0x20000` | SPI 672、673、680、681 | GPU 使用 CB0、SID 0/1，GMU 使用 CB1、SID 5，掩码 `0xc00`，4 KiB 转换页 |
+| GPU ZAP | `0x8bf00000` / `0x2000` | — | 固件保留区，PAS 13 认证的板载签名镜像 |
 | USB MP（Linux `usb_2`） | `0x0a400000` | SPI 133，INTID 165 | SID `0x800`，USB-A 固定 Host，4 HS + 2 SS |
 | USB 主口（Linux `usb_0`） | `0x0a600000` | SPI 803，INTID 835 | SID `0x820`，ADB 和 Fastboot UDC |
 | USB 副口（Linux `usb_1`） | `0x0a800000` | SPI 810，INTID 842 | SID `0x860`，独立控制器 |
 | MDSS / DPU | `0x0ae00000` / `0x1000`（主体 `0x0ae01000/0x8f000`） | SPI `0x53`（83） | Apps SMMU `SID 0x1000`（mask `0x402`） |
-| Adreno 690 GPU / GMU | `0x03d00000` / `0x03d6a000` | SPI `0x12c` / `0x130, 0x131` | GPU SMMU `0x03da0000`（`0x20000`） |
 
 ## LUN 0（`KLUDG4UHGC-B0E1`，4096 B 逻辑扇区，共 `31,246,336` 块）布局
 

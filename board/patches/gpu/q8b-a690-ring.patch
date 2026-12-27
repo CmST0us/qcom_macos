@@ -1,0 +1,285 @@
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -5,7 +5,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+-/* A7XX command processor ring and timestamp fence, not a scheduler.
++/* A6XX/A7XX command processor ring and timestamp fence, not a scheduler.
+  * Register indices are dword offsets; the platform adds the MMIO base and
+  * multiplies by four. Caller must already own an exclusive, powered GPU with
+  * SQE microcode loaded (CP_SQE_INSTR_BASE), global reset released and all
+@@ -56,6 +56,7 @@
+     uint64_t ring_iova_=0,fence_iova_=0;
+     uint32_t next_=0,rptr_shadow_=0,seqno_=0,completed_=0,submissions_=0;
+     bool attached_=false,poisoned_=false,reset_pending_=false;
++    bool a6xx_=false;
+     uint32_t context_=0;
+     /* The GPU page table the CP runs (TTBR0 with its ASID in bits 63:48) and whether the next framed prologue must switch to it. */
+     uint64_t table_=0;
+@@ -91,6 +92,19 @@
+     ~NativeAdrenoRing()=default;
+     NativeAdrenoRing(const NativeAdrenoRing &)=delete;
+     NativeAdrenoRing &operator=(const NativeAdrenoRing &)=delete;
++    // Select RB0 with CPU table switching before attach. A690 uses the
++    // MMIO read pointer, a single CP thread and one CACHE_FLUSH_TS fence.
++    void useA6xxFence() {
++        if (!attached_) {
++            a6xx_ = true;
++            stamps_ = false;
++        }
++    }
++    // Stop all submissions on a failed bring-up, including authentication
++    // or readback failure. Only an independently verified reset can recover.
++    void abortA6xxStart() {
++        if (a6xx_) poisoned_ = true;
++    }
+     /* ring_bytes is a power of two in [8KiB,1MiB]; ring_iova must be aligned
+      * to ring_bytes. fence_bytes >=64 and fence_iova 8-aligned. The fence page
+      * layout is: +0 CP read-pointer shadow, +4 completed timestamp, +8 spare.
+@@ -143,7 +157,8 @@
+     uint64_t recordIova() const {return record_iova_;}
+     uint64_t smmuInfoIova() const {return smmu_iova_;}
+     IOReturn submit(const uint32_t *words,size_t word_count,uint32_t *fence);
+-    /* User command buffers: the A7XX BR/BV thread framing of a7xx_submit() around the words (CP init and the kernel's own
++    /* A6XX uses UCHE/CCU invalidation and the same fence as submit().
++     * Other user command buffers: the A7XX BR/BV thread framing of a7xx_submit() around the words (CP init and the kernel's own
+      * bring-up packets keep the plain submit() above, as Linux sends them outside a7xx_submit()). */
+     IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence);
+     /* The same with the fence number chosen by the caller, for rings that share one numbering (NativeAdrenoSubmit's queues):
+@@ -154,7 +169,7 @@
+      * timestamps and resource table cleared between thread syncs); a new user client requests it, as Linux does per context. */
+     void requestContextReset() {reset_pending_=true;}
+     /* Turns the timeline stamps on or off for the framed submissions after this call; off by default. */
+-    void setTimeline(bool on) {stamps_=on;}
++    void setTimeline(bool on) {stamps_=on && !a6xx_;}
+     /* The always-on counter ticks the CP read before and after the user buffers of a fence's submission (a status word: 1 attached, 2 stamps on, 4 page big enough, 8 page acquired, 16 slot read). Invalidates the fence page first. */
+     uint32_t timeline(uint32_t fence,uint64_t *start,uint64_t *end);
+     /* The client whose submission comes next. A change of client is a context switch: as a6xx_set_pagetable() does whenever the
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -22,6 +22,9 @@
+     RingFenceEnable = 1u << 27,
+     RingFenceIrq = 1u << 31,
+     RingBlockBytes = 32,
++    RingNoUpdate = 1u << 27,  // CP_RB_CNTL, use the MMIO RPTR
++    RingA6xxFlushTs = 0x04,
++    RingA6xxPrologueWords = 6,
+     /* A7XX framing, as a7xx_submit() in the pinned a6xx_gpu.c emits it: CP_THREAD_CONTROL (0x17; THREAD bits 0..1,
+      * BR 1, BV 2, BOTH 3; SYNC_THREADS bit 31), CP_SET_MARKER (0x65; 0x101 IFPC disable, 0x100 enable), CCU_INVALIDATE_DEPTH
+      * 0x18 / CCU_INVALIDATE_COLOR 0x19 and CP_WAIT_TIMESTAMP (0x14) from adreno_pm4.xml. User command streams synchronize
+@@ -126,7 +129,8 @@
+         if(tries==200) {
+             native_adreno_wptr_fence[3]=native_adreno_wptr_fence[3]+1;
+             (void)io_.fence_status(io_.fence_cookie,1,&status);
+-            return kIOReturnSuccess;   /* the stall handler gives WPTR again later */
++            // The cold-start path has no stall handler to retry the doorbell.
++            return a6xx_ ? poison() : kIOReturnSuccess;
+         }
+         native_adreno_wptr_fence[2]=native_adreno_wptr_fence[2]+1;
+         (void)io_.fence_status(io_.fence_cookie,1,&status);
+@@ -161,8 +165,11 @@
+         0x0210,0x0211,0x0212,0x0213,0x0201,0x0821,0x0825,0x0824,RingRptr,RingWptr,
+         0x0928,0x0929,0x092a,0x092b,0x092c,0x092d,0x0a66,0x0a6d,0x0a70,0x0a74,0x0a71,0x0a72};
+     if(!out)return kIOReturnBadArgument;
+-    for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)
+-        if(io_.read32(io_.cookie,regs[i],&out[i]))return poison();
++    // The last six registers describe A7XX BV and IB2 state.
++    const uint32_t count = a6xx_ ? 16u : NativeAdrenoRingStallWords;
++    for (uint32_t i = 0; i < count; ++i)
++        if (io_.read32(io_.cookie, regs[i], &out[i])) return poison();
++    for (uint32_t i = count; i < NativeAdrenoRingStallWords; ++i) out[i] = 0;
+     return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoRing::kick()
+@@ -206,6 +213,19 @@
+ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number)
+ {
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
++    if (a6xx_) {
++        // NativeAdrenoSubmit mode 1 installs TTBR0 on the CPU after waitAll().
++        // Invalidate UCHE and both CCU paths before the first IB in that VM.
++        uint32_t event;
++        if (AdrenoPM4Type7(RingFenceOpcode, 1, &event) != AdrenoPM4Success) return poison();
++        const uint32_t events[] = {RingCacheInvalidate, RingCcuInvalidateDepth, RingCcuInvalidateColor};
++        for (uint32_t value : events) {
++            ring_[at++ & mask] = event;
++            ring_[at++ & mask] = value;
++        }
++        *end = at & mask;
++        return kIOReturnSuccess;
++    }
+     uint32_t words[RingPrologueWords+RingResetWords+RingTableWords+RingTableSnapshotWords+RingStampWords+RingPseudoWords]={0};
+     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,marker=0x101;
+     if(table && !reset)return poison();
+@@ -263,7 +283,8 @@
+     if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success ||
+         AdrenoPM4Type7(RingFenceOpcode,4,&words[2])!=AdrenoPM4Success)return poison();
+     words[1]=seqno;
+-    words[3]=RingFenceEvent|RingFenceEnable|RingFenceIrq;
++    words[3] = a6xx_ ? (RingA6xxFlushTs | RingFenceIrq)
++                     : (RingFenceEvent | RingFenceEnable | RingFenceIrq);
+     /* The timestamp goes to +4 (msm_rbmemptrs.fence), where wait() reads it; +0 is the CP's RPTR shadow. */
+     const uint64_t at4=fence_iova_+4;
+     words[4]=(uint32_t)at4;words[5]=(uint32_t)(at4>>32);words[6]=seqno;
+@@ -324,6 +345,11 @@
+     fence_=static_cast<volatile uint32_t *>(fence);fence_bytes_=fence_bytes;fence_iova_=fence_iova;
+     for(size_t i=0;i<fence_bytes_/4;++i)fence_[i]=0;
+     control_=(uint32_t)(ilog2(ring_bytes_/8)&0x3f)|(ilog2(RingBlockBytes/8)<<8);
++    if (a6xx_) {
++        control_ |= RingNoUpdate;
++        if (cache_.publish(cache_.cookie, fence_, fence_bytes_) || io_.barrier(io_.cookie))
++            return poison();
++    }
+     IOReturn status=program();
+     if(status)return status;
+     seqno_=0;completed_=0;submissions_=0;
+@@ -335,6 +361,7 @@
+ IOReturn NativeAdrenoRing::attachSecondary(const NativeAdrenoRingIo *io,const NativeAdrenoRingCache *cache,
+     void *ring,size_t ring_bytes,uint64_t ring_iova,void *fence,size_t fence_bytes,uint64_t fence_iova)
+ {
++    if (a6xx_) return kIOReturnUnsupported;
+     if(attached_ || poisoned_ || ring_ || fence_)return kIOReturnBusy;
+     if(!io || !io->write32 || !io->read32 || !io->barrier || !cache || !cache->publish || !cache->acquire || !ring || !fence || ring_bytes<8192 || ring_bytes>(1u<<20) || (ring_bytes&(ring_bytes-1)) ||
+         ((ring_iova|ring_bytes)&(ring_bytes-1)) || (ring_iova&4095) ||
+@@ -351,6 +378,7 @@
+ }
+ IOReturn NativeAdrenoRing::setPreempt(uint64_t record,uint64_t smmu_info,uint64_t bv_rptr_addr)
+ {
++    if (a6xx_) return kIOReturnUnsupported;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     if(!record || !smmu_info || fence_bytes_<RingTableSnapshotOffset+12)return kIOReturnBadArgument;
+     record_iova_=record;smmu_iova_=smmu_info;bv_rptr_iova_=bv_rptr_addr;
+@@ -462,6 +490,7 @@
+         if(io_.write32(io_.cookie,writes[i],writes[i+1]))return poison();
+     uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+     if(status)return status;
++    if (a6xx_ && rptr != 0) return poison();
+     next_=rptr;return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoRing::restart(uint32_t completed)
+@@ -532,21 +561,38 @@
+     next_=end;
+     return kIOReturnSuccess;
+ }
++// Keep polling bounded even if the supplied microsecond clock stalls.
++struct RingPollLimit {
++    uint64_t last;
++    unsigned unchanged = 0;
++    bool stalled(uint64_t now) {
++        if (now != last) {
++            last = now;
++            unchanged = 0;
++        }
++        return ++unchanged >= 4096;
++    }
++};
++
+ IOReturn NativeAdrenoRing::idle(const NativeAdrenoRingClock *clock,uint32_t timeout_us)
+ {
+     enum : uint32_t {RbbmStatus=0x0210,GpuBusyIgnAhb=1u<<23};
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     if(!clock || !clock->now_us)return kIOReturnBadArgument;
+     const uint64_t start=clock->now_us(clock->cookie);
++    RingPollLimit limit{start};
+     for(;;) {
+         uint32_t rptr=0,status=0;
+         IOReturn read=readRptr(&rptr);
+         if(read)return read;
+         if(rptr==next_) {
+             if(io_.read32(io_.cookie,RbbmStatus,&status))return poison();
+-            if(!(status&GpuBusyIgnAhb))return kIOReturnSuccess;
++            // a6xx_idle ignores only the CX master's own AHB access.
++            const uint32_t busy = a6xx_ ? (status & ~1u) : (status & GpuBusyIgnAhb);
++            if (!busy) return kIOReturnSuccess;
+         }
+-        if(clock->now_us(clock->cookie)-start>=timeout_us)return kIOReturnTimeout;
++        const uint64_t now = clock->now_us(clock->cookie);
++        if (now - start >= timeout_us || (a6xx_ && limit.stalled(now))) return kIOReturnTimeout;
+         IODelay(10);
+     }
+ }
+@@ -565,6 +611,14 @@
+ }
+ IOReturn NativeAdrenoRing::bvProgressState(uint32_t out[5])
+ {
++    // NativeAdrenoSubmit::madeProgress samples both engines. This part
++    // has only the main engine, so the second sample is always stationary.
++    if (a6xx_) {
++        if (!out) return kIOReturnBadArgument;
++        if (!attached_) return kIOReturnNotReady;
++        for (unsigned i = 0; i < 5; ++i) out[i] = 0;
++        return kIOReturnSuccess;
++    }
+     /* a6xx.xml (A7XX): CP_BV_RB_RPTR 0x0a66, CP_BV_IB1_BASE 0x0a6d, CP_BV_IB1_REM_SIZE 0x0a70, CP_BV_IB2_BASE 0x0a71,
+      * CP_BV_IB2_REM_SIZE 0x0a74, CP_BV_ROQ_AVAIL_IB1 0x0a90, CP_BV_ROQ_AVAIL_IB2 0x0a91. */
+     enum : uint32_t {BvRptr=0x0a66,BvIb1Base=0x0a6d,BvIb1Rem=0x0a70,BvIb2Base=0x0a71,BvIb2Rem=0x0a74,BvRoqAvailIb1=0x0a90,BvRoqAvailIb2=0x0a91};
+@@ -626,10 +680,20 @@
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     if(!words || !word_count || word_count>SIZE_MAX/sizeof(uint32_t))return kIOReturnBadArgument;
+     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
++    if (a6xx_ && (table_pending_ || !give_wptr)) return kIOReturnUnsupported;
++    if (a6xx_ && !number) return kIOReturnNoResources;
+     const bool reset=framed && reset_pending_,table=reset && table_pending_;
+     /* A plain (kernel) submission cannot carry the switch: a pending table waits for the next framed one. */
+-    const uint32_t extra=framed?RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+RingFramedFenceWords+
+-        (stamps_?2*RingStampWords:0)+(preempt_?RingPseudoWords+RingYieldWords:0):RingFenceWords;
++    uint32_t extra = RingFenceWords;
++    if (framed && a6xx_) {
++        extra += RingA6xxPrologueWords;
++    } else if (framed) {
++        extra = RingPrologueWords + RingFramedFenceWords;
++        if (reset) extra += RingResetWords;
++        if (table) extra += RingTableWords + (preempt_ ? RingTableSnapshotWords : 0);
++        if (stamps_) extra += 2 * RingStampWords;
++        if (preempt_) extra += RingPseudoWords + RingYieldWords;
++    }
+     if(word_count>size_words-extra-8)return kIOReturnNoResources;
+     uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+     if(status)return status;
+@@ -645,7 +709,8 @@
+     uint32_t end=0;
+     /* Every framed submission of a ring with a preemption record ends with the yield: the second ring's too, or the CP never
+      * leaves it (the switch back stays pending with STOP set). */
+-    status=framed?emitFramedFence(at,number,&end,preempt_):emitFence(at,number,&end);
++    status = framed && !a6xx_ ? emitFramedFence(at, number, &end, preempt_)
++                               : emitFence(at, number, &end);
+     if(status)return status;
+     /* Whole-ring publication is deliberate: a submission may wrap, and one
+      * clean of the owned pool is cheaper than a split range proof. */
+@@ -675,6 +740,7 @@
+     if(!attached_ || poisoned_)return NativeAdrenoRingFencePoisoned;
+     if(!fence || fence>seqno_)return NativeAdrenoRingFenceArgument;
+     uint64_t start=clock && clock->now_us?clock->now_us(clock->cookie):0;
++    RingPollLimit limit{start};
+     for(;;) {
+         if(cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {poison();return NativeAdrenoRingFencePoisoned;}
+         const uint32_t value=fence_[1];
+@@ -682,7 +748,8 @@
+         if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}
+         if(value>=fence)return NativeAdrenoRingFenceComplete;
+         if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
+-        if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
++        const uint64_t now = clock->now_us(clock->cookie);
++        if (now - start >= timeout_us || (a6xx_ && limit.stalled(now))) return NativeAdrenoRingFenceTimeout;
+         if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
+     }
+ }
+@@ -693,6 +760,7 @@
+     if(!attached_ || poisoned_)return NativeAdrenoRingFencePoisoned;
+     if(!fence || fence>seqno_)return NativeAdrenoRingFenceArgument;
+     uint64_t start=clock && clock->now_us?clock->now_us(clock->cookie):0;
++    RingPollLimit limit{start};
+     for(;;) {
+         if(cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {poison();return NativeAdrenoRingFencePoisoned;}
+         const uint32_t value=fence_[1];
+@@ -700,7 +768,8 @@
+         if(value>=fence) {if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}completed_=value;
+             return NativeAdrenoRingFenceComplete;}
+         if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
+-        if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
++        const uint64_t now = clock->now_us(clock->cookie);
++        if (now - start >= timeout_us || (a6xx_ && limit.stalled(now))) return NativeAdrenoRingFenceTimeout;
+         if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
+     }
+ }

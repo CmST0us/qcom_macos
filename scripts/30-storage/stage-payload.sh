@@ -4,13 +4,19 @@ source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 
 PROFILE="smp"
 BOOT_MODE="oneshot"
+adreno_kernel=0
+custom_kernel_paths=0
 EXTRA_ARGS=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
     --boot-mode) BOOT_MODE="$2"; shift 2 ;;
+    --adreno-kernel) adreno_kernel=1; shift ;;
     --trial-bootlog|--trial-account|--trial-auth|--usb-host) EXTRA_ARGS+=("$1"); shift ;;
-    --kernel|--vroot|--trust-cache|--data-ramdisk|--unique-chip-id|--out-dir|--mount-runtime|--unixnu-out|--memory-mib)
+    --kernel|--vroot|--unixnu-out)
+      custom_kernel_paths=1
+      EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --trust-cache|--data-ramdisk|--unique-chip-id|--out-dir|--mount-runtime|--memory-mib)
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     *) die "未知参数: $1" ;;
   esac
@@ -18,14 +24,24 @@ done
 
 base_profile="$PROFILE"
 runtime="$BUILD_DIR/m3b/runtime"
+out="$BUILD_DIR/m3b/unixnu"
+if [ "$adreno_kernel" = 1 ]; then
+  [[ "$PROFILE" == m3b-resume && "$BOOT_MODE" == oneshot ]] || die "--adreno-kernel 仅用于一次性 m3b-resume 试验"
+  [ "$custom_kernel_paths" = 0 ] || die "--adreno-kernel 要求使用配套的 M5 内核和 root-policies"
+  out="$BUILD_DIR/m5/unixnu"
+fi
 if [ "$PROFILE" = m4-init ]; then
   base_profile=m3b-init
   runtime="$BUILD_DIR/m4/runtime"
+elif [ "$PROFILE" = m5-init ]; then
+  [ "$BOOT_MODE" = auto ] || die "m5-init 需要 auto 常驻引导"
+  base_profile=m3b-init
+  out="$BUILD_DIR/m5/unixnu"
+  runtime="$BUILD_DIR/m5/native-runtime"
 fi
 BOOT_ARGS="$(boot_args_for_profile "$base_profile")"
 if [[ "$base_profile" == m3b-* ]]; then
   if [ "$(uname -s)" = Darwin ]; then export PATH="$BUILD_DIR/m3b/python/bin:$PATH"; fi
-  out="$BUILD_DIR/m3b/unixnu"
   work="$out/q8b/$OS_PROFILE/q8b_macos"
   seed="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-m3b/data.dbr}"
   EXTRA_ARGS=(--kernel "$work/kernel/kernel.macho" --unixnu-out "$out"

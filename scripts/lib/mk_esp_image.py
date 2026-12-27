@@ -7,10 +7,13 @@ import os
 import shutil
 import struct
 import subprocess
-import sys
+import tempfile
 from pathlib import Path
 
 import m4_standalone
+
+M5_PAYLOAD = ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot",
+              "kernel.macho.gpuaddon", "scratch-data.img", "BOOT_ARGS.TXT", "AUTO_BOOT.FLAG")
 
 
 def parse_kv_config(path: Path) -> dict[str, str]:
@@ -32,13 +35,76 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_mtools(cmd: list[str], contents=None):
+def validate_m5_layout(cfg):
+    # M5 changes the graphics stack only. The verified LUN 0 layout remains
+    # exactly the standalone M4 layout, including both reserved log ranges.
+    base = parse_kv_config(Path(__file__).resolve().parents[2] / "configs/q8b_macos27_edl_m4_defconfig")
+    expected = dict(base, Q8B_BOOT_PROFILE="m5-init", Q8B_TARGET_NAME="q8b-macos27-edl-m5")
+    if any(cfg.get(key) != value for key, value in expected.items()):
+        raise SystemExit("M5 requires the standalone Q8B LUN 0 layout and auto boot")
+
+
+def m5_metadata(payload, original_trust, data_uuid, *, usb_host):
+    """Validate the actual stage or FAT bytes before publishing their digests."""
+    from stage_payload import memory_map_keys, seed_volume_uuid, validate_install_seed
+
+    args = payload["BOOT_ARGS.TXT"].decode("ascii").removesuffix("\n")
+    kernel = payload["kernel.macho"]
+    seed = payload["scratch-data.img"]
+    trust = payload["kernel.macho.trustcache"]
+    addon = payload["kernel.macho.gpuaddon"]
+    adt = payload["kernel.macho.adt"]
+    vroot = payload["kernel.macho.vroot"]
+    if payload["AUTO_BOOT.FLAG"] != b"1" or not vroot:
+        raise SystemExit("Invalid M5 auto boot flag or root policies")
+    m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4)
+    m4_standalone.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4)
+    validate_install_seed(seed)
+    if seed_volume_uuid(seed) != data_uuid or data_uuid.encode("ascii") not in kernel:
+        raise SystemExit("M5 Data volume UUID differs from the kernel or manifest")
+    memory_map_keys(adt, m4_standalone.M5_MEMORY_MIB, native=True)
+    count = m4_standalone.validate_renderer(addon, trust, resident=True, gpu_mode=4)
+    m4_standalone.validate_original_trust(trust, original_trust)
+    return {
+        "gpu_mode": 4, "memory_mib": m4_standalone.M5_MEMORY_MIB, "addon_files": count,
+        "boot_args": args, "usb_host": usb_host,
+        "addon_sha256": hashlib.sha256(addon).hexdigest(),
+        "trustcache_sha256": hashlib.sha256(trust).hexdigest(),
+        "original_trustcache_sha256": original_trust,
+        "vroot_sha256": hashlib.sha256(vroot).hexdigest(),
+        "adt_sha256": hashlib.sha256(adt).hexdigest(),
+    }
+
+
+def run_mtools(cmd: list[str], contents=None, *, binary=False):
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
     res = subprocess.run(cmd, env=env, capture_output=True, input=contents)
     if res.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} failed:\n{res.stdout.decode(errors='replace')}\n"
-                           f"{res.stderr.decode(errors='replace')}")
-    return res.stdout.decode(errors="replace")
+        output = res.stderr if binary else res.stdout + res.stderr
+        raise RuntimeError(f"{' '.join(cmd)} failed:\n{output.decode(errors='replace')}")
+    return res.stdout if binary else res.stdout.decode(errors="replace")
+
+
+def read_m5_esp(image, *, usb_fastboot=False):
+    listing = run_mtools(["mdir", "-b", "-i", str(image), "::/EFI/Q8B/"])
+    names = {line.rsplit("/", 1)[-1].upper() for line in listing.splitlines()}
+    flags = {name for name in names if name.endswith(".FLAG")}
+    if flags != {"AUTO_BOOT.FLAG"} or "FBBOOT.LZ4" in names:
+        raise SystemExit("M5 ESP requires the exclusive resident auto boot flag")
+    usb = {"USB.EFI", "USB.DTB", "USB.CPIO.GZ"}
+    if names & usb != (usb if usb_fastboot else set()):
+        raise SystemExit("M5 ESP and USB Fastboot selection differ")
+    return {name: run_mtools(["mcopy", "-i", str(image), f"::/EFI/Q8B/{name}", "-"], binary=True)
+            for name in M5_PAYLOAD}
+
+
+def validate_staged_files(staged, files, *, native=False):
+    if native and files.keys() != staged.keys():
+        raise SystemExit("Unexpected M5 stage manifest entries")
+    for name, contents in staged.items():
+        if (name not in files or hashlib.sha256(contents).hexdigest() != files[name]["sha256"]
+                or (native and len(contents) != files[name]["bytes"])):
+            raise SystemExit(f"Missing or inconsistent staged file {name}")
 
 
 def main() -> int:
@@ -55,7 +121,18 @@ def main() -> int:
         if not shutil.which(tool):
             raise SystemExit(f"missing tool: {tool} (install mtools)")
 
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.out.parent) as work:
+        return build_esp(args, Path(work))
+
+
+def build_esp(args, work):
     cfg = parse_kv_config(args.config)
+    profile = cfg["Q8B_BOOT_PROFILE"]
+    resident = profile in m4_standalone.RESIDENT_PROFILES
+    native = profile == "m5-init"
+    if native:
+        validate_m5_layout(cfg)
     esp_mib = int(cfg["Q8B_ESP_SIZE_MIB"])
     boot_mode = cfg["Q8B_BOOT_MODE"]
     sector_size = int(cfg.get("Q8B_SECTOR_SIZE", "4096"))
@@ -81,37 +158,45 @@ def main() -> int:
     # Capture one immutable payload for manifest validation and FAT writes.
     # In particular a second build may replace the shared stage as we run.
     staged = {name: (args.stage_dir / name).read_bytes() for name in required_stage}
-    if "kernel.macho.gpuaddon" in staged:
+    if not native and b"[q8b-gpu]" in staged["kernel.macho"]:
+        raise SystemExit("The Adreno kernel requires the m5-init standalone profile")
+    if not native and "kernel.macho.gpuaddon" in staged:
         m4_standalone.validate_sidecars(staged["kernel.macho.gpuaddon"], staged["kernel.macho.trustcache"])
-    m4 = cfg["Q8B_BOOT_PROFILE"] == "m4-init"
-    if args.usb_host and not m4:
-        raise SystemExit("USB host requires a standalone M4 image")
-    if m4 and (not persistent or boot_mode != "auto" or cfg["Q8B_FLASH_LAYOUT"] != "standalone"):
-        raise SystemExit("M4 requires standalone auto boot with persistent Data")
+    if args.usb_host and not resident:
+        raise SystemExit("USB host requires a standalone graphics image")
+    if resident and (not persistent or boot_mode != "auto" or cfg["Q8B_FLASH_LAYOUT"] != "standalone"):
+        raise SystemExit("Resident graphics require standalone auto boot with persistent Data")
     if persistent:
         manifest = json.loads((args.stage_dir / "manifest.json").read_text())
         if manifest["profile"] != cfg["Q8B_BOOT_PROFILE"] or manifest["boot_mode"] != boot_mode:
             raise SystemExit(f"Restage {cfg['Q8B_BOOT_PROFILE']} for {boot_mode} boot")
         files = manifest["files"]
-        for name, contents in staged.items():
-            if name not in files or hashlib.sha256(contents).hexdigest() != files[name]["sha256"]:
-                raise SystemExit(f"Missing or inconsistent staged file {name}")
+        if native:
+            if (args.stage_dir / "BOOT_XNU.FLAG").exists():
+                raise SystemExit("M5 cannot include a one-shot request")
+            staged["AUTO_BOOT.FLAG"] = (args.stage_dir / "AUTO_BOOT.FLAG").read_bytes()
+        validate_staged_files(staged, files, native=native)
         boot_args = staged["BOOT_ARGS.TXT"].decode().removesuffix("\n")
         params = boot_args.split()
         if ("data-init-empty=1" not in params or "log-reserve=1024" not in params
                 or any(s.startswith("data-reset=") for s in params)):
             raise SystemExit("Restage with blank-only Data initialization")
-        if m4:
+        if resident:
             if (manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != boot_args
-                    or set(manifest["adt_memory_map"]) != {"PackedRAMDisk", "TrustCache", "RootPolicies", "GpuAddon"}):
-                raise SystemExit("Inconsistent standalone M4 manifest")
+                    or sorted(manifest["adt_memory_map"]) != sorted(m4_standalone.GRAPHICS_MEMORY_MAP)):
+                raise SystemExit("Inconsistent standalone graphics manifest")
+        if native:
+            graphics = m5_metadata(staged, manifest["original_trustcache"], manifest["data_volume_uuid"],
+                                   usb_host=args.usb_host)
+            if any(type(manifest.get(key)) is not int or manifest[key] != graphics[key]
+                   for key in ("gpu_mode", "memory_mib", "addon_files")):
+                raise SystemExit("Inconsistent M5 GPU, ADT or addon count")
+        elif resident:
             m4_standalone.validate_boot_args(boot_args, usb_host=args.usb_host)
             if args.usb_host:
                 m4_standalone.validate_kernel(staged["kernel.macho"], usb_host=True)
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_img = args.out.with_suffix(".img.tmp")
-    tmp_img.unlink(missing_ok=True)
+    tmp_img = work / "esp.img"
     # Allocate zeroed raw image of exact ESP byte length
     with tmp_img.open("wb") as fh:
         fh.truncate(esp_bytes)
@@ -140,7 +225,8 @@ def main() -> int:
         run_mtools(["mcopy", "-i", str(tmp_img), "-", f"::/EFI/Q8B/{name}"], contents)
 
     flag_name = "AUTO_BOOT.FLAG" if boot_mode == "auto" else "BOOT_XNU.FLAG"
-    run_mtools(["mcopy", "-i", str(tmp_img), "-", f"::/EFI/Q8B/{flag_name}"], b"1")
+    if flag_name not in staged:
+        run_mtools(["mcopy", "-i", str(tmp_img), "-", f"::/EFI/Q8B/{flag_name}"], b"1")
 
     # Verify FAT32 BPB bytes-per-sector == 512 (required by Q8B Qualcomm UEFI)
     with tmp_img.open("rb") as fh:
@@ -152,8 +238,9 @@ def main() -> int:
     listing = run_mtools(["mdir", "-/", "-i", str(tmp_img)])
     if flag_name not in listing or "kernel.macho" not in listing:
         raise SystemExit("ESP verification failed: missing expected files in mdir")
+    if native and read_m5_esp(tmp_img, usb_fastboot=args.usb_dir is not None) != staged:
+        raise SystemExit("M5 FAT payload differs from the verified stage")
 
-    tmp_img.replace(args.out)
     meta = {
         "image": str(args.out.name),
         "bytes": esp_bytes,
@@ -164,7 +251,7 @@ def main() -> int:
         "flag_file": flag_name,
         "has_data_ramdisk": "scratch-data.img" in staged,
         "usb_fastboot": args.usb_dir is not None,
-        "sha256": sha256_file(args.out),
+        "sha256": sha256_file(tmp_img),
     }
     if persistent:
         meta["m3b"] = {
@@ -174,7 +261,9 @@ def main() -> int:
             "data_pages": 10 * 1024**3 // 4096,
             "log_reserve_mib": 1024,
         }
-    if m4:
+    if native:
+        meta["m5"] = graphics
+    elif resident:
         meta["m4"] = {
             "boot_args": boot_args,
             "addon_sha256": files["kernel.macho.gpuaddon"]["sha256"],
@@ -182,7 +271,10 @@ def main() -> int:
             "original_trustcache_sha256": manifest["original_trustcache"],
             "vroot_sha256": files["kernel.macho.vroot"]["sha256"],
         }
-    args.out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    tmp_meta = work / "esp.json"
+    tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    tmp_img.replace(args.out)
+    tmp_meta.replace(args.out.with_suffix(".json"))
     print(f"[esp] PASS: {args.out} ({esp_mib} MiB, bps={bps}, mode={boot_mode}, flag={flag_name}, sha256={meta['sha256'][:16]}...)")
     return 0
 

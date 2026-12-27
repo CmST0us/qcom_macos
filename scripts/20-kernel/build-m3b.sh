@@ -6,6 +6,10 @@ cd "$REPO_ROOT"
 seed="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-m3b/data.dbr}"
 [ -s "$seed" ] || die "先用 make m3b-seed 准备 Data 种子"
 out="$BUILD_DIR/m3b/unixnu"
+if [ "${Q8B_BUILD_ADRENO:-0}" = 1 ]; then
+    out="$BUILD_DIR/m5/unixnu"
+    export Q8B_ADRENO_FIRMWARE="${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-m5"
+fi
 work="$out/q8b/$OS_PROFILE/q8b_macos"
 python="${Q8B_PYTHON:-python3.13}"
 require_cmd "$python"

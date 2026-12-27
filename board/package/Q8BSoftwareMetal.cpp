@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Publish XnuCpuMetal and pair its frontend with one local renderer per ring.
+// Publish one accelerator. The optional native plugin uses its own IOKit
+// transport, while XnuCpuMetal pairs each frontend with a local renderer.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
@@ -14,6 +15,11 @@
 #include <sys/proc_private.h>
 #include <sys/trust_caches.h>
 #include <sys/vnode.h>
+#ifdef Q8B_BUILD_ADRENO
+#include "Q8BAdreno.h"
+IOReturn q8b_gpu_open(IOService *, task_t, void *, UInt32, OSDictionary *, IOUserClient **);
+void q8b_gpu_render_pair(int, int);
+#endif
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void q8b_metal_static_init() __asm__("__GLOBAL__sub_I_Q8BSoftwareMetal.cpp");
@@ -26,6 +32,8 @@ class IOAccelerator : public IOService {
 static_assert(sizeof(IOAccelerator) == 136);
 
 namespace {
+bool nativePlugin;
+const char *model = "Q8B CPU renderer (lavapipe)";
 constexpr UInt32 kFrontend = 0x5138434c;
 constexpr UInt32 kRenderer = 0x51385356;
 constexpr UInt32 kManager = 0x51384d47;
@@ -148,9 +156,9 @@ OSDefineMetaClassAndStructors(Q8BRenderUserClient, IOUserClient)
 bool Q8BSoftwareMetal::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     gate = IOLockAlloc();
-    if (!gate || !setProperty("MetalPluginName", "XnuCpuMetal") ||
-        !setProperty("MetalPluginClassName", "XnuCpuMetalDevice") ||
-        !setProperty("model", "Q8B CPU renderer (lavapipe)")) {
+    if (!gate || !setProperty("MetalPluginName", nativePlugin ? "NativeAdrenoMetal" : "XnuCpuMetal") ||
+        !setProperty("MetalPluginClassName", nativePlugin ? "NativeAdrenoMetalDevice" : "XnuCpuMetalDevice") ||
+        !setProperty("model", model)) {
         IOService::stop(provider);
         return false;
     }
@@ -262,6 +270,9 @@ IOReturn Q8BSoftwareMetal::connect(Q8BRenderUserClient *client) {
     client->connected = result == kIOReturnSuccess;
     bool logPair = frontendPid && openLogs < kMaxOpenLogs;
     IOLockUnlock(gate);
+#ifdef Q8B_BUILD_ADRENO
+    if (frontendPid && q8b_gpu_healthy()) q8b_gpu_render_pair(frontendPid, client->ownerPid);
+#endif
     if (logPair) IOLog("[Q8B] Metal pair client=%d renderer=%d\n", frontendPid, client->ownerPid);
     OSSafeReleaseNULL(fresh);
     return result;
@@ -285,6 +296,12 @@ IOReturn Q8BSoftwareMetal::newUserClient(task_t task, void *security, UInt32 typ
     if (!gate || isInactive()) return kIOReturnNotReady;
     if (!task || task != current_task() || task == kernel_task)
         return reportOpen(type, kIOReturnNotPermitted, "task");
+#ifdef Q8B_BUILD_ADRENO
+    if (nativePlugin) {
+        const auto result = q8b_gpu_open(this, task, security, type, properties, out);
+        return reportOpen(type, result, "adreno");
+    }
+#endif
     if (type != kFrontend && type != kRenderer && type != kManager)
         return reportOpen(type, kIOReturnUnsupported, "type");
     if (type != kFrontend) {
@@ -422,9 +439,20 @@ void Q8BRenderUserClient::free() {
     IOUserClient::free();
 }
 
-extern "C" void q8b_metal_init() {
+extern "C" bool q8b_metal_init() {
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("q8b-metal", &enabled, sizeof enabled) || enabled != 1) return;
+    if (!PE_parse_boot_argn("q8b-metal", &enabled, sizeof enabled)) return false;
+#ifdef Q8B_BUILD_ADRENO
+    unsigned gpu = 0;
+    PE_parse_boot_argn("q8b-gpu", &gpu, sizeof gpu);
+    if (enabled == 2 && q8b_gpu_native()) {
+        nativePlugin = true;
+        model = "Qualcomm Adreno 690";
+    } else if (enabled == 1 && gpu == 3) {
+        model = "Qualcomm Adreno 690 (Turnip)";
+    }
+#endif
+    if (enabled != 1 && !nativePlugin) return false;
 
     const OSReturn result = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
     const OSSymbol *name = OSSymbol::withCString("IOAccelerator");
@@ -432,24 +460,27 @@ extern "C" void q8b_metal_init() {
     OSSafeReleaseNULL(name);
     if (!available) {
         IOLog("[Q8B] IOAccelerator unavailable, IOGraphicsFamily=%#x\n", result);
-        return;
+        return false;
     }
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!handle) return;
+    if (!handle) return false;
     q8b_metal_static_init();
     if (OSMetaClass::postModLoad(handle) != kOSReturnSuccess) {
-        IOLog("[Q8B] software Metal class registration failed\n");
-        return;
+        IOLog("[Q8B] Metal class registration failed\n");
+        return false;
     }
     IOService *root = IOService::getResourceService();
     Q8BSoftwareMetal *service = OSTypeAlloc(Q8BSoftwareMetal);
+    bool registered = false;
     if (!root || !service || !service->init() || !service->attach(root)) {
-        IOLog("[Q8B] software Metal provider unavailable\n");
+        IOLog("[Q8B] Metal provider unavailable\n");
     } else if (!service->start(root)) {
         service->detach(root);
-        IOLog("[Q8B] software Metal start failed\n");
+        IOLog("[Q8B] Metal start failed\n");
     } else {
-        IOLog("[Q8B] IOAccelerator registered XnuCpuMetal\n");
+        registered = true;
+        IOLog("[Q8B] IOAccelerator registered %s\n", nativePlugin ? "NativeAdrenoMetal" : "XnuCpuMetal");
     }
     OSSafeReleaseNULL(service);
+    return registered;
 }

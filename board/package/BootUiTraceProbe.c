@@ -1269,12 +1269,20 @@ void boot_user_stack_here(struct boot_user_stack *out) {
  }
 }
 
-// exit-trace=NAME[,NAME...] (default WindowServer,loginwindow): the user frames of a listed process's exit() call, on the kernel log, with
+// exit-trace=NAME[,NAME...] (default WindowServer,loginwindow, plus Dock on native Metal RAM trials): the user frames of a listed process's exit() call, on the kernel log, with
 // the shared cache slide (subtract it, then symbolize against the cache). macOS run37: WindowServer called exit(0) 19 s after it started
 // with nothing in its own log that said why. The kernel's exit() calls this (macos-droidvm-k27-parity.patch) before exit1.
 void native_exit_trace(int pid,const char *name,int status) {
  static char list[128];static int state;
- if(!state){state=PE_parse_boot_arg_str("exit-trace",list,sizeof(list))?2:1;if(state==1)strlcpy(list,"WindowServer,loginwindow",sizeof(list));}
+ if(!state){
+  if(!PE_parse_boot_arg_str("exit-trace",list,sizeof(list))){
+   unsigned ram=0,gpu=0;
+   bool desktop=PE_parse_boot_argn("q8b-ram",&ram,sizeof(ram)) && ram==1 &&
+                PE_parse_boot_argn("q8b-gpu",&gpu,sizeof(gpu)) && gpu==4;
+   strlcpy(list,desktop?"WindowServer,loginwindow,Dock":"WindowServer,loginwindow",sizeof(list));
+  }
+  state=1;
+ }
  if(!name||!*name)return;
  const size_t length=strlen(name);bool listed=false;
  for(const char *at=list;*at;){

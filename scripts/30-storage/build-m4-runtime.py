@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a verified arm64e CPU-only Metal bundle alongside the Q8B mount helper."""
+"""Stage one signed Metal implementation alongside the Q8B mount helper."""
 import argparse
 import hashlib
 import plistlib
@@ -16,7 +16,7 @@ TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from m4_activation import IMAGE_UUID  # noqa: E402
 from m4_standalone import (ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM,  # noqa: E402
-                           LOGINLOG_JOB, LOGINLOG_PROGRAM)
+                           LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM, NATIVE_PUBLISH)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
 BASE = TOP / "build/m3b/runtime"
@@ -24,6 +24,9 @@ OUT = TOP / "build/m4/runtime"
 TRANSPORT = TOP / "third_party/xnulinux/gpu"
 BOARD = TOP / "board/runtime"
 LAVAPIPE = TOP / "build/m4/mesa-q8b/src/gallium/targets/lavapipe/libvulkan_lvp.dylib"
+TURNIP = TOP / "build/m5/turnip/libvulkan_freedreno.dylib"
+NATIVE = TOP / "build/m5/nativemetal/NativeAdrenoMetal.bundle"
+GPU_OUTPUT = {3: TOP / "build/m5/turnip-runtime", 4: TOP / "build/m5/native-runtime"}
 CONTENTS = "/Library/GPUBundles/XnuCpuMetal.bundle/Contents"
 VERSION = "v2026.12.7"
 DIGEST = "01d3485de5753e6f8e5bf7eb90ad3a71b45fbe829a680bb51d59f985b99d3f39"
@@ -69,7 +72,7 @@ def sign(path, *flags):
     run("codesign", "--verify", "--strict", path)
 
 
-def render_service(work, contents, host):
+def render_service(work, contents, host, gpu=0):
     # Generate the regular Metal protocol methods from the same release as the runtime.
     upstream = TRANSPORT / "xnu-m2v-remote"
     header = TRANSPORT / "xnu-cpu-metal/src/xnu-m2v-bridge/include/xnu_m2v.h"
@@ -99,6 +102,8 @@ def render_service(work, contents, host):
         run(queue_test)
     else:
         cc += ["-target", "arm64e-apple-macos27.0"]
+    if gpu == 3:
+        cc += ["-DQ8B_TURNIP=1"]
     run(*cc, "-dynamiclib", src / "client.c", "-install_name", "@rpath/" + bridge.name, "-o", bridge)
     sign(bridge)
     worker = contents / "Helpers/q8b-renderd"
@@ -199,7 +204,9 @@ def diagnostic_service(work, label, program, source, flags, *, user=None):
 def write_runtime(work, out, hashes, graphics):
     if len(hashes) != len(set(hashes)):
         raise SystemExit("Duplicate runtime CDHash")
-    directories = ["GPUBundles", graphics, "Library/LaunchDaemons", work / "jobs"]
+    directories = ["GPUBundles", graphics]
+    if (work / "jobs").is_dir():
+        directories.extend(["Library/LaunchDaemons", work / "jobs"])
     if (work / "helpers").is_dir():
         directories.extend(["Library/PrivilegedHelperTools", work / "helpers"])
     out.mkdir(parents=True, exist_ok=True)
@@ -215,7 +222,23 @@ def write_runtime(work, out, hashes, graphics):
         path.replace(out / path.name)
 
 
-def package(work, host):
+def package(work, host, gpu=0):
+    if gpu == 4:
+        run("codesign", "--verify", "--strict", "--deep", NATIVE)
+        dest = work / "GPUBundles" / NATIVE.name
+        shutil.copytree(NATIVE, dest)
+        plugin = dest / "Contents/MacOS/NativeAdrenoMetal"
+        run("xcrun", "lipo", plugin, "-verify_arch", "arm64e")
+        run("codesign", "--verify", "--strict", "--deep", dest)
+        marker = work / NATIVE_PUBLISH.decode()
+        marker.write_bytes(b"1\n")
+        marker.chmod(0o644)
+        hashes = [cdhash(plugin)]
+        # Publish a resident runtime containing only the mount utility and
+        # signed native bundle. Trial observers are added to auth separately.
+        write_runtime(work, GPU_OUTPUT[gpu], hashes, dest.parent)
+        write_variants(work, dest.parent, hashes, gpu)
+        return
     with tarfile.open(source()) as release:
         if any(not (item.isdir() or item.isfile()) or item.name.split("/")[0] != "XnuCpuMetal.bundle"
                for item in release):
@@ -224,17 +247,20 @@ def package(work, host):
     bundle = work / "XnuCpuMetal.bundle"
     run("codesign", "--verify", "--strict", "--deep", bundle)
     dest = work / "GPUBundles" / bundle.name
-    # A native Q8B has no host Venus service. Keep the lavapipe driver only.
+    # The renderer calls the selected ICD directly. Ship exactly one.
     contents = dest / "Contents"
     hashes = []
     for f in sorted((bundle / "Contents").rglob("*")):
         if not f.is_file() or "_CodeSignature" in f.parts or "virtio" in f.name:
             continue
+        if gpu == 3 and f.name == "lvp_icd.aarch64.json":
+            continue
         target = dest / f.relative_to(bundle)
         target.parent.mkdir(parents=True, exist_ok=True)
         if f.parent.name in ("Frameworks", "MacOS"):
             if f.name == LAVAPIPE.name:
-                thin = LAVAPIPE
+                thin = TURNIP if gpu == 3 else LAVAPIPE
+                target = target.with_name(thin.name)
                 run("xcrun", "lipo", thin, "-verify_arch", "arm64e")
             else:
                 thin = work / f.name
@@ -245,7 +271,7 @@ def package(work, host):
                 hashes.append(cdhash(target))
         else:
             shutil.copyfile(f, target)
-    hashes.extend(render_service(work, contents, host))
+    hashes.extend(render_service(work, contents, host, gpu))
     sign(dest)
     run("codesign", "--verify", "--strict", "--deep", dest)
     hashes.append(cdhash(contents / "MacOS/XnuCpuMetal"))
@@ -254,24 +280,27 @@ def package(work, host):
     if host:
         host_test(work, dest)
         return
-    write_variants(work, dest.parent, hashes)
+    write_variants(work, dest.parent, hashes, gpu)
 
 
-def write_variants(work, graphics, hashes):
+def write_variants(work, graphics, hashes, gpu=0):
     jobs = work / "jobs"
     jobs.mkdir()
     job = dict(Label="org.unixnu.q8b.renderd", UserName="_windowserver", RunAtLoad=True,
                KeepAlive=True, ProcessType="Interactive", ThrottleInterval=5,
                ProgramArguments=[CONTENTS + "/Helpers/q8b-renderd"])
-    (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
-    write_runtime(work, OUT, hashes, graphics)
+    if gpu != 4:
+        (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
+    if not gpu:
+        write_runtime(work, OUT, hashes, graphics)
 
     login = work / "login"
     shutil.copytree(jobs, login / "jobs")
     account_flags = ["-framework", "CoreFoundation", "-framework", "OpenDirectory"]
     account = diagnostic_service(login, ACCOUNT_JOB, ACCOUNT_PROGRAM,
                                  "q8b_account_check.c", account_flags, user="nobody")
-    write_runtime(login, OUT / "login", [*hashes, account], graphics)
+    if not gpu:
+        write_runtime(login, OUT / "login", [*hashes, account], graphics)
 
     # Reuse the exact signed account helper and its unprivileged job. Each
     # addon receives a single directory per prefix, including the renderer.
@@ -279,6 +308,14 @@ def write_variants(work, graphics, hashes):
     shutil.copytree(login, auth)
     login_flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "OSLog", "-I", TOP / "board/package"]
     loginlog = diagnostic_service(auth, LOGINLOG_JOB, LOGINLOG_PROGRAM, "q8b_loginlog.m", login_flags)
+    if gpu:
+        metal_flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "CoreGraphics",
+                       "-framework", "Metal", "-framework", "MetalPerformanceShaders"]
+        if gpu == 4:
+            metal_flags.extend(["-DQ8B_NATIVE_SHADERS=1", "-DQ8B_EXPECT_A690=1"])
+        test = diagnostic_service(auth, METAL_TEST_JOB, METAL_TEST_PROGRAM, "q8b_metal_test.m", metal_flags)
+        write_runtime(auth, GPU_OUTPUT[gpu] / "auth", [*hashes, account, loginlog, test], graphics)
+        return
     write_runtime(auth, OUT / "auth", [*hashes, account, loginlog], graphics)
 
     activation = work / "activation"
@@ -293,8 +330,11 @@ def write_variants(work, graphics, hashes):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host-test", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--host-test", action="store_true")
+    mode.add_argument("--gpu", type=int, choices=(3, 4), default=0)
     args = parser.parse_args()
-    OUT.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=OUT) as directory:
-        package(Path(directory), args.host_test)
+    output = GPU_OUTPUT.get(args.gpu, OUT)
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        package(Path(directory), args.host_test, args.gpu)

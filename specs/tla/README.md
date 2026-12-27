@@ -1,6 +1,6 @@
 # TLA+ 完备性校验规约说明
 
-TLA+ 用于**设计期完备性校验**。TLC 穷举下列 11 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
+TLA+ 用于**设计期完备性校验**。TLC 穷举下列 13 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
@@ -15,6 +15,8 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 11 个有限模型的
 | [M4RamTrial.tla](./M4RamTrial.tla) · [TLC 配置](./M4RamTrial.cfg) | 双系统 10 GiB RAM 试验、独立预配置卷、UFS 续启与两轮登录 | `Exclusive`、`RuntimeIsolation`、`SigninSafety`、`SigninContinuity`、`FreshManifest`、`SeedBinding`、`Isolation`、`WriteEvidence`、`Acceptance`、`Resolves` |
 | [M4Console.tla](./M4Console.tla) · [TLC 配置](./M4Console.cfg) | 单次启动中的串口键盘、指针和画面预览请求 | `ConsoleGate`、`SequenceOrder`、`Resolved` |
 | [M4BenchCycle.tla](./M4BenchCycle.tla) · [TLC 配置](./M4BenchCycle.cfg) | 台架并行预检、串口关机、UEFI 自启与供电决策、同轮回收 | `Publication`、`Supply`、`Acceptance`、`Choices`、`Round47`、`Resolves`、`Success` |
+| [M4Snapshot.tla](./M4Snapshot.tla) · [TLC 配置](./M4Snapshot.cfg) | 独立 RAM 卷保存、提交与冷启动恢复 | `WindowSafety`、`SaveOnly`、`Isolation`、`NoFallback`、`Acceptance`、`WriteOrder`、`Resolves` |
+| [M5Adreno.tla](./M5Adreno.tla) · [TLC 配置](./M5Adreno.cfg) | GPU 上电、认证、按任务切换页表、完成回读和关机排空 | `Authentication`、`Isolation`、`Lifetime`、`HardwareProof`、`DrainBeforeSleep`、`PowerSequence`、`Recover` |
 
 ## Q8B 一次性 USB Fastboot
 
@@ -185,7 +187,7 @@ make Q8B_BACKEND=docker verify-tla
 
 ## M4 独立 RAM Data 的关机快照
 
-[M4Snapshot](./M4Snapshot.tla) 和 [TLC 配置](./M4Snapshot.cfg) 与开篇表中 11 个模型一起由[验证脚本](../../scripts/lib/verify_tla_conformance.py)执行。它检查两次独立启动之间的 RAM 卷复用。正式 UFS `signin` 继续按 [M4RamTrial](./M4RamTrial.tla) 的建账、持久化变更和续启条件验收。空卷首次设密另需[初装证据](../../docs/m4.md#apfs-错误的调用进程和原始容器)。
+[验证脚本](../../scripts/lib/verify_tla_conformance.py)调用 [M4Snapshot](./M4Snapshot.tla) 检查两次独立启动之间的 RAM 卷复用。正式 UFS `signin` 继续按 [M4RamTrial](./M4RamTrial.tla) 的建账、持久化变更和续启条件验收。空卷首次设密另需[初装证据](../../docs/m4.md#apfs-错误的调用进程和原始容器)。
 
 试验固定 `M4_SESSION=setup`、`M4_TRACE=auth`、12,256 MiB 和 `q8b-ram=1 data-persist=0 vm_compressor=2 q8b-login-trace=1 log-reserve=1024`。首轮 `M4_SNAPSHOT=save` 对应 `trial.json` 的 `snapshot="save"` 和唯一的 `q8s=1`，次轮 `restore` 对应 `snapshot="restore"` 和 `q8s=2`。默认省略该字段和选择器，模型在 `Off` 结束。缺一项、重复选择器、两者冲突或固定参数偏离时拒绝快照请求。
 
@@ -206,6 +208,12 @@ make Q8B_BACKEND=docker verify-tla
 冷启动清空 RAM。`NoFallback` 要求先匹配独立的首轮回执、来源标签和逻辑种子，再校验载荷长度、摘要和解码结果，全部通过才允许挂载。失败时终止恢复，确保原始种子和 SHNGDATA 均无法替代失败的快照。`Isolation` 与 `WriteOrder` 检查原卷和两份种子始终完整，恢复轮的快照头与内容全程只读，挂载后的第二次修改仅进入 RAM。
 
 `Acceptance` 要求两轮启动标识和标签分别不同，两轮显示通过，原始 Data 四次全区摘要一致。首轮在 RAM 卷创建并读回带本轮标签的 `.q8b-snapshot-v1`，次轮从恢复卷读回同一来源标签，缺失或陈旧的标记均无法通过。
+
+## M5 Adreno 690
+
+[M5Adreno](./M5Adreno.tla) 从时钟、故障中断、SMMU、HFI、GX、PAS 和两次 CP 回读推进到服务发布。自测和 WindowServer 共用一个命令环，当前提交必须在原地址空间内完成，之后才能切换页表。`HardwareProof` 要求两个客户端各有一次完成记录。
+
+关机先停止接纳新作业，允许在途作业完成，收到 GMU 休眠应答后再确认 GX 下电。初始化或排空中途失败时，硬件已引用的页表和缓冲保留到平台复位。`DrainBeforeSleep`、`PowerSequence` 和 `Lifetime` 检查这些时序，`Recover` 检查有限试验最终到达复位。模型覆盖单次冷启动，硬件读回及进程归属由[真机验收](../../scripts/lib/m5_gpu.py)核实。
 
 - `display` 使用原始空卷的 RAM 副本，取 `seed_identity`，省略 `lab`。通过时终态为 `DisplayPassed`。
 - `desktop` 使用 `lab=1` 的预置卷，取 `ram_seed_identity`。两轮均须有桌面证据，观察者按各自标签确认同一预置账户的原生手动密码登录和 Finder 交互，才到达 `DesktopPassed`。

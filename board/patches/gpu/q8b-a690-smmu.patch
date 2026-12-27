@@ -1,0 +1,153 @@
+--- a/ArmSmmu4KProgram.c
++++ b/ArmSmmu4KProgram.c
+@@ -92,6 +92,10 @@
+     size_t cb=(size_t)r->context_offset;uint32_t sctlr;
+     if(io->read32(io->cookie,cb,&sctlr))return ArmSmmu4KIoError;
+     if(sctlr&1){r->enabled=1;return ArmSmmu4KBusy;}
++    /* A pending translation fault is evidence of previous activity. Leave
++     * it to the owner instead of clearing it during cold takeover. */
++    if(io->read32(io->cookie,cb+0x58,&r->fault_status))return ArmSmmu4KIoError;
++    if(r->fault_status&FSR_FAULT)return ArmSmmu4KFault;
+     r->must_retain_tables=1;r->phase=2;
+     /* A disabled owned bank only. TCR2/TCR precede all TTBR accesses. */
+     if(write32(io,cb,0,r) || io->barrier(io->cookie) ||
+--- a/ArmSmmu4KStreams.c
++++ b/ArmSmmu4KStreams.c
+@@ -10,6 +10,15 @@
+ static uint32_t valid_s2cr(uint32_t id){return exids(id)?1u<<10:0;}
+ static int valid(uint32_t id,uint32_t smr,uint32_t s2cr)
+ {return exids(id)?!!(s2cr&(1u<<10)):!!(smr&(UINT32_C(1)<<31));}
++static uint32_t stream_match(uint32_t id0,const ArmSmmu4KStream *route)
++{
++    return valid_smr(id0) | ((uint32_t)route->mask << 16) | route->sid;
++}
++static int overlaps(const ArmSmmu4KStream *route,uint32_t sid,uint32_t mask,uint32_t sidmask)
++{
++    /* Only bits compared by both SMRs can disambiguate their streams. */
++    return ((route->sid ^ sid) & sidmask & ~(route->mask | mask)) == 0;
++}
+ static ArmSmmu4KStatus global(const ArmSmmu4KIo *io,ArmSmmu4KStreamResult *r)
+ {
+     if(!io || !io->read32 || !io->write32 || !io->barrier || io->register_bytes<0xc04)return ArmSmmu4KArgument;
+@@ -27,8 +36,11 @@
+ {
+     unsigned slots=r->id0&255;uint32_t sidmask=exids(r->id0)?0xffffu:(1u<<((r->id0>>9)&15))-1;
+     for(unsigned i=0;i<n;++i) {
+-        if(s[i].slot>=slots || (s[i].sid&~sidmask))return ArmSmmu4KArgument;
+-        for(unsigned j=0;j<i;++j)if(s[i].slot==s[j].slot || s[i].sid==s[j].sid)return ArmSmmu4KOverlap;
++        if(s[i].slot>=slots || ((s[i].sid|s[i].mask)&~sidmask) || (s[i].sid&s[i].mask))
++            return ArmSmmu4KArgument;
++        for(unsigned j=0;j<i;++j)
++            if(s[i].slot==s[j].slot || overlaps(&s[i],s[j].sid,s[j].mask,sidmask))
++                return ArmSmmu4KOverlap;
+     }
+     r->streams_verified=0;
+     for(unsigned slot=0;slot<slots;++slot) {
+@@ -38,15 +50,20 @@
+         for(unsigned i=0;i<n;++i)if(s[i].slot==slot){own=i;break;}
+         if(own<n) {
+             unsigned live=valid(r->id0,smr,s2cr);
++            const uint32_t match=stream_match(r->id0,&s[own]);
+             if(attached) {
+-                if(smr!=(valid_smr(r->id0)|s[own].sid) || s2cr!=(bank|valid_s2cr(r->id0)))return ArmSmmu4KStateMismatch;
+-            } else if((s2cr&~valid_s2cr(r->id0))!=FAULT ||
+-                (live && smr!=(valid_smr(r->id0)|s[own].sid)))return ArmSmmu4KBusy;
++                if(smr!=match || s2cr!=(bank|valid_s2cr(r->id0)))return ArmSmmu4KStateMismatch;
++            } else if(live) {
++                if(smr!=match || s2cr!=(FAULT|valid_s2cr(r->id0)))return ArmSmmu4KBusy;
++            } else if((s2cr&(3u<<16))!=FAULT) {
++                /* Unused Qualcomm slots can reset to 0x007220ff (TYPE=FAULT). */
++                return ArmSmmu4KBusy;
++            }
+             ++r->streams_verified;
+         } else if(valid(r->id0,smr,s2cr)) {
+             if(!(s2cr&(3u<<16)) && (s2cr&255)==bank)return ArmSmmu4KBusy;
+             uint32_t mask=(smr>>16)&(exids(r->id0)?0xffffu:0x7fffu),id=smr&0xffff;
+-            for(unsigned i=0;i<n;++i)if(!((s[i].sid^id)&~mask&sidmask))return ArmSmmu4KOverlap;
++            for(unsigned i=0;i<n;++i)if(overlaps(&s[i],id,mask,sidmask))return ArmSmmu4KOverlap;
+         }
+     }
+     return ArmSmmu4KSuccess;
+@@ -70,7 +87,7 @@
+          * handles an indeterminate/failed SMR publication without activating
+          * an old or corrupted SID from an initially invalid slot. */
+         size_t smr=0x800+4*state->streams[i].slot;
+-        uint32_t match=valid_smr(state->id0)|state->streams[i].sid;
++        uint32_t match=stream_match(state->id0,&state->streams[i]);
+         if(wr(io,at,FAULT,r) || io->barrier(io->cookie) || rd(io,at,&value,r) || value!=FAULT ||
+             wr(io,smr,match,r) || io->barrier(io->cookie) || rd(io,smr,&value,r) || value!=match ||
+             wr(io,at,FAULT|valid_s2cr(state->id0),r) || io->barrier(io->cookie) ||
+@@ -108,7 +125,7 @@
+     for(unsigned i=0;i<s->count;++i) {
+         uint32_t smr,s2cr;
+         if(rd(io,0x800+4*s->streams[i].slot,&smr,r) || rd(io,0xc00+4*s->streams[i].slot,&s2cr,r))return ArmSmmu4KIoError;
+-        if(smr!=(valid_smr(r->id0)|s->streams[i].sid) || s2cr!=(s->bank|valid_s2cr(r->id0)))return ArmSmmu4KStateMismatch;
++        if(smr!=stream_match(r->id0,&s->streams[i]) || s2cr!=(s->bank|valid_s2cr(r->id0)))return ArmSmmu4KStateMismatch;
+         ++r->streams_verified;
+     }
+     return io->barrier(io->cookie)?ArmSmmu4KIoError:ArmSmmu4KSuccess;
+@@ -128,13 +145,21 @@
+     unsigned touched=0;r->phase=2;
+     for(unsigned i=0;i<n;++i) {
+         uint32_t value;size_t smr=0x800+4*s[i].slot,s2cr=0xc00+4*s[i].slot;
++        const uint32_t match=stream_match(r->id0,&s[i]);
+         touched=i+1;
++        /* Verify implemented MASK bits with translation still faulting. In
++         * EXIDS mode the normal sequence below verifies SMR before EXIDVALID. */
++        if(s[i].mask && !exids(r->id0)) {
++            const uint32_t inactive=match & ~valid_smr(r->id0);
++            if(wr(io,smr,inactive,r) || io->barrier(io->cookie) || rd(io,smr,&value,r)) {status=ArmSmmu4KIoError;goto failed;}
++            if(value!=inactive){status=ArmSmmu4KStateMismatch;goto failed;}
++        }
+         /* In EXIDS mode make this leased slot invalid until its new SID is
+          * installed. All masters are quiesced, and unmatched SIDs fault. */
+         if(wr(io,s2cr,bank,r) || io->barrier(io->cookie) || rd(io,s2cr,&value,r)) {status=ArmSmmu4KIoError;goto failed;}
+         if(value!=bank){status=ArmSmmu4KStateMismatch;goto failed;}
+-        if(wr(io,smr,valid_smr(r->id0)|s[i].sid,r) || io->barrier(io->cookie) || rd(io,smr,&value,r)) {status=ArmSmmu4KIoError;goto failed;}
+-        if(value!=(valid_smr(r->id0)|s[i].sid)){status=ArmSmmu4KStateMismatch;goto failed;}
++        if(wr(io,smr,match,r) || io->barrier(io->cookie) || rd(io,smr,&value,r)) {status=ArmSmmu4KIoError;goto failed;}
++        if(value!=match){status=ArmSmmu4KStateMismatch;goto failed;}
+         if(exids(r->id0) && (wr(io,s2cr,bank|valid_s2cr(r->id0),r) || io->barrier(io->cookie))) {status=ArmSmmu4KIoError;goto failed;}
+     }
+     r->phase=3;status=observe(io,state,c,r);if(status)goto failed;
+--- a/ArmSmmu4KStreams.h
++++ b/ArmSmmu4KStreams.h
+@@ -5,7 +5,8 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+-typedef struct {unsigned slot;uint16_t sid;} ArmSmmu4KStream;
++/* A set bit in mask ignores that SID bit. Zero retains exact matching. */
++typedef struct {unsigned slot;uint16_t sid,mask;} ArmSmmu4KStream;
+ typedef struct {
+     unsigned attempted,attached,poisoned,count,bank;
+     uint32_t id0,scr0;
+@@ -21,21 +22,22 @@
+  * Intended before programming a disabled context under the same global lease. */
+ ArmSmmu4KStatus ArmSmmu4KCheckFaultedStreams(const ArmSmmu4KIo *,const ArmSmmu4KStream *,
+     unsigned count,unsigned bank,ArmSmmu4KStreamResult *);
+-/* Native SMMUv2 exact stream matching (SMS), both legacy and EXIDS layouts.
++/* Native SMMUv2 stream matching (SMS), both legacy and EXIDS layouts.
+  * Caller owns the listed slots, bank/ASID, mappings and a global configuration
+  * lock. All client masters MUST remain quiesced until successful attachment.
+  * Requires live powered MMIO and installed context/global fault handlers,
+  * active native4K context/tables with verified physical ownership/coherence,
+  * and global fault-on-unmatched (no bypass). Global setup/quirks and context
+  * creation belong to the platform; no global reset or mask probing occurs.
+- * All target S2CRs must already fault; valid target SMRs must be exact matches.
+- * Every other active SMR is checked for overlapping requested SIDs. No masked
+- * attachment, bypass, privilege override, implicit slot selection or context
++ * All target S2CRs must already fault. Only invalid slots may have residual
++ * attributes. Valid fault routes must already match the requested SID and mask.
++ * All route pairs and every other live SMR are checked for overlap. No
++ * bypass, privilege override, implicit slot selection or context
+  * reassignment is supported. Reads actual ID0 and enabled context registers.
+  * Inputs/state/result must be disjoint; state is zero-initialized and remains
+  * exclusively owned. Configuration/tables remain immutable while attached.
+- * Writes S2CR before publishing SMR; EXIDS keeps EXIDVALID clear until the
+- * exact SMR has been read back. Success rereads actual context/stream state.
++ * Masked SMRs are verified before enabling translation. EXIDS keeps
++ * EXIDVALID clear until readback. Success rereads context and stream state.
+  * Any failure after a mutation attempt faults only the leased touched slots,
+  * poisons state and forbids replay. Resources are retained on EVERY outcome.
+  * Successful software I/O fixtures are not proof of active hardware tables. */

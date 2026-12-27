@@ -82,6 +82,13 @@ mkdir -p "$BUILD_DIR/m4"
 "$BUILD_DIR/m4/test-snapshot-window"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_usb_dma.cpp" -o "$BUILD_DIR/m4/test-usb-dma"
 "$BUILD_DIR/m4/test-usb-dma"
+mkdir -p "$BUILD_DIR/m5"
+"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_adreno_board.cpp" -o "$BUILD_DIR/m5/test-board"
+"$BUILD_DIR/m5/test-board" --strict
+if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ]; then
+  "$python" -B "$BOARD_DIR/scripts/test_q8b_adreno_smmu.py"
+  "$python" -B "$BOARD_DIR/scripts/test_q8b_adreno_client.py"
+fi
 "$python" -B "$BOARD_DIR/scripts/test_q8b_network_trace.py"
 "$python" -B "$REPO_ROOT/firmware/loader/test_qfb_delta.py"
 "$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m4_*.py'

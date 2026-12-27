@@ -17,6 +17,9 @@
 #define Q8B_RENDERD Q8B_RENDER_CONTENTS "/Helpers/q8b-renderd"
 
 static Xm2vDevice *open_renderer(void) {
+#if Q8B_TURNIP
+    void *driver = dlopen(Q8B_FRAMEWORKS "libvulkan_freedreno.dylib", RTLD_NOW | RTLD_LOCAL);
+#else
     // Mirror Mesa's os_jit_allowed probe to distinguish a refused JIT
     // allocation from a real Vulkan device or host allocation failure.
     size_t page = (size_t)getpagesize();
@@ -29,6 +32,7 @@ static Xm2vDevice *open_renderer(void) {
         os_log(OS_LOG_DEFAULT, "Q8B renderer: Mesa JIT mapping available");
     }
     void *driver = dlopen(Q8B_FRAMEWORKS "libvulkan_lvp.dylib", RTLD_NOW | RTLD_LOCAL);
+#endif
     if (!driver) {
         os_log_error(OS_LOG_DEFAULT, "Q8B renderer: driver failed %{public}s", dlerror());
         return NULL;
