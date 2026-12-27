@@ -46,7 +46,7 @@ def read_dbr(path):
         return source.read()
 
 
-def inspect_seed(data, original=None, *, retain_sibling=False):
+def inspect_seed(data, original=None, *, retain_sibling=False, group_trial=False):
     size, extents = packed_ramdisk.regions(data)
     if size != 10 * 1024**3 or not extents or extents[0][0] != 0 or extents[0][1][32:36] != b"NXSB":
         raise ValueError("Require a 10 GiB Q8B APFS container")
@@ -55,7 +55,10 @@ def inspect_seed(data, original=None, *, retain_sibling=False):
         volume = seed_uuid(UNIXNU, SimpleNamespace(read_bytes=lambda: data))
     else:
         from m4_seed_layout import validate_container_seed
-        volume = validate_container_seed(original, data, allow_sibling=retain_sibling)
+        if group_trial:
+            volume = validate_container_seed(original, data, allow_group=True)
+        else:
+            volume = validate_container_seed(original, data, allow_sibling=retain_sibling)
     identity = packed_ramdisk.seed_identity(size, extents)
     return Layout(size, container, volume), extents, identity, hashlib.sha256(data).hexdigest()
 
@@ -114,14 +117,27 @@ def checked_volumes(raw, store, reference, expected, roles, *, sibling=None, wri
     if sibling:
         peer, = [item for item in volumes if item["Name"] == sibling]
         extra = peer["DeviceIdentifier"]
+        grouped = sibling == "Q8BSystem"
+        locked = not grouped
         if (not re.fullmatch(reference + r"s[1-9][0-9]*", extra) or extra == device or
-                peer["Roles"] or peer.get("MountPoint") or peer.get("Encryption") is not True or
-                peer.get("Locked") is not True or peer["APFSVolumeUUID"].upper() == expected.volume):
+                peer["Roles"] != (["System"] if grouped else []) or peer.get("MountPoint") or
+                peer.get("Encryption") is not locked or peer.get("Locked") is not locked or
+                peer.get("CryptoMigrationOn") or peer["APFSVolumeUUID"].upper() == expected.volume):
             raise ValueError("Unexpected temporary APFS volume")
         info = query("diskutil", "info", "-plist", extra)
         if (info["DeviceIdentifier"] != extra or info["ParentWholeDisk"] != reference or
                 not unmounted(info)):
             raise ValueError("Temporary APFS volume no longer belongs to the image")
+        if grouped:
+            if info["VolumeUUID"].upper() != peer["APFSVolumeUUID"].upper():
+                raise ValueError("System device and volume UUID disagree")
+            current, = query("diskutil", "apfs", "listVolumeGroups", "-plist", reference)["Containers"]
+            group, = current["VolumeGroups"]
+            members = sorted((m["Role"], m["DeviceIdentifier"], m["DiskUUID"].upper()) for m in group["Volumes"])
+            if (current["ContainerReference"] != reference or current["APFSContainerUUID"].upper() != expected.container
+                    or group["APFSVolumeGroupUUID"].upper() != expected.volume or
+                    members != [("Data", device, expected.volume), ("System", extra, peer["APFSVolumeUUID"].upper())]):
+                raise ValueError("Unexpected APFS volume group membership")
         extra = (extra, str(uuid.UUID(peer["APFSVolumeUUID"])))
     check_image(raw, store, for_write=writable)
     return device, extra
@@ -174,9 +190,11 @@ def write_image(path, layout, extents):
             stream.write(data)
 
 
-def build(output, *, container_trial=False, retain_sibling=False):
+def build(output, *, container_trial=False, retain_sibling=False, group_trial=False):
     if os.path.lexists(output):
         raise FileExistsError("Output path already exists")
+    if group_trial and (container_trial or retain_sibling):
+        raise ValueError("Select one APFS layout experiment")
     source = read_dbr(ROOT / "dl/q8b-m3b/data.dbr")
     expected, extents, original, digest = inspect_seed(source)
     container_trial = container_trial or retain_sibling
@@ -194,27 +212,37 @@ def build(output, *, container_trial=False, retain_sibling=False):
                                                                    retain_sibling)
             else:
                 subprocess.check_output(["diskutil", "apfs", "changeVolumeRole", device, "D"])
+                if group_trial:
+                    current, _ = checked_volumes(raw, store, reference, expected, roles)
+                    if current != device:
+                        raise ValueError("Data device changed before group creation")
+                    sibling_name = "Q8BSystem"
+                    subprocess.check_output(["diskutil", "apfs", "addVolume", reference, "APFS", sibling_name,
+                                             "-role", "S", "-groupWith", device, "-nomount"], timeout=60)
             current, peer = checked_volumes(raw, store, reference, expected, roles, sibling=sibling_name)
-            if current != device or (peer and peer[1] != sibling_uuid):
+            if current != device or (retain_sibling and peer[1] != sibling_uuid):
                 raise ValueError("APFS Data device changed")
+            if group_trial:
+                sibling_uuid = peer[1]
         candidate = Path(scratch) / "data.dbr"
         packed_ramdisk.pack(raw, candidate)
-        actual, packed, identity, encoded = inspect_seed(read_dbr(candidate), source if container_trial else None,
-                                                        retain_sibling=retain_sibling)
+        verify_layout = container_trial or group_trial
+        actual, packed, identity, encoded = inspect_seed(read_dbr(candidate), source if verify_layout else None,
+                                                        retain_sibling=retain_sibling, group_trial=group_trial)
         if actual != expected or identity == original or encoded == digest:
             raise ValueError("Require matching APFS UUIDs and a distinct seed")
-        if container_trial:
+        if verify_layout:
             # Check the actual packed payload after a read-only round trip.
-            if not struct.unpack_from("<Q", packed[0][1], 1264)[0] & 4:  # nx_flags, NX_CRYPTO_SW
+            if container_trial and not struct.unpack_from("<Q", packed[0][1], 1264)[0] & 4:  # NX_CRYPTO_SW
                 raise ValueError("APFS container initialization was not retained")
             restored = Path(scratch) / "restored.raw"
             write_image(restored, expected, packed)
             with attach(restored, expected, writable=False) as (store, reference):
                 data, peer = checked_volumes(restored, store, reference, expected, roles,
                                              sibling=sibling_name, writable=False)
+                if sibling_name and (not peer or peer[1] != sibling_uuid):
+                    raise ValueError("Restored APFS sibling changed")
                 if retain_sibling:
-                    if not peer or peer[1] != sibling_uuid:
-                        raise ValueError("Restored APFS sibling changed")
                     # Check Data fully, then all container metadata including
                     # the locked volume without requesting its passphrase.
                     subprocess.check_output(["/sbin/fsck_apfs", "-n", "/dev/r" + data], timeout=120)
@@ -229,6 +257,8 @@ def build(output, *, container_trial=False, retain_sibling=False):
                   store_seed_sha256=digest, ram_seed_sha256=encoded)
     if retain_sibling:
         report["locked_sibling_uuid"] = sibling_uuid
+    if group_trial:
+        report.update(system_uuid=sibling_uuid, group_uuid=expected.volume)
     return report
 
 
@@ -240,9 +270,11 @@ if __name__ == "__main__":
                        help="Exercise APFS container initialization while retaining the original unassigned role")
     trial.add_argument("--retain-sibling", action="store_true",
                        help="Keep the empty locked sibling in the RAM-only first-install image")
+    trial.add_argument("--pair-system", action="store_true",
+                       help="Pair Data with an empty System volume in the RAM-only first-install image")
     args = parser.parse_args()
     try:
         print(json.dumps(build(args.output, container_trial=args.initialize_container,
-                               retain_sibling=args.retain_sibling), indent=2))
+                               retain_sibling=args.retain_sibling, group_trial=args.pair_system), indent=2))
     except (Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

@@ -100,6 +100,77 @@ class TimelineTests(unittest.TestCase):
             with self.subTest(truncated=truncated), self.assertRaisesRegex(ValueError, "APFS"):
                 timeline.summarize_window(TRIAL, window(messages=messages + truncated))
 
+    def test_apfs_origin_uses_its_own_time_and_late_scope(self):
+        messages = (b"[ 13.01]: unrelated" + GET + b"\n" + CREATE + b"\n"
+                    b"[Q8B] apfs-event id=1 step=get error=6 pid=54 at_us=13011123\n"
+                    b"[Q8B] apfs-event id=2 step=create error=6 pid=73 at_us=14222345\n"
+                    b"[Q8B] apfs-scope id=2 via=volume bsd=disk2s1\n")
+        row = timeline.volume_errors(messages, 16)
+        self.assertIsNone(row["apfs_get_err6_s"])
+        self.assertEqual(row["apfs_events"], [
+            dict(id=1, stage="get", errno=6, pid=54, at_s=13.011123, scope=None, bsd=None),
+            dict(id=2, stage="create", errno=6, pid=73, at_s=14.222345, scope="volume", bsd="disk2s1"),
+        ])
+        for old, new in ((b"id=1", b"id=2"), (b"step=create", b"step=get"), (b"13011123", b"15000000"),
+                         (b"14222345", b"16000001"), (b"error=6", b"error=256"),
+                         (b"scope id=2", b"scope id=3"), (b"disk2s1", b"disk2s1/name"), (GET, b"")):
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, "APFS"):
+                timeline.volume_errors(messages.replace(old, new), 16)
+        with self.assertRaisesRegex(ValueError, "APFS"):
+            timeline.volume_errors(messages + b"[Q8B] apfs-scope id=2 via=container bsd=-\n", 16)
+
+    def test_container_identity_is_local_to_one_boot(self):
+        mapping = b"[Q8B] apfs-containers data=57 system=58\n"
+        messages = (GET + b"\n[Q8B] apfs-event id=1 step=get error=6 pid=74 at_us=13011123\n"
+                    b"[Q8B] apfs-scope id=1 via=container bsd=- registry=57\n")
+        for entry, name in ((57, "Data"), (58, "System"), (59, None)):
+            row = timeline.volume_errors(mapping + messages.replace(b"=57", f"={entry}".encode()), 14)
+            self.assertEqual(row["apfs_events"][0]["container"], name)
+            self.assertIsNone(row["apfs_events"][0]["bsd"])
+        row = timeline.volume_errors(messages + b"[Q8B] apfs-dropped count=3\n", 14)
+        self.assertIsNone(row["apfs_events"][0]["container"])
+        self.assertEqual(row["apfs_dropped"], 3)
+        for invalid in (mapping * 2, mapping.replace(b"58", b"57"), mapping[:-1],
+                        b"[Q8B] apfs-dropped count=3\n[Q8B] apfs-dropped count=2\n"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "APFS"):
+                timeline.volume_errors(invalid + messages, 14)
+
+    def test_storage_service_snapshot_is_a_bounded_observation(self):
+        sample = (b"[Q8B] storage-services at_us=13800000 events=1 "
+                  b"container=1 volume=1 bsd=1 acm=1 aks=1 fde=-1 sep=0\n")
+        original = GET + b"\n"
+        event = b"[Q8B] apfs-event id=1 step=get error=6 pid=73 at_us=13700000\n"
+        row = timeline.volume_errors(original + sample + event, 14)
+        self.assertEqual(row["storage_services"], [
+            dict(at_s=13.8, events=1, container=1, volume=1, bsd=1, acm=1, aks=1, fde=-1, sep=0)])
+        self.assertNotIn("apfs_containers", row)
+        for invalid in (sample * 2, sample[:-1], sample.replace(b"sep=0", b"sep=2"),
+                        sample.replace(b"events=1", b"events=2"), sample.replace(b"138", b"136"),
+                        sample.replace(b"138", b"148")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "存储服务"):
+                timeline.volume_errors(original + invalid + event, 14)
+        scope = b"[Q8B] apfs-scope id=1 via=container bsd=- registry=57\n"
+        for invalid in (sample + original + event, event + original, original + scope + event):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                timeline.volume_errors(invalid, 14)
+        self.assertTrue(row["apfs_events"][0]["nearby_sample"])
+        late = timeline.volume_errors(original + sample.replace(b"138", b"208") + event, 21)
+        self.assertFalse(late["apfs_events"][0]["nearby_sample"])
+
+    def test_internal_error_and_dispatch_result_are_independent(self):
+        message = (CREATE + b"\n[Q8B] apfs-event id=1 step=create error=6 pid=73 at_us=13700000\n"
+                   b"[Q8B] apfs-scope id=1 via=container bsd=- registry=57 returned_us=13700045 ok=1\n")
+        for status in (0, 1):
+            row = timeline.volume_errors(message.replace(b"ok=1", f"ok={status}".encode()), 14)
+            event, = row["apfs_events"]
+            self.assertEqual(event["returned_s"], 13.700045)
+            self.assertIs(event["call_succeeded"], bool(status))
+            self.assertTrue(timeline.has_volume_error(row))
+        for invalid in (message.replace(b"13700045", b"13699999"), message.replace(b"13700045", b"14700045"),
+                        message.replace(b"ok=1", b"ok=2"), message.replace(b" ok=1", b"")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "APFS"):
+                timeline.volume_errors(invalid, 14)
+
     def test_success_events_do_not_hide_a_separate_write_failure(self):
         messages = MESSAGES.replace(b"kind=7 code=9", b"kind=8 code=0")
         messages = messages.replace(b"kind=25 code=6", b"kind=3 code=0").replace(b"kind=23 code=5103", b"kind=20 code=0")
@@ -292,11 +363,11 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(timeline.summarize_window(TRIAL, window(messages=messages))["account_exit_s"], 21.125)
 
     def test_account_exit_can_follow_a_joined_kernel_record(self):
-        for prefix, expected in ((b"[ 16.75]: ", 16.75), (b"", None)):
+        for prefix in (b"[ 16.75]: ", b""):
             messages = MESSAGES.replace(b"[ 16.75]: ", prefix + b"service: 7 state: finished")
             result = timeline.summarize_window(TRIAL, window(messages=messages))
             self.assertEqual(result["account_exit_code"], 18)
-            self.assertEqual(result["account_exit_s"], expected)
+            self.assertIsNone(result["account_exit_s"])
 
     def test_reject_ambiguous_or_truncated_events(self):
         for old, new in ((ACCOUNT, b""), (ACCOUNT, ACCOUNT * 2), (b"exit: pid 42", b"exit: pid 41"),
@@ -308,6 +379,60 @@ class TimelineTests(unittest.TestCase):
 
 
 class LocalCaptureTests(unittest.TestCase):
+    def test_first_password_returns_failure_after_the_internal_diagnostic(self):
+        tag = "m3b-2a96d49e"
+        if not (timeline.CAPTURES / tag / "logwin.bin").is_file():
+            self.skipTest("需要第 66 轮采集")
+        report = timeline.summarize(tag)
+        error, = report["apfs_events"]
+        self.assertEqual((error["container"], error["stage"], error["pid"]), ("Data", "create", 73))
+        self.assertIs(error["call_succeeded"], False)
+        self.assertIs(error["nearby_sample"], True)
+        self.assertEqual(round((error["returned_s"] - error["at_s"]) * 1_000_000), 47)
+        self.assertEqual((report["account_exit_code"], report["od5103_s"], report["pam9_s"]), (0, 389, 400))
+        self.assertIsNone(report["four_processes_s"])
+
+    def test_service_registration_on_both_sides_of_the_first_password_error(self):
+        tag = "m3b-697dc50e"
+        if not (timeline.CAPTURES / tag / "logwin.bin").is_file():
+            self.skipTest("需要第 63 轮采集")
+        report = timeline.summarize(tag)
+        failure, = report["apfs_events"]
+        self.assertEqual((failure["container"], failure["stage"], failure["pid"]), ("Data", "create", 73))
+        self.assertEqual((report["od5103_s"], report["pam9_s"]), (393, 398))
+        self.assertEqual(len(report["storage_services"]), 10)
+        self.assertEqual([row["events"] for row in report["storage_services"]], [0] * 7 + [1] * 3)
+        for row in report["storage_services"]:
+            self.assertEqual(row["sep"], 0)
+            self.assertEqual(row["events"], int(row["at_s"] >= failure["at_s"]))
+            self.assertTrue(all(row[key] == 1 for key in ("container", "volume", "bsd", "acm", "aks", "fde")))
+
+    def test_first_password_and_early_reads_bind_to_their_own_data_containers(self):
+        tags = ("m3b-b36ff708", "m3b-4b9a300f", "m3b-fea5fe64")
+        if not all((timeline.CAPTURES / tag / "logwin.bin").is_file() for tag in tags):
+            self.skipTest("需要第 60–62 轮采集")
+        previous, account, sibling = map(timeline.summarize, tags)
+        self.assertNotIn("apfs_containers", previous)
+        self.assertTrue(all("container" not in e for e in previous["apfs_events"]))
+        self.assertEqual([e["pid"] for e in previous["apfs_events"]], [73] + [336] * 4)
+        self.assertEqual([e["pid"] for e in sibling["apfs_events"]], [73] + [336] * 4)
+        self.assertEqual(sibling["apfs_get_err6_count"], 5)
+        self.assertIsNone(sibling["apfs_get_err6_s"])
+        self.assertEqual(sibling["apfs_events"][0]["at_s"], 22.527826)
+        self.assertNotEqual(account["apfs_containers"]["data"], sibling["apfs_containers"]["data"])
+        for report in (account, sibling):
+            for event in report["apfs_events"]:
+                self.assertEqual(event["registry"], report["apfs_containers"]["data"])
+                self.assertEqual(event["container"], "Data")
+                self.assertIsNone(event["bsd"])
+        creation, = account["apfs_events"]
+        self.assertEqual((creation["stage"], creation["errno"], creation["pid"]), ("create", 6, 73))
+        self.assertEqual(account["apfs_get_err6_count"], 0)
+        self.assertEqual(creation["at_s"], 394.532433)
+        self.assertEqual(account["od_unlock_write_error_s"], account["od5103_s"])
+        self.assertEqual((account["account_exit_code"], account["od5103_s"], account["pam9_s"]), (0, 394, 400))
+        self.assertIsNone(account["session_authenticated_s"])
+
     def test_read_error_control_uses_the_same_loader_kernel_and_runtime(self):
         tags = ("m3b-7d744fd6", "m3b-749ebc70")
         manifests = [timeline.CAPTURES / tag / "trial.json" for tag in tags]
@@ -326,7 +451,7 @@ class LocalCaptureTests(unittest.TestCase):
 
     def test_short_volume_trials_separate_disk_opens_from_all_devices(self):
         cases = (("m3b-9e783539", 5, 22.086246), ("m3b-0aa54b19", 0, None),
-                 ("m3b-7d744fd6", 5, 21.516252))
+                 ("m3b-7d744fd6", 5, None))  # The timestamp belongs to a joined Sandbox diagnostic.
         for tag, count, first in cases:
             directory = timeline.CAPTURES / tag
             if not directory.exists():
@@ -349,7 +474,7 @@ class LocalCaptureTests(unittest.TestCase):
             "m3b-efc4bda1": dict(
                 duration_s=840, last_sample_s=853.757771, four_processes_s=187.260158, gop_frame=1467,
                 gop_export_s=825.73859, apfs_create_err6_count=0, loginlog_up_s=798,
-                account_exit_code=17, account_exit_s=60.607365),
+                account_exit_code=17),
             "m3b-8c5a14e3": dict(
                 duration_s=1440, last_sample_s=1453.749775, chooser_s=47.163747, setup_s=169.241938,
                 setup_stable_s=173.244446, gop_frame=7157, gop_export_s=1425.731858,
@@ -363,7 +488,7 @@ class LocalCaptureTests(unittest.TestCase):
             "m3b-eb49e8af": dict(
                 duration_s=480, last_sample_s=493.491459, gop_frame=464, gop_export_s=465.469387,
                 apfs_create_err6_count=0, loginlog_up_s=433, pam9_s=108, pam9_last_s=108,
-                account_exit_code=18, account_exit_s=60.712973),
+                account_exit_code=18),
             "m3b-c953ff68": dict(
                 duration_s=1440, last_sample_s=1453.784451, chooser_s=49.224077, gop_frame=18861,
                 gop_export_s=1425.768193, apfs_create_err6_count=0, loginlog_up_s=1393,
@@ -373,7 +498,7 @@ class LocalCaptureTests(unittest.TestCase):
                 setup_stable_s=165.259805, gop_frame=6929, gop_export_s=1185.673499,
                 apfs_create_err6_count=1, apfs_create_err6_s=602.946213, loginlog_up_s=1156,
                 od_unlock_write_error_s=602, od5103_s=602, pam9_s=608, pam9_last_s=608,
-                account_exit_code=0, account_exit_s=614.227027),
+                account_exit_code=0),
             "m3b-2a5166aa": dict(
                 duration_s=240, last_sample_s=253.463569, chooser_s=47.163162, apfs_create_err6_count=0),
             "m3b-a8e438df": dict(

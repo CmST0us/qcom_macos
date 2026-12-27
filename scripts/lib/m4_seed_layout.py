@@ -1,4 +1,4 @@
-"""Check the active Data superblock and optional locked sibling in a Q8B RAM seed."""
+"""Check Data and its optional locked or empty System sibling in a Q8B RAM seed."""
 from bisect import bisect_right
 from pathlib import Path
 import re
@@ -124,7 +124,18 @@ def _volumes(read, omap_addr, xid, slots):
     return volumes
 
 
-def _layout(blob, *, allow_sibling=False):
+def _check_group(nx, active, peer):
+    # An empty paired System has zero files, directories, links, other
+    # objects and snapshots. Container-only commits may advance nx_xid.
+    if any(nx[1296:1312]) or unpack_from("<Q", nx, 1264)[0] or any(peer[184:224]):
+        raise ValueError("Unexpected allocation or nonempty System volume")
+    for page, role in ((active, 64), (peer, 1)):
+        if (unpack_from("<H", page, 964)[0] != role or unpack_from("<Q", page, 264)[0] != 1
+                or unpack_from("<Q", page, 40)[0] != 0x12 or page[1008:1024] != active[240:256]):
+            raise ValueError("Invalid Q8B Data/System group, features or member roles")
+
+
+def _layout(blob, *, allow_sibling=False, allow_group=False):
     if not isinstance(blob, bytes):
         raise ValueError("Require DBRDISK1 bytes")
     size, extents = packed_ramdisk.regions(blob)
@@ -150,7 +161,7 @@ def _layout(blob, *, allow_sibling=False):
             not any(nx[72:88]) or next_xid != xid + 1 or unpack_from("<II", nx, 176) != (0, 20)):
         raise ValueError("Invalid Q8B APFS container superblock")
     slots = [(i, oid) for i, oid in enumerate(unpack_from("<100Q", nx, 184)) if oid]
-    if len(slots) != 1 and not (allow_sibling and len(slots) == 2):
+    if len(slots) != 1 and not ((allow_sibling or allow_group) and len(slots) == 2):
         raise ValueError("Unexpected APFS volume count")
     if any(slot >= 20 or not 1024 <= oid < next_oid for slot, oid in slots):
         raise ValueError("Invalid APFS volume index or identifier")
@@ -163,24 +174,54 @@ def _layout(blob, *, allow_sibling=False):
 
     omap_addr, = unpack_from("<Q", nx, 160)
     volumes = _volumes(object_page, omap_addr, xid, slots)
-    if len(volumes) == 2:
+    if len(volumes) == 1:
+        return nx[72:88], xid, volumes[0], "single"
+    active, peer = volumes
+    if (slots[0][0] != 0 or slots[1][0] != 1 or slots[1][1] <= slots[0][1]
+            or active[240:256] == peer[240:256]):
+        raise ValueError("Invalid APFS trial volume slots or UUIDs")
+    if allow_group and peer[704:714] == b"Q8BSystem\0":
+        _check_group(nx, active, peer)
+        return nx[72:88], xid, active, "group"
+    if allow_sibling:
         # diskutil created one empty, encrypted, role-less sibling. Only
         # inspect allocation metadata. Its contents stay locked.
-        peer = volumes[1]
         start, blocks = unpack_from("<qQ", nx, 1296)
-        if (slots[0][0] != 0 or slots[1][0] != 1 or slots[1][1] <= slots[0][1] or
-                not re.fullmatch(rb"Q8BTrial-[0-9a-f]{24}\0", peer[704:738]) or
-                volumes[0][240:256] == peer[240:256] or unpack_from("<H", peer, 964)[0] or
+        if (not re.fullmatch(rb"Q8BTrial-[0-9a-f]{24}\0", peer[704:738]) or
+                unpack_from("<H", peer, 964)[0] or
                 unpack_from("<Q", peer, 264)[0] != 8 or not unpack_from("<Q", nx, 1264)[0] & 4 or
                 blocks != 1 or not 0 < start < BLOCKS or start in descriptors or start in data):
             raise ValueError("Invalid APFS trial sibling or container allocation")
-    return nx[72:88], xid, volumes[0]
+        return nx[72:88], xid, active, "sibling"
+    raise ValueError("Require the paired empty System volume")
 
 
-def validate_container_seed(original: bytes, candidate: bytes, *, allow_sibling=False) -> str:
-    """Require the same container and byte-identical active Data APSB in both packed seeds."""
-    container, xid, volume = _layout(original)
-    other, tx, active = _layout(candidate, allow_sibling=allow_sibling)
-    if other != container or tx < xid or active != volume:
-        raise ValueError("RAM seed changed the APFS container, rolled back, or changed Data")
-    return str(UUID(bytes=bytes(volume[240:256]))).upper()
+def trial_layout(original: bytes, candidate: bytes, *, allow_sibling=False, allow_group=False, allow_role=False):
+    """Validate the current Data APSB and return its UUID and the actual RAM layout."""
+    container, xid, volume, _ = _layout(original)
+    other, tx, active, layout = _layout(candidate, allow_sibling=allow_sibling, allow_group=allow_group)
+    if other != container or tx < xid:
+        raise ValueError("RAM seed changed the APFS container or rolled back")
+    if allow_role and layout == "single" and unpack_from("<H", active, 964)[0] == 64:
+        layout = "role"
+    if layout in ("role", "group"):
+        # diskutil changes the checksum, transaction counters, group feature,
+        # role and group UUID. File trees, ownership and all other fields must match.
+        stable = ((8, 16), (24, 40), (48, 964), (966, 1008), (1024, 1056), (1064, 1120), (1128, PAGE))
+        data_tx = unpack_from("<Q", active, 16)[0]
+        if (data_tx <= xid or unpack_from("<Q", volume, 40)[0] != 2 or any(volume[964:966])
+                or any(volume[1008:1024]) or any(unpack_from("<Q", active, i)[0] != data_tx for i in (1056, 1120))
+                or any(active[a:b] != volume[a:b] for a, b in stable)):
+            raise ValueError("Unexpected Data change in the role or group trial")
+        if layout == "role" and (active[40:48] != volume[40:48] or any(active[1008:1024])):
+            raise ValueError("Unexpected volume group in the Data role trial")
+    elif active != volume:
+        raise ValueError("RAM seed changed the original Data superblock")
+    return str(UUID(bytes=bytes(volume[240:256]))).upper(), layout
+
+
+def validate_container_seed(original: bytes, candidate: bytes, *, allow_sibling=False, allow_group=False) -> str:
+    volume, layout = trial_layout(original, candidate, allow_sibling=allow_sibling, allow_group=allow_group)
+    if allow_group and layout != "group":
+        raise ValueError("Missing paired System volume")
+    return volume

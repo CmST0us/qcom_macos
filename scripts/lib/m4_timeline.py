@@ -19,6 +19,16 @@ _MESSAGE_TAG = re.compile(rb"(?<![\w-])build-tag=([^\s\x00]*)")
 _CREATE = re.compile(rb"apfs_keybag_create:\d+: failed to add apfs unlock records"
                      rb"(?: range in nx keybag, err = (-?\d+))?")
 _GET = re.compile(rb"apfs_keybag_get:\d+: failed to get apfs volume keybag(?:, err = (-?\d+))?")
+_EVENT = re.compile(rb"\[Q8B\] apfs-event id=([1-9]\d?) step=(get|create) error=([1-9]\d{0,2}) "
+                    rb"pid=(\d{1,5}) at_us=([1-9]\d{0,15})\n")
+_SCOPE = re.compile(rb"\[Q8B\] apfs-scope id=([1-9]\d?) via=(data|root|mount|volume|container|service) "
+                    rb"bsd=(-|disk\d{1,4}(?:s\d{1,4})?)(?: registry=(\d{1,20})"
+                    rb"(?: returned_us=([1-9]\d{0,15}) ok=([01]))?)?\n")
+_CONTAINERS = re.compile(rb"\[Q8B\] apfs-containers data=([1-9]\d{0,19}) system=([1-9]\d{0,19})\n")
+_DROPPED = re.compile(rb"\[Q8B\] apfs-dropped count=([1-9]\d{0,9})\n")
+_SERVICES = re.compile(rb"\[Q8B\] storage-services at_us=([1-9]\d{0,15}) events=(\d{1,2}) "
+                       rb"container=(-1|0|1) volume=(-1|0|1) bsd=(-1|0|1) "
+                       rb"acm=(-1|0|1) aks=(-1|0|1) fde=(-1|0|1) sep=(-1|0|1)\n")
 _ACCOUNT = re.compile(rb"(exec|exit): pid ([0-9]+) q8b-account\b")
 _GOP = re.compile(rb"\[Q8B\] GOP frame=([0-9]+) export=1 adler32=([0-9a-f]{8})\n")
 
@@ -190,7 +200,7 @@ def _timestamp(messages, event, last_sample_s):
     if re.search(rb"\[ *[+-]?[0-9]+\.", rest):
         raise ValueError("内核事件的同行时间戳无效或有歧义")
     # 内核续行可能只保留完整事件。不能借用上一行或下一次事件的时刻。
-    if not stamp:
+    if not stamp or rest.strip():
         return None
     seconds = float(stamp[1] + b"." + stamp[2])
     if seconds > last_sample_s:
@@ -208,7 +218,7 @@ def _apfs_errors(messages, last_sample_s, pattern):
         seconds = _timestamp(messages, event, last_sample_s)
         if seconds is not None:
             if previous_s is not None and seconds < previous_s:
-                raise ValueError("APFS 创建错误时间倒序")
+                raise ValueError("APFS 卷记录错误时间倒序")
             previous_s = seconds
         if event[1] != b"6":
             if other_errno is None and int(event[1]):
@@ -220,6 +230,101 @@ def _apfs_errors(messages, last_sample_s, pattern):
     return count, first_s, other_errno
 
 
+def _storage_samples(messages, last_sample_s, events, original_positions):
+    samples = []
+    names = ("container", "volume", "bsd", "acm", "aks", "fde", "sep")
+    for match in _SERVICES.finditer(messages):
+        micros, count, *states = map(int, match.groups())
+        at = micros / 1_000_000
+        if (at > last_sample_s or count > len(events)
+                or (count and (events[count - 1]["at_s"] > at or original_positions[count - 1] >= match.start()))
+                or (samples and (at <= samples[-1]["at_s"] or count < samples[-1]["events"]))):
+            raise ValueError("存储服务采样时序或事件计数无效")
+        samples.append(dict(at_s=at, events=count, **dict(zip(names, states))))
+    if messages.count(b"[Q8B] storage-services") != len(samples):
+        raise ValueError("存储服务采样格式无效")
+    return samples
+
+
+def _volume_events(messages, last_sample_s):
+    # The worker can emit a scope several rounds after the original message.
+    # Pair by the kernel event ID only. A missing scope stays unknown.
+    parents = {}
+    mapping = _CONTAINERS.search(messages)
+    if mapping:
+        data, system = map(int, mapping.groups())
+        if data == system or max(data, system) >= 2**64:
+            raise ValueError("APFS 原始容器标识无效")
+        parents = {data: "Data", system: "System"}
+    events = []
+    positions = []
+    for match in _EVENT.finditer(messages):
+        number, stage, error, pid, micros = match.groups()
+        at = int(micros) / 1_000_000
+        if (int(number) != len(events) + 1 or len(events) >= 64 or int(error) > 255
+                or at > last_sample_s or (events and at < events[-1]["at_s"])):
+            raise ValueError("APFS 来源事件序号、错误码或时间无效")
+        events.append(dict(id=int(number), stage=stage.decode(), errno=int(error), pid=int(pid),
+                           at_s=at, scope=None, bsd=None))
+        positions.append(match.start())
+    scopes = 0
+    for match in _SCOPE.finditer(messages):
+        number, scope, disk, registry, returned, ok = match.groups()
+        index = int(number) - 1
+        if index >= len(events) or events[index]["scope"] is not None or match.start() <= positions[index]:
+            raise ValueError("APFS 调用来源缺少对应事件或重复")
+        events[index].update(scope=scope.decode(), bsd=None if disk == b"-" else disk.decode())
+        if registry is not None:
+            entry = int(registry)
+            iokit = scope in (b"volume", b"container", b"service")
+            if entry >= 2**64 or bool(entry) != iokit:
+                raise ValueError("APFS 调用来源的注册表标识无效")
+            events[index]["registry"] = entry
+            if scope == b"container":
+                events[index]["container"] = parents.get(entry)
+        if returned is not None:
+            end = int(returned) / 1_000_000
+            if not events[index]["at_s"] <= end <= last_sample_s:
+                raise ValueError("APFS 调用返回时间超出事件与采样范围")
+            events[index].update(returned_s=end, call_succeeded=ok == b"1")
+        scopes += 1
+    dropped = [int(n) for n in _DROPPED.findall(messages)]
+    if (messages.count(b"[Q8B] apfs-event") != len(events)
+            or messages.count(b"[Q8B] apfs-scope") != scopes
+            or messages.count(b"[Q8B] apfs-containers") != int(bool(mapping))
+            or messages.count(b"[Q8B] apfs-dropped") != len(dropped)
+            or dropped != sorted(set(dropped))):
+        raise ValueError("APFS 来源记录格式无效")
+    result = {}
+    if parents:
+        result["apfs_containers"] = dict(data=data, system=system)
+    if dropped:
+        result["apfs_dropped"] = dropped[-1]
+    originals = []
+    if events:
+        # A fragmented or interrupted diagnostic may have no thread match.
+        # Every matched event must still have an original error in stream order.
+        raw = sorted((m.start(), stage, int(m[1]))
+                     for stage, pattern in (("get", _GET), ("create", _CREATE))
+                     for m in pattern.finditer(messages))
+        remaining = iter(raw)
+        for event, position in zip(events, positions):
+            original = next((offset for offset, stage, error in remaining
+                             if stage == event["stage"] and error == event["errno"]), None)
+            if original is None or original >= position:
+                raise ValueError("APFS 来源与原始错误序列不符")
+            originals.append(original)
+        result["apfs_events"] = events
+    if samples := _storage_samples(messages, last_sample_s, events, originals):
+        result["storage_services"] = samples
+        # The worker samples at the first round after observing a new event.
+        # A periodic sample much later cannot stand in for a lost observation.
+        for event in events:
+            event["nearby_sample"] = any(sample["events"] >= event["id"] and
+                                         0 <= sample["at_s"] - event["at_s"] <= 5 for sample in samples)
+    return result
+
+
 def volume_errors(messages, last_sample_s):
     result = {}
     for stage, pattern in (("create", _CREATE), ("get", _GET)):
@@ -227,6 +332,7 @@ def volume_errors(messages, last_sample_s):
         result[f"apfs_{stage}_err6_count"] = count
         result[f"apfs_{stage}_err6_s"] = first
         result[f"other_apfs_{stage}_errno"] = other
+    result.update(_volume_events(messages, last_sample_s))
     return result
 
 

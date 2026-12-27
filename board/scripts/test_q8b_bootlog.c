@@ -43,8 +43,46 @@ static void test_progress(void) {
     }
 }
 
+static void test_volume_origin(void) {
+    struct q8b_volume_match state = {0};
+    char line[160];
+    const char *markers[] = {q8b_apfs_create_marker, q8b_apfs_get_marker};
+    for (unsigned type = 0; type < 2; ++type) {
+        int size = snprintf(line, sizeof line, "previous message%s6\n", markers[type]);
+        assert(size > 0 && (size_t)size < sizeof line);
+        for (int split = 0; split < size; ++split) {
+            bool reading = false;
+            for (int i = 0; i < size; ++i) {
+                unsigned error = q8b_volume_byte(&state, i == split ? 43 : 42, line[i], 100 + i, &reading);
+                if (i == size - 1 && split < (int)strlen("previous message")) {
+                    assert(error == 6 && reading == (type == 1));
+                    assert(state.start == 100 + strlen("previous message"));
+                    assert(q8b_volume_within(state.tid, state.start, 42, 100));
+                    assert(!q8b_volume_within(state.tid, state.start, 43, 100));
+                    assert(!q8b_volume_within(state.tid, state.start, 42, 100 + i - 1));
+                } else {
+                    assert(!error);
+                }
+            }
+        }
+        bool ignored;
+        for (int i = 0; i < size; ++i) assert(!q8b_volume_byte(&state, 0, line[i], i, &ignored));
+    }
+    unsigned count = 0;
+    for (unsigned i = 0; i < 64; ++i) if (q8b_volume_room(count, true)) ++count;
+    assert(count == 56 && q8b_volume_room(count, false));
+    assert(!q8b_volume_room(64, false));
+    assert(!strcmp(q8b_disk_label("/dev/disk2s1"), "disk2s1"));
+    assert(!strcmp(q8b_disk_label("disk11"), "disk11"));
+    const char *invalid[] = {NULL, "", "/dev/rdisk2", "disk", "disks1", "disk2s", "disk0s3s1",
+                             "disk2s1/file", "disk00000", "disk3\n", "Data"};
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)
+        assert(!strcmp(q8b_disk_label(invalid[i]), "-"));
+}
+
 int main(void) {
     test_progress();
+    test_volume_origin();
     struct q8b_bootlog_summary summary = {
         .version = Q8B_SUMMARY_VERSION,
         .boot_uuid = "01234567-89ab-cdef-0123-456789abcdef",

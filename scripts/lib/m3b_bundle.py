@@ -27,28 +27,25 @@ sys.path.insert(0, str(UNIXNU / "drivers/DarwinBoot/Test"))
 sys.path.insert(0, str(UNIXNU / "scripts"))
 import packed_ramdisk  # noqa: E402
 from unixnu.runtime import seed_uuid  # noqa: E402
-from unixnu.util import Error as SeedError  # noqa: E402
 
 
-def ram_volume_uuid(original, candidate, extents, first_install):
+def ram_volume_uuid(original, candidate, extents, first_install, metadata=None):
     # A scan for distinct UUIDs alone misses two active slots with the same
-    # UUID. Use the current checkpoint for every multi-volume RAM image.
+    # UUID. Check the active mapping even for apparent single-volume trials.
     nx = extents[0][1] if extents and extents[0][0] == 0 else b""
     multiple = nx[32:36] == b"NXSB" and sum(bool(oid) for oid in struct.unpack_from("<100Q", nx, 184)) > 1
     if multiple and not first_install:
         raise SystemExit("Multiple APFS volumes require a first-install RAM trial")
-    if not multiple:
-        try:
-            return seed_uuid(UNIXNU, SimpleNamespace(read_bytes=lambda: candidate))
-        except SeedError:
-            # APFS may keep obsolete superblocks after removing a sibling.
-            if not first_install:
-                raise
-    from m4_seed_layout import validate_container_seed
+    if not first_install:
+        return seed_uuid(UNIXNU, SimpleNamespace(read_bytes=lambda: candidate))
+    from m4_seed_layout import trial_layout
     try:
-        return validate_container_seed(original, candidate, allow_sibling=multiple)
+        volume, layout = trial_layout(original, candidate, allow_sibling=True, allow_group=True, allow_role=True)
     except ValueError as error:
         raise SystemExit(f"Invalid first-install APFS layout: {error}") from error
+    if metadata is not None:
+        metadata["ram_layout"] = layout
+    return volume
 
 
 def compress(data, directory):
@@ -113,9 +110,9 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit("A separate Data seed requires a one-shot RAM setup and a seed-reporting kernel")
         alternate = ram_seed.read_bytes()
         size, extents = packed_ramdisk.regions(alternate)
-        if size != logical or ram_volume_uuid(seed, alternate, extents, first_install) != volume_uuid:
+        if size != logical or ram_volume_uuid(seed, alternate, extents, first_install, ram_metadata) != volume_uuid:
             raise SystemExit("Configured RAM Data size or APFS volume UUID does not match this kernel")
-        ram_metadata = dict(ram_seed_identity=packed_ramdisk.seed_identity(size, extents),
+        ram_metadata.update(ram_seed_identity=packed_ramdisk.seed_identity(size, extents),
                             ram_seed_sha256=hashlib.sha256(alternate).hexdigest(),
                             store_seed_sha256=hashlib.sha256(seed).hexdigest())
         seed = alternate

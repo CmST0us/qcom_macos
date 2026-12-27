@@ -54,6 +54,7 @@ help:
 	@echo "  m4-role-seed       从原始 DBR 生成带 APFS Data 角色的独立初装试验卷，指定 M4_RAM_SEED"
 	@echo "  m4-container-seed  用 macOS 磁盘工具在独立镜像上初始化 APFS 容器，保留原始卷角色"
 	@echo "  m4-sibling-seed    在独立 RAM 初装镜像内保留一个空的锁定辅助卷"
+	@echo "  m4-group-seed      在独立 RAM 初装镜像内给 Data 配对一个空 System 卷"
 	@echo "  m4-replay          离线回放上次试验或 M4_TAGS 指定的多轮原始采集，可设 M4_FORMAT=json"
 	@echo "  m4-preflight       按 M4_GOAL 打包，并行执行 QEMU 和板卡预检"
 	@echo "  m4-cycle           预检后启动串口、一次性冷启动、自动回收与验收，默认 display 短测"

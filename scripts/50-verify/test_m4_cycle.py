@@ -127,6 +127,14 @@ class CycleTests(unittest.TestCase):
         self.assertCountEqual(self.calls, ["_m4-pack", "-j4", "check"])
         self.assertTrue((self.trial / "trial.json").is_file())
 
+    def test_unexpected_ram_layout_or_digest_stops_before_device_access(self):
+        for setting, value in (("M4_EXPECT_LAYOUT", "group"), ("M4_EXPECT_SEED_SHA256", "e" * 64)):
+            self.calls.clear()
+            with patch.dict("os.environ", {setting: value}), self.assertRaisesRegex(ValueError, setting):
+                self.run_setup(True)
+            self.assertEqual(self.calls, ["_m4-pack"])
+            self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
+
     def test_automatic_power_is_bound_to_the_lab_pair(self):
         serial = CYCLE["DEVICE"]["BENCH_SERIAL"]
         with patch.dict(self.cycle.__globals__, DEVICE=CYCLE["DEVICE"]):

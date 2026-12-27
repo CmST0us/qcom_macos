@@ -7,6 +7,9 @@ def configured_seed(trial):
     words = trial.get("boot_args", "").split()
     fields = ("ram_seed_identity", "ram_seed_sha256", "store_seed_sha256")
     keys = [word.partition("=")[0] for word in words]
+    if "ram_layout" in trial and (trial.get("ram_first_install") is not True or
+                                  trial["ram_layout"] not in ("single", "role", "group", "sibling")):
+        raise ValueError("RAM 卷布局与初装模式不符")
     if "ram_first_install" not in trial and "lab" not in keys and not any(field in trial for field in fields):
         return None
     if not all(isinstance(trial.get(field), str) and re.fullmatch("[0-9a-f]{64}", trial[field])

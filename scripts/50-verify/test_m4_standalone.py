@@ -267,8 +267,12 @@ class StandaloneM4(unittest.TestCase):
     def test_auth_and_login_trial_manifests(self):
         import m3b_bundle
         from m4_activation import uses_trial_clock
+        from test_m4_seed_layout import fixture, packed, VOLUME
 
         volume = uuid.UUID(int=1)
+        pages = fixture()
+        pages[VOLUME][240:256] = volume.bytes
+        source = packed(pages)
         kernel = (str(volume).encode() + b" writable RAM Data online [Q8B] extended RAM trace period="
                   b" process worker stacks= q8b-login-trace kernel_stack_pages=2\0 [q8b-gop]"
                   b" NativeLegacyDisplay [q8b-uart] Q8BSoftwareMetal aks-keybag")
@@ -293,7 +297,7 @@ class StandaloneM4(unittest.TestCase):
                     payload = addon_fixture(stage / "addon", helpers)
                 files = {
                     "kernel.macho": kernel + status, "kernel.macho.adt": b"adt", "kernel.macho.vroot": b"vroot",
-                    "scratch-data.img": seed_fixture(volume), "kernel.macho.trustcache": trust,
+                    "scratch-data.img": source, "kernel.macho.trustcache": trust,
                     "kernel.macho.gpuaddon": payload,
                     "BOOT_ARGS.TXT": (b"vc-text=1 kernel_stack_pages=2 data-persist=2 log-reserve=1024"
                                       b" apfs-boot-shim=1" + extra),
@@ -350,8 +354,9 @@ class StandaloneM4(unittest.TestCase):
             # Both disks have the UUID compiled into this kernel, but only
             # the logical identity of the original belongs in SHNGDATA.
             alternate = stage / "lab.dbr"
-            source = seed_fixture(volume)
-            test_seed = source[:-1] + b"x"
+            updated = fixture(10)
+            updated[VOLUME][240:256] = volume.bytes
+            test_seed = packed(updated)
             alternate.write_bytes(test_seed)
             reporting = marker + b" [q8b-seed] identity="
             configured = pack("auth", auth, status=reporting, ram_seed=alternate)
@@ -362,6 +367,7 @@ class StandaloneM4(unittest.TestCase):
                 *m3b_bundle.packed_ramdisk.regions(test_seed)))
             self.assertIn("lab=1", configured["boot_args"].split())
             fresh = pack("auth", auth, status=reporting, ram_seed=alternate, first_install=True)
+            self.assertEqual(fresh["ram_layout"], "single")
             self.assertEqual(fresh["ram_seed_identity"], configured["ram_seed_identity"])
             self.assertTrue(fresh["ram_first_install"])
             self.assertNotIn("lab=1", fresh["boot_args"].split())

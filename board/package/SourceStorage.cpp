@@ -38,6 +38,33 @@ extern "C" volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
 extern "C" const char *volatile boot_log_open_refusal;
 static uint32_t startup_probe_enabled;
 
+// Sample already published services from the log worker. Matching a class
+// neither opens its user client nor tests individual operations.
+static int matched_service(const char *name)
+{
+    OSDictionary *matching = IOService::serviceMatching(name);
+    if (!matching) return -1;
+    IOService *service = IOService::copyMatchingService(matching);
+    matching->release();
+    if (!service) return 0;
+    service->release();
+    return 1;
+}
+
+extern "C" void q8b_storage_services(unsigned events)
+{
+    const unsigned long long start = boot_mach_us(mach_absolute_time());
+    const int container = matched_service("AppleAPFSContainer");
+    const int volume = matched_service("AppleAPFSVolume");
+    const int bsd = matched_service("AppleAPFSVolumeBSDClient");
+    const int acm = matched_service("AppleCredentialManager");
+    const int aks = matched_service("AppleKeyStore");
+    const int fde = matched_service("AppleFDEKeyStore");
+    const int sep = matched_service("AppleSEPManager");
+    printf("[Q8B] storage-services at_us=%llu events=%u container=%d volume=%d bsd=%d acm=%d aks=%d fde=%d sep=%d\n",
+           start, events, container, volume, bsd, acm, aks, fde, sep);
+}
+
 static void startup_mark(const char *stage)
 {
     if (!startup_probe_enabled) return;

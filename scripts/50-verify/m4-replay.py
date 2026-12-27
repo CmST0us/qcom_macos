@@ -84,6 +84,25 @@ def print_row(item):
     observed = [f"{label}={value(key)}s" for key, label in stages if item.get(key) is not None]
     if observed:
         print("  " + "  ".join(observed))
+    for event in item.get("apfs_events", ()):
+        parent = f"  容器={event.get('container') or '未知'}" if event["scope"] == "container" else ""
+        result = ""
+        if "call_succeeded" in event:
+            status = "成功" if event["call_succeeded"] else "失败"
+            result = f"  调用返回={status} {event['returned_s']:.6f}s"
+        if event.get("nearby_sample") is False:
+            result += "  缺少邻近服务采样"
+        print(f"  APFS {event['at_s']:.6f}s  {event['stage']} errno={event['errno']} "
+              f"PID={event['pid']}  调用={event['scope'] or '未知'}  设备={event['bsd'] or '未知'}{parent}{result}")
+    if item.get("apfs_dropped"):
+        print(f"  APFS 来源记录已丢弃 {item['apfs_dropped']} 条")
+    previous = None
+    for sample in item.get("storage_services", ()):
+        states = " ".join(f"{key}={sample[key]}" for key in ("container", "volume", "bsd", "acm", "aks", "fde", "sep"))
+        current = sample["events"], states
+        if current != previous:
+            print(f"  服务匹配 {sample['at_s']:.6f}s  事件数={sample['events']}  {states}")
+        previous = current
     if item.get("other_apfs_create_errno") or item.get("other_apfs_get_errno") or item.get("other_login_failure_kind"):
         print(f"  其他错误  APFS 创建 errno={value('other_apfs_create_errno')}  "
               f"APFS 读取 errno={value('other_apfs_get_errno')}  "

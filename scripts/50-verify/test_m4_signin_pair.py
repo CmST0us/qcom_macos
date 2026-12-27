@@ -100,6 +100,7 @@ class SigninPairTests(unittest.TestCase):
     def test_manifest_rejects_ram_lab_auto_login_and_incomplete_evidence(self):
         base = trial(0)
         for change in (dict(ram_trial="setup"), dict(ram_seed_identity="b" * 64), dict(autoLoginUser=True),
+                       dict(ram_layout="group"),
                        dict(persistent_login=1), dict(login_log=False), dict(account_policy=False),
                        dict(store_before="a" * 12), dict(store_generation=True), dict(data_uuid=""),
                        dict(boot_id="invalid"), dict(boot_after="changed"), dict(tag=SECOND),

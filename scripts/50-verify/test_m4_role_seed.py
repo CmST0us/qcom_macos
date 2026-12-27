@@ -28,6 +28,9 @@ DETACH = ["hdiutil", "detach", "disk9"]
 REMOVE = ["diskutil", "apfs", "deleteVolume", "disk10s2"]
 CHECK = ["/sbin/fsck_apfs", "-n", "/dev/rdisk9"]
 IMAGES = ["hdiutil", "info", "-plist"]
+PAIR = ["diskutil", "apfs", "addVolume", "disk10", "APFS", "Q8BSystem",
+        "-role", "S", "-groupWith", "disk10s1", "-nomount"]
+GROUPS = ["diskutil", "apfs", "listVolumeGroups", "-plist", "disk10"]
 
 
 def fixture():
@@ -65,7 +68,12 @@ class RoleSeedTests(unittest.TestCase):
         self.failure = None
         self.peer = dict(DeviceIdentifier="disk10s2", Roles=[], Encryption=True, Locked=True,
                          APFSVolumeUUID=str(uuid.UUID(int=3)))
-        self.peer_info = dict(DeviceIdentifier="disk10s2", ParentWholeDisk="disk10", MountPoint="")
+        self.peer_info = dict(DeviceIdentifier="disk10s2", ParentWholeDisk="disk10", MountPoint="",
+                              VolumeUUID=self.peer["APFSVolumeUUID"])
+        self.group = dict(APFSVolumeGroupUUID=str(VOLUME), Volumes=[
+            dict(DeviceIdentifier="disk10s1", Role="Data", DiskUUID=str(VOLUME)),
+            dict(DeviceIdentifier="disk10s2", Role="System", DiskUUID=self.peer["APFSVolumeUUID"]),
+        ])
 
     def simulate(self, command, **kwargs):
         self.calls.append(command)
@@ -94,6 +102,14 @@ class RoleSeedTests(unittest.TestCase):
             return plistlib.dumps(self.info)
         if command == ["diskutil", "info", "-plist", "disk10s2"]:
             return plistlib.dumps(self.peer_info)
+        if command == PAIR:
+            self.assertEqual(self.volume["Roles"], ["Data"])
+            self.peer.update(Name="Q8BSystem", Roles=["System"], Encryption=False, Locked=False)
+            self.container["Volumes"].append(self.peer)
+            return b""
+        if command == GROUPS:
+            return plistlib.dumps(dict(Containers=[dict(ContainerReference="disk10", APFSContainerUUID=str(CONTAINER),
+                                                         VolumeGroups=[self.group])]))
         if command[:3] == ["diskutil", "apfs", "addVolume"]:
             self.assertEqual(command[3:5], ["disk10", "APFS"])
             self.assertRegex(command[5], r"^Q8BTrial-[0-9a-f]{24}$")
@@ -114,7 +130,7 @@ class RoleSeedTests(unittest.TestCase):
             self.assertEqual(self.raw.name, "restored.raw")
             with self.raw.open("rb") as stream:
                 stream.seek(1264)
-                self.assertEqual(stream.read(8), struct.pack("<Q", 4))
+                self.assertEqual(stream.read(8), struct.pack("<Q", 0 if PAIR in self.calls else 4))
             return b""
         if command == CHANGE:
             self.volume["Roles"] = ["Data"]
@@ -158,6 +174,36 @@ class RoleSeedTests(unittest.TestCase):
         self.assertIn([*CHECK[:-1], "/dev/rdisk10s1"], self.calls)
         self.assertIn([*CHECK[:-1], "-M", CHECK[-1]], self.calls)
         self.assertEqual(self.source.read_bytes(), fixture())
+
+    def test_group_checks_both_devices_and_reopens_packed_output(self):
+        verify = unittest.mock.Mock(return_value=str(VOLUME).upper())
+        with patch.dict(sys.modules, m4_seed_layout=SimpleNamespace(validate_container_seed=verify)):
+            report = role.build(self.output, group_trial=True)
+        verify.assert_called_once_with(fixture(), self.output.read_bytes(), allow_group=True)
+        self.assertEqual(report["group_uuid"], str(VOLUME).upper())
+        self.assertEqual(report["system_uuid"], self.peer["APFSVolumeUUID"])
+        self.assertEqual(self.calls.count(PAIR), 1)
+        self.assertEqual(self.calls.count(GROUPS), 2)
+        self.assertEqual(self.calls.count(DETACH), 2)
+        self.assertEqual(self.calls.count(CHECK), 1)
+
+    def test_group_rejects_replaced_member_before_packing(self):
+        self.group["Volumes"][1]["DiskUUID"] = str(uuid.UUID(int=4))
+        with self.assertRaisesRegex(ValueError, "group membership"):
+            role.build(self.output, group_trial=True)
+        self.assertEqual(self.calls[-1], DETACH)
+        self.assertFalse(self.output.exists())
+
+    def test_group_checks_system_uuid_on_read_only_reopen(self):
+        def replaced(*args, **kwargs):
+            self.peer_info["VolumeUUID"] = str(uuid.UUID(int=9))
+            return str(VOLUME).upper()
+
+        with patch.dict(sys.modules, m4_seed_layout=SimpleNamespace(validate_container_seed=replaced)):
+            with self.assertRaisesRegex(ValueError, "System device"):
+                role.build(self.output, group_trial=True)
+        self.assertEqual(self.calls.count(DETACH), 2)
+        self.assertFalse(self.output.exists())
 
     def test_locked_sibling_cannot_mask_a_bad_data_volume(self):
         self.failure = [*CHECK[:-1], "/dev/rdisk10s1"]

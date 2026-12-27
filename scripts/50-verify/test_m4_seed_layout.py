@@ -84,8 +84,75 @@ def with_sibling():
     return pages
 
 
+def group_images():
+    original, group = fixture(), with_sibling()
+    pack_into("<Q", original[VOLUME], 40, 2)
+    pack_into("<Q", original[VOLUME], 264, 1)
+    for address in (0, DESC + 1):
+        pack_into("<Q", group[address], 1264, 0)
+        group[address][1296:1312] = bytes(16)
+    for address in (OMAP, ROOT):
+        pack_into("<Q", group[address], 16, 8)
+    for index, role in enumerate((64, 1)):
+        member = group[VOLUME + index]
+        pack_into("<Q", group[ROOT], 512 + 16 * index, 8)
+        pack_into("<Q", member, 40, 0x12)
+        pack_into("<Q", member, 264, 1)
+        pack_into("<H", member, 964, role)
+        member[1008:1024] = UUID_DATA.bytes
+        for offset in (16, 1056, 1120):
+            pack_into("<Q", member, offset, 8)
+    group[VOLUME + 1][704:738] = b"Q8BSystem".ljust(34, b"\0")
+    return packed(original), group
+
+
 class ContainerSeedTests(unittest.TestCase):
     original = packed(fixture())
+
+    def test_group_requires_explicit_pair_and_preserves_data(self):
+        original, pages = group_images()
+        candidate = packed(pages)
+        with self.assertRaises(ValueError):
+            validate_container_seed(original, candidate, allow_sibling=True)
+        self.assertEqual(validate_container_seed(original, candidate, allow_group=True), str(UUID_DATA).upper())
+        for addr, offset in ((VOLUME, 40), (VOLUME, 1120), (VOLUME, 964), (VOLUME, 240),
+                             (VOLUME, 320), (VOLUME, 1008), (VOLUME + 1, 1008), (VOLUME + 1, 964),
+                             (VOLUME + 1, 704), (VOLUME + 1, 264), (VOLUME + 1, 184)):
+            _, changed = group_images()
+            changed[addr][offset] ^= 1
+            with self.subTest(addr=addr, offset=offset), self.assertRaises(ValueError):
+                validate_container_seed(original, packed(changed), allow_sibling=True, allow_group=True)
+
+    def test_bundle_checks_group_and_apparent_single_volume_checkpoints(self):
+        from m3b_bundle import packed_ramdisk, ram_volume_uuid
+
+        original, pages = group_images()
+        metadata = {}
+
+        def check(image, first=True):
+            _, extents = packed_ramdisk.regions(image)
+            return ram_volume_uuid(original, image, extents, first, metadata)
+
+        self.assertEqual(check(packed(pages)), str(UUID_DATA).upper())
+        self.assertEqual(metadata["ram_layout"], "group")
+        with self.assertRaises(SystemExit):
+            check(packed(pages), False)
+        pages[VOLUME + 1][240:256] = UUID_DATA.bytes
+        with self.assertRaises(SystemExit):
+            check(packed(pages))
+        _, changed = group_images()
+        pack_into("<Q", changed[0], 192, 0)
+        for invalid in (packed(changed), packed({0: pages[VOLUME]})):
+            with self.assertRaises(SystemExit):
+                check(invalid)
+
+    def test_group_survives_a_later_container_only_checkpoint(self):
+        original, pages = group_images()
+        for address in (0, DESC + 1, DESC, DATA, DATA + 1, DATA + 2):
+            pack_into("<Q", pages[address], 16, 9)
+        for address in (0, DESC + 1):
+            pack_into("<Q", pages[address], 96, 10)
+        self.assertEqual(validate_container_seed(original, packed(pages), allow_group=True), str(UUID_DATA).upper())
 
     def test_bundle_resolves_current_volume_even_if_uuid_scan_would_see_only_one(self):
         with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "lib"), *sys.path]):

@@ -17,7 +17,7 @@ def persistent_login(trial):
     flags = ("persistent_login", "display", "login_trace", "account_check", "account_policy",
              "login_log", "uart_ethernet")
     ram_fields = {"ram_trial", "ram_policy", "ram_seed_identity", "ram_seed_sha256", "ram_first_install",
-                  "store_seed_sha256", "ram_seed_report", "ram_io_report", "activation_reports"}
+                  "store_seed_sha256", "ram_layout", "ram_seed_report", "ram_io_report", "activation_reports"}
     timer = re.fullmatch(r"autoreset=([1-9]\d{2,3})", next((w for w in words if w.startswith("autoreset=")), ""))
     if (not all(trial.get(flag) is True for flag in flags) or ram_fields.intersection(trial)
             or trial.get("addon_files", 16) != 16

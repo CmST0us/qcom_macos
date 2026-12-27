@@ -78,7 +78,9 @@ class RamSeedTests(unittest.TestCase):
         self.assertEqual(configured_seed(TRIAL), CONFIGURED)
         fresh = dict(TRIAL, ram_first_install=True, boot_args=TRIAL["boot_args"].removeprefix("lab=1 "))
         self.assertEqual(configured_seed(fresh), CONFIGURED)
+        self.assertEqual(configured_seed(dict(fresh, ram_layout="group")), CONFIGURED)
         for malformed in (dict(TRIAL, ram_first_install=True), dict(fresh, ram_first_install=1),
+                          dict(TRIAL, ram_layout="group"), dict(fresh, ram_layout="unknown"),
                           dict(ORIGINAL_TRIAL, ram_first_install=True)):
             with self.assertRaises(ValueError):
                 configured_seed(malformed)

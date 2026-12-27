@@ -28,3 +28,48 @@ static inline unsigned q8b_apfs_progress(struct q8b_login_progress *state, unsig
   *state = (struct q8b_login_progress){.matched = byte == marker[0]};
   return error;
 }
+
+// The message ring may join fragments from different threads. Bind only a
+// complete diagnostic, including its line ending, written by a single thread.
+struct q8b_volume_match {
+  struct q8b_login_progress create, get;
+  uint64_t tid, start;
+};
+
+static inline unsigned q8b_volume_byte(struct q8b_volume_match *state, uint64_t tid,
+                                       unsigned char byte, uint64_t ticks, bool *reading) {
+  if (!tid || tid != state->tid) *state = (struct q8b_volume_match){.tid = tid};
+  if (!tid) return 0;
+  unsigned create = q8b_apfs_progress(&state->create, byte, q8b_apfs_create_marker);
+  unsigned get = q8b_apfs_progress(&state->get, byte, q8b_apfs_get_marker);
+  if (state->create.matched == 1 && state->get.matched == 1) state->start = ticks;
+  *reading = get != 0;
+  return get ? get : create;
+}
+
+enum { VolumeEventLimit = 64, VolumeCreateReserve = 8 };
+
+static inline bool q8b_volume_room(unsigned count, bool reading) {
+  return count < VolumeEventLimit - (reading ? VolumeCreateReserve : 0);
+}
+
+static inline bool q8b_volume_within(uint64_t tid, uint64_t start, uint64_t current, uint64_t entered) {
+  return tid == current && start > entered;
+}
+
+// Only BSD disk names may leave the storage boundary. Reject paths, labels
+// and noncanonical suffixes instead of truncating them into valid names.
+static inline const char *q8b_disk_label(const char *name) {
+  if (!name) return "-";
+  if (!strncmp(name, "/dev/", 5)) name += 5;
+  if (strncmp(name, "disk", 4)) return "-";
+  const char *p = name + 4;
+  for (unsigned part = 0; part < 2; ++part) {
+    const char *digits = p;
+    while (*p >= '0' && *p <= '9' && p - digits < 4) ++p;
+    if (digits == p) return "-";
+    if (!*p) return name;
+    if (*p++ != 's') return "-";
+  }
+  return "-";
+}

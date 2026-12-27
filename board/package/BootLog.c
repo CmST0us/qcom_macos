@@ -799,6 +799,108 @@ static struct q8b_login_progress create_progress, get_progress;
 static unsigned volume_create_errno, volume_get_errno, account_done, account_status;
 static struct q8b_volume_counts open_counts, diskopen_counts, fsync_counts, blockmap_counts;
 
+// The kernel message-buffer lock serializes producers. Keep this path
+// allocation-free and leave all printing to the normal log worker.
+static struct q8b_volume_event {
+  uint64_t tid, start, ticks, registry, returned;
+  int pid;
+  unsigned error;
+  bool reading, success;
+  char disk[16];
+  const char *scope;
+  bool emitted, bound;
+} volume_events[VolumeEventLimit];
+static unsigned volume_event_count, volume_dropped;
+
+void q8b_volume_putc(unsigned char byte) {
+  static struct q8b_volume_match match;
+  if (boot_log_state != 2) return;
+  if (byte != 'a' && !match.get.matched && !match.create.matched) return;
+  const uint64_t tid = ml_at_interrupt_context() ? 0 : thread_tid(current_thread());
+  bool reading;
+  const unsigned error = q8b_volume_byte(&match, tid, byte, mach_absolute_time(), &reading);
+  if (!error) return;
+  const unsigned index = __atomic_load_n(&volume_event_count, __ATOMIC_RELAXED);
+  if (!q8b_volume_room(index, reading)) {
+    __atomic_fetch_add(&volume_dropped, 1u, __ATOMIC_RELAXED);
+    return;
+  }
+  struct q8b_volume_event *event = &volume_events[index];
+  event->start = match.start;
+  event->ticks = mach_absolute_time();
+  event->tid = tid;
+  event->pid = proc_selfpid();
+  event->reading = reading;
+  event->error = error;
+  __atomic_store_n(&volume_event_count, index + 1, __ATOMIC_RELEASE);
+}
+
+// Freeze the error set on return, before any registry lookups. A message
+// begun outside this call or completed on another thread cannot qualify.
+uint64_t q8b_volume_matches(uint64_t entered, int success) {
+  const uint64_t returned = mach_absolute_time();
+  const unsigned end = __atomic_load_n(&volume_event_count, __ATOMIC_ACQUIRE);
+  if (!end || volume_events[end - 1].start <= entered) return 0;
+  const uint64_t tid = thread_tid(current_thread());
+  uint64_t matches = 0;
+  for (unsigned i = end; i > 0; --i) {
+    struct q8b_volume_event *event = &volume_events[i - 1];
+    if (q8b_volume_within(event->tid, event->start, tid, entered) &&
+        !__atomic_load_n(&event->scope, __ATOMIC_RELAXED)) {
+      event->returned = returned;
+      event->success = success != 0;
+      matches |= 1ULL << (i - 1);
+    }
+  }
+  return matches;
+}
+
+void q8b_volume_bind(uint64_t matches, const char *scope, const char *device, uint64_t registry) {
+  while (matches) {
+    unsigned i = __builtin_ctzll(matches);
+    matches &= matches - 1;
+    struct q8b_volume_event *event = &volume_events[i];
+    if (__atomic_load_n(&event->scope, __ATOMIC_RELAXED)) continue;
+    event->registry = registry;
+    strlcpy(event->disk, q8b_disk_label(device), sizeof event->disk);
+    __atomic_store_n(&event->scope, scope, __ATOMIC_RELEASE);
+  }
+}
+
+extern void q8b_storage_services(unsigned);
+
+static void volume_report(unsigned now) {
+  static unsigned last_dropped;
+  static unsigned observed, next_sample = 4;
+  const unsigned end = __atomic_load_n(&volume_event_count, __ATOMIC_ACQUIRE);
+  const unsigned dropped = __atomic_load_n(&volume_dropped, __ATOMIC_RELAXED);
+  if (now >= next_sample || observed != end || dropped != last_dropped) {
+    q8b_storage_services(end);
+    observed = end;
+    next_sample = now + 60;
+  }
+  if (dropped != last_dropped) {
+    printf("[Q8B] apfs-dropped count=%u\n", dropped);
+    last_dropped = dropped;
+  }
+  for (unsigned i = 0; i < end; ++i) {
+    struct q8b_volume_event *event = &volume_events[i];
+    if (!event->emitted) {
+      printf("[Q8B] apfs-event id=%u step=%s error=%u pid=%d at_us=%llu\n", i + 1,
+             event->reading ? "get" : "create", event->error, event->pid,
+             (unsigned long long)boot_mach_us(event->ticks));
+      event->emitted = true;
+    }
+    const char *scope = __atomic_load_n(&event->scope, __ATOMIC_ACQUIRE);
+    if (scope && !event->bound) {
+      printf("[Q8B] apfs-scope id=%u via=%s bsd=%s registry=%llu returned_us=%llu ok=%u\n",
+             i + 1, scope, event->disk, (unsigned long long)event->registry,
+             (unsigned long long)boot_mach_us(event->returned), (unsigned)event->success);
+      event->bound = true;
+    }
+  }
+}
+
 static void volume_count(struct q8b_volume_counts *counts, unsigned failed) {
   __atomic_fetch_add(&counts->calls, 1, __ATOMIC_RELAXED);
   if (failed) {
@@ -3458,6 +3560,7 @@ static void writer(void *arg, wait_result_t result) {
     // Text slot, then the message buffer, then the header that makes both visible. The new kernel messages are taken into the stream
     // ring first, so the slot's diag rows see them; the ring reaches the medium after the slot.
     LOG_AT("message stream");
+    if (q8b_volume_trace) volume_report(now);
     if (boot_log_msg_ring) {
       if (writer_lock) IOLockLock(writer_lock);
       msg_stream_round(&h.msg_resyncs);

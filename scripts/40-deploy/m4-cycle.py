@@ -137,6 +137,12 @@ def prepare(config, jobs, timing, preflight):
                 raise ValueError("需要已初始化的持久卷登录配置")
         elif trial.get("ram_trial") != "setup" or persistent_login(trial):
             raise ValueError("需要独立 RAM 试验配置")
+        expected_layout = os.getenv("M4_EXPECT_LAYOUT")
+        if expected_layout and trial.get("ram_layout") != expected_layout:
+            raise ValueError("初装试验卷布局与 M4_EXPECT_LAYOUT 不符")
+        expected_seed = os.getenv("M4_EXPECT_SEED_SHA256")
+        if expected_seed and trial.get("ram_seed_sha256") != expected_seed:
+            raise ValueError("试验镜像与 M4_EXPECT_SEED_SHA256 不符")
     timing.record("packed")
     print(f"[M4] {trial['tag']}，{config['M3B_SECONDS']} 秒，{config['M4_TRACE']}")
 
