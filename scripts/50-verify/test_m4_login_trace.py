@@ -6,7 +6,7 @@ import runpy
 import unittest
 from unittest.mock import patch
 
-from test_m4_setup_trace import MOUNT, ROOT, capture, graphics
+from test_m4_setup_trace import MOUNT, ROOT, capture, capture_slots, graphics
 
 
 SLIDE = 0x54000
@@ -66,6 +66,22 @@ class LoginTraceTests(unittest.TestCase):
         self.assertEqual((trace.switch_samples, trace.login_service_samples), (4, 3))
         self.assertEqual((trace.switch_chain_samples, trace.switch_chain_first_s, trace.switch_chain_last_s),
                          (2, 0, 8))
+
+    def test_authorization_after_switch_is_bound_to_the_last_session(self):
+        setup, login, service = self.switch_stacks()
+        start = "[q8b-ui] ws=106 login=107 setup=705\n" + "\n".join((setup, login, service))
+        tail = "[q8b-ui] ws=106 login=107 setup=0\n" + login
+        trace = graphics.diagnose_setup_trace(*capture_slots(tail, start, tail, start, tail, tail))
+        self.assertEqual((trace.authorization_tail_samples, trace.authorization_tail_last_s), (2, 10))
+        for different in (tail.replace("p198(authd)", "p199(authd)"), tail.replace("ws=106", "ws=126"),
+                          tail.replace("login=107", "login=120"), tail.replace("STKT 09", "STKB 09"),
+                          tail.replace("10200bb28", "10200bb29"), tail + "\n" + login, ""):
+            with self.subTest(different=different):
+                trace = graphics.diagnose_setup_trace(*capture_slots(start, tail, different, tail))
+                self.assertEqual((trace.authorization_tail_samples, trace.authorization_tail_last_s), (1, 2))
+        window, header, tag = capture_slots(start, tail, tail)
+        trace = graphics.diagnose_setup_trace(window.replace(b" t=2s ", b" t=8s "), header, tag)
+        self.assertEqual((trace.authorization_tail_samples, trace.authorization_tail_last_s), (0, None))
 
     def test_switch_chain_rejects_mismatched_roles_peers_and_frames(self):
         setup, login, service = self.switch_stacks()
@@ -151,7 +167,8 @@ class LoginTraceTests(unittest.TestCase):
     def test_display_reports_waits_without_failing(self):
         gop = ("[q8b-gop] stage=10 reg=1 ws=106 open=1/1 copy=1 surface=1 cpu=0/1 "
                "retire=1 fail=0 shot=1/1/00000000")
-        window, header, tag = capture(main_stack() + "\n" + worker(), "\n".join((*self.switch_stacks(), gop)))
+        window, header, tag = capture(main_stack() + "\n" + worker(), "\n".join(self.switch_stacks()),
+                                      self.switch_stacks()[1] + "\n" + gop)
         output = StringIO()
         trial = dict(tag=tag, display=True, profile="m3b-resume")
         with (patch.object(graphics, "check_export"), patch.object(Path, "read_bytes", return_value=b""),
@@ -164,6 +181,7 @@ class LoginTraceTests(unittest.TestCase):
         self.assertIn("会话切换等待=1 首次=2s 末次=2s", output.getvalue())
         self.assertIn("快速用户切换三方同槽等待=1 首次=2s 末次=2s", output.getvalue())
         self.assertIn("loginwindow AuthorizationCopyRights", output.getvalue())
+        self.assertIn("仍等待同一 authd，连续快照=1 末次=4s 延续=2s", output.getvalue())
         self.assertNotIn("失败", output.getvalue())
 
     def captured_trace(self, tag):
@@ -182,11 +200,12 @@ class LoginTraceTests(unittest.TestCase):
         self.assertEqual((trace.login_service_samples, trace.switch_chain_samples), (0, 0))
 
     def test_captured_switch_chain(self):
-        for tag, account, switch, paired, chain in (
-            ("m3b-983a8b8f", (2, 414, 416), (152, 418, 720), 0, (0, None, None)),
-            ("m3b-6ff739e3", (2, 430, 434), (76, 438, 738), 78, (76, 438, 738)),
-            ("m3b-471714e0", (1, 450, 450), (76, 454, 754), 77, (75, 458, 754)),
-            ("m3b-9bbd7a80", (2, 470, 474), (76, 478, 778), 78, (75, 482, 778)),
+        for tag, account, switch, paired, chain, tail in (
+            ("m3b-983a8b8f", (2, 414, 416), (152, 418, 720), 0, (0, None, None), (0, None)),
+            ("m3b-6ff739e3", (2, 430, 434), (76, 438, 738), 78, (76, 438, 738), (5, 758)),
+            ("m3b-471714e0", (1, 450, 450), (76, 454, 754), 77, (75, 458, 754), (5, 774)),
+            ("m3b-9bbd7a80", (2, 470, 474), (76, 478, 778), 78, (75, 482, 778), (11, 822)),
+            ("m3b-80dfbce0", (1, 454, 454), (76, 458, 758), 77, (75, 462, 758), (9, 794)),
         ):
             with self.subTest(tag=tag):
                 trace = self.captured_trace(tag)
@@ -197,6 +216,7 @@ class LoginTraceTests(unittest.TestCase):
                 self.assertEqual(trace.login_service_samples, paired)
                 self.assertEqual((trace.switch_chain_samples, trace.switch_chain_first_s, trace.switch_chain_last_s),
                                  chain)
+                self.assertEqual((trace.authorization_tail_samples, trace.authorization_tail_last_s), tail)
 
 
 if __name__ == "__main__":

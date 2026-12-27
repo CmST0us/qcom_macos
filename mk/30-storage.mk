@@ -6,11 +6,15 @@ M4_SESSION ?= persistent
 M4_UART ?= 0
 M4_TRACE ?= 0
 M4_TRACE_MODE = $(strip $(M4_TRACE))
-M4_RUNTIME = build/m4/runtime$(if $(filter activation login,$(M4_TRACE_MODE)),/$(M4_TRACE_MODE))
+M4_RUNTIME = build/m4/runtime$(if $(filter activation login auth,$(M4_TRACE_MODE)),/$(M4_TRACE_MODE))
 M4_MEMORY_MIB ?= 6144
-.PHONY: m3b-seed m3b-stage m3b-pack
+.PHONY: m3b-seed m3b-stage m3b-pack m4-lab-seed
 m3b-seed:
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh
+
+m4-lab-seed:
+	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" \
+		bash ./scripts/30-storage/make-data-seed.sh --lab-output "$(M4_RAM_SEED)"
 
 m3b-stage:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(M3B_PROFILE)" \
@@ -30,23 +34,38 @@ test-m4-render: m4-lavapipe
 m4-runtime: m4-lavapipe
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" "$(Q8B_PYTHON)" ./scripts/30-storage/build-m4-runtime.py
 
-m4-gop-pack: override M3B_PROFILE = m3b-resume
-m4-gop-pack: m3b-stage
-	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" ./scripts/lib/m3b_bundle.py build/m3b/m3b-resume --seconds "$(M3B_SECONDS)" --display)
+# Hold the host device lock across staging and packing. The child make writes
+# a private directory, so it cannot accidentally publish a half-built trial.
+M3B_SUBMAKE := $(MAKE)
+m3b-pack m4-gop-pack m4-pack:
+	@python3 -B ./scripts/lib/m3b_trial.py "$(M3B_SUBMAKE)" --no-print-directory _$@
 
-m4-pack:
+.PHONY: _m3b-pack _m4-gop-pack _m4-pack
+ifneq ($(filter _m3b-pack _m4-gop-pack _m4-pack,$(MAKECMDGOALS)),)
+ifeq ($(strip $(M3B_TRIAL_DIR)),)
+$(error Use m3b-pack, m4-gop-pack or m4-pack to allocate a private trial directory)
+endif
+endif
+M3B_BUNDLE = "$(M3B_PYTHON)" ./scripts/lib/m3b_bundle.py --out "$(M3B_TRIAL_DIR)" --seconds "$(M3B_SECONDS)"
+_m4-gop-pack: override M3B_PROFILE = m3b-resume
+_m4-gop-pack: m3b-stage
+	@$(call RUN_IN_ENV,$(M3B_BUNDLE) build/m3b/m3b-resume --display)
+
+_m4-pack:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile m3b-resume \
 		--boot-mode oneshot --out-dir build/m3b/m3b-resume --mount-runtime "$(M4_RUNTIME)" --memory-mib "$(M4_MEMORY_MIB)" \
 		$(if $(filter activation,$(M4_TRACE_MODE)),--trial-bootlog,) $(if $(filter login,$(M4_TRACE_MODE)),--trial-account,) \
+		$(if $(filter auth,$(M4_TRACE_MODE)),--trial-auth,) \
 		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))
-	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" ./scripts/lib/m3b_bundle.py build/m3b/m3b-resume --seconds "$(M3B_SECONDS)" \
+	@$(call RUN_IN_ENV,$(M3B_BUNDLE) build/m3b/m3b-resume \
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \
+		$(if $(M4_RAM_SEED),--ram-seed "$(M4_RAM_SEED)",) \
 		$(if $(filter 1,$(M4_TRACE_MODE)),--trace,) \
-		$(if $(filter network activation login,$(M4_TRACE_MODE)),--trace "$(M4_TRACE_MODE)",) \
+		$(if $(filter network activation login auth,$(M4_TRACE_MODE)),--trace "$(M4_TRACE_MODE)",) \
 		--delta-base build/m4/firmware-base.macho)
 
-m3b-pack: m3b-stage
-	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" ./scripts/lib/m3b_bundle.py "build/m3b/$(M3B_PROFILE)" --seconds "$(M3B_SECONDS)")
+_m3b-pack: m3b-stage
+	@$(call RUN_IN_ENV,$(M3B_BUNDLE) "build/m3b/$(M3B_PROFILE)")
 
 policies:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/build-policies.sh)

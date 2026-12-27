@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Back up, arm or inspect a single M3b trial on the Q8B development layout."""
 import argparse
-import fcntl
 import gzip
 import hashlib
 import json
@@ -21,13 +20,13 @@ import zlib
 TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 import power  # noqa: E402
+from m3b_trial import BACKUPS, TRIAL, trial_lock  # noqa: E402
 from m4_activation import handoff_arguments, uses_trial_clock  # noqa: E402
 from m4_graphics import (EXPORT_BLOCKS, FRAME_BLOCKS, FRAME_BYTES, LOG_BLOCKS,
                          check_export, large_trial_args_match)  # noqa: E402
+from m4_ram import configured_seed  # noqa: E402
 
-TRIAL = TOP / "build/m3b/trial"
 START = TOP / "build/firmware/Q8BStart.efi"
-BACKUPS = TOP / "backups/m3b"
 INITIAL = BACKUPS / "initial"
 ADB = ["adb", "-s", os.environ.get("Q8B_ADB_SERIAL") or "0123456789ABCDEF"]
 BLOCK = 4096
@@ -99,13 +98,16 @@ def check_fixed(backup=False):
 
 
 def store_state(info, data):
+    configured = configured_seed(info)
     if not any(data[:BLOCK]):
+        require(not configured, "A configured RAM trial requires an initialized store")
         return "m3b-init"
     magic, version, length, pages, seed, generation, crc = struct.unpack_from("<8sIIQ32sII", data)
     require((magic, version, length, pages) == (b"SHNGDATA", 1, 64, PAGES)
             and crc == zlib.crc32(data[:60]), "Unknown or damaged Data header")
     require(generation and seed.hex() == info["seed_identity"], "Data generation or seed mismatch")
     present = int.from_bytes(data[BLOCK:], "little").bit_count()
+    require(present, "Empty Data store bitmap")
     print(f"SHNGDATA generation={generation} present={present} pages={pages}")
     return "m3b-resume"
 
@@ -173,6 +175,12 @@ def esp_backup():
 
 def publish(info, esp, header, dry_run):
     flag = TRIAL / "BOOT_XNU.FLAG"
+    if configured_seed(info):
+        # The original DBR remains in staging. The disposable volume must
+        # never become the expected identity for the live UFS store.
+        original = TOP / "build/m3b/m3b-resume/scratch-data.img"
+        require(hashlib.sha256(original.read_bytes()).hexdigest() == info["store_seed_sha256"],
+                "Restaged Data seed differs from the original volume")
     require(hashlib.sha256(flag.read_bytes()).hexdigest() == info["sha256"], "Trial payload changed")
     with flag.open("rb") as stream:
         magic = stream.read(4)
@@ -468,7 +476,5 @@ def main():
 
 
 if __name__ == "__main__":
-    BACKUPS.mkdir(parents=True, exist_ok=True)
-    with (BACKUPS / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with trial_lock(TRIAL):
         main()

@@ -12,12 +12,14 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+from m4_ram import configured_seed  # noqa: E402
+
 READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
 BLOCK = 4096
 
 
 def preboot(text, trial, resume, errors):
-    sys.path.insert(0, str(ROOT / "scripts/lib"))
     from m4_activation import handoff_arguments
     tag = trial["tag"]
     lines = text.splitlines()
@@ -126,7 +128,23 @@ def checkpoints(blob, h, tag, first):
     return results
 
 
-def persistence(blob, h, tag, resume, errors, ram=False, memory_mib=6144):
+def ram_sample(lines, index, expected, require_io, last):
+    if expected and [line for line in lines if line.startswith(b"[q8b-seed]")] != [expected]:
+        return f"slot {index} 实际 RAM 种子身份缺失、重复或不匹配"
+    io = [line for line in lines if line.startswith(b"[q8b-ram-io]")]
+    if not require_io and not io:
+        return
+    match = re.fullmatch(rb"\[q8b-ram-io\] sync=(\d+) invalid=(\d+) offline=(\d+)", b"\n".join(io))
+    if not match:
+        return f"slot {index} 内存 Data 请求计数缺失、重复或无效"
+    if int(match[2]) or int(match[3]):
+        return f"slot {index} 内存 Data 有无效或离线的块请求"
+    if last:
+        print(io[0].decode())
+
+
+def persistence(blob, h, tag, resume, errors, ram=False, memory_mib=6144, ram_identity=None,
+                ram_io_report=False):
     # 只读最后一次已提交的快照，NUL 后可能仍有上一轮较长的正文。
     n = h["slots_written"] - 1
     if n < 0:
@@ -166,12 +184,22 @@ def persistence(blob, h, tag, resume, errors, ram=False, memory_mib=6144):
             errors.append("持久化页数或起始 LBA 与双系统 Data 布局不符")
         if int(counters.get("wr", 0)) <= 0 or int(counters.get("cm", 0)) <= 0:
             errors.append("native_data 缺少本轮写入和提交证据 (wr>0 cm>0)")
-    count = 0
+    count = seed_samples = 0
+    expected = b"[q8b-seed] identity=" + ram_identity.encode() if ram_identity else None
     for index in range(max(0, n + 1 - h["slot_count"]), n + 1):
         pos = (h["slot_first"] + index % h["slot_count"] * h["slot_blocks"]) * BLOCK
         sample = blob[pos:pos + h["slot_blocks"] * BLOCK].split(b"\0", 1)[0]
-        if (sample.startswith(f"#slot {index} ".encode()) and f"tag={tag}".encode() in sample.split(b"\n", 1)[0]
-                and b"[initproc] pid=1 name=launchd" in sample.splitlines()):
+        lines = sample.splitlines()
+        current = re.match(rb"^#slot %d t=\d+s tag=%s(?:\s|$)" % (index, re.escape(tag.encode())), sample)
+        launchd = current and b"[initproc] pid=1 name=launchd" in lines
+        # The disk can already be online while PID 1 is still pending.
+        if ram and current and (launchd or re.search(rb"^\[q8b-ram\] bytes=[1-9]", sample, re.M)):
+            error = ram_sample(lines, index, expected, ram_io_report, index == n)
+            if error:
+                errors.append(error)
+                break
+            seed_samples += 1
+        if launchd:
             count += 1
         elif count:
             errors.append(f"slot {index} 的 PID 1 观测中断")
@@ -179,6 +207,8 @@ def persistence(blob, h, tag, resume, errors, ram=False, memory_mib=6144):
     print(f"[initproc] {count} consecutive launchd samples")
     if count < 2:
         errors.append("缺少连续 PID 1 快照")
+    elif expected and not errors:
+        print(f"[M4 RAM] 已核实 {seed_samples} 槽的实际种子身份 {ram_identity}")
 
 
 def processes(messages, stages, errors):
@@ -220,7 +250,7 @@ def processes(messages, stages, errors):
         errors.append("缺少 launchd 之后的服务进程 exec (PID > 1)")
 
 
-def account_status(messages):
+def account_status(messages, *, policy=False, configured=False):
     # A normal exit is only attributable to this launch when the PID and
     # executable match in both events. Ignore the same PID's xpcproxy exit.
     # Count even a record joined to the preceding printk. A trailing "0"
@@ -237,8 +267,27 @@ def account_status(messages):
     status = int(match[1], 0)
     if status & 0xff:
         return f"观察进程异常退出，等待状态={status:#x}"
+    code = status >> 8
+    if configured and code == 17 and policy:
+        return "预置管理员、主目录属主、认证节点身份和账户策略核验通过"
+    if configured and (code == 0 or 10 <= code <= 16):
+        return f"配置卷账户检查退出码 {code}，缺少预置管理员完整核验证据"
+    confirmed = "已观察到新建本地用户、主目录属主一致且属于管理员组"
+    if policy:
+        checks = {
+            0: "认证节点用户一致，账户策略允许认证",
+            10: "认证节点未找到相同 UID",
+            11: "认证节点有多个相同 UID",
+            12: "本地与认证节点用户标识不一致",
+            13: "认证节点查询或用户标识读取失败",
+            14: "目录服务明确报告账户策略限制",
+            15: "账户策略结果未知",
+            16: "认证节点检查超时",
+        }
+        if code in checks:
+            return f"{confirmed}。{checks[code]}"
     results = {
-        0: "已观察到新建本地用户、主目录属主一致且属于管理员组",
+        0: confirmed,
         1: "首次查询已有账户，无法确认本轮创建",
         2: "未观察到首个本地账户",
         3: "用户已存在，尚未观察到管理员组成员身份",
@@ -249,7 +298,7 @@ def account_status(messages):
         8: "目录或组查询超时",
         9: "同一 UID 对应多个本地账户，无法确认身份",
     }
-    return results.get(status >> 8, f"未知退出码 {status >> 8}")
+    return results.get(code, f"未知退出码 {code}")
 
 
 def window(blob, trial, resume, errors, directory=None, graphics_level=None, handoff_args=""):
@@ -287,11 +336,18 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
         errors.append("缺少 PID 1 的 Data mount returned result=0 检查点")
     text = messages.decode(errors="replace")
     processes(text, stages, errors)
+    configured = configured_seed(trial)
+    ram_identity = configured
+    if not configured and trial.get("ram_trial") and trial.get("ram_seed_report"):
+        ram_identity = trial["seed_identity"]
     if trial.get("account_check") and trial.get("login_trace") and trial.get("ram_trial") == "setup":
-        print("[M4 账户]", account_status(text))
+        print("[M4 账户]", account_status(text, policy=trial.get("account_policy") is True,
+                                       configured=bool(configured)))
+        if trial.get("login_log") is True:
+            from m4_loginlog import report_loginlog
+            print("[M4 登录诊断]", report_loginlog(text))
     activation = "exc-name=mobileactivationd" in trial["boot_args"].split()
     if activation or trial.get("login_trace"):
-        sys.path.insert(0, str(ROOT / "scripts/lib"))
         from m4_activation import report_activation, report_clock
         from m4_graphics import _slots
         try:
@@ -303,9 +359,9 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
             print("[M4] 快照格式或标签异常，无法配对诊断记录")
     if "[panic]" in text or "Boot task failed:" in text:
         errors.append("发现 panic 或 launchd 启动任务失败")
-    persistence(blob, h, tag, resume, errors, bool(trial.get("ram_trial")), trial.get("memory_mib", 6144))
+    persistence(blob, h, tag, resume, errors, bool(trial.get("ram_trial")), trial.get("memory_mib", 6144),
+                ram_identity, trial.get("ram_io_report") is True)
     if graphics_level:
-        sys.path.insert(0, str(ROOT / "scripts/lib"))
         from m4_graphics import graphics
         try:
             graphics(directory, blob, h, trial, graphics_level == "desktop")

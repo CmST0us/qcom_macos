@@ -184,6 +184,8 @@ extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
 extern volatile uint64_t native_ram_block_resident_bytes, native_ram_block_writes, native_ram_block_failures;
+extern uint8_t native_ram_block_seed_sha256[32];
+extern volatile uint64_t q8b_ram_syncs, q8b_ram_invalid, q8b_ram_offline;
 extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt_after __attribute__((weak_import));
@@ -1018,6 +1020,22 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                (unsigned long long)native_ram_block_resident_bytes,
                (unsigned long long)native_ram_block_writes,
                (unsigned long long)native_ram_block_failures);
+      at = put(out, at, cap, row, sizeof row);
+      // RamBlock computed the immutable logical seed identity before the
+      // first write. It can differ from SHNGDATA in a configured RAM trial.
+      static const char digits[] = "0123456789abcdef";
+      char identity[65];
+      for (unsigned i = 0; i < 32; ++i) {
+        const uint8_t b = native_ram_block_seed_sha256[i];
+        identity[2 * i] = digits[b >> 4];
+        identity[2 * i + 1] = digits[b & 15];
+      }
+      identity[64] = 0;
+      snprintf(row, sizeof row, "[q8b-seed] identity=%s", identity);
+      at = put(out, at, cap, row, sizeof row);
+      snprintf(row, sizeof row, "[q8b-ram-io] sync=%llu invalid=%llu offline=%llu",
+               (unsigned long long)q8b_ram_syncs, (unsigned long long)q8b_ram_invalid,
+               (unsigned long long)q8b_ram_offline);
       at = put(out, at, cap, row, sizeof row);
     }
     // Disk requests (count/MiB/ms, gate wait, longest in us), synchronize (count/ms/bitmap blocks, timer-started), store commands.

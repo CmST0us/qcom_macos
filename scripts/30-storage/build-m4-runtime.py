@@ -15,7 +15,8 @@ import tempfile
 TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from m4_activation import IMAGE_UUID  # noqa: E402
-from m4_standalone import ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM  # noqa: E402
+from m4_standalone import (ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM,  # noqa: E402
+                           LOGINLOG_JOB, LOGINLOG_PROGRAM)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
 BASE = TOP / "build/m3b/runtime"
@@ -182,8 +183,7 @@ def host_test(work, dest):
 def diagnostic_service(work, label, program, source, flags, *, user=None):
     tools = work / "helpers"
     jobs = work / "jobs"
-    tools.mkdir(parents=True)
-    jobs.mkdir()
+    tools.mkdir(exist_ok=True)
     probe = tools / Path(program).name
     run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
         "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", *flags, BOARD / source, "-o", probe)
@@ -193,10 +193,15 @@ def diagnostic_service(work, label, program, source, flags, *, user=None):
     if user:
         job["UserName"] = user
     (jobs / f"{label}.plist").write_bytes(plistlib.dumps(job))
-    return cdhash(probe), ["Library/LaunchDaemons", jobs, str(Path(program).parent), tools]
+    return cdhash(probe)
 
 
-def write_runtime(work, out, hashes, directories):
+def write_runtime(work, out, hashes, graphics):
+    if len(hashes) != len(set(hashes)):
+        raise SystemExit("Duplicate runtime CDHash")
+    directories = ["GPUBundles", graphics, "Library/LaunchDaemons", work / "jobs"]
+    if (work / "helpers").is_dir():
+        directories.extend(["Library/PrivilegedHelperTools", work / "helpers"])
     out.mkdir(parents=True, exist_ok=True)
     addon = work / "kernel.macho.gpuaddon"
     trust = work / "kernel.macho.trustcache"
@@ -249,27 +254,41 @@ def package(work, host):
     if host:
         host_test(work, dest)
         return
+    write_variants(work, dest.parent, hashes)
+
+
+def write_variants(work, graphics, hashes):
     jobs = work / "jobs"
     jobs.mkdir()
     job = dict(Label="org.unixnu.q8b.renderd", UserName="_windowserver", RunAtLoad=True,
                KeepAlive=True, ProcessType="Interactive", ThrottleInterval=5,
                ProgramArguments=[CONTENTS + "/Helpers/q8b-renderd"])
     (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
-    directories = ["GPUBundles", dest.parent, "Library/LaunchDaemons", jobs]
-    write_runtime(work, OUT, hashes, directories)
-    # Each diagnostic runs one job from its own staging directory. Never add
-    # these programs to the resident bundle or another diagnostic's hash list.
+    write_runtime(work, OUT, hashes, graphics)
+
+    login = work / "login"
+    shutil.copytree(jobs, login / "jobs")
     account_flags = ["-framework", "CoreFoundation", "-framework", "OpenDirectory"]
-    probe, files = diagnostic_service(work / "login", ACCOUNT_JOB, ACCOUNT_PROGRAM,
-                                      "q8b_account_check.c", account_flags, user="nobody")
-    write_runtime(work, OUT / "login", [*hashes, probe], [*directories, *files])
+    account = diagnostic_service(login, ACCOUNT_JOB, ACCOUNT_PROGRAM,
+                                 "q8b_account_check.c", account_flags, user="nobody")
+    write_runtime(login, OUT / "login", [*hashes, account], graphics)
+
+    # Reuse the exact signed account helper and its unprivileged job. Each
+    # addon receives a single directory per prefix, including the renderer.
+    auth = work / "auth"
+    shutil.copytree(login, auth)
+    login_flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "OSLog", "-I", TOP / "board/package"]
+    loginlog = diagnostic_service(auth, LOGINLOG_JOB, LOGINLOG_PROGRAM, "q8b_loginlog.m", login_flags)
+    write_runtime(auth, OUT / "auth", [*hashes, account, loginlog], graphics)
+
+    activation = work / "activation"
+    shutil.copytree(jobs, activation / "jobs")
     job["EnvironmentVariables"] = {"Q8B_TRIAL_CACHE": "1"}
-    (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
+    (activation / "jobs/org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
     flags = ["-fobjc-arc", "-framework", "Foundation", "-I", TOP / "board/package",
              f'-DQ8B_ACTIVATION_UUID="{IMAGE_UUID}"']
-    probe, files = diagnostic_service(work / "activation", BOOTLOG_JOB, BOOTLOG_PROGRAM,
-                                      "q8b_bootlog.m", flags)
-    write_runtime(work, OUT / "activation", [*hashes, probe], [*directories, *files])
+    probe = diagnostic_service(activation, BOOTLOG_JOB, BOOTLOG_PROGRAM, "q8b_bootlog.m", flags)
+    write_runtime(activation, OUT / "activation", [*hashes, probe], graphics)
 
 
 if __name__ == "__main__":

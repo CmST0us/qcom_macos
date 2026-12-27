@@ -12,7 +12,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 10 个有限模型的
 | [FastbootBootLifecycle.tla](./FastbootBootLifecycle.tla) · [TLC 配置](./FastbootBootLifecycle.cfg) | 独立 Linux initramfs 中的 USB `fastboot boot`、一次性发布、Q8BStart 消费、DarwinBoot 读取和运行失败恢复 | `DefaultsPreserved`、`CompleteDownload`、`OneShot`、`PublishOrder`、`LoaderOrder`、`VerifiedHandoff`、`FaultDisposition` 及下表五项活性 |
 | [M3bDataBoot.tla](./M3bDataBoot.tla) · [TLC 配置](./M3bDataBoot.cfg) | 双系统 QFB2、QFD2 和 QFD3 临时启动、10 GiB Data 首次初始化与续启、独立 ESP 重复启动、launchd 激活 | `WindowSafety`、`OneShot`、`DeltaSafety`、`DataSafety`、`WriteOrder`、`Checkpoints` 及下表三项活性 |
 | [M4Display.tla](./M4Display.tla) · [TLC 配置](./M4Display.cfg) | 两组图形客户端、渲染进程、命令和帧回读 | 单次配对、先读后发布、断开和映射回收 |
-| [M4RamTrial.tla](./M4RamTrial.tla) · [TLC 配置](./M4RamTrial.cfg) | 双系统 10 GiB RAM 试验、独立预配置卷与持久化续启 | `Exclusive`、`Isolation`、`WriteEvidence`、`Acceptance`、`Resolves` |
+| [M4RamTrial.tla](./M4RamTrial.tla) · [TLC 配置](./M4RamTrial.cfg) | 双系统 10 GiB RAM 试验、独立预配置卷与持久化续启 | `Exclusive`、`RuntimeIsolation`、`FreshManifest`、`SeedBinding`、`Isolation`、`WriteEvidence`、`Acceptance`、`Resolves` |
 | [M4Console.tla](./M4Console.tla) · [TLC 配置](./M4Console.cfg) | 单次启动中的串口键盘、指针和画面预览请求 | `ConsoleGate`、`SequenceOrder`、`Resolved` |
 
 ## Q8B 一次性 USB Fastboot
@@ -78,15 +78,30 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 10 个有限模型的
 
 ## M4 内存 Data 试验
 
-`M4RamTrial` 从一次双系统续启请求开始。TLC 独立枚举试验清单、种子来源、`q8b-ram` 开关和 `data-persist` 的 0、1、2 三个值，每条路径再选择正常运行或一个故障。QFD2 / QFD3 还原、持久化表头提交和 PID 1 的详细流程见上方 `M3bDataBoot`。
+`M4RamTrial` 从一次双系统续启请求开始。TLC 独立枚举试验标志、种子来源、`q8b-ram` 开关和 `data-persist` 的 0、1、2 三个值。模式冲突直接检查拒绝路径。合法组合分别检查正常运行和每个适用的单一故障。QFD2 / QFD3 还原、持久化表头提交和 PID 1 的详细流程见上方 `M3bDataBoot`。
 
-`RuntimeIsolation` 枚举常规、激活、首次登录三种模式，分别组合两套诊断程序及启动任务的 16 个子集，以及无诊断项、激活程序、账户程序三种信任模块。只有 RAM 试验可带入所选模式的完整诊断组件。缺件、混装或混入持久化请求时，模型在打开存储前拒绝请求。[打包实现](../../scripts/lib/m3b_bundle.py)核对同一份已校验的字节并封装。[组件回归测试](../../scripts/50-verify/test_m4_standalone.py)覆盖全部 144 种组合。
+`FreshManifest` 从一对匹配的旧 `BOOT_XNU.FLAG` 和 `trial.json` 开始。[打包入口](../../mk/30-storage.mk)在准备阶段前、[独立打包函数](../../scripts/lib/m3b_bundle.py)在校验前先移除旧清单。最终参数含可选的 ` lab=1`，模型取 990 字节可打包、991 字节超限。准备、参数检查或打包失败时保留旧载荷，载荷替换后清单提交失败时留下新载荷。两种情况下都要经过 `Select`，清单必须缺失，发布端无法选中任何一对文件。只有本轮载荷和清单依次就绪才允许进入 `Open`。模型假设单写者、旧清单可移除、单文件替换原子可见。已启动试验的回收使用独立的 `armed.json`。
+
+`RuntimeIsolation` 在打开存储前按程序核对诊断组件，并用独立的模式表检查是否恰好允许下列组合。每个程序都须带有自己的 launchd plist，信任模块中该程序的 CDHash 须恰好出现一次。
+
+| 模型枚举 | 诊断程序与 plist | 额外 CDHash | 允许的路径 |
+| --- | --- | --- | --- |
+| `None` | 无 | 无 | RAM、持久化 |
+| `Activation` | 仅 `bootlog` | `bootlog` | RAM |
+| `Login` | 仅 `account` | `account` | RAM |
+| `Auth`（`M4_TRACE=auth`） | `account` 和独立的登录汇总程序 `loginlog` | `account`、`loginlog` 各一条 | RAM |
+
+TLC 对 RAM 和持久化各选一条无故障请求，分别穷举 4 种模式、6 个文件的 64 个子集和 54 种 CDHash 组合，共 27,648 种。三个程序各自的计数为 0、1 或至少 2，另用布尔值表示是否混入其他摘要。缺件、混装、漏配、重复或多余的摘要都会导致拒绝。组件核对只依赖试验标志、模式、文件和摘要，因此其他存储场景直接使用每种模式的完整配置。字节级核对见[打包实现](../../scripts/lib/m3b_bundle.py)和[组件回归测试](../../scripts/50-verify/test_m4_standalone.py)。
 
 | 路径 | 启动条件和写入边界 |
 | --- | --- |
 | 持久化续启 | 使用原种子、省略 `q8b-ram`、指定 `data-persist=2`。仅允许写入与原种子匹配的 UFS Data 窗口。打开失败即拒绝。 |
 | RAM 试验 | `m3b-resume`、差量包、显示开启、观察时间至少 100 秒，唯一的 `q8b-ram=1`、`data-persist=0` 和 `vm_compressor=2`。两种路径都拒绝重置、初始化及重复参数。驱动再次核对 2,621,440 个 4 KiB 逻辑页和原生存储模式 0，页表分配成功后仅写入稀疏内存副本。 |
-| 预配置卷 | `Configured` 代表独立准备的测试卷，允许其种子身份与原种子不同。内核 UUID 必须匹配所选测试卷，UFS 表头仍须匹配原种子。配置仅用于 RAM 试验。该分支描述设计要求，实际打包、发布和验收需分别核对两种身份。 |
+| 预配置卷 | `M4_RAM_SEED` 选择配置卷 B（`Configured`），仅用于一次性 QFD3 RAM 试验。原卷 A（`Original`）与 B 的 APFS UUID 均须匹配内核。两卷的逻辑身份须不同，文件摘要也须不同。清单的 `seed_identity` 和试验前后 UFS 表头均绑定 A，`ram_seed_identity` 绑定 B。发布前还要回读原卷文件摘要。 |
+
+`SeedBinding` 分别核对打包声明和实际加载来源。仅配置卷 B 的 `Login`、`Auth` 带一个 `lab=1`，其余组合省略。预置、重复、误加或漏加均拒绝。四种模式都按所选卷的逻辑身份验收。B 必须具备种子回报能力，A 的 RAM 路径覆盖带 `ram_seed_report` 的内核。旧版单种子日志的兼容读取在模型范围外。见[种子约束](../../scripts/lib/m4_ram.py)和[回归测试](../../scripts/50-verify/test_m4_ram.py)。
+
+驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLog 核对。要求本轮连续至少两份 PID 1 为 launchd 的快照，每份恰有一行 `[q8b-seed] identity=` 且与所选种子相符。模型用两槽覆盖最小通过条件，用三槽区分首槽、末槽和中途异常。A/B 装反、首尾单槽错配、中途变更后恢复、中间缺行或重复、仅一槽及观测中断都必须到达 RAM 写入后再被拒绝。身份只用 A/B 枚举。TLC 在四种模式、两种 RAM 来源和两个内存窗口上逐项注入这些故障，组件沿用完整配置。本模型共生成 116,748 个状态，其中 88,178 个不同。
 
 `Isolation` 在每一步检查原种子和测试卷源文件，RAM 试验还保护整个 SHNGDATA 窗口（表头、位图、数据页，LBA 28362415..30983935）。重启释放 RAM 副本。主机在试验前后只读完整窗口，任一次短读或摘要不符均失败。该范围之外的一次性 ESP 请求、BootLog 和画面导出有各自的写入路径。见[打包参数](../../scripts/lib/m3b_bundle.py)、[设备侧核对](../../scripts/40-deploy/m3b-device.py)和 [RamBlock 补丁](../../board/patches/ramblock/ram-trial.patch)。
 

@@ -1,24 +1,47 @@
 --- a/NativeRamBlock.cpp
 +++ b/NativeRamBlock.cpp
-@@ -22,4 +22,5 @@
+@@ -3,4 +3,5 @@
+ #include <IOKit/storage/IOBlockStorageDevice.h>
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
++#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+@@ -22,4 +23,5 @@
  #include "PersistOverlay.h"
  #include "DirectDisk.h"
 +#include "Q8BRamTrial.h"
 
  extern "C" {
-@@ -80,4 +81,5 @@
+@@ -34,4 +36,5 @@
+ volatile uint64_t native_ram_block_writes = 0;
+ volatile uint64_t native_ram_block_failures = 0;
++volatile uint64_t q8b_ram_syncs = 0, q8b_ram_invalid = 0, q8b_ram_offline = 0;
+ volatile uint64_t native_ram_block_resident_bytes = 0;
+ volatile uint32_t native_ram_block_sparse = 0;
+@@ -80,4 +83,5 @@
    SeedDisk big = {};
    bool isBig = false;
 +  Q8BRamTrial trial;
    uint8_t seedHash[32] = {};
    persist::Overlay overlay;
-@@ -246,4 +248,5 @@
+@@ -246,4 +250,5 @@
      if (storeAttached) { IOLockUnlock(gate); return; }
      storeAttached = true;
 +    if (trial.enabled()) { IOLockUnlock(gate); return; }
      unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
      if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
-@@ -429,4 +432,12 @@
+@@ -370,5 +375,9 @@
+   IOReturn reportWriteProtection(bool *value) override { *value = false; return kIOReturnSuccess; }
+   IOReturn doSynchronizeCache() override {
+-    if (!online) return kIOReturnNotReady;
++    if (trial.enabled()) __atomic_fetch_add(&q8b_ram_syncs, 1, __ATOMIC_RELAXED);
++    if (!online) {
++      if (trial.enabled()) __atomic_fetch_add(&q8b_ram_offline, 1, __ATOMIC_RELAXED);
++      return kIOReturnNotReady;
++    }
+     // Write through: every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h).
+     if (!writeBack) return kIOReturnSuccess;
+@@ -429,4 +438,12 @@
      seedIdentity(big,context,[](SHA256_CTX &c){SHA256_Init(&c);},[](SHA256_CTX &c,const void *p,size_t n){SHA256_Update(&c,p,n);},
                   [](SHA256_CTX &c,uint8_t *out){SHA256_Final(out,&c);},seedHash);
 +    unsigned requested = 0, compressor = 0;
@@ -31,14 +54,60 @@
 +    }
      memory=nullptr;
    }else{
-@@ -512,5 +523,5 @@
+@@ -472,4 +489,20 @@
+     if (OSNumber *number = OSNumber::withNumber(limit.value, 64)) { setProperty(limit.key, number); number->release(); }
+   }
++  // IOMediaBSDClient caches isVirtual when the BSD device is published.
++  // The later volume-group registration happens after that point.
++  if (trial.enabled()) {
++    OSDictionary *protocol = OSDictionary::withCapacity(2);
++    OSString *kind = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
++    OSString *location = OSString::withCString(kIOPropertyInterconnectRAMKey);
++    bool published = protocol && kind && location &&
++        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, kind) &&
++        protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location) &&
++        setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
++    OSSafeReleaseNULL(location);
++    OSSafeReleaseNULL(kind);
++    OSSafeReleaseNULL(protocol);
++    if (!published) return false;
++    IOLog("[Q8B] RAM Data registered as Virtual Interface / RAM\n");
++  }
+   online = true;
+   native_ram_block_ready = 1;
+@@ -483,11 +516,21 @@
+   if (!buffer || !completion || !completion->action || !count || block >= capacity ||
+       count > capacity - block || buffer->getLength() < count * 512 ||
+-      (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) return kIOReturnBadArgument;
+-  if (!gate) return kIOReturnNotReady;
++      (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) {
++    if (trial.enabled()) __atomic_fetch_add(&q8b_ram_invalid, 1, __ATOMIC_RELAXED);
++    return kIOReturnBadArgument;
++  }
++  if (!gate) {
++    if (trial.enabled()) __atomic_fetch_add(&q8b_ram_offline, 1, __ATOMIC_RELAXED);
++    return kIOReturnNotReady;
++  }
+   const uint64_t bytes = count * 512;
+   const uint64_t entered = mach_absolute_time();
+   IOLockLock(gate);
+   const uint64_t gated = mach_absolute_time();
+-  if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
++  if (!online) {
++    if (trial.enabled()) __atomic_fetch_add(&q8b_ram_offline, 1, __ATOMIC_RELAXED);
++    IOLockUnlock(gate);
++    return kIOReturnNotReady;
++  }
+   if (direct) {
+     ++inflight;
+@@ -512,5 +555,5 @@
    }
    uint64_t actual;bool noMemory=false;
 -  if(isBig && !direct) {
 +  if(isBig && !direct && !trial.enabled()) {
      // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what
      // attaches the store) a disk this size is read from its seed alone; it has no volatile mode, so writes wait.
-@@ -546,6 +557,8 @@
+@@ -546,6 +589,8 @@
      } ops={buffer};
      bool write=buffer->getDirection()==kIODirectionOut;
 -    {
@@ -49,14 +118,14 @@
 +      actual = ramSparseIO(sparse, write, block * 512, bytes, ops, noMemory);
      }
      if(!direct && write && actual==bytes && overlay.active && !overlay.readOnly){
-@@ -564,5 +577,5 @@
+@@ -564,5 +609,5 @@
      if(write)__atomic_fetch_add(&native_ram_block_writes,1,__ATOMIC_RELAXED);
      else __atomic_fetch_add(&native_ram_block_reads,1,__ATOMIC_RELAXED);
 -    native_ram_block_resident_bytes=isBig?big.resident:sparse.resident;
 +    native_ram_block_resident_bytes = trial.enabled() ? trial.resident() : (isBig ? big.resident : sparse.resident);
    }else if (buffer->getDirection() == kIODirectionIn) {
      actual = buffer->writeBytes(0, memory + block * 512, bytes);
-@@ -658,4 +671,5 @@
+@@ -658,4 +703,5 @@
  void NativeRamBlock::free()
  {
 +  trial.close();

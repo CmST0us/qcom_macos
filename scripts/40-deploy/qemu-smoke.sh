@@ -32,6 +32,11 @@ case "$BOOT_MODE" in
   usb-boot|usb-bad-crc) QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
   m3b|m3b-bad-crc|m3b-truncated|m3b-bad-base) M3B=1; QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
 esac
+if [ "$M3B" = 1 ]; then
+  umask 077
+  # Disposable Data can be present even in rejected or consumed FAT requests.
+  trap 'rm -f "$QEMU_DIR/BOOT_XNU.FLAG" "$QEMU_DIR/esp.img" "$QEMU_DIR/esp-after.img" "$QEMU_DIR/disk.img"' EXIT
+fi
 rm -rf "$QEMU_DIR"
 mkdir -p "$QEMU_DIR"
 

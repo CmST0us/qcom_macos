@@ -29,8 +29,8 @@ def stack(first=22, slide=0x11354000, image=0x10474C000):
 
 
 def capture(*stacks, messages=MOUNT):
-    return capture_slots(*(f"[q8b-ui] ws=106 login=107 setup=705\n[stacks]\n{text}" for text in stacks),
-                         messages=messages)
+    default_ui = "[q8b-ui] ws=106 login=107 setup=705\n[stacks]\n"
+    return capture_slots(*(text if "[q8b-ui]" in text else default_ui + text for text in stacks), messages=messages)
 
 
 def capture_slots(*rows, messages=MOUNT):
@@ -76,19 +76,44 @@ class DesktopFrameTests(unittest.TestCase):
             self.verify(rows)
 
     def test_static_desktop_or_copy_during_export(self):
-        self.verify([self.slot(1265, self.setup), self.slot(1266), self.slot(1266), *self.published()])
+        self.verify([self.slot(1264, self.setup), self.slot(1265), self.slot(1266), *self.published()])
         self.verify([self.slot(1264, self.setup), self.slot(1265), *self.published(1267)])
+
+    def test_direct_login_requires_a_redraw_after_the_first_desktop_sample(self):
+        login = self.desktop.replace("finder=1801 dock=1802", "finder=0 dock=0")
+        self.verify([self.slot(1265, login), self.slot(1265), *self.published()])
+        with self.assertRaisesRegex(ValueError, "旧帧"):
+            self.verify([self.slot(1265, login), self.slot(1266), *self.published()])
+
+    def test_round_35_interactive_desktop(self):
+        directory = ROOT / "out/hardware-captures/m3b-efc4bda1"
+        if not (directory / "logwin.bin").is_file():
+            self.skipTest("Round 35 capture unavailable")
+        reader = runpy.run_path(str(ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
+        trial = json.loads((directory / "trial.json").read_text())
+        window = (directory / "logwin.bin").read_bytes()
+        header = reader["header"](window)
+        readings = list(graphics.samples(window, header, trial["tag"], autoreset=840))
+        desktop = [(time, gop) for time, ui, gop in readings
+                   if graphics._session_pids(ui) == ("106", "109", "0", "0", "755", "753")]
+        self.assertEqual((len(desktop), desktop[0][0], desktop[-1][0]), (334, 174, 840))
+        self.assertEqual([time for time, gop in desktop if gop["shot"] == "1/1467/fb39080e"],
+                         list(range(812, 841, 2)))
+        with patch.object(graphics, "write_png"), redirect_stdout(StringIO()) as out:
+            graphics.graphics(directory, window, header, trial, desktop=True)
+        self.assertIn("预置卷直接进入登录窗口", out.getvalue())
+        self.assertIn("桌面进程持续运行", out.getvalue())
 
     def test_boot_before_gop_registration_and_desktop_restart(self):
         previous = self.desktop.replace("login=109", "login=107")
         self.verify(["[initproc] pid=1 name=launchd", self.slot(1265, previous),
-                     self.slot(1266), *self.published()])
+                     self.slot(1265), *self.published()])
 
     def test_gop_can_retain_previous_windowserver_only_at_session_boundary(self):
         # The GOP reports the last successful open even after that process exits.
         boundary = self.slot(1265, "ws=0 login=0 setup=0 finder=0 dock=0 chooser=0")
         boundary = boundary.replace("ws=106 open=", "ws=105 open=")
-        current = self.slot(1266)
+        current = self.slot(1265)
         self.verify([boundary, current, *self.published()])
         with self.assertRaisesRegex(ValueError, "旧帧"):
             self.verify([boundary.replace("copy=1265", "copy=1266"), current, *self.published()])
@@ -122,7 +147,7 @@ class DesktopFrameTests(unittest.TestCase):
             self.verify([self.slot(1266, self.setup), *rows])
 
     def test_published_frame_and_session_must_remain_stable(self):
-        rows = [self.slot(1265, self.setup), self.slot(1266), *self.published()]
+        rows = [self.slot(1264, self.setup), self.slot(1265), *self.published()]
         for changed in ("1266/568a1b80", "finder=1801", "ws=106", "copy=1266"):
             bad = rows.copy()
             bad[4] = bad[4].replace(changed, "")
@@ -130,6 +155,37 @@ class DesktopFrameTests(unittest.TestCase):
                 self.verify(bad)
         with self.assertRaisesRegex(ValueError, "十秒"):
             self.verify(rows[:-1])
+
+    def test_live_session_pids_must_be_distinct(self):
+        rows = [self.slot(1264, self.setup), self.slot(1265), *self.published()]
+        for original, duplicate in (("dock=1802", "dock=1801"), ("finder=1801", "finder=106"),
+                                    ("login=109", "login=106"), ("setup=699", "setup=109")):
+            bad = [row.replace(original, duplicate) for row in rows]
+            with self.subTest(duplicate=duplicate), self.assertRaisesRegex(ValueError, "PID 重复"):
+                self.verify(bad)
+
+    def test_conflicting_observations_and_out_of_range_pids(self):
+        rows = [self.slot(1264, self.setup), self.slot(1265), *self.published()]
+        for original, replacement in (("dock=1802", "dock=0 dock=1802"), ("dock=1802", "dock=100000"),
+                                      ("[q8b-ui]", "[q8b-ui] finder=0\n[q8b-ui]"),
+                                      ("[q8b-gop]", "[q8b-gop] fail=1\n[q8b-gop]")):
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                self.verify([row.replace(original, replacement) for row in rows])
+
+    def test_continuity_uses_the_capture_clock(self):
+        rows = [self.slot(1264, self.setup), self.slot(1265), self.slot(1266), *self.published()]
+        records = list(graphics.samples(*capture_slots(*rows)))
+
+        def gap(index, seconds):
+            return [(t + (seconds if i >= index else 0), ui, gop) for i, (t, ui, gop) in enumerate(records)]
+
+        # A long RAM trial samples every 4s in the middle and every 2s
+        # around publication. BootLog timestamps are in whole seconds.
+        graphics._check_desktop(gap(1, 2), 1266, "")
+        graphics._check_desktop(gap(5, 1), 1266, "")
+        for index, delay in ((1, 60), (3, 60), (4, 2), (6, 60), (8, 60)):
+            with self.subTest(index=index, delay=delay), self.assertRaisesRegex(ValueError, "采样中断"):
+                graphics._check_desktop(gap(index, delay), 1266, "")
 
 
 class SetupTraceTests(unittest.TestCase):
@@ -217,7 +273,7 @@ class SetupTraceTests(unittest.TestCase):
         for bad in (paired.replace("chooser=328", "chooser=329"), paired.replace("p185(mdmclient)", "p185()"),
                     paired.replace("STKT p185", "STKT p186"), paired.replace("STKT#2+", "STKT#3+"),
                     paired.replace("207e9207c", "0"), paired + "\nSTKU#7 x1 p186(mdmclient) 1 2",
-                    paired + "\n" + chooser, paired + "\n" + service):
+                    paired + "\n" + chooser.split("\n", 1)[1], paired + "\n" + service):
             with self.subTest(record=bad):
                 self.assertEqual(graphics.diagnose_setup_trace(*capture(bad)).chooser_render_queue_waits, 0)
         split = capture(chooser, service + "\n" + worker)
@@ -246,9 +302,14 @@ class SetupTraceTests(unittest.TestCase):
         ordered = capture(screen, screen, gone, messages=launchd + exit_ws)
         self.assertEqual(len(list(graphics.samples(*ordered, autoreset=2))), 2)
         for wrong in (exit_ws + launchd, launchd, launchd + exit_ws.replace(b"106", b"109"),
+                      launchd + b"exit: pid 106 WindowServer status 0",
+                      launchd + b"exit: pid 106 WindowServer status 0x5\n" + exit_ws,
                       launchd + exit_ws.replace(b"0x9", b"0x5")):
             with self.assertRaisesRegex(ValueError, "WindowServer"):
                 list(graphics.samples(*capture(screen, screen, gone, messages=wrong), autoreset=2))
+        resurrected = capture(screen, screen, gone, stopped, messages=launchd + exit_ws)
+        with self.assertRaisesRegex(ValueError, "WindowServer"):
+            list(graphics.samples(*resurrected, autoreset=2))
         unrelated = capture(screen, screen, stopped.replace("[reset]", "[other]"))
         self.assertEqual(len(list(graphics.samples(*unrelated, autoreset=2))), 3)
 

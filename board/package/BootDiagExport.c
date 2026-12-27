@@ -1076,34 +1076,39 @@ void boot_cache_loader_log_capture(unsigned now) {
 #include <uuid/uuid.h>
 #include "Q8BActivationReport.h"
 #include "Q8BBootLogValidate.h"
+#include "Q8BLoginLog.h"
 extern uuid_string_t bootsessionuuid_string;
 
 // Only boot_process_probe owns the summary state, PID list and directory cursor.
-void q8b_bootlog_capture(void) {
-  static bool reported;
-  if (reported || !bootsessionuuid_string[0]) return;
+static bool read_trial_summary(const char *path, void *output, int size) {
   vfs_context_t ctx = vfs_context_kernel();
-  static const char path[] BDE_DC = Q8B_SUMMARY_PATH;
   vnode_t file = NULLVP;
-  if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &file, ctx)) return;
-
-  struct q8b_bootlog_summary summary;
+  if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &file, ctx)) return false;
   struct vnode_attr va;
   VATTR_INIT(&va);
   VATTR_WANTED(&va, va_data_size);
   VATTR_WANTED(&va, va_uid);
   VATTR_WANTED(&va, va_mode);
+  VATTR_WANTED(&va, va_nlink);
   if (vnode_vtype(file) != VREG || vnode_authorize(file, NULLVP, KAUTH_VNODE_READ_DATA, ctx) ||
       vnode_getattr(file, &va, ctx) || !VATTR_ALL_SUPPORTED(&va) ||
-      va.va_data_size != sizeof summary || va.va_uid != 0 || (va.va_mode & 07777) != 0600) {
+      va.va_data_size != (uint64_t)size || va.va_uid != 0 || va.va_nlink != 1 || (va.va_mode & 07777) != 0600) {
     vnode_put(file);
-    return;
+    return false;
   }
-  int resid = (int)sizeof summary;
-  int error = vn_rdwr(UIO_READ, file, (char *)&summary, (int)sizeof summary, 0, UIO_SYSSPACE, 0,
+  int resid = size;
+  int error = vn_rdwr(UIO_READ, file, (char *)output, size, 0, UIO_SYSSPACE, 0,
                       vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
   vnode_put(file);
-  if (error || resid || !q8b_bootlog_validate(&summary, bootsessionuuid_string)) return;
+  return !error && !resid;
+}
+
+void q8b_bootlog_capture(void) {
+  static bool reported;
+  static const char path[] BDE_DC = Q8B_SUMMARY_PATH;
+  struct q8b_bootlog_summary summary;
+  if (reported || !bootsessionuuid_string[0] || !read_trial_summary(path, &summary, sizeof summary) ||
+      !q8b_bootlog_validate(&summary, bootsessionuuid_string)) return;
 
   reported = true;
   printf("[Q8B] bootlog status=%u events=%u count=%u hardware=%u activation=%u factory=%u\n",
@@ -1113,6 +1118,23 @@ void q8b_bootlog_capture(void) {
     printf("[Q8B] bootlog pid=%u category=%u detail=%u\n",
            summary.observations[i].pid, summary.observations[i].category,
            summary.observations[i].detail);
+}
+
+void q8b_loginlog_capture(void) {
+  static bool reported;
+  static const char path[] BDE_DC = Q8B_LOGIN_LOG_PATH;
+  static struct q8b_login_log summary;
+  if (reported || !bootsessionuuid_string[0] || !read_trial_summary(path, &summary, sizeof summary) ||
+      !q8b_login_log_valid(&summary, bootsessionuuid_string)) return;
+  reported = true;
+  printf("[Q8B] loginlog status=%u up=%u scanned=%u count=%u od=%u host=%u agent=%u login=%u\n",
+         summary.status, summary.uptime, summary.scanned, summary.count, summary.directory,
+         summary.host, summary.agent, summary.login);
+  for (unsigned i = 0; i < summary.count; ++i) {
+    const struct q8b_login_event *event = &summary.rows[i];
+    printf("[Q8B] loginlog pid=%u kind=%u code=%u n=%u first=%u last=%u\n",
+           event->pid, event->kind, event->code, event->count, event->first, event->last);
+  }
 }
 
 enum { ActivationLimit = 4, ActivationDirBytes = 8192 };

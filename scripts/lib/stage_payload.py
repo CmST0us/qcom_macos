@@ -75,6 +75,7 @@ def main() -> int:
     diagnostic = ap.add_mutually_exclusive_group()
     diagnostic.add_argument("--trial-bootlog", action="store_true", help="Stage the one-shot RAM log collector")
     diagnostic.add_argument("--trial-account", action="store_true", help="Stage the one-shot RAM account observer")
+    diagnostic.add_argument("--trial-auth", action="store_true", help="Stage RAM account and login log observers")
     ap.add_argument("--unixnu-out", type=Path, default=UNIXNU_DIR / "out")
     ap.add_argument("--unique-chip-id", default="00000001")
     ap.add_argument("--memory-mib", choices=(6144, 12256), type=int, help="Fixed Q8B memory span for M4")
@@ -93,7 +94,8 @@ def main() -> int:
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
 
     m4 = args.profile == "m4-init"
-    if (args.trial_bootlog or args.trial_account) and (args.profile != "m3b-resume" or args.boot_mode != "oneshot"):
+    if (args.trial_bootlog or args.trial_account or args.trial_auth) and (
+            args.profile != "m3b-resume" or args.boot_mode != "oneshot"):
         raise SystemExit("RAM diagnostic jobs require a one-shot M3b resume trial")
     persistent = args.profile.startswith("m3b-") or m4
     if m4 and args.boot_mode != "auto":
@@ -110,6 +112,8 @@ def main() -> int:
         kernel = args.kernel.read_bytes()
         if data_uuid.encode() not in kernel:
             raise SystemExit("M3b kernel was built for a different Data volume")
+        if args.trial_auth:
+            m4_standalone.validate_auth_kernel(kernel)
         if args.profile in ("m3b-init", "m4-init") and b"data-init-empty" not in kernel:
             raise SystemExit("Run make m3b-kernel to build the blank-only Data initializer")
         if any(a.startswith(("data-reset=", "log-reserve=")) for a in args.boot_args.split()):
@@ -150,7 +154,7 @@ def main() -> int:
         elif runtime:
             m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(),
                                              trust_out.read_bytes(), activation=args.trial_bootlog,
-                                             login=args.trial_account)
+                                             login=args.trial_account, auth=args.trial_auth)
     else:
         ipsw_tcs = [
             IPSW_DIR / "141-22106-021.dmg.trustcache",

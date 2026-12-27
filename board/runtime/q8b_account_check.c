@@ -11,6 +11,7 @@
 #include "q8b_login_trial.h"
 #include <time.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 enum result {
     NEW_ADMIN = 0,
@@ -23,9 +24,19 @@ enum result {
     NOT_ENABLED = 7,
     QUERY_TIMEOUT = 8,
     AMBIGUOUS_UID = 9,
+    // Terminal observations after local administrator membership is confirmed.
+    AUTH_UID_MISSING = 10,
+    AUTH_UID_AMBIGUOUS = 11,
+    AUTH_GUID_MISMATCH = 12,
+    AUTH_UNAVAILABLE = 13,
+    AUTH_POLICY_DENIED = 14,
+    AUTH_POLICY_UNKNOWN = 15,
+    AUTH_TIMEOUT = 16,
+    PROVISIONED_ADMIN = 17,
 };
 
 enum { FIRST_UID = 501, START_AT = 60, POLL_SECONDS = 12, QUERY_SECONDS = 10, RESET_MARGIN = 10 };
+static volatile sig_atomic_t timeout_result = QUERY_TIMEOUT;
 
 static bool owns_home(CFStringRef home)
 {
@@ -44,11 +55,10 @@ static bool owns_home(CFStringRef home)
 }
 
 // Two matches suffice to disprove uniqueness. Request only the needed attribute.
-static CFArrayRef copy_local_records(ODRecordType type, ODAttributeType key,
-                                     CFStringRef value, ODAttributeType attribute,
-                                     CFErrorRef *error)
+static CFArrayRef copy_records(ODNodeType node, ODRecordType type, ODAttributeType key,
+                               CFStringRef value, ODAttributeType attribute, CFErrorRef *error)
 {
-    ODQueryRef query = ODQueryCreateWithNodeType(NULL, kODNodeTypeLocalNodes,
+    ODQueryRef query = ODQueryCreateWithNodeType(NULL, node,
         type, key, kODMatchEqualTo, value, attribute, 2, error);
     if (!query)
         return NULL;
@@ -60,8 +70,8 @@ static CFArrayRef copy_local_records(ODRecordType type, ODAttributeType key,
 static enum result check_membership(ODRecordRef user)
 {
     CFErrorRef error = NULL;
-    CFArrayRef groups = copy_local_records(kODRecordTypeGroups, kODAttributeTypeRecordName,
-                                          CFSTR("admin"), kODAttributeTypeGUID, &error);
+    CFArrayRef groups = copy_records(kODNodeTypeLocalNodes, kODRecordTypeGroups,
+        kODAttributeTypeRecordName, CFSTR("admin"), kODAttributeTypeGUID, &error);
     enum result result = MEMBERSHIP_ERROR;
     if (groups && !error && CFArrayGetCount(groups) == 1) {
         ODRecordRef group = (ODRecordRef)CFArrayGetValueAtIndex(groups, 0);
@@ -74,11 +84,87 @@ static enum result check_membership(ODRecordRef user)
     return result;
 }
 
-static enum result observe(bool had_empty_baseline)
+static bool read_guid(ODRecordRef record, uuid_t guid)
 {
     CFErrorRef error = NULL;
-    CFArrayRef records = copy_local_records(kODRecordTypeUsers, kODAttributeTypeUniqueID,
-                                           CFSTR("501"), kODAttributeTypeNFSHomeDirectory, &error);
+    CFArrayRef values = ODRecordCopyValues(record, kODAttributeTypeGUID, &error);
+    bool valid = false;
+    if (values && !error && CFArrayGetCount(values) == 1) {
+        CFTypeRef value = CFArrayGetValueAtIndex(values, 0);
+        uuid_string_t text;
+        valid = CFGetTypeID(value) == CFStringGetTypeID() &&
+                CFStringGetCString(value, text, sizeof(text), kCFStringEncodingASCII) &&
+                uuid_parse(text, guid) == 0 && !uuid_is_null(guid);
+    }
+    if (values) CFRelease(values);
+    if (error) CFRelease(error);
+    return valid;
+}
+
+static bool account_denied(CFErrorRef error)
+{
+    if (!error || !CFEqual(CFErrorGetDomain(error), kODErrorDomainFramework))
+        return false;
+    switch (CFErrorGetCode(error)) {
+    case kODErrorCredentialsAccountDisabled:
+    case kODErrorCredentialsAccountExpired:
+    case kODErrorCredentialsAccountInactive:
+    case kODErrorCredentialsAccountTemporarilyLocked:
+    case kODErrorCredentialsAccountLocked:
+    case kODErrorCredentialsInvalidLogonHours:
+    case kODErrorCredentialsInvalidComputer:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static enum result check_authentication_node(ODRecordRef local, CFStringRef uid)
+{
+    // Keep the original alarm running across the entire observation.
+    timeout_result = AUTH_TIMEOUT;
+    CFErrorRef error = NULL;
+    CFArrayRef records = copy_records(kODNodeTypeAuthentication, kODRecordTypeUsers,
+        kODAttributeTypeUniqueID, uid, kODAttributeTypeGUID, &error);
+    enum result result = AUTH_UNAVAILABLE;
+    if (!records)
+        goto done;
+    CFIndex count = CFArrayGetCount(records);
+    if (count > 1) {
+        result = AUTH_UID_AMBIGUOUS;
+        goto done;
+    }
+    if (error)
+        goto done;
+    if (!count) {
+        result = AUTH_UID_MISSING;
+        goto done;
+    }
+    ODRecordRef record = (ODRecordRef)CFArrayGetValueAtIndex(records, 0);
+    uuid_t local_guid, auth_guid;
+    if (!read_guid(local, local_guid) || !read_guid(record, auth_guid))
+        goto done;
+    if (uuid_compare(local_guid, auth_guid)) {
+        result = AUTH_GUID_MISMATCH;
+        goto done;
+    }
+    bool allowed = ODRecordAuthenticationAllowed(record, &error);
+    if (allowed && !error)
+        result = NEW_ADMIN;
+    else
+        result = !allowed && account_denied(error) ? AUTH_POLICY_DENIED : AUTH_POLICY_UNKNOWN;
+done:
+    if (records) CFRelease(records);
+    if (error) CFRelease(error);
+    return result;
+}
+
+static enum result observe(bool validate_account)
+{
+    CFErrorRef error = NULL;
+    CFStringRef uid = CFSTR("501");
+    CFArrayRef records = copy_records(kODNodeTypeLocalNodes, kODRecordTypeUsers,
+        kODAttributeTypeUniqueID, uid, kODAttributeTypeNFSHomeDirectory, &error);
     CFArrayRef homes = NULL;
     enum result result = DIRECTORY_ERROR;
     if (!records)
@@ -93,7 +179,7 @@ static enum result observe(bool had_empty_baseline)
         goto done;
     if (count == 0) {
         result = NOT_OBSERVED;
-    } else if (!had_empty_baseline) {
+    } else if (!validate_account) {
         result = PREEXISTING;
     } else {
         ODRecordRef record = (ODRecordRef)CFArrayGetValueAtIndex(records, 0);
@@ -105,6 +191,8 @@ static enum result observe(bool had_empty_baseline)
             CFTypeRef home = CFArrayGetValueAtIndex(homes, 0);
             if (CFGetTypeID(home) == CFStringGetTypeID() && owns_home(home))
                 result = check_membership(record);
+            if (result == NEW_ADMIN)
+                result = check_authentication_node(record, uid);
         }
     }
 done:
@@ -117,7 +205,7 @@ done:
 static void query_timeout(int signal_number)
 {
     (void)signal_number;
-    _exit(QUERY_TIMEOUT);
+    _exit(timeout_result);
 }
 
 static uint64_t uptime_seconds(void)
@@ -127,7 +215,8 @@ static uint64_t uptime_seconds(void)
 
 int main(void)
 {
-    unsigned seconds = q8b_login_trial_seconds();
+    bool lab = false;
+    unsigned seconds = q8b_login_trial_options(&lab);
     if (!seconds || !getuid() || !geteuid())
         return NOT_ENABLED;
 
@@ -154,9 +243,14 @@ int main(void)
         }
         unsigned remaining = (unsigned)(deadline - now);
         alarm(remaining < QUERY_SECONDS ? remaining : QUERY_SECONDS);
-        last = observe(baseline);
+        last = observe(lab || baseline);
         alarm(0);
-        if (last == PREEXISTING || last == NEW_ADMIN || last == AMBIGUOUS_UID)
+        // A provisioned account must pass on the first poll. A retry could
+        // observe a different account that appeared after the trial began.
+        if (lab)
+            return last == NEW_ADMIN ? PROVISIONED_ADMIN : last;
+        if (last == PREEXISTING || last == NEW_ADMIN || last == AMBIGUOUS_UID ||
+            last >= AUTH_UID_MISSING)
             return last;
         // A failed query cannot prove absence. Allow home creation, group
         // changes and transient directory failures to settle on later polls.

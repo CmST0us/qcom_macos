@@ -13,6 +13,7 @@ extern void q8b_footprint_capture(void);
 extern unsigned q8b_activation_exits(void);
 extern void q8b_activation_report_capture(unsigned exits);
 extern void q8b_bootlog_capture(void);
+extern void q8b_loginlog_capture(void);
 static unsigned started;
 static unsigned stacks, memory;
 
@@ -21,27 +22,34 @@ static void capture_worker(void *argument, wait_result_t result) {
   (void)result;
   thread_set_thread_name(current_thread(), "boot_process_probe");
   unsigned ram = 0, last_exits = 0, attempts = 0, scans = 0;
-  unsigned duration = 0, summary_checks = 0;
+  unsigned duration = 0, summary_checks = 0, login = 0, persist = 0;
   uint64_t next_scan = 0, next_summary = 0;
   // Leave room for one extra character so longer exception filters cannot match.
   char name[sizeof("mobileactivationd") + 1];
-  const int reports = stacks == 1 && memory == 1 &&
-      PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) && ram == 1 &&
+  const int ram_trace = stacks == 1 && memory == 1 &&
+      PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) && ram == 1;
+  const int reports = ram_trace &&
       PE_parse_boot_arg_str("exc-name", name, sizeof name) && !strcmp(name, "mobileactivationd");
+  PE_parse_boot_argn("autoreset", &duration, sizeof duration);
+  const int login_trial = ram_trace && !reports && duration >= 100 && duration <= 1440 &&
+      PE_parse_boot_argn("data-persist", &persist, sizeof persist) && persist == 0 &&
+      PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1;
   if (reports) {
-    PE_parse_boot_argn("autoreset", &duration, sizeof duration);
     clock_interval_to_deadline(50, NSEC_PER_SEC, &next_summary);
     printf("[Q8B] activation-report enabled\n");
+  } else if (login_trial) {
+    // The optional login observer publishes once near the end of the RAM trial.
+    clock_interval_to_deadline(duration - 82, NSEC_PER_SEC, &next_summary);
   }
   for (;;) {
     if (nprocs > 0) {
       if (memory == 1) q8b_footprint_capture();
       if (stacks == 1) boot_process_capture(reports);
-      // The guest queries logd at 60s. A healthy service can produce a
-      // summary without ever triggering a DiagnosticReports scan.
-      if (reports && summary_checks < 16 && mach_absolute_time() >= next_summary) {
+      // An ordinary service can report an error without crashing.
+      if ((reports || login_trial) && summary_checks < 16 && mach_absolute_time() >= next_summary) {
         ++summary_checks;
-        q8b_bootlog_capture();
+        if (reports) q8b_bootlog_capture();
+        else q8b_loginlog_capture();
         clock_interval_to_deadline(6, NSEC_PER_SEC, &next_summary);
       }
       if (reports && scans < 16) {
