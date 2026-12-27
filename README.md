@@ -40,7 +40,7 @@ Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` �
 
 **Q8B 已在真机通过原生 macOS 桌面和 Finder 交互验收。** 第 35 轮用独立 RAM 卷上的临时管理员在原生登录窗口输入密码。WindowServer、loginwindow、Finder 和 Dock 在 334 个连续快照中共同运行了 666 秒。实测打开 Finder、进入“应用程序”、后退、关闭窗口和从 Dock 重新打开。板载 CPU 执行软件 Metal 合成，GOP 回读 1920×1080 画面。串口提供键鼠输入，`make m4-console M4_NET=1` 为 en0 提供 IPv4。
 
-按 [独立 RAM 卷复现桌面](./docs/m4.md#独立-ram-卷复现桌面)生成个人测试卷。原始种子和持久化 Data 分别核验。第 34 轮从空白卷走原生设置助理，完成许可确认后仍有 OD 5103 和 PAM 9。独立刷机包默认使用空白初装种子。首次建账与冷启动复用用户需分别验证。
+按 [独立 RAM 卷复现桌面](./docs/m4.md#独立-ram-卷复现桌面)生成个人测试卷。独立刷机包默认使用空白初装种子。第 34、36 轮从空白卷走原生设置助理，首次设置密码时出现 APFS 卷解锁记录错误和 OD 5103，完成许可确认后登录仍返回 PAM 9。首次建账和冷启动复用用户仍待解决。
 
 `M4_TRACE=login` 可同时观察设置助理、账户服务、登录窗口和 WindowServer。`M4_TRACE=auth` 额外收集普通登录过程的数字事件摘要。原版激活服务仍有 OIC 校验失败记录。用 `make m4-display-verify` 验收显示，用 `make m4-verify` 核对 Finder 和 Dock 的持续运行情况。详见 [M4 构建、取证和诊断](./docs/m4.md)与[逐轮实测结果](./docs/milestones.md)。
 

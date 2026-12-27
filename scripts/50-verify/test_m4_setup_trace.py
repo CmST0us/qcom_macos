@@ -104,6 +104,27 @@ class DesktopFrameTests(unittest.TestCase):
         self.assertIn("预置卷直接进入登录窗口", out.getvalue())
         self.assertIn("桌面进程持续运行", out.getvalue())
 
+    def test_round_36_first_setup_reaches_login_but_not_desktop(self):
+        tag = "m3b-8c5a14e3"
+        directory = ROOT / "out/hardware-captures" / tag
+        if not (directory / "logwin.bin").is_file():
+            self.skipTest("Round 36 capture unavailable")
+        verify = runpy.run_path(str(ROOT / "scripts/50-verify/m3b-logs.py"))["main"]
+        with patch.object(graphics, "write_png"), redirect_stdout(StringIO()) as output:
+            with patch.object(sys, "argv", ["m3b-logs.py", "--tag", tag, "--graphics", "display"]):
+                self.assertEqual(verify(), 0)
+            with patch.object(sys, "argv", ["m3b-logs.py", "--tag", tag, "--graphics", "desktop"]):
+                self.assertEqual(verify(), 1)
+        text = output.getvalue()
+        self.assertIn("已核实 415 槽的实际种子身份 812899f90855", text)
+        self.assertIn("认证节点用户一致，账户策略允许认证", text)
+        self.assertNotIn("预置管理员", text)
+        self.assertIn("OD 密码更改返回错误 错误码=5103 次数=1 首次=486s", text)
+        for pid, seconds in ((1341, 494), (2600, 1208)):
+            self.assertIn(f"PID={pid} PAM 认证失败 错误码=9 次数=1 首次={seconds}s", text)
+        self.assertEqual(text.count("[FAIL]"), 1)
+        self.assertIn("M4 desktop 验收失败 桌面进程未全部运行", text)
+
     def test_boot_before_gop_registration_and_desktop_restart(self):
         previous = self.desktop.replace("login=109", "login=107")
         self.verify(["[initproc] pid=1 name=launchd", self.slot(1265, previous),
