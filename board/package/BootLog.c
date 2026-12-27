@@ -797,7 +797,7 @@ static unsigned mapping_status;
 int q8b_volume_trace;
 static struct q8b_login_progress create_progress, get_progress;
 static unsigned volume_create_errno, volume_get_errno, account_done, account_status;
-static struct q8b_volume_counts open_counts, fsync_counts, blockmap_counts;
+static struct q8b_volume_counts open_counts, diskopen_counts, fsync_counts, blockmap_counts;
 
 static void volume_count(struct q8b_volume_counts *counts, unsigned failed) {
   __atomic_fetch_add(&counts->calls, 1, __ATOMIC_RELAXED);
@@ -808,7 +808,10 @@ static void volume_count(struct q8b_volume_counts *counts, unsigned failed) {
 }
 
 void q8b_volume_ioctl(unsigned enxio) { volume_count(&ioctl_counts, enxio); }
-void q8b_volume_open(unsigned enxio) { volume_count(&open_counts, enxio); }
+void q8b_volume_open(unsigned enxio, unsigned disk) {
+  volume_count(&open_counts, enxio);
+  if (disk) volume_count(&diskopen_counts, enxio);
+}
 void q8b_volume_fsync(unsigned enxio) { volume_count(&fsync_counts, enxio); }
 void q8b_volume_blockmap(unsigned enxio) { volume_count(&blockmap_counts, enxio); }
 void q8b_volume_bio(unsigned enxio) { volume_count(&bio_counts, enxio); }
@@ -1023,6 +1026,8 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       volume_row(row, sizeof row, "mapping", &mapping_counts);
       at = put(out, at, cap, row, sizeof row);
       volume_row(row, sizeof row, "open", &open_counts);
+      at = put(out, at, cap, row, sizeof row);
+      volume_row(row, sizeof row, "diskopen", &diskopen_counts);
       at = put(out, at, cap, row, sizeof row);
       volume_row(row, sizeof row, "fsync", &fsync_counts);
       at = put(out, at, cap, row, sizeof row);

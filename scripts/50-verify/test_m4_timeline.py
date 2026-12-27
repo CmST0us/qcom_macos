@@ -308,6 +308,42 @@ class TimelineTests(unittest.TestCase):
 
 
 class LocalCaptureTests(unittest.TestCase):
+    def test_read_error_control_uses_the_same_loader_kernel_and_runtime(self):
+        tags = ("m3b-7d744fd6", "m3b-749ebc70")
+        manifests = [timeline.CAPTURES / tag / "trial.json" for tag in tags]
+        if not all(path.exists() for path in manifests):
+            self.skipTest("需要第 58、59 轮采集")
+        left, right = map(timeline.read_manifest, manifests)
+        for key in ("loader_sha256", "kernel_sha256", "addon_sha256", "trustcache", "vroot",
+                    "base_sha256", "store_seed_sha256", "data_uuid", "memory_mib", "store_generation"):
+            self.assertEqual(left[key], right[key], key)
+        self.assertEqual(left["boot_args"].replace(tags[0], tags[1]), right["boot_args"])
+        self.assertEqual(left["boot_id_after"], right["boot_id"])
+        self.assertNotEqual(left["ram_seed_identity"], right["ram_seed_identity"])
+        self.assertEqual(len({trial[key] for trial in (left, right)
+                              for key in ("store_before", "store_after")}), 1)
+        self.assertEqual([timeline.summarize(tag)["apfs_get_err6_count"] for tag in tags], [5, 0])
+
+    def test_short_volume_trials_separate_disk_opens_from_all_devices(self):
+        cases = (("m3b-9e783539", 5, 22.086246), ("m3b-0aa54b19", 0, None),
+                 ("m3b-7d744fd6", 5, 21.516252))
+        for tag, count, first in cases:
+            directory = timeline.CAPTURES / tag
+            if not directory.exists():
+                self.skipTest("需要第 56–58 轮采集")
+            result = timeline.summarize(tag)
+            self.assertEqual(result["apfs_get_err6_count"], count)
+            self.assertEqual(result["apfs_get_err6_s"], first)
+            self.assertEqual(result["apfs_create_err6_count"], 0)
+            blob = (directory / "logwin.bin").read_bytes()
+            slots = list(graphics._slots(blob, READER["header"](blob), tag))
+            _, ui, _, last = slots[-1]
+            self.assertEqual(ui["geterr"], "6" if count else "0")
+            self.assertEqual(ui["createerr"], "0")
+            if tag == "m3b-7d744fd6":
+                self.assertIn("[q8b-volume] open calls=2711 enxio=49 ", last)
+                self.assertIn("[q8b-volume] diskopen calls=12 enxio=0 ", last)
+
     def test_reference_captures(self):
         captures = {
             "m3b-efc4bda1": dict(

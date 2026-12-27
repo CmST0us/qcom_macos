@@ -42,17 +42,20 @@
 
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
-@@ -3807,3 +3807,9 @@
+@@ -3807,3 +3807,12 @@
  	_err = (*vp->v_op[vnop_open_desc.vdesc_offset])(&a);
  	DTRACE_FSINFO(open, vnode_t, vp);
 +
 +	extern int q8b_volume_trace;
 +	if (__improbable(q8b_volume_trace) && (vp->v_type == VBLK || vp->v_type == VCHR)) {
-+		extern void q8b_volume_open(unsigned);
-+		q8b_volume_open(_err == ENXIO);
++		extern dev_t chrtoblk(dev_t);
++		extern void q8b_volume_open(unsigned, unsigned);
++		/* Raw disks have a block peer. Ignore unrelated character devices in diskopen. */
++		const bool disk = vp->v_type == VBLK || chrtoblk(vp->v_rdev) != NODEV;
++		q8b_volume_open(_err == ENXIO, disk);
 +	}
 
-@@ -4151,6 +4157,18 @@
+@@ -4151,6 +4160,18 @@
  	_err = (*vp->v_op[vnop_ioctl_desc.vdesc_offset])(&a);
  	DTRACE_FSINFO(ioctl, vnode_t, vp);
 
@@ -71,7 +74,7 @@
  	return _err;
  }
 
-@@ -4382,3 +4400,9 @@
+@@ -4382,3 +4403,9 @@
  	_err = (*vp->v_op[vnop_fsync_desc.vdesc_offset])(&a);
  	DTRACE_FSINFO(fsync, vnode_t, vp);
 +
@@ -81,7 +84,7 @@
 +		q8b_volume_fsync(_err == ENXIO);
 +	}
 
-@@ -6393,3 +6417,9 @@
+@@ -6393,3 +6420,9 @@
  	_err = (*vp->v_op[vnop_blockmap_desc.vdesc_offset])(&a);
  	DTRACE_FSINFO(blockmap, vnode_t, vp);
 +
