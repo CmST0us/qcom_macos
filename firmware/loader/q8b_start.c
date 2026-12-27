@@ -746,6 +746,7 @@ static int append_rtc_arg(CHAR16 *args, UINTN length, UINT64 stamp) {
 static void append_trial_rtc(CHAR16 *args, UINTN length, EFI_RUNTIME_SERVICES *rt,
                              struct physical_counter (*read_counter)(void), LOGBUF *lb) {
     int timed_trial = 0, ram = 0, duplicate = 0;
+    int login = 0, persist = 0, fua = 0, incompatible = 0;
     const CHAR16 *cursor = args;
     const CHAR16 *end = args + length;
     while (cursor < end) {
@@ -757,10 +758,15 @@ static void append_trial_rtc(CHAR16 *args, UINTN length, EFI_RUNTIME_SERVICES *r
         timed_trial |= arg_equals(start, cursor, "exc-name=mobileactivationd") ||
                        arg_equals(start, cursor, "q8b-login-trace=1");
         ram |= arg_equals(start, cursor, "q8b-ram=1");
+        login |= arg_equals(start, cursor, "q8b-login-trace=2");
+        persist |= arg_equals(start, cursor, "data-persist=2");
+        fua |= arg_equals(start, cursor, "data-fua=1");
+        incompatible |= arg_equals(start, key_end, "q8b-ram") || arg_equals(start, key_end, "lab") ||
+                        arg_equals(start, key_end, "data-reset") || arg_equals(start, key_end, "data-init-empty");
         if (arg_equals(start, key_end, "q8b-rtc") || earlier_key(args, start, key_end - start))
             duplicate = 1;
     }
-    if (!timed_trial || !ram) return;
+    if (!(timed_trial && ram) && !(login && persist && fua && !incompatible)) return;
 
     EFI_TIME time = {0};
     if (duplicate || !rt || !rt->GetTime ||

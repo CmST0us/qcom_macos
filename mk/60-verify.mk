@@ -1,10 +1,13 @@
 .PHONY: qemu-smoke qemu-fastboot qemu-usb-boot usb-smoke usb-boot-smoke verify-tla verify-repo
 
-.PHONY: qemu-m3b m3b-verify
-qemu-m3b:
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(M3B_PROFILE)" --boot-mode m3b --timeout 60)
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(M3B_PROFILE)" --boot-mode m3b-bad-crc --timeout 30)
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(M3B_PROFILE)" --boot-mode m3b-truncated --timeout 30)
+# Each QEMU mode owns its disk, NVRAM and log directory. A parallel make
+# can validate the same immutable trial against independent failure modes.
+M3B_QEMU_CASES := qemu-case-m3b qemu-case-m3b-bad-crc qemu-case-m3b-truncated
+.PHONY: qemu-m3b m3b-verify $(M3B_QEMU_CASES) qemu-case-m3b-bad-base
+qemu-m3b: $(M3B_QEMU_CASES)
+$(M3B_QEMU_CASES) qemu-case-m3b-bad-base:
+	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(M3B_PROFILE)" \
+		--boot-mode $(patsubst qemu-case-%,%,$@) --timeout $(if $(filter qemu-case-m3b,$@),60,30))
 
 m3b-verify:
 	@"$(Q8B_PYTHON)" ./scripts/50-verify/m3b-logs.py $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
@@ -43,5 +46,16 @@ m4-display-verify m4-verify:
 
 .PHONY: qemu-m4
 qemu-m4: override M3B_PROFILE = m3b-resume
-qemu-m4: qemu-m3b
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile m3b-resume --boot-mode m3b-bad-base --timeout 30)
+qemu-m4: qemu-m3b qemu-case-m3b-bad-base
+
+.PHONY: m4-volume-state m4-signin-verify m4-replay
+m4-replay:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-replay.py $(if $(filter json,$(M4_FORMAT)),--json,)
+
+m4-volume-state:
+	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" "$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-volume-state.py --tag "$(M3B_TAG)"
+
+m4-signin-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-signin.py --first "$(M4_FIRST)" --second "$(M4_SECOND)" \
+		$(if $(M4_OBSERVED_SETUP),--observed-setup "$(M4_OBSERVED_SETUP)",) \
+		$(if $(M4_OBSERVED_LOGIN),--observed-login "$(M4_OBSERVED_LOGIN)",)

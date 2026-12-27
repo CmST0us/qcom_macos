@@ -2,6 +2,12 @@
 
 .PHONY: m4-console m4-slirp
 M4_NET ?= 0
+
+.PHONY: m4-preflight m4-cycle
+m4-preflight m4-cycle:
+	@Q8B_MAKE="$(M3B_SUBMAKE)" Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u -B \
+		./scripts/40-deploy/m4-cycle.py $(if $(filter m4-preflight,$@),--preflight,)
+
 m4-slirp:
 	@pkg-config --atleast-version=4.9 slirp || { echo "需要 libslirp 4.9 或更高版本和 pkg-config" >&2; exit 1; }
 	@mkdir -p build/m4

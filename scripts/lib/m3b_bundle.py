@@ -17,7 +17,8 @@ import zlib
 from m3b_trial import TRIAL, pending_trial
 from m4_graphics import LARGE_TRIAL_ARGS
 from m4_ram import configured_seed
-from m4_standalone import validate_auth_kernel, validate_sidecars
+from m4_signin import persistent_login
+from m4_standalone import validate_auth_kernel, validate_renderer, validate_sidecars
 
 TOP = Path(__file__).resolve().parents[2]
 UNIXNU = TOP / "third_party/UniXNU"
@@ -26,6 +27,22 @@ sys.path.insert(0, str(UNIXNU / "drivers/DarwinBoot/Test"))
 sys.path.insert(0, str(UNIXNU / "scripts"))
 import packed_ramdisk  # noqa: E402
 from unixnu.runtime import seed_uuid  # noqa: E402
+from unixnu.util import Error as SeedError  # noqa: E402
+
+
+def ram_volume_uuid(original, candidate, first_install):
+    try:
+        return seed_uuid(UNIXNU, SimpleNamespace(read_bytes=lambda: candidate))
+    except SeedError:
+        if not first_install:
+            raise
+        # APFS keeps older superblocks after a temporary sibling is removed.
+        # Only accept a clean, single-volume clone of this exact Data seed.
+        from m4_seed_layout import validate_container_seed
+        try:
+            return validate_container_seed(original, candidate)
+        except ValueError as error:
+            raise SystemExit(f"Invalid first-install APFS layout: {error}") from error
 
 
 def compress(data, directory):
@@ -50,12 +67,12 @@ def compress(data, directory):
 
 
 def pack(stage, out, seconds, display=False, delta_base=None, session="persistent", uart=False, trace=False,
-         ram_seed=None):
+         ram_seed=None, *, first_install=False):
     with pending_trial(out) as work:
-        build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed)
+        build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install)
 
 
-def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed):
+def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install=False):
     meta = json.loads((stage / "manifest.json").read_text())
     if meta["profile"] not in ("m3b-init", "m3b-resume") or "PackedRAMDisk" not in meta["adt_memory_map"]:
         raise SystemExit("Stage an M3b profile with a packed Data seed")
@@ -83,12 +100,14 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     # Keep the original seed in the persisted header checks. Only substitute
     # the RAM image in the one-shot payload, after verifying its own UUID.
     ram_metadata = {}
+    if first_install and (ram_seed is None or trace not in ("login", "auth")):
+        raise SystemExit("An alternate first-install volume requires a RAM seed and login or auth diagnostics")
     if ram_seed is not None:
         if session != "setup" or meta.get("boot_mode") != "oneshot" or b"[q8b-seed] identity=" not in kernel:
             raise SystemExit("A separate Data seed requires a one-shot RAM setup and a seed-reporting kernel")
         alternate = ram_seed.read_bytes()
         size, extents = packed_ramdisk.regions(alternate)
-        if size != logical or seed_uuid(UNIXNU, SimpleNamespace(read_bytes=lambda: alternate)) != volume_uuid:
+        if size != logical or ram_volume_uuid(seed, alternate, first_install) != volume_uuid:
             raise SystemExit("Configured RAM Data size or APFS volume UUID does not match this kernel")
         ram_metadata = dict(ram_seed_identity=packed_ramdisk.seed_identity(size, extents),
                             ram_seed_sha256=hashlib.sha256(alternate).hexdigest(),
@@ -99,7 +118,10 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     base = staged["BOOT_ARGS.TXT"].decode("ascii").strip()
     if any(word.partition("=")[0] == "lab" for word in base.split()):
         raise SystemExit("Restage without a preset lab volume")
-    if ram_seed is not None and trace in ("login", "auth"):
+    if first_install:
+        # The account observer still has to see an empty directory first.
+        ram_metadata["ram_first_install"] = True
+    elif ram_seed is not None and trace in ("login", "auth"):
         # Only the account observer interprets lab. Other trace modes
         # use the independently measured logical seed and need no extra flag.
         base += " lab=1"
@@ -109,8 +131,13 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if "log-reserve=1024" not in base.split():
         raise SystemExit("Restage with the 1024 MiB log reservation")
     large = meta.get("memory_mib") == 12256
-    if meta.get("memory_mib", 6144) != 6144 and (not large or session != "setup"):
-        raise SystemExit("The large Q8B memory trial requires M4_SESSION=setup")
+    signin = session == "signin"
+    if signin and (trace != "auth" or not large or not uart or not delta_base or not display
+                   or meta["profile"] != "m3b-resume" or seconds < 100
+                   or b"[Q8B] persistent login period=" not in kernel):
+        raise SystemExit("M4_SESSION=signin requires the UFS login kernel, auth, UART, 12256 MiB and >=100s")
+    if meta.get("memory_mib", 6144) != 6144 and (not large or session not in ("setup", "signin")):
+        raise SystemExit("The large Q8B memory trial requires M4_SESSION=setup or signin")
     # Auth adds a second userspace observer to the same login trial and EFI clock.
     kernel_trace = "login" if trace == "auth" else trace
     # The 447-slot log uses a four-second middle interval on extended RAM
@@ -120,19 +147,22 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         maximum = 1440
     if not 15 <= seconds <= maximum:
         raise SystemExit(f"Observation window must be in 15..{maximum} seconds for this profile")
-    if session != "persistent":
+    if session == "setup":
         if not delta_base or not display or seconds < 100 or meta["profile"] != "m3b-resume":
             raise SystemExit("A RAM trial requires a delta bundle, an initialized board and at least 100 seconds")
         if [arg for arg in base.split() if arg.startswith("data-persist=")] != ["data-persist=2"]:
             raise SystemExit("Unexpected store policy before RAM trial")
         if b"writable RAM Data online" not in kernel:
             raise SystemExit("Rebuild m3b-kernel with writable RAM trial support")
-        # A swap file on a RAM disk consumes wired pages under pressure.
-        base = base.replace("data-persist=2", "data-persist=0 q8b-ram=1 vm_compressor=2")
+        base = base.replace("data-persist=2", "data-persist=0 q8b-ram=1")
+    if session in ("setup", "signin"):
+        # Hold the same compressor budget in RAM and UFS trials. Keep swap
+        # writes off the disk when measuring the two persistent sessions.
+        base += " vm_compressor=2"
         if large:
             base += " " + " ".join(LARGE_TRIAL_ARGS)
-    if trace and (not uart or session != "setup" or b"process worker stacks=" not in kernel):
-        raise SystemExit("UI tracing requires the diagnostic kernel, M4_UART=1 and M4_SESSION=setup")
+    if trace and (not uart or session not in ("setup", "signin") or b"process worker stacks=" not in kernel):
+        raise SystemExit("UI tracing requires the diagnostic kernel, M4_UART=1 and M4_SESSION=setup or signin")
     if trace == "auth":
         if meta.get("boot_mode") != "oneshot":
             raise SystemExit("Auth requires a one-shot M3b resume trial")
@@ -140,7 +170,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     service_traces = {
         "network": "boot-ui-focus3=mdmclient",
         "activation": "exc-name=mobileactivationd",
-        "login": "q8b-login-trace=1",
+        "login": "q8b-login-trace=2" if signin else "q8b-login-trace=1",
     }
     # EFI would append a clock even if the manifest selected an untimed trial.
     staged_words = base.split()
@@ -199,7 +229,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if not large:
         base += " q8b-isa-log=1"
     # FUA applies to direct UFS writes only. RAM trials need the command-line space.
-    if session == "persistent":
+    if session != "setup":
         base += " data-fua=1"
     args = (f"{base} exec-log=1 storage-probe=1 log-sys=1 "
             f"launchdsuffix=release build-tag={tag} autoreset={seconds}").encode("ascii")
@@ -221,8 +251,11 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit("Invalid Q8B mount runtime")
         if delta_base and (len(addon) > 64 * 1024**2 or b"GPUBundles/XnuCpuMetal.bundle/" not in addon):
             raise SystemExit("Missing or oversized Metal addon")
-        validate_sidecars(addon, trust, activation=trace == "activation", login=trace == "login",
-                          auth=trace == "auth", trial_flags=trial_flags)
+        if signin:
+            trial_flags["addon_files"] = validate_renderer(addon, trust, auth=True, trial_flags=trial_flags)
+        else:
+            validate_sidecars(addon, trust, activation=trace == "activation", login=trace == "login",
+                              auth=trace == "auth", trial_flags=trial_flags)
         extra = trust + addon + struct.pack("<2I", len(trust), len(addon))
     data = b"".join(parts) + extra + struct.pack("<4I", *map(len, parts))
     if len(data) > 256 * 1024**2:
@@ -256,15 +289,21 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if display:
         info["display"] = True
         info["memory_mib"] = meta.get("memory_mib", 6144)
-    if session != "persistent":
+        if b"shotstat=%u/%u/%u/%u/%u/%u/%u" in kernel:
+            info["shot_stats"] = True
+        if uart and b"createerr=%u acctdone=%u acctstatus=%u" in kernel:
+            info["live_progress"] = True
+    if session == "setup":
         info["ram_trial"] = session
         info["ram_policy"] = 3 if large else 2
         if b"[q8b-seed] identity=" in kernel:
             info["ram_seed_report"] = True
         if b"[q8b-ram-io] sync=" in kernel:
             info["ram_io_report"] = True
-        if uart and b" net=%u ntx=%u nrx=%u nerr=%u" in kernel:
-            info["uart_ethernet"] = True
+    if signin:
+        info["persistent_login"] = True
+    if session in ("setup", "signin") and uart and b" net=%u ntx=%u nrx=%u nerr=%u" in kernel:
+        info["uart_ethernet"] = True
     if trace == "activation":
         info["activation_reports"] = True
         info["bootlog_summary"] = True
@@ -283,6 +322,8 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if ram_metadata:
         info.update(ram_metadata)
         configured_seed(info)
+    if signin:
+        persistent_login(info)
     (work / "BOOT_XNU.FLAG").write_bytes(blob)
     (work / "trial.json").write_text(json.dumps(info, indent=2) + "\n")
     print(f"[m3b] {tag} {len(data)} -> {len(blob)} bytes, CRC32 {crc:08x}, Data {identity}")
@@ -295,11 +336,12 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--display", action="store_true", help="Enable Q8B GOP graphics and capture one scanout")
     parser.add_argument("--delta-base", type=Path, help="Read-only copy of the on-board ESP kernel for QFD3")
-    parser.add_argument("--session", choices=("persistent", "setup"), default="persistent")
+    parser.add_argument("--session", choices=("persistent", "setup", "signin"), default="persistent")
     parser.add_argument("--ram-seed", type=Path, help="Separate 10 GiB Data image for a one-shot RAM trial")
+    parser.add_argument("--first-install", action="store_true", help="Expect an empty alternate Data image")
     parser.add_argument("--uart", action="store_true", help="Use the debug UART for live GOP previews and HID")
     parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation", "login", "auth"),
                         help="Trace setup, registration, activation or first-user login with optional public logs")
     options = parser.parse_args()
     pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
-         options.uart, options.trace, options.ram_seed)
+         options.uart, options.trace, options.ram_seed, first_install=options.first_install)

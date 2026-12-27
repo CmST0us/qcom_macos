@@ -5,6 +5,7 @@
 #include <kern/misc_protos.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include "Q8BSignIn.h"
 #include <string.h>
 
 extern int nprocs;
@@ -31,14 +32,15 @@ static void capture_worker(void *argument, wait_result_t result) {
   const int reports = ram_trace &&
       PE_parse_boot_arg_str("exc-name", name, sizeof name) && !strcmp(name, "mobileactivationd");
   PE_parse_boot_argn("autoreset", &duration, sizeof duration);
-  const int login_trial = ram_trace && !reports && duration >= 100 && duration <= 1440 &&
+  const int ram_login = ram_trace && !reports && duration >= 100 && duration <= 1440 &&
       PE_parse_boot_argn("data-persist", &persist, sizeof persist) && persist == 0 &&
       PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1;
+  const int login_trial = ram_login || (stacks == 1 && memory == 1 && q8b_persistent_login());
   if (reports) {
     clock_interval_to_deadline(50, NSEC_PER_SEC, &next_summary);
     printf("[Q8B] activation-report enabled\n");
   } else if (login_trial) {
-    // The optional login observer publishes once near the end of the RAM trial.
+    // The optional login observer publishes once near the end of the trial.
     clock_interval_to_deadline(duration - 82, NSEC_PER_SEC, &next_summary);
   }
   for (;;) {

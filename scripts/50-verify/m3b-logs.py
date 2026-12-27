@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from m4_ram import configured_seed  # noqa: E402
+from m4_signin import persistent_login  # noqa: E402
 
 READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
 BLOCK = 4096
@@ -69,10 +70,10 @@ def preboot(text, trial, resume, errors):
     persist = "0" if trial.get("ram_trial") else "2"
     if [a for a in args[0] if a.startswith("q8b-ram=")] != (["q8b-ram=1"] if trial.get("ram_trial") else []):
         errors.append("内存 Data 模式与试验清单不符")
-    if trial.get("ram_policy") in (2, 3):
+    if trial.get("ram_policy") in (2, 3) or trial.get("persistent_login"):
         if [a for a in args[0] if a.startswith("vm_compressor=")] != ["vm_compressor=2"]:
             errors.append("内存试验需要唯一的 vm_compressor=2")
-    if trial.get("ram_policy") == 3:
+    if trial.get("ram_policy") == 3 or trial.get("persistent_login"):
         sys.path.insert(0, str(ROOT / "scripts/lib"))
         from m4_graphics import large_trial_args_match
         if trial.get("memory_mib") != 12256 or not large_trial_args_match(args[0]):
@@ -143,6 +144,21 @@ def ram_sample(lines, index, expected, require_io, last):
         print(io[0].decode())
 
 
+def check_login_runtime(slot, messages, expected):
+    # An interrupted installation can leave old files and still start renderd.
+    rows = re.findall(r"^A files=(-?\d+) wr=(\d+) same=(\d+) fail=0 err=0 mount=5/0(?: |$)", slot, re.M)
+    if len(rows) != 1 or slot.count("A files=") != 1:
+        raise ValueError("图形组件安装记录缺失、重复或失败")
+    files, written, same = map(int, rows[0])
+    if files != expected or written + same != files:
+        raise ValueError("图形组件安装数量与一次性包不符")
+    report = re.findall(r"owner Data: GPU addon (\d+) files, (\d+) written, (\d+) same, "
+                        r"0 failed \(0\); GPUBundles stage 5, status 0, protected [1-9]\d* \(0\)", messages)
+    if report != rows or not re.search(r"exec: pid [1-9]\d* q8b-renderd\b", messages):
+        raise ValueError("组件保护、挂载或渲染服务启动记录不完整")
+    print(f"[M4 UFS] 运行组件 {files} 项，写入 {written} 项，复用 {same} 项")
+
+
 def persistence(blob, h, tag, resume, errors, ram=False, memory_mib=6144, ram_identity=None,
                 ram_io_report=False):
     # 只读最后一次已提交的快照，NUL 后可能仍有上一轮较长的正文。
@@ -164,13 +180,13 @@ def persistence(blob, h, tag, resume, errors, ram=False, memory_mib=6144, ram_id
         return
     print(f"[slot {n}] {row[1]}")
     counters = dict(item.split("=", 1) for item in row[1].split()[1:])
+    large = memory_mib == 12256
+    mem = re.search(r"^\[mem\] max=(\d+)MiB actual=(\d+)MiB sane=(\d+)MiB", slot, re.M)
+    if memory_mib not in (6144, 12256) or (large and (not mem or int(mem[3]) < 11 * 1024)):
+        errors.append("XNU 可用内存与试验窗口不符")
     if ram:
         if any(counters.get(k) != "0" for k in ("st", "lba", "pres", "ld", "wr", "cm", "er", "pages")):
             errors.append("内存试验访问了持久化 Data 或计数缺失")
-        large = memory_mib == 12256
-        mem = re.search(r"^\[mem\] max=(\d+)MiB actual=(\d+)MiB sane=(\d+)MiB", slot, re.M)
-        if memory_mib not in (6144, 12256) or (large and (not mem or int(mem[3]) < 11 * 1024)):
-            errors.append("XNU 可用内存与试验窗口不符")
         disk = re.search(r"^\[q8b-ram\] bytes=([1-9]\d*) wr=[1-9]\d* fail=0$", slot, re.M)
         if not disk:
             errors.append("缺少可写内存 Data 的成功证据")
@@ -250,7 +266,7 @@ def processes(messages, stages, errors):
         errors.append("缺少 launchd 之后的服务进程 exec (PID > 1)")
 
 
-def account_status(messages, *, policy=False, configured=False):
+def account_status(messages, *, policy=False, configured=False, persistent=False):
     # A normal exit is only attributable to this launch when the PID and
     # executable match in both events. Ignore the same PID's xpcproxy exit.
     # Count even a record joined to the preceding printk. A trailing "0"
@@ -268,6 +284,10 @@ def account_status(messages, *, policy=False, configured=False):
     if status & 0xff:
         return f"观察进程异常退出，等待状态={status:#x}"
     code = status >> 8
+    if persistent and policy and code == 18:
+        return "首次查询已存在持久化管理员，主目录属主、认证节点身份和账户策略核验通过"
+    if persistent and 10 <= code <= 16:
+        return f"持久化账户的认证节点或策略核验失败，退出码 {code}"
     if configured and code == 17 and policy:
         return "预置管理员、主目录属主、认证节点身份和账户策略核验通过"
     if configured and (code == 0 or 10 <= code <= 16):
@@ -340,9 +360,17 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
     ram_identity = configured
     if not configured and trial.get("ram_trial") and trial.get("ram_seed_report"):
         ram_identity = trial["seed_identity"]
-    if trial.get("account_check") and trial.get("login_trace") and trial.get("ram_trial") == "setup":
+    signin = persistent_login(trial)
+    if signin and "[Q8B] persistent login period=" not in text:
+        errors.append("内核未确认持久化登录模式")
+    if signin:
+        last = (h["slot_first"] + (h["slots_written"] - 1) % h["slot_count"] * h["slot_blocks"]) * BLOCK
+        slot = blob[last:last + h["slot_blocks"] * BLOCK].split(b"\0", 1)[0].decode(errors="replace")
+        check_login_runtime(slot, text, trial.get("addon_files", 16))
+    if trial.get("account_check") and trial.get("login_trace") and (trial.get("ram_trial") == "setup" or signin):
+        provisioned = bool(configured) and not trial.get("ram_first_install")
         print("[M4 账户]", account_status(text, policy=trial.get("account_policy") is True,
-                                       configured=bool(configured)))
+                                       configured=provisioned, persistent=signin))
         if trial.get("login_log") is True:
             from m4_loginlog import report_loginlog
             print("[M4 登录诊断]", report_loginlog(text))
@@ -407,6 +435,10 @@ def main():
         parser.error("启动清单不是续启模式")
     args.resume = trial["profile"] == "m3b-resume"
     errors = []
+    if trial.get("persistent_login"):
+        if (not all(re.fullmatch("[0-9a-f]{64}", trial.get(key, "")) for key in ("store_before", "store_after"))
+                or trial["store_before"] == trial["store_after"]):
+            errors.append("持久化登录缺少可区分的前后 Data 全区摘要")
     if trial.get("ram_trial"):
         if (not args.resume or not trial.get("display") or not trial.get("base_sha256")
                 or not re.fullmatch("[0-9a-f]{64}", trial.get("store_before", ""))
@@ -426,7 +458,7 @@ def main():
                 handoff_args = preboot(raw.decode(errors="replace"), trial, args.resume, errors)
             elif name == "early.bin":
                 early(raw)
-                if trial.get("ram_policy") in (2, 3) and b'vm: "vm_compressor_mode" is 2' not in raw:
+                if (trial.get("ram_policy") in (2, 3) or trial.get("persistent_login")) and b'vm: "vm_compressor_mode" is 2' not in raw:
                     errors.append("缺少 XNU 压缩器内存模式启动证据")
             elif name == "store.bin":
                 store(raw, trial, errors)

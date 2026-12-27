@@ -76,6 +76,12 @@ class RamSeedTests(unittest.TestCase):
     def test_configured_volume_requires_all_bindings(self):
         self.assertIsNone(configured_seed(dict(seed_identity=ORIGINAL)))
         self.assertEqual(configured_seed(TRIAL), CONFIGURED)
+        fresh = dict(TRIAL, ram_first_install=True, boot_args=TRIAL["boot_args"].removeprefix("lab=1 "))
+        self.assertEqual(configured_seed(fresh), CONFIGURED)
+        for malformed in (dict(TRIAL, ram_first_install=True), dict(fresh, ram_first_install=1),
+                          dict(ORIGINAL_TRIAL, ram_first_install=True)):
+            with self.assertRaises(ValueError):
+                configured_seed(malformed)
         regular = dict(TRIAL, login_trace=False, boot_args="q8b-ram=1 data-persist=0 vm_compressor=2")
         self.assertEqual(configured_seed(regular), CONFIGURED)
         for key in TRIAL:
@@ -88,6 +94,17 @@ class RamSeedTests(unittest.TestCase):
         for extra in (" lab=1", " data-persist=2", " data-init-empty=1", " data-reset=1"):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 configured_seed(dict(TRIAL, boot_args=TRIAL["boot_args"] + extra))
+
+    def test_blank_header_with_unexpected_bitmap_never_initializes(self):
+        data = bytearray(81 * 4096)
+        self.assertEqual(DEVICE["store_state"]({}, data), "m3b-init")
+        with self.assertRaises(SystemExit):
+            DEVICE["store_state"]({"persistent_login": True}, data)
+        with self.assertRaises(SystemExit):
+            DEVICE["store_state"]({}, data[:-1])
+        data[-1] = 1
+        with self.assertRaises(SystemExit):
+            DEVICE["store_state"]({}, data)
 
     def test_only_original_matches_store_before_and_after(self):
         for identity in (ORIGINAL, CONFIGURED):

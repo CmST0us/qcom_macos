@@ -154,6 +154,15 @@ class UserTemplateTests(unittest.TestCase):
         self.assertIn("copied=1", result)
         self.assertFalse(link.is_symlink())
 
+    def test_persistent_templates_require_timed_resume(self):
+        _, link = self.link()
+        args = "data-persist=2 q8b-login-trace=2 data-fua=1 autoreset=1440"
+        for bad in ("q8b-ram=1", "lab=1", "data-reset=1", "data-init-empty=1", "data-fua=1"):
+            self.assertEqual(self.run_phase(args=args + " " + bad), "")
+            self.assertTrue(link.is_symlink())
+        self.assertIn("copied=1", self.run_phase(args=args))
+        self.assertIn("copied=0", self.run_phase(args=args))
+
     def test_metadata_writable_copy_and_idempotent_retry(self):
         source, copy = self.link("Non_localized/A file; $()")
         os.utime(source, (1700000000, 1700000000))

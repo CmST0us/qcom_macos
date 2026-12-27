@@ -23,6 +23,7 @@ SPECS = (
     "M4Display",
     "M4RamTrial",
     "M4Console",
+    "M4BenchCycle",
 )
 
 

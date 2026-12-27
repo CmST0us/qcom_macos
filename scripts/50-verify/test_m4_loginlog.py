@@ -23,6 +23,7 @@ class LoginLogTests(unittest.TestCase):
         for bad in (records.rstrip(), records + HEADER, records.replace("host=2", "host=0"),
                     records.replace("last=1244", "last=1500"), records.replace("kind=7", "kind=34"),
                     records.replace("pid=2468", "pid=1"), records.replace("n=2", "n=3"),
+                    records.replace(" n=2 ", " n=1 "),
                     records.replace("count=1", "count=2") + EVENT, records.replace("kind=7", "kind=3"),
                     records.replace("code=9", "code=malformed"), EVENT + HEADER, EVENT, HEADER):
             with self.subTest(line=bad):
@@ -96,6 +97,14 @@ int main(void) {
         assert([predicate evaluateWithObject:e]);
         e.formatString = @"Failed creating unlock record %{public,uuid_t}.16P: failed to set unlock record: %{darwin.errno}d";
         assert([predicate evaluateWithObject:e]);
+        struct q8b_login_log other = {0};
+        e.components = @[[Number new]];
+        e.formatString = @"Failed to set unlock record (%d)";
+        assert([predicate evaluateWithObject:e] && add_event(&other, (OSLogEntryLog *)(id)e, 373));
+        assert(other.rows[0].kind == Q8B_OD_UNLOCK_WRITE_ERROR && !other.rows[0].code);
+        e.formatString = @"operation failed to get unlock record";
+        assert([predicate evaluateWithObject:e] && add_event(&other, (OSLogEntryLog *)(id)e, 374));
+        assert(other.rows[1].kind == Q8B_OD_UNLOCK_READ_ERROR && !other.rows[1].code);
         e.process = @"authorizationhost";
         e.formatString = @"pam_authenticate failed: %d";
         assert([predicate evaluateWithObject:e]);

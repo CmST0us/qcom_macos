@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// One read-only query of public log metadata from the current RAM boot.
+// One read-only query of public log metadata from the current boot.
 // Never request composed messages, string arguments, account data or payloads.
 #import <Foundation/Foundation.h>
 #import <OSLog/OSLog.h>
@@ -70,12 +70,18 @@ static unsigned classify(struct q8b_login_log *s, OSLogEntryLog *entry, unsigned
             *code = error_code(entry);
             return Q8B_OD_UNLOCK_READ_ERROR;
         }
+        // Other OS builds use a different prefix or no public integer.
+        // Count these operations without inspecting any message components.
+        if ([format localizedCaseInsensitiveContainsString:@"failed to set unlock record"])
+            return Q8B_OD_UNLOCK_WRITE_ERROR;
+        if ([format localizedCaseInsensitiveContainsString:@"failed to get unlock record"])
+            return Q8B_OD_UNLOCK_READ_ERROR;
         if ([format containsString:@"No unlock record exists"]) return Q8B_OD_UNLOCK_MISSING;
         if ([format containsString:@"Missing or invalid password attribute"] ||
             [format hasSuffix:@"Cached user does not have shadowhash data"]) return Q8B_OD_PASSWORD_MISSING;
         if ([format hasPrefix:@"Failed to verify password"]) return Q8B_OD_PASSWORD_VERIFY_ERROR;
         if ([format localizedCaseInsensitiveContainsString:@"password change not allowed"])
-            return Q8B_OD_PASSWORD_POLICY_ERROR;
+            return Q8B_OD_PASSWORD_CHANGE_RESTRICTION;
     } else if ([process isEqual:@"authorizationhost"] || [process isEqual:@"authorizationhos"]) {
         ++s->host;
         if ([format isEqual:@"Starting PAM authentication"]) return Q8B_PAM_START;
@@ -176,8 +182,8 @@ static NSPredicate *login_filter(void)
          "formatString BEGINSWITH 'Password malformed error' OR "
          "formatString BEGINSWITH 'Authentication failed with ' OR "
          "formatString BEGINSWITH 'Change password failed with ' OR "
-         "formatString CONTAINS 'failed to set unlock record:' OR "
-         "formatString CONTAINS 'failed to get unlock record:' OR "
+         "formatString CONTAINS[c] 'failed to set unlock record' OR "
+         "formatString CONTAINS[c] 'failed to get unlock record' OR "
          "formatString CONTAINS 'No unlock record exists' OR "
          "formatString CONTAINS 'Missing or invalid password attribute' OR "
          "formatString CONTAINS 'Cached user does not have shadowhash data' OR "

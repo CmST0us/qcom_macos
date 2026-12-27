@@ -58,11 +58,18 @@ struct proc {
 typedef struct proc *proc_t;
 static struct proc setup, chooser, server, login, daemon, agent;
 static proc_t list[] = {&agent, &server, &setup, &login, &chooser, &daemon};
-static bool network, activation, login_trial;
+static bool network, activation, login_trial, persistent;
 static int latest_login_pid;
 int q8b_latest_login_pid(void) { return latest_login_pid; }
 static int rename_pid, exited_pid;
 static int PE_parse_boot_argn(const char *name, void *value, int size) {
+    if (persistent) {
+        if (!strcmp(name,"q8b-login-trace") || !strcmp(name,"data-persist")) *(unsigned *)value=2;
+        else if (!strcmp(name,"data-fua")) *(unsigned *)value=1;
+        else if (!strcmp(name,"autoreset")) *(unsigned *)value=1440;
+        else return 0;
+        return 1;
+    }
     if (!strcmp(name,"q8b-ram")) { *(unsigned *)value=1; return 1; }
     if (login_trial && !strcmp(name,"q8b-login-trace")) { *(unsigned *)value=1; return 1; }
     if (network && !strcmp(name,"boot-ui-focus3")) {
@@ -71,6 +78,7 @@ static int PE_parse_boot_argn(const char *name, void *value, int size) {
     }
     return 0;
 }
+#include "Q8BSignIn.h"
 static int proc_pid(proc_t p) { return p->pid; }
 static const char *proc_best_name(proc_t p) { return p->name; }
 static task_t proc_task(proc_t p) { return &p->task; }
@@ -214,7 +222,9 @@ int main(void) {
     init(&daemon,"mbsystemadministration",327,2);
     init(&agent,"loginwindow",1262,3);
     latest_login_pid=1262;
-    for (unsigned pass=0;pass<2;++pass) {
+    for (unsigned pass=0;pass<4;++pass) {
+        persistent=pass >= 2;
+        chrono_focus_initialized=0;
         boot_process_capture(0);
         assert(published_main[2].pid==1262 && published_main[3].pid==327);
         unsigned threads=0;

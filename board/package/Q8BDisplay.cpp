@@ -5,8 +5,10 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <kern/task.h>
 #include <mach/kmod.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 
@@ -28,6 +30,9 @@ static unsigned stage, registered, opens, attempts, accepted, rejected, reason;
 static unsigned copied, retired, failed, vsyncs, lastType, lastFormat, lastStage, power;
 static unsigned surfaces, blanks, writing, shotNumber, shotSum;
 static int shotStatus;
+// BootLog is the sole caller. It samples these totals before export, so a
+// successful shot and its attempt number first appear together next round.
+static unsigned shotAttempts, shotBusy, shotChanged, shotAllocFail, shotSuccess, shotTry, shotTimeout;
 static unsigned long long lastBytes, copyTicks;
 static int lastClient, compositor;
 static IOReturn clientStatus, lastTransfer;
@@ -229,11 +234,13 @@ unsigned q8b_display_status(char *row, unsigned cap) {
     return (unsigned)snprintf(row, cap,
         "[q8b-gop] stage=%u reg=%u open=%u/%u client=%d/%u/%x ws=%d vsync=%u power=%u "
         "swap=%u/%u reason=%u format=%x step=%u copy=%u bytes=%llu ticks=%llu fail=%u status=%x "
-        "retire=%u cpu=%u/%u surface=%u blank=%u shot=%d/%u/%08x",
+        "retire=%u cpu=%u/%u surface=%u blank=%u shot=%d/%u/%08x "
+        "shotstat=%u/%u/%u/%u/%u/%u/%u",
         stage, registered, opens, attempts, lastClient, lastType, clientStatus, compositor, vsyncs, power,
         accepted, rejected, reason, lastFormat, lastStage, copied, lastBytes, copyTicks, failed, lastTransfer,
         retired, native_legacy_formats[8], native_legacy_formats[9], surfaces, blanks,
-        shotStatus, shotNumber, shotSum);
+        shotStatus, shotNumber, shotSum,
+        shotAttempts, shotBusy, shotChanged, shotAllocFail, shotSuccess, shotTry, shotTimeout);
 }
 }
 
@@ -263,6 +270,44 @@ extern "C" unsigned q8b_display_preview(uint16_t *pixels, unsigned divisor) {
     return frame;
 }
 
+// Keep retries within one BootLog slot. Check the deadline between rows so
+// even a slow read can be discarded without publishing a partial frame.
+static uint32_t readShot(uint32_t *pixels, uint64_t deadline, unsigned &attempt) {
+    constexpr unsigned maxAttempts = 3;
+    constexpr unsigned retryMs = 11;
+    const auto *src = reinterpret_cast<const volatile uint32_t *>(scanout->getVirtualAddress());
+    const size_t stride = video.v_rowBytes / sizeof(*pixels);
+    for (attempt = 1; attempt <= maxAttempts; ++attempt) {
+        if (attempt > 1) {
+            uint64_t wake;
+            clock_interval_to_deadline(retryMs, NSEC_PER_MSEC, &wake);
+            if (wake >= deadline) break;
+            IOSleep(retryMs);
+        }
+        if (mach_absolute_time() >= deadline) break;
+        const uint32_t frame = __atomic_load_n(&copied, __ATOMIC_ACQUIRE);
+        if (!frame) return 0;
+        ++shotAttempts;
+        if (__atomic_load_n(&writing, __ATOMIC_ACQUIRE)) {
+            ++shotBusy;
+            continue;
+        }
+        for (size_t y = 0; y < video.v_height; ++y) {
+            for (size_t i = y * stride; i < (y + 1) * stride; ++i) pixels[i] = src[i];
+            if (mach_absolute_time() >= deadline) {
+                ++shotTimeout;
+                return 0;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&writing, __ATOMIC_ACQUIRE)) ++shotBusy;
+        else if (__atomic_load_n(&copied, __ATOMIC_ACQUIRE) != frame) ++shotChanged;
+        else return frame;
+    }
+    if (attempt <= maxAttempts) ++shotTimeout;
+    return 0;
+}
+
 // Capture only the mapped GOP, after a completed copy. The driver can still
 // present while the existing BootLog export writer drains this private snapshot.
 extern "C" void q8b_display_export(unsigned now, const char *tag) {
@@ -271,15 +316,17 @@ extern "C" void q8b_display_export(unsigned now, const char *tag) {
         !PE_parse_boot_argn("q8b-shot", &when, sizeof when) || !when || now < when ||
         strlen(tag) != 12 || strncmp(tag, "m3b-", 4)) return;
 
-    const uint32_t frame = __atomic_load_n(&copied, __ATOMIC_ACQUIRE);
-    if (!frame || __atomic_load_n(&writing, __ATOMIC_ACQUIRE)) return;
+    uint64_t deadline;
+    clock_interval_to_deadline(120, NSEC_PER_MSEC, &deadline);
     const uint32_t bytes = (uint32_t)(video.v_height * video.v_rowBytes);
     auto *pixels = static_cast<uint32_t *>(IOMallocData(bytes));
-    if (!pixels) return;
-    const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(scanout->getVirtualAddress());
-    for (uint32_t i = 0; i < bytes / 4; ++i) pixels[i] = src[i];
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&writing, __ATOMIC_ACQUIRE) || __atomic_load_n(&copied, __ATOMIC_ACQUIRE) != frame) {
+    if (!pixels) {
+        ++shotAllocFail;
+        return;
+    }
+    unsigned attempt;
+    const uint32_t frame = readShot(pixels, deadline, attempt);
+    if (!frame) {
         IOFreeData(pixels, bytes);
         return;
     }
@@ -329,5 +376,9 @@ extern "C" void q8b_display_export(unsigned now, const char *tag) {
     if (!rc) rc = boot_log_export_put(frame, total, sizeof header, pixels, bytes);
     IOFreeData(pixels, bytes);
     shotStatus = rc ? rc : 1;
+    if (!rc) {
+        ++shotSuccess;
+        shotTry = attempt;
+    }
     IOLog("[Q8B] GOP frame=%u export=%d adler32=%08x\n", frame, shotStatus, shotSum);
 }

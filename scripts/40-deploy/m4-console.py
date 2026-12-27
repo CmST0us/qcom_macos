@@ -20,6 +20,7 @@ TOP = Path(__file__).resolve().parents[2]
 TRIAL = TOP / "build/m3b/trial"
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from m4_graphics import write_png  # noqa: E402
+from m4_signin import persistent_login  # noqa: E402
 from m4_uart_net import network_peer  # noqa: E402
 
 KEYS = {"enter": 40, "escape": 41, "backspace": 42, "tab": 43, "space": 44,
@@ -28,6 +29,66 @@ KEYS.update({chr(97 + n): 4 + n for n in range(26)})
 KEYS.update({str((i + 1) % 10): 30 + i for i in range(10)})
 PREVIEWS = {"small": (320, 180), "frame": (640, 360)}
 REQUEST_TIMEOUT = 6
+
+# The normal Ubuntu console can contain private text. Only fixed shutdown
+# categories are allowed through to the host's monotonic event clock.
+SHUTDOWN_MARKERS = {
+    b"A stop job is running for ": "stop_job",
+    b"stop-sigterm' timed out": "stop_timeout",
+    b"systemd[1]: Shutting down.": "linux_shutdown",
+    b"Journal stopped": "journal_stopped",
+    b"systemd-shutdown[1]: Syncing filesystems": "linux_sync",
+    b"systemd-shutdown[1]: Sending SIGTERM": "linux_term",
+    b"systemd-shutdown[1]: Waiting for process:": "linux_wait",
+    b"systemd-shutdown[1]: Sending SIGKILL": "linux_kill",
+    b"systemd-shutdown[1]: Unmounting file systems": "linux_umount",
+    b"systemd-shutdown[1]: All filesystems unmounted": "linux_unmounted",
+    b"systemd-shutdown[1]: Powering off.": "linux_poweroff",
+}
+SHUTDOWN_DAEMONS = {
+    b"(usbmoded)": "wait_usbmoded",
+    b"(adbd)": "wait_adbd",
+    b"(dbus-daemon)": "wait_dbus",
+    b"(systemd-journal)": "wait_journal",
+    b"(systemd-udevd)": "wait_udev",
+}
+
+
+def shutdown_events(row, record):
+    # Only the final kernel line can confirm poweroff. Other categories
+    # below are advisory and never release the supply.
+    if re.fullmatch(rb"(?:\[ *[0-9]+\.[0-9]+\] *(?:\[ *[TC][ 0-9]+\] *)?)?reboot: Power down", row.strip()):
+        record("kernel_poweroff")
+        return
+    if b"UEFI Ver" in row or b"Exit EBS" in row:
+        record("firmware_restart")
+        return
+    for marker, event in SHUTDOWN_MARKERS.items():
+        if marker not in row:
+            continue
+        record(event)
+        if event == "linux_wait":
+            for process, key in SHUTDOWN_DAEMONS.items():
+                if process in row:
+                    record(key)
+        break
+
+
+@contextmanager
+def quiet_input(stream):
+    """Do not echo manual HID commands. Keep normal piped input working."""
+    if not stream.isatty():
+        yield
+        return
+    fd = stream.fileno()
+    before = termios.tcgetattr(fd)
+    hidden = before.copy()
+    hidden[3] &= ~(termios.ECHO | termios.ECHONL)
+    termios.tcsetattr(fd, termios.TCSANOW, hidden)
+    try:
+        yield
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
 
 
 @contextmanager
@@ -77,7 +138,7 @@ def request_packet(payload, tag, sequence):
     return msg + struct.pack("<I", zlib.crc32(msg))
 
 
-def save_preview(path, width, height, packed, checksum):
+def unpack_preview(width, height, packed, checksum):
     if (width, height) not in PREVIEWS.values() or zlib.crc32(packed) != checksum:
         raise ValueError("串口预览尺寸或 CRC32 不符")
     expected = width * height * 2
@@ -85,7 +146,11 @@ def save_preview(path, width, height, packed, checksum):
     pixels = decoder.decompress(packed, expected + 1)
     if len(pixels) != expected or not decoder.eof or decoder.unused_data:
         raise ValueError("串口预览压缩数据无效")
-    bgrx = bytearray(expected * 2)
+    return pixels
+
+
+def save_preview(path, width, height, pixels):
+    bgrx = bytearray(len(pixels) * 2)
     for offset, (p,) in enumerate(struct.iter_unpack("<H", pixels)):
         r, g, b = p >> 11, (p >> 5) & 63, p & 31
         bgrx[offset*4] = b * 255 // 31
@@ -107,7 +172,23 @@ def read_commands(stream, partial):
     return [line.decode(errors="replace").strip() for line in lines]
 
 
-def monitor(fd, tag, directory, network=None):
+def login_progress(display):
+    fields = re.search(rb" createerr=(\d{1,3}) acctdone=([01]) acctstatus=(\d{1,10})(?: |$)", display)
+    if not fields:
+        return ()
+    error, done, status = map(int, fields.groups())
+    notes = []
+    if 0 < error <= 255:
+        notes.append(f"APFS 创建卷解锁记录失败，errno={error}")
+    if done:
+        if not status & 255 and status <= 0xff00:
+            notes.append(f"账户观察器退出码 {status >> 8}")
+        else:
+            notes.append("账户观察器异常退出")
+    return tuple(notes)
+
+
+def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, guide=None, on_shutdown=None):
     prefix = b"Q8B " + tag.encode() + b" "
     data = bytearray()
     commands = deque()
@@ -115,14 +196,17 @@ def monitor(fd, tag, directory, network=None):
     sequence = 0
     pending = None
     expected = None
+    guided = None
+    preview_data = None
     deadline = 0
     live = None
     screen = None
     previous = b""
+    read_stdin = True
     print(f"监听 {tag} 115200 8N1，等待板端 LIVE。输入 help 查看命令。")
     with (directory / "boot.log").open("ab") as log:
-        while True:
-            readers = [fd, sys.stdin]
+        while not finished or not finished():
+            readers = [fd, sys.stdin] if read_stdin else [fd]
             if network and network.worker is not None and network.worker.poll() is not None:
                 print("主机网络进程已退出，板端链路会在心跳超时后断开")
                 network.reset()
@@ -135,6 +219,9 @@ def monitor(fd, tag, directory, network=None):
                 network.from_host()
             if (screen or pending is not None) and now >= deadline:
                 print("画面接收超时，等待下一次 LIVE" if screen else f"请求 {pending} 超时，等待下一次 LIVE")
+                if guided:
+                    guide.stop("串口请求超时")
+                guided = preview_data = expected = None
                 screen = pending = None
                 live = None
                 data.clear()
@@ -151,12 +238,17 @@ def monitor(fd, tag, directory, network=None):
                     if len(data) < count:
                         break
                     if request == pending and (width, height) == expected:
-                        path = directory / f"frame-{number}.png"
-                        archive = directory / f"preview-{request}-{number}-{width}x{height}.png"
                         try:
-                            save_preview(archive, width, height, data[:count], checksum)
-                            path.write_bytes(archive.read_bytes())
-                            print("已校验", os.path.relpath(path, TOP))
+                            pixels = unpack_preview(width, height, data[:count], checksum)
+                            if guided:
+                                # Guide previews stay in memory and require the matching ACK.
+                                preview_data = (number, pixels)
+                            else:
+                                path = directory / f"frame-{number}.png"
+                                archive = directory / f"preview-{request}-{number}-{width}x{height}.png"
+                                save_preview(archive, width, height, pixels)
+                                path.write_bytes(archive.read_bytes())
+                                print("已校验", os.path.relpath(path, TOP))
                             expected = None
                         except (ValueError, zlib.error) as exc:
                             print(exc)
@@ -172,11 +264,16 @@ def monitor(fd, tag, directory, network=None):
                 row = bytes(data[:end]).rstrip(b"\r")
                 del data[:end + 1]
                 if not row.startswith(prefix):
+                    if on_shutdown:
+                        shutdown_events(row, on_shutdown)
                     if b"[Q8BStart]" in row or b"DARWINBOOT:" in row or b"Exit EBS" in row:
                         log.write(row + b"\n")
                         log.flush()
                         print(row[:82].decode(errors="replace"))
                     if b"UEFI Ver" in row or b"Exit EBS" in row:
+                        if guide and guide.started:
+                            guide.stop("板卡已重新启动")
+                        guided = preview_data = expected = None
                         live = None
                         pending = None
                         commands.clear()
@@ -186,6 +283,10 @@ def monitor(fd, tag, directory, network=None):
                             network.reset()
                     continue
                 body = row[len(prefix):]
+                if on_shutdown and body in (b"BENCH READY", b"BENCH USB STOPPED", b"BENCH USB FAILED"):
+                    on_shutdown({b"BENCH READY": "bench_ready", b"BENCH USB STOPPED": "usb_stopped",
+                                 b"BENCH USB FAILED": "usb_stop_failed"}[body])
+                    continue
                 # A network record is consumed in memory even if the host
                 # adapter is off. Never append Ethernet payloads to boot.log.
                 if body.startswith(b"NET "):
@@ -208,15 +309,33 @@ def monitor(fd, tag, directory, network=None):
                         log.write(prefix + network.summary().encode() + b"\n")
                         log.flush()
                     display = state[2].split(b" frame=")[0]
+                    if on_live:
+                        on_live(state[2])
+                    if guide:
+                        guide.heartbeat(state[2], live)
                     awaiting_input = pending is not None and (not network or network.pending is None)
                     if display != previous or awaiting_input:
                         print(body.decode())
+                        for event in login_progress(display):
+                            if event not in login_progress(previous):
+                                print(f"[M4 实时] {event}")
                         previous = display
                     continue
                 ack = re.fullmatch(rb"ACK (\d{1,10}) (OK|ERR)", body)
                 if ack and int(ack[1]) == pending:
                     if ack[2] == b"OK" and expected is not None:
                         print(f"请求 {pending} 缺少有效画面")
+                    if guided:
+                        if guided == "small":
+                            if ack[2] == b"OK" and preview_data:
+                                guide.preview(*preview_data, time.monotonic())
+                            elif ack[2] == b"OK":
+                                guide.stop("缺少校验通过的画面")
+                            else:
+                                guide.preview_failed()
+                        else:
+                            guide.acknowledged(ack[2] == b"OK")
+                        guided = preview_data = None
                     if network and network.pending is not None:
                         network.acknowledge(ack[2] == b"OK", time.monotonic())
                     else:
@@ -238,9 +357,18 @@ def monitor(fd, tag, directory, network=None):
             if sys.stdin in ready:
                 lines = read_commands(sys.stdin, input_buffer)
                 if lines is None:
-                    return
+                    if not finished:
+                        return
+                    read_stdin = False
+                    continue
                 for text in lines:
+                    if guide and text != "net":
+                        guide.stop("收到手动命令")
                     if text == "quit":
+                        if finished:
+                            read_stdin = False
+                            print("已退出手动输入，继续监听关机、启动和回收")
+                            break
                         recent = live is not None and time.monotonic() - live <= REQUEST_TIMEOUT
                         if network and network.up and pending is None and recent:
                             os.write(fd, request_packet(bytes((4, 0)), tag, sequence + 1))
@@ -260,10 +388,11 @@ def monitor(fd, tag, directory, network=None):
                         print("等待当前试验的 LIVE 或上一个命令完成")
                         continue
                     commands.append((text, None if preview else time.monotonic() + 1))
-            if ((commands or network) and pending is None and screen is None
+            if ((commands or network or guide) and pending is None and screen is None
                     and live is not None and time.monotonic() - live <= REQUEST_TIMEOUT):
-                if commands:
-                    text, expires = commands.popleft()
+                guided = guide.request(time.monotonic()) if guide and not commands else None
+                if commands or guided:
+                    text, expires = (guided, None) if guided else commands.popleft()
                     if expires is not None and time.monotonic() > expires:
                         print("输入已超时，已丢弃")
                         continue
@@ -273,12 +402,14 @@ def monitor(fd, tag, directory, network=None):
                         print(exc)
                         continue
                     expected = PREVIEWS.get(text.lower())
-                else:
+                elif network:
                     payload = network.request(time.monotonic())
                     if payload is None:
                         continue
                     packet = request_packet(payload, tag, sequence + 1)
                     expected = None
+                else:
+                    continue
                 sequence += 1
                 pending = sequence
                 deadline = time.monotonic() + REQUEST_TIMEOUT
@@ -288,37 +419,50 @@ def monitor(fd, tag, directory, network=None):
                     written = 0
                 if written != len(packet):
                     print("串口短写，等待板端重新同步")
+                    if guided:
+                        guide.stop("串口短写")
+                    guided = preview_data = None
                     pending = live = None
                     if network:
                         network.reset()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", default=os.getenv("Q8B_UART"))
-    parser.add_argument("--network", action="store_true", help="在内存试验中通过本机 libslirp 接入 IPv4")
-    args = parser.parse_args()
-    trial = json.loads((TRIAL / "trial.json").read_text())
+@contextmanager
+def session(trial, port, use_network):
     tag = trial["tag"]
     if not re.fullmatch(r"m3b-[0-9a-f]{8}", tag) or "q8b-uart=1" not in trial["boot_args"].split():
-        parser.error("请先设置 M4_UART=1 并执行 make m4-pack")
-    adapter = TOP / "build/m4/q8b-slirp" if args.network else None
-    if adapter and (trial.get("ram_trial") != "setup" or not trial.get("uart_ethernet") or
-                    not {"q8b-ram=1", "data-persist=0", "ethernet=1"} <= set(trial["boot_args"].split())):
-        parser.error("串口网络需要支持该协议的 M4_SESSION=setup 内存试验包")
-    ports = [Path(args.port)] if args.port else sorted(Path("/dev").glob("cu.usbserial-*"))
+        raise ValueError("请先设置 M4_UART=1 并执行 make m4-pack")
+    adapter = TOP / "build/m4/q8b-slirp" if use_network else None
+    ram = (trial.get("ram_trial") == "setup" and trial.get("uart_ethernet") and
+           {"q8b-ram=1", "data-persist=0", "ethernet=1"} <= set(trial["boot_args"].split()))
+    if adapter and not persistent_login(trial) and not ram:
+        raise ValueError("串口网络需要支持该协议的 setup 或 signin 试验包")
+    ports = [Path(port)] if port else sorted(Path("/dev").glob("cu.usbserial-*"))
     if len(ports) != 1:
-        parser.error("请用 Q8B_UART 指定调试串口")
+        raise ValueError("请用 Q8B_UART 指定调试串口")
     directory = TRIAL / tag
     directory.mkdir(mode=0o700, exist_ok=True)
-    with serial_port(ports[0]) as fd, network_peer(adapter) as network:
+    with quiet_input(sys.stdin), serial_port(ports[0]) as fd, network_peer(adapter) as network:
         try:
-            monitor(fd, tag, directory, network)
-        except KeyboardInterrupt:
-            pass
+            yield fd, tag, directory, network
         finally:
             if network:
                 print(network.summary())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", default=os.getenv("Q8B_UART"))
+    parser.add_argument("--network", action="store_true", help="在限时图形试验中通过本机 libslirp 接入 IPv4")
+    args = parser.parse_args()
+    trial = json.loads((TRIAL / "trial.json").read_text())
+    try:
+        with session(trial, args.port, args.network) as connection:
+            monitor(*connection)
+    except KeyboardInterrupt:
+        pass
+    except ValueError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

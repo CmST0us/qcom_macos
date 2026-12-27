@@ -254,7 +254,7 @@ int main(int argc, char **argv)
     expect_lab = atoi(argv[6]) != 0;
     int result = guest_main();
     assert(boot_reads == 1 && polls == (unsigned)atoi(argv[5]));
-    bool success = result == (expect_lab ? PROVISIONED_ADMIN : NEW_ADMIN);
+    bool success = result == (expect_lab ? PROVISIONED_ADMIN : NEW_ADMIN) || result == RESUMED_ADMIN;
     assert(confirmed_admin == (success || (result >= AUTH_UID_MISSING && result <= AUTH_TIMEOUT)));
     assert(checked_policy == (success || result == AUTH_POLICY_DENIED ||
                               result == AUTH_POLICY_UNKNOWN));
@@ -281,7 +281,8 @@ class AccountCheckTests(unittest.TestCase):
 
     def check(self, steps, code, polls, *, args=ARGS, now=20, fault=""):
         result = subprocess.run(
-            [self.program, args, steps, str(now), fault, str(polls), str(int("lab=1" in args.split()))],
+            [self.program, args, steps, str(now), fault, str(polls),
+             str(int("lab=1" in args.split() or ("q8b-login-trace=2" in args.split() and steps.startswith("admin"))))],
             cwd=self.root, env=self.env, capture_output=True, timeout=5,
         )
         self.assertEqual((result.returncode, result.stdout, result.stderr), (code, b"", b""))
@@ -333,6 +334,17 @@ class AccountCheckTests(unittest.TestCase):
         self.check("absent", 2, 3)
         self.check("absent,admin", 0, 2)
         self.check("unavailable,absent,admin", 0, 3)
+
+    def test_persistent_first_and_second_login(self):
+        args = "q8b-login-trace=2 data-persist=2 data-fua=1 autoreset=100"
+        self.check("absent,admin", 0, 2, args=args)
+        self.check("admin", 18, 1, args=args)
+        self.check("unavailable,admin", 4, 1, args=args)
+        for word in args.split():
+            self.check("admin", 7, 0, args=args.replace(word, ""))
+            self.check("admin", 7, 0, args=args + " " + word)
+        for conflict in ("lab=1", "q8b-ram=1", "data-reset=1", "data-init-empty=1"):
+            self.check("admin", 7, 0, args=args + " " + conflict)
         self.check("absent,non-admin", 3, 3)
         self.check("absent,non-admin,admin", 0, 3)
 

@@ -24,6 +24,27 @@ LOGINLOG_FILES = {
 }
 DIAGNOSTIC_FILES = BOOTLOG_FILES | ACCOUNT_FILES | LOGINLOG_FILES
 
+RENDER_JOB = "org.unixnu.q8b.renderd"
+RENDER_PLIST = f"Library/LaunchDaemons/{RENDER_JOB}.plist".encode()
+METAL_CONTENTS = b"GPUBundles/XnuCpuMetal.bundle/Contents/"
+RENDER_PROGRAM = METAL_CONTENTS + b"Helpers/q8b-renderd"
+RENDER_BACKEND = METAL_CONTENTS + b"Frameworks/libxnu_renderer.dylib"
+# The pinned bundle, its launchd job and the mount helper are installed together.
+RENDER_FILES = {
+    b"bootshim/apfs_boot_util": 0o755,
+    RENDER_PLIST: 0o644,
+    RENDER_PROGRAM: 0o755,
+    RENDER_BACKEND: 0o755,
+    METAL_CONTENTS + b"MacOS/XnuCpuMetal": 0o755,
+    METAL_CONTENTS + b"Frameworks/libvulkan.1.dylib": 0o755,
+    METAL_CONTENTS + b"Frameworks/libvulkan_lvp.dylib": 0o755,
+    METAL_CONTENTS + b"Frameworks/libxnu_m2v.dylib": 0o755,
+    METAL_CONTENTS + b"Info.plist": 0o644,
+    METAL_CONTENTS + b"Resources/lvp_icd.aarch64.json": 0o644,
+    METAL_CONTENTS + b"Resources/vulkan/icd.d/lvp_icd.aarch64.json": 0o644,
+    METAL_CONTENTS + b"_CodeSignature/CodeResources": 0o644,
+}
+
 GRAPHICS_ARGS = (
     "offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 "
     "offline-legacy-gop=1 offline-legacy-cpu-present=1 offline-legacy-pm=1 "
@@ -66,15 +87,16 @@ def validate_auth_kernel(kernel: bytes):
         raise SystemExit("Rebuild m3b-kernel with loginlog diagnostics")
 
 
-def addon_files(addon, *, diagnostics=None) -> set[bytes]:
-    # Walk the NGPUADD2 directory without inflating the renderer or Lavapipe.
+def addon_files(addon, *, diagnostics=None, renderer=False) -> set[bytes]:
+    # Only inflate selected helpers and jobs, leaving large graphics libraries packed.
     size = addon.stat().st_size if isinstance(addon, Path) else len(addon)
     if not 24 <= size <= 64 * 1024**2:
         raise SystemExit("M4 addon exceeds DarwinBoot bounds or lacks its header")
     names = set()
+    selected = DIAGNOSTIC_FILES | {RENDER_PROGRAM, RENDER_PLIST} if renderer else DIAGNOSTIC_FILES
     with (addon.open("rb") if isinstance(addon, Path) else io.BytesIO(addon)) as stream:
         magic, count, _, total = struct.unpack("<8sIIQ", stream.read(24))
-        if magic != b"NGPUADD2" or total != size:
+        if magic != b"NGPUADD2" or total != size or not 0 < count <= 4096:
             raise SystemExit("Invalid M4 addon header")
         for _ in range(count):
             header = stream.read(24)
@@ -84,21 +106,24 @@ def addon_files(addon, *, diagnostics=None) -> set[bytes]:
             if not 2 <= length <= 160 or not 0 < packed <= size - stream.tell():
                 raise SystemExit("Invalid M4 addon entry")
             name = stream.read(length)
-            if len(name) != length or not name.endswith(b"\0"):
+            if len(name) != length or not name.endswith(b"\0") or b"\0" in name[:-1]:
                 raise SystemExit("Invalid M4 addon path")
             path = name[:-1]
             names.add(path)
             stream.seek(-length % 8, 1)
-            if diagnostics is not None and path in DIAGNOSTIC_FILES:
-                if not 0 < length_raw <= 64 * 1024**2:
-                    raise SystemExit("Invalid diagnostic entry size")
+            component = renderer and path in RENDER_FILES
+            if component and mode != RENDER_FILES[path]:
+                raise SystemExit(f"Invalid M4 file permissions: {path.decode()}")
+            if (component or path in DIAGNOSTIC_FILES) and not 0 < length_raw <= 64 * 1024**2:
+                raise SystemExit("Invalid M4 component size")
+            if diagnostics is not None and path in selected:
                 decoder = zlib.decompressobj()
                 try:
                     body = decoder.decompress(stream.read(packed), length_raw + 1)
                 except zlib.error as exc:
-                    raise SystemExit("Damaged diagnostic payload") from exc
+                    raise SystemExit("Damaged M4 helper payload") from exc
                 if not decoder.eof or decoder.unused_data or len(body) != length_raw:
-                    raise SystemExit("Incomplete diagnostic payload")
+                    raise SystemExit("Incomplete M4 helper payload")
                 diagnostics[path] = mode, body
             else:
                 stream.seek(packed, 1)
@@ -108,22 +133,32 @@ def addon_files(addon, *, diagnostics=None) -> set[bytes]:
     return names
 
 
-def _probe_commands(binary):
+def _probe_commands(binary, *, renderer=False):
     if len(binary) < 32 or struct.unpack_from("<II", binary) != (0xFEEDFACF, 0x100000C):
-        raise SystemExit("Expected a thin arm64 diagnostic helper")
+        raise SystemExit("Expected a thin arm64 helper")
     subtype, filetype = struct.unpack_from("<II", binary, 8)
     if (subtype & 0xFFFFFF) != 2 or filetype != 2:
-        raise SystemExit("Expected an arm64e diagnostic executable")
+        raise SystemExit("Expected an arm64e executable")
     count, size = struct.unpack_from("<II", binary, 16)
     cursor, end = 32, 32 + size
     signature = None
     symtab = None
+    backend = False
     for _ in range(count):
         if end > len(binary) or cursor + 8 > end:
             raise SystemExit("Truncated helper load commands")
         command, length = struct.unpack_from("<II", binary, cursor)
         if length < 8 or cursor + length > end:
             raise SystemExit("Invalid helper load command")
+        if renderer and command == 0xC:  # LC_LOAD_DYLIB
+            if length < 24:
+                raise SystemExit("Truncated renderd library command")
+            name = struct.unpack_from("<I", binary, cursor + 8)[0]
+            path, terminator, _ = binary[cursor + name:cursor + length].partition(b"\0")
+            if name < 24 or not terminator or not path.startswith(b"/"):
+                raise SystemExit("Expected fixed renderd library paths")
+            if path == b"/Library/" + RENDER_BACKEND:
+                backend = True
         if command == 0x2:  # LC_SYMTAB
             if length != 24 or symtab is not None:
                 raise SystemExit("Ambiguous helper symbol table")
@@ -138,6 +173,8 @@ def _probe_commands(binary):
         cursor += length
     if cursor != end or not signature:
         raise SystemExit("Missing helper signature")
+    if renderer and not backend:
+        raise SystemExit("Missing renderd backend dependency")
     return end, offset, signature, symtab
 
 
@@ -158,13 +195,40 @@ def _imports_account_policy(binary, symtab, end, limit):
     return False
 
 
+def _load_plist(data, label):
+    try:
+        return plistlib.loads(data)
+    except (ValueError, TypeError, OverflowError, plistlib.InvalidFileException, ExpatError) as exc:
+        raise SystemExit(f"Invalid {label} plist") from exc
+
+
+def _check_renderer_entitlements(signature, index, directory, hashes, special):
+    # codesign embeds XML and DER blobs. Both must match the signed special slots.
+    for slot, magic in ((5, 0xFADE7171), (7, 0xFADE7172)):
+        positions = [start for kind, start in index if kind == slot]
+        if special < slot or len(positions) != 1 or positions[0] + 8 > len(signature):
+            raise SystemExit("Missing or ambiguous renderd entitlements")
+        start = positions[0]
+        tag, size = struct.unpack_from(">II", signature, start)
+        if tag != magic or size <= 8 or start + size > len(signature):
+            raise SystemExit("Invalid renderd entitlements")
+        blob = signature[start:start + size]
+        if not directory.startswith(hashlib.sha256(blob).digest(), hashes - 32 * slot):
+            raise SystemExit("Unsigned or damaged renderd entitlements")
+        if slot == 5:
+            policy = _load_plist(blob[8:], "renderd entitlements")
+            jit = "com.apple.security.cs.allow-jit"
+            if policy != {jit: True} or policy[jit] is not True:
+                raise SystemExit("Unexpected renderd entitlements")
+
+
 def _probe_cdhash(binary, label, signature, offset):
     """Bind the signed arm64e executable and its launchd identity to the same CDHash."""
     magic, length, slots = struct.unpack_from(">III", signature)
     if magic != 0xFADE0CC0 or not 12 + 8 * slots <= length <= len(signature):
         raise SystemExit("Invalid helper signature container")
     index = list(struct.iter_unpack(">II", signature[12:12 + 8 * slots]))
-    if any(kind in (5, 7) for kind, _ in index):  # XML or DER entitlements
+    if label != RENDER_JOB and any(kind in (5, 7) for kind, _ in index):
         raise SystemExit("Unexpected diagnostic helper entitlements")
     primary = [start for kind, start in index if kind == 0]
     if len(primary) != 1 or not 12 + 8 * slots <= primary[0] <= length - 44:
@@ -177,17 +241,19 @@ def _probe_cdhash(binary, label, signature, offset):
     hashes, ident, special, pages, limit = struct.unpack_from(">5I", directory, 16)
     identifier = label.encode() + b"\0"
     if not 44 <= ident <= hashes - 32 * special - len(identifier) or not directory.startswith(identifier, ident):
-        raise SystemExit("Unexpected diagnostic signing identifier")
+        raise SystemExit("Unexpected helper signing identifier")
+    if label == RENDER_JOB:
+        _check_renderer_entitlements(signature[:length], index, directory, hashes, special)
     # The builder signs 16 KiB pages up to the embedded signature blob.
     page_size = 16384
     if (directory[39] != 14 or limit != offset or pages != (limit + page_size - 1) // page_size
             or hashes + pages * 32 != size):
-        raise SystemExit("Invalid diagnostic CodeDirectory page layout")
+        raise SystemExit("Invalid helper CodeDirectory page layout")
     for page in range(pages):
         pos = page * page_size
         digest = hashlib.sha256(binary[pos:min(pos + page_size, limit)]).digest()
         if not directory.startswith(digest, hashes + page * 32):
-            raise SystemExit("Diagnostic executable page hash mismatch")
+            raise SystemExit("Helper executable page hash mismatch")
     return hashlib.sha256(directory).digest()[:20]
 
 
@@ -203,10 +269,7 @@ def _check_diagnostic(entries, label, program, *, user=None):
                     ProcessType="Background", LaunchOnlyOnce=True)
     if user:
         expected["UserName"] = user
-    try:
-        job = plistlib.loads(plist)
-    except (ValueError, plistlib.InvalidFileException, ExpatError) as exc:
-        raise SystemExit("Invalid diagnostic launchd plist") from exc
+    job = _load_plist(plist, "diagnostic launchd")
     if job != expected or job["RunAtLoad"] is not True or job["LaunchOnlyOnce"] is not True:
         raise SystemExit("Unexpected diagnostic launchd job")
     end, limit, signature, symtab = _probe_commands(binary)
@@ -215,13 +278,37 @@ def _check_diagnostic(entries, label, program, *, user=None):
     return digest, policy
 
 
+def _check_renderer(files, entries, *, activation):
+    missing = RENDER_FILES.keys() - files
+    if missing:
+        raise SystemExit(f"Rebuild m4-runtime (missing {sorted(name.decode() for name in missing)})")
+    if files - RENDER_FILES.keys() - DIAGNOSTIC_FILES:
+        raise SystemExit("Unexpected M4 addon installation entries")
+    _, plist = entries.pop(RENDER_PLIST)
+    job = _load_plist(plist, "renderd launchd")
+    expected = dict(Label=RENDER_JOB, UserName="_windowserver", RunAtLoad=True,
+                    KeepAlive=True, ProcessType="Interactive", ThrottleInterval=5,
+                    ProgramArguments=["/Library/" + RENDER_PROGRAM.decode()])
+    if activation:
+        expected["EnvironmentVariables"] = {"Q8B_TRIAL_CACHE": "1"}
+    if (job != expected or job["RunAtLoad"] is not True or job["KeepAlive"] is not True
+            or type(job["ThrottleInterval"]) is not int):
+        raise SystemExit("Unexpected renderd launchd job")
+    _, binary = entries.pop(RENDER_PROGRAM)
+    _, limit, signature, _ = _probe_commands(binary, renderer=True)
+    return _probe_cdhash(binary, RENDER_JOB, signature, limit)
+
+
 def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False,
-                      trial_flags=None) -> set[bytes]:
+                      trial_flags=None, require_renderer=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     if sum((activation, login, auth)) > 1:
         raise SystemExit("Choose one RAM diagnostic mode")
     entries = {}
-    files = addon_files(addon, diagnostics=entries)
+    files = addon_files(addon, diagnostics=entries, renderer=require_renderer)
+    probes = []
+    if require_renderer:
+        probes.append(_check_renderer(files, entries, activation=activation))
     helpers = []
     if activation:
         helpers.append(_check_diagnostic(entries, BOOTLOG_JOB, BOOTLOG_PROGRAM))
@@ -231,15 +318,15 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         helpers.append(_check_diagnostic(entries, LOGINLOG_JOB, LOGINLOG_PROGRAM))
     if entries:
         raise SystemExit("RAM diagnostic helper and job do not match the selected trial")
-    probes = [digest for digest, _ in helpers]
-    if len(set(probes)) != len(probes):
-        raise SystemExit("Diagnostic helpers must have distinct CDHashes")
+    probes.extend(digest for digest, _ in helpers)
     # Every Q8B runtime has three Apple modules and the APFS helper.
-    # Metal adds six graphics hashes and one hash per selected probe.
-    metal = b"GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd" in files
+    # Metal adds six graphics hashes including renderd and one per trial helper.
+    metal = RENDER_PROGRAM in files
     if probes and not metal:
         raise SystemExit("RAM diagnostics require the Metal runtime")
-    modules, expected = (5, 6 + len(probes)) if metal else (4, 1)
+    modules, expected = (5, 6 + len(helpers)) if metal else (4, 1)
+    if len(set(probes)) != len(probes):
+        raise SystemExit("M4 helpers must have distinct CDHashes")
     directory_size = 4 * (1 + modules)
     if len(trust) < directory_size or struct.unpack_from("<I", trust)[0] != modules:
         raise SystemExit("Rebuild m4-runtime or m3b-runtime with matching trust modules")
@@ -250,7 +337,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     records = list(struct.iter_unpack("<20sI", trust[start + 24:]))
     for probe in probes:
         if [kind for digest, kind in records if digest == probe] != [2]:
-            raise SystemExit("Diagnostic executable and trust module do not match")
+            raise SystemExit("M4 executable and trust module do not match")
     account_policy = any(policy for _, policy in helpers)
     if auth and not account_policy:
         raise SystemExit("Rebuild m4-runtime with the account policy observer for auth")
@@ -259,19 +346,15 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     return files
 
 
+def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None) -> int:
+    """Check resident or signin sidecars and return the expected BootLog A files count."""
+    files = validate_sidecars(addon, trust, auth=auth, trial_flags=trial_flags, require_renderer=True)
+    return len(files)
+
+
 def validate_runtime(stage: Path, original_path: Path):
     trust = (stage / "kernel.macho.trustcache").read_bytes()
-    files = validate_sidecars((stage / "kernel.macho.gpuaddon").read_bytes(), trust)
-    bundle = b"GPUBundles/XnuCpuMetal.bundle/Contents/"
-    required = {
-        b"bootshim/apfs_boot_util", b"Library/LaunchDaemons/org.unixnu.q8b.renderd.plist",
-        bundle + b"MacOS/XnuCpuMetal", bundle + b"Helpers/q8b-renderd",
-        bundle + b"Frameworks/libvulkan_lvp.dylib", bundle + b"Frameworks/libxnu_m2v.dylib",
-        bundle + b"Frameworks/libxnu_renderer.dylib",
-    }
-    missing = required - files
-    if missing:
-        raise SystemExit(f"Rebuild m4-runtime (missing {sorted(name.decode() for name in missing)})")
+    validate_renderer((stage / "kernel.macho.gpuaddon").read_bytes(), trust)
 
     # trust-append-module shifts the three IPSW offsets by two 32-bit entries
     # for the APFS helper and Metal modules. The IPSW bytes must match exactly.

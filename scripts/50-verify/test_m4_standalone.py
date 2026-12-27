@@ -284,12 +284,17 @@ class StandaloneM4(unittest.TestCase):
             out = stage / "trial"
 
             def pack(trace, variant, *, status=marker, seconds=1440, uart=True, session="setup",
-                     boot_mode="oneshot", extra=b"", ram_seed=None):
+                     boot_mode="oneshot", extra=b"", ram_seed=None, first_install=False):
                 helpers, trust = variant
+                if session == "signin":
+                    from test_m4_renderer import renderer_fixture
+                    payload, trust = renderer_fixture(stage / "addon", helpers, trust)
+                else:
+                    payload = addon_fixture(stage / "addon", helpers)
                 files = {
                     "kernel.macho": kernel + status, "kernel.macho.adt": b"adt", "kernel.macho.vroot": b"vroot",
                     "scratch-data.img": seed_fixture(volume), "kernel.macho.trustcache": trust,
-                    "kernel.macho.gpuaddon": addon_fixture(stage / "addon", helpers),
+                    "kernel.macho.gpuaddon": payload,
                     "BOOT_ARGS.TXT": (b"vc-text=1 kernel_stack_pages=2 data-persist=2 log-reserve=1024"
                                       b" apfs-boot-shim=1" + extra),
                 }
@@ -300,7 +305,7 @@ class StandaloneM4(unittest.TestCase):
                     meta["files"][name] = {"sha256": hashlib.sha256(data).hexdigest()}
                 (stage / "manifest.json").write_text(json.dumps(meta))
                 m3b_bundle.pack(stage, out, seconds, display=True, delta_base=baseline,
-                                session=session, uart=uart, trace=trace, ram_seed=ram_seed)
+                                session=session, uart=uart, trace=trace, ram_seed=ram_seed, first_install=first_install)
                 return json.loads((out / "trial.json").read_text())
 
             legacy = pack("login", account_fixture(), status=b"")
@@ -314,6 +319,23 @@ class StandaloneM4(unittest.TestCase):
             self.assertTrue(uses_trial_clock(trial))
             self.assertEqual(trial["ram_trial"], "setup")
             self.assertEqual(trial["boot_args"], login["boot_args"])
+            ufs_kernel = marker + b" [Q8B] persistent login period= net=%u ntx=%u nrx=%u nerr=%u"
+            ufs = pack("auth", auth, session="signin", status=ufs_kernel, extra=b" window-auto=0")
+            self.assertTrue(ufs["persistent_login"])
+            self.assertEqual(ufs["addon_files"], 16)
+            self.assertNotIn("ram_trial", ufs)
+            self.assertFalse(any(word.startswith("q8b-ram=") for word in ufs["boot_args"].split()))
+            for word in ("data-persist=2", "data-fua=1", "q8b-login-trace=2", "vm_compressor=2"):
+                self.assertEqual(ufs["boot_args"].split().count(word), 1)
+            from m4_signin import persistent_login
+            from m4_activation import handoff_arguments
+            self.assertEqual(handoff_arguments(ufs, ["Q8B RTC: unavailable"]), ufs["boot_args"])
+            for bad in ("data-reset=1", "data-init-empty=1", "lab=1", "q8b-ram=1", "data-fua=1", "autoreset=80"):
+                with self.subTest(conflict=bad), self.assertRaises(ValueError):
+                    persistent_login(dict(ufs, boot_args=ufs["boot_args"] + " " + bad))
+            for key in ("persistent_login", "login_log", "account_policy", "profile", "base_sha256"):
+                with self.subTest(missing=key), self.assertRaises(ValueError):
+                    persistent_login({k: v for k, v in ufs.items() if k != key})
             for word in ("q8b-ram=1", "data-persist=0", "q8b-uart=1", "q8b-login-trace=1",
                          "q8b-shot=1410", "autoreset=1440"):
                 self.assertEqual(trial["boot_args"].split().count(word), 1)
@@ -339,8 +361,15 @@ class StandaloneM4(unittest.TestCase):
             self.assertEqual(configured["ram_seed_identity"], m3b_bundle.packed_ramdisk.seed_identity(
                 *m3b_bundle.packed_ramdisk.regions(test_seed)))
             self.assertIn("lab=1", configured["boot_args"].split())
+            fresh = pack("auth", auth, status=reporting, ram_seed=alternate, first_install=True)
+            self.assertEqual(fresh["ram_seed_identity"], configured["ram_seed_identity"])
+            self.assertTrue(fresh["ram_first_install"])
+            self.assertNotIn("lab=1", fresh["boot_args"].split())
             self.assertEqual((stage / "scratch-data.img").read_bytes(), source)
             self.assertEqual((out / "BOOT_XNU.FLAG").stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(SystemExit):
+                pack("auth", auth, status=reporting, first_install=True)
+            self.assertFalse((out / "BOOT_XNU.FLAG").exists())
             for options in ({"status": marker}, {"session": "persistent"}, {"extra": b" lab=1"}):
                 with self.subTest(options=options), self.assertRaises(SystemExit):
                     pack("auth", auth, ram_seed=alternate, **{"status": reporting, **options})
@@ -384,13 +413,10 @@ class StandaloneM4(unittest.TestCase):
         (work / "kernel").write_bytes(str(volume).encode() + markers)
         original = work / "original.trustcache"
         original.write_bytes(trust_fixture([1, 1, 1]))
-        (work / "kernel.macho.trustcache").write_bytes(trust_fixture([1, 1, 1, 1, 6]))
-        bundle = "GPUBundles/XnuCpuMetal.bundle/Contents/"
-        names = ["bootshim/apfs_boot_util", bundle + "MacOS/XnuCpuMetal", bundle + "Helpers/q8b-renderd",
-                 bundle + "Frameworks/libxnu_m2v.dylib", bundle + "Frameworks/libxnu_renderer.dylib",
-                 bundle + "Frameworks/libvulkan_lvp.dylib", "Library/LaunchDaemons/org.unixnu.q8b.renderd.plist"]
+        from test_m4_renderer import renderer_fixture
+        _, trust = renderer_fixture(work / "kernel.macho.gpuaddon")
+        (work / "kernel.macho.trustcache").write_bytes(trust)
         addon = runpy.run_path(str(UNIXNU / "scripts/addon-add-dir.py"))
-        addon["write"](work / "kernel.macho.gpuaddon", [(name, 0o755, b"fixture") for name in names])
         command = ["bash", ROOT / "scripts/30-storage/stage-payload.sh", "--profile", "m4-init",
                    "--boot-mode", "auto", "--out-dir", stage, "--unixnu-out", work,
                    "--kernel", work / "kernel", "--vroot", work / "policy",

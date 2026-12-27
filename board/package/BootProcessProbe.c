@@ -9,6 +9,7 @@
 #include <arm/thread.h>
 #include <string.h>
 #include <pexpert/pexpert.h>
+#include "Q8BSignIn.h"
 #include <kern/misc_protos.h>
 // Exact private process ABI from this source revision's proc.h/proc_internal.h.
 // Do not mix BSD and Mach-private header type universes in one translation unit.
@@ -171,7 +172,8 @@ void boot_process_capture(int trace_activation) {
   // Q8B setup volume use the macOS roles, including the names with spaces
   // that cannot be passed as a boot argument.
   unsigned trial = 0;
-  if (PE_parse_boot_argn("q8b-ram", &trial, sizeof trial) && trial == 1) {
+  const int persistent_login = q8b_persistent_login();
+  if (persistent_login || (PE_parse_boot_argn("q8b-ram", &trial, sizeof trial) && trial == 1)) {
    targets[1] = "Setup Assistant";
    targets[2] = "WindowServer";
    // An activation trial needs the registration caller and the crash in
@@ -179,7 +181,7 @@ void boot_process_capture(int trace_activation) {
    targets[3] = trace_activation ? "mdmclient" : "loginwindow";
    targets[4] = "Language Chooser";
    unsigned login = 0;
-   if (!trace_activation && PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1)
+   if (persistent_login || (!trace_activation && PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1))
     targets[4] = "mbsystemadministration";
    trace_slot[3] = trace_slot[4] = 1;
   }
@@ -205,7 +207,7 @@ void boot_process_capture(int trace_activation) {
   network_trace=trial==1 && follow_enabled!=1 &&
                 !strcmp(targets[1],"Setup Assistant") && !strcmp(targets[2],"WindowServer") &&
                 !strcmp(targets[3],"mdmclient") && !strcmp(targets[4],"Language Chooser");
-  login_trace=trial==1 && follow_enabled!=1 &&
+  login_trace=(trial==1 || persistent_login) && follow_enabled!=1 &&
               !strcmp(targets[3],"loginwindow") && !strcmp(targets[4],"mbsystemadministration");
   chrono_focus_initialized=1;
  }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Back up, arm or inspect a single M3b trial on the Q8B development layout."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 import zlib
 
@@ -25,10 +27,12 @@ from m4_activation import handoff_arguments, uses_trial_clock  # noqa: E402
 from m4_graphics import (EXPORT_BLOCKS, FRAME_BLOCKS, FRAME_BYTES, LOG_BLOCKS,
                          check_export, large_trial_args_match)  # noqa: E402
 from m4_ram import configured_seed  # noqa: E402
+from m4_signin import persistent_login  # noqa: E402
 
 START = TOP / "build/firmware/Q8BStart.efi"
 INITIAL = BACKUPS / "initial"
-ADB = ["adb", "-s", os.environ.get("Q8B_ADB_SERIAL") or "0123456789ABCDEF"]
+BENCH_SERIAL = "0123456789ABCDEF"
+ADB = ["adb", "-s", os.environ.get("Q8B_ADB_SERIAL") or BENCH_SERIAL]
 BLOCK = 4096
 USER_FIRST, USER_LIMIT = 23658752, 31246080
 EXPORT_FIRST = USER_LIMIT - LOG_BLOCKS - EXPORT_BLOCKS
@@ -99,8 +103,10 @@ def check_fixed(backup=False):
 
 def store_state(info, data):
     configured = configured_seed(info)
+    require(len(data) == (1 + BITMAP) * BLOCK, "Incomplete Data header or bitmap")
     if not any(data[:BLOCK]):
-        require(not configured, "A configured RAM trial requires an initialized store")
+        require(not configured and not info.get("persistent_login"), "This trial requires an initialized store")
+        require(not any(data[BLOCK:]), "Blank Data header with committed pages, keep the store for recovery")
         return "m3b-init"
     magic, version, length, pages, seed, generation, crc = struct.unpack_from("<8sIIQ32sII", data)
     require((magic, version, length, pages) == (b"SHNGDATA", 1, 64, PAGES)
@@ -116,18 +122,25 @@ def store_digest():
     # Complete the entire read on the board. Reject a short read even if
     # the hashing process itself would have returned success.
     print("Checking all persistent Data blocks", flush=True)
+    # Overlap the next read with SHA-256, keeping at most one read in flight.
+    # Only this thread updates the digest, in the original byte order.
     program = """
 import hashlib, sys
+from concurrent.futures import ThreadPoolExecutor
 offset, remaining = map(int, sys.argv[1:])
 digest = hashlib.sha256()
-with open('/dev/sda3', 'rb', buffering=0) as device:
+with open('/dev/sda3', 'rb', buffering=0) as device, ThreadPoolExecutor(max_workers=1) as reader:
     device.seek(offset)
+    chunk = 4 << 20
+    pending = reader.submit(device.read, min(chunk, remaining))
     while remaining:
-        data = device.read(min(4 << 20, remaining))
+        data = pending.result()
         if not data:
-            sys.exit('Short Data read')
-        digest.update(data)
+            sys.exit("Short Data read")
         remaining -= len(data)
+        if remaining:
+            pending = reader.submit(device.read, min(chunk, remaining))
+        digest.update(data)
 print(digest.hexdigest())
 """
     cmd = shlex.join(["python3", "-c", program, str((STORE - USER_FIRST) * BLOCK), str(STORE_BLOCKS * BLOCK)])
@@ -136,9 +149,26 @@ print(digest.hexdigest())
     return digest
 
 
-def backup_store(create=False):
+def store_binding(info, header):
+    """Scope a preflight read to this package, Ubuntu boot, ESP and Data map."""
+    return (info["tag"], info["sha256"], info["boot_id"], info["esp_before"],
+            hashlib.sha256(header).digest())
+
+
+def before_digest(info, header, prefetched):
+    if prefetched is None:
+        return store_digest()
+    binding, digest = prefetched
+    require(binding == store_binding(info, header), "Board or payload changed during preflight")
+    require(re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid preflight Data digest")
+    return digest
+
+
+def backup_store(create=False, *, resume=False):
+    expected = store_digest() if resume else None
+    destination = BACKUPS / f"resume-{expected}.img.gz" if resume else STORE_IMAGE
     with tempfile.TemporaryDirectory(dir=INITIAL) as tmp:
-        image = STORE_IMAGE
+        image = destination
         if not image.exists():
             require(create, "Run make m3b-backup before the initial boot")
             print(f"Backing up LBA {STORE}..{STORE_LIMIT - 1}", flush=True)
@@ -146,14 +176,16 @@ def backup_store(create=False):
             with image.open("xb") as output:
                 subprocess.run(ADB + ["shell", "-T", STORE_READ + " | gzip -1c"],
                                stdout=output, check=True, timeout=1200)
+                output.flush()
+                os.fsync(output.fileno())
         with gzip.open(image, "rb") as stream:
             digest = hashlib.file_digest(stream, "sha256")
             require(stream.tell() == STORE_BLOCKS * BLOCK, "Wrong Data backup length")
-        require(store_digest() == digest.hexdigest(),
+        require((expected or store_digest()) == digest.hexdigest(),
                 "Current Data extent differs from its backup")
-        if image != STORE_IMAGE:
-            os.link(image, STORE_IMAGE)
-    print(f"Verified original Data extent {digest.hexdigest()}")
+        if image != destination:
+            os.link(image, destination)
+    print(f"Verified Data extent {digest.hexdigest()} in {destination.name}")
 
 
 def esp_backup():
@@ -196,7 +228,8 @@ def publish(info, esp, header, dry_run):
     if uses_trial_clock(info):
         require(b"Q8B RTC:" in loader, "Rebuild Q8BStart with the trial clock reader")
     if info.get("login_trace"):
-        require(b"q8b-login-trace=1" in loader, "Rebuild Q8BStart with the login trial clock reader")
+        selector = b"q8b-login-trace=2" if persistent_login(info) else b"q8b-login-trace=1"
+        require(selector in loader, "Rebuild Q8BStart with the login trial clock reader")
     require(b"M3B_ONESHOT" in loader and "kernel.macho.gpuaddon".encode("utf-16-le") in loader,
             "Build QFB2-capable Q8BStart.efi first")
     files = [START, flag]
@@ -206,7 +239,7 @@ def publish(info, esp, header, dry_run):
     try:
         subprocess.run(ADB + ["push", *files, stage + "/"], check=True, timeout=90)
         subprocess.run(ADB + ["shell", "-T", f"cat > {stage}/SHA256SUMS"],
-                       text=True, input=sums, check=True)
+                       text=True, input=sums, check=True, timeout=90)
         args = [stage, esp, hashlib.sha256(header).hexdigest(), info["trustcache"], info["vroot"],
                 hashlib.sha256((START.parent / "DarwinBoot.efi").read_bytes()).hexdigest(),
                 "verify" if dry_run else "arm"]
@@ -281,7 +314,21 @@ def capture_early(out, early):
         print("Early panic after last checkpoint:", panic[0].decode(errors="replace")[:384])
 
 
-def capture(armed, boot, header):
+def notify(progress, stage, *args):
+    # The observer is optional. A broken terminal or malformed early timeline
+    # must never strand a published boot or interrupt the recovery reads.
+    if progress is None:
+        return
+    try:
+        progress(stage, *args)
+    except Exception as error:
+        try:
+            print(f"[M4] {stage} 诊断失败，继续回收 ({type(error).__name__})", file=sys.stderr)
+        except OSError:
+            pass
+
+
+def capture(armed, boot, header, *, progress=None):
     if uses_trial_clock(armed):
         armed["host_utc_after"] = int(time.time())
     boot_id = shell("cat /proc/sys/kernel/random/boot_id")
@@ -292,14 +339,32 @@ def capture(armed, boot, header):
     window = read_blocks(USER_LIMIT - LOG_BLOCKS, LOG_BLOCKS)
     (out / "logwin.bin").write_bytes(window)
     (out / "store.bin").write_bytes(header)
-    sha = esp_backup()
-    before = esp_files(armed["esp_before"])
-    after = esp_files(sha, out)
+    notify(progress, "log", armed, window)
+    # Both readers operate on fixed, disjoint, unmounted partitions. Join
+    # them before publishing the capture or running any other board action.
+    digest = None
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if armed.get("ram_trial") or persistent_login(armed):
+                digest = pool.submit(store_digest)
+            sha = esp_backup()
+            before = esp_files(armed["esp_before"])
+            after = esp_files(sha, out)
+            notify(progress, "esp_read")
+    except (Exception, SystemExit) as error:
+        if digest is not None and digest.exception() is not None:
+            raise error from digest.exception()
+        raise
+    if digest is not None:
+        armed["store_after"] = digest.result()
     changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
     if armed.get("ram_trial"):
-        armed["store_after"] = store_digest()
         require(armed["store_after"] == armed["store_before"], "Persistent Data changed during RAM trial")
         print("Persistent Data identical before and after RAM trial", armed["store_after"])
+    elif armed.get("persistent_login"):
+        print("Persistent Data after login trial", armed["store_after"])
+    if digest is not None:
+        notify(progress, "data_checked")
     armed.update(boot_after=boot, boot_id_after=boot_id, esp_after=sha, changed=changed)
     (out / "trial.json").write_text(json.dumps(armed, indent=2) + "\n")
     print("Changed ESP files:", changed)
@@ -345,7 +410,79 @@ def prepare_power():
     return url, sid, port, locations[0]
 
 
-def cold_boot(info, url, sid, port, location):
+class BenchShutdown:
+    """One UART-bound Ubuntu shutdown, owned by the M4 console and device worker."""
+    def __init__(self, record):
+        self.record = record
+        self.tag = None
+        self.ready = Event()
+        self.requested = Event()
+        self.usb_settled = Event()
+        self.powered_down = Event()
+        self.restarted = Event()
+
+    def observe(self, event):
+        # Report the observation before it can wake an awaiting worker.
+        notify(self.record, event)
+        if event == "bench_ready":
+            self.ready.set()
+        if self.requested.is_set():
+            if event in ("usb_stopped", "usb_stop_failed"):
+                self.usb_settled.set()
+            elif event == "kernel_poweroff" and self.usb_settled.is_set():
+                self.powered_down.set()
+            elif event == "firmware_restart":
+                self.restarted.set()
+
+    def check_link(self, tag):
+        require(re.fullmatch(r"m3b-[0-9a-f]{8}", tag), "Invalid console link tag")
+        require(shell("cat /sys/class/tty/console/active") == "ttyMSM0",
+                "Expected the Q8B Ubuntu serial console")
+        shell("command -v systemd-run >/dev/null && systemctl is-active --quiet usbmoded.service")
+        self.ready.clear()
+        shell(f"printf '\\nQ8B {tag} BENCH READY\\n' > /dev/ttyMSM0")
+        require(self.ready.wait(4), "Tag not received over the Q8B UART, boot request withheld")
+        self.tag = tag
+
+    def request(self, tag):
+        require(tag == self.tag and self.ready.is_set() and not self.requested.is_set(), "Invalid shutdown handshake")
+        # usbmoded lacks a shutdown.target dependency on the lab image. Let
+        # PID 1 stop it while its control socket and the journal still work.
+        # A transient timer outlives adb. Always continue normal poweroff,
+        # even if the service has already stopped or returns an error.
+        script = ("if systemctl stop usbmoded.service; then "
+                  f"printf '\\nQ8B {tag} BENCH USB STOPPED\\n' > /dev/ttyMSM0; else "
+                  f"printf '\\nQ8B {tag} BENCH USB FAILED\\n' > /dev/ttyMSM0; fi; "
+                  "exec systemctl --no-block poweroff")
+        command = shlex.join(["systemd-run", "--quiet", "--collect", "--unit=q8b-" + tag,
+                              "--on-active=1s", "--timer-property=AccuracySec=50ms", "/bin/sh", "-c", script])
+        self.requested.set()
+        shell("sync && " + command)
+
+    def needs_power_cycle(self, location, deadline):
+        require(self.powered_down.wait(max(0, deadline - time.monotonic())),
+                "Missing final kernel poweroff over UART, supply retained")
+        # Some Q8B boards immediately boot again on an attached supply.
+        # Keep that boot running and apply the same tag and recovery checks.
+        if self.restarted.is_set():
+            return False
+        self.check_offline(location)
+        if self.restarted.wait(5):
+            return False
+        self.check_offline(location)
+        return not self.restarted.is_set()
+
+    def check_offline(self, location):
+        # A failed ADB query is inconclusive. Require a successful inventory.
+        result = subprocess.run(["adb", "devices"], capture_output=True, timeout=5, check=True)
+        lines = result.stdout.decode().splitlines()
+        require(lines and lines[0].strip() == "List of devices attached"
+                and all(len(line.split()) >= 2 and line.split()[0] != ADB[-1]
+                        for line in lines[1:] if line.strip()), "Q8B ADB still attached, supply retained")
+        require(location not in usb_devices(), "Q8B reappeared during shutdown, supply retained")
+
+
+def cold_boot(info, url, sid, port, location, *, progress=None, shutdown=None):
     require(shell("cat /proc/sys/kernel/random/boot_id") == info["boot_id"], "Ubuntu boot changed")
     require(shell("efibootmgr | grep '^BootNext:'") == "BootNext: 000A", "BootNext changed")
     require(not shell("losetup -j /dev/sda1") and not shell("lsblk -no MOUNTPOINT /dev/sda1 /dev/sda3"),
@@ -353,17 +490,29 @@ def cold_boot(info, url, sid, port, location):
     require(not shell("who") and not shell("systemctl list-jobs --no-pager --no-legend"),
             "Ubuntu became busy before shutdown")
     print("Waiting for Ubuntu poweroff and USB disconnect", flush=True)
-    shell("sync && systemctl --no-block poweroff")
+    notify(progress, "poweroff")
+    if shutdown:
+        shutdown.request(info["tag"])
+    else:
+        shell("sync && systemctl --no-block poweroff")
+    notify(progress, "poweroff_returned")
     deadline = time.monotonic() + 150
     while location in usb_devices():
         require(time.monotonic() < deadline, "Linux gadget still attached, supply retained")
         time.sleep(0.5)
-    time.sleep(3)
-    require(location not in usb_devices() and
-            subprocess.run(ADB + ["get-state"], capture_output=True, timeout=5).stdout.strip() != b"device",
-            "Q8B still attached, supply retained")
-    power.cycle(url, sid, port, 5)
+    notify(progress, "usb_gone")
+    if shutdown:
+        cycle_supply = shutdown.needs_power_cycle(location, deadline)
+    else:
+        time.sleep(3)
+        require(location not in usb_devices() and
+                subprocess.run(ADB + ["get-state"], capture_output=True, timeout=5).stdout.strip() != b"device",
+                "Q8B still attached, supply retained")
+        cycle_supply = True
+    if cycle_supply:
+        power.cycle(url, sid, port, 5)
     start = time.monotonic()
+    notify(progress, "power_on" if cycle_supply else "auto_boot")
     interval = int(re.search(r"\bautoreset=(\d+)\b", info["boot_args"])[1])
     while time.monotonic() - start < interval + 120:
         device = usb_devices().get(location, {})
@@ -372,6 +521,7 @@ def cold_boot(info, url, sid, port, location):
             state = subprocess.run(ADB + ["get-state"], capture_output=True, timeout=5)
             if state.stdout.strip() == b"device":
                 print(f"ADB returned after {time.monotonic() - start:.1f}s")
+                notify(progress, "adb")
                 return
         time.sleep(1)
     raise SystemExit("Ubuntu did not return in the trial window, inspect USB and power")
@@ -380,7 +530,13 @@ def cold_boot(info, url, sid, port, location):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["baseline", "diagnose", "backup", "check", "arm", "capture", "run"])
-    action = parser.parse_args().action
+    execute(parser.parse_args().action)
+
+
+def execute(action, *, progress=None, prefetched=None, shutdown=None):
+    """Run one action under the caller's trial_lock, including full recovery."""
+    require(action in ("baseline", "diagnose", "backup", "check", "arm", "capture", "run"),
+            "Unknown M3b operation")
     os.umask(0o077)
     if action == "baseline":
         inspect_board()
@@ -422,18 +578,24 @@ def main():
     if info.get("display"):
         backup_display()
     profile = store_state(info, header)
+    signin = persistent_login(info)
+    if signin:
+        require(profile == "m3b-resume", "Persistent login needs an initialized Data volume")
     print(info["tag"], "device requires", profile, flush=True)
     if action == "backup":
         if profile == "m3b-init":
             backup_store(True)
+        elif signin:
+            backup_store(True, resume=True)
         esp_backup()
         return
     require(info["profile"] == profile, f"Repack using {profile}")
     if info.get("memory_mib", 6144) != 6144:
         total = int(shell("awk '/^MemTotal:/ {print $2}' /proc/meminfo"))
         require(info["memory_mib"] == 12256 and total >= 15_000_000
-                and info.get("ram_trial") == "setup" and info.get("display") and info.get("base_sha256")
-                and info.get("ram_policy") == 3 and large_trial_args_match(info["boot_args"].split()),
+                and info.get("display") and info.get("base_sha256")
+                and (signin or (info.get("ram_trial") == "setup" and info.get("ram_policy") == 3))
+                and large_trial_args_match(info["boot_args"].split()),
                 "The large fixed memory span requires the 16 GiB Q8B development target")
     if info.get("ram_trial"):
         args = info["boot_args"].split()
@@ -451,26 +613,49 @@ def main():
                 loader_sha256=hashlib.sha256(START.read_bytes()).hexdigest())
     if action in ("arm", "run"):
         require(not (TOP / "out/hardware-captures" / info["tag"]).exists(), "Repack to obtain a fresh trial tag")
-        if info.get("ram_trial"):
-            info["store_before"] = store_digest()
+        if info.get("ram_trial") or signin:
+            info["store_before"] = before_digest(info, header, prefetched)
+            notify(progress, "data_read")
+            print("Persistent Data before trial", info["store_before"])
         if action == "run":
             supply = prepare_power()
+            if shutdown:
+                shutdown.check_link(info["tag"])
         if uses_trial_clock(info):
             info["host_utc_before"] = int(time.time())
         prior = TRIAL / "armed.json"
         if prior.exists():
             old = json.loads(prior.read_text())
+            require(re.fullmatch(r"m3b-[0-9a-f]{8}", old["tag"]), "Invalid previous tag")
             if old["sha256"] == info["sha256"] and old["boot_id"] == info["boot_id"]:
+                require(old["tag"] == info["tag"], "Prior recovery tag does not match")
+                require(old.get("store_before") == info.get("store_before"), "Data changed after arming")
                 info = old
+            elif not (TOP / "out/hardware-captures" / old["tag"] / "trial.json").is_file():
+                # Retain the previous recovery metadata even if it never
+                # produced a complete capture. Keep armed.json as the pointer.
+                archive = TRIAL / old["tag"]
+                archive.mkdir(mode=0o700, exist_ok=True)
+                require(not archive.is_symlink(), "Unexpected recovery directory")
+                saved = archive / "armed.json"
+                if not saved.exists():
+                    with saved.open("xb") as output:
+                        output.write(prior.read_bytes())
+                require(not saved.is_symlink() and saved.read_bytes() == prior.read_bytes(),
+                        "Prior recovery record does not match")
         temp = TRIAL / "armed.tmp"
         temp.write_text(json.dumps(info, indent=2) + "\n")
         temp.replace(prior)
     publish(info, sha, header, action == "check")
+    if action == "check":
+        return store_binding(info, header)
     if action == "run":
-        cold_boot(info, *supply)
+        notify(progress, "published")
+        cold_boot(info, *supply, progress=progress, shutdown=shutdown)
         boot = inspect_board()
         check_fixed()
-        capture(info, boot, read_blocks(STORE, 1 + BITMAP))
+        capture(info, boot, read_blocks(STORE, 1 + BITMAP), progress=progress)
+        notify(progress, "saved")
         subprocess.run([sys.executable, TOP / "scripts/50-verify/m3b-logs.py",
                         "--tag", info["tag"]], check=True)
 

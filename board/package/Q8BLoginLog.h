@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Only the login trial's bounded numeric summary crosses the RAM volume.
+// Only the login trial's bounded numeric summary crosses the runtime directory.
 #pragma once
 
 #define Q8B_LOGIN_LOG_PATH "/private/var/run/q8b-loginlog-v1"
@@ -44,7 +44,7 @@ enum q8b_login_kind {
     Q8B_OD_UNLOCK_MISSING,
     Q8B_OD_PASSWORD_MISSING,
     Q8B_OD_PASSWORD_VERIFY_ERROR,
-    Q8B_OD_PASSWORD_POLICY_ERROR,
+    Q8B_OD_PASSWORD_CHANGE_RESTRICTION,
     Q8B_LOGIN_AUTHORIZATION_FAILED,
     Q8B_LOGIN_USER_UNAVAILABLE,
     Q8B_LOGIN_AGENT_UNAVAILABLE,

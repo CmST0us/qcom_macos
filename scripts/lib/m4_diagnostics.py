@@ -106,7 +106,7 @@ def restore(image, seed, identity, header, adb, start):
 @contextmanager
 def volume(image):
     mount = image.parent / "data-ro"
-    subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-noverify",
+    subprocess.run(["hdiutil", "attach", "-readonly", "-owners", "on", "-nobrowse", "-noautoopen", "-noverify",
                     "-noautofsck", "-mountpoint", mount, image], check=True, stdout=subprocess.DEVNULL)
     try:
         yield mount

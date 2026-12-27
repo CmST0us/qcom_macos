@@ -274,6 +274,11 @@ if expect_rejection:
 if span_mib:
     owned = re.search(r"DARWINBOOT: ARM64 [^\r\n]* owned=(0x[0-9A-Fa-f]+)", txt)
     if not owned or int(owned[1], 16) != span_mib << 20:
+        report = subprocess.run(["mtype", "-i", disk + "@@1048576", "::/EFI/Q8B/XNU_PREBOOT.LOG"],
+                                capture_output=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+        if report.stdout:
+            log_path.with_name("XNU_PREBOOT.LOG").write_bytes(report.stdout)
+            print(report.stdout.decode(errors="replace")[-1900:], file=sys.stderr)
         print(txt[-1900:], file=sys.stderr)
         raise SystemExit("DarwinBoot did not hand off the requested memory span")
 for needle in ("DARWINBOOT: inputs validated; exiting boot services", "DARWINBOOT: hand-off to the kernel"):

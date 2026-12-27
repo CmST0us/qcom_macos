@@ -1,6 +1,6 @@
 # TLA+ 完备性校验规约说明
 
-TLA+ 用于**设计期完备性校验**。TLC 穷举下列 10 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
+TLA+ 用于**设计期完备性校验**。TLC 穷举下列 11 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
@@ -12,8 +12,9 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 10 个有限模型的
 | [FastbootBootLifecycle.tla](./FastbootBootLifecycle.tla) · [TLC 配置](./FastbootBootLifecycle.cfg) | 独立 Linux initramfs 中的 USB `fastboot boot`、一次性发布、Q8BStart 消费、DarwinBoot 读取和运行失败恢复 | `DefaultsPreserved`、`CompleteDownload`、`OneShot`、`PublishOrder`、`LoaderOrder`、`VerifiedHandoff`、`FaultDisposition` 及下表五项活性 |
 | [M3bDataBoot.tla](./M3bDataBoot.tla) · [TLC 配置](./M3bDataBoot.cfg) | 双系统 QFB2、QFD2 和 QFD3 临时启动、10 GiB Data 首次初始化与续启、独立 ESP 重复启动、launchd 激活 | `WindowSafety`、`OneShot`、`DeltaSafety`、`DataSafety`、`WriteOrder`、`Checkpoints` 及下表三项活性 |
 | [M4Display.tla](./M4Display.tla) · [TLC 配置](./M4Display.cfg) | 两组图形客户端、渲染进程、命令和帧回读 | 单次配对、先读后发布、断开和映射回收 |
-| [M4RamTrial.tla](./M4RamTrial.tla) · [TLC 配置](./M4RamTrial.cfg) | 双系统 10 GiB RAM 试验、独立预配置卷与持久化续启 | `Exclusive`、`RuntimeIsolation`、`FreshManifest`、`SeedBinding`、`Isolation`、`WriteEvidence`、`Acceptance`、`Resolves` |
+| [M4RamTrial.tla](./M4RamTrial.tla) · [TLC 配置](./M4RamTrial.cfg) | 双系统 10 GiB RAM 试验、独立预配置卷、UFS 续启与两轮登录 | `Exclusive`、`RuntimeIsolation`、`SigninSafety`、`SigninContinuity`、`FreshManifest`、`SeedBinding`、`Isolation`、`WriteEvidence`、`Acceptance`、`Resolves` |
 | [M4Console.tla](./M4Console.tla) · [TLC 配置](./M4Console.cfg) | 单次启动中的串口键盘、指针和画面预览请求 | `ConsoleGate`、`SequenceOrder`、`Resolved` |
+| [M4BenchCycle.tla](./M4BenchCycle.tla) · [TLC 配置](./M4BenchCycle.cfg) | 台架并行预检、串口关机、UEFI 自启与供电决策、同轮回收 | `Publication`、`Supply`、`Acceptance`、`Choices`、`Round47`、`Resolves`、`Success` |
 
 ## Q8B 一次性 USB Fastboot
 
@@ -76,9 +77,9 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 10 个有限模型的
 
 模型把受锁保护的连接操作视为原子步骤。两名前端、两名渲染端分别最多打开一次，队列长度上限为 2。每个流最多提交 3 个有序记录，环可同时容纳 2 个记录。客户端可在排队、配对、提交或回读后断开。`QueueDiscipline` 检查待配对项和重复入队，`Exclusive` 检查双方归属，`MappingLifetime` 检查最后一个映射的释放，`Bounded` 和 `Published` 检查消费进度和已发布画面。模型只描述记录顺序。真实字节流跨越 4 MiB 环边界的行为由 `make test-m4-render` 覆盖。
 
-## M4 内存 Data 试验
+## M4 RAM 与 UFS Data 试验
 
-`M4RamTrial` 从一次双系统续启请求开始。TLC 独立枚举试验标志、种子来源、`q8b-ram` 开关和 `data-persist` 的 0、1、2 三个值。模式冲突直接检查拒绝路径。合法组合分别检查正常运行和每个适用的单一故障。QFD2 / QFD3 还原、持久化表头提交和 PID 1 的详细流程见上方 `M3bDataBoot`。
+`M4RamTrial` 独立枚举 `M4_SESSION`（`setup`、`persistent`、`signin`）、种子来源、6144 或 12256 MiB 窗口、`q8b-ram` 开关和 `data-persist` 的 0、1、2 三个值。模式冲突直接检查拒绝路径。合法组合分别检查正常运行和每个适用的单一故障。QFD2 / QFD3 还原、持久化表头提交和 PID 1 的详细流程见上方 `M3bDataBoot`。
 
 `FreshManifest` 从一对匹配的旧 `BOOT_XNU.FLAG` 和 `trial.json` 开始。[打包入口](../../mk/30-storage.mk)在准备阶段前、[独立打包函数](../../scripts/lib/m3b_bundle.py)在校验前先移除旧清单。最终参数含可选的 ` lab=1`，模型取 990 字节可打包、991 字节超限。准备、参数检查或打包失败时保留旧载荷，载荷替换后清单提交失败时留下新载荷。两种情况下都要经过 `Select`，清单必须缺失，发布端无法选中任何一对文件。只有本轮载荷和清单依次就绪才允许进入 `Open`。模型假设单写者、旧清单可移除、单文件替换原子可见。已启动试验的回收使用独立的 `armed.json`。
 
@@ -86,28 +87,38 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 10 个有限模型的
 
 | 模型枚举 | 诊断程序与 plist | 额外 CDHash | 允许的路径 |
 | --- | --- | --- | --- |
-| `None` | 无 | 无 | RAM、持久化 |
+| `None` | 无 | 无 | RAM、普通持久化续启 |
 | `Activation` | 仅 `bootlog` | `bootlog` | RAM |
 | `Login` | 仅 `account` | `account` | RAM |
-| `Auth`（`M4_TRACE=auth`） | `account` 和独立的登录汇总程序 `loginlog` | `account`、`loginlog` 各一条 | RAM |
+| `Auth`（`M4_TRACE=auth`） | `account` 和独立的登录汇总程序 `loginlog` | `account`、`loginlog` 各一条 | RAM、UFS 登录 |
 
-TLC 对 RAM 和持久化各选一条无故障请求，分别穷举 4 种模式、6 个文件的 64 个子集和 54 种 CDHash 组合，共 27,648 种。三个程序各自的计数为 0、1 或至少 2，另用布尔值表示是否混入其他摘要。缺件、混装、漏配、重复或多余的摘要都会导致拒绝。组件核对只依赖试验标志、模式、文件和摘要，因此其他存储场景直接使用每种模式的完整配置。字节级核对见[打包实现](../../scripts/lib/m3b_bundle.py)和[组件回归测试](../../scripts/50-verify/test_m4_standalone.py)。
+TLC 对三种会话各选一条无故障请求，分别穷举 4 种诊断模式、6 个文件的 64 个子集和 54 种 CDHash 组合，共 41,472 种。三个程序各自的计数为 0、1 或至少 2，另用布尔值表示是否混入其他摘要。缺件、混装、漏配、重复或多余的摘要都会导致拒绝。其他存储场景使用各模式的完整配置。字节级核对见[打包实现](../../scripts/lib/m3b_bundle.py)和[组件回归测试](../../scripts/50-verify/test_m4_standalone.py)。
 
 | 路径 | 启动条件和写入边界 |
 | --- | --- |
-| 持久化续启 | 使用原种子、省略 `q8b-ram`、指定 `data-persist=2`。仅允许写入与原种子匹配的 UFS Data 窗口。打开失败即拒绝。 |
-| RAM 试验 | `m3b-resume`、差量包、显示开启、观察时间至少 100 秒，唯一的 `q8b-ram=1`、`data-persist=0` 和 `vm_compressor=2`。两种路径都拒绝重置、初始化及重复参数。驱动再次核对 2,621,440 个 4 KiB 逻辑页和原生存储模式 0，页表分配成功后仅写入稀疏内存副本。 |
+| 普通持久化续启 | `persistent` 选用 6144 MiB 窗口、原种子和 `data-persist=2`，省略 `q8b-ram`。仅允许写入与原种子匹配的 UFS Data 窗口。打开失败即拒绝。 |
+| UFS 登录 | `signin` 要求已初始化的原始 UFS 卷、12256 MiB、`m3b-resume`、QFD3、显示和 UART、100 至 1440 秒、`auth` 双观察器、`q8b-login-trace=2`、`data-persist=2`、`data-fua=1` 和 `vm_compressor=2`。 |
+| RAM 试验 | `setup` 要求 `m3b-resume`、差量包、显示开启、观察时间至少 100 秒，唯一的 `q8b-ram=1`、`data-persist=0` 和 `vm_compressor=2`。驱动再次核对 2,621,440 个 4 KiB 逻辑页和原生存储模式 0，页表分配成功后仅写入稀疏内存副本。 |
 | 预配置卷 | `M4_RAM_SEED` 选择配置卷 B（`Configured`），仅用于一次性 QFD3 RAM 试验。原卷 A（`Original`）与 B 的 APFS UUID 均须匹配内核。两卷的逻辑身份须不同，文件摘要也须不同。清单的 `seed_identity` 和试验前后 UFS 表头均绑定 A，`ram_seed_identity` 绑定 B。发布前还要回读原卷文件摘要。 |
+| 独立初装卷 | `M4_RAM_FIRST_INSTALL=1` 选择 `FirstInstall`。它复用 B 的双卷绑定，只允许使用 `Login` 或 `Auth` 观察器，省略 `lab`，要求先观察到空用户记录。 |
 
 `SeedBinding` 分别核对打包声明和实际加载来源。仅配置卷 B 的 `Login`、`Auth` 带一个 `lab=1`，其余组合省略。预置、重复、误加或漏加均拒绝。四种模式都按所选卷的逻辑身份验收。B 必须具备种子回报能力，A 的 RAM 路径覆盖带 `ram_seed_report` 的内核。旧版单种子日志的兼容读取在模型范围外。见[种子约束](../../scripts/lib/m4_ram.py)和[回归测试](../../scripts/50-verify/test_m4_ram.py)。
 
-驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLog 核对。要求本轮连续至少两份 PID 1 为 launchd 的快照，每份恰有一行 `[q8b-seed] identity=` 且与所选种子相符。模型用两槽覆盖最小通过条件，用三槽区分首槽、末槽和中途异常。A/B 装反、首尾单槽错配、中途变更后恢复、中间缺行或重复、仅一槽及观测中断都必须到达 RAM 写入后再被拒绝。身份只用 A/B 枚举。TLC 在四种模式、两种 RAM 来源和两个内存窗口上逐项注入这些故障，组件沿用完整配置。本模型共生成 116,748 个状态，其中 88,178 个不同。
+RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLog 核对。要求本轮连续至少两份 PID 1 为 launchd 的快照，每份恰有一行 `[q8b-seed] identity=` 且与所选种子相符。模型用两槽覆盖最小通过条件，用三槽区分首槽、末槽和中途异常。A/B 装反、首尾单槽错配、中途变更后恢复、中间缺行或重复、仅一槽及观测中断都必须到达 RAM 写入后再被拒绝。身份只用 A/B 枚举。TLC 在四种模式、两种 RAM 来源和两个内存窗口上逐项注入这些故障，组件沿用完整配置。
 
 `Isolation` 在每一步检查原种子和测试卷源文件，RAM 试验还保护整个 SHNGDATA 窗口（表头、位图、数据页，LBA 28362415..30983935）。重启释放 RAM 副本。主机在试验前后只读完整窗口，任一次短读或摘要不符均失败。该范围之外的一次性 ESP 请求、BootLog 和画面导出有各自的写入路径。见[打包参数](../../scripts/lib/m3b_bundle.py)、[设备侧核对](../../scripts/40-deploy/m3b-device.py)和 [RamBlock 补丁](../../board/patches/ramblock/ram-trial.patch)。
 
 `WriteEvidence` 用两次各需一页的写请求覆盖 2 GiB 和 3 GiB 常驻页分配上限、零字节复制、先完整后短写及先短写后完整，还单独枚举零次写入。大窗口额外检查容量不足、缺失 EFI 排除表和压缩器预留过大。对压缩实验盘，用整页作为保守分配上界，分别模拟解码失败和替换页扩容失败，确认旧页保留且失败次数累加。驱动的 `wr` 统计尝试次数，`fail` 累计失败。验收要求本轮最后已提交快照的 `[q8b-ram]` 行满足 `bytes>0`、`wr>0`、`fail=0`，其中 `bytes` 是常驻字节数。`NativeIdle` 将 `[data]` 的 `st/lba/pres/ld/wr/cm/er/pages` 均存在且全零抽象为一个条件。`Acceptance` 同时检查正常请求必须通过和各类故障必须拒绝。模型按结果抽象摘要、日志和页复制，实际计数依赖[快照采集](../../board/package/BootLog.c)和[日志验收](../../scripts/50-verify/m3b-logs.py)。
 
 定时 RAM 试验还可能在 IOPlatformExpert 就绪前触发内核重启。若平台重启请求已失败，且早期日志仍持有 UFS 队列，`UfsOwnershipHandoff.DumpBeforePlatform` 描述原队列就地刷出 panic 后再经 PSCI 复位的路径。
+
+### 同一 UFS 卷的两轮登录
+
+三种会话都拒绝重置、初始化及重复参数。`SigninSafety` 要求两轮都匹配原始种子、有效表头、正代次和非空位图。替换种子、`lab`、任何 `q8b-ram` 参数或混入 RAM 清单字段都会阻止打开 UFS。每轮独立检查打包、清单发布、存储选择、写入提交和恢复后的证据。见[登录参数](../../scripts/lib/m4_signin.py)和[设备侧检查](../../scripts/40-deploy/m3b-device.py)。
+
+`SigninContinuity` 在第一轮通过后保留原卷和采集记录，第二轮重新打包并清零写入计数。两轮都要求持久化写入成功、图形会话使用 UFS、登录汇总完整且无失败事件。首轮先看到设置助理再进入桌面，账户观察器退出码为 0。次轮从登录页直接进入桌面，退出码为 18。模型用匿名标记表示观察者按标签确认建账、冷启动后同一账户手动密码登录及两轮 Finder 交互。真机验收需结合两份采集和现场确认。见[双轮验收](../../scripts/50-verify/m4-signin.py)和[离线用例](../../scripts/50-verify/test_m4_signin_pair.py)。
+
+两轮的 `seed_identity`、`data_uuid`、`store_generation` 和引导顺序须相同。首轮 `store_after` 等于次轮 `store_before`，首次写入前、两轮之间、第二次写入后的 Data 全区摘要须两两不同。Ubuntu 启动标识也按三段衔接，两轮试验标签和 SHLOG001 启动标识分别去重。TLC 在任一轮注入单轮故障，另检查 11 种单轮证据各自成立、跨轮比对失败的情形。整个 `M4RamTrial` 共生成 176,148 个状态，其中 133,109 个不同。
 
 ## M4 串口辅助交互
 
@@ -116,6 +127,16 @@ TLC 对 RAM 和持久化各选一条无故障请求，分别穷举 4 种模式�
 序号 0、1、2、3 覆盖初始零、跳号、重复和回退。忽略的请求保持上次序号。分发前即消费新序号，返回 `ERR` 后重放同一请求仍被忽略。`OK` 和 `ERR` 表示板端分发结果，串口 MMIO、字节流重新同步、CRC 算法、应答送达和[主机预览解码](../../scripts/40-deploy/m4-console.py)需另行验证。
 
 串口网络同样使用 `Q8I1` 请求。模型在握手与数据帧之间区分就绪、半包、完成、超时和校验失败。`NetworkGate` 检查内存试验范围，`NetworkProgress` 检查有效握手与帧分支可达，`FrameOrder` 检查完整接收后才确认帧。`LinkExpires` 验证失联后的断开路径。实际 FIFO 容量、IPv4 交换和输入调度由[串口测试](../../scripts/50-verify/test_m4_uart_net.py)及[真机试验](../../docs/m4.md#串口网络与初装复现)核对。
+
+## M4 台架单轮验证
+
+[M4BenchCycle](./M4BenchCycle.tla) 对应 [m4-cycle.py](../../scripts/40-deploy/m4-cycle.py) 持锁执行的一轮试验。QEMU 与板端检查并行，Data 摘要预读依赖板端检查。仅预检时两项汇合即结束。正式运行还要复核标签、载荷摘要、Ubuntu 启动标识、ESP 和 Data 表头及位图绑定。旧标签、绑定变化、摘要无效或缺少本轮串口 `BENCH READY` 均阻止发布。
+
+[设备脚本](../../scripts/40-deploy/m3b-device.py) 发布后按同一标签提交临时 `systemd-run` 定时器。主机观察到 USB 消失与串口终态的先后次序任意。`BenchShutdown` 先等[串口解析器](../../scripts/40-deploy/m4-console.py)报告本轮 `BENCH USB STOPPED` 或 `BENCH USB FAILED`，再接受完整的内核 `reboot: Power down` 行。过早的终态行会被忽略，证据不足时保留供电。
+
+第 47 轮在串口报告关机约 2 秒后进入 UEFI。`Round47` 检查首次离线复查后、稳定等待期间收到 `UEFI` 的路径，要求直接进入 `Recover`，复查次数为 1，供电循环次数为 0。模型还允许在首次复查前或第二次复查后、最终决定前发现自启。只有始终未观察到自启且两次复查都确认 ADB 清单有效、目标缺席、原 USB 位置为空，才能执行一次供电循环。两条路径都要验证 Ubuntu 新启动、本轮采集、同标签 LIVE 和目标结果。
+
+每条路径最多注入一个故障，`Choices` 检查并发顺序和稳定期两种选择都可达。时间只用于说明现场顺序，模型按事件推进。最终判断和发出供电命令合并为一步，两者之间的硬件竞态及实际延迟需真机核对。离线用例见[单轮编排](../../scripts/50-verify/test_m4_cycle.py)和[关机决策](../../scripts/50-verify/test_m4_shutdown.py)。
 
 ## 活性假设
 
@@ -132,8 +153,9 @@ TLC 对 RAM 和持久化各选一条无故障请求，分别穷举 4 种模式�
 | USB boot · `RuntimeFaultReached`、`FailureReturns` | 运行故障用例必须先到达 `Panic`。另假设 panic 后的 `Restart` 弱公平，拒绝后会话最终超时或重启，固件能继续选择默认入口。独立布局的临时内核校验失败或 DarwinBoot 返回时直接尝试默认引导，假设常驻内核与配套文件可用。若删除失败且文件仍在，后续重启依赖外部恢复动作 `Cleanup` 弱公平，即再次选择 Q8BStart 前存储恢复并清除残留。 |
 | USB boot · `RestartReturns` | 成功运行和正常引导均可无限驻留。交接后若发生后续重启，固件最终回到原布局的默认入口。 |
 | M3b · `BootResolves`、`FreshAndResume`、`AutoReboots` | 对进行中的验收步骤施加弱公平。假设 I/O 最终返回，验收结束或失败后冷重启或固件回退能够完成，安排的下一轮确实发起。各轮到达默认入口，正常首启和续启都取得完整证据，故障续启保留 Data。独立自动启动假设后续请求继续、常驻文件可用、单次故障消失且正常入口可选。已有有效表头最终恢复。最后一次返回 Ubuntu 后可无限驻留。 |
-| M4 RAM · `Resolves` | 假设有限的准备、写入、重启与核对步骤最终推进，所有路径到达通过或拒绝的终态。 |
+| M4 Data · `Resolves` | 假设有限的准备、写入、重启与核对步骤最终推进，所有路径到达通过或拒绝的终态。 |
 | M4 串口 · `Resolved` | 仅对已有待处理请求的步骤施加弱公平。每个候选帧最终被忽略或得到分发结果。允许串口一直空闲。 |
+| M4 台架 · `Round47`、`Resolves`、`Success` | `Next` 弱公平，等待最终得到结果或超时。稳定期自启直接回收。每轮最终结束，正常运行通过，仅预检停在 `Checked`，恢复或验收异常到达 `Failed`。 |
 | BootPipelineLifecycle · `AlwaysRecoverable`、`FailsafeReachesFastboot` | 假设 `Recover`、`EnterFastboot`、`LaunchMac`、`EdlOrMenuRecover` 弱公平。连续失败达到阈值后的回退依赖 `EnterFastboot` 推进。 |
 | FastbootProtocol · `AlwaysReturnsToIdleOrAction` | 原 UEFI 模型假设 `FinishFlashCommit`、`CompleteAction`、`ClientDisconnect` 弱公平，持续等待数据时允许依靠外部断开退出。 |
 | UfsOwnershipHandoff · `EventuallyPersistsOnPanic` | 假设 `FlushBootLogOnPanic`、`QuiesceForPanicDump`、`DumpPanicToEarlyLog`、`PsciResetAfterPanic` 弱公平，检查 panic 后至少完成刷日志或转储。 |

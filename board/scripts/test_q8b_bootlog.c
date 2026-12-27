@@ -7,10 +7,36 @@
 #include <string.h>
 #include <strings.h>
 #include "../package/Q8BBootLogValidate.h"
+#include "../package/Q8BLoginProgress.h"
 
 #define BOOT "01234567-89AB-CDEF-0123-456789ABCDEF"
 
+static unsigned feed(struct q8b_login_progress *progress, const char *chunk) {
+    unsigned latest = 0;
+    for (; *chunk; ++chunk) {
+        const unsigned error = q8b_apfs_progress(progress, (unsigned char)*chunk);
+        if (error) latest = error;
+    }
+    return latest;
+}
+
+static void test_progress(void) {
+    struct q8b_login_progress progress = {0};
+    const char *prefix = "apfs_keybag_create:3781: failed to add apfs unlock records range in nx keybag, err = ";
+    assert(!feed(&progress, "other err = 6\napfs_keybag_cre"));
+    assert(!feed(&progress, "ate:3781: failed to add apfs unlock records range in nx keybag, err = 6"));
+    assert(feed(&progress, "\n") == 6);
+    const char *bad[] = {"-6\n", "6x\n", "256\n", "1234\n", "6 extra\n", "\n"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        assert(!feed(&progress, prefix));
+        assert(!feed(&progress, bad[i]));
+    }
+    assert(!feed(&progress, prefix));
+    assert(feed(&progress, "60\r\n") == 60);
+}
+
 int main(void) {
+    test_progress();
     struct q8b_bootlog_summary summary = {
         .version = Q8B_SUMMARY_VERSION,
         .boot_uuid = "01234567-89ab-cdef-0123-456789abcdef",

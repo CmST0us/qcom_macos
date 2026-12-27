@@ -5,9 +5,11 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
-// Read the RAM gate and optional lab flag from a single bootargs snapshot.
-// Missing required keys, malformed values and duplicate keys fail closed.
-static unsigned q8b_login_trial_options(bool *lab)
+enum q8b_login_volume { Q8B_EMPTY_RAM, Q8B_LAB_RAM, Q8B_RESUME_UFS };
+
+// Read all selectors from one bootargs snapshot. Only a timed resume may
+// materialize templates or run observers on persistent Data.
+static unsigned q8b_login_trial_options(enum q8b_login_volume *volume)
 {
     char args[2048];
     size_t length = sizeof(args);
@@ -15,13 +17,15 @@ static unsigned q8b_login_trial_options(bool *lab)
         length > sizeof(args) || strnlen(args, length) != length - 1)
         return 0;
 
-    static const char *const keys[] = {"q8b-ram", "data-persist", "q8b-login-trace", "lab"};
-    static const char *const values[] = {"1", "0", "1", "1"};
-    bool seen[4] = {false};
+    enum { RAM, PERSIST, TRACE, LAB, FUA, COUNT };
+    static const char *const keys[COUNT] = {"q8b-ram", "data-persist", "q8b-login-trace", "lab", "data-fua"};
+    char seen[COUNT] = {0};
     unsigned seconds = 0;
     char *cursor = args, *value;
     while ((value = strsep(&cursor, " \t\r\n")) != NULL) {
         const char *key = strsep(&value, "=");
+        if (!strcmp(key, "data-reset") || !strcmp(key, "data-init-empty"))
+            return 0;
         if (!strcmp(key, "autoreset")) {
             if (seconds || !value || !*value || *value == '0')
                 return 0;
@@ -38,15 +42,21 @@ static unsigned q8b_login_trial_options(bool *lab)
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
             if (strcmp(key, keys[i]))
                 continue;
-            if (seen[i] || !value || strcmp(value, values[i]))
+            if (seen[i] || !value || !value[0] || value[1])
                 return 0;
-            seen[i] = true;
+            seen[i] = value[0];
         }
     }
-    if (!seen[0] || !seen[1] || !seen[2] || !seconds)
+    enum q8b_login_volume mode;
+    if (seen[TRACE] == '1' && seen[RAM] == '1' && seen[PERSIST] == '0' &&
+        !seen[FUA] && (!seen[LAB] || seen[LAB] == '1'))
+        mode = seen[LAB] ? Q8B_LAB_RAM : Q8B_EMPTY_RAM;
+    else if (seen[TRACE] == '2' && !seen[RAM] && seen[PERSIST] == '2' && seen[FUA] == '1' && !seen[LAB])
+        mode = Q8B_RESUME_UFS;
+    else
         return 0;
-    if (lab)
-        *lab = seen[3];
+    if (volume)
+        *volume = mode;
     return seconds;
 }
 

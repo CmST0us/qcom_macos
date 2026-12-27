@@ -585,7 +585,7 @@ def graphics(directory: Path, window, h, trial, desktop):
     if trial.get("login_trace") and trial.get("ram_trial") == "setup":
         from m4_login import report_login_session
         from m4_ram import configured_seed
-        report_login_session(window, h, tag, configured=bool(configured_seed(trial)))
+        report_login_session(window, h, tag, configured=bool(configured_seed(trial)) and not trial.get("ram_first_install"))
     alert = ""
     if trace.valid_samples:
         if trace.hits:

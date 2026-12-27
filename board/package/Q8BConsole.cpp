@@ -9,6 +9,7 @@
 #include <libkern/zlib.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include "Q8BSignIn.h"
 
 extern "C" unsigned q8b_ui_status(char *, unsigned);
 extern "C" void q8b_live_memory(char *, unsigned);
@@ -264,7 +265,7 @@ void console(void *, wait_result_t) {
             uint64_t now = mach_absolute_time();
             if (networkUntil && now >= networkUntil) networkDown();
             if (now >= heartbeat) {
-                char ui[320], memory[352], message[736], net[88] = {};
+                char ui[384], memory[352], message[736], net[88] = {};
                 q8b_ui_status(ui, sizeof ui);
                 q8b_live_memory(memory, sizeof memory);
                 if (networkAllowed)
@@ -294,8 +295,9 @@ extern "C" void q8b_console_init() {
     if (__atomic_exchange_n(&scheduled, true, __ATOMIC_RELAXED)) return;
     if (!PE_parse_boot_argn("build-tag", tag, sizeof tag) || strlen(tag) != 12 || strncmp(tag, "m3b-", 4)) return;
     unsigned ram = 0, persistent = 1;
-    networkAllowed = PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) && ram == 1 &&
-                     PE_parse_boot_argn("data-persist", &persistent, sizeof persistent) && persistent == 0;
+    networkAllowed = q8b_persistent_login() ||
+                     (PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) && ram == 1 &&
+                      PE_parse_boot_argn("data-persist", &persistent, sizeof persistent) && persistent == 0);
     thread_t thread = nullptr;
     if (kernel_thread_start(console, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

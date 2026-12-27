@@ -75,7 +75,7 @@ def main() -> int:
     diagnostic = ap.add_mutually_exclusive_group()
     diagnostic.add_argument("--trial-bootlog", action="store_true", help="Stage the one-shot RAM log collector")
     diagnostic.add_argument("--trial-account", action="store_true", help="Stage the one-shot RAM account observer")
-    diagnostic.add_argument("--trial-auth", action="store_true", help="Stage RAM account and login log observers")
+    diagnostic.add_argument("--trial-auth", action="store_true", help="Stage one-shot account and login log observers")
     ap.add_argument("--unixnu-out", type=Path, default=UNIXNU_DIR / "out")
     ap.add_argument("--unique-chip-id", default="00000001")
     ap.add_argument("--memory-mib", choices=(6144, 12256), type=int, help="Fixed Q8B memory span for M4")
@@ -96,7 +96,7 @@ def main() -> int:
     m4 = args.profile == "m4-init"
     if (args.trial_bootlog or args.trial_account or args.trial_auth) and (
             args.profile != "m3b-resume" or args.boot_mode != "oneshot"):
-        raise SystemExit("RAM diagnostic jobs require a one-shot M3b resume trial")
+        raise SystemExit("Diagnostic jobs require a one-shot M3b resume trial")
     persistent = args.profile.startswith("m3b-") or m4
     if m4 and args.boot_mode != "auto":
         raise SystemExit("The standalone M4 profile requires auto boot")

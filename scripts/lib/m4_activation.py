@@ -7,6 +7,7 @@ import struct
 from typing import Optional
 
 from m4_graphics import _slots
+from m4_signin import persistent_login
 
 
 # 26C5035r arm64e. Two calls share _main.cold.8, so the trap alone is ambiguous.
@@ -64,6 +65,7 @@ def handoff_arguments(trial, lines):
     words = arguments.split()
     keys = [word.partition("=")[0] for word in words]
     login = trial.get("login_trace")
+    signin = persistent_login(trial)
     if login and (trial.get("activation_reports") or "exc-name" in keys or "boot-ui-focus3" in keys):
         raise ValueError("登录试验与其他诊断模式冲突")
     if not login and "q8b-login-trace" in keys:
@@ -76,7 +78,7 @@ def handoff_arguments(trial, lines):
             raise ValueError("历史清单与固件时钟记录不符")
         return arguments
     expected = "q8b-login-trace=1" if login else "exc-name=mobileactivationd"
-    if (len(clocks) != 1 or expected not in words or "q8b-ram=1" not in words
+    if (len(clocks) != 1 or (not signin and (expected not in words or "q8b-ram=1" not in words))
             or "q8b-rtc" in keys or len(keys) != len(set(keys)) or len(arguments) > 990):
         raise ValueError("Q8B RTC 记录与试验配置不符")
     if clocks[0] == "Q8B RTC: unavailable":

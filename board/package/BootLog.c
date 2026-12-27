@@ -24,6 +24,8 @@
 #include <stdarg.h>
 extern int vsnprintf(char *, size_t, const char *, va_list);
 #include <pexpert/pexpert.h>
+#include "Q8BSignIn.h"
+#include "Q8BLoginProgress.h"
 #include <kern/misc_protos.h>
 #include <IOKit/IOLib.h>
 
@@ -785,6 +787,41 @@ extern volatile uint64_t armdt_platform_clock_floor;
 static uint64_t trial_rtc, trial_clock_read;
 static int trace_calendar;
 
+// One counter pair per public storage boundary. The request/completion paths
+// may run in interrupt context. Format the snapshots only in the log worker.
+struct q8b_volume_counts {
+  unsigned long long calls, enxio, last_error;
+};
+static struct q8b_volume_counts ioctl_counts, bio_counts, mapping_counts;
+static unsigned mapping_status;
+int q8b_volume_trace;
+static struct q8b_login_progress login_progress;
+static unsigned volume_create_errno, account_done, account_status;
+
+static void volume_count(struct q8b_volume_counts *counts, unsigned failed) {
+  __atomic_fetch_add(&counts->calls, 1, __ATOMIC_RELAXED);
+  if (failed) {
+    __atomic_store_n(&counts->last_error, mach_absolute_time(), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&counts->enxio, 1, __ATOMIC_RELEASE);
+  }
+}
+
+void q8b_volume_ioctl(unsigned enxio) { volume_count(&ioctl_counts, enxio); }
+void q8b_volume_bio(unsigned enxio) { volume_count(&bio_counts, enxio); }
+void q8b_volume_mapping(unsigned status) {
+  if (status) __atomic_store_n(&mapping_status, status, __ATOMIC_RELAXED);
+  volume_count(&mapping_counts, status);
+}
+
+static void volume_row(char *row, size_t size, const char *name, const struct q8b_volume_counts *counts) {
+  const unsigned long long errors = __atomic_load_n(&counts->enxio, __ATOMIC_ACQUIRE);
+  const unsigned long long calls = __atomic_load_n(&counts->calls, __ATOMIC_RELAXED);
+  const uint64_t last = __atomic_load_n(&counts->last_error, __ATOMIC_RELAXED);
+  snprintf(row, size, "[q8b-volume] %s calls=%llu enxio=%llu last_us=%llu status=%x",
+           name, calls, errors, (unsigned long long)boot_mach_us(last),
+           counts == &mapping_counts ? __atomic_load_n(&mapping_status, __ATOMIC_RELAXED) : 0u);
+}
+
 static int q8b_read_clock(uint64_t *seconds) {
   uint64_t frequency;
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
@@ -796,8 +833,11 @@ static int q8b_read_clock(uint64_t *seconds) {
 static void q8b_clock_start(void) {
   char name[32];
   unsigned ram = 0, login = 0;
-  if (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1) return;
-  const bool login_trial = PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1;
+  const bool persistent = q8b_persistent_login();
+  if (!persistent && (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1)) return;
+  const bool login_trial = persistent ||
+      (PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1);
+  q8b_volume_trace = login_trial;
   if (!login_trial && (!PE_parse_boot_arg_str("exc-name", name, sizeof name) ||
                        strcmp(name, "mobileactivationd"))) return;
   trace_calendar = 1;
@@ -861,7 +901,7 @@ int q8b_latest_login_pid(void) {
 }
 
 unsigned q8b_ui_status(char *row, unsigned cap) {
-  return (unsigned)snprintf(row, cap,
+  int n = snprintf(row, cap,
       "[q8b-ui] ws=%d login=%d setup=%d finder=%d dock=%d systemui=%d render=%d chooser=%d exec=%u exit=%u"
       " wsstatus=%u loginstatus=%u setupstatus=%u actruns=%u actexits=%u actstatus=%u",
       ui_pid(0), ui_pid(1), ui_pid(2), ui_pid(3), ui_pid(4), ui_pid(5), ui_pid(6), ui_pid(7),
@@ -872,6 +912,13 @@ unsigned q8b_ui_status(char *row, unsigned cap) {
       __atomic_load_n(&activation_starts, __ATOMIC_RELAXED),
       q8b_activation_exits(),
       __atomic_load_n(&activation_status, __ATOMIC_RELAXED));
+  if (q8b_volume_trace && n > 0 && (unsigned)n < cap) {
+    const unsigned done = __atomic_load_n(&account_done, __ATOMIC_ACQUIRE);
+    n += snprintf(row + n, cap - (unsigned)n, " createerr=%u acctdone=%u acctstatus=%u",
+                  __atomic_load_n(&volume_create_errno, __ATOMIC_RELAXED), done,
+                  done ? __atomic_load_n(&account_status, __ATOMIC_RELAXED) : 0u);
+  }
+  return (unsigned)n;
 }
 
 void q8b_live_memory(char *row, unsigned cap) {
@@ -891,6 +938,11 @@ void q8b_live_memory(char *row, unsigned cap) {
 
 void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
   if (!log_display_on || pid <= 1) return;
+  if (q8b_volume_trace && !activated && !strcmp(name, "q8b-account")) {
+    __atomic_store_n(&account_status, status, __ATOMIC_RELAXED);
+    __atomic_store_n(&account_done, 1u, __ATOMIC_RELEASE);
+    return;
+  }
   if (!strcmp(name, "mobileactivationd")) {
     if (activated) {
       __atomic_fetch_add(&activation_starts, 1u, __ATOMIC_RELAXED);
@@ -956,6 +1008,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row, sizeof row, "[q8b-clock] utc=%lu read=%llu floor=%llu",
                (unsigned long)utc, (unsigned long long)__atomic_load_n(&trial_clock_read, __ATOMIC_ACQUIRE),
                (unsigned long long)armdt_platform_clock_floor);
+      at = put(out, at, cap, row, sizeof row);
+    }
+    if (q8b_volume_trace) {
+      volume_row(row, sizeof row, "ioctl", &ioctl_counts);
+      at = put(out, at, cap, row, sizeof row);
+      volume_row(row, sizeof row, "bio", &bio_counts);
+      at = put(out, at, cap, row, sizeof row);
+      volume_row(row, sizeof row, "mapping", &mapping_counts);
       at = put(out, at, cap, row, sizeof row);
     }
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
@@ -3074,6 +3134,10 @@ static uint32_t copy_msgbuf(uint8_t *out) {
 static struct {const char *bufc; int size, bufx, synced; uint64_t head, written;} msg_stream;
 static void msg_append(uint8_t c) {
   if (!c) return;
+  if (q8b_volume_trace) {
+    unsigned error = q8b_apfs_progress(&login_progress, c);
+    if (error) __atomic_store_n(&volume_create_errno, error, __ATOMIC_RELAXED);
+  }
   const uint64_t cap = (uint64_t)LogMsgBlocks * LogBlock;
   boot_log_msg_ring[msg_stream.head % cap] = c;
   ++msg_stream.head;
@@ -3088,6 +3152,7 @@ static uint64_t msg_stream_round(uint32_t *resyncs) {
   if (x < 0 || x >= size) x = 0;
   if (!msg_stream.synced || msg_stream.bufc != m->msg_bufc || msg_stream.size != size) {
     if (msg_stream.synced) ++*resyncs;
+    login_progress = (struct q8b_login_progress){0};
     const int window = (int)(LogMsgBlocks * LogBlock);
     for (int i = size > window ? size - window : 0; i < size; ++i) msg_append((uint8_t)m->msg_bufc[(x + i) % size]);
     msg_stream.bufc = m->msg_bufc; msg_stream.size = size; msg_stream.synced = 1;
@@ -3327,9 +3392,12 @@ static void writer(void *arg, wait_result_t result) {
     PE_parse_boot_argn("autoreset", &autoreset, sizeof autoreset);
   }
   uint32_t ram_trial = 0;
+  const bool persistent_login = q8b_persistent_login();
   const bool extended_trial = autoreset > 840 && log_display_on &&
-      PE_parse_boot_argn("q8b-ram", &ram_trial, sizeof ram_trial) && ram_trial == 1;
-  if (extended_trial) IOLog("[Q8B] extended RAM trace period=%u ms\n", LogExtendedPeriodMs);
+      (persistent_login || (PE_parse_boot_argn("q8b-ram", &ram_trial, sizeof ram_trial) && ram_trial == 1));
+  if (persistent_login) IOLog("[Q8B] persistent login period=%u ms\n",
+                              extended_trial ? LogExtendedPeriodMs : LogPeriodMs);
+  else if (extended_trial) IOLog("[Q8B] extended RAM trace period=%u ms\n", LogExtendedPeriodMs);
   // diag=1 turns every diagnostic on: the kernel's rings and samplers (started from boot_diag_shot_tick), the scene screenshots and
   // the export of the diagnostic files, once, 25 s before autoreset (diag-export=<seconds of log time> moves it). Without it
   // phase1-obs=1 exports just the bounded userspace observation ring.

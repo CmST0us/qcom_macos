@@ -33,6 +33,7 @@ enum result {
     AUTH_POLICY_UNKNOWN = 15,
     AUTH_TIMEOUT = 16,
     PROVISIONED_ADMIN = 17,
+    RESUMED_ADMIN = 18,
 };
 
 enum { FIRST_UID = 501, START_AT = 60, POLL_SECONDS = 12, QUERY_SECONDS = 10, RESET_MARGIN = 10 };
@@ -215,8 +216,8 @@ static uint64_t uptime_seconds(void)
 
 int main(void)
 {
-    bool lab = false;
-    unsigned seconds = q8b_login_trial_options(&lab);
+    enum q8b_login_volume volume;
+    unsigned seconds = q8b_login_trial_options(&volume);
     if (!seconds || !getuid() || !geteuid())
         return NOT_ENABLED;
 
@@ -243,11 +244,14 @@ int main(void)
         }
         unsigned remaining = (unsigned)(deadline - now);
         alarm(remaining < QUERY_SECONDS ? remaining : QUERY_SECONDS);
-        last = observe(lab || baseline);
+        const bool first_ufs = volume == Q8B_RESUME_UFS && last == NOT_ENABLED;
+        last = observe(volume == Q8B_LAB_RAM || first_ufs || baseline);
         alarm(0);
+        if (first_ufs && last != NOT_OBSERVED)
+            return last == NEW_ADMIN ? RESUMED_ADMIN : last;
         // A provisioned account must pass on the first poll. A retry could
         // observe a different account that appeared after the trial began.
-        if (lab)
+        if (volume == Q8B_LAB_RAM)
             return last == NEW_ADMIN ? PROVISIONED_ADMIN : last;
         if (last == PREEXISTING || last == NEW_ADMIN || last == AMBIGUOUS_UID ||
             last >= AUTH_UID_MISSING)

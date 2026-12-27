@@ -27,24 +27,30 @@ def trial_lock(out):
 
 @contextmanager
 def pending_trial(out):
-    with trial_lock(out):
-        out.mkdir(parents=True, exist_ok=True)
-        # Recovery reads armed.json and the capture directory independently.
-        (out / "trial.json").unlink(missing_ok=True)
-        (out / "BOOT_XNU.FLAG").unlink(missing_ok=True)
-        with tempfile.TemporaryDirectory(dir=out) as temp:
-            work = Path(temp)
-            yield work
-            # The manifest commits the pair. A failed stage has no public output.
-            payload, manifest = work / "BOOT_XNU.FLAG", work / "trial.json"
-            payload.chmod(0o600)
-            manifest.chmod(0o600)
-            payload.replace(out / payload.name)
-            try:
-                manifest.replace(out / manifest.name)
-            except OSError:
-                (out / payload.name).unlink(missing_ok=True)
-                raise
+    with trial_lock(out), stage_trial(out) as work:
+        yield work
+
+
+@contextmanager
+def stage_trial(out):
+    """Atomically publish a pair while the caller holds the host device lock."""
+    out.mkdir(parents=True, exist_ok=True)
+    # Recovery reads armed.json and the capture directory independently.
+    (out / "trial.json").unlink(missing_ok=True)
+    (out / "BOOT_XNU.FLAG").unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=out) as temp:
+        work = Path(temp)
+        yield work
+        # The manifest commits the pair. A failed stage has no public output.
+        payload, manifest = work / "BOOT_XNU.FLAG", work / "trial.json"
+        payload.chmod(0o600)
+        manifest.chmod(0o600)
+        payload.replace(out / payload.name)
+        try:
+            manifest.replace(out / manifest.name)
+        except OSError:
+            (out / payload.name).unlink(missing_ok=True)
+            raise
 
 
 if __name__ == "__main__":

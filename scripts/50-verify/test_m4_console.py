@@ -3,8 +3,10 @@ from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
+import pty
 import runpy
 import struct
+import termios
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,7 +14,10 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 monitor = runpy.run_path(str(ROOT / "scripts/40-deploy/m4-console.py"))["monitor"]
+import m4_guide  # noqa: E402
 TAG = "m3b-01234567"
+TRIAL = {"ram_trial": "setup", "profile": "m3b-resume",
+         "boot_args": "q8b-uart=1 q8b-hid=1 q8b-ram=1 data-persist=0"}
 
 
 def row(body):
@@ -32,7 +37,7 @@ def frame(sequence, width=320, payload=None):
 
 
 class M4Console(unittest.TestCase):
-    def replay(self, *events, short_write=False):
+    def replay(self, *events, short_write=False, guide=None, on_shutdown=None):
         # Bytes are board chunks, strings are stdin chunks, numbers advance the clock.
         stdin = SimpleNamespace()
         board = object()
@@ -71,10 +76,79 @@ class M4Console(unittest.TestCase):
             patch.object(Path, "read_bytes", lambda path: files[path.name]),
             redirect_stdout(output),
         ):
-            monitor(board, TAG, ROOT / "fixture")
+            monitor(board, TAG, ROOT / "fixture", guide=guide, on_shutdown=on_shutdown)
         self.files = files
         self.output = output.getvalue()
         return packets
+
+    def test_terminal_echo_restored_on_exception(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        with os.fdopen(slave) as stream:
+            original = termios.tcgetattr(stream)
+            with self.assertRaises(KeyboardInterrupt), monitor.__globals__["quiet_input"](stream):
+                self.assertFalse(termios.tcgetattr(stream)[3] & termios.ECHO)
+                raise KeyboardInterrupt
+            self.assertEqual(termios.tcgetattr(stream), original)
+
+    def test_shutdown_only_reports_fixed_categories(self):
+        categories = []
+        for value in (b"systemd-shutdown[1]: Waiting for process: 12 (usbmoded), 44 (unrelated)",
+                      b"[ 10.0] reboot: Power down", b"unrelated (adbd)"):
+            monitor.__globals__["shutdown_events"](value, categories.append)
+        self.assertEqual(categories, ["linux_wait", "wait_usbmoded", "kernel_poweroff"])
+
+    def test_shutdown_requires_full_kernel_line_and_bench_tag(self):
+        categories = []
+        self.replay(row("BENCH READY").replace(TAG.encode(), b"m3b-ffffffff"),
+                    row("BENCH READY"), b"user said reboot: Power down\r\n",
+                    row("BENCH USB STOPPED"), b"[ 456.733244] reboot: Pow", b"er down\r\n",
+                    b"UEFI Ver 1.0\n", b"reboot: Power down", on_shutdown=categories.append)
+        self.assertEqual(categories, ["bench_ready", "usb_stopped", "kernel_poweroff", "firmware_restart"])
+
+    def test_guide_last_enter_error_cannot_complete_on_an_early_setup_heartbeat(self):
+        chooser = row("LIVE 0 [q8b-ui] ws=106 login=107 chooser=300 setup=0 frame=34")
+        setup = row("LIVE 2 [q8b-ui] ws=106 login=107 chooser=0 setup=402 frame=65")
+        guide = m4_guide.SetupGuide("setup", "chooser", TRIAL, lambda page: None)
+        with patch.object(m4_guide, "identify", return_value="english"):
+            self.replay(chooser, frame(1), row("ACK 1 OK"), setup, row("ACK 2 ERR"), setup, guide=guide)
+        self.assertFalse(guide.complete)
+        self.assertIsNone(guide.stage)
+
+    def test_guide_waits_for_the_matching_ack_and_never_saves_pixels(self):
+        chooser = row("LIVE 0 [q8b-ui] ws=106 login=107 chooser=300 setup=0 frame=34")
+        events = []
+        guide = m4_guide.SetupGuide("setup", "chooser", TRIAL, events.append)
+        with patch.object(m4_guide, "identify", return_value="english"):
+            packets = self.replay(chooser, frame(1), row("ACK 9 OK"), row("ACK 1 OK"),
+                                  row("ACK 2 OK"), row("LIVE 2 [q8b-ui] ws=106 login=107 setup=402 frame=65"),
+                                  guide=guide)
+        self.assertEqual(packets, [(1, 3, 6), (2, 1, 0)])
+        self.assertEqual(events, ["page_english"])
+        self.assertTrue(guide.complete)
+        self.assertFalse(self.files)
+
+    def test_guide_stops_on_lost_ack_bad_frame_restart_and_manual_intervention(self):
+        chooser = row("LIVE 0 [q8b-ui] ws=106 login=107 chooser=300 setup=0 frame=34")
+        for event in (7, b"Exit EBS\r\n", "key tab\n", row("ACK 1 OK"), frame(1, 640) + row("ACK 1 OK")):
+            guide = m4_guide.SetupGuide("setup", "form", TRIAL, self.fail)
+            with self.subTest(event=str(event)[:20]), patch.object(m4_guide, "identify", return_value="english"):
+                packets = self.replay(chooser, event, frame(1), row("ACK 1 OK"), chooser, guide=guide)
+                self.assertEqual(packets, [(1, 3, 6)])
+                self.assertIsNone(guide.stage)
+                self.assertFalse(guide.complete)
+                self.assertFalse(self.files)
+
+    def test_live_failures_are_reported_once_without_stealing_the_ack(self):
+        def progress(sequence, done, frame):
+            return row(f"LIVE {sequence} [q8b-ui] ws=106 createerr=6 acctdone={done} acctstatus=0 frame={frame}")
+
+        packets = self.replay(live(0), "key tab\n", progress(1, 0, 45), row("ACK 1 OK"),
+                              progress(1, 0, 46), progress(1, 1, 47), progress(1, 1, 48))
+        self.assertEqual(packets, [(1, 1, 0)])
+        self.assertEqual(self.output.count("APFS 创建卷解锁记录失败，errno=6"), 1)
+        self.assertEqual(self.output.count("账户观察器退出码 0"), 1)
+        self.assertIn("ACK 1 OK", self.output)
 
     def test_old_live_fragmented_frame_and_consecutive_sizes(self):
         first = frame(8)

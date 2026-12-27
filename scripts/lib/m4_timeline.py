@@ -1,0 +1,315 @@
+"""从一轮已提交的 SHLOG001 采样提取 M4 观测时间，所有事件均用系统启动秒。"""
+import json
+from pathlib import Path
+import re
+import runpy
+
+import m4_graphics as graphics
+import m4_login as login
+import m4_loginlog as loginlog
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CAPTURES = ROOT / "out/hardware-captures"
+READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
+_USER_LIMIT = 31246080
+_MESSAGE_TAG = re.compile(rb"(?<![\w-])build-tag=([^\s\x00]*)")
+_CREATE = re.compile(rb"\bapfs_keybag_create:[0-9]+: failed to add apfs unlock records range "
+                     rb"in nx keybag, err = (-?[0-9]+)?")
+_ACCOUNT = re.compile(rb"(exec|exit): pid ([0-9]+) q8b-account\b")
+_GOP = re.compile(rb"\[Q8B\] GOP frame=([0-9]+) export=1 adler32=([0-9a-f]{8})\n")
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("清单字段重复")
+    return fields
+
+
+def read_manifest(path):
+    try:
+        manifest = json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError(f"{path.name} 格式无效") from None
+    if not isinstance(manifest, dict) or "tag" not in manifest:
+        raise ValueError(f"{path.name} 缺少采集标签")
+    return manifest
+
+
+def _check_tag(tag):
+    if not isinstance(tag, str) or not re.fullmatch(r"m3b-[0-9a-f]{8}", tag):
+        raise ValueError("采集标签需要 m3b- 加 8 位小写十六进制数")
+
+
+def _metadata(trial):
+    if not isinstance(trial, dict) or not isinstance(trial.get("boot_args"), str):
+        raise ValueError("试验清单或启动参数缺失")
+    tag = trial.get("tag")
+    _check_tag(tag)
+    if any(type(trial.get(key, False)) is not bool for key in ("account_check", "login_log")):
+        raise ValueError("试验观察标志无效")
+    words = trial["boot_args"].split()
+    timers = [word for word in words if word.startswith("autoreset=")]
+    if ([word for word in words if word.startswith("build-tag=")] != ["build-tag=" + tag]
+            or len(timers) != 1 or not re.fullmatch(r"autoreset=[1-9][0-9]{0,9}", timers[0])):
+        raise ValueError("试验启动标签或定时参数无效")
+    return tag, int(timers[0].split("=")[1])
+
+
+def _decode(tag, blob):
+    try:
+        reader = runpy.run_path(str(READER))
+    except OSError:
+        raise ValueError("SHLOG001 读取器不可用") from None
+    if not isinstance(blob, bytes) or len(blob) != reader["LOG_BLOCKS"] * reader["BLOCK"]:
+        raise ValueError("需要完整的 SHLOG001 日志窗口")
+    header = reader["header"](blob)
+    layout = sum(reader[key].size for key in ("HEADER", "EXPORT", "EXPORT3", "DIAG4", "MSG5"))
+    if (header["magic"] != b"SHLOG001" or header["tag"] != tag.encode().ljust(32, b"\0")
+            or header["version"] != 5 or header["header_bytes"] not in (layout, (layout + 7) & ~7)
+            or not header["boot_id"] or header["state"] != 2
+            or header["write_errors"] or header["gpt_open"] or header["gpt_last"]):
+        raise ValueError("SHLOG001 标签、版本或写入状态不符")
+    # 起点已被覆盖时，留下的第一次观测无法代表本轮首次。
+    msg_end = header["msg_first"] + header["msg_blocks"]
+    slot_end = header["slot_first"] + header["slot_blocks"] * header["slot_count"]
+    if (header["first_lba"] != _USER_LIMIT - reader["LOG_BLOCKS"]
+            or header["window_blocks"] != reader["LOG_BLOCKS"]
+            or not 0 < header["msg_first"] < msg_end <= header["slot_first"] < slot_end < header["window_blocks"]
+            or not 0 < header["rounds"] == header["slots_written"] <= header["slot_count"]
+            or header["msg_mode"] != 1 or header["msg_resyncs"]
+            or not 0 < header["msg_head"] == header["msg_bytes"] <= header["msg_blocks"] * reader["BLOCK"]):
+        raise ValueError("SHLOG001 快照或消息范围缺失、越界或已覆盖")
+    messages = reader["messages"](blob, header)
+    if len(messages) != header["msg_bytes"]:
+        raise ValueError("SHLOG001 消息长度不符")
+    if any(match[1] != tag.encode() for match in _MESSAGE_TAG.finditer(messages)):
+        raise ValueError("SHLOG001 消息中的启动标签与清单不符")
+    return header, messages
+
+
+def _samples(tag, timer, blob, header):
+    cmdline = re.compile(rf"^\[cmdline\] len=[0-9]+ autoreset=1/{timer} tail=(.*)$", re.M)
+    expected = [f"build-tag={tag}", f"autoreset={timer}"]
+    previous = None
+    for seconds, ui, gop, slot in graphics._slots(blob, header, tag):
+        echo = cmdline.search(slot)
+        if slot.count("[cmdline]") != 1 or not echo:
+            raise ValueError("快照启动参数回显缺失或与清单不符")
+        args = [word for word in echo[1].split() if word.startswith(("build-tag=", "autoreset="))]
+        slot_tags = [word for word in slot.partition("\n")[0].split() if word.startswith("tag=")]
+        if args != expected or slot_tags != [f"tag={tag}"]:
+            raise ValueError("快照启动标签或定时参数重复或与清单不符")
+        clocks = login._CLOCK.findall(slot)
+        if (len(clocks) != 1 or slot.count("[timebase]") != 1 or slot.count("#slot ") != 1
+                or slot.count(" absolute=") != 1 or slot.count(" second=") != 1):
+            raise ValueError("快照缺少唯一的时间基准或槽头")
+        absolute, second = map(int, clocks[0])
+        if not absolute or (previous is None and seconds != 0):
+            raise ValueError("快照起始时间无效")
+        adjacent = False
+        if previous is None:
+            origin = absolute
+        else:
+            old_seconds, old_absolute, old_second = previous
+            elapsed = seconds - old_seconds
+            # t 只有整秒精度，量化误差不能在相邻槽之间逐次累加。
+            if (second != old_second or elapsed <= 0
+                    or abs(absolute - origin - seconds * second) >= second
+                    or abs(absolute - old_absolute - elapsed * second) >= second):
+                raise ValueError("快照时间中断或系统时钟不一致")
+            adjacent = absolute - old_absolute <= 5 * second
+        previous = seconds, absolute, second
+        # t 从 BootLog 写入器启动时起算。事件取自同槽的 mach_absolute_time。
+        yield round(absolute / second, 6), ui, gop, adjacent
+    if previous is None or previous[0] != header["uptime_s"] or previous[0] < timer:
+        raise ValueError("末槽、SHLOG001 时长或定时参数不符")
+
+
+def _snapshots(tag, timer, blob, header, messages):
+    first = dict(chooser_s=None, setup_s=None, setup_stable_s=None, four_processes_s=None,
+                 gop_export_s=None, gop_frame=None)
+    last_setup = None
+    setup_run = 0
+    copies = None
+    published = None
+    for now, ui, gop, adjacent in _samples(tag, timer, blob, header):
+        ws, window, setup, chooser, finder, dock = graphics._session_pids(ui)
+        if chooser != "0" and first["chooser_s"] is None:
+            first["chooser_s"] = now
+        if not adjacent or setup != last_setup:
+            setup_run = 0
+        last_setup = setup
+        if setup != "0":
+            setup_run += 1
+            if first["setup_s"] is None:
+                first["setup_s"] = now
+            if setup_run == 3 and first["setup_stable_s"] is None:
+                first["setup_stable_s"] = now
+        if "0" not in (ws, window, finder, dock) and first["four_processes_s"] is None:
+            first["four_processes_s"] = now
+
+        if not gop and copies is None:
+            continue  # 驱动注册前没有 GOP 行。
+        if not re.fullmatch(r"[0-9]{1,10}", gop.get("copy", "")):
+            raise ValueError("GOP copy 采样缺失或无效")
+        previous_copies, copies = copies, int(gop["copy"])
+        shot = gop.get("shot")
+        if copies > 0xffffffff or (previous_copies is not None and copies < previous_copies):
+            raise ValueError("GOP copy 计数回退或越界")
+        if published is None and shot == "0/0/00000000":
+            continue
+        if published is None:
+            frame = header["export_generation"]
+            graphics.check_export(header, _USER_LIMIT)
+            records = _GOP.findall(messages)
+            if (len(records) != 1 or messages.count(b"[Q8B] GOP frame=") != 1
+                    or records[0][0] != str(frame).encode() or previous_copies is None
+                    or not previous_copies <= frame <= copies):
+                raise ValueError("GOP 导出消息、帧号或前后 copy 计数不符")
+            published = f"1/{frame}/{records[0][1].decode()}"
+            first.update(gop_export_s=now, gop_frame=frame)
+        if shot != published:
+            raise ValueError("GOP shot 与本轮导出不符")
+    if published is None and (header["export_bytes"] or header["export_generation"]
+                              or b"[Q8B] GOP frame=" in messages):
+        raise ValueError("缺少与 GOP 导出对应的快照")
+    first["last_sample_s"] = now
+    return first
+
+
+def _timestamp(messages, event, last_sample_s):
+    start = messages.rfind(b"\n", 0, event.start()) + 1
+    prefix = messages[start:event.start()]
+    stamp = login._STAMP.match(prefix)
+    rest = prefix[stamp.end():] if stamp else prefix
+    if re.search(rb"\[ *[+-]?[0-9]+\.", rest):
+        raise ValueError("内核事件的同行时间戳无效或有歧义")
+    # 内核续行可能只保留完整事件。不能借用上一行或下一次事件的时刻。
+    if not stamp:
+        return None
+    seconds = float(stamp[1] + b"." + stamp[2])
+    if seconds > last_sample_s:
+        raise ValueError("内核事件时间超出系统采样范围")
+    return seconds
+
+
+def _apfs_errors(messages, last_sample_s):
+    count = 0
+    first_s = previous_s = None
+    other_errno = None
+    for event in _CREATE.finditer(messages):
+        if not event[1] or not messages.startswith((b"\n", b"\r\n"), event.end()):
+            raise ValueError("APFS 创建错误记录被截断")
+        seconds = _timestamp(messages, event, last_sample_s)
+        if seconds is not None:
+            if previous_s is not None and seconds < previous_s:
+                raise ValueError("APFS 创建错误时间倒序")
+            previous_s = seconds
+        if event[1] != b"6":
+            if other_errno is None and int(event[1]):
+                other_errno = int(event[1])
+            continue
+        if count == 0:
+            first_s = seconds
+        count += 1
+    return count, first_s, other_errno
+
+
+def _account(messages, expected, last_sample_s):
+    events = list(_ACCOUNT.finditer(messages))
+    if not events and not expected:
+        return None, None
+    if (len(events) != 2 or events[0][1] != b"exec" or events[1][1] != b"exit"
+            or events[0][2] != events[1][2] or not re.fullmatch(rb"[1-9][0-9]{0,4}", events[0][2])
+            or events[0][2] == b"1"
+            or not messages.startswith(b"\n", events[0].end())):
+        raise ValueError("账户观察器启动和退出记录缺失或不配对")
+    end = login._EVENT_END.match(messages, events[1].end())
+    if not end or not end[1]:
+        raise ValueError("账户观察器退出记录不完整")
+    status = int(end[1], 0)
+    if status & 0xff or status > 0xff00:
+        raise ValueError("账户观察器异常退出")
+    for event in events:
+        prefix = messages[messages.rfind(b"\n", 0, event.start()) + 1:event.start()]
+        if re.search(rb"\w\Z", prefix):
+            # 第 35、36、38 轮的退出紧接多字段内核记录，仍须与独立启动记录配对。
+            if event[1] != b"exit" or len(re.findall(rb"\b\w+: ", prefix)) < 2:
+                raise ValueError("账户观察器事件名称无效")
+    started, exited = (_timestamp(messages, event, last_sample_s) for event in events)
+    if started is not None and exited is not None and exited < started:
+        raise ValueError("账户观察器退出早于启动")
+    return status >> 8, exited
+
+
+def _login_events(messages, expected):
+    result = dict(loginlog_up_s=None, od_unlock_write_error_s=None, od_unlock_read_error_s=None,
+                  od5103_s=None, pam9_s=None, pam9_last_s=None, other_login_failure_kind=None)
+    if not expected and loginlog._PREFIX.encode() not in messages:
+        return result
+    text = messages.decode(errors="replace")
+    if not loginlog.report_loginlog(text).startswith("系统运行时间="):
+        raise ValueError("登录汇总缺失、不可用或记录不一致")
+    # 先用完整汇总校验计数和边界，再从原始数字行取值。分组按 PID 排列，时间取极值。
+    lines = re.findall(re.escape(loginlog._PREFIX) + r"([^\n]*)\n", text)
+    result["loginlog_up_s"] = int(loginlog._HEADER.fullmatch(lines[0])[2])
+    for line in lines[1:]:
+        _, kind, code, _, first, last = map(int, loginlog._ROW.fullmatch(line).groups())
+        if kind == 24:
+            key = "od_unlock_write_error_s"
+        elif kind == 25:
+            key = "od_unlock_read_error_s"
+        elif (kind, code) == (23, 5103):
+            key = "od5103_s"
+        elif (kind, code) == (7, 9):
+            key = "pam9_s"
+            result["pam9_last_s"] = max(result["pam9_last_s"] or 0, last)
+        else:
+            # Keep explicit errors distinct from progress, missing-record
+            # observations and the change-restriction log template.
+            if kind not in (3, 6, 8, 20, 26, 29) and result["other_login_failure_kind"] is None:
+                result["other_login_failure_kind"] = kind
+            continue
+        if result[key] is None or first < result[key]:
+            result[key] = first
+    return result
+
+
+def summarize_window(trial: dict, blob: bytes) -> dict:
+    """回放内存中的清单和原始窗口。duration_s 为实采时长，事件为系统秒，缺席为 None。"""
+    tag, timer = _metadata(trial)
+    header, messages = _decode(tag, blob)
+    result = dict(tag=tag, duration_s=header["uptime_s"])
+    result.update(_snapshots(tag, timer, blob, header, messages))
+    last_sample_s = result["last_sample_s"]
+    count, first, other = _apfs_errors(messages, last_sample_s)
+    result.update(apfs_create_err6_count=count, apfs_create_err6_s=first, other_apfs_create_errno=other)
+    result.update(_login_events(messages, trial.get("login_log")))
+    if result["loginlog_up_s"] is not None and result["loginlog_up_s"] > result["last_sample_s"]:
+        raise ValueError("登录汇总时间超出系统采样范围")
+    result["account_exit_code"], result["account_exit_s"] = _account(
+        messages, trial.get("account_check"), last_sample_s)
+    return result
+
+
+def summarize(tag: str) -> dict:
+    """只读回放指定目录中的 trial.json 和 logwin.bin。"""
+    _check_tag(tag)
+    directory = CAPTURES / tag
+    manifest = directory / "trial.json"
+    window = directory / "logwin.bin"
+    if any(path.is_symlink() for path in (CAPTURES.parent, CAPTURES, directory, manifest, window)):
+        raise ValueError("采集路径含软链接")
+    if not manifest.is_file() or not window.is_file():
+        raise ValueError("缺少 trial.json 或 logwin.bin 原始采集")
+    try:
+        trial = read_manifest(manifest)
+        if trial["tag"] != tag:
+            raise ValueError("trial.json 与目录标签不符")
+        with window.open("rb") as stream:
+            blob = stream.read(graphics.LOG_BLOCKS * graphics.BLOCK + 1)
+    except OSError:
+        raise ValueError("无法读取原始采集") from None
+    return summarize_window(trial, blob)

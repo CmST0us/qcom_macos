@@ -1,4 +1,4 @@
-"""Decode the fixed, numeric login summary from the guest's current RAM boot."""
+"""Decode the fixed, numeric login summary from the guest's current boot."""
 import re
 
 
@@ -18,7 +18,7 @@ _KINDS = {
     20: "登录会话认证标志设置成功", 21: "登录会话认证标志设置失败",
     22: "OD 认证失败", 23: "OD 密码更改返回错误", 24: "OD 写入卷解锁记录失败",
     25: "OD 读取卷解锁记录失败", 26: "OD 卷解锁记录缺失", 27: "OD 密码属性缺失或无效",
-    28: "OD 密码验证错误", 29: "OD 拒绝密码更改",
+    28: "OD 密码验证错误", 29: "OD 改密限制相关模板命中",
     30: "快速切换授权失败", 31: "快速切换用户资料缺失", 32: "快速切换无法联系 SecurityAgent",
     33: "PAM 初始化参数设置失败",
 }
@@ -52,7 +52,8 @@ def report_loginlog(text):
         pid, kind, code, repeats, first, last = map(int, match.groups())
         key = pid, kind, code
         if (key in seen or pid < 2 or kind not in _KINDS or not 1 <= repeats <= remaining
-                or not first <= last <= uptime or (code and kind not in (1, 4, 7, 9, 10, 22, 23, 24, 25, 33))):
+                or not first <= last <= uptime or (repeats == 1 and first != last)
+                or (code and kind not in (1, 4, 7, 9, 10, 22, 23, 24, 25, 33))):
             return invalid
         seen.add(key)
         remaining -= repeats

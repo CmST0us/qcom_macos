@@ -8,13 +8,17 @@ M4_TRACE ?= 0
 M4_TRACE_MODE = $(strip $(M4_TRACE))
 M4_RUNTIME = build/m4/runtime$(if $(filter activation login auth,$(M4_TRACE_MODE)),/$(M4_TRACE_MODE))
 M4_MEMORY_MIB ?= 6144
-.PHONY: m3b-seed m3b-stage m3b-pack m4-lab-seed
+.PHONY: m3b-seed m3b-stage m3b-pack m4-lab-seed m4-role-seed m4-container-seed
 m3b-seed:
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh
 
 m4-lab-seed:
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" \
 		bash ./scripts/30-storage/make-data-seed.sh --lab-output "$(M4_RAM_SEED)"
+
+m4-role-seed m4-container-seed:
+	@"$(Q8B_PYTHON)" -B ./scripts/30-storage/m4-role-seed.py --output "$(M4_RAM_SEED)" \
+		$(if $(filter m4-container-seed,$@),--initialize-container,)
 
 m3b-stage:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(M3B_PROFILE)" \
@@ -60,6 +64,7 @@ _m4-pack:
 	@$(call RUN_IN_ENV,$(M3B_BUNDLE) build/m3b/m3b-resume \
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \
 		$(if $(M4_RAM_SEED),--ram-seed "$(M4_RAM_SEED)",) \
+		$(if $(filter 1,$(M4_RAM_FIRST_INSTALL)),--first-install,) \
 		$(if $(filter 1,$(M4_TRACE_MODE)),--trace,) \
 		$(if $(filter network activation login auth,$(M4_TRACE_MODE)),--trace "$(M4_TRACE_MODE)",) \
 		--delta-base build/m4/firmware-base.macho)
