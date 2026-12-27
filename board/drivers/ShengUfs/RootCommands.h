@@ -80,7 +80,7 @@ static uint32_t loadBe32 (const uint8_t *at)
 
 // Issue the UPIU already placed in the slot's command descriptor through its request list entry. `direction` is
 // the UTRD data direction (0 none, 1 from host, 2 to host). Direction 1 is reachable only through hostWrite4k, which
-// confines it to the persistent store window. Returns the overall command status
+// confines LUN 0 writes to the open windows. Returns the overall command status
 // (0 = completed) in *ocs. Timeout/fatal status quarantines the allocation. Commands of different slots run concurrently:
 // each touches only its own entry, descriptor and data area, and rings only its own doorbell bit (writing 0 bits has no effect).
 // hostSubmit's halves: hostIssue rings the doorbell (*deadline: when the command times out); hostAwait polls for its completion.
@@ -645,43 +645,80 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
   return result;
 }
 
-// ---- Persistent store and log windows ------------------------------------------------------------------------------
-// The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
-// each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
-// root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
+// ---- LUN 0 write windows --------------------------------------------------------------------------------------------
+// Each extent is half-open, in absolute 4 KiB LBAs. A snapshot replaces the store for the whole boot.
+// Even in save mode, the gaps between extents (including SHNGDATA) are never part of the window.
+struct Q8BSnapshotExtent { uint64_t first, end; };
+static constexpr Q8BSnapshotExtent kSnapshotExtents[] = {
+  { 27957504, 28123392 }, { 28133632, 28362240 }, { 30999040, 31031552 }
+};
+static constexpr uint64_t kSnapshotLogFirst = 31172352, kSnapshotUserEnd = 31246080;
+static constexpr unsigned kSnapshotSave = 1, kSnapshotRestore = 2;
+static unsigned gSnapshotMode = 0;
 static bool gStoreOpen = false, gLogOpen = false;
 static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
 
+static unsigned hostSnapshotMode ()
+{
+  return __atomic_load_n (&gSnapshotMode, __ATOMIC_ACQUIRE);
+}
+
+static bool hostSnapshotLogMatches (uint64_t first, uint64_t blocks)
+{
+  return first == kSnapshotLogFirst && blocks == kSnapshotUserEnd - kSnapshotLogFirst;
+}
+
+// Serialize window publication with the slot lock, never held across I/O. The panic logger reads
+// the published bounds without taking that lock.
 static bool hostLogOpen (uint64_t first, uint64_t blocks)
 {
-  if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
-  if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
-  gLogFirst = first;
-  gLogBlocks = blocks;
-  gLogOpen = true;
-  return true;
+  if (!blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+  IOLockLock (gSlotLock);
+  const bool ok = !gLogOpen && (!hostSnapshotMode () || hostSnapshotLogMatches (first, blocks)) &&
+                  (!gStoreOpen || first >= gStoreFirst + gStoreBlocks || gStoreFirst >= first + blocks);
+  if (ok) {
+    gLogFirst = first;
+    gLogBlocks = blocks;
+    __atomic_store_n (&gLogOpen, true, __ATOMIC_RELEASE);
+  }
+  IOLockUnlock (gSlotLock);
+  return ok;
 }
 
 static bool hostInWindow (uint64_t lba, uint32_t blocks)
 {
-  if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
-  return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
+  if (!blocks || lba > 0xffffffffULL - (blocks - 1)) return false;
+  if (__atomic_load_n (&gLogOpen, __ATOMIC_ACQUIRE) && lba >= gLogFirst && lba - gLogFirst < gLogBlocks &&
+      blocks <= gLogBlocks - (lba - gLogFirst)) return true;
+  if (__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks &&
+      blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
+  if (hostSnapshotMode () != kSnapshotSave || gHostPanic) return false;
+  for (const auto &extent : kSnapshotExtents) {
+    if (lba >= extent.first && lba < extent.end && blocks <= extent.end - lba) return true;
+  }
+  return false;
 }
 
 static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 {
-  if (gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
-  if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
-  gStoreFirst = first;
-  gStoreBlocks = blocks;
-  gStoreOpen = true;
-  return true;
+  if (!blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+  IOLockLock (gSlotLock);
+  const bool ok = !gStoreOpen && !hostSnapshotMode () &&
+                  (!gLogOpen || first >= gLogFirst + gLogBlocks || gLogFirst >= first + blocks);
+  if (ok) {
+    gStoreFirst = first;
+    gStoreBlocks = blocks;
+    __atomic_store_n (&gStoreOpen, true, __ATOMIC_RELEASE);
+  }
+  IOLockUnlock (gSlotLock);
+  return ok;
 }
 
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; iterative (no kernel-stack PRD array or recursion).
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
 {
-  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
+  if (!gHost.ready || lun != 0 || !src || blocks > kXferMax / 4096 || !hostInWindow (lba, blocks) ||
+      reinterpret_cast<uintptr_t> (src) > UINTPTR_MAX - uint64_t (blocks) * 4096) {
     return kIOReturnBadArgument;
   }
   uint32_t done = 0;
@@ -718,7 +755,9 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
 // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
 static IOReturn hostSyncCache (void)
 {
-  if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
+  if (!gHost.ready || (!__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) &&
+                       !__atomic_load_n (&gLogOpen, __ATOMIC_ACQUIRE) && hostSnapshotMode () != kSnapshotSave))
+    return kIOReturnNotReady;
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
   uint8_t cdb[10] = { 0x35 };

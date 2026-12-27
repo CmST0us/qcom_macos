@@ -40,9 +40,9 @@ Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` �
 
 日常排查先用 `make m4-replay` 回放上次原始采集。已完成 M4 主机准备的双系统开发板可用 `make Q8B_BACKEND=docker m4-preflight M4_GOAL=setup` 并行核验差量包与板卡。已核实 C2 供电的台架用 [`m4-cycle` 单轮回归](./docs/m4.md#单轮回归与离线回放)完成打包、预检、引导、回收、验收和分段计时。
 
-**Q8B 已在真机通过原生 macOS 桌面和 Finder 交互验收。** 第 35 轮用独立 RAM 卷上的临时管理员在原生登录窗口输入密码。WindowServer、loginwindow、Finder 和 Dock 在 334 个连续快照中共同运行了 666 秒。实测打开 Finder、进入“应用程序”、后退、关闭窗口和从 Dock 重新打开。板载 CPU 执行软件 Metal 合成，GOP 回读 1920×1080 画面。串口提供键鼠输入，`make m4-console M4_NET=1` 为 en0 提供 IPv4。
+**Q8B 已在真机通过原生 macOS 桌面、Finder 交互以及连续两轮跨冷启动持久化手动密码登录验收。** 第 35 轮首次在独立 RAM 卷完成单轮原生密码登录与 Finder 交互；第 75–76 轮（`m3b-5aaca4db` → `m3b-9eaf741c`）进一步通过[独立 RAM Data 跨冷启动快照](./docs/m4.md#独立-ram-data-跨冷启动快照)（`/dev/sda3` 3 段全零区 LZ4 压缩、全量回读校验与 FUA 提交，零改动既有 `SHNGDATA`）完成连续两轮冷启动手动密码登录、Finder 窗口状态自动恢复与有序关机，官方双轮验收 `make m4-snapshot-verify` 输出 `[M4 snapshot] PASS`。板载 CPU 执行软件 Metal 合成，GOP 回读 1920×1080 画面，串口提供键鼠输入，`make m4-console M4_NET=1` 为 en0 提供 IPv4。
 
-按 [独立 RAM 卷复现桌面](./docs/m4.md#独立-ram-卷复现桌面)生成个人测试卷。独立刷机包默认使用空白初装种子。第 37、38 轮在 UFS 上通过设置助理创建本地管理员，冷启动后直接显示同一账户，主目录文件标识及权限一致。首次写入 APFS 卷解锁记录时出现错误 6，OD 记录 5103，手动密码登录返回 PAM 9。详见 [UFS 试验步骤](./docs/m4.md#ufs-首次建账与下一次冷启动)。
+按 [独立 RAM 卷复现桌面](./docs/m4.md#独立-ram-卷复现桌面)生成个人测试卷。独立刷机包默认使用空白初装种子。第 37、38 轮及第 60–66 轮核实空白卷原生设置助理建账在首次写入 APFS 卷解锁记录时出现 `ENXIO (6)`、OD 5103、PAM 9（缺少 SEP 服务时的平台安全存储兼容缺口）。详见 [UFS 试验步骤](./docs/m4.md#ufs-首次建账与下一次冷启动)。
 
 `M4_TRACE=login` 可同时观察设置助理、账户服务、登录窗口和 WindowServer。`M4_TRACE=auth` 额外收集普通登录过程的数字事件摘要。原版激活服务仍有 OIC 校验失败记录。用 `make m4-display-verify` 验收显示，用 `make m4-verify` 核对 Finder 和 Dock 的持续运行情况。详见 [M4 构建、取证和诊断](./docs/m4.md)与[逐轮实测结果](./docs/milestones.md)。
 

@@ -8,12 +8,15 @@ src="$UNIXNU_DIR/drivers/RamBlock"
 cp "$src"/*.cpp "$src"/*.h "$src/LICENSE" "$dest/"
 cp "$src/Test/"*.cpp "$dest/Test/"
 patch -s -d "$dest" -p1 < "$BOARD_DIR/patches/ramblock/init-empty.patch"
-cp "$BOARD_DIR/patches/ramblock/Q8BRamTrial.h" "$dest/"
+cp "$BOARD_DIR/patches/ramblock/Q8BRamTrial.h" "$BOARD_DIR/patches/ramblock/Q8BSnapshot.h" "$dest/"
 patch -s -d "$dest" -p1 < "$BOARD_DIR/patches/ramblock/ram-trial.patch"
+patch -s -d "$dest" -p1 < "$BOARD_DIR/patches/ramblock/snapshot.patch"
 "${CXX:-c++}" -std=c++17 -O2 "$dest/Test/persist.cpp" -o "$BUILD_DIR/m3b/test-persist"
 "$BUILD_DIR/m3b/test-persist"
 lz4="$THIRD_PARTY_DIR/lz4/lib"
 "${CC:-cc}" -O2 -c "$lz4/lz4.c" -o "$BUILD_DIR/m3b/test-lz4.o"
+crypto=()
+if [[ "$(uname)" != Darwin ]]; then crypto=(-lcrypto); fi
 "${CXX:-c++}" -std=c++17 -O2 -I"$dest" -I"$lz4" "$BOARD_DIR/scripts/test_q8b_ram_trial.cpp" \
-  "$BUILD_DIR/m3b/test-lz4.o" -o "$BUILD_DIR/m3b/test-ram-trial"
+  "$BUILD_DIR/m3b/test-lz4.o" ${crypto[@]+"${crypto[@]}"} -o "$BUILD_DIR/m3b/test-ram-trial"
 "$BUILD_DIR/m3b/test-ram-trial"

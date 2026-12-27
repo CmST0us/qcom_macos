@@ -182,3 +182,32 @@ make Q8B_BACKEND=docker verify-tla
 每次检查在独立临时目录中运行模型和配置副本，状态与反例随该次运行回收。入口启用 TLC 默认死锁检查，并保留既有静态一致性检查。
 
 `tla2tools.jar` 默认按 `$TLA2TOOLS_JAR` → `~/.local/share/tla/tla2tools.jar` → `/opt/homebrew/share/tla/tla2tools.jar` → `/opt/tla/tla2tools.jar` → `./tools/tla2tools.jar` 顺序探测。
+
+## M4 独立 RAM Data 的关机快照
+
+[M4Snapshot](./M4Snapshot.tla) 和 [TLC 配置](./M4Snapshot.cfg) 与开篇表中 11 个模型一起由[验证脚本](../../scripts/lib/verify_tla_conformance.py)执行。它检查两次独立启动之间的 RAM 卷复用。正式 UFS `signin` 继续按 [M4RamTrial](./M4RamTrial.tla) 的建账、持久化变更和续启条件验收。空卷首次设密另需[初装证据](../../docs/m4.md#apfs-错误的调用进程和原始容器)。
+
+试验固定 `M4_SESSION=setup`、`M4_TRACE=auth`、12,256 MiB 和 `q8b-ram=1 data-persist=0 vm_compressor=2 q8b-login-trace=1 log-reserve=1024`。首轮 `M4_SNAPSHOT=save` 对应 `trial.json` 的 `snapshot="save"` 和唯一的 `q8s=1`，次轮 `restore` 对应 `snapshot="restore"` 和 `q8s=2`。默认省略该字段和选择器，模型在 `Off` 结束。缺一项、重复选择器、两者冲突或固定参数偏离时拒绝快照请求。
+
+### 三段写入范围与提交顺序
+
+`WindowSafety` 按 LUN 0 的 4 KiB 绝对 LBA 检查左闭右开区间。双系统 sda3 占 `[23658752,31246080)`，SHNGROOT 占开头 4,297,728 块，后留至少 1,024 块。每次传输须完整落在下表同一段，跳过段间空隙、原 SHNGDATA `[28362415,30983936)` 与画面导出和日志 `[31172352,31246080)`。
+
+| 物理区间 | 块数 | 用途 |
+| --- | ---: | --- |
+| `[27957504,28123392)` | 165,888 | 首块提交头，随后 165,887 块存内容 |
+| `[28133632,28362240)` | 228,608 | 压缩内容续写 |
+| `[30999040,31031552)` | 32,512 | 压缩内容末段 |
+
+`SaveOnly` 和 `WriteOrder` 要求主机预检与内核启动检查均确认三段全零。正常关机依次完成 `sync`、卸载、缓冲清理、压缩计长和三段空白复查。总计 427,008 块，零记录或内容超过 427,007 块时保留空白。只有 `save` 可依次写内容。同步成功后读回载荷，摘要与压缩计长时的结果一致，才以单块 FUA 提交头。每段末尾都可注入中断，另覆盖非正常关机、同步或回读失败、提交前断电、撕裂头和 FUA 失败。完整快照及中断留下的内容均阻止再次保存。
+
+### 恢复与双轮验收
+
+冷启动清空 RAM。`NoFallback` 要求先匹配独立的首轮回执、来源标签和逻辑种子，再校验载荷长度、摘要和解码结果，全部通过才允许挂载。失败时终止恢复，确保原始种子和 SHNGDATA 均无法替代失败的快照。`Isolation` 与 `WriteOrder` 检查原卷和两份种子始终完整，恢复轮的快照头与内容全程只读，挂载后的第二次修改仅进入 RAM。
+
+`Acceptance` 要求两轮启动标识和标签分别不同，两轮显示通过，原始 Data 四次全区摘要一致。首轮在 RAM 卷创建并读回带本轮标签的 `.q8b-snapshot-v1`，次轮从恢复卷读回同一来源标签，缺失或陈旧的标记均无法通过。
+
+- `display` 使用原始空卷的 RAM 副本，取 `seed_identity`，省略 `lab`。通过时终态为 `DisplayPassed`。
+- `desktop` 使用 `lab=1` 的预置卷，取 `ram_seed_identity`。两轮均须有桌面证据，观察者按各自标签确认同一预置账户的原生手动密码登录和 Finder 交互，才到达 `DesktopPassed`。
+
+模型将同一段内的连续传输合并，枚举单块、两个段尾、跨各段尾一块、恰好写满和超容一块。摘要用内容相等关系表示，登录和文件读回用观察结果表示。`Resolves` 在 `Next` 弱公平假设下要求每个场景到达指定终态。实际 UFS 持久性、压缩格式和两轮登录由宿主测试与实机采集核对。

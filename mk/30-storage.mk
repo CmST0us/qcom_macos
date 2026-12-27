@@ -66,6 +66,7 @@ _m4-pack:
 	@$(call RUN_IN_ENV,$(M3B_BUNDLE) build/m3b/m3b-resume \
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \
 		$(if $(M4_RAM_SEED),--ram-seed "$(M4_RAM_SEED)",) \
+		$(if $(M4_SNAPSHOT),--snapshot "$(M4_SNAPSHOT)",) \
 		$(if $(filter 1,$(M4_RAM_FIRST_INSTALL)),--first-install,) \
 		$(if $(filter 1,$(M4_TRACE_MODE)),--trace,) \
 		$(if $(filter network activation login auth,$(M4_TRACE_MODE)),--trace "$(M4_TRACE_MODE)",) \

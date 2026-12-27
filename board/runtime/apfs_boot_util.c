@@ -4,12 +4,15 @@
 #include <sys/param.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include "q8b_login_trial.h"
+#include "q8b_snapshot_marker.h"
 #include <copyfile.h>
 #include <dirent.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -57,6 +60,173 @@ static int check_filesystem(int fd, const fsid_t *expected)
     if (fstatfs(fd, &volume))
         return errno;
     return memcmp(&volume.f_fsid, expected, sizeof(*expected)) ? EXDEV : 0;
+}
+
+// exec-log=1 records the child's wait status. The two RequireSuccess mount
+// tasks retain their own exit codes, including EX_OK for a valid mounted pair.
+enum marker_status { MARKER_SAVE = 0x51, MARKER_RESTORE = 0x52, MARKER_FAILED = 0x5f };
+
+static bool read_boot_string(const char *name, char *buffer, size_t capacity)
+{
+    size_t size = capacity;
+    return !sysctlbyname(name, buffer, &size, NULL, 0) && size && size <= capacity &&
+           strnlen(buffer, size) == size - 1;
+}
+
+static int snapshot_trial(struct q8b_snapshot_marker *current)
+{
+    char args[2048];
+    if (!read_boot_string("kern.bootargs", args, sizeof(args)))
+        return 0;
+
+    enum { MODE, TAG };
+    static const struct { const char *key, *expected; } required[] = {
+        [MODE] = {"q8s", NULL}, [TAG] = {"build-tag", NULL},
+        {"vm_compressor", "2"}, {"log-reserve", "1024"}, {"window-auto", "0"},
+        {"vm_compression_limit", "294912"}, {"vm_max_num_swap_files", "1"},
+        {"kern.compressor_pool_multiplier", "3"}, {"apfs-boot-shim", "1"},
+        {"log", "1"}, {"exec-log", "1"}, {"boot-ui-trace", "1"}, {"q8b-uart", "1"}, {"q8b-hid", "1"},
+    };
+    enum { COUNT = sizeof(required) / sizeof(required[0]) };
+    const char *values[COUNT] = {0};
+    char *cursor = args, *value;
+    while ((value = strsep(&cursor, " \t\r\n")) != NULL) {
+        const char *key = strsep(&value, "=");
+        if (!strcmp(key, "autoreset-clean") || !strcmp(key, "passcode-reset") ||
+            !strcmp(key, "exc-name") || !strcmp(key, "boot-ui-focus3"))
+            return 0;
+        for (size_t i = 0; i < COUNT; ++i) {
+            if (strcmp(key, required[i].key))
+                continue;
+            if (values[i] || !value || (required[i].expected && strcmp(value, required[i].expected)))
+                return 0;
+            values[i] = value;
+        }
+    }
+    for (size_t i = 0; i < COUNT; ++i)
+        if (!values[i])
+            return 0;
+    if ((strcmp(values[MODE], "1") && strcmp(values[MODE], "2")) ||
+        strlen(values[TAG]) != sizeof(current->tag))
+        return 0;
+    memcpy(current->magic, Q8B_SNAPSHOT_MARKER_MAGIC, sizeof(current->magic));
+    memcpy(current->tag, values[TAG], sizeof(current->tag));
+    current->newline = '\n';
+    if (!q8b_snapshot_marker_valid(current))
+        return 0;
+
+    // The shared gate checks the timer, RAM, persistence, trace, optional
+    // lab=1 and conflicting initialization/FUA selectors.
+    enum q8b_login_volume volume;
+    if (!q8b_login_trial_options(&volume) || volume == Q8B_RESUME_UFS)
+        return 0;
+
+    // The loader reports the window span including reserved holes.
+    char report[1024];
+    unsigned long long base, span, usable;
+    if (!read_boot_string("kern.boot_payload_memory", report, sizeof(report)) ||
+        sscanf(report, "window 0x%llx+0x%llx usable 0x%llx", &base, &span, &usable) != 3 ||
+        span != (UINT64_C(12256) << 20))
+        return 0;
+    return values[MODE][0] == '1' ? MARKER_SAVE : MARKER_RESTORE;
+}
+
+// The auth and login packages share bootargs. Check only the installed
+// observer's metadata, without reading the executable or any login records.
+static bool has_auth_observer(int dir, const fsid_t *data)
+{
+    int fd = openat(dir, "Library/PrivilegedHelperTools/q8b-loginlog",
+                    O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    struct stat st;
+    bool ok = !check_filesystem(fd, data) && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+              st.st_uid == 0 && (st.st_mode & S_IXUSR);
+    return !close(fd) && ok;
+}
+
+static bool marker_file(const struct stat *st, off_t size)
+{
+    return S_ISREG(st->st_mode) && st->st_nlink == 1 && st->st_uid == 0 && st->st_gid == 0 &&
+           (st->st_mode & 07777) == 0600 && st->st_size == size;
+}
+
+static bool same_file(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+static bool read_marker(int dir, const fsid_t *data, const struct stat *created,
+                        struct q8b_snapshot_marker *source)
+{
+    const char *name = Q8B_SNAPSHOT_MARKER_NAME;
+    struct stat before, opened, after;
+    if (fstatat(dir, name, &before, AT_SYMLINK_NOFOLLOW) || !marker_file(&before, sizeof(*source)) ||
+        (created && !same_file(&before, created)))
+        return false;
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    bool safe = !check_filesystem(fd, data) && !fstat(fd, &opened) &&
+                same_file(&before, &opened) && marker_file(&opened, sizeof(*source));
+    bool valid = safe && read(fd, source, sizeof(*source)) == sizeof(*source) &&
+                 q8b_snapshot_marker_valid(source);
+    if (close(fd) || !valid)
+        return false;
+    return !fstatat(dir, name, &after, AT_SYMLINK_NOFOLLOW) &&
+           same_file(&opened, &after) && marker_file(&after, sizeof(*source));
+}
+
+static bool save_marker(int dir, const fsid_t *data, const struct q8b_snapshot_marker *current,
+                        struct q8b_snapshot_marker *source)
+{
+    const char *name = Q8B_SNAPSHOT_MARKER_NAME;
+    int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return false;
+    struct stat created, remaining;
+    bool identified = !fstat(fd, &created);
+    bool written = identified && marker_file(&created, 0) && !check_filesystem(fd, data) &&
+                   write(fd, current, sizeof(*current)) == sizeof(*current) && !fsync(fd);
+    if (!close(fd) && written && !fsync(dir) && read_marker(dir, data, &created, source) &&
+        !memcmp(source, current, sizeof(*current)))
+        return true;
+
+    // Remove only our own incomplete record.
+    if (identified && !fstatat(dir, name, &remaining, AT_SYMLINK_NOFOLLOW) && same_file(&created, &remaining))
+        unlinkat(dir, name, 0);
+    return false;
+}
+
+static void snapshot_marker(const char *phase, const fsid_t *data)
+{
+    if (strcmp(phase, "2") || geteuid() != 0)
+        return;
+    struct q8b_snapshot_marker current;
+    int mode = snapshot_trial(&current);
+    if (!mode)
+        return;
+
+    pid_t child = fork();
+    if (child == 0) {
+        int dir = open(DATA_VOLUME, O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+        if (dir < 0 || check_filesystem(dir, data) || !has_auth_observer(dir, data))
+            _exit(MARKER_FAILED);
+        struct q8b_snapshot_marker source;
+        bool ok;
+        if (mode == MARKER_SAVE)
+            ok = save_marker(dir, data, &current, &source);
+        else
+            ok = read_marker(dir, data, NULL, &source) && memcmp(&source, &current, sizeof(source));
+        if (close(dir) || !ok)
+            _exit(MARKER_FAILED);
+        // A closed diagnostic pipe must preserve the kernel-visible status.
+        if (signal(SIGPIPE, SIG_IGN) != SIG_ERR)
+            dprintf(STDERR_FILENO, "q8b-marker: source=%.12s\n", source.tag);
+        _exit(mode);
+    }
+    if (child > 0)
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 // Only publish a complete copy over the same link that we inspected.
@@ -213,5 +383,6 @@ int main(int argc, char **argv)
         errx(EX_CONFIG, "System and Data must be separate volumes");
     // mount -P is a required boot task. Keep template repair best-effort.
     prepare_template(argv[1], &system, &data, TEMPLATE_SOURCE, DATA_VOLUME USER_TEMPLATE);
+    snapshot_marker(argv[1], &data.f_fsid);
     return EX_OK;
 }

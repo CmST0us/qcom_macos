@@ -1,0 +1,100 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -23,5 +23,5 @@
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
+-#include "Q8BRamTrial.h"
++#include "Q8BSnapshot.h"
+
+ extern "C" {
+@@ -72,4 +72,9 @@
+ }
+
++class NativeRamBlock;
++// The timed save boot retains one disk for the shutdown callback. A restore
++// boot is an immutable checkpoint with all new writes confined to RAM.
++static NativeRamBlock *checkpointDisk;
++
+ class NativeRamBlock : public IOBlockStorageDevice {
+   OSDeclareDefaultStructors(NativeRamBlock)
+@@ -84,4 +89,6 @@
+   bool isBig = false;
+   Q8BRamTrial trial;
++  Q8BSnapshot *snapshot = nullptr;
++  char checkpointTag[16] = {};
+   uint8_t seedHash[32] = {};
+   persist::Overlay overlay;
+@@ -245,4 +252,12 @@
+   // is kept as it is on any other boot.
+   static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-reset", &v, sizeof v) && (v == 1 || v == 2); }
++  void saveCheckpoint() {
++    IOLockLock(gate);
++    bool ok = online && storeAttached && native_ram_block_writes && !native_ram_block_failures &&
++              !q8b_ram_invalid && !q8b_ram_offline && snapshot->save(trial, seedHash, checkpointTag);
++    IOLog("[Q8B] snapshot commit=%d records=%u bytes=%llu\n", ok, snapshot->records(), snapshot->bytes());
++    IOLockUnlock(gate);
++  }
++
+   void attachStore() {
+     if (!gate) return;
+@@ -392,4 +407,12 @@
+ OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
+
++extern "C" void q8b_save_checkpoint(void) {
++  NativeRamBlock *disk = __atomic_exchange_n(&checkpointDisk, nullptr, __ATOMIC_ACQ_REL);
++  if (disk) {
++    disk->saveCheckpoint();
++    disk->release();
++  }
++}
++
+ bool NativeRamBlock::start(IOService *provider)
+ {
+@@ -504,4 +527,41 @@
+     if (!published) return false;
+     IOLog("[Q8B] RAM Data registered as Virtual Interface / RAM\n");
++  }
++  unsigned mode = 0;
++  if (PE_parse_boot_argn("q8s", &mode, sizeof mode)) {
++    unsigned trace = 0, timer = 0;
++    if (!trial.enabled() || (mode != 1 && mode != 2) ||
++        !PE_parse_boot_argn("q8b-login-trace", &trace, sizeof trace) || trace != 1 ||
++        !PE_parse_boot_argn("autoreset", &timer, sizeof timer) || timer < 100 || timer > 1440 ||
++        !PE_parse_boot_argn("build-tag", checkpointTag, sizeof checkpointTag) ||
++        !Q8BSnapshot::validTag(checkpointTag) || !q8b_snapshot_open(mode)) {
++      IOLog("[Q8B] snapshot window refused\n");
++      return false;
++    }
++    snapshot = static_cast<Q8BSnapshot *>(IOMallocZeroData(sizeof(Q8BSnapshot)));
++    if (!snapshot) return false;
++    if (mode == 1) {
++      if (!snapshot->blank()) {
++        IOLog("[Q8B] snapshot requires an empty window\n");
++        return false;
++      }
++      retain();
++      NativeRamBlock *empty = nullptr;
++      if (!__atomic_compare_exchange_n(&checkpointDisk, &empty, this, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++        this->release();
++        return false;
++      }
++      IOLog("[Q8B] snapshot armed source=%s\n", checkpointTag);
++    } else {
++      // Import before publishing IOMedia so the first APFS probe sees the
++      // same checkpoint as the subsequent Data mount.
++      if (!snapshot->restore(trial, seedHash) || !strcmp(snapshot->source(), checkpointTag)) {
++        IOLog("[Q8B] snapshot restore rejected\n");
++        return false;
++      }
++      native_ram_block_resident_bytes = trial.resident();
++      IOLog("[Q8B] snapshot restored source=%s records=%u bytes=%llu\n",
++            snapshot->source(), snapshot->records(), snapshot->bytes());
++    }
+   }
+   online = true;
+@@ -703,4 +763,5 @@
+ void NativeRamBlock::free()
+ {
++  if (snapshot) IOFreeData(snapshot, sizeof(Q8BSnapshot));
+   trial.close();
+   if (flushCall) { thread_call_cancel_wait(flushCall); thread_call_free(flushCall); flushCall = nullptr; }

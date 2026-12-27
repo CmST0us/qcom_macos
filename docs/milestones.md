@@ -501,12 +501,36 @@ make m4-replay M4_TAGS=m3b-a8e438df,m3b-9dedcbeb,m3b-7a0823ff,m3b-9e783539,m3b-0
 
 第 60–66 轮启动标识相接，均自动恢复 Ubuntu。UFS Data 全区摘要与第 59 轮结束时一致，ESP 仅预引导日志变化。三轮实际提交表单均在 Data 容器创建记录时失败。平台服务注册状态、原生卷组布局与特定错误的因果关系仍需独立证据。参见[诊断字段与回放](./m4.md#apfs-错误的调用进程和原始容器)。
 
+### 第 67–76 轮独立 RAM Data 跨冷启动快照与持久化手动登录（2026-12-27，上海时间）
+
+**第 75–76 轮（`m3b-5aaca4db` → `m3b-9eaf741c`）在 Q8B 真机跑通连续两轮跨冷启动手动密码登录、原生桌面与 Finder 窗口状态持久化，官方双轮验收 `make m4-snapshot-verify` 输出 `[M4 snapshot] PASS`。** 方案对照 UniXNU 上游实践（预置本地管理员在软件密钥库路径关闭 SecureToken），在不改动既有 10 GiB `SHNGDATA` 的前提下，利用 `/dev/sda3` 内 3 段已核验全零区（合计 427,008 块 / 1,668 MiB）在有序关机阶段执行 LZ4 快照保存、全量回读 SHA-256 校验与 FUA 块 0 提交，并在下一次冷启动由内核恢复 RAM Data 及 `.q8b-snapshot-v1` 跨启动文件标记。
+
+| 轮次 | 标签 | 模式与窗口 | 快照记录 / 字节 | 单轮验收 | 关键结果与根因闭环 |
+| ---: | --- | --- | ---: | --- | --- |
+| 67 | `m3b-bbe10f11` | `desktop save` | 51,560 组 | 失败（已拒收） | 手动密码登录并打开 Finder；暴露 256 KiB 批次边界上 LZ4 暂存区与输出区重叠导致校验不符，随后改为独立缓冲区 + 全量回读摘要通过才提交块 0 |
+| 68–69 | `m3b-5e987dc5` → `m3b-d66aa93c` | `desktop save` / `restore` | 13,313 组 / 382,819,462 B | 显示通过 | 首次零损坏保存并冷启动恢复全部页与 `.q8b-snapshot-v1` 标记；第 68 轮因中断未登录且经 C2 供电回收，第 69 轮自动重启 |
+| 70 | `m3b-67b2e033` | `display save` 100 s | 12,773 组 / 365,285,063 B | `PASS` | 确认全量回读校验 + FUA 提交后 PSCI 自动重启正常 |
+| 71–72 | `m3b-1f22d6d2` → `m3b-edae74f8` | `display save` / `restore` 100 s | 12,996 组 / 370,133,540 B | 均 `PASS` | 首个连续不间断 `boot_id` 的冷启动保存与恢复配对通过 |
+| 73–74 | `m3b-b40ca821` → `m3b-d9cb402d` | `desktop save` / `restore` 450 s / 420 s | 54,697 组 / 1,629,681,423 B | 关机项未过 | 跨 3 个物理区间（1.55 GiB，93.2% 容量）完整恢复桌面并自动重开首轮 Applications 窗口；定位两轮唯一失败原因为关机时 `q8b-renderd` 先响应 `SIGTERM` 退出导致 `WindowServer` 报 `SIGSEGV (0xb)`、`Dock` 退 `-1` |
+| **75** | **`m3b-5aaca4db`** | **`desktop save` 400 s** | **54,693 组 / 1,496,814,006 B** | **`PASS`** | 修复 `board/runtime/q8b_renderd.c` 关机保活后：`q8b-renderd` 18 路退出 `status 0`，`WindowServer` 退出 `status 0`；手输密码进桌面并打开 Applications 窗口；快照回读校验通过并自动重启 |
+| **76** | **`m3b-9eaf741c`** | **`desktop restore` 400 s** | **54,693 组 / 1,496,814,006 B** | **`PASS`** | 同一 Ubuntu 启动标识相接冷启动恢复全部 3 区间快照与标记；手输密码后桌面自动重开首轮 Applications 窗口，随后新开 Recents 窗口同屏可见；`q8b-renderd` 16 路与 `WindowServer` 均 `status 0` 退出并自动重启 |
+
+- **渲染守护关机修复**：在 `board/runtime/q8b_renderd.c` 中，worker 进程忽略 `SIGTERM` 并在客户端通道 EOF 时正常返回 `0`，主监督进程收到 `SIGTERM` 后停止拉起新 worker 并等待全部活跃 worker 排空退出。实测将第 73–74 轮的 `WindowServer status 0xb` / `Dock status 0xffffff00` 彻底消除为第 75–76 轮的 `WindowServer status 0` 与 `q8b-renderd status 0`，未放宽 `scripts/lib/m4_graphics.py` 的关机验收门禁。
+- **数据完整性与跨启动证据**：第 75–76 轮共享逻辑种子身份 `2193a576bbf2a133f0638efcae1d8286445d78b0d14961f05d8501280ab97c8a`，快照载荷 SHA-256 均为 `7939bb260748e659bbc29a92dc91fc6c191a84b9e80e75ec4b17325683219f99`，预置管理员检查退出码均为 `17`，APFS/OD/PAM 错误均为 `0`，原始 `SHNGDATA` 全区摘要四次校验均为 `455e15d492c275406de01719642d50a0a45fcacd3e0895ee07c99bf9290023a2`。内核前缀 `08661330aa7f`，加载器前缀 `e081d1ee523f`，两轮 GOP 导出帧分别为第 553 帧与第 908 帧。收工后已将板端快照区 365,435 块清零回收并回收本地临时测试种子。复核命令如下：
+
+```sh
+make m4-snapshot-verify M4_FIRST=m3b-5aaca4db M4_SECOND=m3b-9eaf741c \
+    M4_OBSERVED_FIRST=m3b-5aaca4db M4_OBSERVED_SECOND=m3b-9eaf741c
+make m4-replay M4_TAGS=m3b-5aaca4db,m3b-9eaf741c M4_FORMAT=json
+```
+
 ## 后续适配顺序
 
 | 阶段 | 工作内容 | 真机验收 |
 | --- | --- | --- |
-| M4 首次建账 | 对照实际启动 System 与 Data 的容器关系及平台存储服务。对角色卷先核对用户会话服务启动和系统目录挂载，进入设密阶段后复核卷记录、OD 和 PAM 的结果。 | 从空白卷新建用户后完成原生登录并复现第 35 轮的桌面交互。 |
-| M4 日常启动 | 处理首次设置、用户持久化、冷启动、板载显示输出和实体键鼠。固件 framebuffer、原生外接显示与物理 USB 在各自链路上取证。 | 冷启动复用原有用户和卷，显示器看到相同画面，实体键鼠可操作。独立 EDL/Fastboot 包在专用安装目标上复测。 |
+| M4 跨冷启动持久化桌面（已完成快照路线） | 独立 RAM Data 3-extent LZ4 快照保存/回读校验/恢复与预置管理员手动密码登录已闭环（第 75–76 轮）。 | 已达成：`make m4-snapshot-verify` `[M4 snapshot] PASS`，两轮手动密码登录、Finder Applications 窗口自动恢复与有序关机全绿。 |
+| M4 空白卷原生首次设密（平台安全兼容性） | 对照实际启动 System 与 Data 的原生卷组容器关系及无 SEP 场景下 APFS 卷解锁记录（`ENXIO` / `EILSEQ`）兼容路径。 | 从空白未初始化卷经设置助理新建用户并首次设密后，在原 UFS 卷冷启动完成原生密码登录。 |
+| M4 日常外设与整包 | 板载原生外接显示、实体 USB 键鼠与独立 EDL/Fastboot 安装目标复测。固件 framebuffer、原生显示与物理 USB 在各自链路上取证。 | 外接显示器看到相同画面，实体键鼠可直接登录与操作；独立 EDL/Fastboot 包在专用目标上复测通过。 |
 | M5 原生驱动 | 先完成 SC8280XP 的时钟、电源、DMA 和中断交接，再依次接入 MDSS、Adreno 690、联网和音频设备。 | 显示模式与热插拔、GPU 输出和 CPU 基准逐帧核对、网卡真实双向通信、音频回放与休眠恢复分别实测。 |
 
 串口与 UFS 诊断通道保留到原生驱动能独立排障。硬件加速用同一组 Core Animation 场景同软件输出比对。TLA+ 用于设计期复核所有权、错误恢复和发布顺序。

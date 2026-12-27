@@ -3,6 +3,7 @@
 // commands from its assigned IOAccelerator channel. Paths are fixed at build.
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -51,8 +52,19 @@ static Xm2vDevice *open_renderer(void) {
 }
 
 #ifndef Q8B_RENDER_HOST_TEST
+static volatile sig_atomic_t g_stopping;
+
+static void on_sigterm(int sig) {
+    (void)sig;
+    g_stopping = 1;
+}
+
 static int supervise(void) {
     if (geteuid() == 0) return 1;
+    // During launchd shutdown, keep active workers alive until WindowServer
+    // and other Metal clients disconnect so WindowServer does not lose its
+    // renderer mid-teardown.
+    signal(SIGTERM, on_sigterm);
     io_connect_t manager;
     if (render_open(kRenderManager, &manager) != KERN_SUCCESS) {
         os_log_error(OS_LOG_DEFAULT, "Q8B renderer: manager open failed");
@@ -78,6 +90,14 @@ static int supervise(void) {
             if (active) --active;
             if (status) os_log_error(OS_LOG_DEFAULT, "Q8B renderer: worker %d exit=%#x", exited, status);
         }
+        if (g_stopping) {
+            if (!active) {
+                IOServiceClose(manager);
+                return 0;
+            }
+            usleep(25000);
+            continue;
+        }
         if (pending && active < 32) {
             pid_t child;
             char *argv[] = {Q8B_RENDERD, "--worker", NULL};
@@ -100,6 +120,8 @@ int main(int argc, char **argv) {
 #ifndef Q8B_RENDER_HOST_TEST
     if (argc == 1) return supervise();
     if (argc != 2 || strcmp(argv[1], "--worker") || geteuid() == 0) return 1;
+    // Exit cleanly on client channel EOF rather than dropping Metal clients on SIGTERM.
+    signal(SIGTERM, SIG_IGN);
 #endif
     if (!render_connect(kRenderWorker)) return 1;
     serve();

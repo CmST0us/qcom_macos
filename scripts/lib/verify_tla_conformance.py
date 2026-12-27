@@ -24,6 +24,7 @@ SPECS = (
     "M4RamTrial",
     "M4Console",
     "M4BenchCycle",
+    "M4Snapshot",
 )
 
 

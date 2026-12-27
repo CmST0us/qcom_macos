@@ -1035,8 +1035,8 @@ void NativeUfs::inspectContextBanks (void)
 // (RootTransportLayout.h), polled; interrupts stay masked. The DMA region is ordinary cached, physically contiguous kernel memory with
 // explicit cache maintenance around each command (the stream is mapped through the reserved
 // apps_smmu bypass context bank by smmuBypassStream, so physical addresses are used as-is).
-// Nothing here writes to the storage: only INQUIRY-class and READ(10) commands are built, plus
-// the single START STOP UNIT that wakes the device from the power-down the firmware left.
+// Root media stay read-only. The command path checks separate LUN 0 windows for the Data store,
+// RAM snapshot and diagnostic log before issuing WRITE(10).
 // ======================================================================================
 namespace {
 #include "RootTransportLayout.h"
@@ -1946,10 +1946,8 @@ static uint32_t be32w (const uint8_t *at)
 }
 
 // ---- Persistent Data store window (data-persist) ----------------------------------------------------------
-// The only part of this driver that ever writes. The consumer (NativeRamBlock's overlay) asks for a window of the given
-// size at the END of the userdata partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
-// lets the consumer inspect its header. Mode 2 additionally opens the write window. A window is refused unless it lies inside
-// the partition, clear of the flashed root image plus a 4 MiB guard, and is at most a quarter of the partition.
+// NativeRamBlock's direct store sits below the log reserve, clear of the root image and its
+// 4 MiB guard. Mode 1 reads the store and mode 2 also writes it. RAM snapshots require mode 0.
 namespace {
 struct StoreGeometry {
   bool valid;
@@ -1957,6 +1955,7 @@ struct StoreGeometry {
   uint32_t headerCrc, entriesCrc, entryCount;
 };
 StoreGeometry gStoreGeometry;
+IOLock *gStoreGptLock;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 // The diagnostic log (log=1): always the last 32 MiB of userdata, so the Data store's place does not depend on logging.
 constexpr uint64_t kLogReserveBlocks = 8192;
@@ -1964,8 +1963,8 @@ constexpr uint64_t kLogReserveBlocks = 8192;
 // part of the log's write window, so the store ends below both.
 constexpr uint64_t kExportBlocks = 65536;
 uint64_t gLogRegionFirst, gLogRegionBlocks;
-// The reserve at the end of userdata that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
-// is unused. log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
+// The reserve at the end of userdata contains the log and export, with room below for the third snapshot extent.
+// log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
 // depends on it, so an image keeps one value for its whole life (a different value moves the store: the old one is read as blank).
 constexpr uint32_t kDefaultReserveMiB = 1024;
 static uint64_t reserveBlocks (void)
@@ -1989,7 +1988,15 @@ static unsigned storeMode (void)
   }
   return static_cast<unsigned> (cached);
 }
+
+static bool snapshotSelected ()
+{
+  unsigned mode = 0;
+  return PE_parse_boot_argn ("q8s", &mode, sizeof (mode));
 }
+}
+
+#include "Q8BSnapshotWindow.h"
 
 extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
 
@@ -1999,6 +2006,7 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   const char *reason = "";
   int ok = 0;
   if (!storeMode ()) reason = "off";
+  else if (snapshotSelected () || hostSnapshotMode ()) reason = "snapshot selected";
   else if (!gStoreGeometry.valid || !gHost.ready) reason = "no root layout";
   else if (gStoreRegionBlocks) reason = "already open";
   else {
@@ -2480,19 +2488,35 @@ extern "C" int native_ufs_log_panic (void)
   return gLogRegionBlocks != 0;
 }
 
-// Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
-extern "C" unsigned native_ufs_store_gpt_check (void)
+// Match the CRCs recorded by findRootLayout. Only the dual-boot GPT with userdata in
+// partition slot 3 is eligible for the fixed Q8B snapshot extents.
+static unsigned checkStoreGpt (uint8_t *block, bool snapshot)
 {
-  if (!gStoreGeometry.valid || !gHost.ready) return 1;
-  static uint8_t block[4096];
   if (hostRead4k (0, 1, 1, block) != kIOReturnSuccess) return 2;
   uint32_t headerBytes = le32 (block + 12);
   if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (block, headerBytes, true) != le32 (block + 16) ||
       le32 (block + 16) != gStoreGeometry.headerCrc) return 3;
+  if (snapshot && (le64 (block + 32) != kSnapshotLunBlocks - 1 || gStoreGeometry.entryCount < 3)) return 3;
+  if (!gStoreGeometry.entryCount || gStoreGeometry.entryCount > 128) return 4;
   uint32_t blocks = (gStoreGeometry.entryCount * 128 + 4095) / 4096;
-  static uint8_t entries[4096 * 4];
-  if (blocks > 4 || hostRead4k (0, gStoreGeometry.entriesLba, blocks, entries) != kIOReturnSuccess) return 4;
-  return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
+  if (hostRead4k (0, gStoreGeometry.entriesLba, blocks, block) != kIOReturnSuccess) return 4;
+  if (rootCrc32 (block, gStoreGeometry.entryCount * 128) != gStoreGeometry.entriesCrc) return 5;
+  const uint8_t *sda3 = block + 2 * 128;
+  if (snapshot && (!rootEntryUsed (sda3) || le64 (sda3 + 32) != kSnapshotUserFirst ||
+                   le64 (sda3 + 40) != kSnapshotUserEnd - 1)) return 6;
+  return 0;
+}
+
+extern "C" unsigned native_ufs_store_gpt_check (void)
+{
+  if (!gStoreGeometry.valid || !gHost.ready || !gStoreGptLock || gHostPanic) return 1;
+  // BootLog and snapshot open share one permanent DMA buffer. Use a separate lock because
+  // hostRead4k takes the slot lock, and a transport timeout can leave the buffer device-owned.
+  static uint8_t block[4 * 4096];
+  IOLockLock (gStoreGptLock);
+  const unsigned result = checkStoreGpt (block, snapshotSelected ());
+  IOLockUnlock (gStoreGptLock);
+  return result;
 }
 
 // Root window requests, for the log (native_ufs_stats_text): their count, bytes and time from entry to the completion call (the wait
@@ -3586,6 +3610,7 @@ bool NativeUfs::startRoot (IOService *provider)
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
+  if (!gStoreGptLock) gStoreGptLock = IOLockAlloc ();
   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
   gRootObjects = layout->objects;

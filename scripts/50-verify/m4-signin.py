@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""离线核验同一台 Q8B 的首次设置和下一次持久卷登录。仅使用脱敏采集。"""
+"""离线核验同一台 Q8B 的持久卷首次设置与续启登录，或独立 RAM 卷保存与恢复后的两次登录。"""
 
 import argparse
 import hashlib
@@ -18,9 +18,11 @@ ROOT = Path(__file__).resolve().parents[2]
 CAPTURES = ROOT / "out/hardware-captures"
 VERIFY = Path(__file__).with_name("m3b-logs.py")
 COMPONENTS = ("kernel_sha256", "loader_sha256", "addon_sha256", "base_sha256", "trustcache", "vroot")
+RAM_SEEDS = ("store_seed_sha256", "ram_seed_identity", "ram_seed_sha256")
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 import m4_graphics as graphics  # noqa: E402
 import m4_login as login  # noqa: E402
+import m4_ram as ram  # noqa: E402
 import m4_timeline as timeline  # noqa: E402
 from m4_loginlog import report_loginlog  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
@@ -33,7 +35,7 @@ def unique_fields(pairs):
     return fields
 
 
-def manifest(tag):
+def manifest(tag, *, snapshot=False):
     if not re.fullmatch(r"m3b-[0-9a-f]{8}", tag):
         raise ValueError("需要 m3b- 加 8 位小写十六进制数的采集标签")
     directory = CAPTURES / tag
@@ -42,13 +44,24 @@ def manifest(tag):
     trial = json.loads((directory / "trial.json").read_text(), object_pairs_hook=unique_fields)
     if not isinstance(trial, dict) or trial.get("tag") != tag:
         raise ValueError(f"{tag} 清单与采集标签不符")
-    if not persistent_login(trial):
+    if snapshot:
+        _, seconds = timeline._metadata(trial)
+        words = trial["boot_args"].split()
+        if (ram.snapshot_mode(trial) is None or "lab=1" not in words
+                or trial.get("account_policy") is not True or ("goal" in trial and trial["goal"] != "desktop")
+                or f"q8b-shot={seconds - 30}" not in words):
+            raise ValueError(f"{tag} 需要独立预置管理员 RAM 卷和完整的桌面登录观察配置")
+    elif not persistent_login(trial):
         raise ValueError(f"{tag} 缺少 signin 持久卷或登录观察配置")
     keys = {word.partition("=")[0] for word in trial["boot_args"].split()}
     if any(re.fullmatch(r"auto[-_]?login(?:user)?", key, re.I) for key in keys | trial.keys()):
         raise ValueError(f"{tag} 混入自动登录配置")
-    for key in ("store_before", "store_after", "seed_identity", *COMPONENTS):
-        if not re.fullmatch("[0-9a-f]{64}", trial[key]) or trial[key] == "0" * 64:
+    digests = ("store_before", "store_after", "seed_identity", *COMPONENTS)
+    if snapshot:
+        digests += RAM_SEEDS
+    for key in digests:
+        if (not isinstance(trial.get(key), str) or not re.fullmatch("[0-9a-f]{64}", trial[key])
+                or trial[key] == "0" * 64):
             raise ValueError(f"{tag} 缺少完整的 {key}")
     for key in ("boot_id", "boot_id_after", "data_uuid"):
         value = trial[key]
@@ -69,7 +82,27 @@ def manifest(tag):
     return trial
 
 
-def check_pair(first, second):
+def check_snapshot_pair(first, second):
+    if (first.get("snapshot"), second.get("snapshot")) != ("save", "restore"):
+        raise ValueError("快照试验需要首轮 save、次轮 restore")
+    stores = {trial[key] for trial in (first, second) for key in ("store_before", "store_after")}
+    if len(stores) != 1:
+        raise ValueError("原始 SHNGDATA 的四次全区摘要不一致")
+    fields = {"source_tag", "seed", "payload_sha256", "records", "payload_bytes"}
+    for trial in (first, second):
+        result = trial.get("snapshot_result")
+        if (not isinstance(result, dict) or result.keys() != fields
+                or result["source_tag"] != first["tag"] or result["seed"] != trial["ram_seed_identity"]
+                or not isinstance(result["payload_sha256"], str)
+                or not re.fullmatch("[0-9a-f]{64}", result["payload_sha256"])
+                or type(result["records"]) is not int or not 1 <= result["records"] <= 163840
+                or type(result["payload_bytes"]) is not int or result["payload_bytes"] <= 0):
+            raise ValueError(f"{trial['tag']} 快照来源、种子、载荷摘要或计数无效")
+    if first["snapshot_result"] != second["snapshot_result"]:
+        raise ValueError("两轮快照记录不一致")
+
+
+def check_pair(first, second, *, snapshot=False):
     # boot_id 是发布前的 Ubuntu 启动 UUID，SHLOG001 的同名字段是独立的计数器。
     if (first["boot_id_after"] != second["boot_id"]
             or len({first["boot_id"], second["boot_id"], second["boot_id_after"]}) != 3
@@ -79,17 +112,54 @@ def check_pair(first, second):
     if any(value is not None for value in times):
         if not all(type(value) is int and value > 0 for value in times) or times != sorted(times):
             raise ValueError("主机记录的两轮采集时间不完整或顺序冲突")
-    for key in ("seed_identity", "data_uuid", "store_generation", *COMPONENTS):
-        if first[key] != second[key]:
-            raise ValueError(f"两次持久 Data 的 {key} 不一致")
+    paired = ("seed_identity", "data_uuid", "store_generation", *COMPONENTS)
     variable = {"autoreset", "build-tag", "q8b-shot"}
+    if snapshot:
+        check_snapshot_pair(first, second)
+        paired += (*RAM_SEEDS, "delta_blocks")
+        variable.add("q8s")
+    elif (first["store_after"] != second["store_before"]
+          or len({first["store_before"], first["store_after"], second["store_after"]}) != 3):
+        raise ValueError("完整 Data 摘要未连续衔接，或未观察到两次独立的持久化变更")
+    for key in paired:
+        if first[key] != second[key]:
+            raise ValueError(f"两次采集的 {key} 不一致")
     fixed = [tuple(word for word in entry["boot_args"].split() if word.partition("=")[0] not in variable)
              for entry in (first, second)]
     if fixed[0] != fixed[1]:
         raise ValueError("两次采集的静态启动参数不同")
-    if (first["store_after"] != second["store_before"]
-            or len({first["store_before"], first["store_after"], second["store_after"]}) != 3):
-        raise ValueError("完整 Data 摘要未连续衔接，或未观察到两次独立的持久化变更")
+
+
+def capture_file(tag, name):
+    source = CAPTURES / tag / name
+    if source.is_symlink() or not source.is_file():
+        raise ValueError(f"{tag} 缺少独立的 {name}")
+    return source
+
+
+def snapshot_power(tag):
+    # m4-cycle 把实际目标、单轮结果和进入本轮时的供电路径保存在同一份计时记录中。
+    report = timeline.read_manifest(capture_file(tag, "timing.json"))
+    times = report.get("elapsed_s")
+    if (report["tag"] != tag or report.get("goal") != "desktop" or report.get("passed") is not True
+            or not isinstance(times, dict)
+            or any(type(t) not in (int, float) or not 0 <= t < float("inf") for t in times.values())):
+        raise ValueError(f"{tag} 缺少通过 M4_GOAL=desktop 的本轮计时记录")
+    if ("auto_boot" in times) == ("power_on" in times):
+        raise ValueError(f"{tag} 需要唯一的 auto_boot 或 power_on 供电记录")
+    event = "auto_boot" if "auto_boot" in times else "power_on"
+    order = ("packed", "preflight", "published", "poweroff", "usb_gone", event,
+             "uart", "adb", "log", "saved", "finished")
+    if (not {*order, "kernel_poweroff"}.issubset(times)
+            or any(times[a] > times[b] for a, b in zip(order, order[1:]))
+            or max(times.values()) > times["finished"]
+            or not times["poweroff"] <= times["kernel_poweroff"] <= times[event]):
+        raise ValueError(f"{tag} 关机、供电或采集计时缺失或顺序异常")
+    if event == "auto_boot":
+        if not times["kernel_poweroff"] <= times.get("firmware_restart", -1) <= times[event]:
+            raise ValueError(f"{tag} 自动重启缺少固件重启证据")
+        return "自动重启（auto_boot）"
+    return "外部断电后上电（power_on）"
 
 
 def verify_desktop(tag):
@@ -97,9 +167,7 @@ def verify_desktop(tag):
     with tempfile.TemporaryDirectory(prefix="q8b-signin-") as scratch:
         directory = Path(scratch).resolve()
         for name in ("trial.json", "XNU_PREBOOT.LOG", "early.bin", "logwin.bin", "store.bin", "display.bin"):
-            source = CAPTURES / tag / name
-            if source.is_symlink() or not source.is_file():
-                raise ValueError(f"{tag} 缺少独立的 {name}")
+            source = capture_file(tag, name)
             (directory / name).symlink_to(os.path.relpath(source, directory))
         result = subprocess.run(
             [sys.executable, "-B", str(VERIFY), scratch, "--graphics", "desktop", "--tag", tag],
@@ -187,28 +255,32 @@ def check_direct(slots, messages):
         raise ValueError("缺少同一会话从授权页等待到桌面的直接登录证据")
 
 
-def check_storage(slots, identity):
+def check_storage(slots, identity, *, snapshot=False):
     online = False
     for _, ui, _, slot in slots:
         rows = re.findall(r"^D st=.+$", slot, re.M)
         if len(rows) != 1:
             raise ValueError("持久卷采样缺失或重复")
         row = rows[0]
-        if row.startswith("D st=2 hdr=0 gpt=0/0 ") and " er=0 pages=2621440" in row:
+        if not snapshot and row.startswith("D st=2 hdr=0 gpt=0/0 ") and " er=0 pages=2621440" in row:
             if re.search(r"^\[q8b-(?:ram(?:-io)?|seed)\]", slot, re.M):
                 raise ValueError("持久卷续启后出现 RAM 观测")
             online = True
             continue
-        # The disk can be probed from its seed during early device matching.
-        # It cannot accept writes before the existing UFS overlay attaches.
+        # 原始持久卷接管前和独立 RAM 卷整轮都必须看到空闲的 SHNGDATA 计数。
         lines = [line for line in slot.splitlines() if line.startswith(("[q8b-ram", "[q8b-seed]"))]
-        if (online or any(pid != "0" for pid in graphics._session_pids(ui))
-                or row != "D st=0 hdr=9 gpt=ff/ff lba=0 pres=0 ld=0 wr=0 cm=0 er=0 pages=0"
-                or len(lines) != 3 or not re.fullmatch(r"\[q8b-ram\] bytes=\d+ wr=0 fail=0", lines[0])
+        if (online or row != "D st=0 hdr=9 gpt=ff/ff lba=0 pres=0 ld=0 wr=0 cm=0 er=0 pages=0"
+                or len(lines) != 3 or not re.fullmatch(r"\[q8b-ram\] bytes=\d+ wr=\d+ fail=0", lines[0])
                 or lines[1] != f"[q8b-seed] identity={identity}"
-                or lines[2] != "[q8b-ram-io] sync=0 invalid=0 offline=0"):
+                or not re.fullmatch(r"\[q8b-ram-io\] sync=\d+ invalid=0 offline=0", lines[2])):
+            raise ValueError("原始持久卷有活动、RAM 种子不符或采样状态异常")
+        if snapshot:
+            if ui.get("login", "0") != "0" and not login._RAM.fullmatch(lines[0]):
+                raise ValueError("登录期间缺少可写的 RAM Data 观测")
+        elif (any(pid != "0" for pid in graphics._session_pids(ui))
+              or " wr=0 " not in lines[0] or " sync=0 " not in lines[2]):
             raise ValueError("持久卷接管前出现写入、种子不符或采样状态异常")
-    if not online:
+    if not snapshot and not online:
         raise ValueError("缺少持久卷接管记录")
 
 
@@ -230,14 +302,18 @@ def check_apfs(messages, slots):
         raise ValueError("APFS 卷记录创建或读取失败")
 
 
-def check_session(blob, header, messages, tag, first, *, identity, autoreset=None):
+def check_session(blob, header, messages, tag, first, *, identity, autoreset=None, snapshot=False):
     if (header["magic"] != b"SHLOG001" or header["tag"].split(b"\0", 1)[0] != tag.encode()
             or not header["boot_id"] or header["write_errors"]
             or not 0 < header["slots_written"] <= header["slot_count"]
             or header.get("msg_mode") != 1 or header.get("msg_resyncs") != 0
             or not 0 < len(messages) == header["msg_bytes"] == header["msg_head"]):
         raise ValueError("本轮 SHLOG001、快照或消息起点不完整")
-    check_account(messages, 0 if first else 18)
+    setup = first and not snapshot
+    if snapshot:
+        check_account(messages, 17)
+    else:
+        check_account(messages, 0 if first else 18)
     summary = report_loginlog(messages.decode(errors="replace"))
     uptime = re.search(rb"\[Q8B\] loginlog status=0 up=(\d+) ", messages)
     if not summary.startswith("系统运行时间=") or not uptime:
@@ -249,10 +325,10 @@ def check_session(blob, header, messages, tag, first, *, identity, autoreset=Non
         raise ValueError("登录汇总包含无法排除的失败事件")
     slots = list(graphics._slots(blob, header, tag))
     check_apfs(messages, slots)
-    check_storage(slots, identity)
-    if not first:
+    check_storage(slots, identity, snapshot=snapshot)
+    if not setup:
         check_direct(slots, messages)
-    check_desktop_transition(slots, first, int(uptime[1]), autoreset=autoreset)
+    check_desktop_transition(slots, setup, int(uptime[1]), autoreset=autoreset)
 
 
 def check_desktop_transition(slots, first, uptime, *, autoreset=None):
@@ -304,14 +380,20 @@ def home_identity(trial, header):
     return home["file_id"]
 
 
-def check_volumes(first, second):
+def check_volumes(first, second, *, snapshot=False):
     """返回已配对的两轮清单，分别保留各自的观察窗口。"""
     if first == second:
         raise ValueError("需要两份不同标签的独立采集")
-    initial, resumed = manifest(first), manifest(second)
-    check_pair(initial, resumed)
+    initial = manifest(first, snapshot=snapshot)
+    resumed = manifest(second, snapshot=snapshot)
+    check_pair(initial, resumed, snapshot=snapshot)
+    stores = [capture_file(tag, "store.bin").read_bytes() for tag in (first, second)]
+    if snapshot:
+        # store.bin 仅含原始 SHNGDATA 卷头和位图。独立 RAM 主目录由快照承载。
+        if len(stores[0]) != 81 * graphics.BLOCK or stores[0] != stores[1]:
+            raise ValueError("原始 SHNGDATA 卷头或已提交页位图不一致")
+        return initial, resumed
     # The direct overlay only adds committed pages and keeps the same header.
-    stores = [(CAPTURES / tag / "store.bin").read_bytes() for tag in (first, second)]
     if (any(len(store) != 81 * graphics.BLOCK for store in stores)
             or stores[0][:64] != stores[1][:64]
             or int.from_bytes(stores[0][graphics.BLOCK:], "little") &
@@ -322,8 +404,9 @@ def check_volumes(first, second):
     return initial, resumed
 
 
-def verify(first, second):
-    trials = check_volumes(first, second)
+def verify(first, second, *, snapshot=False):
+    trials = check_volumes(first, second, snapshot=snapshot)
+    power = tuple(snapshot_power(trial["tag"]) for trial in trials) if snapshot else None
     reader = runpy.run_path(str(ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
     boot_ids = set()
     for trial in trials:
@@ -336,8 +419,10 @@ def verify(first, second):
         if header["boot_id"] in boot_ids:
             raise ValueError("两份 SHLOG001 复用了相同的启动标识")
         boot_ids.add(header["boot_id"])
+        identity = trial["ram_seed_identity"] if snapshot else trial["seed_identity"]
         check_session(blob, header, reader["messages"](blob, header), tag, tag == first,
-                      identity=trial["seed_identity"], autoreset=autoreset)
+                      identity=identity, autoreset=autoreset, snapshot=snapshot)
+    return power
 
 
 def main(argv=None):
@@ -345,20 +430,36 @@ def main(argv=None):
         description=__doc__, allow_abbrev=False,
         epilog="只有两轮机器核验通过且观察者逐轮确认才返回 0。证据不足或相互矛盾时返回 1。",
     )
-    parser.add_argument("--first", required=True, metavar="TAG", help="空白卷首次设置采集")
-    parser.add_argument("--second", required=True, metavar="TAG", help="同设备紧接着的持久卷续启采集")
+    parser.add_argument("--snapshot", action="store_true", help="核验独立 RAM 卷的 save 和 restore 两次预置管理员登录")
+    parser.add_argument("--first", required=True, metavar="TAG", help="空白卷首次设置采集，快照模式为 save 采集")
+    parser.add_argument("--second", required=True, metavar="TAG", help="同设备紧接着的续启采集，快照模式为 restore 采集")
     parser.add_argument("--observed-setup", metavar="TAG", help="观察者确认该轮从空白卷设置助理新建账户并操作 Finder")
     parser.add_argument("--observed-login", metavar="TAG", help="观察者确认同机冷启动后直接手动输入同一账户的本地密码并操作 Finder")
+    parser.add_argument("--observed-first", metavar="TAG", help="确认 save 轮在原生登录页手动输入预置账户密码并操作 Finder")
+    parser.add_argument("--observed-second", metavar="TAG", help="确认 restore 轮再次在原生登录页手动输入同一账户密码并操作 Finder")
     args = parser.parse_args(argv)
+    mode = "snapshot" if args.snapshot else "signin"
     try:
-        verify(args.first, args.second)
+        signin_observed = args.observed_setup, args.observed_login
+        snapshot_observed = args.observed_first, args.observed_second
+        if (signin_observed if args.snapshot else snapshot_observed) != (None, None):
+            raise ValueError("观察标签与验收模式不匹配")
+        power = verify(args.first, args.second, snapshot=args.snapshot)
     except (OSError, KeyError, TypeError, AttributeError, ValueError) as exc:
         detail = str(exc) if type(exc) is ValueError else "采集文件缺失、不可读或字段格式错误"
-        print(f"[M4 signin] 未证实。{detail}")
+        print(f"[M4 {mode}] 未证实。{detail}")
         return 1
+    if args.snapshot:
+        for tag, action, supply in zip((args.first, args.second), ("save", "restore"), power):
+            print(f"[M4 snapshot] {tag} {action}，{supply}，预置管理员检查退出码 17，原生登录页、授权进程与桌面采集通过。")
+        if snapshot_observed != (args.first, args.second):
+            print("[M4 snapshot] 未证实。需要按标签确认两轮均在原生登录页手动输入同一预置账户的密码并操作 Finder。")
+            return 1
+        print("[M4 snapshot] PASS。独立 RAM Data 快照跨启动复用，原始 Data 四次摘要一致。观察者确认两轮手动密码登录和 Finder 交互。")
+        return 0
     print(f"[M4 signin] {args.first} 设置助理，账户从无到有（退出码 0），桌面采集通过。")
     print(f"[M4 signin] {args.second} 沿用上一轮 Data，首查已有管理员（退出码 18），授权页与桌面采集通过。")
-    if (args.observed_setup, args.observed_login) != (args.first, args.second):
+    if signin_observed != (args.first, args.second):
         print("[M4 signin] 未证实。需要观察者按标签确认首次建账、同机冷启动手动密码登录和两轮 Finder 交互。")
         return 1
     print("[M4 signin] PASS。空白卷建账、同机冷启动手动密码登录和两轮 Finder 交互依据观察者确认。")

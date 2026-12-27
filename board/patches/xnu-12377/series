@@ -14,3 +14,4 @@ q8b-console-handoff.patch
 q8b-native-activation.patch
 q8b-activation-trace.patch
 q8b-volume-status.patch
+q8b-snapshot.patch

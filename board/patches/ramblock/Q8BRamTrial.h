@@ -8,11 +8,11 @@ extern "C" {
 }
 struct Q8BPageCodec {
     lz4_hash_entry_t table[LZ4_COMPRESS_HASH_ENTRIES];
-    size_t encode(uint8_t *out, size_t size, const uint8_t *page) {
-        return lz4raw_encode_buffer(out, size, page, 4096, table);
+    size_t encode(uint8_t *out, size_t size, const uint8_t *page, size_t bytes = 4096) {
+        return lz4raw_encode_buffer(out, size, page, bytes, table);
     }
-    size_t decode(uint8_t *out, const uint8_t *input, size_t size) {
-        return lz4raw_decode_buffer(out, 4096, input, size, nullptr);
+    size_t decode(uint8_t *out, const uint8_t *input, size_t size, size_t bytes = 4096) {
+        return lz4raw_decode_buffer(out, bytes, input, size, nullptr);
     }
 };
 #endif
@@ -38,7 +38,7 @@ class Q8BRamTrial {
     };
     struct Scratch {
         uint8_t page[pageSize];
-        uint8_t encoded[pageSize];
+        uint8_t encoded[pageSize + unit];
         Q8BPageCodec codec;
     };
 
@@ -106,7 +106,7 @@ class Q8BRamTrial {
             page = {zeroPage, 0};
             return true;
         }
-        const size_t packed = scratch->codec.encode(scratch->encoded, pageSize - unit, scratch->page);
+        const size_t packed = scratch->codec.encode(scratch->encoded, sizeof(scratch->encoded), scratch->page);
         const uint16_t length = packed && packed <= pageSize - unit ? (uint16_t)packed : pageSize;
         const uint8_t *data = length == pageSize ? scratch->page : scratch->encoded;
         if (units(page.length) == units(length)) {
@@ -138,6 +138,34 @@ public:
     }
     bool enabled() const { return seed != nullptr; }
     uint64_t resident() const { return seed->resident + (uint64_t)allocated * chunkSize; }
+
+    // The caller holds the I/O gate or owns an unpublished disk. A zero
+    // written over a nonzero seed page must survive the next boot.
+    static constexpr uint32_t groupBytes = 16 * pageSize;
+    uint64_t logicalBytes() const { return seed->bytes; }
+
+    bool changed(uint32_t group) const {
+        const uint32_t first = group * (groupBytes / pageSize);
+        for (uint32_t i = 0; i < groupBytes / pageSize; ++i) {
+            if (pages[first + i].slot) return true;
+        }
+        return false;
+    }
+
+    bool moveGroup(uint32_t group, uint8_t *data, bool importing) {
+        if (group >= seed->bytes / groupBytes) return false;
+        const uint32_t first = group * (groupBytes / pageSize);
+        for (uint32_t i = 0; i < groupBytes / pageSize; ++i, data += pageSize) {
+            if (!load(first + i)) return false;
+            if (!importing) {
+                memcpy(data, scratch->page, pageSize);
+            } else if (memcmp(data, scratch->page, pageSize)) {
+                memcpy(scratch->page, data, pageSize);
+                if (!save(pages[first + i])) return false;
+            }
+        }
+        return true;
+    }
 
     template <class Ops>
     uint64_t transfer(bool write, uint64_t offset, uint64_t bytes, Ops &ops, bool &noMemory) {

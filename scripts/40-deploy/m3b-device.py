@@ -26,8 +26,9 @@ from m3b_trial import BACKUPS, TRIAL, trial_lock  # noqa: E402
 from m4_activation import handoff_arguments, uses_trial_clock  # noqa: E402
 from m4_graphics import (EXPORT_BLOCKS, FRAME_BLOCKS, FRAME_BYTES, LOG_BLOCKS,
                          check_export, large_trial_args_match)  # noqa: E402
-from m4_ram import configured_seed  # noqa: E402
+from m4_ram import configured_seed, snapshot_mode  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
+from m4_snapshot_device import EXTENTS, snapshot_after, snapshot_before  # noqa: E402
 
 START = TOP / "build/firmware/Q8BStart.efi"
 INITIAL = BACKUPS / "initial"
@@ -86,17 +87,20 @@ sgdisk --verify /dev/sda | grep -F 'No problems found.'
     return boot
 
 
-def check_fixed(backup=False):
+def check_fixed(backup=False, *, snapshot=False):
     for name, (first, blocks) in FIXED.items():
         data = read_blocks(first, blocks)
         if name == "root":
             require(data[:12] == b"SHNGROOT\x02\x00\x00\x00", "Expected SHNGROOT v2")
             size, = struct.unpack_from("<Q", data, 16)
             require(0 < size <= (STORE - USER_FIRST - 1024) * BLOCK, "Data overlaps SHNGROOT")
+            if snapshot:
+                require(size == 4297728 * BLOCK and USER_FIRST + 4297728 + 1024 <= EXTENTS[0][0],
+                        "Unexpected SHNGROOT size or snapshot guard")
         path = INITIAL / (name + ".bin")
         if backup and not path.exists():
-            with path.open("xb") as snapshot:
-                snapshot.write(data)
+            with path.open("xb") as output:
+                output.write(data)
         require(path.is_file(), "Run make m3b-backup before deploying a trial")
         require(path.read_bytes() == data, f"Changed {name} on LUN 0")
 
@@ -152,7 +156,7 @@ print(digest.hexdigest())
 def store_binding(info, header):
     """Scope a preflight read to this package, Ubuntu boot, ESP and Data map."""
     return (info["tag"], info["sha256"], info["boot_id"], info["esp_before"],
-            hashlib.sha256(header).digest())
+            hashlib.sha256(header).digest(), info.get("snapshot_before"))
 
 
 def before_digest(info, header, prefetched):
@@ -366,7 +370,9 @@ def capture(armed, boot, header, *, progress=None):
     if digest is not None:
         notify(progress, "data_checked")
     armed.update(boot_after=boot, boot_id_after=boot_id, esp_after=sha, changed=changed)
-    (out / "trial.json").write_text(json.dumps(armed, indent=2) + "\n")
+    mode = snapshot_mode(armed)
+    if not mode:
+        (out / "trial.json").write_text(json.dumps(armed, indent=2) + "\n")
     print("Changed ESP files:", changed)
     require(boot == armed["boot_before"], "BootCurrent or BootOrder changed")
     require(set(changed) <= {"efi/q8b/q8bstart.efi", "efi/q8b/xnu_preboot.log"}
@@ -387,6 +393,16 @@ def capture(armed, boot, header, *, progress=None):
                 "Missing delta baseline recovery event")
     if armed.get("display"):
         capture_display(out, armed, window)
+    if mode:
+        # Keep the raw logs on failure. Only a fully recovered save can
+        # authorize a later restore, so publish its manifest last.
+        armed["snapshot_result"] = snapshot_after(shell, armed)
+        captured = armed.copy()
+        del captured["snapshot_before"]
+        with tempfile.TemporaryDirectory(dir=out) as temp:
+            manifest = Path(temp) / "trial.json"
+            manifest.write_text(json.dumps(captured, indent=2) + "\n")
+            manifest.replace(out / "trial.json")
     print(f"Verified Ubuntu recovery, GPT, SHNGROOT, ESP and UEFI request in {out.relative_to(TOP)}")
 
 
@@ -559,7 +575,7 @@ def execute(action, *, progress=None, prefetched=None, shutdown=None):
     require(re.fullmatch(r"m3b-[0-9a-f]{8}", info["tag"]), "Invalid trial tag")
     boot = inspect_board()
     INITIAL.mkdir(parents=True, exist_ok=True)
-    check_fixed(action == "backup")
+    check_fixed(action == "backup", snapshot="snapshot" in info)
     header = read_blocks(STORE, 1 + BITMAP)
     if action == "diagnose":
         from m4_diagnostics import diagnose
@@ -590,6 +606,9 @@ def execute(action, *, progress=None, prefetched=None, shutdown=None):
         esp_backup()
         return
     require(info["profile"] == profile, f"Repack using {profile}")
+    mode = snapshot_mode(info)
+    require("snapshot_before" not in info and "snapshot_result" not in info,
+            "Packed trial contains snapshot recovery metadata")
     if info.get("memory_mib", 6144) != 6144:
         total = int(shell("awk '/^MemTotal:/ {print $2}' /proc/meminfo"))
         require(info["memory_mib"] == 12256 and total >= 15_000_000
@@ -605,6 +624,8 @@ def execute(action, *, progress=None, prefetched=None, shutdown=None):
                 and [a for a in args if a.startswith("vm_compressor=")] == ["vm_compressor=2"]
                 and not any(a.startswith(("data-reset=", "data-init-empty=")) for a in args),
                 "RAM trial requires the original store with persistence disabled")
+    if mode:
+        info["snapshot_before"] = snapshot_before(shell, info, TOP / "out/hardware-captures")
     if profile == "m3b-init":
         backup_store()
     sha = esp_backup()
@@ -615,6 +636,9 @@ def execute(action, *, progress=None, prefetched=None, shutdown=None):
         require(not (TOP / "out/hardware-captures" / info["tag"]).exists(), "Repack to obtain a fresh trial tag")
         if info.get("ram_trial") or signin:
             info["store_before"] = before_digest(info, header, prefetched)
+            if mode == "restore":
+                require(info["store_before"] == info["snapshot_before"]["store"],
+                        "Persistent Data changed since snapshot save")
             notify(progress, "data_read")
             print("Persistent Data before trial", info["store_before"])
         if action == "run":
@@ -630,6 +654,8 @@ def execute(action, *, progress=None, prefetched=None, shutdown=None):
             if old["sha256"] == info["sha256"] and old["boot_id"] == info["boot_id"]:
                 require(old["tag"] == info["tag"], "Prior recovery tag does not match")
                 require(old.get("store_before") == info.get("store_before"), "Data changed after arming")
+                require(snapshot_mode(old) == mode and old.get("snapshot_before") == info.get("snapshot_before"),
+                        "Snapshot changed after arming")
                 info = old
             elif not (TOP / "out/hardware-captures" / old["tag"] / "trial.json").is_file():
                 # Retain the previous recovery metadata even if it never
@@ -653,7 +679,7 @@ def execute(action, *, progress=None, prefetched=None, shutdown=None):
         notify(progress, "published")
         cold_boot(info, *supply, progress=progress, shutdown=shutdown)
         boot = inspect_board()
-        check_fixed()
+        check_fixed(snapshot=bool(mode))
         capture(info, boot, read_blocks(STORE, 1 + BITMAP), progress=progress)
         notify(progress, "saved")
         subprocess.run([sys.executable, TOP / "scripts/50-verify/m3b-logs.py",

@@ -1,0 +1,12 @@
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -321,4 +321,9 @@
+ 		}
+ 		halt_log_enter("bufferclean", 0, mach_absolute_time() - startTime);
++		/* A clean, orderly reboot is the sole publisher of a Q8B RAM checkpoint. */
++		extern void q8b_save_checkpoint(void) __attribute__((weak_import));
++		if (!nbusy && howto == RB_AUTOBOOT && &q8b_save_checkpoint) {
++			q8b_save_checkpoint();
++		}
+ 	}
+ #if NETWORKING

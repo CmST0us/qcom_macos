@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
-from m4_ram import configured_seed  # noqa: E402
+from m4_ram import configured_seed, snapshot_mode  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
 
 READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
@@ -142,6 +142,33 @@ def ram_sample(lines, index, expected, require_io, last):
         return f"slot {index} 内存 Data 有无效或离线的块请求"
     if last:
         print(io[0].decode())
+
+
+def check_snapshot(trial, messages):
+    mode = snapshot_mode(trial)
+    if not mode:
+        return
+    result = trial.get("snapshot_result")
+    if not isinstance(result, dict):
+        raise ValueError("缺少独立 UFS 快照回读")
+    source = result.get("source_tag")
+    records = result.get("records")
+    size = result.get("payload_bytes")
+    digest = result.get("payload_sha256")
+    if (not isinstance(source, str) or not re.fullmatch("m3b-[0-9a-f]{8}", source)
+            or (source == trial["tag"]) != (mode == "save")
+            or result.get("seed") != (configured_seed(trial) or trial["seed_identity"])
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+            or type(records) is not int or not 1 <= records <= 163840
+            or type(size) is not int or not 9 * records <= size <= min(427007 * 4096, 65544 * records)):
+        raise ValueError("快照标签、种子、载荷摘要或长度异常")
+    opened = f"armed source={source}" if mode == "save" else f"restored source={source} records={records} bytes={size}"
+    marker = f"marker mode={1 if mode == 'save' else 2} source={source}"
+    events = re.findall(r"\[Q8B\] snapshot (armed [^\n]*|restored [^\n]*|marker [^\n]*)", messages)
+    exits = re.findall(r"exit: pid [1-9][0-9]* apfs_boot_util status (0x[0-9a-f]+)\b", messages)
+    if events != [opened, marker] or exits != ["0x5100" if mode == "save" else "0x5200"]:
+        raise ValueError("快照打开记录与 Data 卷上的跨启动文件标记不一致")
+    print(f"[M4 快照] {mode} 来源 {source}，{records} 组，{size} 字节，Data 文件标记已确认")
 
 
 def check_login_runtime(slot, messages, expected):
@@ -356,6 +383,7 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
         errors.append("缺少 PID 1 的 Data mount returned result=0 检查点")
     text = messages.decode(errors="replace")
     processes(text, stages, errors)
+    check_snapshot(trial, text)
     configured = configured_seed(trial)
     ram_identity = configured
     if not configured and trial.get("ram_trial") and trial.get("ram_seed_report"):

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from m3b_trial import TRIAL, stage_trial, trial_lock  # noqa: E402
 from m4_guide import SetupGuide  # noqa: E402
+from m4_ram import snapshot_mode  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
 from m4_timeline import CAPTURES, has_volume_error, summarize, summarize_window  # noqa: E402
 
@@ -130,6 +131,8 @@ def prepare(config, jobs, timing, preflight):
             raise ValueError("试验清单与本轮参数不一致")
         if (CAPTURES / trial["tag"]).exists():
             raise ValueError("本次试验标签已被使用，请重新打包")
+        if snapshot_mode(trial) != (config.get("M4_SNAPSHOT") or None):
+            raise ValueError("试验清单与快照选择不一致")
         if not (trial.get("uart_ethernet") and trial.get("shot_stats") and trial.get("live_progress")):
             raise ValueError("请执行 make m3b-kernel，更新串口网络、实时观察和抓帧统计")
         if config["M4_SESSION"] == "signin":
@@ -248,6 +251,11 @@ def main():
     seconds = default_seconds if args.seconds is None else args.seconds
     try:
         config = parameters(args.goal, seconds, os.getenv("M4_RAM_SEED", ""))
+        snapshot = os.getenv("M4_SNAPSHOT", "")
+        if snapshot and (snapshot not in ("save", "restore") or args.goal not in ("desktop", "display")
+                         or (args.goal == "display" and config["M4_RAM_SEED"])):
+            raise ValueError("M4_SNAPSHOT=save 或 restore 仅用于独立 desktop 或原始种子的 display")
+        config["M4_SNAPSHOT"] = snapshot
         if not args.preflight:
             check_bench(DEVICE["ADB"][-1], os.getenv("Q8B_POWER_PORT", "3"))
         with redirect_stdout(BenchOutput(sys.stdout)):

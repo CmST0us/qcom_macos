@@ -1,4 +1,4 @@
-"""Synthetic, offline two-boot checks. No board, user data or saved hardware images."""
+"""Offline two-boot checks with synthetic captures and optional local log replays."""
 from contextlib import redirect_stdout
 import hashlib
 import importlib
@@ -23,12 +23,17 @@ signin = importlib.import_module("m4-signin")
 SECOND = "m3b-87654321"
 ARGS = ["--first", TAG, "--second", SECOND]
 OBSERVED = ["--observed-setup", TAG, "--observed-login", SECOND]
+SNAPSHOT_OBSERVED = ["--observed-first", TAG, "--observed-second", SECOND]
 BLOCK = graphics.BLOCK
 STORE = "[data]\nD st=2 hdr=0 gpt=0/0 lba=1b0c6af pres=1 ld=1 wr=2 cm=1 er=0 pages=2621440"
+RAM_ID = "b" * 64
+RAM_STORE = ("[data]\nD st=0 hdr=9 gpt=ff/ff lba=0 pres=0 ld=0 wr=0 cm=0 er=0 pages=0\n"
+             f"{RAM}\n[q8b-seed] identity={RAM_ID}\n[q8b-ram-io] sync=7 invalid=0 offline=0")
 SUMMARY = b"[Q8B] loginlog status=0 up=90 scanned=0 count=0 od=0 host=0 agent=0 login=0\n"
 SUCCESS = (b"[Q8B] loginlog status=0 up=63 scanned=1 count=1 od=0 host=0 agent=0 login=1\n"
            b"[Q8B] loginlog pid=217 kind=20 code=0 n=1 first=57 last=57\n")
 ACCOUNT = b"exec: pid 251 q8b-account\nexit: pid 251 q8b-account status "
+PRESET_LOGIN = DIRECT_MESSAGES + ACCOUNT + b"0x1100\n"
 
 
 def desktop_slot(second):
@@ -56,16 +61,43 @@ def trial(index, *, seconds=100):
                 data_uuid=str(UUID(int=4)), store_generation=1, seed_identity="a" * 64)
 
 
-def session(first, *, rows=None, messages=None, autoreset=None, **changes):
+def snapshot_trial(index, *, seconds=140):
+    info = trial(index, seconds=seconds)
+    del info["persistent_login"]
+    args = info["boot_args"].replace("data-persist=2 data-fua=1 q8b-login-trace=2",
+                                     f"data-persist=0 q8b-ram=1 lab=1 q8b-login-trace=1 log=1 q8s={index + 1}")
+    result = dict(source_tag=TAG, seed=RAM_ID, payload_sha256="9" * 64, records=1, payload_bytes=4096)
+    return dict(info, boot_args=args, ram_trial="setup", ram_policy=3, ram_io_report=True, ram_seed_report=True,
+                ram_seed_identity=RAM_ID, ram_seed_sha256="5" * 64, store_seed_sha256="6" * 64,
+                store_before="1" * 64, store_after="1" * 64, snapshot=("save", "restore")[index],
+                snapshot_result=result)
+
+
+def desktop_timing(tag):
+    times = dict(packed=1, preflight=2, published=3, poweroff=4, kernel_poweroff=5, usb_gone=6,
+                 uart=21, adb=216, log=217, saved=230, finished=231)
+    if tag == TAG:
+        times.update(firmware_restart=7, auto_boot=7.1)
+    else:
+        times["power_on"] = 17
+    return dict(tag=tag, goal="desktop", passed=True, elapsed_s=times)
+
+
+def session(first, *, rows=None, messages=None, autoreset=None, snapshot=False, **changes):
     if rows is None:
-        rows = (*(SLOTS if first else DIRECT), *(desktop_slot(t) for t in range(58, 91, 2)))
+        rows = (*(SLOTS if first and not snapshot else DIRECT), *(desktop_slot(t) for t in range(58, 91, 2)))
     if messages is None:
-        messages = (b"" if first else DIRECT_MESSAGES) + ACCOUNT + (b"0\n" if first else b"0x1200\n") + SUMMARY
-    window, header, tag = capture_slots(*(row.replace(RAM, STORE) for row in rows), messages=messages)
+        if snapshot:
+            messages = PRESET_LOGIN + SUMMARY
+        else:
+            messages = (b"" if first else DIRECT_MESSAGES) + ACCOUNT + (b"0\n" if first else b"0x1200\n") + SUMMARY
+    storage = RAM_STORE if snapshot else STORE
+    window, header, tag = capture_slots(*(row.replace(RAM, storage) for row in rows), messages=messages)
     header.update(magic=b"SHLOG001", boot_id=123, tag=tag.encode(), write_errors=0,
                   msg_mode=1, msg_head=len(messages), msg_resyncs=0)
     header.update(changes)
-    signin.check_session(window, header, messages, tag, first, identity="a" * 64, autoreset=autoreset)
+    signin.check_session(window, header, messages, tag, first, identity=RAM_ID if snapshot else "a" * 64,
+                         autoreset=autoreset, snapshot=snapshot)
 
 
 class SigninPairTests(unittest.TestCase):
@@ -283,12 +315,119 @@ class SigninPairTests(unittest.TestCase):
             self.assertEqual(signin.main(ARGS + OBSERVED), 1)
 
 
-def write_capture(root, index):
+class SnapshotPairTests(unittest.TestCase):
+    def test_snapshot_manifest_requires_auth_on_a_separate_preset_volume(self):
+        initial = snapshot_trial(0)
+        args = initial["boot_args"]
+        display = {k: v for k, v in initial.items() if k not in signin.RAM_SEEDS}
+        display["boot_args"] = args.replace("lab=1 ", "")
+        self.assertEqual(signin.ram.snapshot_mode(display), "save")
+        with patch.object(Path, "read_text", return_value=json.dumps(initial)):
+            self.assertEqual(signin.manifest(TAG, snapshot=True), initial)
+            with self.assertRaises(ValueError):
+                signin.manifest(TAG)
+        invalid = (display, trial(0), dict(initial, goal="display"), dict(initial, account_policy=False),
+                   dict(initial, login_log=False), dict(initial, ram_first_install=True),
+                   dict(initial, autoLoginUser=True), dict(initial, snapshot="restore"),
+                   dict(initial, ram_seed_identity=initial["seed_identity"]), dict(initial, ram_seed_sha256="0" * 64),
+                   dict(initial, boot_args=args.replace("q8s=1", "")), dict(initial, boot_args=args + " q8s=1"),
+                   dict(initial, boot_args=args + " auto-login=1"),
+                   dict(initial, boot_args=args.replace("q8b-shot=110", "")))
+        for data in invalid:
+            with self.subTest(data=data), patch.object(Path, "read_text", return_value=json.dumps(data)):
+                with self.assertRaises(ValueError):
+                    signin.manifest(TAG, snapshot=True)
+
+    def test_snapshot_pair_binds_order_original_store_and_both_seeds(self):
+        first, second = snapshot_trial(0), snapshot_trial(1, seconds=112)
+        signin.check_pair(first, second, snapshot=True)
+        with self.assertRaises(ValueError):
+            signin.check_pair(first, second)
+        for key in (*signin.COMPONENTS, *signin.RAM_SEEDS, "seed_identity", "data_uuid", "store_generation",
+                    "delta_blocks", "boot_id", "boot_before"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                signin.check_pair(first, {**second, key: "4" * 64}, snapshot=True)
+        for index in (0, 1):
+            for key in ("store_before", "store_after", "snapshot"):
+                pair = [first, second]
+                pair[index] = {**pair[index], key: ("restore", "save")[index] if key == "snapshot" else "4" * 64}
+                with self.subTest(index=index, key=key), self.assertRaises(ValueError):
+                    signin.check_pair(*pair, snapshot=True)
+        with self.assertRaisesRegex(ValueError, "静态启动参数"):
+            signin.check_pair(first, dict(second, boot_args=second["boot_args"] + " test=1"), snapshot=True)
+
+    def test_snapshot_result_is_well_formed_on_both_sides_and_identical(self):
+        first, second = snapshot_trial(0), snapshot_trial(1)
+        result = first["snapshot_result"]
+        for change in (dict(source_tag=SECOND), dict(seed=first["seed_identity"]), dict(payload_sha256="A" * 64),
+                       dict(payload_sha256="f" * 63), dict(payload_sha256=None), dict(records=0), dict(records=163841),
+                       dict(records=True), dict(payload_bytes=4096.0), dict(payload_bytes=0), dict(extra=1)):
+            bad = result | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                signin.check_pair(dict(first, snapshot_result=bad), dict(second, snapshot_result=bad), snapshot=True)
+        for changed in (None, {}, dict(result, records=2), dict(result, records=True), dict(result, payload_bytes=4097),
+                        dict(result, payload_sha256="c" * 64)):
+            with self.subTest(result=changed), self.assertRaises(ValueError):
+                signin.check_pair(first, dict(second, snapshot_result=changed), snapshot=True)
+        maximum = dict(result, records=163840, payload_bytes=2 * 1024**2)
+        signin.check_pair(dict(first, snapshot_result=maximum), dict(second, snapshot_result=maximum), snapshot=True)
+
+    def test_both_boots_require_preset_account_authorization_and_desktop(self):
+        for first in (True, False):
+            session(first, snapshot=True)
+            session(first, snapshot=True, messages=PRESET_LOGIN + SUCCESS)
+            for status in (b"0", b"0x1200", b"0x1109"):
+                with self.subTest(first=first, status=status), self.assertRaisesRegex(ValueError, "q8b-account"):
+                    session(first, snapshot=True, messages=DIRECT_MESSAGES + ACCOUNT + status + b"\n" + SUMMARY)
+            for rows in ((*SLOTS, DESKTOP), DIRECT, (*DIRECT[:3], DESKTOP)):
+                with self.assertRaises(ValueError):
+                    session(first, snapshot=True, rows=rows)
+            for bad in (PRESET_LOGIN.replace(b"authorizationhos", b"other") + SUMMARY,
+                        PRESET_LOGIN + (PAM_HEADER + PAM_FAILURE).encode(), PRESET_LOGIN + SUMMARY + CREATE + b"\n",
+                        PRESET_LOGIN + SUCCESS.replace(b"pid=217", b"pid=999"), PRESET_LOGIN):
+                with self.assertRaises(ValueError):
+                    session(first, snapshot=True, messages=bad)
+
+    def test_ram_evidence_must_cover_every_slot(self):
+        good = (0, {}, {}, RAM_STORE)
+        for bad in (STORE, RAM_STORE.replace("wr=1", "wr=0"), RAM_STORE.replace("cm=0", "cm=1"),
+                    RAM_STORE.replace("fail=0", "fail=1"),
+                    RAM_STORE.replace("invalid=0", "invalid=1"), RAM_STORE.replace("offline=0", "offline=1"),
+                    RAM_STORE.replace(RAM_ID, "a" * 64), RAM_STORE + "\n" + RAM):
+            with self.subTest(sample=bad), self.assertRaises(ValueError):
+                signin.check_storage([good, (2, {"login": "217"}, {}, bad), good], RAM_ID, snapshot=True)
+
+    def test_timing_needs_successful_desktop_and_unambiguous_supply(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(signin, "CAPTURES", Path(scratch)):
+            path = Path(scratch) / TAG / "timing.json"
+            path.parent.mkdir()
+            report = desktop_timing(TAG)
+            times = report["elapsed_s"]
+            no_marker = {key: value for key, value in times.items() if key != "auto_boot"}
+            no_restart = {key: value for key, value in times.items() if key != "firmware_restart"}
+            for change in (dict(tag=SECOND), dict(goal="display"), dict(passed=False), dict(passed=1),
+                           dict(elapsed_s=no_marker), dict(elapsed_s=no_restart), dict(elapsed_s=dict(times, power_on=7.2)),
+                           dict(elapsed_s=dict(times, auto_boot=4)), dict(elapsed_s=dict(times, firmware_restart=8)),
+                           dict(elapsed_s=dict(times, kernel_poweroff=True)), dict(elapsed_s=dict(times, adb=2))):
+                path.write_text(json.dumps(report | change))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    signin.snapshot_power(TAG)
+
+    def test_each_round_requires_its_own_manual_confirmation(self):
+        with patch.object(signin, "verify", return_value=("auto_boot", "power_on")), redirect_stdout(StringIO()) as out:
+            for observers in ([], OBSERVED, SNAPSHOT_OBSERVED[:2], SNAPSHOT_OBSERVED[2:],
+                              ["--observed-first", SECOND, "--observed-second", TAG]):
+                self.assertEqual(signin.main(ARGS + ["--snapshot"] + observers), 1)
+            self.assertEqual(signin.main(ARGS + SNAPSHOT_OBSERVED), 1)
+            self.assertNotIn("PASS", out.getvalue())
+
+
+def write_capture(root, index, *, snapshot=False):
     """Build synthetic inputs for the actual m3b-logs subprocess, including a GOP test pattern."""
     # Different observation windows require the verifier to use each boot's own timer.
     seconds = 112 if index else 140
     rounds = 1 + seconds // 2
-    info = trial(index, seconds=seconds)
+    info = snapshot_trial(index, seconds=seconds) if snapshot else trial(index, seconds=seconds)
     tag = info["tag"]
     path = root / tag
     path.mkdir()
@@ -306,10 +445,13 @@ def write_capture(root, index):
     struct.pack_into("<I", store, 60, zlib.crc32(store[:60]))
     store[BLOCK] = 1
     (path / "store.bin").write_bytes(store)
-    volume = {key: info[key] for key in ("tag", "boot_id_after", "store_after", "store_generation")}
-    volume.update(header_sha256=hashlib.sha256(store).hexdigest(), setup_done=True,
-                  first_home=dict(uid=501, file_id=1212))
-    (path / "volume-state.json").write_text(json.dumps(volume))
+    if snapshot:
+        (path / "timing.json").write_text(json.dumps(desktop_timing(tag)))
+    else:
+        volume = {key: info[key] for key in ("tag", "boot_id_after", "store_after", "store_generation")}
+        volume.update(header_sha256=hashlib.sha256(store).hexdigest(), setup_done=True,
+                      first_home=dict(uid=501, file_id=1212))
+        (path / "volume-state.json").write_text(json.dumps(volume))
     pixels = b"\0\0\0\0\xff\xff\xff\0" * (graphics.STRIDE * graphics.HEIGHT // 8)
     frame = graphics.FRAME_HEADER.pack(b"SHEXR001", graphics.FRAME_BYTES - 16, 0, b"M2VCACH1", 1,
                                        b"/", 1, 17, 0o600, 0, 0, len(pixels) + 16, (tag + ".bgrx").encode(),
@@ -321,13 +463,24 @@ def write_capture(root, index):
                 b"[Event: mount-phase-1] Doing boot task\n[Event: mount-phase-2] Doing boot task\n"
                 b"[Event: init-with-data-volume] Doing boot task\n"
                 b"exit: pid 3 apfs_boot_util status 0\nexit: pid 4 apfs_boot_util status 0\n"
-                b"[Q8B] persistent login period=2000 ms\n"
                 b"owner Data: GPU addon 16 files, 0 written, 16 same, 0 failed (0); "
                 b"GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 200 q8b-renderd\n")
-    if index:
-        messages += DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + SUCCESS
+    if snapshot:
+        result = info["snapshot_result"]
+        source = result["source_tag"]
+        event = f"armed source={source}"
+        if index:
+            event = f"restored source={source} records={result['records']} bytes={result['payload_bytes']}"
+        messages = f"[Q8B] snapshot {event}\n".encode() + messages
+        messages += f"exit: pid 8 apfs_boot_util status 0x5{index + 1}00\n".encode()
+        messages += f"[Q8B] snapshot marker mode={index + 1} source={source}\n".encode()
+        messages += PRESET_LOGIN + (SUCCESS if index else SUMMARY)
     else:
-        messages += b"exec: pid 705 Setup Assistant\n" + ACCOUNT + b"0\n" + SUMMARY
+        messages += b"[Q8B] persistent login period=2000 ms\n"
+        if index:
+            messages += DIRECT_MESSAGES + ACCOUNT + b"0x1200\n" + SUCCESS
+        else:
+            messages += b"exec: pid 705 Setup Assistant\n" + ACCOUNT + b"0\n" + SUMMARY
     blocks = reader["LOG_BLOCKS"]
     window = bytearray(blocks * BLOCK)
     header_bytes = sum(reader[name].size for name in ("HEADER", "EXPORT", "EXPORT3", "DIAG4", "MSG5"))
@@ -340,7 +493,8 @@ def write_capture(root, index):
     struct.pack_into("<11I", window, reader["HEADER"].size, 0, graphics.EXPORT_BLOCKS, graphics.FRAME_BYTES,
                      12, graphics.EXPORT_BLOCKS, 0, 0, 1, 0, len(messages), 0)
     window[BLOCK:BLOCK + len(messages)] = messages
-    rows = DIRECT if index else SLOTS
+    rows = DIRECT if index or snapshot else SLOTS
+    storage = RAM_STORE if snapshot else STORE
     published = f"1/12/{zlib.adler32(pixels):08x}"
     for number in range(header["slots_written"]):
         ui = rows[number] if number < len(rows) else desktop_slot(58 + 2 * (number - len(rows)))
@@ -351,7 +505,7 @@ def write_capture(root, index):
         slot = (f"#slot {number} t={2 * number}s tag={tag}\n[initproc] pid=1 name=launchd\n"
                 "[mem] max=12256MiB actual=12256MiB sane=12000MiB\n"
                 "A files=16 wr=0 same=16 fail=0 err=0 mount=5/0 mount2=0/-1\n"
-                f"{ui.replace(RAM, STORE)}\n[q8b-gop] stage=10 reg=1 ws={ws} open=1/1 copy={copies} "
+                f"{ui.replace(RAM, storage)}\n[q8b-gop] stage=10 reg=1 ws={ws} open=1/1 copy={copies} "
                 f"surface=1 cpu=0/1 retire=1 fail=0 shot={shot}\n").encode()
         start = (2 + number) * BLOCK
         window[start:start + BLOCK] = slot.ljust(BLOCK, b"\0")
@@ -361,6 +515,36 @@ def write_capture(root, index):
 
 
 class SigninIntegrationTests(unittest.TestCase):
+    def test_snapshot_pair_with_independent_boot_and_power_evidence(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(signin, "CAPTURES", Path(scratch)):
+            root = Path(scratch)
+            for index in (0, 1):
+                write_capture(root, index, snapshot=True)
+            before = {p: p.stat().st_mtime_ns for p in root.glob("*/*")}
+            with redirect_stdout(StringIO()) as output:
+                code = signin.main(["--snapshot", *ARGS, *SNAPSHOT_OBSERVED])
+            self.assertEqual(code, 0, output.getvalue())
+            self.assertIn(f"{TAG} save，自动重启（auto_boot）", output.getvalue())
+            self.assertIn(f"{SECOND} restore，外部断电后上电（power_on）", output.getvalue())
+            self.assertIn("[M4 snapshot] PASS", output.getvalue())
+            self.assertNotIn("冷启动", output.getvalue())
+            self.assertEqual(before, {p: p.stat().st_mtime_ns for p in root.glob("*/*")})
+            # Change just the recovered file marker in SHLOG001, keeping both manifests intact.
+            with (root / SECOND / "logwin.bin").open("r+b") as stream:
+                stream.seek(BLOCK)
+                messages = stream.read(BLOCK)
+                marker = f"snapshot marker mode=2 source={TAG}".encode()
+                self.assertIn(marker, messages)
+                stream.seek(BLOCK)
+                stream.write(messages.replace(marker, f"snapshot marker mode=2 source={SECOND}".encode()))
+            with self.assertRaisesRegex(ValueError, "desktop"):
+                signin.verify(TAG, SECOND, snapshot=True)
+            with (root / SECOND / "store.bin").open("r+b") as stream:
+                stream.seek(BLOCK)
+                stream.write(b"\x03")
+            with self.assertRaisesRegex(ValueError, "位图"):
+                signin.check_volumes(TAG, SECOND, snapshot=True)
+
     def test_round_35_direct_login_with_empty_summary(self):
         tag = "m3b-efc4bda1"
         path = signin.CAPTURES / tag / "logwin.bin"
@@ -374,6 +558,14 @@ class SigninIntegrationTests(unittest.TestCase):
         slots = list(graphics._slots(blob, header, tag))
         signin.check_direct(slots, messages)
         signin.check_desktop_transition(slots, first=False, uptime=798, autoreset=840)
+        # Round 35 is evidence for one provisioned RAM login, predating the snapshot selector.
+        info = signin.timeline.read_manifest(path.with_name("trial.json"))
+        self.assertIsNone(signin.ram.snapshot_mode(info))
+        with self.assertRaises(ValueError):
+            signin.manifest(tag, snapshot=True)
+        self.assertIn(b"exec: pid 488 authorizationhos\n", messages)
+        signin.check_session(blob, header, messages, tag, True, identity=info["ram_seed_identity"],
+                             autoreset=840, snapshot=True)
 
     def test_round_37_38_home_persists_even_when_password_login_fails(self):
         tags = ("m3b-ada15515", "m3b-eb49e8af")

@@ -48,7 +48,7 @@ m4-display-verify m4-verify:
 qemu-m4: override M3B_PROFILE = m3b-resume
 qemu-m4: qemu-m3b qemu-case-m3b-bad-base
 
-.PHONY: m4-volume-state m4-signin-verify m4-replay
+.PHONY: m4-volume-state m4-signin-verify m4-snapshot-verify m4-replay
 m4-replay:
 	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-replay.py $(if $(filter json,$(M4_FORMAT)),--json,)
 
@@ -59,3 +59,8 @@ m4-signin-verify:
 	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-signin.py --first "$(M4_FIRST)" --second "$(M4_SECOND)" \
 		$(if $(M4_OBSERVED_SETUP),--observed-setup "$(M4_OBSERVED_SETUP)",) \
 		$(if $(M4_OBSERVED_LOGIN),--observed-login "$(M4_OBSERVED_LOGIN)",)
+
+m4-snapshot-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-signin.py --snapshot --first "$(M4_FIRST)" --second "$(M4_SECOND)" \
+		$(if $(M4_OBSERVED_FIRST),--observed-first "$(M4_OBSERVED_FIRST)",) \
+		$(if $(M4_OBSERVED_SECOND),--observed-second "$(M4_OBSERVED_SECOND)",)

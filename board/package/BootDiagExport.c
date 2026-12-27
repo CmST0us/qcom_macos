@@ -1077,6 +1077,7 @@ void boot_cache_loader_log_capture(unsigned now) {
 #include "Q8BActivationReport.h"
 #include "Q8BBootLogValidate.h"
 #include "Q8BLoginLog.h"
+#include "../runtime/q8b_snapshot_marker.h"
 extern uuid_string_t bootsessionuuid_string;
 
 // Only boot_process_probe owns the summary state, PID list and directory cursor.
@@ -1124,6 +1125,18 @@ void q8b_loginlog_capture(void) {
   static bool reported;
   static const char path[] BDE_DC = Q8B_LOGIN_LOG_PATH;
   static struct q8b_login_log summary;
+  static bool marker_reported;
+  unsigned mode = 0;
+  if (!marker_reported && PE_parse_boot_argn("q8s", &mode, sizeof mode) && (mode == 1 || mode == 2)) {
+    static const char marker_path[] BDE_DC = "/System/Volumes/Data/" Q8B_SNAPSHOT_MARKER_NAME;
+    struct q8b_snapshot_marker marker;
+    if (read_trial_summary(marker_path, &marker, sizeof marker) && q8b_snapshot_marker_valid(&marker)) {
+      char source[sizeof marker.tag + 1] = {0};
+      memcpy(source, marker.tag, sizeof marker.tag);
+      printf("[Q8B] snapshot marker mode=%u source=%s\n", mode, source);
+      marker_reported = true;
+    }
+  }
   if (reported || !bootsessionuuid_string[0] || !read_trial_summary(path, &summary, sizeof summary) ||
       !q8b_login_log_valid(&summary, bootsessionuuid_string)) return;
   reported = true;

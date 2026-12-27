@@ -16,7 +16,7 @@ import zlib
 
 from m3b_trial import TRIAL, pending_trial
 from m4_graphics import LARGE_TRIAL_ARGS
-from m4_ram import configured_seed
+from m4_ram import configured_seed, snapshot_mode
 from m4_signin import persistent_login
 from m4_standalone import validate_auth_kernel, validate_renderer, validate_sidecars
 
@@ -70,12 +70,13 @@ def compress(data, directory):
 
 
 def pack(stage, out, seconds, display=False, delta_base=None, session="persistent", uart=False, trace=False,
-         ram_seed=None, *, first_install=False):
+         ram_seed=None, *, first_install=False, snapshot=None):
     with pending_trial(out) as work:
-        build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install)
+        build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install, snapshot)
 
 
-def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install=False):
+def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install=False,
+                  snapshot=None):
     meta = json.loads((stage / "manifest.json").read_text())
     if meta["profile"] not in ("m3b-init", "m3b-resume") or "PackedRAMDisk" not in meta["adt_memory_map"]:
         raise SystemExit("Stage an M3b profile with a packed Data seed")
@@ -119,6 +120,8 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     request = secrets.randbits(32)
     tag = f"m3b-{request:08x}"
     base = staged["BOOT_ARGS.TXT"].decode("ascii").strip()
+    if any(word.partition("=")[0] == "q8s" for word in base.split()):
+        raise SystemExit("Restage without a snapshot selector")
     if any(word.partition("=")[0] == "lab" for word in base.split()):
         raise SystemExit("Restage without a preset lab volume")
     if first_install:
@@ -234,6 +237,14 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     # FUA applies to direct UFS writes only. RAM trials need the command-line space.
     if session != "setup":
         base += " data-fua=1"
+    if snapshot:
+        if (snapshot not in ("save", "restore") or session != "setup" or trace != "auth" or
+                first_install or meta.get("boot_mode") != "oneshot" or
+                b"[Q8B] snapshot restored source=" not in kernel):
+            raise SystemExit("M4_SNAPSHOT requires the one-shot RAM auth trial and snapshot kernel")
+        # NativeGOPPresenter defaults to the CPU path (fb-gpu=0). Reuse
+        # those bytes for the selector within the loader's 990-byte limit.
+        base = base.replace(" fb-gpu=0 ", " q8s=1 " if snapshot == "save" else " q8s=2 ")
     args = (f"{base} exec-log=1 storage-probe=1 log-sys=1 "
             f"launchdsuffix=release build-tag={tag} autoreset={seconds}").encode("ascii")
     if kernel_trace == "login":
@@ -327,6 +338,9 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         configured_seed(info)
     if signin:
         persistent_login(info)
+    if snapshot:
+        info["snapshot"] = snapshot
+        snapshot_mode(info)
     (work / "BOOT_XNU.FLAG").write_bytes(blob)
     (work / "trial.json").write_text(json.dumps(info, indent=2) + "\n")
     print(f"[m3b] {tag} {len(data)} -> {len(blob)} bytes, CRC32 {crc:08x}, Data {identity}")
@@ -341,10 +355,11 @@ if __name__ == "__main__":
     parser.add_argument("--delta-base", type=Path, help="Read-only copy of the on-board ESP kernel for QFD3")
     parser.add_argument("--session", choices=("persistent", "setup", "signin"), default="persistent")
     parser.add_argument("--ram-seed", type=Path, help="Separate 10 GiB Data image for a one-shot RAM trial")
+    parser.add_argument("--snapshot", choices=("save", "restore"))
     parser.add_argument("--first-install", action="store_true", help="Expect an empty alternate Data image")
     parser.add_argument("--uart", action="store_true", help="Use the debug UART for live GOP previews and HID")
     parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation", "login", "auth"),
                         help="Trace setup, registration, activation or first-user login with optional public logs")
     options = parser.parse_args()
     pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
-         options.uart, options.trace, options.ram_seed, first_install=options.first_install)
+         options.uart, options.trace, options.ram_seed, first_install=options.first_install, snapshot=options.snapshot)
