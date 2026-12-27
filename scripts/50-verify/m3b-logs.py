@@ -420,7 +420,18 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
     if graphics_level:
         from m4_graphics import graphics
         try:
-            graphics(directory, blob, h, trial, graphics_level == "desktop")
+            graphics(directory, blob, h, trial, graphics_level in ("desktop", "usb"))
+            if graphics_level == "usb":
+                from m4_graphics import _slots, check_usb_input
+                from m4_timeline import _decode
+                if not configured or "q8b-usb=1" not in trial["boot_args"].split() or trial.get("ram_first_install"):
+                    raise ValueError("实体键鼠登录需要预置管理员 RAM 卷和 q8b-usb=1")
+                header, log = _decode(tag, blob)
+                slots = list(_slots(blob, header, tag))
+                check_usb_input(slots)
+                signin_checks = runpy.run_path(str(Path(__file__).with_name("m4-signin.py")))
+                signin_checks["check_account"](log, 17)
+                signin_checks["check_direct"](slots, log)
         except ValueError as exc:
             errors.append(f"M4 {graphics_level} 验收失败 {exc}")
 
@@ -441,7 +452,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, nargs="?")
     parser.add_argument("--tag")
-    parser.add_argument("--graphics", choices=("display", "desktop"))
+    parser.add_argument("--graphics", choices=("display", "desktop", "usb"))
     parser.add_argument("--resume", action="store_true", help="验证恢复 (st=2)，默认验证首次初始化 (st=3)")
     args = parser.parse_args()
     if not args.tag:

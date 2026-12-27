@@ -10,6 +10,7 @@
 | M3b 持久化 Data 与 PID 1 | 真机通过 | 8 核续启，原版 `/sbin/launchd` 完成握手，挂载任务正常退出，末轮连续 60 次观测到 PID 1 为 launchd。 |
 | M4 图形合成与显示 | 真机通过 | 1920×1080 GOP 回读、串口键鼠、设置助理地区选择、迁移、语言与辅助功能交互均有真机记录。 |
 | M4 桌面会话 | 独立 RAM 卷真机通过 | 第 35 轮原生密码登录后，Finder 与 Dock 连续运行 666 秒。实测打开窗口、切换目录、后退、关闭和重开，GOP 全屏抓帧通过。 |
+| M4 USB-A 主机与实体键鼠 | 独立 RAM 卷真机通过 | 第 80 轮实体键鼠直接登录桌面，第 81 轮主控卸载与自动回收通过。 |
 | 工程化重构（Buildroot/Docker + 独立 EDL 包） | 本地 + Docker 通过 | `envsetup.sh`、`Makefile` + `mk/*.mk`、`docker/Dockerfile`、`AUTO_BOOT.FLAG` 独立 512 MiB `esp.img`、LUN 0 `rawprogram0.xml`/`patch0.xml` 与 10 份 TLA+ 规约 |
 
 ## USB Fastboot 真机验收（2026-12-26）
@@ -524,13 +525,30 @@ make m4-snapshot-verify M4_FIRST=m3b-5aaca4db M4_SECOND=m3b-9eaf741c \
 make m4-replay M4_TAGS=m3b-5aaca4db,m3b-9eaf741c M4_FORMAT=json
 ```
 
+## M4 原生 USB 主机和实体键鼠（2026-12-27 至 28 日）
+
+同一台 16 GiB Q8B，`26C5035r`，原生 `AppleUSBXHCI` 和 `IOUSBHostFamily`。Linux 上第 3 个 USB2 根端口接板载 `1a86:8091` Hub，下游第 2 口接 `0e8d:7925`。第 4 个根端口接 `1915:1025` 无线接收器，接口 2 和 3 分别为 Boot 键盘、鼠标。实现参考 [UniXNU 的 USB 移植说明](https://unixnu.com/porting/usb)、[QcomDwc3](https://github.com/UniXNU/QcomDwc3/tree/61dec8a73bf578217fca406339cb4948a5466fa8)、[gts8wifi 的单 SPI 主控](https://github.com/Jakjjeong/UniXNU-gts8wifi/blob/main/package/Gts8UsbHost.cpp)和 [SC8280XP 时钟驱动](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/gcc-sc8280xp.c)。构建锁定的 sheng ABI 包含 427 个虚表槽，实际绑定 176 个符号。
+
+| 轮次 | 标签 | 实测 |
+| --- | --- | --- |
+| 77 | `m3b-c581e114` | 继承固件电源、时钟和 PHY，`GDSC=f822f000`、`GSNPSID=33313130`、`HCSPARAMS1=06000340`。主控复位和原生驱动加载成功。固件 SID `0x800` 经 SMR 8 指向 CB6，SCTLR 为 `e0`。独占 CB100 初版逐位读回失败，回滚返回 -10。 |
+| 78 | `m3b-0b98d2b1` | 调整只读位比较后仅提交 2 个观测槽，消息长度 54,935 字节，最后 USB 状态为 1。进入 `05c6:900e` 并经 C2 恢复。窗口未写部分保留上一次的 DMA 失败行。 |
+| 79 | `m3b-182f02be` | 由 SPI 133（GIC INTID 165）驱动主事件源，在工作循环检查次级环的 IMAN，交给三个原生中断源。15 个串口进度点齐全。主控枚举 3 台设备、1 个 Hub，原生 HID 驱动打开两个接口。记录 85 个指针事件，键盘和串口报告为 0。显示回放通过，系统关机期间进入 `900e` 后经 C2 恢复。 |
+| 80 | `m3b-f44846f6` | 390 秒预置账户 RAM 试验。物理键鼠在登录页产生事件，直接登录验证通过。第 151.304457 秒已观察到桌面四进程，GOP 第 1378 帧显示桌面。键盘 18、指针 10,315、串口注入 0、丢弃 0、DMA 故障 0。关机时先移除 USB 主控，确认 Halted 后在尝试恢复 DMA 路由期间再次进入 `900e`。C2 冷启动补采集，桌面回放通过。 |
+| 81 | `m3b-25f033a1` | 330 秒同一种子。移除主控后将独立上下文和页表保留至 PSCI 复位。内核记录 `halted=1`、`exit=11` 和 WindowServer 正常退出，421.973 秒完成自动回收及桌面验收。串口辅助登录共 36 份报告，实体键鼠专项验收正确拒绝。 |
+| 82 | `m3b-c4949e35` | 360 秒独立包同内核，串口辅助登录 12 份报告。3 台 USB 设备、2 个 HID 接口持续在线，200 次主中断，DMA 故障和中断风暴计数均为零。主控停止与自动恢复完成，453.095 秒通过整轮桌面回归。 |
+
+数据来自每次引导的有效日志和已提交快照。USB 设备计数按 IOService 子树实时扫描，两个接口同属一个接收器。事件读取 HID 队列的计数器，热插拔或用户客户端退出后可能归零。第 80 轮的原生登录使用临时管理员，复现和验收见[操作手册](./m4.md#usb-a-主机和实体键鼠)。
+
+第 77–82 轮均核对 GPT、BootOrder 与 SHNGDATA 全区摘要，原始数据摘要一致。第 82 轮内核 SHA-256 为 `12933a6c261e761d42d246a1bd3d92c2db14ff35d4a1f4c809785cc375cee555`。独立 `m4-init` 包使用同一内核及原始初装种子。Docker 制作 512 MiB ESP，QEMU 验证 `AUTO_BOOT.FLAG` 及 DarwinBoot 交权，10 项 SHA-256 和两种刷写脚本的预演通过。独立包的实机安装需要专用目标。
+
 ## 后续适配顺序
 
 | 阶段 | 工作内容 | 真机验收 |
 | --- | --- | --- |
 | M4 跨冷启动持久化桌面（已完成快照路线） | 独立 RAM Data 3-extent LZ4 快照保存/回读校验/恢复与预置管理员手动密码登录已闭环（第 75–76 轮）。 | 已达成：`make m4-snapshot-verify` `[M4 snapshot] PASS`，两轮手动密码登录、Finder Applications 窗口自动恢复与有序关机全绿。 |
 | M4 空白卷原生首次设密（平台安全兼容性） | 对照实际启动 System 与 Data 的原生卷组容器关系及无 SEP 场景下 APFS 卷解锁记录（`ENXIO` / `EILSEQ`）兼容路径。 | 从空白未初始化卷经设置助理新建用户并首次设密后，在原 UFS 卷冷启动完成原生密码登录。 |
-| M4 日常外设与整包 | 板载原生外接显示、实体 USB 键鼠与独立 EDL/Fastboot 安装目标复测。固件 framebuffer、原生显示与物理 USB 在各自链路上取证。 | 外接显示器看到相同画面，实体键鼠可直接登录与操作；独立 EDL/Fastboot 包在专用目标上复测通过。 |
+| M4 日常外设与整包 | 板载原生外接显示、USB 端口热插拔与独立 EDL/Fastboot 安装目标复测。 | 外接显示器看到相同画面，键鼠重新插入后可操作，独立 EDL/Fastboot 包在专用目标上复测通过。 |
 | M5 原生驱动 | 先完成 SC8280XP 的时钟、电源、DMA 和中断交接，再依次接入 MDSS、Adreno 690、联网和音频设备。 | 显示模式与热插拔、GPU 输出和 CPU 基准逐帧核对、网卡真实双向通信、音频回放与休眠恢复分别实测。 |
 
 串口与 UFS 诊断通道保留到原生驱动能独立排障。硬件加速用同一组 Core Animation 场景同软件输出比对。TLA+ 用于设计期复核所有权、错误恢复和发布顺序。

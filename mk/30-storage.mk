@@ -51,6 +51,17 @@ ifneq ($(filter _m3b-pack _m4-gop-pack _m4-pack,$(MAKECMDGOALS)),)
 ifeq ($(strip $(M3B_TRIAL_DIR)),)
 $(error Use m3b-pack, m4-gop-pack or m4-pack to allocate a private trial directory)
 endif
+ifeq ($(M4_USB),1)
+ifneq ($(MAKECMDGOALS) $(M4_SESSION) $(M4_UART),_m4-pack setup 1)
+$(error M4_USB=1 requires m4-pack M4_SESSION=setup M4_UART=1)
+endif
+ifneq ($(filter-out display desktop,$(M4_GOAL)),)
+$(error M4_USB=1 requires M4_GOAL=display or desktop)
+endif
+ifneq ($(strip $(M4_SNAPSHOT)),)
+$(error M4_USB=1 conflicts with M4_SNAPSHOT)
+endif
+endif
 endif
 M3B_BUNDLE = "$(M3B_PYTHON)" ./scripts/lib/m3b_bundle.py --out "$(M3B_TRIAL_DIR)" --seconds "$(M3B_SECONDS)"
 _m4-gop-pack: override M3B_PROFILE = m3b-resume
@@ -65,6 +76,7 @@ _m4-pack:
 		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))
 	@$(call RUN_IN_ENV,$(M3B_BUNDLE) build/m3b/m3b-resume \
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \
+		$(if $(filter 1,$(M4_USB)),--usb,) \
 		$(if $(M4_RAM_SEED),--ram-seed "$(M4_RAM_SEED)",) \
 		$(if $(M4_SNAPSHOT),--snapshot "$(M4_SNAPSHOT)",) \
 		$(if $(filter 1,$(M4_RAM_FIRST_INSTALL)),--first-install,) \
@@ -85,4 +97,7 @@ make-data-seed:
 	@bash "$(Q8B_TOP)/scripts/30-storage/make-data-seed.sh" --dry-run
 
 stage:
-	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(Q8B_BOOT_PROFILE)" --boot-mode "$(Q8B_BOOT_MODE)" $(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))
+	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(Q8B_BOOT_PROFILE)" \
+		--boot-mode "$(Q8B_BOOT_MODE)" --out-dir "build/stage/$(Q8B_STAGE_NAME)" \
+		$(if $(filter 1,$(M4_USB)),--usb-host,) \
+		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))

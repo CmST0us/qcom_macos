@@ -47,6 +47,7 @@ def main() -> int:
     ap.add_argument("--stage-dir", type=Path, required=True)
     ap.add_argument("--firmware-dir", type=Path, required=True)
     ap.add_argument("--usb-dir", type=Path)
+    ap.add_argument("--usb-host", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -83,6 +84,8 @@ def main() -> int:
     if "kernel.macho.gpuaddon" in staged:
         m4_standalone.validate_sidecars(staged["kernel.macho.gpuaddon"], staged["kernel.macho.trustcache"])
     m4 = cfg["Q8B_BOOT_PROFILE"] == "m4-init"
+    if args.usb_host and not m4:
+        raise SystemExit("USB host requires a standalone M4 image")
     if m4 and (not persistent or boot_mode != "auto" or cfg["Q8B_FLASH_LAYOUT"] != "standalone"):
         raise SystemExit("M4 requires standalone auto boot with persistent Data")
     if persistent:
@@ -102,7 +105,9 @@ def main() -> int:
             if (manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != boot_args
                     or set(manifest["adt_memory_map"]) != {"PackedRAMDisk", "TrustCache", "RootPolicies", "GpuAddon"}):
                 raise SystemExit("Inconsistent standalone M4 manifest")
-            m4_standalone.validate_boot_args(boot_args)
+            m4_standalone.validate_boot_args(boot_args, usb_host=args.usb_host)
+            if args.usb_host:
+                m4_standalone.validate_kernel(staged["kernel.macho"], usb_host=True)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp_img = args.out.with_suffix(".img.tmp")

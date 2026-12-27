@@ -21,6 +21,7 @@ extern void q8b_ethernet_init();
 extern void q8b_metal_init();
 extern void q8b_input_init();
 extern void q8b_console_init();
+extern void q8b_usb_init();
 extern volatile uint32_t native_legacy_formats[10];
 
 static IOService *panel;
@@ -126,6 +127,7 @@ void native_legacy_display_late_probe() {
     q8b_ethernet_init();
     q8b_input_init();
     q8b_console_init();
+    q8b_usb_init();
     if (!panel || stage != 3) return;
     if (surfaceReady()) {
         step(4);

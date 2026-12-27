@@ -29,7 +29,14 @@ WINDOWS = {"display": 150, "setup": 300, "account": 720, "desktop": 300, "signin
 GUIDES = ("off", "chooser", "form")
 
 
-def parameters(goal, seconds, seed):
+def parameters(goal, seconds, seed, *, snapshot="", usb="0"):
+    if usb not in ("0", "1"):
+        raise ValueError("M4_USB 需要为 0 或 1")
+    if usb == "1" and (goal not in ("display", "desktop") or snapshot):
+        raise ValueError("M4_USB=1 仅用于关闭快照的 display 或 desktop RAM 试验")
+    if snapshot and (snapshot not in ("save", "restore") or goal not in ("desktop", "display")
+                     or (goal == "display" and seed)):
+        raise ValueError("M4_SNAPSHOT=save 或 restore 仅用于独立 desktop 或原始种子的 display")
     if goal == "desktop" and not seed:
         raise ValueError("桌面短测需要已配置管理员的 M4_RAM_SEED")
     if seed and goal not in ("display", "account", "desktop", "full"):
@@ -42,7 +49,8 @@ def parameters(goal, seconds, seed):
     maximum = 840 if trace == "activation" else 1440
     if not 100 <= seconds <= maximum:
         raise ValueError(f"{goal} 试验观察窗口为 100–{maximum} 秒")
-    return {"M4_SESSION": "signin" if goal == "signin" else "setup",
+    return {"M4_GOAL": goal, "M4_SESSION": "signin" if goal == "signin" else "setup",
+            "M4_USB": int(usb), "M4_SNAPSHOT": snapshot,
             "M4_TRACE": trace, "M4_UART": 1, "M4_MEMORY_MIB": 12256, "M3B_SECONDS": seconds,
             "M4_RAM_SEED": seed, "M4_RAM_FIRST_INSTALL": int(bool(seed) and goal != "desktop")}
 
@@ -125,10 +133,14 @@ def prepare(config, jobs, timing, preflight):
         make("_m4-pack", "M3B_TRIAL_DIR=" + str(work.relative_to(ROOT)),
              *(f"{key}={value}" for key, value in config.items()))
         trial = json.loads((work / "trial.json").read_bytes())
+        words = trial["boot_args"].split()
         if (not re.fullmatch(r"m3b-[0-9a-f]{8}", trial["tag"])
                 or trial.get("profile") != "m3b-resume" or trial.get("delta_format") != "QFD3"
-                or ("autoreset=" + str(config["M3B_SECONDS"])) not in trial["boot_args"].split()):
+                or ("autoreset=" + str(config["M3B_SECONDS"])) not in words):
             raise ValueError("试验清单与本轮参数不一致")
+        usb = [word for word in words if word.partition("=")[0] == "q8b-usb"]
+        if usb != (["q8b-usb=1"] if config.get("M4_USB") else []):
+            raise ValueError("试验清单与 M4_USB 选择不一致")
         if (CAPTURES / trial["tag"]).exists():
             raise ValueError("本次试验标签已被使用，请重新打包")
         if snapshot_mode(trial) != (config.get("M4_SNAPSHOT") or None):
@@ -250,12 +262,8 @@ def main():
     default_seconds = 360 if args.goal == "setup" and args.guide == "form" else WINDOWS[args.goal]
     seconds = default_seconds if args.seconds is None else args.seconds
     try:
-        config = parameters(args.goal, seconds, os.getenv("M4_RAM_SEED", ""))
-        snapshot = os.getenv("M4_SNAPSHOT", "")
-        if snapshot and (snapshot not in ("save", "restore") or args.goal not in ("desktop", "display")
-                         or (args.goal == "display" and config["M4_RAM_SEED"])):
-            raise ValueError("M4_SNAPSHOT=save 或 restore 仅用于独立 desktop 或原始种子的 display")
-        config["M4_SNAPSHOT"] = snapshot
+        config = parameters(args.goal, seconds, os.getenv("M4_RAM_SEED", ""),
+                            snapshot=os.getenv("M4_SNAPSHOT", ""), usb=os.getenv("M4_USB", "0"))
         if not args.preflight:
             check_bench(DEVICE["ADB"][-1], os.getenv("Q8B_POWER_PORT", "3"))
         with redirect_stdout(BenchOutput(sys.stdout)):

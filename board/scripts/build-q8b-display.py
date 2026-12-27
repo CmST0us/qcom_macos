@@ -13,6 +13,7 @@ from q8b_kernel_abi import (
 )
 from kernel_target import ARCH, check_object
 from q8b_hid import build_input
+from q8b_usb import build_usb
 
 BUILD = "26C5035r"
 require(ARCH == "arm64e" and os.environ["UNIXNU_IPSW_BUILD"] == BUILD
@@ -194,6 +195,9 @@ objects.append(metal_late)
 hid_objects, hid_abi = build_input(OUT, BUILD, abi["kernelcache_sha256"], slide)
 objects.extend(hid_objects)
 sources.append(KITS / "Q8BInput.cpp")
+usb_objects, usb_abi = build_usb(OUT, BUILD, abi["kernelcache_sha256"], slide)
+objects.extend(usb_objects)
+sources.append(KITS / "Q8BUsb.cpp")
 for obj in objects:
     member = obj.read_bytes()
     check_object(member, obj.name)
@@ -214,12 +218,14 @@ inputs += [ROOT / "kits/q8b" / source.name for source in sources]
 inputs.append(ROOT / "kits/q8b/Q8BUart.h")
 inputs.append(ROOT / "kits/q8b/Q8BEthernet.h")
 inputs += sorted((ROOT / "kits/q8b").glob("Q8BRender*.h"))
+inputs += sorted((ROOT / "kits/q8b").glob("Q8BUsb*.h"))
 report = {
     "archive_sha256": digest(archive),
     "source_sha256": {str(path.relative_to(ROOT)): digest(path) for path in inputs},
     "kernelcache_sha256": abi["kernelcache_sha256"],
     "abi_sha256": digest(ABI_PATH),
     "hid_abi_sha256": digest(hid_abi),
+    "usb_abi_sha256": digest(usb_abi),
 }
 (OUT / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
 print(f"PASS: Q8B GOP CPU display ({len(slots)} slots, {len(bindings)} bindings)")

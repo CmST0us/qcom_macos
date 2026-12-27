@@ -12,7 +12,7 @@ $(M3B_QEMU_CASES) qemu-case-m3b-bad-base:
 m3b-verify:
 	@"$(Q8B_PYTHON)" ./scripts/50-verify/m3b-logs.py $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
 
-USB_TEST_FILE ?= build/stage/$(Q8B_BOOT_PROFILE)/kernel.macho
+USB_TEST_FILE ?= build/stage/$(Q8B_STAGE_NAME)/kernel.macho
 usb-smoke:
 	@python3 ./scripts/50-verify/usb-smoke.py "$(USB_TEST_FILE)"
 
@@ -43,6 +43,10 @@ verify-repo:
 .PHONY: m4-display-verify m4-verify
 m4-display-verify m4-verify:
 	@"$(Q8B_PYTHON)" ./scripts/50-verify/m3b-logs.py --graphics $(if $(filter m4-verify,$@),desktop,display) $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
+
+.PHONY: m4-usb-verify
+m4-usb-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m3b-logs.py --graphics usb $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
 
 .PHONY: qemu-m4
 qemu-m4: override M3B_PROFILE = m3b-resume

@@ -540,9 +540,11 @@ extern int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int reboot_kernel(int howto, char *message);
+extern void q8b_usb_shutdown(void);
 // The orderly reboot of autoreset-clean (below): RB_AUTOBOOT, not RB_QUICK, so every process gets SIGTERM before the restart.
 static void clean_reboot(void *arg, wait_result_t result) {
   (void)arg; (void)result;
+  q8b_usb_shutdown();
   reboot_kernel(0 /* RB_AUTOBOOT */, (char *)"autoreset");
 }
 extern int boot_reset_watchdog(uint32_t, char *, unsigned) __attribute__((weak_import));
@@ -970,6 +972,7 @@ extern uint32_t sheng_prof_cpu[8] __attribute__((weak_import));
 extern void proc_name(int pid, char *buf, int size);
 extern unsigned q8b_display_status(char *, unsigned);
 extern unsigned q8b_input_status(char *, unsigned);
+extern unsigned q8b_usb_status(char *, unsigned);
 extern void q8b_input_tick(unsigned, int);
 extern unsigned q8b_uart_status(char *, unsigned);
 extern void q8b_display_export(unsigned, const char *);
@@ -1108,6 +1111,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     char row[512] = {0};
     if (q8b_display_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (q8b_usb_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_uart_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     q8b_ui_status(row, sizeof row);
     at = put(out, at, cap, row, sizeof row);

@@ -46,6 +46,8 @@ Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` �
 
 `M4_TRACE=login` 可同时观察设置助理、账户服务、登录窗口和 WindowServer。`M4_TRACE=auth` 额外收集普通登录过程的数字事件摘要。原版激活服务仍有 OIC 校验失败记录。用 `make m4-display-verify` 验收显示，用 `make m4-verify` 核对 Finder 和 Dock 的持续运行情况。详见 [M4 构建、取证和诊断](./docs/m4.md)与[逐轮实测结果](./docs/milestones.md)。
 
+在一次性 RAM 试验或 `m4-init` 独立包中加 `M4_USB=1` 启用 USB-A 主机。第 80 轮用实体无线键鼠登录预置管理员桌面，原生 HID 队列收到键盘与指针事件，串口键鼠报告为零。命令和验收方法见 [USB-A 主机和实体键鼠](./docs/m4.md#usb-a-主机和实体键鼠)。
+
 ## Q8B USB Fastboot
 
 `Q8BStart.efi` 从 ESP 加载 Linux EFI stub、板级 DTB 和包含静态 PID 1 的 initramfs。Linux DWC3 驱动接管 USB1，FunctionFS 通过 Bulk 端点收发 Fastboot。USB 和 UEFI TCP4 共享 [Fastboot 解析器](./firmware/fastboot/fb_proto.c)。USB 服务只挂载 ESP，Ubuntu 与 macOS 根分区都可以离线。

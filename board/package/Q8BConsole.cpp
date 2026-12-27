@@ -13,6 +13,7 @@
 
 extern "C" unsigned q8b_ui_status(char *, unsigned);
 extern "C" void q8b_live_memory(char *, unsigned);
+extern "C" void q8b_usb_live(char *, unsigned);
 extern "C" unsigned q8b_display_preview(uint16_t *, unsigned);
 extern "C" unsigned q8b_display_generation();
 extern "C" int q8b_input_report(bool, const uint8_t *);
@@ -27,6 +28,7 @@ struct Command {
 static_assert(sizeof(Command) == 28, "Q8B console request size");
 char tag[16];
 uint32_t sequence;
+unsigned usbPoint, usbSent;
 
 bool sendBytes(const uint8_t *bytes, unsigned count) {
     unsigned stalled = 0;
@@ -45,7 +47,7 @@ bool sendBytes(const uint8_t *bytes, unsigned count) {
 }
 
 bool line(const char *message) {
-    char text[768];
+    char text[1024];
     int n = snprintf(text, sizeof text, "Q8B %s %s\r\n", tag, message);
     return n > 0 && (unsigned)n < sizeof text && sendBytes((const uint8_t *)text, (unsigned)n);
 }
@@ -263,16 +265,23 @@ void console(void *, wait_result_t) {
         uint64_t heartbeat = 0;
         while (failures < 3) {
             uint64_t now = mach_absolute_time();
+            const unsigned point = __atomic_load_n(&usbPoint, __ATOMIC_ACQUIRE);
+            if (point && point != __atomic_load_n(&usbSent, __ATOMIC_RELAXED)) {
+                char checkpoint[48];
+                snprintf(checkpoint, sizeof checkpoint, "USB point=%u", point);
+                if (line(checkpoint)) __atomic_store_n(&usbSent, point, __ATOMIC_RELEASE);
+            }
             if (networkUntil && now >= networkUntil) networkDown();
             if (now >= heartbeat) {
-                char ui[384], memory[352], message[736], net[88] = {};
+                char ui[384], memory[352], message[960], net[88] = {}, usb[96] = {};
                 q8b_ui_status(ui, sizeof ui);
                 q8b_live_memory(memory, sizeof memory);
+                q8b_usb_live(usb, sizeof usb);
                 if (networkAllowed)
                     snprintf(net, sizeof net, " net=%u ntx=%u nrx=%u nerr=%u",
                              networkUntil != 0, txPackets, rxPackets, netErrors);
-                snprintf(message, sizeof message, "LIVE %u %s frame=%u %s%s",
-                         sequence, ui, q8b_display_generation(), memory, net);
+                snprintf(message, sizeof message, "LIVE %u %s%s frame=%u %s%s",
+                         sequence, ui, usb, q8b_display_generation(), memory, net);
                 failures = line(message) ? 0 : failures + 1;
                 clock_interval_to_deadline(3, NSEC_PER_SEC, &heartbeat);
             }
@@ -285,6 +294,17 @@ void console(void *, wait_result_t) {
     }
     thread_terminate(current_thread());
 }
+}
+
+// Keep UART writes on the console thread. A missing console cannot stall the
+// USB worker. Each point is emitted once, before the next hardware transition.
+extern "C" void q8b_usb_point(unsigned point) {
+    if (!tag[0]) return;
+    __atomic_store_n(&usbPoint, point, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 50; ++i) {
+        if (__atomic_load_n(&usbSent, __ATOMIC_ACQUIRE) == point) break;
+        IOSleep(2);
+    }
 }
 
 extern "C" void q8b_console_init() {

@@ -55,7 +55,7 @@ GRAPHICS_ARGS = (
 )
 
 
-def validate_boot_args(args: str):
+def validate_boot_args(args: str, *, usb_host=None):
     # Q8BStart reads at most 990 ASCII bytes from BOOT_ARGS.TXT.
     if not args.isascii() or not args.isprintable() or len(args) > 990:
         raise SystemExit("M4 boot arguments would be truncated or changed by Q8BStart")
@@ -65,6 +65,10 @@ def validate_boot_args(args: str):
                  "exc-name", "q8b-ram", "q8b-rtc", "q8b-login-trace", "lab"}
     if len(keys) != len(words) or keys & forbidden:
         raise SystemExit("Duplicate, trial or unsafe M4 boot arguments")
+    if "q8b-usb" in keys and "q8b-usb=1" not in words:
+        raise SystemExit("Invalid M4 USB host selector")
+    if usb_host is not None and ("q8b-usb=1" in words) != usb_host:
+        raise SystemExit("Restage the M4 image with the requested USB host setting")
     required = (
         "vc-text=0 window-auto=0 native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 "
         "smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks=1 aks-sls=3 data-init-empty=1 "
@@ -75,7 +79,9 @@ def validate_boot_args(args: str):
         raise SystemExit(f"Missing M4 boot arguments: {sorted(missing)}")
 
 
-def validate_kernel(kernel: bytes):
+def validate_kernel(kernel: bytes, *, usb_host=False):
+    if usb_host and (b"Q8BUsbXhci" not in kernel or b"[q8b-usb]" not in kernel):
+        raise SystemExit("Rebuild m3b-kernel with Q8B USB host support")
     for marker in (b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BSoftwareMetal", b"Q8BEthernet",
                    b"q8b-hid", b"aks-keybag"):
         if marker not in kernel:

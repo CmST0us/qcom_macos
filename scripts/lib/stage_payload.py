@@ -72,6 +72,7 @@ def main() -> int:
     ap.add_argument("--trust-cache", type=Path, default=None, help="Pre-built trustcache bundle; omit to bundle IPSW trust caches")
     ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional scratch-data.img / data.dbr")
     ap.add_argument("--mount-runtime", type=Path, help="Q8B APFS helper and its matching trust bundle")
+    ap.add_argument("--usb-host", action="store_true", help="Enable USB-A on the standalone M4 desktop")
     diagnostic = ap.add_mutually_exclusive_group()
     diagnostic.add_argument("--trial-bootlog", action="store_true", help="Stage the one-shot RAM log collector")
     diagnostic.add_argument("--trial-account", action="store_true", help="Stage the one-shot RAM account observer")
@@ -94,6 +95,8 @@ def main() -> int:
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
 
     m4 = args.profile == "m4-init"
+    if args.usb_host and not m4:
+        raise SystemExit("M4_USB=1 requires the m4-init profile for a resident image")
     if (args.trial_bootlog or args.trial_account or args.trial_auth) and (
             args.profile != "m3b-resume" or args.boot_mode != "oneshot"):
         raise SystemExit("Diagnostic jobs require a one-shot M3b resume trial")
@@ -120,11 +123,13 @@ def main() -> int:
             raise SystemExit("M3b must preserve existing overlays")
         args.boot_args += " log-reserve=1024 apfs-boot-shim=1"
         if m4:
-            m4_standalone.validate_kernel(kernel)
+            m4_standalone.validate_kernel(kernel, usb_host=args.usb_host)
             # Leave the GOP exclusively to the compositor after serial handoff.
             args.boot_args = args.boot_args.replace("vc-text=1", "vc-text=0")
             args.boot_args += " " + m4_standalone.GRAPHICS_ARGS
-            m4_standalone.validate_boot_args(args.boot_args)
+            if args.usb_host:
+                args.boot_args += " q8b-usb=1"
+            m4_standalone.validate_boot_args(args.boot_args, usb_host=args.usb_host)
     elif args.mount_runtime:
         raise SystemExit("The APFS runtime requires a persistent Data profile")
 

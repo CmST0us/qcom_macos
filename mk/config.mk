@@ -5,11 +5,23 @@ endif
 
 include $(Q8B_CONFIG_FILE)
 
+M4_USB ?= 0
+ifneq ($(M4_USB),0)
+ifneq ($(M4_USB),1)
+$(error M4_USB must be 0 or 1)
+endif
+endif
+Q8B_STAGE_NAME := $(Q8B_BOOT_PROFILE)
+ifeq ($(Q8B_BOOT_PROFILE)-$(M4_USB),m4-init-1)
+Q8B_STAGE_NAME := m4-init-host
+Q8B_TARGET_NAME := $(Q8B_TARGET_NAME)-host
+endif
+
 ifeq ($(Q8B_USB_FASTBOOT),1)
 Q8B_TARGET_NAME := $(Q8B_TARGET_NAME)-usb
 endif
 
-Q8B_STAGE_DIR := $(Q8B_TOP)/build/stage/$(Q8B_BOOT_PROFILE)
+Q8B_STAGE_DIR := $(Q8B_TOP)/build/stage/$(Q8B_STAGE_NAME)
 Q8B_IMAGE_DIR := $(Q8B_TOP)/build/images/$(Q8B_TARGET_NAME)
 Q8B_ESP_IMAGE := $(Q8B_IMAGE_DIR)/esp.img
 Q8B_RELEASE_DIR := $(Q8B_OUT_DIR)/release/$(Q8B_TARGET_NAME)

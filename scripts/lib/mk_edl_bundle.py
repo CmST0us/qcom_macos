@@ -289,6 +289,7 @@ def main() -> int:
     ap.add_argument("--userdata-image", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--usb-fastboot", action="store_true")
+    ap.add_argument("--usb-host", action="store_true")
     ap.add_argument("--copy-userdata", action="store_true", help="Copy userdata-root.img instead of creating a portable relative symlink")
     args = ap.parse_args()
 
@@ -325,6 +326,8 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
     m4 = cfg["Q8B_BOOT_PROFILE"] == "m4-init"
+    if args.usb_host and not m4:
+        raise SystemExit("USB host requires a standalone M4 image")
     if m4 and (not persistent or cfg["Q8B_BOOT_MODE"] != "auto" or sector != 4096):
         raise SystemExit("M4 requires auto boot, persistent Data and 4096-byte UFS sectors")
     if args.usb_fastboot or persistent:
@@ -338,7 +341,7 @@ def main() -> int:
             if (meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
                     or meta.get("fat_bps") != 512 or not meta.get("has_data_ramdisk")):
                 raise SystemExit("M4 requires a standalone 512-byte FAT ESP with Data")
-            m4_standalone.validate_boot_args(meta["m4"]["boot_args"])
+            m4_standalone.validate_boot_args(meta["m4"]["boot_args"], usb_host=args.usb_host)
         data = meta.get("m3b", {})
         if data.get("data_pages") != 2621440 or data.get("log_reserve_mib") != 1024:
             raise SystemExit("Rebuild the M3b ESP with the fixed Data layout")
@@ -390,7 +393,7 @@ def main() -> int:
     (args.out_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
     info = {
-        "target": cfg["Q8B_TARGET_NAME"] + ("-usb" if args.usb_fastboot else ""),
+        "target": cfg["Q8B_TARGET_NAME"] + ("-host" if args.usb_host else "") + ("-usb" if args.usb_fastboot else ""),
         "usb_fastboot": args.usb_fastboot,
         "layout": layout,
         "boot_mode": cfg["Q8B_BOOT_MODE"],

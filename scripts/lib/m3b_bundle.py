@@ -70,13 +70,14 @@ def compress(data, directory):
 
 
 def pack(stage, out, seconds, display=False, delta_base=None, session="persistent", uart=False, trace=False,
-         ram_seed=None, *, first_install=False, snapshot=None):
+         ram_seed=None, *, first_install=False, snapshot=None, usb=False):
     with pending_trial(out) as work:
-        build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install, snapshot)
+        build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed,
+                      first_install, snapshot, usb=usb)
 
 
 def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install=False,
-                  snapshot=None):
+                  snapshot=None, *, usb=False):
     meta = json.loads((stage / "manifest.json").read_text())
     if meta["profile"] not in ("m3b-init", "m3b-resume") or "PackedRAMDisk" not in meta["adt_memory_map"]:
         raise SystemExit("Stage an M3b profile with a packed Data seed")
@@ -89,6 +90,12 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit(f"Staging checksum mismatch for {name}")
         staged[name] = payload
     kernel = staged["kernel.macho"]
+    if usb:
+        if (meta.get("boot_mode") != "oneshot" or session != "setup" or not uart
+                or not display or not delta_base or snapshot):
+            raise SystemExit("M4_USB=1 requires one-shot RAM graphics with UART and no snapshot")
+        if b"[q8b-usb]" not in kernel:
+            raise SystemExit("Rebuild m3b-kernel with USB host support (missing [q8b-usb])")
     adt = staged["kernel.macho.adt"]
     seed = staged["scratch-data.img"]
     logical, regions = packed_ramdisk.regions(seed)
@@ -181,6 +188,8 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     # EFI would append a clock even if the manifest selected an untimed trial.
     staged_words = base.split()
     staged_keys = {word.partition("=")[0] for word in staged_words}
+    if "q8b-usb" in staged_keys:
+        raise SystemExit("Restage M3b without a q8b-usb selector")
     if "q8b-login-trace" in staged_keys or service_traces["activation"] in staged_words:
         raise SystemExit("Restage M3b without login or activation trace arguments")
     if kernel_trace == "login" and staged_keys & {"exc-name", "boot-ui-focus3", "q8b-rtc"}:
@@ -237,6 +246,11 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     # FUA applies to direct UFS writes only. RAM trials need the command-line space.
     if session != "setup":
         base += " data-fua=1"
+    if usb:
+        # NativeGOPPresenter defaults to CPU presentation and NativeLegacyDisplay
+        # enables power management by default. Keep the explicit phase for LegacyDisplayProbe.
+        base = base.replace(" fb-gpu=0 ", " ").replace(" offline-legacy-pm=1 ", " ")
+        base += " q8b-usb=1"
     if snapshot:
         if (snapshot not in ("save", "restore") or session != "setup" or trace != "auth" or
                 first_install or meta.get("boot_mode") != "oneshot" or
@@ -247,10 +261,10 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         base = base.replace(" fb-gpu=0 ", " q8s=1 " if snapshot == "save" else " q8s=2 ")
     args = (f"{base} exec-log=1 storage-probe=1 log-sys=1 "
             f"launchdsuffix=release build-tag={tag} autoreset={seconds}").encode("ascii")
-    if kernel_trace == "login":
+    if kernel_trace == "login" or usb:
         keys = [word.partition(b"=")[0] for word in args.split()]
         if len(set(keys)) != len(keys):
-            raise SystemExit("Duplicate login trial boot arguments")
+            raise SystemExit("Duplicate M4 trial boot arguments")
     parts = (kernel, adt, seed, args)
     if len(args) > 990 or len(adt) > 16 * 1024**2 or any(not part for part in parts):
         raise SystemExit("Invalid M3b payload lengths")
@@ -358,8 +372,10 @@ if __name__ == "__main__":
     parser.add_argument("--snapshot", choices=("save", "restore"))
     parser.add_argument("--first-install", action="store_true", help="Expect an empty alternate Data image")
     parser.add_argument("--uart", action="store_true", help="Use the debug UART for live GOP previews and HID")
+    parser.add_argument("--usb", action="store_true", help="Enable the native USB host for one-shot UART RAM graphics")
     parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation", "login", "auth"),
                         help="Trace setup, registration, activation or first-user login with optional public logs")
     options = parser.parse_args()
     pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
-         options.uart, options.trace, options.ram_seed, first_install=options.first_install, snapshot=options.snapshot)
+         options.uart, options.trace, options.ram_seed, first_install=options.first_install, snapshot=options.snapshot,
+         usb=options.usb)

@@ -80,6 +80,8 @@ mkdir -p "$BUILD_DIR/m4"
 "$BUILD_DIR/m4/test-bootlog"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_snapshot_window.cpp" -o "$BUILD_DIR/m4/test-snapshot-window"
 "$BUILD_DIR/m4/test-snapshot-window"
+"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_usb_dma.cpp" -o "$BUILD_DIR/m4/test-usb-dma"
+"$BUILD_DIR/m4/test-usb-dma"
 "$python" -B "$BOARD_DIR/scripts/test_q8b_network_trace.py"
 "$python" -B "$REPO_ROOT/firmware/loader/test_qfb_delta.py"
 "$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m4_*.py'

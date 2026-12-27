@@ -555,6 +555,92 @@ def _check_desktop(readings, frame, alert):
             raise ValueError("桌面抓帧前后 GOP 导出标识缺失或不一致")
 
 
+def usb_fields(slot):
+    records = re.findall(r"^\[q8b-usb\] (.*)$", slot, re.M)
+    if not records:
+        return {}
+    if len(records) != 1:
+        raise ValueError("同一时刻出现多份 USB 主控快照")
+    words = records[0].split()
+    fields = dict(word.split("=", 1) for word in words)
+    if not fields or len(fields) != len(words):
+        raise ValueError("USB 记录为空或字段重复")
+    return fields
+
+
+def check_usb_input(slots):
+    """Require native USB activity during login, with no virtual HID input."""
+    previous = None
+    keyboard = pointer = False
+    for seconds, ui, _, slot in slots:
+        if _ORDERLY_REBOOT.search(slot):
+            break
+        virtual = re.findall(r"^\[q8b-hid\] .*? reports=(\d+) errors=(\d+) ", slot, re.M)
+        if (ui.get("login", "0") != "0" or "[q8b-hid]" in slot) and virtual != [("0", "0")]:
+            raise ValueError(f"串口键鼠报告非零或记录不完整 t={seconds}s")
+        usb = usb_fields(slot)
+        if not usb:
+            previous = None
+            continue
+        if int(usb["drop"]):
+            raise ValueError(f"USB 输入队列有丢弃 t={seconds}s")
+        if (usb["stage"] != "10" or int(usb["clients"]) < 2 or not int(usb["open"])
+                or not int(usb["kbd"]) or not int(usb["mouse"]) or ui.get("login", "0") == "0"
+                or ui.get("ws", "0") == "0" or (int(usb["rx"]) and not int(usb["pair"]))):
+            previous = None
+            continue
+        counts = int(usb["ke"]), int(usb["pe"])
+        if min(counts) < 0 or max(counts) > 0xffffffff:
+            raise ValueError("USB 事件计数超出范围")
+        if previous and 0 < seconds - previous[0] <= 5 and previous[1] == usb["clients"]:
+            last_key, last_pointer = previous[2]
+            if counts[0] >= last_key and counts[1] >= last_pointer:
+                if ui.get("finder") == ui.get("dock") == "0" and counts[0] > last_key:
+                    keyboard = True
+                if counts[1] > last_pointer:
+                    pointer = True
+        previous = seconds, usb["clients"], counts
+    if not keyboard or not pointer:
+        raise ValueError("需要桌面出现前的实体键盘事件和同轮实体指针事件")
+    print("[M4 USB] 登录阶段的实体键盘和同轮指针事件增量已确认，串口键鼠报告为零")
+
+
+def check_usb(window, header, tag, end):
+    """Check live MP hardware and native USB HID bindings before teardown."""
+    recent = []
+    required = {"stage", "dma", "pm", "slot", "cb", "id", "hcs", "cmd", "sts", "irq", "ports", "dev",
+                "ifs", "hid", "kbd", "mouse", "open", "rx", "pair", "clients", "ke", "pe", "drop",
+                "fsr", "hubs", "src", "storms"}
+    for seconds, _, _, slot in _slots(window, header, tag):
+        if seconds > end:
+            break
+        fields = usb_fields(slot)
+        if not fields:
+            recent.clear()
+            continue
+        if not required <= fields.keys():
+            raise ValueError(f"USB 记录缺少字段 t={seconds}s")
+        if int(fields["fsr"], 16) or int(fields["storms"]):
+            raise ValueError(f"USB DMA 错误或中断风暴 t={seconds}s {fields}")
+        recent.append((seconds, fields))
+    if len(recent) < 3 or recent[-1][0] != end:
+        raise ValueError("缺少连续三次同轮 USB 主控观测")
+    for seconds, fields in recent[-3:]:
+        if (fields["stage"] != "10" or fields["dma"] != "0" or fields["pm"] != "3"
+                or fields["slot"] != "8" or not 1 <= int(fields["cb"]) <= 100 or fields["cb"] == "6"
+                or fields["id"] != "33313130" or fields["hcs"] != "6000340"
+                or int(fields["cmd"], 16) & 5 != 5 or int(fields["sts"], 16) & 0x1805
+                or int(fields["irq"]) <= 0 or int(fields["ports"]) < 6 or fields["src"] != "7"):
+            raise ValueError(f"USB MP 主控未稳定运行 t={seconds}s {fields}")
+        if (not all(int(fields[key]) > 0 for key in ("dev", "ifs", "hid", "kbd", "mouse", "open"))
+                or (int(fields["rx"]) and (int(fields["pair"]) < 1 or int(fields["open"]) < 2))):
+            raise ValueError(f"实体 USB 键盘和鼠标尚未同时绑定并打开 t={seconds}s {fields}")
+    print(f"[M4 USB] t={end}s 主控和键鼠已绑定，设备 {fields['dev']}，Hub {fields['hubs']}，"
+          f"接收器 {fields['rx']}，键盘 {fields['kbd']}，鼠标 {fields['mouse']}，"
+          f"打开接口 {fields['open']}，事件队列 {fields['clients']}，"
+          f"键盘事件 {fields['ke']}，指针事件 {fields['pe']}，丢弃 {fields['drop']}")
+
+
 def graphics(directory: Path, window, h, trial, desktop):
     tag = trial["tag"]
     if not trial.get("display") or trial.get("profile") != "m3b-resume":
@@ -581,6 +667,8 @@ def graphics(directory: Path, window, h, trial, desktop):
     png = directory / "display.png"
     write_png(png, pixels)
     print(f"[GOP] {WIDTH}x{HEIGHT} frame={frame} adler32={checksum} {png}")
+    if "q8b-usb=1" in trial.get("boot_args", "").split():
+        check_usb(window, h, tag, now)
     trace = diagnose_setup_trace(window, h, tag)
     if trial.get("login_trace") and trial.get("ram_trial") == "setup":
         from m4_login import report_login_session

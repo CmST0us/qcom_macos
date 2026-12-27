@@ -282,13 +282,17 @@ class StandaloneM4(unittest.TestCase):
         baseline.read_bytes.return_value = bytes(4096)
         account = account_fixture(symbol=POLICY_IMPORT)
         auth = auth_fixture(account, loginlog_fixture())
+        # Use the complete resume profile so the 990-byte limit covers real trial arguments.
+        profile = subprocess.check_output(
+            ["bash", "-c", "source ./scripts/lib/common.sh\nboot_args_for_profile m3b-resume"], cwd=ROOT).strip()
         with tempfile.TemporaryDirectory() as folder, patch.object(m3b_bundle, "compress", return_value=b"test"), \
                 patch.object(m3b_bundle.secrets, "randbits", return_value=1):
             stage = Path(folder)
             out = stage / "trial"
 
             def pack(trace, variant, *, status=marker, seconds=1440, uart=True, session="setup",
-                     boot_mode="oneshot", extra=b"", ram_seed=None, first_install=False):
+                     boot_mode="oneshot", extra=b"", ram_seed=None, first_install=False, usb=False, snapshot=None,
+                     display=True, delta_base=baseline):
                 helpers, trust = variant
                 if session == "signin":
                     from test_m4_renderer import renderer_fixture
@@ -299,8 +303,7 @@ class StandaloneM4(unittest.TestCase):
                     "kernel.macho": kernel + status, "kernel.macho.adt": b"adt", "kernel.macho.vroot": b"vroot",
                     "scratch-data.img": source, "kernel.macho.trustcache": trust,
                     "kernel.macho.gpuaddon": payload,
-                    "BOOT_ARGS.TXT": (b"vc-text=1 kernel_stack_pages=2 data-persist=2 log-reserve=1024"
-                                      b" apfs-boot-shim=1" + extra),
+                    "BOOT_ARGS.TXT": profile + b" log-reserve=1024 apfs-boot-shim=1" + extra,
                 }
                 meta = dict(profile="m3b-resume", boot_mode=boot_mode, memory_mib=12256, files={},
                             adt_memory_map=["PackedRAMDisk", "GpuAddon", "TrustCache", "RootPolicies"])
@@ -308,8 +311,9 @@ class StandaloneM4(unittest.TestCase):
                     (stage / name).write_bytes(data)
                     meta["files"][name] = {"sha256": hashlib.sha256(data).hexdigest()}
                 (stage / "manifest.json").write_text(json.dumps(meta))
-                m3b_bundle.pack(stage, out, seconds, display=True, delta_base=baseline,
-                                session=session, uart=uart, trace=trace, ram_seed=ram_seed, first_install=first_install)
+                m3b_bundle.pack(stage, out, seconds, display=display, delta_base=delta_base,
+                                session=session, uart=uart, trace=trace, ram_seed=ram_seed, first_install=first_install,
+                                usb=usb, snapshot=snapshot)
                 return json.loads((out / "trial.json").read_text())
 
             legacy = pack("login", account_fixture(), status=b"")
@@ -324,7 +328,7 @@ class StandaloneM4(unittest.TestCase):
             self.assertEqual(trial["ram_trial"], "setup")
             self.assertEqual(trial["boot_args"], login["boot_args"])
             ufs_kernel = marker + b" [Q8B] persistent login period= net=%u ntx=%u nrx=%u nerr=%u"
-            ufs = pack("auth", auth, session="signin", status=ufs_kernel, extra=b" window-auto=0")
+            ufs = pack("auth", auth, session="signin", status=ufs_kernel)
             self.assertTrue(ufs["persistent_login"])
             self.assertEqual(ufs["addon_files"], 16)
             self.assertNotIn("ram_trial", ufs)
@@ -366,6 +370,34 @@ class StandaloneM4(unittest.TestCase):
             self.assertEqual(configured["ram_seed_identity"], m3b_bundle.packed_ramdisk.seed_identity(
                 *m3b_bundle.packed_ramdisk.regions(test_seed)))
             self.assertIn("lab=1", configured["boot_args"].split())
+
+            usb_kernel = reporting + b" [q8b-usb]"
+            for options in (dict(seconds=180), dict(seconds=1440), dict(ram_seed=alternate, first_install=True),
+                            dict(ram_seed=alternate)):
+                with self.subTest(usb_trial=options):
+                    original = pack("auth", auth, status=usb_kernel, **options)["boot_args"].split()
+                    self.assertNotIn("q8b-usb=1", original)
+                    original.remove("fb-gpu=0")
+                    original.remove("offline-legacy-pm=1")
+                    enabled = pack("auth", auth, status=usb_kernel, usb=True, **options)
+                    words = enabled["boot_args"].split()
+                    self.assertCountEqual(words, [*original, "q8b-usb=1"])
+                    self.assertTrue({"q8b-hid=1", "q8b-uart=1", "data-persist=0", "q8b-ram=1",
+                                     "offline-legacy-phase=4"} <= set(words))
+                    self.assertLessEqual(len(enabled["boot_args"].encode("ascii")), 990)
+                    args = handoff_arguments(enabled, ["Q8B RTC: utc=1800000000 counter=4294967295 zone=0"])
+                    self.assertLess(len(args.encode("ascii")), 1024)
+            with self.assertRaisesRegex(SystemExit, r"\[q8b-usb\]"):
+                pack("auth", auth, usb=True)
+            for invalid in (dict(uart=False), dict(display=False), dict(delta_base=None),
+                            dict(session="persistent"), dict(session="signin"),
+                            dict(boot_mode="auto"), dict(snapshot="save"), dict(snapshot="restore")):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(SystemExit, "M4_USB"):
+                    pack("auth", auth, status=usb_kernel, usb=True, **invalid)
+            for usb in (False, True):
+                with self.assertRaisesRegex(SystemExit, "q8b-usb"):
+                    pack("auth", auth, status=usb_kernel, usb=usb, extra=b" q8b-usb=1")
+
             fresh = pack("auth", auth, status=reporting, ram_seed=alternate, first_install=True)
             self.assertEqual(fresh["ram_layout"], "single")
             self.assertEqual(fresh["ram_seed_identity"], configured["ram_seed_identity"])
@@ -450,6 +482,19 @@ class StandaloneM4(unittest.TestCase):
             m4_standalone.validate_boot_args(args.replace("aks-keybag=1", "aks-keybag=0"))
         with self.assertRaises(SystemExit):
             m4_standalone.validate_kernel(markers.replace(b"q8b-hid", b""))
+        with self.assertRaisesRegex(SystemExit, "USB host"):
+            m4_standalone.validate_kernel(markers, usb_host=True)
+        with self.assertRaisesRegex(SystemExit, "USB host"):
+            m4_standalone.validate_boot_args(args, usb_host=True)
+        (work / "kernel").write_bytes(str(volume).encode() + markers + b" Q8BUsbXhci [q8b-usb]")
+        subprocess.run([*command, "--usb-host"], check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        usb_args = (stage / "BOOT_ARGS.TXT").read_text().strip()
+        self.assertEqual(usb_args.split(), [*args.split(), "q8b-usb=1"])
+        m4_standalone.validate_boot_args(usb_args, usb_host=True)
+        with self.assertRaisesRegex(SystemExit, "USB host"):
+            m4_standalone.validate_boot_args(usb_args, usb_host=False)
+        with self.assertRaisesRegex(SystemExit, "USB host"):
+            m4_standalone.validate_boot_args(usb_args.replace("q8b-usb=1", "q8b-usb=2"))
         original.write_bytes(trust_fixture([2, 1, 1]))
         with self.assertRaises(SystemExit):
             m4_standalone.validate_runtime(stage, original)

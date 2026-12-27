@@ -2,8 +2,10 @@
 from contextlib import contextmanager, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,8 @@ class CycleTests(unittest.TestCase):
                          ram_trial="setup", boot_args="autoreset=300 q8b-ram=1 data-persist=0 q8b-uart=1 q8b-hid=1",
                          uart_ethernet=True,
                          shot_stats=True, live_progress=True)
+            if "M4_USB=1" in args and self.error != "missing_usb":
+                trial["boot_args"] += " q8b-usb=1"
             (work / "trial.json").write_text(json.dumps(trial))
             (work / "BOOT_XNU.FLAG").write_bytes(b"fixture")
         elif target == "-j4":
@@ -126,6 +130,71 @@ class CycleTests(unittest.TestCase):
         self.run_setup(True)
         self.assertCountEqual(self.calls, ["_m4-pack", "-j4", "check"])
         self.assertTrue((self.trial / "trial.json").is_file())
+
+    def test_usb_display_keeps_the_manual_uart_console(self):
+        self.cycle("display", self.params("display", 300, "", usb="1"), 4, False)
+        self.assertIn("connected", self.calls)
+        self.assertEqual(self.calls[-1], "m4-display-verify")
+
+    def test_usb_missing_from_pack_stops_before_preflight(self):
+        self.error = "missing_usb"
+        with patch.dict(os.environ, {"M4_USB": "1", "M3B_SECONDS": "300"}, clear=True), \
+                patch.object(sys, "argv", ["m4-cycle.py", "--preflight"]), patch("os.umask"), \
+                self.assertRaisesRegex(SystemExit, "M4_USB"):
+            CYCLE["main"]()
+        self.assertEqual(self.calls, ["_m4-pack"])
+        self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
+
+    def test_usb_is_opt_in_for_unsnapshotted_display_and_desktop(self):
+        self.assertEqual(self.params("display", 180, "")["M4_USB"], 0)
+        (self.root / "lab.dbr").touch()
+        for goal, seed in (("display", ""), ("desktop", "lab.dbr")):
+            config = self.params(goal, 180, seed, usb="1")
+            self.assertEqual((config["M4_USB"], config["M4_SESSION"], config["M4_UART"]), (1, "setup", 1))
+            for mode in ("save", "restore"):
+                self.assertEqual(self.params(goal, 180, seed, snapshot=mode)["M4_SNAPSHOT"], mode)
+                with self.assertRaisesRegex(ValueError, "M4_USB"):
+                    self.params(goal, 180, seed, snapshot=mode, usb="1")
+        for goal in ("setup", "account", "full", "signin"):
+            with self.subTest(goal=goal), self.assertRaisesRegex(ValueError, "M4_USB"):
+                self.params(goal, 300, "", usb="1")
+        with self.assertRaisesRegex(ValueError, "M4_USB"):
+            self.params("display", 180, "", usb="2")
+
+    def pack_recipe(self, backend, config):
+        return subprocess.run(
+            ["make", "--no-print-directory", "-n", "_m4-pack", "M3B_TRIAL_DIR=trial",
+             f"Q8B_BACKEND={backend}", *(f"{key}={value}" for key, value in config.items())],
+            cwd=ROOT, env={"PATH": os.defpath}, capture_output=True, text=True)
+
+    def test_make_passes_usb_inside_the_host_and_docker_bundle_commands(self):
+        (self.root / "lab.dbr").touch()
+        for backend in ("host", "docker"):
+            for goal, seed, usb in (("display", "", "0"), ("display", "", "1"), ("desktop", "lab.dbr", "1")):
+                with self.subTest(backend=backend, goal=goal, usb=usb):
+                    result = self.pack_recipe(backend, self.params(goal, 180, seed, usb=usb))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    command = shlex.split(result.stdout.splitlines()[-1])
+                    if backend == "docker":
+                        self.assertEqual(command[:2], ["docker", "run"])
+                        self.assertEqual(command[-3:-1], ["bash", "-lc"])
+                        command = shlex.split(command[-1])
+                    self.assertEqual(command[1], "./scripts/lib/m3b_bundle.py")
+                    self.assertEqual(command.count("--usb"), int(usb))
+                    self.assertIn("--display", command)
+                    self.assertIn("--uart", command)
+                    self.assertEqual(command[command.index("--session") + 1], "setup")
+                    self.assertEqual("--ram-seed" in command, bool(seed))
+
+    def test_direct_make_rejects_incompatible_usb_before_docker_staging(self):
+        config = self.params("display", 180, "", usb="1")
+        for change in (dict(M4_USB=2), dict(M4_SESSION="persistent"), dict(M4_UART=0),
+                       dict(M4_GOAL="account"), dict(M4_SNAPSHOT="save")):
+            with self.subTest(change=change):
+                result = self.pack_recipe("docker", dict(config, **change))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("M4_USB", result.stderr)
+                self.assertNotIn("docker run", result.stdout)
 
     def test_unexpected_ram_layout_or_digest_stops_before_device_access(self):
         for setting, value in (("M4_EXPECT_LAYOUT", "group"), ("M4_EXPECT_SEED_SHA256", "e" * 64)):
