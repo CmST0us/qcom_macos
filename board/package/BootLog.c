@@ -973,6 +973,7 @@ extern uint32_t sheng_prof_head __attribute__((weak_import));
 extern uint32_t sheng_prof_cpu[8] __attribute__((weak_import));
 extern void proc_name(int pid, char *buf, int size);
 extern unsigned q8b_display_status(char *, unsigned);
+extern unsigned q8b_dpu_status(char *, unsigned) __attribute__((weak_import));
 extern unsigned q8b_input_status(char *, unsigned);
 extern unsigned q8b_usb_status(char *, unsigned);
 extern unsigned q8b_gpu_status(char *, unsigned) __attribute__((weak_import));
@@ -1103,7 +1104,18 @@ static const char *log_step_max_where = "";
 #define LOG_AT(step) do {const uint64_t t_ = log_ticks(); \
     if (t_ - log_where_began > log_step_max) {log_step_max = t_ - log_where_began; log_step_max_where = log_where;} \
     log_where = (step); log_where_began = t_;} while (0)
-static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
+static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uint64_t frequency, unsigned *elapsed) {
+  // The single writer can wait behind a display flip. Date the slot and its
+  // timebase together after that wait so neither crosses a second alone.
+  static char display[512], dpu[512];
+  const bool has_display = log_display_on && q8b_display_status(display, sizeof display);
+  const bool has_dpu = log_display_on && &q8b_dpu_status && q8b_dpu_status(dpu, sizeof dpu);
+  const uint64_t physical = log_ticks();
+  const uint64_t absolute = mach_absolute_time();
+  uint64_t virtual_counter;
+  __asm__ volatile("mrs %0,cntvct_el0" : "=r"(virtual_counter));
+  const unsigned now = (unsigned)((physical - origin) / frequency);
+  *elapsed = now;
   size_t at = 0;
   char head[128];
   const int n = snprintf(head, sizeof head, "#slot %u t=%us tag=%s", slot, now, boot_log_tag);
@@ -1117,7 +1129,8 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   }
   if (log_display_on) {
     char row[512] = {0};
-    if (q8b_display_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (has_display) at = put(out, at, cap, display, sizeof display);
+    if (has_dpu) at = put(out, at, cap, dpu, sizeof dpu);
     if (q8b_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_usb_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (&q8b_gpu_status && q8b_gpu_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
@@ -1157,13 +1170,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
 #endif
   }
   {
-    uint64_t frequency, virtual_counter, second = 0;
-    __asm__ volatile("mrs %0,cntfrq_el0\n\tmrs %1,cntvct_el0" : "=r"(frequency), "=r"(virtual_counter));
+    uint64_t second = 0;
     nanoseconds_to_absolutetime(1000000000ULL, &second);
     char row[256];
     snprintf(row, sizeof row, boot_log_dc_fmt_30,
-             (unsigned long long)frequency, (unsigned long long)log_ticks(), (unsigned long long)virtual_counter,
-             (unsigned long long)mach_absolute_time(), (unsigned long long)second,
+             (unsigned long long)frequency, (unsigned long long)physical, (unsigned long long)virtual_counter,
+             (unsigned long long)absolute, (unsigned long long)second,
              &ml_timebase_scale_num ? ml_timebase_scale_num : 0, &ml_timebase_scale_den ? ml_timebase_scale_den : 0);
     at = put(out, at, cap, row, sizeof row);
   }
@@ -3563,7 +3575,7 @@ static void writer(void *arg, wait_result_t result) {
   boot_log_hci_on = hci_reserve != 0;
   for (;;) {
     const uint64_t began = log_ticks();
-    const unsigned now = (unsigned)((began - start) / f);
+    unsigned now = (unsigned)((began - start) / f);
     log_step_max = 0; log_step_max_where = "";
     log_where_began = began; log_where = "cache loader capture";
     log_round_number = h.rounds + 1; log_round_began = began;
@@ -3583,7 +3595,8 @@ static void writer(void *arg, wait_result_t result) {
     memset(boot_log_buffer, 0, LogSlotBlocks * LogBlock);
     // diag=1 writes the normal rows too (the same groups, the same UFS writes per round as without it) plus its own: the head line's
     // diag fields, the [diag] export row and the [diag msgs] lines. Its other material goes to the export region once (diag_thread).
-    size_t text = log_groups_filter((char *)boot_log_buffer, compose((char *)boot_log_buffer, LogSlotBlocks * LogBlock - hci_reserve, h.slots_written, now));
+    size_t text = log_groups_filter((char *)boot_log_buffer, compose((char *)boot_log_buffer,
+                                    LogSlotBlocks * LogBlock - hci_reserve, h.slots_written, start, f, &now));
     uint64_t hci_next = hci_committed;
     if (hci_reserve)
       text += sheng_bluetooth_hci_dump((char *)boot_log_buffer + text,

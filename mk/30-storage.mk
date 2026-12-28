@@ -11,6 +11,7 @@ M4_MEMORY_MIB ?= 6144
 # The dedicated build target defaults to native. M4 trials remain opt-in.
 M5_RUNTIME_MODE := $(if $(filter undefined,$(origin M5_GPU)),4,$(M5_GPU))
 M5_GPU ?= 0
+M5_DPU ?= 0
 .PHONY: m3b-seed m3b-stage m3b-pack m4-lab-seed m4-role-seed m4-container-seed m4-sibling-seed m4-group-seed
 m3b-seed:
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh
@@ -63,6 +64,16 @@ m3b-pack m4-gop-pack m4-pack:
 ifneq ($(filter _m3b-pack _m4-gop-pack _m4-pack,$(MAKECMDGOALS)),)
 ifeq ($(strip $(M3B_TRIAL_DIR)),)
 $(error Use m3b-pack, m4-gop-pack or m4-pack to allocate a private trial directory)
+endif
+ifneq ($(M5_DPU),0)
+ifneq ($(M5_GPU),4)
+$(error M5_DPU requires M5_GPU=4)
+endif
+ifneq ($(M5_DPU),1)
+ifneq ($(M5_DPU),2)
+$(error M5_DPU must be 0, 1 or 2)
+endif
+endif
 endif
 ifneq ($(M5_GPU),0)
 M4_GOAL ?= display
@@ -121,6 +132,7 @@ _m4-pack:
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \
 		$(if $(filter 1,$(M4_USB)),--usb,) \
 		$(if $(filter-out 0,$(M5_GPU)),--gpu "$(M5_GPU)",) \
+		$(if $(filter-out 0,$(M5_DPU)),--dpu "$(M5_DPU)",) \
 		$(if $(M4_RAM_SEED),--ram-seed "$(M4_RAM_SEED)",) \
 		$(if $(M4_SNAPSHOT),--snapshot "$(M4_SNAPSHOT)",) \
 		$(if $(filter 1,$(M4_RAM_FIRST_INSTALL)),--first-install,) \
@@ -144,5 +156,6 @@ stage:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(Q8B_BOOT_PROFILE)" \
 		--boot-mode "$(Q8B_BOOT_MODE)" --out-dir "build/stage/$(Q8B_STAGE_NAME)" \
 		$(if $(filter m5-init,$(Q8B_BOOT_PROFILE)),--memory-mib 12256,) \
+		$(Q8B_STANDALONE_DPU) \
 		$(if $(filter 1,$(M4_USB)),--usb-host,) \
 		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))

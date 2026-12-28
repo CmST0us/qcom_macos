@@ -17,3 +17,4 @@ bool q8b_gpu_native();
 void q8b_gpu_clients(Q8BGpuClients &stats);
 void q8b_gpu_client_probe(int pid, bool started);
 extern "C" void q8b_gpu_point(unsigned point);
+extern "C" void q8b_gpu_request_uart();

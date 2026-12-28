@@ -71,14 +71,14 @@ def compress(data, directory):
 
 
 def pack(stage, out, seconds, display=False, delta_base=None, session="persistent", uart=False, trace=False,
-         ram_seed=None, *, first_install=False, snapshot=None, usb=False, gpu=0):
+         ram_seed=None, *, first_install=False, snapshot=None, usb=False, gpu=0, dpu=0):
     with pending_trial(out) as work:
         build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed,
-                      first_install, snapshot, usb=usb, gpu=gpu)
+                      first_install, snapshot, usb=usb, gpu=gpu, dpu=dpu)
 
 
 def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install=False,
-                  snapshot=None, *, usb=False, gpu=0):
+                  snapshot=None, *, usb=False, gpu=0, dpu=0):
     if type(gpu) is not int or gpu not in range(5):
         raise SystemExit("M5_GPU must be 0, 1, 2, 3 or 4")
     meta = json.loads((stage / "manifest.json").read_text())
@@ -93,6 +93,10 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit(f"Staging checksum mismatch for {name}")
         staged[name] = payload
     kernel = staged["kernel.macho"]
+    if (type(dpu) is not int or dpu not in (0, 1, 2)
+            or dpu == 2 and b"[q8b-dpu] mode=2 rc=" not in kernel
+            or dpu and (gpu != 4 or b"[q8b-dpu]" not in kernel)):
+        raise SystemExit("M5_DPU requires M5_GPU=4 and the Q8B DPU kernel")
     kernel_target = "m5-kernel" if gpu else "m3b-kernel"
     if (usb or gpu) and (meta.get("boot_mode") != "oneshot" or session != "setup" or not uart
                          or not display or not delta_base or snapshot):
@@ -199,6 +203,8 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         raise SystemExit("Restage M3b without a q8b-usb selector")
     if staged_keys & {"q8b-gpu", "q8b-metal"}:
         raise SystemExit("Restage M3b without q8b-gpu or q8b-metal selectors")
+    if staged_keys & {"q8b-dpu", "vmm-hide", "dpu-scanout"}:
+        raise SystemExit("Restage M3b without display selectors")
     if "q8b-login-trace" in staged_keys or service_traces["activation"] in staged_words:
         raise SystemExit("Restage M3b without login or activation trace arguments")
     if kernel_trace == "login" and staged_keys & {"exc-name", "boot-ui-focus3", "q8b-rtc"}:
@@ -263,6 +269,10 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         base += " q8b-usb=1"
     if gpu:
         base += f" q8b-gpu={gpu}"
+    if dpu:
+        # On the physical HDMI display QuartzCore should choose BGRA8, not a
+        # virtual display's RGhA. NativeLegacyDisplay::kickOnce defaults to 1.
+        base = base.replace(" offline-legacy-transfer=1 ", f" q8b-dpu={dpu} vmm-hide=WindowServer ")
     if snapshot:
         if (snapshot not in ("save", "restore") or session != "setup" or trace != "auth" or
                 first_install or meta.get("boot_mode") != "oneshot" or
@@ -291,7 +301,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit("Invalid Q8B mount runtime")
         if signin or gpu in (3, 4):
             trial_flags["addon_files"] = validate_renderer(addon, trust, auth=True, trial_flags=trial_flags,
-                                                           gpu_mode=gpu)
+                                                           gpu_mode=gpu, dpu_mode=dpu)
             if gpu:
                 validate_original_trust(trust, meta.get("original_trustcache"))
         else:
@@ -357,6 +367,10 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if trace == "auth":
         info["login_log"] = True
     info.update(trial_flags)
+    if dpu:
+        info["dpu_mode"] = dpu
+        if dpu == 2 and b"restore=%x/%x shot=%u" in kernel:
+            info["dpu_export_misr"] = True
     if gpu:
         info["gpu_mode"] = gpu
         if gpu >= 3 and b"drained=%u/%u errors=%u" in kernel:
@@ -394,9 +408,11 @@ if __name__ == "__main__":
     parser.add_argument("--usb", action="store_true", help="Enable the native USB host for one-shot UART RAM graphics")
     parser.add_argument("--gpu", choices=("0", "1", "2", "3", "4"), default="0",
                         help="Adreno trial: 0 off, 1 power/SMMU, 2 CP, 3 Turnip, 4 NativeMetal")
+    parser.add_argument("--dpu", choices=("0", "1", "2"), default="0",
+                        help="MDSS0 display: 0 firmware GOP, 1 read-only survey, 2 direct scanout")
     parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation", "login", "auth"),
                         help="Trace setup, registration, activation or first-user login with optional public logs")
     options = parser.parse_args()
     pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
          options.uart, options.trace, options.ram_seed, first_install=options.first_install, snapshot=options.snapshot,
-         usb=options.usb, gpu=int(options.gpu))
+         usb=options.usb, gpu=int(options.gpu), dpu=int(options.dpu))

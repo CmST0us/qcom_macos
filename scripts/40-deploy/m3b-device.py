@@ -30,6 +30,7 @@ from m4_ram import configured_seed, snapshot_mode  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
 from m4_snapshot_device import EXTENTS, snapshot_after, snapshot_before  # noqa: E402
 from m5_gpu import capture_gpu_stop  # noqa: E402
+from m5_dpu import capture_dpu_stop  # noqa: E402
 
 START = TOP / "build/firmware/Q8BStart.efi"
 INITIAL = BACKUPS / "initial"
@@ -395,6 +396,7 @@ def capture(armed, boot, header, *, progress=None):
     if armed.get("display"):
         capture_display(out, armed, window)
         capture_gpu_stop(armed, TRIAL / armed["tag"] / "boot.log", out)
+        capture_dpu_stop(armed, TRIAL / armed["tag"] / "boot.log", out)
     if mode:
         # Keep the raw logs on failure. Only a fully recovered save can
         # authorize a later restore, so publish its manifest last.

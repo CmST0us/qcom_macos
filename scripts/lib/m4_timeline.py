@@ -30,6 +30,15 @@ _SERVICES = re.compile(rb"\[Q8B\] storage-services at_us=([1-9]\d{0,15}) events=
                        rb"container=(-1|0|1) volume=(-1|0|1) bsd=(-1|0|1) "
                        rb"acm=(-1|0|1) aks=(-1|0|1) fde=(-1|0|1) sep=(-1|0|1)\n")
 _ACCOUNT = re.compile(rb"(exec|exit): pid ([0-9]+) q8b-account\b")
+# XNU sometimes appends the next event directly to the last TCP statistic.
+# Match the complete record, including the exact end of its hex flow ID.
+_TCP_SUMMARY = re.compile(
+    rb"so_gencnt: \d+ t_state: [A-Z_]+ process: [\w.-]+:\d+ SYN in/out: \d+/\d+ "
+    rb"bytes in/out: \d+/\d+ pkts in/out: \d+/\d+ rtt: \d+\.\d+ ms rttvar: \d+\.\d+ ms "
+    rb"base_rtt: \d+ ms error: \d+ so_error: \d+ svc/tc: \d+ flow: 0x[0-9a-f]{8}")
+_SANDBOX = re.compile(
+    rb"\[ *\d+\.\d+\]: Sandbox: [\w.-]+\(\d+\) deny\(\d+\) "
+    rb"(?:file-read-metadata /private/var/root/Library|file-write-create /[^/\s]+/[^/\s]+/Library/Caches)")
 _GOP = re.compile(rb"\[Q8B\] GOP frame=([0-9]+) export=1 adler32=([0-9a-f]{8})\n")
 
 
@@ -140,15 +149,24 @@ def _samples(tag, timer, blob, header):
         raise ValueError("末槽、SHLOG001 时长或定时参数不符")
 
 
-def _snapshots(tag, timer, blob, header, messages):
+def _snapshots(tag, timer, blob, header, messages, *, direct=False):
     first = dict(chooser_s=None, setup_s=None, setup_stable_s=None, four_processes_s=None,
                  gop_export_s=None, gop_frame=None)
     last_setup = None
     setup_run = 0
-    copies = None
+    generation = None
+    last_copy = last_flip = 0
     published = None
+    account_status = None
     for now, ui, gop, adjacent in _samples(tag, timer, blob, header):
         ws, window, setup, chooser, finder, dock = graphics._session_pids(ui)
+        # q8b_ui_process publishes the raw wait status independently of the
+        # text stream. Once done it must stay consistent for the whole boot.
+        if ui.get("acctdone") == "1":
+            observed = ui.get("acctstatus")
+            if not observed or account_status not in (None, observed):
+                raise ValueError("账户观察器快照缺少退出状态或状态冲突")
+            account_status = observed
         if chooser != "0" and first["chooser_s"] is None:
             first["chooser_s"] = now
         if not adjacent or setup != last_setup:
@@ -163,14 +181,17 @@ def _snapshots(tag, timer, blob, header, messages):
         if "0" not in (ws, window, finder, dock) and first["four_processes_s"] is None:
             first["four_processes_s"] = now
 
-        if not gop and copies is None:
+        if not gop and generation is None:
             continue  # 驱动注册前没有 GOP 行。
-        if not re.fullmatch(r"[0-9]{1,10}", gop.get("copy", "")):
-            raise ValueError("GOP copy 采样缺失或无效")
-        previous_copies, copies = copies, int(gop["copy"])
+        # Fallback boots are still useful for diagnosis. The driver's public
+        # generation counts both paths. check_dpu separately rejects any copy.
+        copies = graphics.display_generation(gop)
+        flips = graphics.display_generation(gop, direct=True) if direct else 0
+        previous, generation = generation, copies + flips
         shot = gop.get("shot")
-        if copies > 0xffffffff or (previous_copies is not None and copies < previous_copies):
-            raise ValueError("GOP copy 计数回退或越界")
+        if generation > 0xffffffff or copies < last_copy or flips < last_flip:
+            raise ValueError("GOP 显示帧计数回退或越界")
+        last_copy, last_flip = copies, flips
         if published is None and shot == "0/0/00000000":
             continue
         if published is None:
@@ -178,9 +199,9 @@ def _snapshots(tag, timer, blob, header, messages):
             graphics.check_export(header, _USER_LIMIT)
             records = _GOP.findall(messages)
             if (len(records) != 1 or messages.count(b"[Q8B] GOP frame=") != 1
-                    or records[0][0] != str(frame).encode() or previous_copies is None
-                    or not previous_copies <= frame <= copies):
-                raise ValueError("GOP 导出消息、帧号或前后 copy 计数不符")
+                    or records[0][0] != str(frame).encode() or previous is None
+                    or not previous <= frame <= generation):
+                raise ValueError("GOP 导出消息、帧号或前后显示帧计数不符")
             published = f"1/{frame}/{records[0][1].decode()}"
             first.update(gop_export_s=now, gop_frame=frame)
         if shot != published:
@@ -189,7 +210,7 @@ def _snapshots(tag, timer, blob, header, messages):
                               or b"[Q8B] GOP frame=" in messages):
         raise ValueError("缺少与 GOP 导出对应的快照")
     first["last_sample_s"] = now
-    return first
+    return first, account_status
 
 
 def _timestamp(messages, event, last_sample_s):
@@ -341,9 +362,9 @@ def has_volume_error(row):
                for stage in ("create", "get"))
 
 
-def _account(messages, expected, last_sample_s):
+def _account(messages, expected, last_sample_s, reported_status):
     events = list(_ACCOUNT.finditer(messages))
-    if not events and not expected:
+    if not events and not expected and reported_status is None:
         return None, None
     if (len(events) != 2 or events[0][1] != b"exec" or events[1][1] != b"exit"
             or events[0][2] != events[1][2] or not re.fullmatch(rb"[1-9][0-9]{0,4}", events[0][2])
@@ -356,17 +377,22 @@ def _account(messages, expected, last_sample_s):
     status = int(end[1], 0)
     if status & 0xff or status > 0xff00:
         raise ValueError("账户观察器异常退出")
+    if reported_status is not None and reported_status != str(status):
+        raise ValueError("账户观察器退出记录与同轮快照不符")
     for event in events:
         prefix = messages[messages.rfind(b"\n", 0, event.start()) + 1:event.start()]
         if re.search(rb"\w\Z", prefix):
-            # 第 86 轮内核将 Sandbox 路径和 exec 连成同一行。仅接受完整
-            # 的拒绝记录，仍须通过上方的同 PID 独立退出核验。
-            if event[1] == b"exec" and re.fullmatch(
-                    rb"\[ *\d+\.\d+\]: Sandbox: [A-Za-z0-9_.-]+\(\d+\) deny\(\d+\) "
-                    rb"file-read-metadata /private/var/root/Library", prefix):
+            if event[1] == b"exec" and _TCP_SUMMARY.fullmatch(prefix):
                 continue
-            # 第 35、36、38 轮的退出紧接多字段内核记录，仍须与独立启动记录配对。
-            if event[1] != b"exit" or len(re.findall(rb"\b\w+: ", prefix)) < 2:
+            # Rounds 86 and 112 joined a complete Sandbox record to exec
+            # or exit. An exit joined to a path also needs a matching UI slot.
+            if _SANDBOX.fullmatch(prefix) and (event[1] == b"exec" or reported_status is not None):
+                continue
+            # Either event can follow a multi-field printk without a newline.
+            # Corroborate a joined start with the independent process callback.
+            # Older captures can only corroborate a joined exit with its start.
+            if (len(re.findall(rb"\b\w+: ", prefix)) < 2
+                    or (event[1] == b"exec" and reported_status is None)):
                 raise ValueError("账户观察器事件名称无效")
     started, exited = (_timestamp(messages, event, last_sample_s) for event in events)
     if started is not None and exited is not None and exited < started:
@@ -419,14 +445,15 @@ def summarize_window(trial: dict, blob: bytes) -> dict:
     tag, timer = _metadata(trial)
     header, messages = _decode(tag, blob)
     result = dict(tag=tag, duration_s=header["uptime_s"])
-    result.update(_snapshots(tag, timer, blob, header, messages))
+    snapshots, account_status = _snapshots(tag, timer, blob, header, messages, direct=trial.get("dpu_mode") == 2)
+    result.update(snapshots)
     last_sample_s = result["last_sample_s"]
     result.update(volume_errors(messages, last_sample_s))
     result.update(_login_events(messages, trial.get("login_log")))
     if result["loginlog_up_s"] is not None and result["loginlog_up_s"] > result["last_sample_s"]:
         raise ValueError("登录汇总时间超出系统采样范围")
     result["account_exit_code"], result["account_exit_s"] = _account(
-        messages, trial.get("account_check"), last_sample_s)
+        messages, trial.get("account_check"), last_sample_s, account_status)
     return result
 
 

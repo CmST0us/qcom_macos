@@ -44,7 +44,18 @@ def validate_m5_layout(cfg):
         raise SystemExit("M5 requires the standalone Q8B LUN 0 layout and auto boot")
 
 
-def m5_metadata(payload, original_trust, data_uuid, *, usb_host):
+def image_config(path, dpu_mode):
+    cfg = parse_kv_config(path)
+    native = cfg["Q8B_BOOT_PROFILE"] == "m5-init"
+    m4_standalone.validate_dpu_mode(dpu_mode, native=native)
+    if dpu_mode and path.name != "q8b_macos27_edl_m5_defconfig":
+        raise SystemExit("M5_DPU=2 requires q8b_macos27_edl_m5_defconfig")
+    if native:
+        validate_m5_layout(cfg)
+    return cfg
+
+
+def m5_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0):
     """Validate the actual stage or FAT bytes before publishing their digests."""
     from stage_payload import memory_map_keys, seed_volume_uuid, validate_install_seed
 
@@ -57,15 +68,15 @@ def m5_metadata(payload, original_trust, data_uuid, *, usb_host):
     vroot = payload["kernel.macho.vroot"]
     if payload["AUTO_BOOT.FLAG"] != b"1" or not vroot:
         raise SystemExit("Invalid M5 auto boot flag or root policies")
-    m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4)
-    m4_standalone.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4)
+    m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode)
+    m4_standalone.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode)
     validate_install_seed(seed)
     if seed_volume_uuid(seed) != data_uuid or data_uuid.encode("ascii") not in kernel:
         raise SystemExit("M5 Data volume UUID differs from the kernel or manifest")
     memory_map_keys(adt, m4_standalone.M5_MEMORY_MIB, native=True)
-    count = m4_standalone.validate_renderer(addon, trust, resident=True, gpu_mode=4)
+    count = m4_standalone.validate_renderer(addon, trust, resident=True, gpu_mode=4, dpu_mode=dpu_mode)
     m4_standalone.validate_original_trust(trust, original_trust)
-    return {
+    graphics = {
         "gpu_mode": 4, "memory_mib": m4_standalone.M5_MEMORY_MIB, "addon_files": count,
         "boot_args": args, "usb_host": usb_host,
         "addon_sha256": hashlib.sha256(addon).hexdigest(),
@@ -74,6 +85,23 @@ def m5_metadata(payload, original_trust, data_uuid, *, usb_host):
         "vroot_sha256": hashlib.sha256(vroot).hexdigest(),
         "adt_sha256": hashlib.sha256(adt).hexdigest(),
     }
+    if dpu_mode:
+        graphics["dpu_mode"] = dpu_mode
+    return graphics
+
+
+def m5_stage_metadata(staged, manifest, *, usb_host, dpu_mode):
+    graphics = m5_metadata(staged, manifest["original_trustcache"], manifest["data_volume_uuid"],
+                           usb_host=usb_host, dpu_mode=dpu_mode)
+    if (manifest["profile"] != "m5-init" or manifest["boot_mode"] != "auto"
+            or manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != graphics["boot_args"]
+            or sorted(manifest["adt_memory_map"]) != sorted(m4_standalone.GRAPHICS_MEMORY_MAP)):
+        raise SystemExit("Inconsistent standalone M5 manifest")
+    for key in ("gpu_mode", "memory_mib", "addon_files", "dpu_mode"):
+        if key in graphics or key in manifest:
+            if type(manifest.get(key)) is not int or manifest[key] != graphics.get(key):
+                raise SystemExit(f"Inconsistent M5 stage {key}")
+    return graphics
 
 
 def run_mtools(cmd: list[str], contents=None, *, binary=False):
@@ -108,14 +136,14 @@ def validate_staged_files(staged, files, *, native=False):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--stage-dir", type=Path, required=True)
     ap.add_argument("--firmware-dir", type=Path, required=True)
     ap.add_argument("--usb-dir", type=Path)
     ap.add_argument("--usb-host", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
-    args = ap.parse_args()
+    args = m4_standalone.parse_standalone_args(ap)
 
     for tool in ("mformat", "mmd", "mcopy", "mdir"):
         if not shutil.which(tool):
@@ -127,12 +155,10 @@ def main() -> int:
 
 
 def build_esp(args, work):
-    cfg = parse_kv_config(args.config)
+    cfg = image_config(args.config, args.dpu)
     profile = cfg["Q8B_BOOT_PROFILE"]
     resident = profile in m4_standalone.RESIDENT_PROFILES
     native = profile == "m5-init"
-    if native:
-        validate_m5_layout(cfg)
     esp_mib = int(cfg["Q8B_ESP_SIZE_MIB"])
     boot_mode = cfg["Q8B_BOOT_MODE"]
     sector_size = int(cfg.get("Q8B_SECTOR_SIZE", "4096"))
@@ -158,6 +184,9 @@ def build_esp(args, work):
     # Capture one immutable payload for manifest validation and FAT writes.
     # In particular a second build may replace the shared stage as we run.
     staged = {name: (args.stage_dir / name).read_bytes() for name in required_stage}
+    if not native and any(word.partition(b"=")[0] in (b"q8b-dpu", b"vmm-hide")
+                          for word in staged["BOOT_ARGS.TXT"].split()):
+        raise SystemExit("DPU boot arguments require the m5-init standalone profile")
     if not native and b"[q8b-gpu]" in staged["kernel.macho"]:
         raise SystemExit("The Adreno kernel requires the m5-init standalone profile")
     if not native and "kernel.macho.gpuaddon" in staged:
@@ -168,6 +197,8 @@ def build_esp(args, work):
         raise SystemExit("Resident graphics require standalone auto boot with persistent Data")
     if persistent:
         manifest = json.loads((args.stage_dir / "manifest.json").read_text())
+        if not native and "dpu_mode" in manifest:
+            raise SystemExit("DPU stage requires the m5-init standalone profile")
         if manifest["profile"] != cfg["Q8B_BOOT_PROFILE"] or manifest["boot_mode"] != boot_mode:
             raise SystemExit(f"Restage {cfg['Q8B_BOOT_PROFILE']} for {boot_mode} boot")
         files = manifest["files"]
@@ -181,17 +212,12 @@ def build_esp(args, work):
         if ("data-init-empty=1" not in params or "log-reserve=1024" not in params
                 or any(s.startswith("data-reset=") for s in params)):
             raise SystemExit("Restage with blank-only Data initialization")
-        if resident:
+        if native:
+            graphics = m5_stage_metadata(staged, manifest, usb_host=args.usb_host, dpu_mode=args.dpu)
+        elif resident:
             if (manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != boot_args
                     or sorted(manifest["adt_memory_map"]) != sorted(m4_standalone.GRAPHICS_MEMORY_MAP)):
                 raise SystemExit("Inconsistent standalone graphics manifest")
-        if native:
-            graphics = m5_metadata(staged, manifest["original_trustcache"], manifest["data_volume_uuid"],
-                                   usb_host=args.usb_host)
-            if any(type(manifest.get(key)) is not int or manifest[key] != graphics[key]
-                   for key in ("gpu_mode", "memory_mib", "addon_files")):
-                raise SystemExit("Inconsistent M5 GPU, ADT or addon count")
-        elif resident:
             m4_standalone.validate_boot_args(boot_args, usb_host=args.usb_host)
             if args.usb_host:
                 m4_standalone.validate_kernel(staged["kernel.macho"], usb_host=True)

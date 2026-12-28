@@ -93,6 +93,7 @@ def build_adreno():
         objects.append(firmware_object(output))
         inputs = sources + sorted(driver.glob("*.h")) + sorted(smmu.glob("*.h"))
         inputs += sorted(KITS.glob("Q8BAdreno*.h")) + sorted(KITS.glob("Q8BGmu*.h"))
+        inputs.append(KITS / "Q8BScanout.h")
         report = {path.name: sha256(path.read_bytes()).hexdigest() for path in inputs}
         report.update({name: pair[1] for name, pair in m5_firmware.FIRMWARE.items()})
         (output / "build-report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")

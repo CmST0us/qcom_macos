@@ -34,7 +34,8 @@
 | USB MP（Linux `usb_2`） | `0x0a400000` | SPI 133，INTID 165 | SID `0x800`，USB-A 固定 Host，4 HS + 2 SS |
 | USB 主口（Linux `usb_0`） | `0x0a600000` | SPI 803，INTID 835 | SID `0x820`，ADB 和 Fastboot UDC |
 | USB 副口（Linux `usb_1`） | `0x0a800000` | SPI 810，INTID 842 | SID `0x860`，独立控制器 |
-| MDSS / DPU | `0x0ae00000` / `0x1000`（主体 `0x0ae01000/0x8f000`） | SPI `0x53`（83） | Apps SMMU `SID 0x1000`（mask `0x402`） |
+| MDSS0 / DPU 8.0 | `0x0ae00000` / `0x1000`（主体 `0x0ae01000/0x8f000`） | SPI `0x53`（83） | Apps SMMU `SMR[4]=0x84021000`（SID `0x1000`、掩码 `0x402`），独占 CB4，固件初始 `SCTLR=0xe0` |
+| 固件 HDMI 管线 | VIG2 `+0x9000`、CTL2 `+0x18000`、LM2 `+0x47000`、INTF6 `+0x3b000` | 轮询物理帧计数 | 相对 MDSS0。PP2 经 DP2 输出，源地址 `+0x9014`，刷新 `+0x18018` 的 bit 2，帧计数 `+0x3b0ac`。第 103 轮实测 59.999 Hz |
 
 ## LUN 0（`KLUDG4UHGC-B0E1`，4096 B 逻辑扇区，共 `31,246,336` 块）布局
 

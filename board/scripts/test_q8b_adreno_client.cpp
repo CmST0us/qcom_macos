@@ -5,6 +5,7 @@
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoUserClient.h"
 #include "ArmSmmu4KMmio.h"
+#include <atomic>
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -45,6 +46,9 @@ Process *current = &probe;
 bool online = true;
 unsigned taskRefs, maps, spinLocks, clockReads, registerReads, cacheReads;
 unsigned shutdownCalls, acknowledgements, sleepCount;
+unsigned scanMode, dpuShutdownCalls;
+bool restoreOk = true;
+void (*releaseDisplay)();
 void (*onSleep)();
 std::vector<std::string> messages;
 std::mutex logMutex;
@@ -286,14 +290,49 @@ public:
 };
 
 bool q8b_gpu_healthy() { return online; }
+extern "C" boolean_t PE_parse_boot_argn(const char *key, void *value, int bytes) {
+    if (strcmp(key, "q8b-dpu") || !scanMode) return false;
+    assert(bytes == int(sizeof(scanMode)));
+    memcpy(value, &scanMode, sizeof(scanMode));
+    return true;
+}
+// The fixture's IOLock aborts on contention. Model a sleeping GPU gate
+// for this publisher only, keeping its lock ownership assertions.
+static IOLock *scanGate;
+static std::mutex scanMutex;
+static std::atomic<bool> queued;
+static void hostLock(IOLock *lock) {
+    if (lock == scanGate && !scanMutex.try_lock()) {
+        queued.store(true);
+        scanMutex.lock();
+    }
+    IOLockLock(lock);
+}
+static void hostUnlock(IOLock *lock) {
+    IOLockUnlock(lock);
+    if (lock == scanGate) scanMutex.unlock();
+}
+#define IOLockLock hostLock
+#define IOLockUnlock hostUnlock
 #define current_task hostTask
 #include "../package/Q8BAdrenoClient.cpp"
 #undef current_task
+#undef IOLockUnlock
+#undef IOLockLock
+
+extern "C" bool q8b_dpu_shutdown() {
+    assert(device->shuttingDown() && !device->gate->held);
+    assert(!device->submit.outstanding() && device->stats.submit == device->stats.done);
+    ++dpuShutdownCalls;
+    if (restoreOk && releaseDisplay) releaseDisplay();
+    return restoreOk;
+}
 
 extern "C" void q8b_gpu_clients_stopped() {
     assert(device->shuttingDown() && !device->gate->held);
     assert(device->stats.submit == device->stats.done && !device->submit.outstanding());
     assert(!device->cp->ring.outstanding() && online);
+    assert(dpuShutdownCalls == unsigned(device->scan.mode == 2));
     ++shutdownCalls;
 }
 
@@ -888,6 +927,177 @@ void shutdownTest(const std::string &scenario) {
     user->release();
     assert(!taskRefs && fixture.live.size() == heldPages);
 }
+
+// The fixture pins alternating 4 KiB pages. Reusing an interior PA through
+// another task exercises a real cross-VM alias with different endpoints.
+uint64_t scanImport(IOUserClient *client, uint64_t address, uint64_t iova, unsigned pages,
+                    uint64_t alias = 0) {
+    NativeAdrenoAbiBoImport request{address, uint64_t(pages) << 12};
+    NativeAdrenoAbiBoAllocReply reply{};
+    // Alias the user pages only. Page-table allocations during map need
+    // their own fresh backing from the host fixture.
+    const auto next = fixture.next_physical;
+    if (alias) fixture.next_physical = alias;
+    assert(!call(client, 16, &request, sizeof(request), &reply, sizeof(reply)));
+    if (alias) fixture.next_physical = next;
+    NativeAdrenoAbiBoMap map{reply.handle, iova, 3, 0, 2, 0};
+    NativeAdrenoAbiBoMapReply mapped{};
+    assert(!call(client, 3, &map, sizeof(map), &mapped, sizeof(mapped)));
+    return reply.handle;
+}
+
+Q8BScanTicket frontTicket{};
+void scanoutTest() {
+    assert(device->scan.mode == scanMode);
+    auto *server = openClient(ws);
+    const auto ib = newBo(server);
+    constexpr uint64_t imageVa = GpuClientVaStart + 0x1000000;
+    constexpr unsigned backing = 8306688 / 4096;
+    static_assert(backing == 2028 && kScanPages == 2025);
+    uint64_t a[kScanPages], b[kScanPages];
+    auto import = [&](unsigned index, uint64_t *pages) {
+        const uint64_t base = fixture.next_physical;
+        for (unsigned i = 0; i < kScanPages; ++i) pages[i] = base + 8192ull * i;
+        const uint64_t offset = index * 0x1000000ull;
+        return scanImport(server, 0x10000000 + offset, imageVa + offset, backing);
+    };
+    const uint64_t first = import(0, a);
+    const uint64_t second = import(1, b);
+    constexpr unsigned flags = NativeAdrenoManifestFlagHasManifest |
+                               NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
+    constexpr unsigned write = NativeAdrenoAccessFlagWrite;
+    struct Flex {
+        NativeAdrenoAbiSubmitManifestFlexHdr header;
+        NativeAdrenoAbiSubmitBuffer ib;
+        NativeAdrenoAbiSubmitAccess access;
+    } flex{};
+    flex.header.buffer_count = flex.header.access_count = 1;
+    flex.header.manifest_flags = flags;
+    flex.ib = {ib, GpuClientVaStart, 4};
+    flex.access = {first, 0, backing | write, 0};
+    NativeAdrenoAbiSubmitReply reply{};
+    auto send = [&](IOUserClient *client) {
+        return call(client, 21, &flex, sizeof(flex), &reply, sizeof(reply));
+    };
+    assert(!send(server) && reply.fence == 3);
+    Q8BScanTicket ticket{};
+    auto reserve = [&]() { return q8b_gpu_scan_reserve(a, kScanPages, &ticket); };
+    if (scanMode == 1) {
+        assert(reserve() == -2 && !ticket.serial);
+        finish(3);
+        assert(!wait(server, 3) && device->scan.completions == 1);
+        assert(device->scan.writers[0].fingerprint == q8b_scan_fingerprint(a, kScanPages));
+        assert(!server->clientClose());
+        server->release();
+        return;
+    }
+    assert(q8b_gpu_scan_reserve(a, kScanPages - 1, &ticket) == -1);
+    assert(q8b_gpu_scan_reserve(b, kScanPages, &ticket) == 1 && !ticket.serial);
+    std::swap(a[17], a[18]);
+    assert(reserve() == 1 && !ticket.serial);
+    std::swap(a[17], a[18]);
+    scanGate = device->gate;
+    device->scan.retrying = false;
+    ClientTrace holder(ClientEvent::Abi, Role::PlatformApp, NativeAdrenoMethodWaitFence);
+    device->lock(holder);
+    const auto sleeps = sleepCount;
+    std::thread display([&] { assert(reserve() == 1); });
+    while (!queued.load()) std::this_thread::yield();
+    device->unlock();
+    display.join();
+    scanGate = nullptr;
+    assert(sleepCount == sleeps && ticket.serial && ticket.target == 3 && ticket.done == 2);
+    assert(messages.back().find("op=abi r=app m=6 rc=1 serial=1 target=3") != std::string::npos);
+    const auto frames = device->scan.frames;
+    assert(ticket.writer == unsigned(ws.pid) && ticket.fingerprint == q8b_scan_fingerprint(a, kScanPages));
+    const auto serial = ticket.serial;
+    finish(3);
+    assert(!reserve() && ticket.done == 3 && ticket.serial == serial && sample().done == 1);
+    assert(device->scan.frames == frames);
+    assert(!wait(server, 3) && sample().done == 1);
+    auto forged = ticket;
+    ++forged.target;
+    q8b_gpu_scan_release(&forged);
+    assert(send(server) == kIOReturnBusy && cp.ring.lastSubmitted() == 3);
+
+    NativeAdrenoAbiSubmitScoped scoped{};
+    scoped.buffer_count = 1;
+    scoped.buffers[0] = flex.ib;
+    scoped.reserved = NativeAdrenoSubmitScopedImports | 1u;
+    scoped.buffers[1] = {first, 0, NativeAdrenoScopedImportReadWrite};
+    auto submitScoped = [&]() { return call(server, 5, &scoped, sizeof(scoped), &reply, sizeof(reply)); };
+    assert(submitScoped() == kIOReturnBusy);
+    scoped.buffers[1].handle = second;
+    scoped.buffers[1].bytes = NativeAdrenoScopedImportScanoutWrite;
+    assert(!submitScoped() && reply.fence == 4);
+    finish(4);
+    assert(!wait(server, 4));
+    Q8BScanTicket other{};
+    assert(!q8b_gpu_scan_reserve(b, kScanPages, &other));
+    assert(other.target == 4 && other.serial != serial && other.fingerprint == q8b_scan_fingerprint(b, kScanPages));
+    assert(!reserve() && ticket.target == 3 && ticket.done == 4);
+    NativeAdrenoAbiSubmitManifest manifest{};
+    manifest.base.buffer_count = 1;
+    manifest.base.buffers[0] = flex.ib;
+    manifest.manifest_flags = flags;
+    manifest.access_count = 1;
+    manifest.accesses[0] = {second, 5, 1u | write, 0};
+    auto submitManifest = [&]() { return call(server, 19, &manifest, sizeof(manifest), &reply, sizeof(reply)); };
+    assert(submitManifest() == kIOReturnBusy);
+    manifest.manifest_flags = 0;
+    manifest.access_count = 0;
+    assert(submitManifest() == kIOReturnBusy);
+    assert(call(server, 5, &manifest.base, sizeof(manifest.base), &reply, sizeof(reply)) == kIOReturnBusy);
+    scoped.buffers[1].bytes = NativeAdrenoScopedImportRead;
+    assert(!submitScoped() && reply.fence == 5);
+    finish(5);
+    assert(!wait(server, 5));
+
+    auto *alias = openClient(app);
+    flex.ib.handle = newBo(alias);
+    flex.access = {scanImport(alias, 0x20000000, imageVa, 1, a[517]), 0, write | 1u, 0};
+    assert(send(alias) == kIOReturnBusy && cp.ring.lastSubmitted() == 5);
+    assert(!alias->clientClose());
+    alias->release();
+    current = &ws;
+    frontTicket = ticket;
+    onSleep = [] {
+        assert(!device->gate->held);
+        q8b_gpu_scan_release(&frontTicket);
+        onSleep = nullptr;
+    };
+    manifest.manifest_flags = flags;
+    manifest.access_count = 1;
+    manifest.accesses[0] = {first, 0, kScanPages | write, 0};
+    assert(!submitManifest() && !onSleep && reply.fence == 6);
+    finish(6);
+    assert(reserve() == -1);
+    ticket = {};
+    assert(!reserve() && ticket.target == 6 && ticket.serial != serial);
+    q8b_gpu_scan_release(&frontTicket);
+    assert(submitManifest() == kIOReturnBusy);
+    q8b_gpu_scan_release(&other);
+    // A short WRITE after release cannot inherit the last frame's proof.
+    manifest.accesses[0] = {second, 5, 1u | write, 0};
+    assert(!submitManifest() && reply.fence == 7);
+    finish(7);
+    assert(!wait(server, 7));
+    other = {};
+    assert(q8b_gpu_scan_reserve(b, kScanPages, &other) == 1 && !other.serial);
+    // The display still owns a full ordered page index after GPU unmap.
+    NativeAdrenoAbiBoFree drop{first};
+    assert(!call(server, 4, &drop, sizeof(drop)));
+    assert(!reserve() && ticket.target == 6 && ticket.done == 7);
+    manifest.accesses[0] = {scanImport(server, 0x13000000, imageVa + 0x3000000, 1, a[617]), 0, write | 1u, 0};
+    assert(submitManifest() == kIOReturnBusy && cp.ring.lastSubmitted() == 7);
+    frontTicket = ticket;
+    releaseDisplay = [] { q8b_gpu_scan_release(&frontTicket); };
+    published->systemWillShutdown(kIOMessageSystemWillRestart);
+    assert(acknowledgements == 1 && dpuShutdownCalls == 1 && shutdownCalls == unsigned(restoreOk));
+    assert(device->scan.leased() == !restoreOk && reserve() == -2);
+    assert(!server->clientClose());
+    server->release();
+}
 } // namespace
 
 // A memory-backed MMU-500. The context fault register is write-one-to-clear.
@@ -909,6 +1119,10 @@ extern "C" ArmSmmu4KStatus ArmSmmu4KBindMmio(ArmSmmu4KMmio *m, ArmSmmu4KIo *out)
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 3);
     const unsigned mode = unsigned(std::atoi(argv[1]));
+    const std::string scenario = argc == 3 ? argv[2] : "";
+    if (scenario == "scan-probe") scanMode = 1;
+    if (scenario == "scan" || scenario == "scan-failed") scanMode = 2;
+    restoreOk = scenario != "scan-failed";
     boot();
     assert(!q8b_gpu_publish(cp, 2, 48) && !q8b_gpu_publish(cp, mode, 36));
     fenceWords[1] = 1;
@@ -917,6 +1131,11 @@ int main(int argc, char **argv) {
     assert(q8b_gpu_publish(cp, mode, 48) && !q8b_gpu_publish(cp, mode, 48));
     assert(device->submit.tableMode() == 1 && !cp.ring.preemption());
     if (argc == 3) {
+        if (scanMode) {
+            scanoutTest();
+            std::printf("PASS Q8B %s, GPU scanout identity and leases\n", argv[2]);
+            return 0;
+        }
         shutdownTest(argv[2]);
         std::printf("PASS Q8B shutdown %s\n", argv[2]);
         return 0;

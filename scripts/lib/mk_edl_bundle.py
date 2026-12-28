@@ -14,7 +14,7 @@ import zlib
 from pathlib import Path
 
 import m4_standalone
-from mk_esp_image import m5_metadata, parse_kv_config, read_m5_esp, sha256_file, validate_m5_layout
+from mk_esp_image import image_config, m5_metadata, read_m5_esp, sha256_file
 
 EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 LINUX_DATA_GUID = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
@@ -272,7 +272,7 @@ echo "[flash-fastboot] DONE"
 '''
 
 
-def validate_m5_esp(image, meta, *, usb_host):
+def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0):
     size = image.stat().st_size
     with image.open("rb") as stream:
         bpb = stream.read(512)
@@ -283,15 +283,27 @@ def validate_m5_esp(image, meta, *, usb_host):
     staged = read_m5_esp(image, usb_fastboot=meta["usb_fastboot"])
     data = meta["m3b"]
     graphics = meta["m5"]
-    actual = m5_metadata(staged, graphics["original_trustcache_sha256"], data["data_volume_uuid"], usb_host=usb_host)
+    actual = m5_metadata(staged, graphics["original_trustcache_sha256"], data["data_volume_uuid"],
+                         usb_host=usb_host, dpu_mode=dpu_mode)
     if (actual != graphics or any(type(graphics[k]) is not type(v) for k, v in actual.items())
             or data["data_sha256"] != hashlib.sha256(staged["scratch-data.img"]).hexdigest()
             or data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"]).hexdigest()):
         raise SystemExit("M5 ESP contents do not match the graphics or Data metadata")
 
 
+def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode):
+    target = cfg["Q8B_TARGET_NAME"]
+    if usb_host:
+        target += "-host"
+    if usb_fastboot:
+        target += "-usb"
+    if dpu_mode:
+        target += "-dpu2"
+    return target
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--esp-image", type=Path, required=True)
     ap.add_argument("--userdata-image", type=Path, required=True)
@@ -299,15 +311,13 @@ def main() -> int:
     ap.add_argument("--usb-fastboot", action="store_true")
     ap.add_argument("--usb-host", action="store_true")
     ap.add_argument("--copy-userdata", action="store_true", help="Copy userdata-root.img instead of creating a portable relative symlink")
-    args = ap.parse_args()
+    args = m4_standalone.parse_standalone_args(ap)
 
-    cfg = parse_kv_config(args.config)
+    cfg = image_config(args.config, args.dpu)
     layout = cfg["Q8B_FLASH_LAYOUT"]
     profile = cfg["Q8B_BOOT_PROFILE"]
     resident = profile in m4_standalone.RESIDENT_PROFILES
     native = profile == "m5-init"
-    if native:
-        validate_m5_layout(cfg)
     if layout != "standalone":
         raise SystemExit(f"edl-bundle requires Q8B_FLASH_LAYOUT=standalone (got {layout}); dualboot preserves Ubuntu on sda2")
 
@@ -356,7 +366,7 @@ def main() -> int:
                     or meta.get("fat_bps") != 512 or not meta.get("has_data_ramdisk")):
                 raise SystemExit("Resident graphics require a standalone 512-byte FAT ESP with Data")
             if native:
-                validate_m5_esp(args.esp_image, meta, usb_host=args.usb_host)
+                validate_m5_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu)
             else:
                 m4_standalone.validate_boot_args(meta["m4"]["boot_args"], usb_host=args.usb_host)
         data = meta.get("m3b", {})
@@ -415,7 +425,7 @@ def main() -> int:
     (args.out_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
     info = {
-        "target": cfg["Q8B_TARGET_NAME"] + ("-host" if args.usb_host else "") + ("-usb" if args.usb_fastboot else ""),
+        "target": release_target(cfg, usb_host=args.usb_host, usb_fastboot=args.usb_fastboot, dpu_mode=args.dpu),
         "usb_fastboot": args.usb_fastboot,
         "layout": layout,
         "boot_mode": cfg["Q8B_BOOT_MODE"],

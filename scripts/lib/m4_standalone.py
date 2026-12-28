@@ -87,9 +87,34 @@ GRAPHICS_ARGS = (
     "q8b-hid=1 aks-keybag=1 data-fua=1 launchdsuffix=release"
 )
 NATIVE_GRAPHICS_ARGS = GRAPHICS_ARGS.replace("q8b-metal=1", "q8b-gpu=4 q8b-metal=2")
+# NativeLegacyDisplay defaults to transfer=1. Spend those bytes on the board
+# selector and the WindowServer-only display policy, as in the RAM trial.
+DPU_GRAPHICS_ARGS = NATIVE_GRAPHICS_ARGS.replace("offline-legacy-transfer=1", "q8b-dpu=2 vmm-hide=WindowServer")
 
 
-def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0):
+def parse_standalone_args(parser):
+    parser.add_argument("--dpu", choices=("0", "2"), action="append", help="M5 resident display mode")
+    args = parser.parse_args()
+    if args.dpu and len(args.dpu) != 1:
+        parser.error("Specify --dpu only once")
+    args.dpu = int(args.dpu[0]) if args.dpu else 0
+    return args
+
+
+def validate_dpu_mode(dpu_mode, *, native, trial=False):
+    modes = (0, 1, 2) if trial else (0, 2)
+    if type(dpu_mode) is not int or dpu_mode not in modes or (dpu_mode and not native):
+        raise SystemExit("M5_DPU requires native M5 graphics and mode 1 is one-shot only")
+
+
+def graphics_args(gpu_mode, dpu_mode):
+    validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
+    if dpu_mode:
+        return DPU_GRAPHICS_ARGS
+    return NATIVE_GRAPHICS_ARGS if gpu_mode == 4 else GRAPHICS_ARGS
+
+
+def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0):
     # Q8BStart reads at most 990 ASCII bytes from BOOT_ARGS.TXT.
     if not args.isascii() or not args.isprintable() or len(args) > 990:
         raise SystemExit("Resident boot arguments would be truncated or changed by Q8BStart")
@@ -97,10 +122,15 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0):
     keys = {word.partition("=")[0] for word in words}
     if type(gpu_mode) is not int or gpu_mode not in RESIDENT_PROFILES.values():
         raise SystemExit("Unsupported resident graphics mode")
+    graphics = graphics_args(gpu_mode, dpu_mode)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
                  "exc-name", "q8b-ram", "q8b-rtc", "q8b-login-trace", "lab"}
+    if dpu_mode:
+        forbidden.add("offline-legacy-transfer")
+    else:
+        forbidden.update(("q8b-dpu", "vmm-hide"))
     if gpu_mode == 4:
-        allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid"}
+        allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid", "q8b-dpu"}
         forbidden.update(key for key in keys if key.startswith("q8b-") and key not in allowed)
         forbidden.update(("serial", "q8s", "autoreset-clean", "boot-ui-trace", "boot-ui-focus3",
                           "diag-export", "exec-log", "storage-probe"))
@@ -116,20 +146,22 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0):
         "vc-text=0 window-auto=0 native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 "
         "smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks=1 aks-sls=3 data-init-empty=1 "
         "aks-data-identity=2 data-persist=2 log-reserve=1024 apfs-boot-shim=1 "
-    ) + (NATIVE_GRAPHICS_ARGS if gpu_mode == 4 else GRAPHICS_ARGS)
+    ) + graphics
     missing = set(required.split()).difference(words)
     if missing:
         raise SystemExit(f"Missing resident boot arguments: {sorted(missing)}")
 
 
-def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0):
+def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0):
+    validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
     if (type(gpu_mode) is not int or gpu_mode not in RESIDENT_PROFILES.values()
             or (b"[q8b-gpu]" in kernel) != (gpu_mode == 4)):
         raise SystemExit("Resident profile and Adreno kernel marker [q8b-gpu] do not match")
     if usb_host and (b"Q8BUsbXhci" not in kernel or b"[q8b-usb]" not in kernel):
         raise SystemExit("Rebuild m3b-kernel with Q8B USB host support")
     metal = (b"NativeAdrenoMetal", b"Q8BAdrenoClient", b"data-init-empty") if gpu_mode == 4 else (b"Q8BSoftwareMetal",)
-    for marker in (b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BEthernet", b"q8b-hid", b"aks-keybag", *metal):
+    dpu = (b"[q8b-dpu] mode=2 rc=", b"vmm-hide") if dpu_mode else ()
+    for marker in (b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BEthernet", b"q8b-hid", b"aks-keybag", *metal, *dpu):
         if marker not in kernel:
             raise SystemExit(f"Missing resident graphics kernel marker {marker.decode()}")
 
@@ -396,10 +428,10 @@ def _check_renderer(files, entries, *, activation, turnip=False):
     return _probe_cdhash(binary, RENDER_JOB, signature, limit)
 
 
-def _check_mount_helper(entries, trust):
+def _check_mount_helper(entries, trust, *, dpu_mode):
     # The mount helper belongs exclusively to module four, before the Metal module.
     _, mount = entries.pop(MOUNT_PROGRAM)
-    _, limit, signature, _ = _probe_commands(mount)
+    body_start, limit, signature, _ = _probe_commands(mount)
     mount_hash = _probe_cdhash(mount, "org.unixnu.q8b.apfs_boot_util", signature, limit)
     if len(trust) < 24:
         raise SystemExit("Missing M5 trust modules")
@@ -408,6 +440,8 @@ def _check_mount_helper(entries, trust):
             or end > len(trust) or struct.unpack_from("<I16xI", trust, start) != (2, 1)
             or trust[start + 24:end] != mount_hash + struct.pack("<I", 2)):
         raise SystemExit("M5 APFS helper and trust module do not match")
+    if dpu_mode and not re.search(rb"\bCAEnableIOSurfaceCompression\b", mount[body_start:limit]):
+        raise SystemExit("M5_DPU requires CAEnableIOSurfaceCompression in the signed APFS mount helper")
 
 
 def _check_m5_binaries(files, entries, gpu_mode):
@@ -459,8 +493,9 @@ def _check_m5_binaries(files, entries, gpu_mode):
 
 
 def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False,
-                      trial_flags=None, require_renderer=False, gpu_mode=0, resident=False) -> set[bytes]:
+                      trial_flags=None, require_renderer=False, gpu_mode=0, resident=False, dpu_mode=0) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
+    validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
     if sum((activation, login, auth)) > 1:
         raise SystemExit("Choose one RAM diagnostic mode")
     if resident and (gpu_mode not in RESIDENT_PROFILES.values() or activation or login or auth):
@@ -473,7 +508,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     validate_gpu_addon(files, gpu_mode, resident=resident)
     probes = []
     if gpu_mode in M5_FILES:
-        _check_mount_helper(entries, trust)
+        _check_mount_helper(entries, trust, dpu_mode=dpu_mode)
         probes.extend(_check_m5_binaries(files, entries, gpu_mode))
     elif require_renderer:
         probes.append(_check_renderer(files, entries, activation=activation))
@@ -530,17 +565,21 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     return files
 
 
-def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None, gpu_mode=0, resident=False) -> int:
+def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None, gpu_mode=0, resident=False,
+                      dpu_mode=0) -> int:
     """Check the selected graphics runtime and return the expected BootLog A files count."""
     files = validate_sidecars(addon, trust, auth=auth, trial_flags=trial_flags,
-                              require_renderer=True, gpu_mode=gpu_mode, resident=resident)
+                              require_renderer=True, gpu_mode=gpu_mode, resident=resident, dpu_mode=dpu_mode)
     return len(files)
 
 
-def validate_runtime(stage: Path, original_path: Path, *, gpu_mode=0):
+def validate_runtime(stage: Path, original_path: Path, *, gpu_mode=0, dpu_mode=0):
     trust = (stage / "kernel.macho.trustcache").read_bytes()
-    validate_renderer((stage / "kernel.macho.gpuaddon").read_bytes(), trust, gpu_mode=gpu_mode, resident=True)
-    validate_original_trust(trust, hashlib.sha256(original_path.read_bytes()).hexdigest())
+    validate_renderer((stage / "kernel.macho.gpuaddon").read_bytes(), trust, gpu_mode=gpu_mode,
+                      resident=True, dpu_mode=dpu_mode)
+    original_trust = hashlib.sha256(original_path.read_bytes()).hexdigest()
+    validate_original_trust(trust, original_trust)
+    return original_trust
 
 
 def validate_original_trust(trust, expected_sha256):

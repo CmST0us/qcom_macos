@@ -126,9 +126,20 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-print(run([sys.executable, ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
-
 obj = OUT / "NativeLegacyDisplay.o"
+driver = ROOT / "drivers/GopFramebuffer"
+if adreno:
+    # Compile a local copy. The component checkout is shared by the M4 and M5 builds.
+    original = driver / "NativeLegacyDisplay.cpp"
+    hook = DEVICE / "patches/gpu/q8b-dpu-display.patch"
+    source = OUT / original.name
+    source.unlink(missing_ok=True)
+    run(["patch", "-s", "-f", "-F", "0", "-o", source, original, hook])
+    compile_cpp(source, obj, [f"-I{driver}", f"-I{KITS}"])
+    check_object(obj.read_bytes(), obj.name)
+else:
+    print(run([sys.executable, ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+
 raw = obj.read_bytes()
 symbols = object_symbols(raw)
 entries = object_vtable(raw, symbols, "__ZTV19NativeLegacyDisplay", len(slots) + 1)
@@ -158,6 +169,8 @@ run([llvm / "llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
      "--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp", obj, late])
 objects = [late, *relocated_bindings(OUT, "original", bindings)]
 sources = [KITS / name for name in ("Q8BDisplay.cpp", "Q8BSurface.cpp", "Q8BUart.cpp", "Q8BConsole.cpp")]
+if adreno:
+    sources.append(KITS / "Q8BDpu.cpp")
 for source in sources:
     dest = OUT / (source.stem + ".o")
     compile_cpp(source, dest, graphics_flags)
@@ -217,7 +230,6 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-driver = ROOT / "drivers/GopFramebuffer"
 inputs = [accelerator_path, driver / "NativeLegacyDisplay.cpp", *sorted(driver.glob("*.h"))]
 inputs += [ROOT / "kits/q8b" / source.name for source in sources]
 inputs.append(ROOT / "kits/q8b/Q8BUart.h")
@@ -225,6 +237,8 @@ inputs.append(ROOT / "kits/q8b/Q8BEthernet.h")
 inputs += sorted((ROOT / "kits/q8b").glob("Q8BRender*.h"))
 inputs += sorted((ROOT / "kits/q8b").glob("Q8BUsb*.h"))
 if adreno:
+    inputs += [OUT / "NativeLegacyDisplay.cpp", ROOT / "kits/q8b/Q8BScanout.h"]
+    inputs += sorted((ROOT / "kits/q8b").glob("Q8BDpu*.h"))
     inputs.append(ROOT / "build/q8b-adreno/build-report.json")
 report = {
     "archive_sha256": digest(archive),
@@ -235,4 +249,4 @@ report = {
     "usb_abi_sha256": digest(usb_abi),
 }
 (OUT / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
-print(f"PASS: Q8B GOP CPU display ({len(slots)} slots, {len(bindings)} bindings)")
+print(f"PASS: Q8B display ({len(slots)} slots, {len(bindings)} bindings, DPU={int(adreno)})")

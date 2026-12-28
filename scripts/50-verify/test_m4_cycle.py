@@ -52,7 +52,8 @@ class CycleTests(unittest.TestCase):
             work = self.root / args[0].split("=", 1)[1]
             self.assertIn("M4_SESSION=setup", args)
             self.assertIn("M3B_SECONDS=300", args)
-            gpu = int(dict(arg.split("=", 1) for arg in args)["M5_GPU"])
+            options = dict(arg.split("=", 1) for arg in args)
+            gpu, dpu = int(options["M5_GPU"]), int(options["M5_DPU"])
             trial = dict(tag=TAG, profile="m3b-resume", delta_format="QFD3",
                          ram_trial="setup", boot_args=RAM_ARGS, uart_ethernet=True,
                          shot_stats=True, live_progress=True)
@@ -69,6 +70,10 @@ class CycleTests(unittest.TestCase):
                 trial["boot_args"] += f" q8b-login-trace=1 q8b-gpu={gpu} q8b-metal={2 if gpu == 4 else 1}"
                 if self.error != "missing_gpu":
                     trial["gpu_mode"] = gpu
+            if dpu:
+                trial["boot_args"] += f" q8b-dpu={dpu} vmm-hide=WindowServer dpu-scanout=0 gop-hw-vblank=0"
+                if self.error != "missing_dpu":
+                    trial["dpu_mode"] = dpu
             if "M4_USB=1" in args and self.error != "missing_usb":
                 trial["boot_args"] += " q8b-usb=1"
             trial.update(self.trial_changes)
@@ -197,6 +202,63 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(json.loads((self.trial / "trial.json").read_bytes())["gpu_mode"], 3)
         self.assertEqual(self.calls[-1], "m4-display-verify")
 
+    def test_dpu_selection_reaches_the_ram_trial_from_the_environment(self):
+        (self.root / "lab.dbr").touch()
+        for goal, seed in (("display", ""), ("desktop", "lab.dbr")):
+            for mode in (None, "1", "2"):
+                env = dict(M4_GOAL=goal, M4_RAM_SEED=seed, M3B_SECONDS="300", M5_GPU="4")
+                if mode is not None:
+                    env["M5_DPU"] = mode
+                self.calls.clear()
+                with self.subTest(goal=goal, mode=mode), patch.dict(os.environ, env, clear=True), \
+                        patch.object(sys, "argv", ["m4-cycle.py", "--preflight"]), patch("os.umask"):
+                    CYCLE["main"]()
+                    self.assertCountEqual(self.calls, ["_m4-pack", "-j4", "check"])
+                    trial = json.loads((self.trial / "trial.json").read_bytes())
+                    if mode is None:
+                        self.assertNotIn("dpu_mode", trial)
+                        self.assertNotIn("q8b-dpu", trial["boot_args"])
+                    else:
+                        self.assertEqual(trial["dpu_mode"], int(mode))
+                        self.assertIn(f"q8b-dpu={mode}", trial["boot_args"].split())
+
+    def test_dpu_requires_native_gpu_and_unsnapshotted_display_or_desktop(self):
+        self.assertEqual(self.params("display", 180, "", gpu="4")["M5_DPU"], 0)
+        for dpu in ("", "-1", "3", "02", "1 2", "true"):
+            with self.subTest(dpu=dpu), self.assertRaisesRegex(ValueError, "M5_DPU"):
+                self.params("display", 180, "", gpu="4", dpu=dpu)
+        for dpu in ("1", "2"):
+            for gpu in ("0", "1", "2", "3"):
+                with self.subTest(dpu=dpu, gpu=gpu), self.assertRaisesRegex(ValueError, "M5_DPU"):
+                    self.params("display", 180, "", gpu=gpu, dpu=dpu)
+            for goal in ("setup", "account", "full", "signin"):
+                with self.subTest(dpu=dpu, goal=goal), self.assertRaisesRegex(ValueError, "M5_GPU"):
+                    self.params(goal, 300, "", gpu="4", dpu=dpu)
+            for snapshot in ("save", "restore"):
+                with self.subTest(dpu=dpu, snapshot=snapshot), self.assertRaisesRegex(ValueError, "M5_GPU"):
+                    self.params("display", 180, "", gpu="4", dpu=dpu, snapshot=snapshot)
+
+    def test_dpu_mismatch_stops_before_preflight_and_publication(self):
+        native = RAM_ARGS + " q8b-login-trace=1 q8b-gpu=4 q8b-metal=2"
+        direct = native + " q8b-dpu=2 vmm-hide=WindowServer dpu-scanout=0 gop-hw-vblank=0"
+        for mode, change in (
+                ("0", dict(dpu_mode=0)), ("2", dict(boot_args=direct + " fb-gpu=1")),
+                ("0", dict(dpu_mode=2)), ("0", dict(boot_args=direct)),
+                ("1", dict(dpu_mode=True)), ("2", dict(dpu_mode=2.0)), ("2", dict(dpu_mode=1)),
+                ("2", {}), ("2", dict(boot_args=native)),
+                ("2", dict(boot_args=direct.replace("q8b-dpu=2", "q8b-dpu=1"))),
+                ("2", dict(boot_args=direct.replace(" vmm-hide=WindowServer", ""))),
+                ("2", dict(boot_args=direct.replace("dpu-scanout=0", "dpu-scanout=1"))),
+                ("2", dict(boot_args=direct.replace("gop-hw-vblank=0", "gop-hw-vblank=1")))):
+            self.calls.clear()
+            self.trial_changes = change
+            self.error = None if change else "missing_dpu"
+            with self.subTest(mode=mode, change=change), self.assertRaisesRegex(ValueError, "M5_DPU"):
+                self.cycle("display", self.params("display", 300, "", gpu="4", dpu=mode), 4, True)
+            self.assertEqual(self.calls, ["_m4-pack"])
+            self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
+            self.assertFalse((self.trial / "trial.json").exists())
+
     def test_gpu_desktop_with_usb_uses_the_desktop_verifier(self):
         (self.root / "lab.dbr").touch()
         self.stats["account_exit_code"] = 17
@@ -257,6 +319,16 @@ class CycleTests(unittest.TestCase):
                     self.assertIn("--uart", command)
                     self.assertEqual(command[command.index("--session") + 1], "setup")
                     self.assertEqual("--ram-seed" in command, bool(seed))
+
+    def test_make_passes_only_selected_dpu_modes_to_the_bundle(self):
+        for backend in ("host", "docker"):
+            for mode in ("0", "1", "2"):
+                with self.subTest(backend=backend, mode=mode):
+                    config = self.params("display", 180, "", gpu="4", dpu=mode)
+                    _, bundle = self.pack_commands(backend, config)
+                    self.assertEqual(bundle.count("--dpu"), int(mode != "0"))
+                    if mode != "0":
+                        self.assertEqual(bundle[bundle.index("--dpu") + 1], mode)
 
     def test_dedicated_native_build_keeps_both_kernel_targets(self):
         recipe = subprocess.run(

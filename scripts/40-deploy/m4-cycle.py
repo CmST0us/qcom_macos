@@ -29,11 +29,13 @@ WINDOWS = {"display": 150, "setup": 300, "account": 720, "desktop": 300, "signin
 GUIDES = ("off", "chooser", "form")
 
 
-def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0"):
+def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0"):
     if gpu not in ("0", "1", "2", "3", "4"):
         raise ValueError("M5_GPU 需要为 0、1、2、3 或 4")
     if gpu != "0" and (goal not in ("display", "desktop") or snapshot):
         raise ValueError("M5_GPU 仅用于关闭快照的 display 或 desktop RAM 试验")
+    if dpu not in ("0", "1", "2") or (dpu != "0" and gpu != "4"):
+        raise ValueError("M5_DPU 为 0、1 或 2，启用时需要 M5_GPU=4")
     if usb not in ("0", "1"):
         raise ValueError("M4_USB 需要为 0 或 1")
     if usb == "1" and (goal not in ("display", "desktop") or snapshot):
@@ -54,7 +56,7 @@ def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0"):
     if not 100 <= seconds <= maximum:
         raise ValueError(f"{goal} 试验观察窗口为 100–{maximum} 秒")
     return {"M4_GOAL": goal, "M4_SESSION": "signin" if goal == "signin" else "setup",
-            "M4_USB": int(usb), "M5_GPU": int(gpu), "M4_SNAPSHOT": snapshot,
+            "M4_USB": int(usb), "M5_GPU": int(gpu), "M5_DPU": int(dpu), "M4_SNAPSHOT": snapshot,
             "M4_TRACE": trace, "M4_UART": 1, "M4_MEMORY_MIB": 12256, "M3B_SECONDS": seconds,
             "M4_RAM_SEED": seed, "M4_RAM_FIRST_INSTALL": int(bool(seed) and goal != "desktop")}
 
@@ -168,6 +170,14 @@ def prepare(config, jobs, timing, preflight):
             raise ValueError("试验清单与 M4_USB 选择不一致")
         gpu = config.get("M5_GPU", 0)
         check_gpu_trial(trial, words, gpu)
+        dpu = config.get("M5_DPU", 0)
+        selected = [word for word in words if word.partition("=")[0] in ("q8b-dpu", "vmm-hide")]
+        if (("dpu_mode" in trial) != bool(dpu)
+                or type(trial.get("dpu_mode", 0)) is not int or trial.get("dpu_mode", 0) != dpu
+                or selected != ([f"q8b-dpu={dpu}", "vmm-hide=WindowServer"] if dpu else [])
+                or (dpu and not {"dpu-scanout=0", "gop-hw-vblank=0"}.issubset(words))
+                or (dpu and any(w.partition("=")[0] == "fb-gpu" and w != "fb-gpu=0" for w in words))):
+            raise ValueError("试验清单与 M5_DPU 选择不一致")
         if (CAPTURES / trial["tag"]).exists():
             raise ValueError("本次试验标签已被使用，请重新打包")
         if snapshot_mode(trial) != (config.get("M4_SNAPSHOT") or None):
@@ -292,7 +302,7 @@ def main():
     try:
         config = parameters(args.goal, seconds, os.getenv("M4_RAM_SEED", ""),
                             snapshot=os.getenv("M4_SNAPSHOT", ""), usb=os.getenv("M4_USB", "0"),
-                            gpu=os.getenv("M5_GPU", "0"))
+                            gpu=os.getenv("M5_GPU", "0"), dpu=os.getenv("M5_DPU", "0"))
         if not args.preflight:
             check_bench(DEVICE["ADB"][-1], os.getenv("Q8B_POWER_PORT", "3"))
         with redirect_stdout(BenchOutput(sys.stdout)):

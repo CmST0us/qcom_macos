@@ -77,7 +77,7 @@ def print_row(item):
           f"语言={value('chooser_s')}  设置={value('setup_stable_s')}  "
           f"账户退出码={value('account_exit_code')}  APFS创建6={creation}  APFS读取6={reading}  "
           f"OD5103={value('od5103_s')}  PAM9={value('pam9_s')}  "
-          f"桌面四进程={value('four_processes_s')}  GOP帧={value('gop_frame')}")
+          f"桌面四进程={value('four_processes_s')}  截图帧={value('gop_frame')}")
     stages = (("od_unlock_write_error_s", "OD 写卷记录失败"), ("od_unlock_read_error_s", "OD 读卷记录失败"),
               ("od_change_success_s", "OD 改密成功"), ("pam_account_s", "PAM 开始账户检查"),
               ("session_authenticated_s", "会话认证标志设置成功"))

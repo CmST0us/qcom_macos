@@ -1,4 +1,4 @@
-"""Decode Q8B graphics evidence from one BootLog window and its matching GOP export."""
+"""Decode Q8B graphics evidence from one BootLog window and its matching display export."""
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -571,7 +571,16 @@ def _session_pids(ui):
     return pids
 
 
-def _check_desktop(readings, frame, alert):
+def display_generation(state, *, direct=False):
+    """Count completed transfers or confirmed physical flips, never software vsyncs."""
+    key = "direct" if direct else "copy"
+    count = state.get(key, "")
+    if not re.fullmatch(r"[0-9]{1,10}", count) or int(count) > 0xffffffff:
+        raise ValueError(f"缺少有效的 GOP {key} 计数")
+    return int(count)
+
+
+def _check_desktop(readings, frame, alert, *, direct=False):
     now, ui, gop = readings[-1]
     if (any(int(ui.get(key, "0")) < 2 for key in ("ws", "login", "finder", "dock"))
             or ui.get("setup") != "0" or ui.get("chooser") != "0"):
@@ -593,26 +602,23 @@ def _check_desktop(readings, frame, alert):
     if boundary >= published - 1:
         raise ValueError("抓帧前后桌面会话发生切换或观测时间异常")
 
-    # The GOP counter is cumulative for this boot. BootLog samples it before
-    # exporting and reports the result on the next tick, possibly after more copies.
-    previous_copy = 0
+    # BootLog samples the frame count before exporting and publishes the
+    # result on the next tick, possibly after more presents.
+    previous = 0
     previous_time = -1
     for index, (timestamp, item, state) in enumerate(readings):
         if index < boundary and not state:
             continue  # No GOP row before the driver starts.
-        count = state.get("copy", "")
-        if not re.fullmatch(r"[0-9]{1,10}", count):
-            raise ValueError("缺少有效的 GOP copy 计数")
-        copies = int(count)
-        if not previous_copy <= copies <= 0xffffffff:
-            raise ValueError("GOP copy 计数回退或越界")
+        generation = display_generation(state, direct=direct)
+        if previous > generation:
+            raise ValueError("显示帧计数回退")
         # The process list is sampled just after GOP. A redraw on the login
         # page can still be the newest copy in the first complete desktop slot.
-        if index in (boundary, boundary + 1) and frame <= copies:
+        if index in (boundary, boundary + 1) and frame <= generation:
             raise ValueError("GOP 导出仍是桌面会话确认前的旧帧")
-        if index == published and not previous_copy <= frame <= copies:
-            raise ValueError("GOP 抓帧号超出导出前后两次 copy 计数范围")
-        previous_copy = copies
+        if index == published and not previous <= frame <= generation:
+            raise ValueError("抓帧号超出导出前后两次显示帧计数范围")
+        previous = generation
         if index < boundary:
             continue
         # At the boundary the GOP can still name the last client after it exited.
@@ -737,15 +743,22 @@ def graphics(directory: Path, window, h, trial, desktop):
         raise ValueError("GOP 显示服务尚未完成注册")
     status, frame, checksum = gop.get("shot", "").split("/")
     from m5_gpu import check_gpu
-    if status != "1" or int(frame) != h.get("export_generation") or not 0 < int(frame) <= int(gop.get("copy", "0")):
+    from m5_dpu import check_dpu
+    direct = trial.get("dpu_mode") == 2
+    if (status != "1" or int(frame) != h.get("export_generation")
+            or not 0 < int(frame) <= display_generation(gop, direct=direct)):
         check_gpu(trial, _slots(window, h, tag), now)
+        check_dpu(trial, _slots(window, h, tag), now, directory=directory)
         raise ValueError("缺少本次已完成的 GOP 帧导出")
     check_export(h, 31246080)
     pixels = read_frame((directory / "display.bin").read_bytes(), tag, int(checksum, 16))
     png = directory / "display.png"
     write_png(png, pixels)
-    print(f"[GOP] {WIDTH}x{HEIGHT} frame={frame} adler32={checksum} {png}")
+    output = "DPU" if direct else "GOP"
+    print(f"[{output}] {WIDTH}x{HEIGHT} frame={frame} adler32={checksum} {png}")
     check_gpu(trial, _slots(window, h, tag), now, directory=directory)
+    check_dpu(trial, _slots(window, h, tag), now, directory=directory,
+              messages=_messages(window, h) if direct else None, export_generation=int(frame))
     if "q8b-usb=1" in trial.get("boot_args", "").split():
         check_usb(window, h, tag, now)
     trace = diagnose_setup_trace(window, h, tag)
@@ -794,12 +807,12 @@ def graphics(directory: Path, window, h, trial, desktop):
                       f"连续快照={trace.authorization_tail_samples} 末次={trace.authorization_tail_last_s}s "
                       f"延续={extra}s")
     if not has_visible_content(pixels, desktop):
-        raise ValueError("GOP 画面接近纯色，缺少可见界面内容" + alert)
+        raise ValueError(f"{output} 画面接近纯色，缺少可见界面内容" + alert)
     if int(ui.get("ws", "0")) < 2 or ui["ws"] != gop.get("ws") or int(gop["open"].split("/")[0]) < 1:
         raise ValueError("缺少当前 WindowServer 打开显示服务的证据")
-    if (int(gop["surface"]) < 1 or not sum(map(int, gop["cpu"].split("/")))
+    if (int(gop["surface"]) < 1 or (not direct and not sum(map(int, gop["cpu"].split("/"))))
             or int(gop["retire"]) < 1 or int(gop["fail"])):
-        raise ValueError("缺少有效 IOSurface CPU 复制与完成回调，或存在传输错误")
+        raise ValueError("缺少有效 IOSurface 显示与完成回调，或存在传输错误")
     if desktop:
-        _check_desktop(readings, int(frame), alert)
-        print("[M4] 桌面进程持续运行，需查看同轮 GOP 画面确认桌面内容")
+        _check_desktop(readings, int(frame), alert, direct=direct)
+        print(f"[M4] 桌面进程持续运行，需查看同轮 {output} 画面确认桌面内容")

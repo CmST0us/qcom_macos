@@ -1,6 +1,6 @@
 # TLA+ 完备性校验规约说明
 
-TLA+ 用于**设计期完备性校验**。TLC 穷举下列 13 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
+TLA+ 用于**设计期完备性校验**。TLC 穷举下列 14 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 13 个有限模型的
 | [M4BenchCycle.tla](./M4BenchCycle.tla) · [TLC 配置](./M4BenchCycle.cfg) | 台架并行预检、串口关机、UEFI 自启与供电决策、同轮回收 | `Publication`、`Supply`、`Acceptance`、`Choices`、`Round47`、`Resolves`、`Success` |
 | [M4Snapshot.tla](./M4Snapshot.tla) · [TLC 配置](./M4Snapshot.cfg) | 独立 RAM 卷保存、提交与冷启动恢复 | `WindowSafety`、`SaveOnly`、`Isolation`、`NoFallback`、`Acceptance`、`WriteOrder`、`Resolves` |
 | [M5Adreno.tla](./M5Adreno.tla) · [TLC 配置](./M5Adreno.cfg) | GPU 上电、认证、按任务切换页表、完成回读和关机排空 | `Authentication`、`Isolation`、`Lifetime`、`HardwareProof`、`DrainBeforeSleep`、`PowerSequence`、`Recover` |
+| [M5Dpu.tla](./M5Dpu.tla) · [TLC 配置](./M5Dpu.cfg) | WindowServer 写完成、CB4 映射、重复呈现、翻页与停机归还 | `ProbeSafety`、`ProducerSafety`、`ScanLifetime`、`SwapOwnership`、`Confirmation`、`Admission`、`RaceCoverage`、`RepeatHold`、`ReturnOrder`、`CB4Order`、`FaultRetention`、`Resolves` |
 
 ## Q8B 一次性 USB Fastboot
 
@@ -219,3 +220,18 @@ make Q8B_BACKEND=docker verify-tla
 - `desktop` 使用 `lab=1` 的预置卷，取 `ram_seed_identity`。两轮均须有桌面证据，观察者按各自标签确认同一预置账户的原生手动密码登录和 Finder 交互，才到达 `DesktopPassed`。
 
 模型将同一段内的连续传输合并，枚举单块、两个段尾、跨各段尾一块、恰好写满和超容一块。摘要用内容相等关系表示，登录和文件读回用观察结果表示。`Resolves` 在 `Next` 弱公平假设下要求每个场景到达指定终态。实际 UFS 持久性、压缩格式和两轮登录由宿主测试与实机采集核对。
+
+## M5 直接扫描输出
+
+[M5Dpu](./M5Dpu.tla) 的直扫范围限于 `q8b-gpu=4 q8b-dpu=2`，沿用已核验的 VIG2、CTL2、LM2 和 INTF6，输入为全屏 1920×1080 线性 BGRA，行跨度 7,680 字节。只读探测、管线未知或显示流与 UFS、USB 共享时，`ProbeSafety` 要求保留固件状态。模型让三个不同的最终 IOSurface 轮用两个 IOVA 槽，第三帧重用第一帧的地址并绑定新页，每次最多一笔翻页在途。
+
+| 阶段 | 模型判据与实现 |
+| --- | --- |
+| 接管与新帧 | `PublishTable` 对应 `prepare()` 安装仅映射 GOP 的 CB4 页表。`Pin` 固定新描述符，`Reserve` 核对当前 WindowServer 的整帧写记录、有序物理页和新 fence，取得写入保护租约。`ProducerDone` 要求同一票据的硬件进度达到目标并完成作业回收。此后 `Map` 才能发布 IOSurface 叶项，`VerifyMap` 回读通过后才提交。见 [reserveLocked](../../board/package/Q8BAdrenoClient.cpp) 和 [flip](../../board/package/Q8BDpu.cpp)。 |
+| 重复呈现 | `Admission` 穷举四项检查的 16 种组合。仅当 IOSurface 和 IOMemoryDescriptor 分别与前台帧持有的对象相同、当前 IOVA 与管线复核通过、映射逐页复核通过，才走 `Repeat`。`RepeatHold` 要求仅记录此次重复，保留原租约和映射，禁止新增 fence、pin 或 flip。正常路径每帧重复一次，竞态路径可跳过重复。 |
+| 普通翻页 | `Confirm` 要求本次提交自己的锁存和旧读排空证据。即使地址重用，旧回执和单独的 flush 清除都不足以归还旧页。`UnmapOld` 包含旧槽撤映射和 TLB 同步，随后 `ReturnOld` 归还描述符与租约。见 [Q8BDpuPipe](../../board/package/Q8BDpuPipe.h)。 |
+| 直扫后停机 | `Close` 停止接纳新帧，已通过生产者检查的在途翻页可完成。切回 GOP 并确认排空后，`DisableCB4` 恢复固件控制位，`SyncCB4` 完成失效与同步，`RestoreCB4` 恢复并核对固件寄存器、故障状态和路由独占。`ReleaseTable` 释放页表后，`ReturnOld` 才归还最后一帧。`Stopped` 要求固件 CB4 已确认，页表、直扫映射、pin 和租约全部释放。见 [restoreLocked](../../board/package/Q8BDpuSmmu.h)。 |
+
+模型用一个页标识表示 2,025 个有序的 4 KiB 页逐项相等。驱动用指纹筛选写入记录，逐页比对 GPU 导入与 IOSurface，建立映射后再回读 CB4 叶项并核对指纹。模型按帧重新编号递增的生产者 fence，合并同一票据的轮询。`Race` 包含生产者、页序、fence 或回收证据不符，以及停机与翻页交错。恢复结果未确认时，`FaultRetention` 冻结软件持有状态，允许硬件迟到锁存。错误后的成功回滚、复制回退均在直扫成功判据之外。
+
+`Drain` 假定 `waitLatch()` 核对本次地址和帧边界、再跨一帧复核后旧 DMA 已排空。TLC 检查该假设下的所有权顺序。寄存器写入与失效时序由[管线测试](../../board/scripts/test_q8b_dpu_pipe.cpp)和 [SMMU 测试](../../board/scripts/test_q8b_dpu_smmu.cpp)模拟，实际取数、硬件帧进度、零复制和关机结果仍需[同轮实机验收](../../scripts/lib/m5_dpu.py)。

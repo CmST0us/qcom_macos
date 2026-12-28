@@ -56,16 +56,80 @@ class DesktopFrameTests(unittest.TestCase):
     def published(self, copies=1266):
         return [self.slot(copies, shot=self.shot)] * 6
 
-    def verify(self, rows, *, desktop=True):
+    def verify(self, rows, *, desktop=True, generation=1266, **metadata):
         window, header, tag = capture_slots(*rows)
         header.update(first_lba=31246080 - graphics.LOG_BLOCKS, window_blocks=graphics.LOG_BLOCKS,
                       export_below=graphics.EXPORT_BLOCKS, export_blocks=graphics.EXPORT_BLOCKS,
-                      export_first=0, export_bytes=graphics.FRAME_BYTES, export_generation=1266)
-        trial = dict(tag=tag, display=True, profile="m3b-resume")
+                      export_first=0, export_bytes=graphics.FRAME_BYTES, export_generation=generation)
+        trial = dict(tag=tag, display=True, profile="m3b-resume", **metadata)
         with patch.object(Path, "read_bytes", return_value=b""), patch.object(graphics, "read_frame"), \
                 patch.object(graphics, "write_png"), patch.object(graphics, "has_visible_content", return_value=True), \
-                redirect_stdout(StringIO()):
+                redirect_stdout(StringIO()) as output:
             graphics.graphics(Path("."), window, header, trial, desktop)
+        return output.getvalue()
+
+    def test_direct_desktop_export_between_latches(self):
+        rows = [self.slot(1263, self.setup), self.slot(1264), self.slot(1265), *self.published(1267)]
+        direct = [row.replace("copy=", "copy=0 direct=").replace("cpu=0/1", "cpu=0/0") for row in rows]
+        # Isolate the desktop and SHOT checks from the hardware reports tested in test_m4_dpu.
+        with patch("m5_gpu.check_gpu"), patch("m5_dpu.check_dpu", return_value=2) as check:
+            output = self.verify(direct, gpu_mode=4, dpu_mode=2)
+            check.assert_called_once()
+            self.assertIn("[DPU] 1920x1080 frame=1266", output)
+            self.assertIn("桌面进程持续运行", output)
+            with self.assertRaisesRegex(ValueError, "导出"):
+                self.verify(direct, desktop=False, generation=1267, gpu_mode=4, dpu_mode=2)
+            for index, old, new, reason in (
+                    (1, "direct=1264", "direct=1266", "旧帧"),
+                    (2, "direct=1265", "direct=1267", "计数范围"),
+                    (3, "direct=1267", "direct=1265", "计数范围"),
+                    (4, "direct=1267", "direct=1266", "回退"),
+                    (5, "direct=1267", "", "direct")):
+                bad = direct.copy()
+                bad[index] = bad[index].replace(old, new)
+                with self.subTest(index=index), self.assertRaisesRegex(ValueError, reason):
+                    self.verify(bad, gpu_mode=4, dpu_mode=2)
+
+    def test_probe_and_legacy_gop_still_require_a_cpu_present(self):
+        rows = [self.slot(1264, self.setup), self.slot(1265), *self.published()]
+        bad = [row.replace("cpu=0/1", "cpu=0/0") for row in rows]
+        self.assertIn("[GOP] 1920x1080 frame=1266", self.verify(rows))
+        with self.assertRaisesRegex(ValueError, "IOSurface"):
+            self.verify(bad)
+        with patch("m5_gpu.check_gpu"), patch("m5_dpu.check_dpu", return_value=1):
+            self.assertIn("[GOP] 1920x1080 frame=1266", self.verify(rows, gpu_mode=4, dpu_mode=1))
+            with self.assertRaisesRegex(ValueError, "IOSurface"):
+                self.verify(bad, gpu_mode=4, dpu_mode=1)
+
+    def test_mixed_present_fails_even_when_direct_covers_the_export(self):
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
+            import test_m4_dpu as dpu
+        info = dpu.trial()
+        original_tag = info.pop("tag")
+        info["boot_args"] = info["boot_args"].replace(original_tag, TAG)
+        rows = []
+        for index, record in enumerate(dpu.records()[:3]):
+            shot = "1/13/568a1b80" if index == 2 else "0/0/00000000"
+            rows.append(record.partition("\n")[2].replace("[q8b-gop]", f"[q8b-gop] shot={shot}"))
+        # Replay just the live samples through both hardware validators.
+        with patch("m5_gpu.check_gpu_stop"), patch("m5_dpu._check_stop"), patch("m5_dpu.check_misr"):
+            output = self.verify(rows, desktop=False, generation=13, **info)
+            self.assertIn("[DPU] 1920x1080 frame=13", output)
+            rows[-1] = rows[-1].replace("copy=0 cpu=0/0", "copy=1 cpu=1/0")
+            with self.assertRaisesRegex(ValueError, "DPU.*复制"):
+                self.verify(rows, desktop=False, generation=13, **info)
+
+    def test_round_104_fallback_fails_the_graphics_entry_point(self):
+        directory = ROOT / "out/hardware-captures/m3b-675512cc"
+        if not (directory / "logwin.bin").is_file():
+            self.skipTest("Round 104 capture unavailable")
+        reader = runpy.run_path(str(ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
+        trial = json.loads((directory / "trial.json").read_text())
+        window = (directory / "logwin.bin").read_bytes()
+        header = reader["header"](window)
+        with patch.object(graphics, "write_png"), redirect_stdout(StringIO()), \
+                self.assertRaisesRegex(ValueError, "DPU.*复制"):
+            graphics.graphics(directory, window, header, trial, desktop=False)
 
     def test_setup_frame_reused_after_process_switch(self):
         # Round 27: the account form had already reached copy 1266 before

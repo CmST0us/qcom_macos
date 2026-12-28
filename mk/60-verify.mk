@@ -19,20 +19,24 @@ usb-smoke:
 usb-boot-smoke:
 	@python3 ./scripts/50-verify/usb-smoke.py "$(USB_TEST_FILE)" --boot "$(ADB_SERIAL)"
 
+Q8B_QEMU_DPU = $(Q8B_STANDALONE_DPU) $(if $(and $(Q8B_STANDALONE_DPU),$(filter 1,$(M4_USB))),--usb-host,)
 qemu-smoke:
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh \
+	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
 		--profile "$(Q8B_BOOT_PROFILE)" \
+		$(Q8B_QEMU_DPU) \
 		--esp-image "build/images/$(Q8B_TARGET_NAME)/esp.img" \
 		--boot-mode "$(Q8B_BOOT_MODE)")
 
 qemu-fastboot:
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-fastboot-smoke.sh "$(Q8B_BOOT_PROFILE)")
+	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-fastboot-smoke.sh "$(if $(Q8B_STANDALONE_DPU),$(Q8B_STAGE_NAME),$(Q8B_BOOT_PROFILE))")
 
 qemu-usb-boot: build-uefi
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh \
-		--profile "$(Q8B_BOOT_PROFILE)" --boot-mode usb-boot --timeout 60)
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh \
-		--profile "$(Q8B_BOOT_PROFILE)" --boot-mode usb-bad-crc --timeout 60)
+	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
+		--profile "$(Q8B_BOOT_PROFILE)" $(Q8B_QEMU_DPU) \
+		--boot-mode usb-boot --timeout 60)
+	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
+		--profile "$(Q8B_BOOT_PROFILE)" $(Q8B_QEMU_DPU) \
+		--boot-mode usb-bad-crc --timeout 60)
 
 verify-tla:
 	@$(call RUN_IN_ENV,bash ./scripts/50-verify/verify-tla.sh)

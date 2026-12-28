@@ -11,6 +11,9 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
+#ifdef Q8B_BUILD_ADRENO
+#include "Q8BDpu.h"
+#endif
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -63,7 +66,7 @@ void native_legacy_display_probe() {
     unsigned direct = 2;
     PE_parse_boot_argn("dpu-scanout", &direct, sizeof direct);
     if (direct != 0) {
-        IOLog("[Q8B] CPU scanout requires dpu-scanout=0\n");
+        IOLog("[Q8B] select the board display with dpu-scanout=0\n");
         return;
     }
     if (!supportedVideo()) {
@@ -130,6 +133,10 @@ void native_legacy_display_late_probe() {
     q8b_ethernet_init();
     q8b_input_init();
     q8b_console_init();
+#ifdef Q8B_BUILD_ADRENO
+    // Inspect the inherited CB4 before the USB worker selects a free bank.
+    if (panel && stage == 3) q8b_dpu_init(panel);
+#endif
     q8b_usb_init();
 #ifdef Q8B_BUILD_ADRENO
     q8b_gpu_init();
@@ -199,7 +206,11 @@ void native_legacy_swap_validation_observed(bool valid, unsigned why, const void
     else if (why == 5) increment(blanks);
 }
 
-void native_legacy_surface_rejected(uint64_t, uint64_t, uint32_t format, uint32_t, uint64_t, uint64_t, uint64_t) {
+void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uint32_t planes,
+                                    uint64_t stride, uint64_t allocation, uint64_t length) {
+    if (lastFormat != format)
+        IOLog("[Q8B] rejected fmt=%x planes=%u w=%llu h=%llu stride=%llu alloc=%llu length=%llu\n",
+              format, planes, w, h, stride, allocation, length);
     lastFormat = format;
 }
 
@@ -233,6 +244,14 @@ void native_legacy_retirement_observed(IOService *service) {
     if (service == panel) increment(retired);
 }
 
+static unsigned directFrames() {
+#ifdef Q8B_BUILD_ADRENO
+    return q8b_dpu_generation();
+#else
+    return 0;
+#endif
+}
+
 __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *, void *) {
     panic("Q8B GOP unsupported method %u at stage %u, swaps %u/%u", slot, stage, accepted, rejected);
 }
@@ -243,39 +262,64 @@ unsigned q8b_display_status(char *row, unsigned cap) {
         "[q8b-gop] stage=%u reg=%u open=%u/%u client=%d/%u/%x ws=%d vsync=%u power=%u "
         "swap=%u/%u reason=%u format=%x step=%u copy=%u bytes=%llu ticks=%llu fail=%u status=%x "
         "retire=%u cpu=%u/%u surface=%u blank=%u shot=%d/%u/%08x "
-        "shotstat=%u/%u/%u/%u/%u/%u/%u",
+        "shotstat=%u/%u/%u/%u/%u/%u/%u direct=%u",
         stage, registered, opens, attempts, lastClient, lastType, clientStatus, compositor, vsyncs, power,
         accepted, rejected, reason, lastFormat, lastStage, copied, lastBytes, copyTicks, failed, lastTransfer,
         retired, native_legacy_formats[8], native_legacy_formats[9], surfaces, blanks,
         shotStatus, shotNumber, shotSum,
-        shotAttempts, shotBusy, shotChanged, shotAllocFail, shotSuccess, shotTry, shotTimeout);
+        shotAttempts, shotBusy, shotChanged, shotAllocFail, shotSuccess, shotTry, shotTimeout, directFrames());
 }
 }
 
 extern "C" int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t);
 
 extern "C" unsigned q8b_display_generation() {
-    return __atomic_load_n(&copied, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&copied, __ATOMIC_ACQUIRE) + directFrames();
 }
 
-// Only the validated Q8B GOP is sampled. The transport cannot select a
-// mapping or supply a memory offset. Drop a snapshot torn by a new present.
+// The console can sample only the confirmed front buffer. The DPU's holder
+// excludes retirement while sampling. The GOP uses its existing generation guard.
+struct DisplayRead {
+    const volatile uint32_t *pixels = nullptr;
+    unsigned frame = 0;
+    bool direct = false;
+    bool captured = false;
+
+    DisplayRead() {
+#ifdef Q8B_BUILD_ADRENO
+        if (directFrames()) {
+            pixels = q8b_dpu_begin_read(&frame);
+            direct = pixels != nullptr;
+            if (direct || !__atomic_load_n(&copied, __ATOMIC_ACQUIRE)) return;
+        }
+#endif
+        frame = q8b_display_generation();
+        if (frame && !__atomic_load_n(&writing, __ATOMIC_ACQUIRE))
+            pixels = reinterpret_cast<const volatile uint32_t *>(scanout->getVirtualAddress());
+    }
+    ~DisplayRead() {
+#ifdef Q8B_BUILD_ADRENO
+        if (direct) q8b_dpu_end_read(captured);
+#endif
+    }
+    bool stable() const {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return direct || (!__atomic_load_n(&writing, __ATOMIC_ACQUIRE) && frame == q8b_display_generation());
+    }
+};
+
 extern "C" unsigned q8b_display_preview(uint16_t *pixels, unsigned divisor) {
     if (!pixels || (divisor != 3 && divisor != 6) ||
         __atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 10 || !scanout) return 0;
-    unsigned frame = __atomic_load_n(&copied, __ATOMIC_ACQUIRE);
-    if (!frame || __atomic_load_n(&writing, __ATOMIC_ACQUIRE)) return 0;
-    const auto *source = reinterpret_cast<const volatile uint32_t *>(scanout->getVirtualAddress());
+    DisplayRead read;
+    if (!read.pixels) return 0;
     for (unsigned y = 0; y < 1080; y += divisor) {
         for (unsigned x = 0; x < 1920; x += divisor) {
-            uint32_t p = source[y * 1920 + x];
+            uint32_t p = read.pixels[y * 1920 + x];
             *pixels++ = (uint16_t)(((p >> 8) & 0xf800) | ((p >> 5) & 0x7e0) | ((p >> 3) & 31));
         }
     }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&writing, __ATOMIC_ACQUIRE) || frame != __atomic_load_n(&copied, __ATOMIC_ACQUIRE))
-        return 0;
-    return frame;
+    return read.stable() ? read.frame : 0;
 }
 
 // Keep retries within one BootLog slot. Check the deadline between rows so
@@ -283,7 +327,6 @@ extern "C" unsigned q8b_display_preview(uint16_t *pixels, unsigned divisor) {
 static uint32_t readShot(uint32_t *pixels, uint64_t deadline, unsigned &attempt) {
     constexpr unsigned maxAttempts = 3;
     constexpr unsigned retryMs = 11;
-    const auto *src = reinterpret_cast<const volatile uint32_t *>(scanout->getVirtualAddress());
     const size_t stride = video.v_rowBytes / sizeof(*pixels);
     for (attempt = 1; attempt <= maxAttempts; ++attempt) {
         if (attempt > 1) {
@@ -293,31 +336,33 @@ static uint32_t readShot(uint32_t *pixels, uint64_t deadline, unsigned &attempt)
             IOSleep(retryMs);
         }
         if (mach_absolute_time() >= deadline) break;
-        const uint32_t frame = __atomic_load_n(&copied, __ATOMIC_ACQUIRE);
-        if (!frame) return 0;
+        if (!q8b_display_generation()) return 0;
+        DisplayRead read;
         ++shotAttempts;
-        if (__atomic_load_n(&writing, __ATOMIC_ACQUIRE)) {
+        if (!read.pixels) {
             ++shotBusy;
             continue;
         }
         for (size_t y = 0; y < video.v_height; ++y) {
-            for (size_t i = y * stride; i < (y + 1) * stride; ++i) pixels[i] = src[i];
+            for (size_t i = y * stride; i < (y + 1) * stride; ++i) pixels[i] = read.pixels[i];
             if (mach_absolute_time() >= deadline) {
                 ++shotTimeout;
                 return 0;
             }
         }
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (read.stable()) {
+            read.captured = true;
+            return read.frame;
+        }
         if (__atomic_load_n(&writing, __ATOMIC_ACQUIRE)) ++shotBusy;
-        else if (__atomic_load_n(&copied, __ATOMIC_ACQUIRE) != frame) ++shotChanged;
-        else return frame;
+        else ++shotChanged;
     }
     if (attempt <= maxAttempts) ++shotTimeout;
     return 0;
 }
 
-// Capture only the mapped GOP, after a completed copy. The driver can still
-// present while the existing BootLog export writer drains this private snapshot.
+// Reads the confirmed frame once on request. Release the front buffer before
+// the existing BootLog export writer drains the private diagnostic snapshot.
 extern "C" void q8b_display_export(unsigned now, const char *tag) {
     unsigned when = 0;
     if (shotStatus || __atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 10 || !scanout ||

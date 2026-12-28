@@ -134,7 +134,7 @@ def memory_map_keys(adt_bytes: bytes, memory_mib=None, *, native=False) -> set[s
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--profile", required=True,
                     choices=("single", "smp", "m3b-init", "m3b-resume", *m4_standalone.RESIDENT_PROFILES))
     ap.add_argument("--boot-args", required=True)
@@ -153,9 +153,15 @@ def main() -> int:
     ap.add_argument("--unique-chip-id", default="00000001")
     ap.add_argument("--memory-mib", choices=(6144, 12256), type=int, help="Fixed Q8B memory span")
     ap.add_argument("--out-dir", type=Path, default=None)
-    args = ap.parse_args()
+    args = m4_standalone.parse_standalone_args(ap)
 
-    out_dir = args.out_dir or (REPO_ROOT / "build" / "stage" / args.profile)
+    resident = args.profile in m4_standalone.RESIDENT_PROFILES
+    native = args.profile == "m5-init"
+    m4_standalone.validate_dpu_mode(args.dpu, native=native)
+    stage_name = args.profile
+    if args.dpu:
+        stage_name += "-host-dpu2" if args.usb_host else "-dpu2"
+    out_dir = args.out_dir or (REPO_ROOT / "build" / "stage" / stage_name)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Invalidate a prior stage even if a replacement input fails preflight.
     (out_dir / "manifest.json").unlink(missing_ok=True)
@@ -167,11 +173,11 @@ def main() -> int:
         raise SystemExit("REFUSED: armcpu-spi-ipi=1 is invalid on SC8280XP (max_intid=992)")
     if "native-ufs-coherent=0" not in args.boot_args.split():
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
-    if any(word.partition("=")[0] in {"q8b-gpu", "q8b-metal"} for word in args.boot_args.split()):
-        raise SystemExit("GPU selectors must be supplied by the graphics profile or one-shot packer")
+    selectors = {"q8b-gpu", "q8b-metal", "q8b-dpu", "vmm-hide", "dpu-scanout", "gop-hw-vblank",
+                 "fb-gpu", "offline-legacy-transfer", "q8b-usb"}
+    if any(word.partition("=")[0] in selectors for word in args.boot_args.split()):
+        raise SystemExit("Display and USB selectors must come from the graphics profile or one-shot packer")
 
-    resident = args.profile in m4_standalone.RESIDENT_PROFILES
-    native = args.profile == "m5-init"
     if args.usb_host and not resident:
         raise SystemExit("M4_USB=1 requires a resident graphics profile")
     if (args.trial_bootlog or args.trial_account or args.trial_auth) and (
@@ -205,15 +211,16 @@ def main() -> int:
             raise SystemExit("M3b must preserve existing overlays")
         args.boot_args += " log-reserve=1024 apfs-boot-shim=1"
         if resident:
-            m4_standalone.validate_kernel(kernel, usb_host=args.usb_host, gpu_mode=gpu_mode)
+            m4_standalone.validate_kernel(kernel, usb_host=args.usb_host, gpu_mode=gpu_mode, dpu_mode=args.dpu)
             # Leave the GOP exclusively to the compositor.
             args.boot_args = args.boot_args.replace("vc-text=1", "vc-text=0")
             if native:
                 args.boot_args = " ".join(word for word in args.boot_args.split() if word != "serial=3")
-            args.boot_args += " " + (m4_standalone.NATIVE_GRAPHICS_ARGS if native else m4_standalone.GRAPHICS_ARGS)
+            args.boot_args += " " + m4_standalone.graphics_args(gpu_mode, args.dpu)
             if args.usb_host:
                 args.boot_args += " q8b-usb=1"
-            m4_standalone.validate_boot_args(args.boot_args, usb_host=args.usb_host, gpu_mode=gpu_mode)
+            m4_standalone.validate_boot_args(args.boot_args, usb_host=args.usb_host, gpu_mode=gpu_mode,
+                                             dpu_mode=args.dpu)
     elif args.mount_runtime:
         raise SystemExit("The APFS runtime requires a persistent Data profile")
 
@@ -232,14 +239,15 @@ def main() -> int:
     if runtime:
         args.trust_cache = runtime / trust_out.name
         shutil.copyfile(runtime / "kernel.macho.gpuaddon", out_dir / "kernel.macho.gpuaddon")
-        original_trust = sha256_file(runtime / "original.trustcache")
     if args.trust_cache is not None:
         if not args.trust_cache.is_file():
             raise SystemExit(f"missing trust cache: {args.trust_cache}")
         shutil.copyfile(args.trust_cache, trust_out)
         if resident:
-            m4_standalone.validate_runtime(out_dir, runtime / "original.trustcache", gpu_mode=gpu_mode)
+            original_trust = m4_standalone.validate_runtime(out_dir, runtime / "original.trustcache",
+                                                            gpu_mode=gpu_mode, dpu_mode=args.dpu)
         elif runtime:
+            original_trust = sha256_file(runtime / "original.trustcache")
             trust = trust_out.read_bytes()
             m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(), trust,
                                             activation=args.trial_bootlog, login=args.trial_account,
@@ -349,6 +357,8 @@ def main() -> int:
     if native:
         validate_m5_inputs(args.unixnu_out, files, data_uuid, original_trust)
         manifest.update(gpu_mode=gpu_mode, addon_files=len(m4_standalone.NATIVE_FILES))
+        if args.dpu:
+            manifest["dpu_mode"] = args.dpu
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"[stage] PASS: {out_dir} (memory-map={sorted(mm_keys)})")
     return 0

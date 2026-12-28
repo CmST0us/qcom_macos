@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One opt-in diagnostic worker owns the Q8B UART after ExitBootServices.
+// The diagnostic worker owns the UART until the timed reboot handoff.
 // All reports are taps or moves, so link loss cannot leave held buttons.
 #include "Q8BUart.h"
 #include "Q8BEthernet.h"
@@ -15,6 +15,7 @@ extern "C" unsigned q8b_ui_status(char *, unsigned);
 extern "C" void q8b_live_memory(char *, unsigned);
 extern "C" void q8b_usb_live(char *, unsigned);
 #ifdef Q8B_BUILD_ADRENO
+#include "Q8BDpu.h"
 extern "C" unsigned q8b_gpu_status(char *, unsigned);
 #endif
 extern "C" unsigned q8b_display_preview(uint16_t *, unsigned);
@@ -34,20 +35,31 @@ uint32_t sequence;
 struct Checkpoint {
     unsigned current, sent;
 
-    void update(unsigned point) {
-        if (!tag[0]) return;
-        __atomic_store_n(&current, point, __ATOMIC_RELEASE);
-        for (unsigned i = 0; i < 50; ++i) {
-            if (__atomic_load_n(&sent, __ATOMIC_ACQUIRE) == point) return;
-            IOSleep(2);
-        }
-    }
+    void update(unsigned point);
     void transmit(const char *source);
 };
 Checkpoint usbProgress;
 #ifdef Q8B_BUILD_ADRENO
 Checkpoint gpu;
+bool gpuRequestedUart, gpuOwnsUart;
 #endif
+
+void Checkpoint::update(unsigned point) {
+    if (!tag[0]) return;
+    __atomic_store_n(&current, point, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 50; ++i) {
+        if (__atomic_load_n(&sent, __ATOMIC_ACQUIRE) == point) return;
+#ifdef Q8B_BUILD_ADRENO
+        // The handoff can also complete while this point is pending. Emit
+        // synchronously before PSCI can preempt the next console heartbeat.
+        if (this == &gpu && __atomic_load_n(&gpuOwnsUart, __ATOMIC_ACQUIRE)) {
+            transmit("GPU");
+            return;
+        }
+#endif
+        IOSleep(2);
+    }
+}
 
 bool sendBytes(const uint8_t *bytes, unsigned count) {
     unsigned stalled = 0;
@@ -79,6 +91,7 @@ void Checkpoint::transmit(const char *source) {
         // Platform reset may preempt the next periodic heartbeat.
         char result[512];
         if (q8b_gpu_status(result, sizeof result) && !line(result)) return;
+        if (q8b_dpu_status(result, sizeof result) && !line(result)) return;
     }
 #endif
     char checkpoint[48];
@@ -87,7 +100,7 @@ void Checkpoint::transmit(const char *source) {
 }
 
 // Serial Ethernet is an optional peer on the same diagnostic UART. The
-// console thread alone touches the FIFOs. Hex keeps a truncated frame from
+// console thread owns the FIFOs while online. Hex keeps a truncated frame from
 // looking like a new input request or an unsolicited console record.
 bool networkAllowed;
 uint64_t networkUntil;
@@ -298,6 +311,14 @@ void console(void *, wait_result_t) {
         unsigned failures = 0;
         uint64_t heartbeat = 0;
         while (failures < 3) {
+#ifdef Q8B_BUILD_ADRENO
+            if (__atomic_load_n(&gpuRequestedUart, __ATOMIC_ACQUIRE)) {
+                // Between packets only. No UART access by this worker after
+                // release, including while the network link is going down.
+                __atomic_store_n(&gpuOwnsUart, true, __ATOMIC_RELEASE);
+                break;
+            }
+#endif
             uint64_t now = mach_absolute_time();
             usbProgress.transmit("USB");
 #ifdef Q8B_BUILD_ADRENO
@@ -317,6 +338,7 @@ void console(void *, wait_result_t) {
                 failures = line(message) ? 0 : failures + 1;
 #ifdef Q8B_BUILD_ADRENO
                 if (!failures && q8b_gpu_status(message, sizeof message)) line(message);
+                if (!failures && q8b_dpu_status(message, sizeof message)) line(message);
 #endif
                 clock_interval_to_deadline(3, NSEC_PER_SEC, &heartbeat);
             }
@@ -331,12 +353,15 @@ void console(void *, wait_result_t) {
 }
 }
 
-// Keep UART writes on the console thread. A missing console cannot stall the
-// USB worker. Each point is emitted once, before the next hardware transition.
+// USB always uses the console worker. A missing console has a bounded wait.
 extern "C" void q8b_usb_point(unsigned point) {
     usbProgress.update(point);
 }
 #ifdef Q8B_BUILD_ADRENO
+extern "C" void q8b_gpu_request_uart() {
+    __atomic_store_n(&gpuRequestedUart, true, __ATOMIC_RELEASE);
+}
+
 extern "C" void q8b_gpu_point(unsigned point) { gpu.update(point); }
 #endif
 

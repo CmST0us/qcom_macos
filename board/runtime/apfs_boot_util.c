@@ -371,6 +371,72 @@ static void prepare_template(const char *phase, const struct statfs *system,
             run.copied, run.skipped, run.failed, run.first_step, run.first_error);
 }
 
+// WindowServer chooses compression before loading the Metal plug-in. MDSS0
+// needs plain BGRA. Install the default before cfprefsd starts, once only.
+static bool linear_display(void)
+{
+    char args[2048];
+    if (!read_boot_string("kern.bootargs", args, sizeof(args)))
+        return false;
+    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, INIT, TIMER, COUNT };
+    static const char *const keys[COUNT] = {
+        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "data-init-empty", "autoreset"
+    };
+    const char *value[COUNT] = {0};
+    char *cursor = args, *word;
+    while ((word = strsep(&cursor, " \t\r\n")) != NULL) {
+        const char *key = strsep(&word, "=");
+        if (!strcmp(key, "q8s") || !strcmp(key, "data-reset"))
+            return false;
+        for (unsigned i = 0; i < COUNT; ++i) {
+            if (strcmp(key, keys[i]))
+                continue;
+            if (!word || !*word || value[i])
+                return false;
+            value[i] = word;
+        }
+    }
+    if (!value[DPU] || (strcmp(value[DPU], "1") && strcmp(value[DPU], "2")) ||
+        !value[GPU] || strcmp(value[GPU], "4") || !value[METAL] || strcmp(value[METAL], "2") ||
+        !value[DISPLAY] || strcmp(value[DISPLAY], "WindowServer") || !value[PERSIST])
+        return false;
+    if (value[RAM]) {
+        enum q8b_login_volume volume;
+        return q8b_login_trial_options(&volume) && volume != Q8B_RESUME_UFS;
+    }
+    return !value[TIMER] && !strcmp(value[PERSIST], "2") && value[INIT] && !strcmp(value[INIT], "1");
+}
+
+static void prepare_scanout(const fsid_t *data)
+{
+    if (!linear_display())
+        return;
+
+    const char prefs[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                         "<plist version=\"1.0\"><dict>"
+                         "<key>CAEnableIOSurfaceCompression</key><false/>"
+                         "</dict></plist>\n";
+    const char name[] = "com.apple.WindowServer.plist";
+    int dir = open(DATA_VOLUME "/Library/Preferences", O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (dir < 0)
+        return;
+    struct stat current;
+    if (!check_filesystem(dir, data) && fstatat(dir, name, &current, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) {
+        char tmp[48];
+        snprintf(tmp, sizeof(tmp), ".q8b-display-%08x%08x", arc4random(), arc4random());
+        int fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            bool ok = write(fd, prefs, sizeof(prefs)-1) == sizeof(prefs)-1 && !fchmod(fd, 0644);
+            if (!close(fd) && ok && renameatx_np(dir, tmp, dir, name, RENAME_EXCL) == 0) {
+                close(dir);
+                return;
+            }
+            unlinkat(dir, tmp, 0);
+        }
+    }
+    close(dir);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 || (strcmp(argv[1], "1") && strcmp(argv[1], "2")))
@@ -381,6 +447,8 @@ int main(int argc, char **argv)
     check_volume(DATA_VOLUME, 0, &data);
     if (!memcmp(&system.f_fsid, &data.f_fsid, sizeof(data.f_fsid)))
         errx(EX_CONFIG, "System and Data must be separate volumes");
+    if (!strcmp(argv[1], "1"))
+        prepare_scanout(&data.f_fsid);
     // mount -P is a required boot task. Keep template repair best-effort.
     prepare_template(argv[1], &system, &data, TEMPLATE_SOURCE, DATA_VOLUME USER_TEMPLATE);
     snapshot_marker(argv[1], &data.f_fsid);

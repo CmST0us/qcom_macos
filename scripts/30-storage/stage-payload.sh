@@ -5,6 +5,7 @@ source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 PROFILE="smp"
 BOOT_MODE="oneshot"
 adreno_kernel=0
+dpu_mode=""
 custom_kernel_paths=0
 EXTRA_ARGS=()
 while [ "$#" -gt 0 ]; do
@@ -12,6 +13,10 @@ while [ "$#" -gt 0 ]; do
     --profile) PROFILE="$2"; shift 2 ;;
     --boot-mode) BOOT_MODE="$2"; shift 2 ;;
     --adreno-kernel) adreno_kernel=1; shift ;;
+    --dpu)
+      [[ -z "$dpu_mode" && ( "$2" = 0 || "$2" = 2 ) ]] || die "独立包仅允许指定一次 --dpu 0 或 2"
+      dpu_mode="$2"
+      EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --trial-bootlog|--trial-account|--trial-auth|--usb-host) EXTRA_ARGS+=("$1"); shift ;;
     --kernel|--vroot|--unixnu-out)
       custom_kernel_paths=1
@@ -22,6 +27,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [[ "$dpu_mode" = 2 && "$PROFILE" != m5-init ]]; then
+  die "--dpu 2 仅用于 m5-init 常驻引导"
+fi
 base_profile="$PROFILE"
 runtime="$BUILD_DIR/m3b/runtime"
 out="$BUILD_DIR/m3b/unixnu"

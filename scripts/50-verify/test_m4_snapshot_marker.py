@@ -1,6 +1,7 @@
 """Exercise both mount phases against synthetic Data roots and boot arguments."""
 import os
 from pathlib import Path
+import plistlib
 import stat
 import subprocess
 import sys
@@ -16,8 +17,12 @@ ARGS = ("q8b-ram=1 data-persist=0 q8b-login-trace=1 vm_compressor=2 log-reserve=
 SAVE = ARGS + " q8s=1 build-tag=m3b-1a2b3c4d"
 RESTORE = ARGS + " q8s=2 build-tag=m3b-89abcdef"
 RECORD = b"Q8B1 m3b-1a2b3c4d\n"
+SCANOUT = "q8b-dpu=2 q8b-gpu=4 q8b-metal=2 vmm-hide=WindowServer"
+RAM = "q8b-ram=1 data-persist=0 q8b-login-trace=1 autoreset=100"
+RESIDENT = "data-persist=2 data-init-empty=1"
+COMPRESSION = "CAEnableIOSurfaceCompression"
 
-# Run the actual guest entry point. Map only its two known directories, model
+# Run the actual guest entry point. Map only its known directories, model
 # root ownership, and collect the raw wait status of the real forked child.
 HARNESS = r"""
 #include <sys/param.h>
@@ -82,6 +87,9 @@ static int guest_fstatat(int dir, const char *name, struct stat *st, int flags)
 static ssize_t guest_write(int fd, const void *buffer, size_t size)
 {
     dprintf(STDOUT_FILENO, "write ");
+    // A concurrent creator must still be able to claim the final name here.
+    if (!strcmp(fault, "prefs-race") &&
+        link("winner", "data/Library/Preferences/com.apple.WindowServer.plist")) _exit(7);
     if (!strcmp(fault, "short")) return write(fd, buffer, size - 1);
     if (!strcmp(fault, "wrong-tag")) return write(fd, "Q8B1 m3b-00000000\n", 18);
     return write(fd, buffer, size);
@@ -152,6 +160,7 @@ static int guest_open(const char *path, int flags)
 {
     if (!strcmp(path, DATA_VOLUME)) return open("data", flags);
     if (!strcmp(path, DATA_VOLUME USER_TEMPLATE)) return open("data" USER_TEMPLATE, flags);
+    if (!strcmp(path, DATA_VOLUME "/Library/Preferences")) return open("data/Library/Preferences", flags);
     _exit(5);
 }
 
@@ -206,6 +215,9 @@ class SnapshotMarkerTests(unittest.TestCase):
         self.observer.touch(mode=0o755)
         (self.data / "Library/User Template").mkdir()
         self.marker = self.data / ".q8b-snapshot-v1"
+        self.preferences = self.data / "Library/Preferences"
+        self.preferences.mkdir()
+        self.prefs = self.preferences / "com.apple.WindowServer.plist"
 
     def phase(self, args=SAVE, *, phase="2", fault="", exit_code=0):
         run = subprocess.run([self.program, phase, args, fault], cwd=self.folder, env=self.env,
@@ -218,9 +230,104 @@ class SnapshotMarkerTests(unittest.TestCase):
             self.assertEqual(lines, expected)
         return run.stdout
 
-    def state(self):
-        st = self.marker.stat()
-        return st.st_ino, st.st_mode, st.st_mtime_ns, st.st_ctime_ns, self.marker.read_bytes()
+    def state(self, path=None):
+        path = path or self.marker
+        st = path.stat()
+        return st.st_ino, st.st_mode, st.st_mtime_ns, st.st_ctime_ns, path.read_bytes()
+
+    def test_scanout_phase_one_only_and_idempotent(self):
+        for mode in (1, 2):
+            graphics = SCANOUT.replace("q8b-dpu=2", f"q8b-dpu={mode}")
+            for profile in (ARGS, ARGS + " lab=1", RESIDENT, RESIDENT + " data-fua=1"):
+                with self.subTest(mode=mode, profile=profile):
+                    args = f"{profile}\t{graphics}"
+                    self.assertEqual(self.phase(args, phase="2"), "")
+                    self.assertEqual(list(self.preferences.iterdir()), [])
+                    self.phase(args, phase="1")
+                    self.assertTrue(stat.S_ISREG(self.prefs.lstat().st_mode))
+                    before = self.state(self.prefs)
+                    self.assertEqual(stat.S_IMODE(before[1]), 0o644)
+                    values = plistlib.loads(before[-1])
+                    self.assertEqual(set(values), {COMPRESSION})
+                    self.assertIs(values[COMPRESSION], False)
+                    self.phase(args, phase="1")
+                    self.assertEqual(self.state(self.prefs), before)
+                    self.assertEqual(list(self.preferences.iterdir()), [self.prefs])
+                self.prefs.unlink(missing_ok=True)
+
+    def assert_scanout_skipped(self, args, fault=""):
+        with self.subTest(args=args, fault=fault):
+            trace = self.phase(args, phase="1", fault=fault)
+            self.assertEqual((trace, [p.name for p in self.preferences.iterdir()]), ("", []))
+        # Isolate subsequent subtests even when a rejected selector wrote a file.
+        self.prefs.unlink(missing_ok=True)
+
+    def test_scanout_requires_unique_exact_selectors(self):
+        for profile in (RAM, RESIDENT):
+            args = f"{SCANOUT} {profile}"
+            for word in args.split():
+                key = word.partition("=")[0]
+                conflict = f"{key}=9"
+                for bad in ("", key, conflict, word + "x", f"{word} {word}",
+                            f"{conflict} {word}", f"{word} {conflict}"):
+                    self.assert_scanout_skipped(args.replace(word, bad))
+            self.assert_scanout_skipped(args + " q8b-dpu=1")
+            self.assert_scanout_skipped("q8b-dpu=1 " + args)
+
+    def test_scanout_requires_valid_ram_trial_or_resident_init(self):
+        trial = f"{SCANOUT} {RAM}".replace("q8b-dpu=2", "q8b-dpu=1")
+        for word, bad in (("q8b-dpu=1", "q8b-dpu=0"), ("q8b-gpu=4", "q8b-gpu=3"),
+                          ("q8b-metal=2", "q8b-metal=1"), ("vmm-hide=WindowServer", "vmm-hide=Dock")):
+            self.assert_scanout_skipped(trial.replace(word, bad))
+        for extra in ("lab=0", "lab=1 lab=1", "data-fua=1", "data-reset=1", "data-init-empty=1"):
+            self.assert_scanout_skipped(f"{trial} {extra}")
+        for timer in ("99", "0100", "1441"):
+            self.assert_scanout_skipped(trial.replace("autoreset=100", f"autoreset={timer}"))
+        self.assert_scanout_skipped(f"{SCANOUT} data-persist=2 data-fua=1 q8b-login-trace=2 autoreset=100")
+        for extra in ("q8b-ram=1", "q8b-ram=0", "autoreset=100", "autoreset=0"):
+            self.assert_scanout_skipped(f"{SCANOUT} {RESIDENT} {extra}")
+        for fault in ("sysctl", "unterminated", "embedded-nul", "wrong-data"):
+            self.assert_scanout_skipped(trial, fault)
+        self.assert_scanout_skipped(trial + " " + "x" * 2048)
+
+    def test_scanout_existing_preferences_and_links_win(self):
+        args = f"{SCANOUT} {RESIDENT}"
+        for contents in (plistlib.dumps({"Other": 42}), plistlib.dumps({COMPRESSION: True, "Other": 42}),
+                         b"unrecognized"):
+            self.prefs.write_bytes(contents)
+            before = self.state(self.prefs)
+            self.phase(args, phase="1")
+            self.assertEqual(self.state(self.prefs), before)
+            self.prefs.unlink()
+        target = self.folder / "other"
+        self.prefs.symlink_to(target)
+        self.phase(args, phase="1")
+        self.assertTrue(self.prefs.is_symlink())
+        self.assertFalse(target.exists())
+        target.write_bytes(b"existing")
+        before = self.state(target)
+        self.phase(args, phase="1")
+        self.assertEqual(os.readlink(self.prefs), str(target))
+        self.assertEqual(self.state(target), before)
+        self.prefs.unlink()
+        outside = self.folder / "outside"
+        self.preferences.rename(outside)
+        self.preferences.symlink_to(outside)
+        self.phase(args, phase="1")
+        self.assertTrue(self.preferences.is_symlink())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_scanout_atomic_publication_and_competing_creator(self):
+        args = f"{SCANOUT} {RAM}"
+        self.assertEqual(self.phase(args, phase="1", fault="short"), "write ")
+        self.assertEqual(list(self.preferences.iterdir()), [])
+        winner = self.folder / "winner"
+        contents = plistlib.dumps({"Other": 42})
+        winner.write_bytes(contents)
+        self.phase(args, phase="1", fault="prefs-race")
+        self.assertTrue(self.prefs.samefile(winner))
+        self.assertEqual(self.prefs.read_bytes(), contents)
+        self.assertEqual(list(self.preferences.iterdir()), [self.prefs])
 
     def test_display_and_desktop_two_boot_readback(self):
         for lab in ("", " lab=1"):

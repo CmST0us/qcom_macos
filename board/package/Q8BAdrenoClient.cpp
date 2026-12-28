@@ -3,6 +3,7 @@
 #include "Q8BAdreno.h"
 #include "Q8BAdrenoCp.h"
 #include "Q8BAdrenoRegs.h"
+#include "Q8BScanout.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoUserClient.h"
 #include <IOKit/IOLib.h>
@@ -32,6 +33,8 @@ extern "C" void q8b_client_static_init() __asm__("__GLOBAL__sub_I_Q8BAdrenoClien
 
 static_assert(NativeAdrenoAbiVersion == 2);
 extern "C" void q8b_gpu_clients_stopped();
+extern "C" bool q8b_dpu_shutdown();
+extern "C" boolean_t PE_parse_boot_argn(const char *, void *, int);
 
 extern "C" uint64_t native_adreno_now_us() {
     uint64_t ns = 0;
@@ -284,6 +287,161 @@ struct Connection {
     }
 };
 
+constexpr unsigned kScanPages = 1920 * 1080 * 4 / 4096;
+constexpr unsigned kScanBackingPages = (kScanPages + 3) & ~3u;
+
+// A BGRA image has 2025 visible leaves. The pinned allocation can include
+// three more leaves for the last 16 KiB host page.
+uint32_t scanIdentity(const NativeAdrenoMemory &memory, const uint64_t *expected) {
+    uint32_t hash = 2166136261u;
+    unsigned index = 0;
+    for (size_t i = 0; i < memory.spanCount(); ++i) {
+        const auto &span = memory.spans()[i];
+        if (!span.physical || !span.bytes || span.offset != uint64_t(index) * 4096 ||
+            ((span.physical | span.bytes) & 4095u)) return 0;
+        for (uint64_t off = 0; off < span.bytes; off += 4096) {
+            const uint64_t page = span.physical + off;
+            if (page >> 44 || (expected && page != expected[index])) return 0;
+            hash = q8b_scan_hash_page(hash, page);
+            if (++index == kScanPages) return hash ? hash : 1u;
+        }
+    }
+    return 0;
+}
+
+// Keep a VM-local mapping identity, never a borrowed BO pointer across calls.
+// A connection's queue range is unique for the lifetime of this GPU.
+struct ScanWriter {
+    uint64_t base = 0, handle = 0;
+    uint32_t pid = 0, fence = 0, fingerprint = 0;
+    bool completed = false;
+    uint32_t serial = 0;
+    const uint64_t *leasedPages = nullptr;
+    NativeAdrenoPhysPageIndex index;
+
+    void clear() {
+        index.release();
+        *this = {};
+    }
+
+    bool indexPages(const NativeAdrenoMemory &memory) {
+        if (!index.reserve(kScanPages)) return false;
+        unsigned n = 0;
+        for (size_t i = 0; i < memory.spanCount(); ++i) {
+            const auto &span = memory.spans()[i];
+            for (uint64_t off = 0; off < span.bytes; off += 4096) {
+                const uint64_t ppn = (span.physical + off) >> 12;
+                if (index.addPage(ppn, 0, nullptr) != NativeAdrenoPhysPageIndex::InsertedUnique)
+                    return false;
+                if (++n == kScanPages) return true;
+            }
+        }
+        return false;
+    }
+
+    bool overlaps(const NativeAdrenoMemory &memory, uint64_t first, uint64_t end) const {
+        for (size_t i = 0; i < memory.spanCount(); ++i) {
+            const auto &span = memory.spans()[i];
+            if (span.offset >= end) break;
+            if (span.offset + span.bytes <= first) continue;
+            const uint64_t start = first > span.offset ? first - span.offset : 0;
+            for (uint64_t off = start; off < span.bytes && span.offset + off < end; off += 4096) {
+                if (index.findPage((span.physical + off) >> 12, nullptr, nullptr)) return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct Scanout {
+    unsigned mode = 0;
+    unsigned samples = 0, fullSamples = 0, completions = 0;
+    uint32_t lastSerial = 0, lastTarget = 0;
+    bool blocked = false;
+    ScanWriter writers[8]{};
+    unsigned misses = 0, pending = 0, conflicts = 0, partial = 0, incomplete = 0;
+    unsigned gateOwner = 0, frames = 0, slow = 0;
+    uint64_t maxWait = 0;
+    bool retrying = false;
+
+    // Pre-submit checks protect both the current and the pending frame.
+    // Invalidate stale evidence only on a successful submit, including
+    // partial writes and aliases imported by another process.
+    bool checkWrite(const NativeAdrenoMemory &memory, uint64_t first, uint64_t end, uint32_t fence) {
+        for (auto &entry : writers) {
+            if (!entry.fence || entry.fence == fence) continue;
+            if (!fence && !entry.serial) continue;
+            if (!entry.overlaps(memory, first, end)) continue;
+            if (entry.serial) {
+                if (conflicts++ < 4)
+                    IOLog("[Q8B] gpu-scan blocked=%u target=%u fp=%08x\n",
+                          entry.serial, entry.fence, entry.fingerprint);
+                blocked = true;
+                return false;
+            }
+            entry.clear();
+        }
+        return true;
+    }
+
+    void record(const Connection &owner, uint64_t handle, const NativeAdrenoMemory &memory,
+                unsigned offset, unsigned pages, uint32_t fence, unsigned method) {
+        const unsigned total = unsigned(memory.bytes() >> 12);
+        const bool candidate = total >= kScanPages && total <= kScanBackingPages;
+        const bool covers = candidate && !offset && pages >= kScanPages && pages <= total;
+        const uint32_t fingerprint = covers ? scanIdentity(memory, nullptr) : 0;
+        if (samples < 12 || (fingerprint && fullSamples < 8)) {
+            ++samples;
+            if (fingerprint) ++fullSamples;
+            IOLog("[Q8B] gpu-scan ws=%d type=%u fence=%u bytes=%llu spans=%u write=%u/%u full=%u fp=%08x\n",
+                  owner.pid, method, fence, (unsigned long long)memory.bytes(),
+                  unsigned(memory.spanCount()), offset, pages, unsigned(fingerprint != 0), fingerprint);
+        }
+        if (!fingerprint) {
+            if (candidate && partial++ < 4)
+                IOLog("[Q8B] gpu-scan partial=%u write=%u/%u pages=%u\n", fence, offset, pages, total);
+            return;
+        }
+        ScanWriter *slot = nullptr;
+        for (auto &entry : writers) {
+            if (entry.serial) continue;
+            if (entry.base == owner.base && entry.handle == handle) {
+                slot = &entry;
+                break;
+            }
+            if (!slot || entry.fence < slot->fence) slot = &entry;
+        }
+        if (!slot) return;
+        slot->clear();
+        if (mode == 2 && !slot->indexPages(memory)) {
+            slot->clear();
+            return;
+        }
+        slot->base = owner.base;
+        slot->handle = handle;
+        slot->pid = uint32_t(owner.pid);
+        slot->fence = fence;
+        slot->fingerprint = fingerprint;
+    }
+
+    void complete(uint64_t base, uint32_t fence) {
+        for (auto &entry : writers) {
+            if (entry.base != base || entry.fence != fence) continue;
+            entry.completed = true;
+            if (completions < 8) {
+                ++completions;
+                IOLog("[Q8B] gpu-scan ws=%u retired=%u fp=%08x\n", entry.pid, fence, entry.fingerprint);
+            }
+        }
+    }
+
+    bool leased() const {
+        for (const auto &entry : writers) if (entry.serial) return true;
+        return false;
+    }
+
+};
+
 struct Device {
     Q8BAdrenoCp *cp = nullptr;
     NativeAdrenoGpuContext *context = nullptr;
@@ -301,6 +459,23 @@ struct Device {
     uint32_t nextClient = 1;
     uint32_t stopping = 0;
     Q8BGpuClients stats{}, sample{};
+    Scanout scan;
+
+    // A single atomic sample identifies the operation observed on arrival.
+    // It carries no object or task addresses and never requires the gate.
+    void lock(const ClientTrace &trace) {
+        IOLockLock(gate);
+        if (scan.mode == 2) {
+            const unsigned owner = ((unsigned(trace.action) + 1) << 16) |
+                                   (unsigned(trace.role) << 8) | trace.method;
+            __atomic_store_n(&scan.gateOwner, owner, __ATOMIC_RELEASE);
+        }
+    }
+
+    void unlock() {
+        if (scan.mode == 2) __atomic_store_n(&scan.gateOwner, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(gate);
+    }
 
     bool shuttingDown() const { return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0; }
 
@@ -421,6 +596,8 @@ struct Device {
                 continue;
             }
             *p = c->next;
+            for (auto &entry : scan.writers)
+                if (!entry.serial && entry.base == c->base) entry.clear();
             ++stats.closes;
             delete c;
         }
@@ -687,6 +864,52 @@ IOReturn dispatch(Connection *c, uint32_t method, IOExternalMethodArguments *arg
 }
 } // namespace
 
+// The decoder has already resolved handles and bounds. Both calls are under
+// device->gate. The second call runs only after the ring accepted the job.
+extern "C" bool q8b_gpu_scan_writes(const NativeAdrenoVm &vm, uint64_t base,
+                                    const NativeAdrenoSubmitManifest *manifest,
+                                    const NativeAdrenoSubmitImport *imports, size_t count,
+                                    uint32_t fence) {
+    if (!device || !device->scan.mode) return true;
+    auto &scan = device->scan;
+    if (!fence && (scan.mode != 2 || !scan.leased())) return true;
+    auto *owner = device->connections;
+    while (owner && owner->base != base) owner = owner->next;
+    const bool ws = owner && owner->role == Role::WindowServer && owner->space->vm() == &vm;
+    auto write = [&](uint64_t handle, unsigned offset, unsigned pages) {
+        const auto *memory = vm.q8bWritableImport(handle);
+        if (!memory) return true;
+        if (!pages) pages = unsigned(memory->bytes() >> 12);
+        const uint64_t first = uint64_t(offset) << 12;
+        const uint64_t end = first + (uint64_t(pages) << 12);
+        if (scan.mode == 2 && !scan.checkWrite(*memory, first, end, fence)) return false;
+        if (fence && ws) scan.record(*owner, handle, *memory, offset, pages, fence, manifest ? 1 : 2);
+        return true;
+    };
+    if (manifest && manifest->complete) {
+        for (unsigned i = 0; i < manifest->count; ++i) {
+            const auto &entry = manifest->entries[i];
+            if ((entry.access & 2u) && !write(entry.vm_handle, entry.offset_pages, entry.page_count))
+                return false;
+        }
+    } else if (imports) {
+        for (size_t i = 0; i < count; ++i) {
+            if ((imports[i].mode & 2u) && !write(imports[i].handle, 0, 0)) return false;
+        }
+    } else {
+        if (fence && ws && scan.incomplete++ < 4)
+            IOLog("[Q8B] gpu-scan ws=%d unknown=%u count=%u reasons=%x\n", owner->pid, fence,
+                  manifest ? manifest->count : 0, manifest ? manifest->reasons : 0);
+        // Legacy unscoped submits and truncated manifests can write any
+        // writable import of this VM. They never prove a producer identity.
+        if (scan.mode == 2)
+            return vm.q8bVisitWritableImports([&](const NativeAdrenoMemory &memory) {
+                return scan.checkWrite(memory, 0, memory.bytes(), fence);
+            });
+    }
+    return true;
+}
+
 // NativeAdrenoSubmit calls here while holding the device lock, after acquire.
 extern "C" void q8b_gpu_job_done(int32_t pid, uint64_t queue, uint32_t fence) {
     if (!device || queue < NativeAdrenoQueueRange || fence <= kBootFence) return;
@@ -695,6 +918,7 @@ extern "C" void q8b_gpu_job_done(int32_t pid, uint64_t queue, uint32_t fence) {
         const auto *run = c->findFence(fence);
         if (!run) return;
         const Frontend front = run->frontend;
+        if (device->scan.mode) device->scan.complete(c->base, fence);
         auto &stats = device->stats;
         ++stats.done;
         if (front.role == Role::Probe && stats.probePid == front.pid) ++stats.probeDone;
@@ -777,6 +1001,119 @@ OSDefineMetaClassAndStructors(Q8BAdrenoClient, IOUserClient)
 
 static NativeAdrenoGpuPublished *published;
 
+// Caller owns the wired display pages. Once frozen, the page index and
+// fence survive GPU unmap/client close until this exact ticket is released.
+static int reserveLocked(Device &d, const uint64_t *pages, Q8BScanTicket &ticket) {
+    auto &scan = d.scan;
+    if (d.shuttingDown() || scan.mode != 2) return -2;
+    if (!d.healthy() || d.status.faults() || d.cp->ring.preemption()) return -3;
+    ScanWriter *match = nullptr;
+    if (ticket.serial) {
+        for (auto &entry : scan.writers)
+            if (entry.serial == ticket.serial) match = &entry;
+        if (!match || match->leasedPages != pages || match->pid != ticket.writer ||
+            match->fence != ticket.target || match->fingerprint != ticket.fingerprint) return -1;
+    } else {
+        if (ticket.writer || ticket.target || ticket.done || ticket.fingerprint) return -1;
+        const uint32_t fp = q8b_scan_fingerprint(pages, kScanPages);
+        if (!fp) return -1;
+        unsigned candidates = 0, live = 0;
+        for (auto &entry : scan.writers) {
+            if (entry.serial || entry.fence <= scan.lastTarget || entry.fingerprint != fp ||
+                entry.pid != d.stats.compositor) continue;
+            ++candidates;
+            auto *c = d.connections;
+            while (c && c->base != entry.base) c = c->next;
+            if (!c || c->closing || c->quarantined || c->role != Role::WindowServer ||
+                !c->findFence(entry.fence)) continue;
+            auto *vm = c->space->vm();
+            if (!vm || vm->poisoned() || vm->unusable()) return -3;
+            const auto *memory = vm->q8bWritableImport(entry.handle);
+            if (!memory) continue;
+            ++live;
+            if (scanIdentity(*memory, pages) == fp && (!match || entry.fence > match->fence)) match = &entry;
+        }
+        if (!match) {
+            if (++scan.misses <= 3 || scan.misses == 64)
+                IOLog("[Q8B] gpu-scan miss=%u fp=%08x hash/live=%u/%u last=%u issued=%u\n",
+                      scan.misses, fp, candidates, live, scan.lastTarget, d.cp->ring.lastSubmitted());
+            return 1;
+        }
+        if (scan.lastSerial == UINT32_MAX) return -4;
+        match->serial = ++scan.lastSerial;
+        match->leasedPages = pages;
+        ticket = {match->pid, match->serial, match->fence, 0, match->fingerprint};
+    }
+    auto &ring = d.cp->ring;
+    uint32_t seen = 0;
+    if (ring.fenceValue(&seen) || seen < kBootFence || seen > ring.lastSubmitted() ||
+        seen < ticket.done || ticket.target <= kBootFence || ticket.target > ring.lastSubmitted())
+        return -3;
+    ticket.done = seen;
+    if (seen < ticket.target) {
+        if (++scan.pending <= 3)
+            IOLog("[Q8B] gpu-scan pending=%u target=%u done=%u\n", ticket.serial, ticket.target, seen);
+        return 1;
+    }
+    // This non-waiting sweep performs the normal import acquire and invokes
+    // q8b_gpu_job_done. Never call collect(), which can drain closing VMs.
+    if (!match->completed) {
+        const IOReturn rc = d.submit.retireCompleted();
+        d.snapshot();
+        if (rc || !match->completed) return -3;
+    }
+    if (!d.healthy() || d.shuttingDown()) return -2;
+    if (ticket.target > scan.lastTarget) scan.lastTarget = ticket.target;
+    return 0;
+}
+
+extern "C" int q8b_gpu_scan_reserve(const uint64_t *pages, unsigned count, Q8BScanTicket *ticket) {
+    if (!pages || count != kScanPages || !ticket) return -1;
+    if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE)) return 1;
+    if (device->shuttingDown() || device->scan.mode != 2) return -2;
+    // Display lock -> GPU gate. A contended XNU mutex donates priority to
+    // its holder. Polling TryLock from the workloop can starve behind submits.
+    // GPU writers drop this gate before waiting for a display lease. The GOP
+    // fence wake only signals an event source and PM restores outside the gate.
+    auto &scan = device->scan;
+    const uint64_t start = native_adreno_now_us();
+    const unsigned owner = __atomic_load_n(&scan.gateOwner, __ATOMIC_ACQUIRE);
+    IOLockLock(device->gate);
+    const uint64_t elapsed = native_adreno_now_us() - start;
+    const bool first = !ticket->serial && !scan.retrying;
+    const int result = reserveLocked(*device, pages, *ticket);
+    scan.retrying = result == 1 && !ticket->serial;
+    bool report = false;
+    if (first) {
+        ++scan.frames;
+        if (elapsed > scan.maxWait) scan.maxWait = elapsed;
+        if (elapsed >= 10000) ++scan.slow;
+        report = scan.frames <= 3 || (elapsed >= 10000 && scan.slow <= 8) || result < 0;
+    }
+    const unsigned frame = scan.frames;
+    IOLockUnlock(device->gate);
+    if (report) {
+        const char *op = owner ? actionNames[(owner >> 16) - 1] : "idle";
+        const char *role = owner ? roleNames[(owner >> 8) & 255u] : "none";
+        IOLog("[Q8B] gpu-scan gate frame=%u us=%llu op=%s r=%s m=%u rc=%d serial=%u target=%u\n",
+              frame, (unsigned long long)elapsed, op, role, owner & 255u, result, ticket->serial, ticket->target);
+    }
+    return result;
+}
+
+extern "C" void q8b_gpu_scan_release(const Q8BScanTicket *ticket) {
+    if (!ticket || !ticket->serial || !__atomic_load_n(&published, __ATOMIC_ACQUIRE)) return;
+    IOLockLock(device->gate);
+    for (auto &entry : device->scan.writers) {
+        if (entry.serial == ticket->serial && entry.pid == ticket->writer &&
+            entry.fence == ticket->target && entry.fingerprint == ticket->fingerprint) {
+            entry.clear();
+            break;
+        }
+    }
+    IOLockUnlock(device->gate);
+}
+
 void NativeAdrenoGpuPublished::systemWillShutdown(IOOptionBits specifier) {
     const bool halt = specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart;
     if (halt && this == __atomic_load_n(&published, __ATOMIC_ACQUIRE) &&
@@ -796,6 +1133,22 @@ void NativeAdrenoGpuPublished::systemWillShutdown(IOOptionBits specifier) {
             if (!budget.pause()) break;
         }
         if (!result && !q8b_gpu_healthy()) result = kIOReturnNotReady;
+        if (!result && device->scan.mode == 2) {
+            // Restore the firmware buffer outside the GPU gate. A successful
+            // restore releases the display's leases back through this gate.
+            trace.mark("display", trace.detail, trace.count);
+            const bool restored = q8b_dpu_shutdown();
+            IOLockLock(device->gate);
+            const auto &scan = device->scan;
+            IOLog("[Q8B] gpu-scan stop frames=%u slow=%u max-us=%llu miss=%u pending=%u blocked=%u\n",
+                  scan.frames, scan.slow, (unsigned long long)scan.maxWait, scan.misses,
+                  scan.pending, scan.conflicts);
+            for (auto &entry : device->scan.writers)
+                if (!entry.serial) entry.clear();
+            if (!restored || device->scan.leased() || !device->healthy())
+                result = device->record(0, kIOReturnIOError);
+            IOLockUnlock(device->gate);
+        }
         trace.finish(result, result ? trace.stage : "safe", trace.detail, trace.count);
         if (!result) q8b_gpu_clients_stopped();
     }
@@ -852,12 +1205,12 @@ IOReturn q8b_gpu_open(IOService *provider, task_t task, void *security, UInt32 t
         c->pid = proc_selfpid();
         c->unique = unique;
         trace.mark("lock");
-        IOLockLock(device->gate);
+        device->lock(trace);
         trace.mark("held");
         result = provider->isInactive() || client->isInactive() || client->getProvider() != provider
             ? kIOReturnNotReady : device->record(0, device->mount(c, trace));
         if (!result) client->connection = c;
-        IOLockUnlock(device->gate);
+        device->unlock();
     }
     if (result) {
         delete c;
@@ -896,7 +1249,7 @@ void q8b_gpu_render_pair(int frontendPid, int rendererPid) {
     const Frontend label = known ? Frontend{role, uint32_t(frontendPid)}
                                  : Frontend{Role::Renderer, uint32_t(rendererPid)};
     trace.mark("lock", uint32_t(frontendPid));
-    IOLockLock(device->gate);
+    device->lock(trace);
     trace.mark("held", uint32_t(frontendPid));
     RenderPair *slot = nullptr;
     for (auto &pair : device->pairs) {
@@ -910,7 +1263,7 @@ void q8b_gpu_render_pair(int frontendPid, int rendererPid) {
     }
     device->observe(label);
     device->snapshot();
-    IOLockUnlock(device->gate);
+    device->unlock();
     trace.finish(role == Role::Denied ? kIOReturnNotPermitted : kIOReturnSuccess,
                  known ? "paired" : role == Role::Denied ? identity.step : "other", uint32_t(frontendPid));
 }
@@ -926,7 +1279,7 @@ IOReturn Q8BAdrenoClient::clientMemoryForType(UInt32 type, IOOptionBits *options
     const Role role = identity.role;
     if (role == Role::Denied) return trace.finish(kIOReturnNotPermitted, identity.step);
     trace.mark("lock");
-    IOLockLock(device->gate);
+    device->lock(trace);
     trace.mark("held");
     IOReturn result = kIOReturnNotOpen;
     if (!device->shuttingDown() && active() && role == connection->role &&
@@ -960,7 +1313,7 @@ IOReturn Q8BAdrenoClient::clientMemoryForType(UInt32 type, IOOptionBits *options
             }
         }
     }
-    IOLockUnlock(device->gate);
+    device->unlock();
     return trace.finish(result, nullptr, trace.detail, trace.count);
 }
 
@@ -1001,7 +1354,7 @@ IOReturn Q8BAdrenoClient::externalMethod(uint32_t method, IOExternalMethodArgume
     const Role role = identity.role;
     if (role == Role::Denied) return trace.finish(kIOReturnNotPermitted, identity.step);
     trace.mark("lock");
-    IOLockLock(device->gate);
+    device->lock(trace);
     trace.mark("held");
     IOReturn result = kIOReturnNotOpen;
     if (device->shuttingDown()) {
@@ -1014,7 +1367,31 @@ IOReturn Q8BAdrenoClient::externalMethod(uint32_t method, IOExternalMethodArgume
             trace.mark("collect", device->stats.submit, device->stats.done);
             result = device->collect();
         }
-        if (!result) result = dispatch(connection, method, args, trace);
+        if (!result) {
+            const auto base = connection->base;
+            uint64_t start = 0;
+            for (unsigned retry = 0; ; ++retry) {
+                device->scan.blocked = false;
+                result = dispatch(connection, method, args, trace);
+                if (result != kIOReturnBusy || !device->scan.blocked) break;
+                // No WPTR write was made. Drop the lock and the tentative
+                // FenceRun before waiting. Another VM can submit in between.
+                if (!retry) start = native_adreno_now_us();
+                if (retry == 100 || native_adreno_now_us() - start >= 100000) {
+                    trace.stage = "scan-busy";
+                    break;
+                }
+                device->unlock();
+                IOSleep(1);
+                device->lock(trace);
+                if (device->shuttingDown() || !device->healthy() || !active() ||
+                    connection->base != base || connection->role != role ||
+                    connection->pid != proc_selfpid()) {
+                    result = kIOReturnNotReady;
+                    break;
+                }
+            }
+        }
         if (!result && refresh) {
             // An accepted submission already has a fence. Preserve that reply
             // even if a later completion pass discovers a device failure.
@@ -1038,7 +1415,7 @@ IOReturn Q8BAdrenoClient::externalMethod(uint32_t method, IOExternalMethodArgume
         }
         device->record(method, result);
     }
-    IOLockUnlock(device->gate);
+    device->unlock();
     return trace.finish(result, nullptr, trace.detail, trace.count);
 }
 
@@ -1046,7 +1423,7 @@ IOReturn Q8BAdrenoClient::disconnect() {
     if (!owner || device->shuttingDown()) return kIOReturnSuccess;
     ClientTrace trace(ClientEvent::Close, admittedRole, 0, admittedPid);
     trace.mark("lock");
-    IOLockLock(device->gate);
+    device->lock(trace);
     trace.mark("held");
     IOReturn result = kIOReturnSuccess;
     if (connection) {
@@ -1058,7 +1435,7 @@ IOReturn Q8BAdrenoClient::disconnect() {
         connection = nullptr;
         result = device->record(0, device->collect(c));
     }
-    IOLockUnlock(device->gate);
+    device->unlock();
     return trace.finish(result, nullptr, trace.detail, trace.count);
 }
 
@@ -1116,6 +1493,9 @@ bool q8b_gpu_publish(Q8BAdrenoCp &cp, unsigned mode, unsigned bits) {
     if (root && d && service) {
         d->cp = &cp;
         d->mode = mode;
+        unsigned scanMode = 0;
+        if (mode == 4 && PE_parse_boot_argn("q8b-dpu", &scanMode, sizeof scanMode) &&
+            (scanMode == 1 || scanMode == 2)) d->scan.mode = scanMode;
         d->context = NativeAdrenoGpuContextObject();
         d->gate = IOLockAlloc();
         d->sampleLock = IOSimpleLockAlloc();

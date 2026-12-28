@@ -37,17 +37,21 @@ MESSAGES = (b"[ 14.01]: " + CREATE.replace(b"create", b"init") + b"\n[ 14.2]: " 
             b"[ 15.226583]: " + CREATE + b"\n[ 15.3]: " + CREATE + b"\n" + ACCOUNT + GOP + SUMMARY)
 
 
-def samples(times=(0, 2, 4, 6, 8), setups=(0, 21, 21, 21, 0)):
+def samples(times=(0, 2, 4, 6, 8), setups=(0, 21, 21, 21, 0), *, scanout=None):
     rows = []
     for index, (seconds, setup) in enumerate(zip(times, setups)):
         shot = "1/12/1234abcd" if index >= 3 else "0/0/00000000"
+        counters = f"copy={12 if index >= 3 else 11}"
+        if scanout is not None:
+            direct, copies = scanout[index]
+            counters = f"copy={copies} cpu={copies}/0 direct={direct}"
         rows.append(
             f"#slot {index} t={seconds}s tag={TAG}\n"
             f"[cmdline] len=90 autoreset=1/8 tail={TRIAL['boot_args']}\n"
             f"[timebase] frequency=19200000 absolute={315000000 + seconds * 24000000} second=24000000\n"
             f"[q8b-ui] ws=10 login=11 setup={setup} chooser={22 if index == 0 else 0} "
             f"finder={31 if index >= 3 else 0} dock={32 if index >= 4 else 0}\n"
-            f"[q8b-gop] copy={12 if index >= 3 else 11} shot={shot}\n")
+            f"[q8b-gop] {counters} shot={shot}\n")
     return rows
 
 
@@ -336,6 +340,38 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GOP"):
             timeline.summarize_window(TRIAL, window(generation=13))
 
+    def test_dpu_export_tracks_the_driver_generation_even_after_fallback(self):
+        legacy = timeline.summarize_window(TRIAL, window())
+        probe = dict(TRIAL, gpu_mode=4, dpu_mode=1)
+        self.assertEqual(timeline.summarize_window(probe, window()), legacy)
+        # Frame 12 was exported between slots 2 and 3. A CPU fallback still
+        # publishes direct + copy for diagnostics, as seen in round 104.
+        direct = [(9, 0), (10, 0), (11, 0), (13, 0), (14, 0)]
+        fallback = [(9, 0), (10, 0), (10, 1), (10, 3), (10, 4)]
+        for counts in (direct, fallback):
+            with self.subTest(counts=counts):
+                blob = window(samples(scanout=counts))
+                self.assertEqual(timeline.summarize_window(dict(probe, dpu_mode=2), blob), legacy)
+                for trial in (TRIAL, probe):
+                    with self.assertRaisesRegex(ValueError, "GOP"):
+                        timeline.summarize_window(trial, blob)
+
+    def test_dpu_export_rejects_wrong_slot_bounds_and_hidden_counter_regressions(self):
+        trial = dict(TRIAL, gpu_mode=4, dpu_mode=2)
+        counts = [(9, 0), (10, 0), (10, 1), (10, 3), (10, 4)]
+        for index, replacement in ((2, (10, 3)), (3, (10, 1)),  # frame 12 outside [before, after]
+                                   (3, (9, 4)), (4, (12, 2)),  # sum advances while one counter drops
+                                   (4, (0xffffffff, 4))):
+            bad = counts.copy()
+            bad[index] = replacement
+            with self.subTest(index=index, counts=replacement), self.assertRaisesRegex(ValueError, "GOP"):
+                timeline.summarize_window(trial, window(samples(scanout=bad)))
+        for missing in ("copy", "direct"):
+            rows = samples(scanout=counts)
+            rows[1] = rows[1].replace(f"{missing}=", "missing=")
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
+                timeline.summarize_window(trial, window(rows))
+
     def test_clock_cannot_accumulate_subsecond_errors(self):
         for drift in (0.2, 0.9, -0.9):
             rows = samples()
@@ -369,12 +405,60 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             timeline.summarize_window(TRIAL, window(messages=messages.replace(b"Libraryexec", b"Librarynoexec")))
 
+    def test_account_start_after_tcp_flow(self):
+        # Round 108: the TCP and sandbox records have no trailing newline.
+        tcp = (b"so_gencnt: 514 t_state: ESTABLISHED process: trustd:195 SYN in/out: 1/6 "
+               b"bytes in/out: 0/0 pkts in/out: 0/0 rtt: 0.0 ms rttvar: 250.0 ms "
+               b"base_rtt: 0 ms error: 0 so_error: 0 svc/tc: 0 flow: 0x93811fbd")
+        messages = MESSAGES.replace(b"[ 13.6]: ", tcp).replace(
+            b"[ 16.75]: ", b"[ 16.75]: Sandbox apply: secd[425] <bytes>")
+        row = timeline.summarize_window(TRIAL, window(messages=messages))
+        self.assertEqual(row["account_exit_code"], 18)
+        self.assertIsNone(row["account_exit_s"])
+        for invalid in (tcp[:-1], tcp + b"no", tcp + b"a", tcp[4:]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "事件名称"):
+                timeline.summarize_window(TRIAL, window(messages=messages.replace(tcp, invalid)))
+
     def test_account_exit_can_follow_a_joined_kernel_record(self):
         for prefix in (b"[ 16.75]: ", b""):
             messages = MESSAGES.replace(b"[ 16.75]: ", prefix + b"service: 7 state: finished")
             result = timeline.summarize_window(TRIAL, window(messages=messages))
             self.assertEqual(result["account_exit_code"], 18)
             self.assertIsNone(result["account_exit_s"])
+
+    def test_joined_sandbox_exit_requires_the_same_kernel_wait_status(self):
+        prefix = b"Sandbox: secd(424) deny(1) file-write-create /Volumes/test/Library/Caches"
+        messages = MESSAGES.replace(b"exit: pid 42", prefix + b"exit: pid 42")
+        with self.assertRaisesRegex(ValueError, "事件名称"):
+            timeline.summarize_window(TRIAL, window(messages=messages))
+        rows = samples()
+        for i in range(2, len(rows)):
+            rows[i] = rows[i].replace("[q8b-ui]", "[q8b-ui] acctdone=1 acctstatus=4608")
+        result = timeline.summarize_window(TRIAL, window(rows, messages))
+        self.assertEqual(result["account_exit_code"], 18)
+        self.assertIsNone(result["account_exit_s"])
+        for bad in (messages.replace(b"Cachesexit", b"Cachespreexit"), messages.replace(b"0x1200", b"0x1100")):
+            with self.assertRaises(ValueError):
+                timeline.summarize_window(TRIAL, window(rows, bad))
+        rows[-1] = rows[-1].replace("4608", "0")
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            timeline.summarize_window(TRIAL, window(rows, messages))
+
+    def test_two_joined_observer_events_need_independent_corroboration(self):
+        start = b"service: started identity: example.app"
+        messages = MESSAGES.replace(b"exec: pid 42", start + b"exec: pid 42")
+        messages = messages.replace(b"exit: pid 42", b"other: state code: okexit: pid 42")
+        with self.assertRaisesRegex(ValueError, "事件名称"):
+            timeline.summarize_window(TRIAL, window(messages=messages))
+        rows = samples()
+        rows[-1] = rows[-1].replace("[q8b-ui]", "[q8b-ui] acctdone=1 acctstatus=4608")
+        report = timeline.summarize_window(TRIAL, window(rows, messages))
+        self.assertEqual(report["account_exit_code"], 18)
+        self.assertIsNone(report["account_exit_s"])
+        for bad in (messages.replace(b"pid 42", b"pid 43", 1), messages.replace(b"0x1200", b"0x1100"),
+                    messages.replace(start, b"no")):
+            with self.assertRaises(ValueError):
+                timeline.summarize_window(TRIAL, window(rows, bad))
 
     def test_reject_ambiguous_or_truncated_events(self):
         for old, new in ((ACCOUNT, b""), (ACCOUNT, ACCOUNT * 2), (b"exit: pid 42", b"exit: pid 41"),
@@ -386,6 +470,16 @@ class TimelineTests(unittest.TestCase):
 
 
 class LocalCaptureTests(unittest.TestCase):
+    def test_native_gop_probe_and_fallback_export_times(self):
+        for tag, frame, published in (("m3b-52381e2e", 1412, 405.366507),
+                                      ("m3b-922528ba", 786, 135.119124),
+                                      ("m3b-675512cc", 728, 135.232802)):
+            with self.subTest(tag=tag):
+                if not (timeline.CAPTURES / tag / "logwin.bin").is_file():
+                    self.skipTest("需要本地采集")
+                report = timeline.summarize(tag)
+                self.assertEqual((report["gop_frame"], report["gop_export_s"]), (frame, published))
+
     def test_first_password_returns_failure_after_the_internal_diagnostic(self):
         tag = "m3b-2a96d49e"
         if not (timeline.CAPTURES / tag / "logwin.bin").is_file():

@@ -50,7 +50,9 @@ Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` �
 
 ## M5 Adreno 690 原生 Metal
 
-Q8B 已用 `NativeAdrenoMetal` 在真机上运行 WindowServer 和 Finder。应用通过系统 Metal API 编译着色器，经 IOKit 提交到 Adreno 690。自测覆盖 Blit、MPS、现场编译的计算核及绘图管线。HDMI 沿用固件 GOP，CPU 负责最终的帧缓冲复制。
+Q8B 已用 `NativeAdrenoMetal` 在真机上运行 WindowServer、Finder 和计算器。应用通过系统 Metal API 编译着色器，经 IOKit 提交到 Adreno 690。自测覆盖 Blit、MPS、现场编译的计算核及绘图管线。
+
+**`M5_GPU=4 M5_DPU=2` 已通过 1920×1080 HDMI 零拷贝桌面验收。** DPU 沿用固件点亮的管线，直接扫描 WindowServer 的最终线性 BGRA IOSurface。第 111 轮实测硬件刷新率 60.000 Hz，锁存 1,129 帧，CPU 复制、GPU 中转和回退均为 0。桌面截图和 INTF6 双采样对应同一帧。详见[显示路径及实测范围](./docs/m5.md#从合成面到-hdmi)和[真机记录](./docs/milestones.md#m5-直接扫描输出)。
 
 构建入口为 `make m5-firmware ADB_SERIAL="$ADB_SERIAL"`、`make m5-kernel` 和 `make M5_GPU=4 m5-runtime`。双系统开发板选择独立 RAM 试验。专用安装目标选择 `q8b_macos27_edl_m5_defconfig`。见 [M5 构建、实机验证和适用范围](./docs/m5.md)。
 
@@ -113,7 +115,7 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
 | `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |
 | `./firmware/` | AArch64 UEFI 探针、Q8BStart、Fastboot 和临时内核交接 | 是 |
-| `./specs/tla/` | [10 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot、临时启动、Data 续启、图形传输、内存试验和串口 | 是 |
+| `./specs/tla/` | [14 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot、临时启动、Data 续启、图形传输、内存试验、串口和 DPU 直扫 | 是 |
 | `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `q8b.sh` | 是 |
 | `./docs/` | [硬件清单](./docs/hardware-inventory.md)、[架构说明](./docs/architecture.md)、[里程碑](./docs/milestones.md) | 是 |
 | `./third_party/pins.json` | 锁定 `UniXNU`、`UniXNU-sheng` 和 LZ4 精确 commit | 是 |

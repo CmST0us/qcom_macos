@@ -1,0 +1,46 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -11,6 +11,7 @@
+ #include "NativeScanReturn.h"
+ #include "NativeSnapshotPin.h"
+ #include "NativeTimedPresent.h"
++#include "Q8BDpu.h"
+ #include "NativeDpuBackend.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+@@ -2978,6 +2979,10 @@
+                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+             }
+             if(snapshotPin.deferFallbackKickIfActive())return;
++            if(q8b_dpu_present(nullptr,nullptr,0,0,0,false)<0) {
++                native_legacy_transfer_observed(kIOReturnIOError,request,0);
++                return;
++            }
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             directToBoot();
+             noteScanTaken(request,&scanBlank);
+@@ -3028,6 +3033,24 @@
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+         }
+         noteSurface(surface,memory);
++        // Only the board driver can identify the physical Q8B output. Its
++        // synchronous completion includes the hardware latch and old DMA drain.
++        const int direct=q8b_dpu_present(surface,memory,sourceStride,format,planes,
++            nativeFull && surfW==1920 && surfH==1080 && width==1920 && height==1080);
++        if(direct<0) {
++            native_legacy_transfer_observed(kIOReturnIOError,request,0);
++            return;
++        }
++        if(direct>0) {
++            noteScanTaken(request,memory);
++            shadowValid=false;
++            transferred=true;
++            countFormat(5);
++            native_legacy_swap_stage(1);
++            native_legacy_transfer_observed(kIOReturnSuccess,request,0);
++            finishTransfer(request,true,mach_absolute_time());
++            return;
++        }
+         if(half) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).

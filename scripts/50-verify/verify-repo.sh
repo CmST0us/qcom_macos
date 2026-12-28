@@ -85,6 +85,11 @@ mkdir -p "$BUILD_DIR/m4"
 mkdir -p "$BUILD_DIR/m5"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_adreno_board.cpp" -o "$BUILD_DIR/m5/test-board"
 "$BUILD_DIR/m5/test-board" --strict
+for part in pipe smmu misr; do
+  "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_dpu_${part}.cpp" \
+    -o "$BUILD_DIR/m5/test-dpu-$part"
+  "$BUILD_DIR/m5/test-dpu-$part"
+done
 if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ]; then
   "$python" -B "$BOARD_DIR/scripts/test_q8b_adreno_smmu.py"
   "$python" -B "$BOARD_DIR/scripts/test_q8b_adreno_client.py"

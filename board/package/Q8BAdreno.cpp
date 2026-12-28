@@ -365,5 +365,11 @@ extern "C" void q8b_gpu_clients_stopped() {
 }
 
 extern "C" void q8b_gpu_shutdown() {
-    if (mode < 3 || !__atomic_load_n(&online, __ATOMIC_ACQUIRE)) q8b_gpu_clients_stopped();
+    if (mode < 3 || !__atomic_load_n(&online, __ATOMIC_ACQUIRE)) {
+        q8b_gpu_clients_stopped();
+        return;
+    }
+    // Timed reboot has retired USB. Let the console finish its current
+    // packet before systemWillShutdown needs the final GPU/DPU receipts.
+    q8b_gpu_request_uart();
 }
