@@ -65,13 +65,23 @@ ifneq ($(filter _m3b-pack _m4-gop-pack _m4-pack,$(MAKECMDGOALS)),)
 ifeq ($(strip $(M3B_TRIAL_DIR)),)
 $(error Use m3b-pack, m4-gop-pack or m4-pack to allocate a private trial directory)
 endif
+ifneq ($(M5_MOTION),0)
+ifneq ($(M5_MOTION),1)
+$(error M5_MOTION must be 0 or 1)
+endif
+ifeq ($(filter desktop-4-2 desktop-4-3,$(M4_GOAL)-$(M5_GPU)-$(M5_DPU)),)
+$(error M5_MOTION=1 requires a direct scanout M5 desktop trial)
+endif
+endif
 ifneq ($(M5_DPU),0)
 ifneq ($(M5_GPU),4)
 $(error M5_DPU requires M5_GPU=4)
 endif
 ifneq ($(M5_DPU),1)
 ifneq ($(M5_DPU),2)
-$(error M5_DPU must be 0, 1 or 2)
+ifneq ($(M5_DPU),3)
+$(error M5_DPU must be 0, 1, 2 or 3)
+endif
 endif
 endif
 endif
@@ -99,7 +109,7 @@ endif
 ifeq ($(M5_GPU),3)
 override M4_RUNTIME := build/m5/turnip-runtime/auth
 else ifeq ($(M5_GPU),4)
-override M4_RUNTIME := build/m5/native-runtime/auth
+override M4_RUNTIME := build/m5/native-runtime/$(if $(filter 1,$(M5_MOTION)),motion,auth)
 else
 override M4_RUNTIME := build/m4/runtime/auth
 endif

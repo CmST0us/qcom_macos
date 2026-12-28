@@ -948,7 +948,7 @@ uint64_t scanImport(IOUserClient *client, uint64_t address, uint64_t iova, unsig
 
 Q8BScanTicket frontTicket{};
 void scanoutTest() {
-    assert(device->scan.mode == scanMode);
+    assert(device->scan.mode == (scanMode == 3 ? 2u : scanMode));
     auto *server = openClient(ws);
     const auto ib = newBo(server);
     constexpr uint64_t imageVa = GpuClientVaStart + 0x1000000;
@@ -1122,6 +1122,7 @@ int main(int argc, char **argv) {
     const std::string scenario = argc == 3 ? argv[2] : "";
     if (scenario == "scan-probe") scanMode = 1;
     if (scenario == "scan" || scenario == "scan-failed") scanMode = 2;
+    if (scenario == "scan-vblank") scanMode = 3;
     restoreOk = scenario != "scan-failed";
     boot();
     assert(!q8b_gpu_publish(cp, 2, 48) && !q8b_gpu_publish(cp, mode, 36));

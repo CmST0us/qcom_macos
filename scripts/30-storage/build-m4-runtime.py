@@ -16,7 +16,8 @@ TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from m4_activation import IMAGE_UUID  # noqa: E402
 from m4_standalone import (ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM,  # noqa: E402
-                           LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM, NATIVE_PUBLISH)
+                           LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM,
+                           MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
 BASE = TOP / "build/m3b/runtime"
@@ -187,7 +188,8 @@ def host_test(work, dest):
 
 def diagnostic_service(work, label, program, source, flags, *, user=None):
     tools = work / "helpers"
-    jobs = work / "jobs"
+    jobs = work / ("agents" if label == MOTION_JOB else "jobs")
+    jobs.mkdir(exist_ok=True)
     tools.mkdir(exist_ok=True)
     probe = tools / Path(program).name
     run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
@@ -197,6 +199,9 @@ def diagnostic_service(work, label, program, source, flags, *, user=None):
                ProcessType="Background", LaunchOnlyOnce=True)
     if user:
         job["UserName"] = user
+    if label == MOTION_JOB:
+        job["ProgramArguments"].append("--ram-motion")
+        job.update(ProcessType="Interactive", LimitLoadToSessionType="Aqua")
     (jobs / f"{label}.plist").write_bytes(plistlib.dumps(job))
     return cdhash(probe)
 
@@ -207,6 +212,8 @@ def write_runtime(work, out, hashes, graphics):
     directories = ["GPUBundles", graphics]
     if (work / "jobs").is_dir():
         directories.extend(["Library/LaunchDaemons", work / "jobs"])
+    if (work / "agents").is_dir():
+        directories.extend(["Library/LaunchAgents", work / "agents"])
     if (work / "helpers").is_dir():
         directories.extend(["Library/PrivilegedHelperTools", work / "helpers"])
     out.mkdir(parents=True, exist_ok=True)
@@ -315,6 +322,11 @@ def write_variants(work, graphics, hashes, gpu=0):
             metal_flags.extend(["-DQ8B_NATIVE_SHADERS=1", "-DQ8B_EXPECT_A690=1"])
         test = diagnostic_service(auth, METAL_TEST_JOB, METAL_TEST_PROGRAM, "q8b_metal_test.m", metal_flags)
         write_runtime(auth, GPU_OUTPUT[gpu] / "auth", [*hashes, account, loginlog, test], graphics)
+        if gpu == 4:
+            flags = ["-fobjc-arc", "-framework", "AppKit", "-framework", "Foundation",
+                     "-framework", "QuartzCore", "-framework", "CoreGraphics"]
+            motion = diagnostic_service(auth, MOTION_JOB, MOTION_PROGRAM, "q8b_motion.m", flags)
+            write_runtime(auth, GPU_OUTPUT[gpu] / "motion", [*hashes, account, loginlog, test, motion], graphics)
         return
     write_runtime(auth, OUT / "auth", [*hashes, account, loginlog], graphics)
 

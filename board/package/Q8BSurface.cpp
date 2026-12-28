@@ -54,8 +54,8 @@ extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) {re
 extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) {return 0;}
 extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) {return nullptr;}
 
-// Optional interfaces of the common GOP driver. Q8B has only a linear CPU
-// scanout. A missing fence or compressed surface must report unavailable.
+// Optional interfaces of the common GOP driver. A missing fence or
+// compressed surface must report unavailable.
 struct NativeAdrenoSurfaceFenceInfo;
 extern "C" {
 bool native_adreno_both_rings_fences(uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return false; }
@@ -78,9 +78,11 @@ bool native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *, boo
 int native_gpu_trace_enabled() { return 0; }
 void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 void sheng_gpu_note_display_wait() {}
+#ifndef Q8B_BUILD_ADRENO
 int sheng_dpu_vblank_register(void (*)(void *), void *) { return -1; }
 void sheng_dpu_vblank_arm(bool) {}
 uint64_t sheng_dpu_vblank_last_abs() { return 0; }
+#endif
 void sheng_display_standby_notify(bool) {}
 void sheng_display_standby_wait_awake() {}
 }

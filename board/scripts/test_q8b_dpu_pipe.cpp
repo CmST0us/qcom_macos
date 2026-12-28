@@ -172,6 +172,51 @@ void flipAndRestore() {
     assert(pipe.restore(io) && io.writes == 6);
 }
 
+void confirmAtVblank() {
+    Peer io;
+    Q8BDpuPipe pipe;
+    io.start(pipe);
+    auto old = pipe.capture(io);
+    for (unsigned i = 0; i < 1200; ++i) {
+        const auto next = i % 2 ? second : first;
+        io.target = next;
+        assert(pipe.submit(io, next));
+        ++io.reg(count);
+        io.reg(ctlFlush) = dspp;
+        assert(!pipe.confirm(io, &old));
+        const auto edge = pipe.capture(io);
+        auto bad = edge;
+        ++bad.end;
+        assert(!pipe.confirm(io, &bad));
+        assert(pipe.confirm(io, &edge) && pipe.current == next && !pipe.pending);
+        assert(!pipe.confirm(io, &edge));
+        old = edge;
+    }
+    io.target = first;
+    assert(pipe.submit(io, first));
+    ++io.reg(count);
+    const auto busy = pipe.capture(io);
+    io.reg(ctlFlush) = dspp;
+    auto duplicate = pipe.capture(io);
+    assert(!pipe.confirm(io, &busy));
+    assert(!pipe.confirm(io, &duplicate));
+    ++io.reg(count);
+    auto stale = pipe.capture(io);
+    stale.source = pipe.current;
+    duplicate = pipe.capture(io);
+    assert(!pipe.confirm(io, &stale));
+    assert(!pipe.confirm(io, &duplicate));
+    io.edgeOnRead = true;
+    old = pipe.capture(io);
+    assert(old.frame != old.end && !pipe.confirm(io, &old));
+    ++io.reg(count);
+    const auto edge = pipe.capture(io);
+    ++io.reg(count);
+    assert(!pipe.confirm(io, &edge));
+    const auto fresh = pipe.capture(io);
+    assert(pipe.confirm(io, &fresh));
+}
+
 void recoverAfterTimeout() {
     Peer io;
     Q8BDpuPipe pipe;
@@ -207,6 +252,7 @@ void recoverAfterTimeout() {
 int main() {
     rejectUnexpectedHandoff();
     flipAndRestore();
+    confirmAtVblank();
     recoverAfterTimeout();
     std::puts("PASS Q8B VIG2 -> CTL2/LM2 -> INTF6, address-only flip, frame/flush and GOP recovery");
 }

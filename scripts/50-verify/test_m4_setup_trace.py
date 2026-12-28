@@ -72,23 +72,26 @@ class DesktopFrameTests(unittest.TestCase):
         rows = [self.slot(1263, self.setup), self.slot(1264), self.slot(1265), *self.published(1267)]
         direct = [row.replace("copy=", "copy=0 direct=").replace("cpu=0/1", "cpu=0/0") for row in rows]
         # Isolate the desktop and SHOT checks from the hardware reports tested in test_m4_dpu.
-        with patch("m5_gpu.check_gpu"), patch("m5_dpu.check_dpu", return_value=2) as check:
-            output = self.verify(direct, gpu_mode=4, dpu_mode=2)
-            check.assert_called_once()
-            self.assertIn("[DPU] 1920x1080 frame=1266", output)
-            self.assertIn("桌面进程持续运行", output)
-            with self.assertRaisesRegex(ValueError, "导出"):
-                self.verify(direct, desktop=False, generation=1267, gpu_mode=4, dpu_mode=2)
-            for index, old, new, reason in (
-                    (1, "direct=1264", "direct=1266", "旧帧"),
-                    (2, "direct=1265", "direct=1267", "计数范围"),
-                    (3, "direct=1267", "direct=1265", "计数范围"),
-                    (4, "direct=1267", "direct=1266", "回退"),
-                    (5, "direct=1267", "", "direct")):
-                bad = direct.copy()
-                bad[index] = bad[index].replace(old, new)
-                with self.subTest(index=index), self.assertRaisesRegex(ValueError, reason):
-                    self.verify(bad, gpu_mode=4, dpu_mode=2)
+        for mode in (2, 3):
+            with self.subTest(mode=mode), patch("m5_gpu.check_gpu"), patch("m5_dpu.check_dpu") as check:
+                output = self.verify(direct, gpu_mode=4, dpu_mode=mode)
+                check.assert_called_once()
+                self.assertEqual(check.call_args.kwargs["messages"], MOUNT)
+                self.assertEqual(check.call_args.kwargs["export_generation"], 1266)
+                self.assertIn("[DPU] 1920x1080 frame=1266", output)
+                self.assertIn("桌面进程持续运行", output)
+                with self.assertRaisesRegex(ValueError, "导出"):
+                    self.verify(direct, desktop=False, generation=1267, gpu_mode=4, dpu_mode=mode)
+                for index, old, new, reason in (
+                        (1, "direct=1264", "direct=1266", "旧帧"),
+                        (2, "direct=1265", "direct=1267", "计数范围"),
+                        (3, "direct=1267", "direct=1265", "计数范围"),
+                        (4, "direct=1267", "direct=1266", "回退"),
+                        (5, "direct=1267", "", "direct")):
+                    bad = direct.copy()
+                    bad[index] = bad[index].replace(old, new)
+                    with self.subTest(index=index), self.assertRaisesRegex(ValueError, reason):
+                        self.verify(bad, gpu_mode=4, dpu_mode=mode)
 
     def test_probe_and_legacy_gop_still_require_a_cpu_present(self):
         rows = [self.slot(1264, self.setup), self.slot(1265), *self.published()]
@@ -130,6 +133,35 @@ class DesktopFrameTests(unittest.TestCase):
         with patch.object(graphics, "write_png"), redirect_stdout(StringIO()), \
                 self.assertRaisesRegex(ValueError, "DPU.*复制"):
             graphics.graphics(directory, window, header, trial, desktop=False)
+
+    def vblank_capture(self, tag, *, desktop):
+        directory = ROOT / "out/hardware-captures" / tag
+        if not (directory / "logwin.bin").is_file():
+            self.skipTest("需要本地硬件 VBlank 采集")
+        reader = runpy.run_path(str(ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
+        trial = json.loads((directory / "trial.json").read_text())
+        window = (directory / "logwin.bin").read_bytes()
+        with patch.object(graphics, "write_png"), redirect_stdout(StringIO()) as output:
+            graphics.graphics(directory, window, reader["header"](window), trial, desktop)
+        return output.getvalue()
+
+    def test_vblank_display_capture(self):
+        report = self.vblank_capture("m3b-14161f6e", desktop=False)
+        self.assertIn("截图帧=491", report)
+        self.assertIn("实测 IRQ=60.000 Hz", report)
+        self.assertIn("最长连续锁存=11 帧", report)
+        self.assertIn("12.731 FPS", report)
+        self.assertNotIn("实测锁存=", report)
+        self.assertIn("运行末槽=631，终态锁存=665", report)
+
+    def test_vblank_desktop_capture(self):
+        report = self.vblank_capture("m3b-38082ed6", desktop=True)
+        self.assertIn("截图帧=3020", report)
+        self.assertIn("最长连续锁存=629 帧", report)
+        self.assertIn("快照估算）=60.054 FPS", report)
+        self.assertIn("IRQ 边沿间隔=10.016666 秒", report)
+        self.assertIn("INTF6=8294→8895，新增锁存/物理帧=601/601，实测锁存=60.000 FPS", report)
+        self.assertIn("运行末槽=3027，终态锁存=3028", report)
 
     def test_setup_frame_reused_after_process_switch(self):
         # Round 27: the account form had already reached copy 1266 before

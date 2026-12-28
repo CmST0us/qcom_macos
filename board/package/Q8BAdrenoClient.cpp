@@ -313,6 +313,7 @@ uint32_t scanIdentity(const NativeAdrenoMemory &memory, const uint64_t *expected
 // A connection's queue range is unique for the lifetime of this GPU.
 struct ScanWriter {
     uint64_t base = 0, handle = 0;
+    uint64_t submittedUs = 0, completedUs = 0;
     uint32_t pid = 0, fence = 0, fingerprint = 0;
     bool completed = false;
     uint32_t serial = 0;
@@ -422,12 +423,14 @@ struct Scanout {
         slot->pid = uint32_t(owner.pid);
         slot->fence = fence;
         slot->fingerprint = fingerprint;
+        slot->submittedUs = native_adreno_now_us();
     }
 
     void complete(uint64_t base, uint32_t fence) {
         for (auto &entry : writers) {
             if (entry.base != base || entry.fence != fence) continue;
             entry.completed = true;
+            entry.completedUs = native_adreno_now_us();
             if (completions < 8) {
                 ++completions;
                 IOLog("[Q8B] gpu-scan ws=%u retired=%u fp=%08x\n", entry.pid, fence, entry.fingerprint);
@@ -1042,7 +1045,7 @@ static int reserveLocked(Device &d, const uint64_t *pages, Q8BScanTicket &ticket
         if (scan.lastSerial == UINT32_MAX) return -4;
         match->serial = ++scan.lastSerial;
         match->leasedPages = pages;
-        ticket = {match->pid, match->serial, match->fence, 0, match->fingerprint};
+        ticket = {match->pid, match->serial, match->fence, 0, match->fingerprint, match->submittedUs, 0};
     }
     auto &ring = d.cp->ring;
     uint32_t seen = 0;
@@ -1063,6 +1066,7 @@ static int reserveLocked(Device &d, const uint64_t *pages, Q8BScanTicket &ticket
         if (rc || !match->completed) return -3;
     }
     if (!d.healthy() || d.shuttingDown()) return -2;
+    ticket.completedUs = match->completedUs;
     if (ticket.target > scan.lastTarget) scan.lastTarget = ticket.target;
     return 0;
 }
@@ -1495,7 +1499,10 @@ bool q8b_gpu_publish(Q8BAdrenoCp &cp, unsigned mode, unsigned bits) {
         d->mode = mode;
         unsigned scanMode = 0;
         if (mode == 4 && PE_parse_boot_argn("q8b-dpu", &scanMode, sizeof scanMode) &&
-            (scanMode == 1 || scanMode == 2)) d->scan.mode = scanMode;
+            scanMode >= 1 && scanMode <= 3) {
+            // Both flip policies use the same exclusive producer leases.
+            d->scan.mode = scanMode == 1 ? 1 : 2;
+        }
         d->context = NativeAdrenoGpuContextObject();
         d->gate = IOLockAlloc();
         d->sampleLock = IOSimpleLockAlloc();

@@ -22,20 +22,26 @@ Q8B_TARGET_NAME := $(Q8B_TARGET_NAME)-usb
 endif
 
 # m4-cycle and its child makes own the one-shot selector, including probe mode 1.
+M5_MOTION ?= 0
 override Q8B_STANDALONE_DPU :=
 ifneq ($(filter stage esp-image edl-bundle fastboot-bundle release flash-edl flash-fastboot \
                  qemu-smoke qemu-fastboot qemu-usb-boot usb-smoke usb-boot-smoke,$(MAKECMDGOALS)),)
 M5_DPU ?= 0
+ifneq ($(M5_MOTION),0)
+$(error M5_MOTION is only valid for a one-shot RAM desktop trial)
+endif
 ifneq ($(M5_DPU),0)
 ifneq ($(M5_DPU),2)
-$(error Standalone M5_DPU must be 0 or 2; mode 1 is one-shot only)
+ifneq ($(M5_DPU),3)
+$(error Standalone M5_DPU must be 0, 2 or 3; mode 1 is one-shot only)
+endif
 endif
 ifneq ($(Q8B_CONFIG) $(Q8B_BOOT_PROFILE) $(Q8B_BOOT_MODE) $(Q8B_FLASH_LAYOUT),q8b_macos27_edl_m5_defconfig m5-init auto standalone)
-$(error Standalone M5_DPU=2 requires Q8B_CONFIG=q8b_macos27_edl_m5_defconfig)
+$(error Standalone M5_DPU=$(M5_DPU) requires Q8B_CONFIG=q8b_macos27_edl_m5_defconfig)
 endif
 ifneq ($(origin M5_GPU),undefined)
 ifneq ($(M5_GPU),4)
-$(error Standalone M5_DPU=2 requires native M5_GPU=4)
+$(error Standalone M5_DPU=$(M5_DPU) requires native M5_GPU=4)
 endif
 endif
 ifneq ($(filter m4-cycle m4-preflight m3b-stage %pack qemu-m3b qemu-m4 qemu-case-m3b%,$(MAKECMDGOALS)),)
@@ -43,11 +49,11 @@ $(error Run standalone M5_DPU and one-shot trials in separate make invocations)
 endif
 ifneq ($(strip $(M4_RAM_SEED) $(M4_SNAPSHOT) $(filter-out persistent,$(M4_SESSION)) \
                $(filter-out 0,$(M4_UART) $(M4_TRACE) $(M4_RAM_FIRST_INSTALL))),)
-$(error Standalone M5_DPU=2 conflicts with one-shot RAM, snapshot or diagnostic settings)
+$(error Standalone M5_DPU=$(M5_DPU) conflicts with one-shot RAM, snapshot or diagnostic settings)
 endif
-override Q8B_STANDALONE_DPU := --dpu 2
-override Q8B_STAGE_NAME := $(Q8B_STAGE_NAME)-dpu2
-override Q8B_TARGET_NAME := $(Q8B_TARGET_NAME)-dpu2
+override Q8B_STANDALONE_DPU := --dpu $(M5_DPU)
+override Q8B_STAGE_NAME := $(Q8B_STAGE_NAME)-dpu$(M5_DPU)
+override Q8B_TARGET_NAME := $(Q8B_TARGET_NAME)-dpu$(M5_DPU)
 endif
 endif
 

@@ -18,6 +18,7 @@ SAVE = ARGS + " q8s=1 build-tag=m3b-1a2b3c4d"
 RESTORE = ARGS + " q8s=2 build-tag=m3b-89abcdef"
 RECORD = b"Q8B1 m3b-1a2b3c4d\n"
 SCANOUT = "q8b-dpu=2 q8b-gpu=4 q8b-metal=2 vmm-hide=WindowServer"
+VBLANK = "q8b-dpu=3 q8b-gpu=4 q8b-metal=2 vmm-hide=WindowServer vsync=60 dpu-scanout=0 gop-hw-vblank=1"
 RAM = "q8b-ram=1 data-persist=0 q8b-login-trace=1 autoreset=100"
 RESIDENT = "data-persist=2 data-init-empty=1"
 COMPRESSION = "CAEnableIOSurfaceCompression"
@@ -236,10 +237,9 @@ class SnapshotMarkerTests(unittest.TestCase):
         return st.st_ino, st.st_mode, st.st_mtime_ns, st.st_ctime_ns, path.read_bytes()
 
     def test_scanout_phase_one_only_and_idempotent(self):
-        for mode in (1, 2):
-            graphics = SCANOUT.replace("q8b-dpu=2", f"q8b-dpu={mode}")
+        for graphics in (SCANOUT.replace("q8b-dpu=2", "q8b-dpu=1"), SCANOUT, VBLANK):
             for profile in (ARGS, ARGS + " lab=1", RESIDENT, RESIDENT + " data-fua=1"):
-                with self.subTest(mode=mode, profile=profile):
+                with self.subTest(graphics=graphics, profile=profile):
                     args = f"{profile}\t{graphics}"
                     self.assertEqual(self.phase(args, phase="2"), "")
                     self.assertEqual(list(self.preferences.iterdir()), [])
@@ -289,6 +289,14 @@ class SnapshotMarkerTests(unittest.TestCase):
         for fault in ("sysctl", "unterminated", "embedded-nul", "wrong-data"):
             self.assert_scanout_skipped(trial, fault)
         self.assert_scanout_skipped(trial + " " + "x" * 2048)
+
+    def test_vblank_requires_the_matching_display_timing(self):
+        for profile in (RAM, RESIDENT):
+            args = f"{VBLANK} {profile}"
+            for word, wrong in (("vsync=60", "vsync=30"), ("dpu-scanout=0", "dpu-scanout=1"),
+                                ("gop-hw-vblank=1", "gop-hw-vblank=0"), ("q8b-dpu=3", "q8b-dpu=03")):
+                for bad in ("", wrong, f"{word} {word}", f"{wrong} {word}"):
+                    self.assert_scanout_skipped(args.replace(word, bad))
 
     def test_scanout_existing_preferences_and_links_win(self):
         args = f"{SCANOUT} {RESIDENT}"

@@ -973,7 +973,10 @@ extern uint32_t sheng_prof_head __attribute__((weak_import));
 extern uint32_t sheng_prof_cpu[8] __attribute__((weak_import));
 extern void proc_name(int pid, char *buf, int size);
 extern unsigned q8b_display_status(char *, unsigned);
-extern unsigned q8b_dpu_status(char *, unsigned) __attribute__((weak_import));
+extern unsigned q8b_dpu_status(char *, unsigned, char *, unsigned) __attribute__((weak_import));
+extern void q8b_dpu_motion(unsigned, int) __attribute__((weak_import));
+extern unsigned q8b_dpu_pixels(char *, unsigned, unsigned *) __attribute__((weak_import));
+extern void q8b_dpu_pixels_commit(unsigned) __attribute__((weak_import));
 extern unsigned q8b_input_status(char *, unsigned);
 extern unsigned q8b_usb_status(char *, unsigned);
 extern unsigned q8b_gpu_status(char *, unsigned) __attribute__((weak_import));
@@ -1056,6 +1059,10 @@ void q8b_live_memory(char *row, unsigned cap) {
 
 void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
   if (!log_display_on || pid <= 1) return;
+  if (q8b_volume_trace && &q8b_dpu_motion && !strcmp(name, "q8b-motion")) {
+    q8b_dpu_motion((unsigned)pid, activated);
+    return;
+  }
   if (!strcmp(name, "q8b-metal-test") && &q8b_gpu_test_process) {
     q8b_gpu_test_process(pid, activated, status);
     return;
@@ -1107,9 +1114,10 @@ static const char *log_step_max_where = "";
 static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uint64_t frequency, unsigned *elapsed) {
   // The single writer can wait behind a display flip. Date the slot and its
   // timebase together after that wait so neither crosses a second alone.
-  static char display[512], dpu[512];
+  static char display[512], dpu[512], vblank[384];
   const bool has_display = log_display_on && q8b_display_status(display, sizeof display);
-  const bool has_dpu = log_display_on && &q8b_dpu_status && q8b_dpu_status(dpu, sizeof dpu);
+  const bool has_dpu = log_display_on && &q8b_dpu_status &&
+                       q8b_dpu_status(dpu, sizeof dpu, vblank, sizeof vblank);
   const uint64_t physical = log_ticks();
   const uint64_t absolute = mach_absolute_time();
   uint64_t virtual_counter;
@@ -1131,6 +1139,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
     char row[512] = {0};
     if (has_display) at = put(out, at, cap, display, sizeof display);
     if (has_dpu) at = put(out, at, cap, dpu, sizeof dpu);
+    if (has_dpu && vblank[0]) at = put(out, at, cap, vblank, sizeof vblank);
     if (q8b_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_usb_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (&q8b_gpu_status && q8b_gpu_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
@@ -3626,6 +3635,10 @@ static void writer(void *arg, wait_result_t result) {
         text = put((char *)boot_log_buffer, text, LogSlotBlocks * LogBlock, row, sizeof row);
       }
     }
+    unsigned pixel_next = 0;
+    const int pixel_batch = log_display_on && &q8b_dpu_pixels && &q8b_dpu_pixels_commit && text < LogSlotBlocks * LogBlock;
+    if (pixel_batch)
+      text += q8b_dpu_pixels((char *)boot_log_buffer + text, LogSlotBlocks * LogBlock - text, &pixel_next);
     LOG_AT("ufs slot write");
     if (writer_lock) IOLockLock(writer_lock);
     // The used blocks and the one holding the terminating NUL; the slot's later blocks keep an older text behind that NUL.
@@ -3647,7 +3660,8 @@ static void writer(void *arg, wait_result_t result) {
       h.msg_mode = 1; h.msg_head_lo = (uint32_t)head; h.msg_head_hi = (uint32_t)(head >> 32);
       h.msg_bytes = (uint32_t)(head < cap ? head : cap);
     }
-    if (ok) ++h.slots_written;
+    const int slot_written = ok;
+    if (slot_written) ++h.slots_written;
     else ++h.write_errors;
     // The newest complete export is already on the medium; the header names it.
     LOG_AT("export lock");
@@ -3656,6 +3670,9 @@ static void writer(void *arg, wait_result_t result) {
     h.diag_first = diag_first; h.diag_bytes = diag_bytes;
     IOLockUnlock(export_lock);
     if (writer_lock) IOLockUnlock(writer_lock);
+    // The next header includes all successful slots. A header or sync
+    // retry must not append the same pixel batch to a second slot.
+    if (slot_written && pixel_batch) q8b_dpu_pixels_commit(pixel_next);
     if (log_display_on) {
       q8b_input_tick(now, ui_pid(7));
       q8b_display_export(now, h.tag);
@@ -3691,6 +3708,7 @@ static void writer(void *arg, wait_result_t result) {
     ok &= native_ufs_log_sync();
     if (writer_lock) IOLockUnlock(writer_lock);
     if (ok) hci_committed = hci_next;
+    else if (slot_written) ++h.write_errors;
     LOG_AT("autoreset");
     if (!ok) {boot_log_errors = ++errors;} else errors = 0;
     if (errors >= LogMaxErrors) {boot_log_state = 3; return;}

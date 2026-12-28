@@ -84,14 +84,32 @@ struct Q8BDpuPipe {
         return true;
     }
 
+    // Keep the hardware evidence from the interrupt separate from the worker's
+    // later MMIO sample. A flush that clears between them must wait for another
+    // edge, even if the new shadow address is already readable.
+    struct Edge {
+        uint32_t frame, source, flush, end;
+    };
+
+    template<class IO>
+    static Edge capture(IO &io) {
+        return {io.read(intf + 0xac), io.read(sspp + 0x14),
+                io.read(ctl + 0x18), io.read(intf + 0xac)};
+    }
+
     // A shadow address readback, an earlier vblank, or a line change alone
     // cannot retire the previous mapping. Retry samples spanning an edge.
     template<class IO>
-    bool confirm(IO &io) {
+    bool confirm(IO &io, const Edge *irq = nullptr) {
         if (!pending) return false;
         const uint32_t before = io.read(intf + 0xac);
         phase = WaitingFrame;
         if (!advanced(before, armed)) return false;
+        if (irq && (irq->frame != before || irq->end != before)) return false;
+        if (irq && (irq->source != pending || (irq->flush & flushMask))) {
+            armed = before;
+            return false;
+        }
         if (!matches(io, pending)) {
             // An edge observed with VIG2 still pending cannot retire this flip
             // if the bit subsequently clears partway through that same frame.

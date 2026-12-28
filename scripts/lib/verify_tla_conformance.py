@@ -27,6 +27,7 @@ SPECS = (
     "M4Snapshot",
     "M5Adreno",
     "M5Dpu",
+    "M5VBlank",
 )
 
 

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host MMIO peer for a single INTF6 output signature on a latched VIG2 plane.
+// Host MMIO peer for one-shot and free-running INTF6 output signatures.
 #include "../package/Q8BDpuMisr.h"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 namespace {
 constexpr unsigned src = 0x9014, flush = 0x18018, timing = 0x3b000, count = 0x3b0ac;
@@ -18,10 +19,12 @@ struct Change {
 struct Peer {
     Q8BDpuPipe pipe;
     uint32_t words[0x50000 / 4] = {};
-    unsigned writes = 0, reads = 0;
+    unsigned writes = 0, reads = 0, mmioReads = 0;
+    unsigned advanceAt = 0, counterReads = 0;
+    bool advanceOnSignature = false;
     uint32_t enableReply = config;
     uint32_t original = 0;
-    bool edgeOnEnable = false, stuck = false;
+    bool edgeOnEnable = false, restoreDue = false, dropRestore = false;
     Change onSignature = {};
 
     // Independent literals from the m3b-09a0b3f2 handoff used by the pipe peer.
@@ -54,8 +57,14 @@ struct Peer {
     }
 
     uint32_t read(unsigned offset) {
+        ++mmioReads;
+        if (offset == count && advanceAt && ++counterReads == advanceAt) {
+            ++reg(count);
+            reg(sig) = 0x18bfea33;
+        }
         if (offset == sig) {
             ++reads;
+            if (advanceOnSignature) ++reg(count);
             assert((reg(ctrl) & 0x300) == 0x300);
             if (onSignature.offset) reg(onSignature.offset) = onSignature.value;
         }
@@ -63,9 +72,9 @@ struct Peer {
     }
 
     void write(unsigned offset, uint32_t value) {
-        if (pipe.current == 0xc6200000 && pipe.pending == surface) {
+        if (pipe.pending && (offset == src || offset == flush)) {
             if (offset == src) {
-                assert(value == surface);
+                assert(value == pipe.pending);
                 reg(src) = value;
             } else {
                 assert(offset == flush && value == 4);
@@ -73,18 +82,21 @@ struct Peer {
             }
             return;
         }
-        // Once latched, only the exact four MISR writes are allowed.
-        const uint32_t sequence[] = {0x400 | original, config, 0x400 | original, original};
-        assert(offset == ctrl && value == sequence[writes % 4]);
+        // CLEAR precedes enable and every restore attempt. A dropped restore
+        // must be retried with the original selection, never another enable.
+        const uint32_t command = restoreDue ? original : config;
+        assert(offset == ctrl && value == (writes % 2 ? command : (0x400 | original)));
         ++writes;
-        if (stuck) return;
+        if (restoreDue && dropRestore) return;
         if (value == config) {
+            restoreDue = true;
             reg(ctrl) = enableReply;
             if (edgeOnEnable) ++reg(count);
         } else if (value == (0x400 | original)) {
             reg(ctrl) = original;
         } else {
             reg(ctrl) = original | (reg(ctrl) & 0x200);
+            restoreDue = false;
         }
     }
 
@@ -125,7 +137,10 @@ void refuseBeforeWrites() {
     for (auto change : invalid) {
         uint32_t saved = io.reg(change.offset);
         io.reg(change.offset) = change.value;
-        assert(!misr.begin(io, io.pipe) && !misr.sample(io) && misr.end(io));
+        assert(!misr.begin(io, io.pipe) && !misr.owned());
+        const unsigned before = io.mmioReads;
+        assert(!misr.sample(io) && misr.end(io) && misr.end(io));
+        assert(io.mmioReads == before);
         assert(io.reg(change.offset) == change.value && !io.writes && !io.reads);
         io.reg(change.offset) = saved;
     }
@@ -226,15 +241,191 @@ void rejectInvalidOrTornSamples() {
     }
 }
 
-void rejectFailedRestore() {
+void staticBoundary() {
+    using Policy = Q8BDpuMisr::Boundary;
+    // Advance during the initial pipe validation, trailing validation or
+    // final counter read. The original signature must never escape.
+    for (unsigned at : {2u, 3u, 4u}) {
+        Peer io;
+        io.latch();
+        Q8BDpuMisr misr;
+        assert(misr.begin(io, io.pipe));
+        io.finish(3);
+        const uint32_t old = io.reg(count);
+        io.advanceAt = at;
+        assert(misr.sample(io, Policy::ReadNext));
+        assert(misr.retried && misr.discardedFrame == old && misr.frame == old + 1);
+        assert(misr.signature == 0x18bfea33 && misr.finalFrame == misr.frame);
+        assert(io.reads == (at == 2 ? 1u : 2u) && io.writes == 4 && !misr.owned());
+        assert(misr.begin(io, io.pipe) && misr.armed == old + 1 && !misr.retried);
+        io.finish(3, 0);
+        assert(misr.sample(io, Policy::ReadNext) && !misr.signature && !misr.retried);
+    }
+    for (auto change : {Change{ctrl, config}, Change{src, 0x10800000}, Change{flush, 4},
+                        Change{status, 0}, Change{count, 0x268}, Change{count, 0x26c},
+                        Change{count, UINT32_MAX}}) {
+        Peer io;
+        io.latch();
+        Q8BDpuMisr misr;
+        assert(misr.begin(io, io.pipe));
+        io.finish(3);
+        io.advanceOnSignature = true;
+        io.onSignature = change;
+        assert(!misr.sample(io, Policy::ReadNext));
+        assert(!misr.retried && !misr.signature && !misr.owned() && io.reads == 1);
+    }
     Peer io;
     io.latch();
     Q8BDpuMisr misr;
     assert(misr.begin(io, io.pipe));
-    io.finish();
-    io.stuck = true;
+    io.finish(3);
+    io.advanceOnSignature = true;
+    assert(!misr.sample(io, Policy::ReadNext)); // Second unstable read exhausts the budget.
+    assert(misr.retried && !misr.signature && io.reads == 2 && !misr.owned());
+    io.advanceOnSignature = false;
+    assert(misr.begin(io, io.pipe));
+    io.finish(3);
+    io.advanceAt = 4;
+    io.dropRestore = true;
+    assert(!misr.sample(io, Policy::ReadNext) && misr.retried && !misr.signature && misr.owned());
+    io.dropRestore = false;
+    assert(misr.end(io));
+}
+
+void retryFailedRestore() {
+    Peer io;
+    io.latch();
+    Q8BDpuMisr misr;
+    assert(misr.begin(io, io.pipe) && misr.owned());
+    io.finish(3);
+    io.dropRestore = true;
     assert(!misr.sample(io) && !misr.signature && misr.restored == complete);
-    assert(!misr.end(io) && !misr.begin(io, io.pipe) && io.writes == 4 && io.reads == 1);
+    const unsigned before = io.mmioReads;
+    assert(misr.owned() && !misr.begin(io, io.pipe) && !misr.sample(io));
+    assert(io.mmioReads == before && io.writes == 4 && io.reads == 1);
+
+    io.reg(ctrl) = UINT32_MAX;
+    assert(!misr.end(io) && misr.owned() && misr.restored == UINT32_MAX);
+    assert(io.mmioReads == before + 1 && io.writes == 6);
+    io.dropRestore = false;
+    assert(misr.end(io) && !misr.owned() && !misr.restored && !io.reg(ctrl));
+    assert(misr.end(io) && io.mmioReads == before + 2 && io.writes == 8);
+    assert(misr.begin(io, io.pipe));
+    io.finish();
+    assert(misr.sample(io) && misr.signature == pixels && !misr.owned());
+    assert(io.writes == 12 && io.reads == 2);
+}
+
+void retryFailedArmRollback() {
+    Peer io;
+    io.latch();
+    Q8BDpuMisr misr;
+    io.original = io.reg(ctrl) = 0x01000000;
+    io.enableReply = 0;
+    io.dropRestore = true;
+    assert(!misr.begin(io, io.pipe) && misr.owned());
+    assert(misr.original == io.original && !misr.restored && io.writes == 4);
+    // Zero would look idle to a new capture, but firmware selected input 1.
+    const unsigned before = io.mmioReads;
+    assert(!misr.begin(io, io.pipe) && !misr.sample(io) && misr.owned());
+    assert(io.mmioReads == before && io.writes == 4);
+    io.dropRestore = false;
+    assert(misr.end(io) && !misr.owned() && misr.restored == io.original);
+    assert(io.reg(ctrl) == io.original && io.writes == 6);
+    io.reg(ctrl) = config; // Firmware has taken over.
+    assert(!misr.begin(io, io.pipe) && !misr.owned() && misr.end(io));
+    assert(io.reg(ctrl) == config && io.writes == 6);
+}
+
+void streamAcrossFlips() {
+    Peer io;
+    io.latch();
+    Q8BDpuMisr misr;
+    const Q8BDpuMisr &reader = misr;
+    uint32_t crc = pixels;
+    assert(!reader.stream(io, io.reg(count), crc) && crc == pixels);
+    io.original = io.reg(ctrl) = 0x01000000;
+    io.edgeOnEnable = true;
+    assert(misr.begin(io, io.pipe));
+    io.finish(0); // Even early STATUS cannot shorten the warm-up.
+    for (unsigned step = 0; step <= 2; ++step) {
+        io.reg(count) = misr.armed + step;
+        assert(!reader.stream(io, io.reg(count), crc) && crc == pixels);
+    }
+    assert(!io.reads && io.writes == 2);
+
+    constexpr uint32_t next = 0x10800000;
+    assert(io.pipe.submit(io, next));
+    io.finish(1, 0);
+    const unsigned before = io.mmioReads;
+    assert(reader.stream(io, io.reg(count), crc) && crc == 0);
+    assert(io.mmioReads - before <= 9 && io.reads == 1);
+    assert(io.pipe.current == surface && io.pipe.pending == next && (io.reg(flush) & 4));
+    assert(io.pipe.phase == Q8BDpuPipe::Submitted && io.pipe.frame == misr.armed + 2);
+
+    io.reg(flush) &= ~4u;
+    io.finish(1);
+    assert(io.pipe.confirm(io) && io.pipe.current == next);
+    assert(reader.stream(io, io.reg(count), crc) && crc == pixels);
+    io.finish(1); // Repeated pixels are still a valid hardware frame.
+    assert(reader.stream(io, io.reg(count), crc) && crc == pixels);
+    assert(io.reads == 3 && io.writes == 2 && misr.control == config);
+    io.dropRestore = true;
+    assert(!misr.end(io) && reader.owned() && misr.restored == complete);
+    io.finish(1, 0);
+    const unsigned stopped = io.mmioReads;
+    assert(!reader.stream(io, io.reg(count), crc) && crc == pixels);
+    assert(!misr.begin(io, io.pipe) && io.mmioReads == stopped && io.writes == 4);
+    io.dropRestore = false;
+    assert(misr.end(io) && !reader.owned() && io.reg(ctrl) == io.original && io.writes == 6);
+    assert(!reader.stream(io, io.reg(count), crc) && crc == pixels);
+    assert(misr.begin(io, io.pipe));
+    io.finish(3, 0);
+    assert(reader.stream(io, io.reg(count), crc) && crc == 0);
+    assert(misr.end(io) && misr.end(io) && io.reg(ctrl) == io.original && io.writes == 10);
+}
+
+void rejectInvalidOrTornStream() {
+    Peer io;
+    io.latch();
+    Q8BDpuMisr misr;
+    io.reg(count) = 0xfffffffc;
+    io.enableReply = 0x100;
+    assert(misr.begin(io, io.pipe));
+    uint32_t crc = pixels;
+    const uint32_t invalidFrames[] = {UINT32_MAX, misr.armed - 1, misr.armed + 0x80000000u};
+    for (auto hw : invalidFrames) {
+        io.reg(count) = hw;
+        io.finish(0, 0);
+        assert(!misr.stream(io, hw, crc) && crc == pixels && !io.reads);
+    }
+    io.reg(count) = 0;
+    io.finish(0, UINT32_MAX);
+    assert(misr.stream(io, 0, crc) && crc == UINT32_MAX);
+    assert(misr.sample(io) && misr.signature == crc && io.writes == 4);
+
+    io.enableReply = config;
+    assert(misr.begin(io, io.pipe));
+    io.finish(3);
+    const uint32_t hw = io.reg(count);
+    const Change invalid[] = {
+        {count, hw + 1}, {ctrl, config}, {ctrl, 0x200}, {ctrl, 0x80000301},
+        {ctrl, UINT32_MAX}, {status, 2}, {status, UINT32_MAX}, {timing, 0}
+    };
+    for (auto change : invalid) {
+        const uint32_t saved = io.reg(change.offset);
+        const unsigned reads = io.reads;
+        io.reg(change.offset) = change.value;
+        assert(!misr.stream(io, hw, crc) && crc == UINT32_MAX && io.reads == reads);
+        io.reg(change.offset) = saved;
+        io.onSignature = change;
+        assert(!misr.stream(io, hw, crc) && crc == UINT32_MAX && io.reads == reads + 1);
+        io.onSignature = {};
+        io.reg(change.offset) = saved;
+    }
+    io.finish(1);
+    assert(misr.stream(io, hw + 1, crc) && crc == pixels && io.writes == 6);
+    assert(misr.end(io) && !io.reg(ctrl) && io.writes == 8);
 }
 } // namespace
 
@@ -243,6 +434,10 @@ int main() {
     sampleAndCancel();
     rejectBadArmAndCounter();
     rejectInvalidOrTornSamples();
-    rejectFailedRestore();
-    std::puts("PASS Q8B INTF6 MISR ownership, physical frames, VIG2, torn reads and restore");
+    staticBoundary();
+    retryFailedRestore();
+    retryFailedArmRollback();
+    streamAcrossFlips();
+    rejectInvalidOrTornStream();
+    std::puts("PASS Q8B INTF6 MISR ownership, stream, physical frames, VIG2, torn reads and restore");
 }

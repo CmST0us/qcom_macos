@@ -85,7 +85,7 @@ mkdir -p "$BUILD_DIR/m4"
 mkdir -p "$BUILD_DIR/m5"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_adreno_board.cpp" -o "$BUILD_DIR/m5/test-board"
 "$BUILD_DIR/m5/test-board" --strict
-for part in pipe smmu misr; do
+for part in pipe smmu misr irq async; do
   "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_dpu_${part}.cpp" \
     -o "$BUILD_DIR/m5/test-dpu-$part"
   "$BUILD_DIR/m5/test-dpu-$part"
@@ -96,7 +96,7 @@ if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ]; then
 fi
 "$python" -B "$BOARD_DIR/scripts/test_q8b_network_trace.py"
 "$python" -B "$REPO_ROOT/firmware/loader/test_qfb_delta.py"
-"$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m4_*.py'
+"$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m[45]_*.py'
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh"
 
 log "5/5 TLA+ 模型穷举检验与代码静态一致性核验"

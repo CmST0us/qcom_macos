@@ -4,22 +4,32 @@
 #pragma once
 #include "Q8BDpuPipe.h"
 
-// One diagnostic capture under the display lock. Hold the confirmed surface
-// and its contents fixed from begin through sample (or end on cancellation).
+// For a single capture hold the confirmed surface and its contents fixed
+// under the display lock from begin through sample (or end on cancellation).
+// For continuous capture serialize begin, stream and end with the IRQ lock.
 // All IO uses the same ordered MDSS0 window as Q8BDpuPipe.
 struct Q8BDpuMisr {
+    enum class Boundary { Reject, ReadNext };
     uint32_t armed = 0, frame = 0, address = 0, status = 0;
     uint32_t control = 0, signature = 0, original = 0, restored = 0;
+    uint32_t discardedFrame = 0, finalFrame = 0, finalControl = 0;
+    bool retried = false;
 
     Q8BDpuMisr() = default;
     Q8BDpuMisr(const Q8BDpuMisr &) = delete;
     Q8BDpuMisr &operator=(const Q8BDpuMisr &) = delete;
 
+    // A failed begin, sample or end can still owe a restore. Keep this
+    // instance and retry end under the same lock before handing off MISR.
+    bool owned() const { return owner != nullptr; }
+
     template<class IO>
     bool begin(IO &io, Q8BDpuPipe &pipe) {
-        if (owner) return false;
+        if (owned()) return false;
         armed = frame = address = status = 0;
         control = signature = original = restored = 0;
+        discardedFrame = finalFrame = finalControl = 0;
+        retried = false;
         if (pipe.current == Q8BDpuPipe::gop || !pipe.validate(io) || pipe.frame == UINT32_MAX)
             return false;
         control = io.read(ctrl);
@@ -40,30 +50,61 @@ struct Q8BDpuMisr {
             end(io);
             return false;
         }
+        capturing = true;
         return true;
     }
 
-    // The caller waits outside this module. Every sample consumes the arm,
-    // including a timeout or a read that straddles a physical frame edge.
+    // Keep the original arm and the same immutable producer for a still.
+    // Never use the value read across an edge. Only a complete new read on
+    // the immediately following frame can replace it.
     template<class IO>
-    bool sample(IO &io) {
-        if (!owner) return false;
+    bool sample(IO &io, Boundary boundary = Boundary::Reject) {
+        if (!capturing) return false;
         uint32_t value = 0;
-        const bool valid = collect(io, value);
-        if (!end(io) || !valid) return false;
+        auto result = collect(io, value);
+        if (result == Read::Crossed && boundary == Boundary::ReadNext) {
+            discardedFrame = frame;
+            retried = true;
+            result = collect(io, value);
+            if (frame != discardedFrame + 1) result = Read::Invalid;
+        }
+        if (!end(io) || result != Read::Stable) return false;
         signature = value;
+        return true;
+    }
+
+    // Read the INTF6 output for one IRQ frame. A flip can be in flight, so
+    // leave the worker's pipe state alone. The caller ends the stream.
+    template<class IO>
+    bool stream(IO &io, uint32_t hw, uint32_t &crc) const {
+        // Skip the first two vblanks after enable, as in dpu_crtc_get_crc.
+        const uint32_t elapsed = hw - armed;
+        if (!capturing || hw == UINT32_MAX || elapsed <= 2 || elapsed >= 0x80000000u)
+            return false;
+
+        const auto active = [&io]() {
+            const uint32_t link = io.read(Q8BDpuPipe::intf + 0x26c);
+            return link != UINT32_MAX && (link & 1u) && io.read(Q8BDpuPipe::intf) == 1;
+        };
+        const uint32_t expected = control | ready;
+        if (io.read(counter) != hw || !active() || io.read(ctrl) != expected) return false;
+        const uint32_t value = io.read(sig);
+        if (io.read(ctrl) != expected || !active() || io.read(counter) != hw) return false;
+        crc = value;
         return true;
     }
 
     template<class IO>
     bool end(IO &io) {
-        if (!owner) return restored == original;
+        if (!owned()) return true;
+        capturing = false;
         // STATUS can be sticky. Restore the original input selection too.
         io.write(ctrl, original | clear);
         io.write(ctrl, original);
         restored = io.read(ctrl);
+        if (restored != original) return false;
         owner = nullptr;
-        return restored == original;
+        return true;
     }
 
 private:
@@ -75,25 +116,34 @@ private:
     static constexpr uint32_t input = 1u << 24;
     static constexpr uint32_t config = (1u << 31) | input | enable | 1u;
     Q8BDpuPipe *owner = nullptr;
+    bool capturing = false;
+    enum class Read { Invalid, Crossed, Stable };
 
     template<class IO>
-    bool collect(IO &io, uint32_t &value) {
+    Read collect(IO &io, uint32_t &value) {
+        finalFrame = finalControl = 0;
         frame = io.read(counter);
         const uint32_t elapsed = frame - armed;
         // Discard the partial frame at enable. A wrapped counter may still
         // advance, but a stalled, reversed or ambiguous count is no evidence.
-        if (frame == UINT32_MAX || elapsed < 2 || elapsed >= 0x80000000u) return false;
+        if (frame == UINT32_MAX || elapsed < 2 || elapsed >= 0x80000000u) return Read::Invalid;
         // validate checks live INTF6, VIG2 SRC0_ADDR and CTL2 FLUSH as
         // well as the route and plane layout on both sides of the signature.
-        if (owner->current != address || !owner->validate(io) || owner->frame != frame)
-            return false;
+        if (owner->current != address || !owner->validate(io)) return Read::Invalid;
         status = io.read(Q8BDpuPipe::intf + 0x26c);
-        if (status == UINT32_MAX || !(status & 1u)) return false;
+        if (status == UINT32_MAX || !(status & 1u)) return Read::Invalid;
         const uint32_t expected = control | ready;
         control = io.read(ctrl);
-        if (control != expected) return false;
-        value = io.read(sig);
-        return io.read(ctrl) == control && owner->validate(io) &&
-               owner->frame == frame && io.read(counter) == frame;
+        if (control != expected) return Read::Invalid;
+        const uint32_t before = owner->frame;
+        if (before != frame && (before == UINT32_MAX || before != frame + 1)) return Read::Invalid;
+        if (before == frame) value = io.read(sig);
+        finalControl = io.read(ctrl);
+        if (finalControl != control || !owner->validate(io)) return Read::Invalid;
+        finalFrame = io.read(counter);
+        if (before == frame && owner->frame == frame && finalFrame == frame) return Read::Stable;
+        if (finalFrame == UINT32_MAX || finalFrame != frame + 1 ||
+            (owner->frame != before && owner->frame != finalFrame)) return Read::Invalid;
+        return Read::Crossed;
     }
 };

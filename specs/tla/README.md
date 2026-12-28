@@ -1,6 +1,6 @@
 # TLA+ 完备性校验规约说明
 
-TLA+ 用于**设计期完备性校验**。TLC 穷举下列 14 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
+TLA+ 用于**设计期完备性校验**。TLC 穷举下列 15 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
@@ -18,6 +18,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 14 个有限模型的
 | [M4Snapshot.tla](./M4Snapshot.tla) · [TLC 配置](./M4Snapshot.cfg) | 独立 RAM 卷保存、提交与冷启动恢复 | `WindowSafety`、`SaveOnly`、`Isolation`、`NoFallback`、`Acceptance`、`WriteOrder`、`Resolves` |
 | [M5Adreno.tla](./M5Adreno.tla) · [TLC 配置](./M5Adreno.cfg) | GPU 上电、认证、按任务切换页表、完成回读和关机排空 | `Authentication`、`Isolation`、`Lifetime`、`HardwareProof`、`DrainBeforeSleep`、`PowerSequence`、`Recover` |
 | [M5Dpu.tla](./M5Dpu.tla) · [TLC 配置](./M5Dpu.cfg) | WindowServer 写完成、CB4 映射、重复呈现、翻页与停机归还 | `ProbeSafety`、`ProducerSafety`、`ScanLifetime`、`SwapOwnership`、`Confirmation`、`Admission`、`RaceCoverage`、`RepeatHold`、`ReturnOrder`、`CB4Order`、`FaultRetention`、`Resolves` |
+| [M5VBlank.tla](./M5VBlank.tla) · [TLC 配置](./M5VBlank.cfg) | INTF6 中断采样、单笔异步翻页、IOMFB 队首完成与停机竞态 | `ScanLifetime`、`Confirmation`、`QueueOwnership`、`RetirementOrder`、`WorkerCoverage`、`RaceCoverage`、`RecoveryCoverage`、`Resolves` |
 
 ## Q8B 一次性 USB Fastboot
 
@@ -161,6 +162,7 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 | M4 Data · `Resolves` | 假设有限的准备、写入、重启与核对步骤最终推进，所有路径到达通过或拒绝的终态。 |
 | M4 串口 · `Resolved` | 仅对已有待处理请求的步骤施加弱公平。每个候选帧最终被忽略或得到分发结果。允许串口一直空闲。 |
 | M4 台架 · `Round47`、`Resolves`、`Success` | `Next` 弱公平，等待最终得到结果或超时。稳定期自启直接回收。每轮最终结束，正常运行通过，仅预检停在 `Checked`，恢复或验收异常到达 `Failed`。 |
+| M5 异步翻页 · `Resolves` | `Next` 弱公平，每笔请求只注入有限次异常采样。三条正常路径都要依次完成三个队首并归还 GOP。竞态允许看门狗、取消或关机先到，最终完成恢复或在恢复证据不足时保留租约。 |
 | BootPipelineLifecycle · `AlwaysRecoverable`、`FailsafeReachesFastboot` | 假设 `Recover`、`EnterFastboot`、`LaunchMac`、`EdlOrMenuRecover` 弱公平。连续失败达到阈值后的回退依赖 `EnterFastboot` 推进。 |
 | FastbootProtocol · `AlwaysReturnsToIdleOrAction` | 原 UEFI 模型假设 `FinishFlashCommit`、`CompleteAction`、`ClientDisconnect` 弱公平，持续等待数据时允许依靠外部断开退出。 |
 | UfsOwnershipHandoff · `EventuallyPersistsOnPanic` | 假设 `FlushBootLogOnPanic`、`QuiesceForPanicDump`、`DumpPanicToEarlyLog`、`PsciResetAfterPanic` 弱公平，检查 panic 后至少完成刷日志或转储。 |
@@ -235,3 +237,25 @@ make Q8B_BACKEND=docker verify-tla
 模型用一个页标识表示 2,025 个有序的 4 KiB 页逐项相等。驱动用指纹筛选写入记录，逐页比对 GPU 导入与 IOSurface，建立映射后再回读 CB4 叶项并核对指纹。模型按帧重新编号递增的生产者 fence，合并同一票据的轮询。`Race` 包含生产者、页序、fence 或回收证据不符，以及停机与翻页交错。恢复结果未确认时，`FaultRetention` 冻结软件持有状态，允许硬件迟到锁存。错误后的成功回滚、复制回退均在直扫成功判据之外。
 
 `Drain` 假定 `waitLatch()` 核对本次地址和帧边界、再跨一帧复核后旧 DMA 已排空。TLC 检查该假设下的所有权顺序。寄存器写入与失效时序由[管线测试](../../board/scripts/test_q8b_dpu_pipe.cpp)和 [SMMU 测试](../../board/scripts/test_q8b_dpu_smmu.cpp)模拟，实际取数、硬件帧进度、零复制和关机结果仍需[同轮实机验收](../../scripts/lib/m5_dpu.py)。
+
+## M5 硬件 VBlank 与异步翻页
+
+[M5VBlank](./M5VBlank.tla) 覆盖 `q8b-gpu=4 q8b-dpu=3` 的新帧提交。沿用 [M5Dpu](./M5Dpu.tla) 的生产者、映射与租约前提，假定每次提交前已完成校验。IOMFB 的请求编号依次为 1、2、5，三个不同的页集轮用两个 IOVA。任一时刻最多一笔翻页在途，第三笔复用第一笔地址。
+
+| 阶段 | 模型检查 |
+| --- | --- |
+| 提交与中断 | `Submit` 写入 VIG2、触发 CTL2 并记录 INTF6 帧号。`Arm` 记录 IRQ 序号基线。模型额外允许两步间的提前中断，实机由同一中断锁保护这两步，物理帧仍可前进。中断只发布采样并唤醒工作循环。见[中断源](../../board/package/Q8BDpuIrq.h)和[显示驱动](../../board/package/Q8BDpu.cpp)。 |
+| 工作循环确认 | `CheckIRQ` 每次只消费一份新的 INTF6 快照。采样首尾帧号相同、相对提交基线向前、CTL2 的 VIG2 刷新位已清、VIG2 地址匹配，工作循环再从同一帧复核这些读数。先前的忙样本在刷新位随后清除时仍然失效。见[管线确认](../../board/package/Q8BDpuPipe.h)。 |
+| 呈现时间 | `Capture` 按请求代次保存首个帧号稳定、地址匹配且刷新位已清的 INTF6 边沿。工作循环仅因回读跨帧而重试时可保留首戳。丢 IRQ、中断采样跨帧、首戳之后的忙或地址矛盾、工作循环回读矛盾都会使本代转为 `Discarded`，随后用最终确认边沿作为呈现时间。 |
+| 归还与完成 | `ReturnOld` 在确认后撤去旧映射、同步 TLB、归还旧租约。`Finish` 只完成仍匹配的队首。IOMFB 的 `pendingSwapTime` 使用 `shown`，`relbuf` 的 `pendingSwapAbsTime` 使用 `reported' = consumed`。归还和完成计数均依赖最终确认。后到的 IRQ 无法改写这两个时间。见 [IOMFB 补丁](../../board/patches/gpu/q8b-dpu-display.patch)。 |
+| 取消、超时、停机 | 完成、取消或进入关闭流程时清空本代时间戳。取消移除原队首，迟到的工作不能完成后继请求。超时保留原队首供恢复后重试。关闭期间停止提交和完成，屏蔽并同步中断，等待刷新位清除。确认 GOP 排空与 CB4 恢复后才归还全部租约。若无法确认恢复成功，进入 `Retained`，即使硬件迟到锁存也保留可能在用的页。 |
+
+按 Linux v6.12 `dpu_encoder_phys_vid_vblank_irq` 处理视频模式刷新的思路，模型假定合格的 VBlank 边界已经结束旧面取数，普通翻页可在该次工作循环归还旧面。TLC 以独立的 `scan` 和 `irq.owner` 记录硬件取数与本次有效锁存，工作循环只读取驱动可见的字段。实际 DMA 排空时序与 1080p 每秒新帧数由真机验收。
+
+### 模型测试
+
+[`M5VBlank.cfg`](./M5VBlank.cfg) 随 `verify-tla` 执行。模型把无符号帧计数器缩为 3 位，从 7 开始跨零，差值 1–3 表示向前。IRQ 序号代表时间先后。`Confirmation` 与 `RetirementOrder` 中的 `PresentationOrder` 检查请求代次及 `上次 reported ≤ armed.serial < shown ≤ consumed`。上次释放序号是上次呈现序号的上界，因此只需保存一笔在途时间戳就能检查呈现严格递增。
+
+`Fast` 每笔前进一帧，`Skipped` 每笔前进两帧但只收到一次中断，两者的呈现与释放序号均为 1、2、3。`Coalesced` 每笔在同一次唤醒前依次处理两个干净边沿，呈现序号须为 1、3、5，释放序号须为 2、4、6。三条路径都必须完成三笔翻页。模型检查事件顺序，实际中断时钟、硬件刷新率与独立新帧率需分别实测。
+
+`Race` 允许中断、工作循环、看门狗、取消与停机交错。`WorkerCoverage` 检查确认与队首完成的允许条件，并注入工作循环回读跨帧、刷新位仍忙和地址不符三种情况。`RaceCoverage` 要求提交期间的提前中断、同帧或逆序计数、跨帧采样、地址不符、欠载、其他中断源、丢失中断、地址复用时重放旧 IRQ 和迟到唤醒均可执行。`RecoveryCoverage` 检查恢复成功、保留租约及故障后硬件继续取数的路径。三组测试用 `ENABLED` 检查可达动作，移除必要分支会触发违例。

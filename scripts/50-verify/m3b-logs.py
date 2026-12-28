@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from m4_ram import configured_seed, snapshot_mode  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
-from m4_standalone import M5_AUTH_FILES  # noqa: E402
+from m4_standalone import M5_AUTH_FILES, MOTION_FILES  # noqa: E402
 
 READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
 BLOCK = 4096
@@ -191,7 +191,7 @@ def runtime_gpu_mode(trial):
     return mode
 
 
-def check_login_runtime(slot, messages, expected, *, gpu_mode=0):
+def check_login_runtime(slot, messages, expected, *, gpu_mode=0, motion=False):
     # An interrupted installation can leave old files and still launch helpers.
     rows = re.findall(r"^A files=(-?\d+) wr=(\d+) same=(\d+) fail=0 err=0 mount=5/0(?: |$)", slot, re.M)
     if len(rows) != 1 or slot.count("A files=") != 1:
@@ -199,7 +199,10 @@ def check_login_runtime(slot, messages, expected, *, gpu_mode=0):
     files, written, same = map(int, rows[0])
     if type(expected) is not int or not 0 < expected <= 4096 or files != expected or written + same != files:
         raise ValueError("图形组件安装数量与一次性包不符")
-    if gpu_mode in M5_AUTH_FILES and files != len(M5_AUTH_FILES[gpu_mode]):
+    if type(motion) is not bool or (motion and gpu_mode != 4):
+        raise ValueError("动态画面需要原生 Metal 的桌面试验")
+    extra = len(MOTION_FILES) if motion else 0
+    if gpu_mode in M5_AUTH_FILES and files != len(M5_AUTH_FILES[gpu_mode]) + extra:
         raise ValueError("图形组件安装数量与 GPU 模式不符")
     report = re.findall(r"owner Data: GPU addon (\d+) files, (\d+) written, (\d+) same, "
                         r"0 failed \(0\); GPUBundles stage 5, status 0, protected [1-9]\d* \(0\)", messages)
@@ -424,7 +427,7 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
         last = (h["slot_first"] + (h["slots_written"] - 1) % h["slot_count"] * h["slot_blocks"]) * BLOCK
         slot = blob[last:last + h["slot_blocks"] * BLOCK].split(b"\0", 1)[0].decode(errors="replace")
         expected = trial.get("addon_files", 16 if signin else None)
-        check_login_runtime(slot, text, expected, gpu_mode=gpu_mode)
+        check_login_runtime(slot, text, expected, gpu_mode=gpu_mode, motion=trial.get("motion_test", False))
     if trial.get("account_check") and trial.get("login_trace") and (trial.get("ram_trial") == "setup" or signin):
         provisioned = bool(configured) and not trial.get("ram_first_install")
         print("[M4 账户]", account_status(text, policy=trial.get("account_policy") is True,

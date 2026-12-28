@@ -378,9 +378,10 @@ static bool linear_display(void)
     char args[2048];
     if (!read_boot_string("kern.bootargs", args, sizeof(args)))
         return false;
-    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, INIT, TIMER, COUNT };
+    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, INIT, TIMER, VSYNC, SCANOUT, VBLANK, COUNT };
     static const char *const keys[COUNT] = {
-        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "data-init-empty", "autoreset"
+        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "data-init-empty", "autoreset",
+        "vsync", "dpu-scanout", "gop-hw-vblank"
     };
     const char *value[COUNT] = {0};
     char *cursor = args, *word;
@@ -396,10 +397,16 @@ static bool linear_display(void)
             value[i] = word;
         }
     }
-    if (!value[DPU] || (strcmp(value[DPU], "1") && strcmp(value[DPU], "2")) ||
-        !value[GPU] || strcmp(value[GPU], "4") || !value[METAL] || strcmp(value[METAL], "2") ||
+    if (!value[DPU] || !value[GPU] || strcmp(value[GPU], "4") || !value[METAL] || strcmp(value[METAL], "2") ||
         !value[DISPLAY] || strcmp(value[DISPLAY], "WindowServer") || !value[PERSIST])
         return false;
+    if (!strcmp(value[DPU], "3")) {
+        if (!value[VSYNC] || strcmp(value[VSYNC], "60") || !value[SCANOUT] || strcmp(value[SCANOUT], "0") ||
+            !value[VBLANK] || strcmp(value[VBLANK], "1"))
+            return false;
+    } else if (strcmp(value[DPU], "1") && strcmp(value[DPU], "2")) {
+        return false;
+    }
     if (value[RAM]) {
         enum q8b_login_volume volume;
         return q8b_login_trial_options(&volume) && volume != Q8B_RESUME_UFS;

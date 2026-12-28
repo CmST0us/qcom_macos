@@ -58,7 +58,7 @@ def build_and_test(work):
         run(work / "clients", mode)
     for scenario in ("idle", "pending", "gate", "fence", "busy", "fault", "offline", "pointer", "gx", "vm"):
         run(work / "clients", "3" if scenario == "pending" else "4", scenario)
-    for scenario in ("scan-probe", "scan", "scan-failed"):
+    for scenario in ("scan-probe", "scan", "scan-vblank", "scan-failed"):
         run(work / "clients", "4", scenario)
 
 

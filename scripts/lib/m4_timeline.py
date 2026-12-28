@@ -445,7 +445,7 @@ def summarize_window(trial: dict, blob: bytes) -> dict:
     tag, timer = _metadata(trial)
     header, messages = _decode(tag, blob)
     result = dict(tag=tag, duration_s=header["uptime_s"])
-    snapshots, account_status = _snapshots(tag, timer, blob, header, messages, direct=trial.get("dpu_mode") == 2)
+    snapshots, account_status = _snapshots(tag, timer, blob, header, messages, direct=trial.get("dpu_mode") in (2, 3))
     result.update(snapshots)
     last_sample_s = result["last_sample_s"]
     result.update(volume_errors(messages, last_sample_s))

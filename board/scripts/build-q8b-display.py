@@ -32,6 +32,16 @@ D, R, N = abi["display"], abi["request"], abi["notify"]
 PROTOTYPES = abi["prototypes"]
 by_slot = {slot: name for name, slot in abi["methods"].items()}
 pure = {i for i, (target, _) in enumerate(slots) if target == int(abi["pure_target"], 16)}
+# macOS 26C5035r distinguishes a timing query from gated cancellation.
+# See UniXNU-caihong 55c808a scripts/build_pad_display.py (slots 470/471).
+# Keep the pinned Sheng fixture intact and check both original discriminators.
+require(by_slot.get(470) == "cancelSwapsAfterTimeout" and 470 in pure and slots[470][1] == 0x1a07
+        and 471 not in by_slot and slots[471] == (0xfffffe000ac26dbc, 0xa117),
+        "Review the macOS timing predicate and swap cleanup ABI")
+by_slot.update({470: "are_timings_enabled", 471: "clear_up_swap_queue_gated"})
+PROTOTYPES.update(are_timings_enabled="bool are_timings_enabled() const",
+                  clear_up_swap_queue_gated="void clear_up_swap_queue_gated()")
+abi["bindings"]["__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv"] = hex(slots[471][0])
 renames = [f"#define {base} {name}\n" for base, (name, _) in abi["names"].items()]
 leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
 # The macOS family's swap request and notification fields (gen-board-abi.py); the iPadOS header has none of them.
@@ -56,7 +66,7 @@ static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
 static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
+#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1
 {PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)

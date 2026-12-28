@@ -4,6 +4,7 @@
 
 typedef struct Q8BScanTicket {
     uint32_t writer, serial, target, done, fingerprint;
+    uint64_t submittedUs, completedUs;
 } Q8BScanTicket;
 
 // Ordered 4 KiB PPNs. This is a diagnostic checksum. Admission additionally

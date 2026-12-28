@@ -351,7 +351,8 @@ class TimelineTests(unittest.TestCase):
         for counts in (direct, fallback):
             with self.subTest(counts=counts):
                 blob = window(samples(scanout=counts))
-                self.assertEqual(timeline.summarize_window(dict(probe, dpu_mode=2), blob), legacy)
+                for mode in (2, 3):
+                    self.assertEqual(timeline.summarize_window(dict(probe, dpu_mode=mode), blob), legacy)
                 for trial in (TRIAL, probe):
                     with self.assertRaisesRegex(ValueError, "GOP"):
                         timeline.summarize_window(trial, blob)
@@ -473,7 +474,9 @@ class LocalCaptureTests(unittest.TestCase):
     def test_native_gop_probe_and_fallback_export_times(self):
         for tag, frame, published in (("m3b-52381e2e", 1412, 405.366507),
                                       ("m3b-922528ba", 786, 135.119124),
-                                      ("m3b-675512cc", 728, 135.232802)):
+                                      ("m3b-675512cc", 728, 135.232802),
+                                      ("m3b-14161f6e", 491, 150.675964),
+                                      ("m3b-38082ed6", 3020, 271.318676)):
             with self.subTest(tag=tag):
                 if not (timeline.CAPTURES / tag / "logwin.bin").is_file():
                     self.skipTest("需要本地采集")

@@ -36,6 +36,7 @@ def trial_gpu_runtime(args, kernel):
     m5 = REPO_ROOT / "build/m5"
     adreno = args.unixnu_out.resolve() == (m5 / "unixnu").resolve()
     mode = {(m5 / "turnip-runtime/auth").resolve(): 3,
+            (m5 / "native-runtime/motion").resolve(): 4,
             (m5 / "native-runtime/auth").resolve(): 4}.get(args.mount_runtime.resolve(), 0)
     if adreno != (b"[q8b-gpu]" in kernel) or (mode and not adreno):
         raise SystemExit("M5_GPU runtime, UniXNU tree and kernel marker [q8b-gpu] must match")
@@ -160,7 +161,7 @@ def main() -> int:
     m4_standalone.validate_dpu_mode(args.dpu, native=native)
     stage_name = args.profile
     if args.dpu:
-        stage_name += "-host-dpu2" if args.usb_host else "-dpu2"
+        stage_name += ("-host" if args.usb_host else "") + f"-dpu{args.dpu}"
     out_dir = args.out_dir or (REPO_ROOT / "build" / "stage" / stage_name)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Invalidate a prior stage even if a replacement input fails preflight.
@@ -173,8 +174,7 @@ def main() -> int:
         raise SystemExit("REFUSED: armcpu-spi-ipi=1 is invalid on SC8280XP (max_intid=992)")
     if "native-ufs-coherent=0" not in args.boot_args.split():
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
-    selectors = {"q8b-gpu", "q8b-metal", "q8b-dpu", "vmm-hide", "dpu-scanout", "gop-hw-vblank",
-                 "fb-gpu", "offline-legacy-transfer", "q8b-usb"}
+    selectors = m4_standalone.SCANOUT_SELECTORS | {"q8b-gpu", "q8b-metal", "q8b-usb"}
     if any(word.partition("=")[0] in selectors for word in args.boot_args.split()):
         raise SystemExit("Display and USB selectors must come from the graphics profile or one-shot packer")
 
@@ -249,7 +249,8 @@ def main() -> int:
         elif runtime:
             original_trust = sha256_file(runtime / "original.trustcache")
             trust = trust_out.read_bytes()
-            m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(), trust,
+            motion = gpu_mode == 4 and runtime.resolve() == (REPO_ROOT / "build/m5/native-runtime/motion").resolve()
+            m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(), trust, motion=motion,
                                             activation=args.trial_bootlog, login=args.trial_account,
                                             auth=args.trial_auth, gpu_mode=gpu_mode)
             if gpu_mode:
@@ -352,6 +353,8 @@ def main() -> int:
     if runtime:
         manifest["original_trustcache"] = original_trust
         manifest["data_volume_uuid"] = data_uuid
+        if not resident and motion:
+            manifest["motion_test"] = True
     if args.memory_mib:
         manifest["memory_mib"] = args.memory_mib
     if native:

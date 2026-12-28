@@ -14,7 +14,7 @@ while [ "$#" -gt 0 ]; do
     --boot-mode) BOOT_MODE="$2"; shift 2 ;;
     --esp-image) ESP_INPUT="$2"; shift 2 ;;
     --dpu)
-      [[ -z "$DPU_MODE" && ( "$2" = 0 || "$2" = 2 ) ]] || die "独立包仅允许指定一次 --dpu 0 或 2"
+      [[ -z "$DPU_MODE" && "$2" = [023] ]] || die "独立包仅允许指定一次 --dpu 0、2 或 3"
       DPU_MODE="$2"; shift 2 ;;
     --usb-host) USB_HOST=1; shift ;;
     --timeout) TIMEOUT_S="$2"; shift 2 ;;
@@ -24,11 +24,11 @@ done
 
 DPU_MODE="${DPU_MODE:-0}"
 STAGE_NAME="$PROFILE"
-if [ "$DPU_MODE" = 2 ]; then
-  [ "$PROFILE" = m5-init ] || die "--dpu 2 需要 m5-init 常驻配置"
+if [ "$DPU_MODE" != 0 ]; then
+  [ "$PROFILE" = m5-init ] || die "--dpu $DPU_MODE 需要 m5-init 常驻配置"
   if [[ "$BOOT_MODE" = auto && -z "$ESP_INPUT" ]]; then die "直扫常驻测试需要 --esp-image"; fi
   if [ "$USB_HOST" = 1 ]; then STAGE_NAME="$STAGE_NAME-host"; fi
-  STAGE_NAME="$STAGE_NAME-dpu2"
+  STAGE_NAME="$STAGE_NAME-dpu$DPU_MODE"
 fi
 
 require_cmd qemu-system-aarch64 "brew install qemu"
@@ -104,8 +104,8 @@ else
   [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
   [ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
   [ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
-  if [ "$DPU_MODE" = 2 ]; then
-    "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$STAGE_DIR" "$USB_HOST" <<'PY'
+  if [ "$DPU_MODE" != 0 ]; then
+    "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$STAGE_DIR" "$USB_HOST" "$DPU_MODE" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -116,7 +116,7 @@ stage = Path(sys.argv[2])
 manifest = json.loads((stage / "manifest.json").read_bytes())
 payload = {name: (stage / name).read_bytes() for name in M5_PAYLOAD}
 validate_staged_files(payload, manifest["files"], native=True)
-m5_stage_metadata(payload, manifest, usb_host=sys.argv[3] == "1", dpu_mode=2)
+m5_stage_metadata(payload, manifest, usb_host=sys.argv[3] == "1", dpu_mode=int(sys.argv[4]))
 PY
   fi
 

@@ -25,8 +25,11 @@ RESET = "[reset]\nq8b-psci off=1 reset=1\nautoreset: orderly reboot started"
 
 
 def trial(mode=2):
+    args = f"{ARGS} q8b-dpu={mode}"
+    if mode == 3:
+        args = args.replace("gop-hw-vblank=0", "gop-hw-vblank=1 vsync=60")
     return dict(tag=TAG, ram_trial="setup", gpu_mode=4, dpu_mode=mode, gpu_drain_report=True,
-                metal_shader_test=True, metal_device_check=True, boot_args=f"{ARGS} q8b-dpu={mode}")
+                metal_shader_test=True, metal_device_check=True, boot_args=args)
 
 
 def records(mode=2):
@@ -55,7 +58,7 @@ def records(mode=2):
     return rows
 
 
-def replay(rows, info=None, end=104, *, gpu=False, directory=None):
+def replay(rows, info=None, end=104, *, gpu=False, directory=None, messages=None, export_generation=None):
     info = trial() if info is None else info
     tag = info.get("tag", TAG)
     window = b"".join(row.encode("ascii").ljust(BLOCK, b"\0") for row in rows)
@@ -63,8 +66,45 @@ def replay(rows, info=None, end=104, *, gpu=False, directory=None):
     with redirect_stdout(StringIO()) as output:
         if gpu:
             check_gpu(info, _slots(window, header, tag), end)
-        mode = check_dpu(info, _slots(window, header, tag), end, directory=directory)
+        mode = check_dpu(info, _slots(window, header, tag), end, directory=directory,
+                         messages=messages, export_generation=export_generation)
     return mode, output.getvalue()
+
+
+def vblank_slot(index, seconds, n, *, queued=False, run=1, longest=1, last=None, gaps=0, dup=0, repeat=0):
+    """A new GPU ticket per generation, one optional in flight, coalesced IRQ work."""
+    frame = seconds * 60
+    issued = n + int(queued)
+    addr = "10000000" if n % 2 else "10800000"
+    front = (f"ws=66 surf={n + 5}/{n + 5} addr={addr} fmt=42475241 ref={n + 5} fence={n + 29}/{n + 30}"
+             if n else "ws=0 surf=0/0 addr=0 fmt=0 ref=0 fence=0/0")
+    next_addr = 0x10800000 if n % 2 else 0x10000000
+    pending = f"{next_addr}/{n + 6}/{n + 30}/{n + 31}" if queued else "0/0/0/0"
+    if not n:
+        run = longest = last = 0
+    if last is None:
+        last = frame
+    return (f"#slot {index} t={seconds}s tag={TAG}\n"
+            f"[q8b-gop] stage=10 reg=1 open=1/1 ws=66 fail=0 status=0 surface={issued} retire={n} "
+            f"copy=0 cpu=0/0 direct={n}\n"
+            f"[q8b-dpu] mode=3 rc=0 pipe=2/6 base={addr if n else 'c6200000'} frame={frame} "
+            f"us={seconds * 1000000} wr={2 * issued} err=0/0/0 {front} flip={issued}/{n} "
+            f"copy=0/0/0 pin={issued}/{max(0, n - 1)} pending={pending}\n"
+            f"[q8b-vb] irq={frame - 5000 - gaps + dup} hw={frame} us={seconds * 1000000 - 10000} "
+            f"work={n} done={n} repeat={repeat} gaps={gaps} dup={dup} err=0/0/0/0 "
+            f"run={run}/{longest} last={last}\n"
+            f"{GPU} jobs={issued + 30}/{issued + 28} ws=66/{issued + 21}\n[q8b-ui] ws=66 render=0\n")
+
+
+def vblank_stop(index, seconds, n, repeat=0):
+    return (f"#slot {index} t={seconds}s tag={TAG}\n"
+            f"[q8b-dpu] mode=3 rc=0 stop=1 base=c6200000 flip={n}/{n} copy=0/0/0 err=0/0/0 pin={n}/{n} "
+            f"vb={seconds * 60 - 5000}/{n}/{repeat}/0/1\n{RESET}\n")
+
+
+def vblank_records():
+    return [vblank_slot(0, 100, 12, queued=True), vblank_slot(1, 102, 13, repeat=1),
+            vblank_slot(2, 104, 14, queued=True, repeat=2), vblank_stop(3, 106, 15, repeat=2)]
 
 
 def misr_rows():
@@ -138,6 +178,9 @@ class MisrEvidence(unittest.TestCase):
         line = rows[-1]
         with self.assertRaises(ValueError):
             check_misr(b"".join(rows).decode())
+        failed = line.replace(b"ok=1", b"ok=0").rstrip() + b" shot=1\n"
+        with self.assertRaisesRegex(ValueError, "第 64 代截图采样失败.*3186→3189"):
+            check_misr(b"".join(rows[:-1]) + failed)
         for bad in (line[:-1], line[:-4] + b"\n", line[:-1] + b" crc=ffd71ae1\n", line[:-1] + line,
                     b"[Q8B] DPU MISR " + line, b"[ 2.0]: [ 3.0]: " + line, b"[ 2.1234567]: " + line,
                     b"\0" + line, line.replace(b"[Q8B]", b"[other]"), line.replace(b"ok=1", b"ok=0"),
@@ -381,6 +424,190 @@ class DpuEvidence(unittest.TestCase):
             self.assertEqual(replay(records(), directory=directory)[0], 2)
             with self.assertRaises(ValueError):
                 replay(records()[:-1], directory=directory)
+
+
+class VBlankEvidence(unittest.TestCase):
+    def reject_changes(self, index, changes, *, original=None):
+        for old, new in changes:
+            with self.subTest(index=index, old=old, new=new):
+                rows = (original or vblank_records()).copy()
+                self.assertIn(old, rows[index])
+                rows[index] = rows[index].replace(old, new, 1)
+                with self.assertRaises(ValueError):
+                    replay(rows, trial(3))
+
+    def test_hardware_boot_arguments_and_slot_binding(self):
+        rows = vblank_records()
+        result, output = replay(rows, trial(3), gpu=True)
+        self.assertEqual(result, 3)
+        self.assertIn("实测 IRQ=60.000 Hz", output)
+        self.assertIn("运行末槽=14，终态锁存=15", output)
+        self.assertIn("不足 10 秒", output)
+        self.assertNotIn("FPS", output)
+        args = trial(3)["boot_args"]
+        for word in ("vsync=60", "q8b-dpu=3", "gop-hw-vblank=1", "dpu-scanout=0", "vmm-hide=WindowServer"):
+            for bad in (args.replace(word, ""), args + " " + word, args.replace(word, word[:-1] + "9")):
+                with self.subTest(args=bad), self.assertRaises(ValueError):
+                    replay(rows, dict(trial(3), boot_args=bad))
+        for args in (args + " offline-legacy-transfer=1", args.replace("gop-hw-vblank=1", "gop-hw-vblank=0")):
+            with self.assertRaises(ValueError):
+                replay(rows, dict(trial(3), boot_args=args))
+        vb = rows[1].splitlines()[3]
+        self.reject_changes(1, ((vb, ""), (vb, vb + "\n" + vb), (vb, "x" + vb), (vb, "\n" + vb),
+                                (vb, vb + " done=13"), (vb, vb + " old=1"), ("mode=3", "mode=2"),
+                                (" pending=0/0/0/0", ""), ("irq=1120", "irq=01120"), ("hw=6120", "hw=+6120"),
+                                ("us=101990000", "us=18446744073709551616"), ("work=13", "work=4294967296"),
+                                ("run=1/1", "run=1/1/1"), ("last=6120", "last=0x17e8"), (TAG, "m3b-00000000")))
+        for legacy in (1, 2):
+            bad = records(legacy)
+            bad[1] += vb + "\n"
+            with self.assertRaises(ValueError):
+                replay(bad, trial(legacy))
+        with self.assertRaises(ValueError):
+            replay([f"#slot 0 t=100s tag={TAG}\n{vb}\n"], {})
+
+    def test_first_latch_and_shadow_base(self):
+        for queued, base in ((False, "c6200000"), (True, "c6200000"), (True, "10000000")):
+            rows = [vblank_slot(0, 100, 0, queued=queued).replace("base=c6200000", f"base={base}"),
+                    vblank_slot(1, 102, 1), vblank_slot(2, 104, 2), vblank_stop(3, 106, 2)]
+            with self.subTest(queued=queued, base=base):
+                self.assertEqual(replay(rows, trial(3), gpu=True)[0], 3)
+        self.reject_changes(0, (("ws=0 surf", "ws=66 surf"), ("addr=0", "addr=10000000"),
+                                ("base=10000000", "base=10800000"), ("run=0/0", "run=1/1"),
+                                ("last=0", "last=6000"), ("268435456/6/30/31", "268435456/7/30/31")),
+                            original=rows)
+        rows = vblank_records()
+        rows[0] = rows[0].replace("base=10800000", "base=10000000")
+        self.assertEqual(replay(rows, trial(3))[0], 3)
+
+    def test_pending_is_a_new_completed_gpu_ticket_until_promoted(self):
+        pending = "268435456/18/42/43"
+        self.reject_changes(0, ((pending, "0/0/0/0"), (pending, "0/18/42/43"), (pending, "276824064/18/42/43"),
+                                (pending, "10000000/18/42/43"), (pending, "268435456/0/42/43"),
+                                (pending, "268435456/18/41/43"), (pending, "268435456/18/42/41"),
+                                (pending, "268435456/18/42/44"), (pending, "268435456/18/42"),
+                                (pending, "268435456/18/42/43/0"), (pending, "268435456/19/42/43"),
+                                ("flip=13/12", "flip=12/12"), ("flip=13/12", "flip=14/12"),
+                                ("pin=13/11", "pin=12/11"), ("pin=13/11", "pin=13/12"),
+                                ("wr=26", "wr=25"), ("wr=26", "wr=27"), ("direct=12", "direct=13"),
+                                ("addr=10800000", "addr=10000000"), ("base=10800000", "base=c6200000"),
+                                ("ws=66/34", "ws=77/34"), ("ws=66/34", "ws=66/12"),
+                                ("fence=41/42", "fence=3/42"), ("copy=0 cpu", "copy=1 cpu")))
+        self.reject_changes(1, (("pending=0/0/0/0", "pending=0/0/0/1"), ("fence=42/43", "fence=42/42")))
+
+    def test_export_misr_matches_a_pending_generation_skipped_by_bootlog(self):
+        # Generation 13 was pending in slot 0 and had already retired by slot 1.
+        rows = [vblank_slot(0, 100, 12, queued=True), vblank_slot(1, 102, 14),
+                vblank_slot(2, 104, 15), vblank_stop(3, 106, 15)]
+        info = dict(trial(3), dpu_export_misr=True)
+        initial = b"".join(misr_rows()[:4]).replace(b"\n", b" shot=0\n")
+        shot = b"".join(
+            (f"[Q8B] DPU MISR generation=13 addr=10000000 fp=00000012 fence=42 ok=1 hw={hw}/{hw + 2} "
+             "ctl=81000301 crc=f013abe0 restore=1000000/1000000 shot=1\n").encode()
+            for hw in (6004, 6006))
+        output = replay(rows, info, messages=initial + shot, export_generation=13)[1]
+        self.assertIn("截图帧=13", output)
+        for bad in (shot.replace(b"fp=00000012", b"fp=00000013"), shot.replace(b"fence=42", b"fence=43")):
+            with self.assertRaisesRegex(ValueError, "锁存快照"):
+                replay(rows, info, messages=initial + bad, export_generation=13)
+        with self.assertRaisesRegex(ValueError, "截图帧号"):
+            replay(rows, info, messages=initial + shot)
+
+    def test_hardware_counter_errors_and_work_coalescing(self):
+        self.reject_changes(1, (("irq=1120", "irq=1119"), ("irq=1120", "irq=1000"),
+                                ("us=101990000", "us=99990000"), ("us=101990000", "us=102990000"),
+                                ("hw=6120", "hw=6000"), ("work=13", "work=1121"), ("work=13", "work=0"),
+                                ("done=13", "done=12"), ("repeat=1", "repeat=3"), ("gaps=0", "gaps=1"),
+                                ("dup=0", "dup=1"), ("run=1/1", "run=2/1"), ("run=1/1", "run=1/14"),
+                                ("run=1/1", "run=2/2"), ("last=6120", "last=6121"), ("last=6120", "last=6000")))
+        for error in ("1/0/0/0", "0/1/0/0", "0/0/1/0", "0/0/0/1"):
+            self.reject_changes(1, (("err=0/0/0/0", "err=" + error),))
+        rows = vblank_records()
+        rows[1] = vblank_slot(1, 102, 13, gaps=2, dup=1)
+        rows[2] = vblank_slot(2, 104, 14, gaps=2, dup=1)
+        _, output = replay(rows, trial(3))
+        self.assertIn("实测 IRQ=59.750 Hz", output)
+        self.assertIn("实测刷新率=60.000 Hz", output)
+        self.assertIn("gaps=2 dup=1", output)
+
+    def test_edge_to_worker_skew_allows_one_queued_completion(self):
+        # The IRQ is already visible in slot 0, its work runs just after it.
+        rows = [vblank_slot(0, 100, 12, queued=True, last=5999).replace("frame=6000", "frame=6001"),
+                vblank_slot(1, 102, 13, last=6000, run=2, longest=2),
+                vblank_slot(2, 104, 14, longest=2), vblank_stop(3, 106, 14)]
+        self.assertEqual(replay(rows, trial(3))[0], 3)
+        rows[0] = vblank_slot(0, 100, 12, last=5999)
+        with self.assertRaisesRegex(ValueError, "VBlank"):
+            replay(rows, trial(3))
+        rows = [vblank_slot(0, 100, 12), vblank_slot(1, 102, 14, gaps=119),
+                vblank_slot(2, 104, 15, gaps=119), vblank_stop(3, 106, 15)]
+        with self.assertRaisesRegex(ValueError, "VBlank"):
+            replay(rows, trial(3))
+
+    def test_streak_is_stable_on_a_static_desktop(self):
+        rows = [vblank_slot(0, 100, 12), vblank_slot(1, 102, 132, run=121, longest=121),
+                vblank_slot(2, 104, 132, run=121, longest=121, last=6120, repeat=5),
+                vblank_stop(3, 106, 132, repeat=5)]
+        self.assertIn("最长连续锁存=121 帧", replay(rows, trial(3))[1])
+        self.reject_changes(1, (("run=121/121", "run=120/121"),), original=rows)
+        self.reject_changes(2, (("last=6120", "last=6240"), ("run=121/121", "run=1/121"),
+                                ("run=121/121", "run=121/122")), original=rows)
+
+    def test_best_sustained_interval_uses_latches_and_microseconds(self):
+        # Four seconds at 60 FPS, embedded in a ten-second 42 FPS interval.
+        rows = [vblank_slot(0, 100, 12), vblank_slot(1, 102, 13), vblank_slot(2, 106, 133),
+                vblank_slot(3, 110, 373, run=241, longest=241),
+                vblank_slot(4, 112, 433, longest=241, queued=True),
+                vblank_slot(5, 114, 434, longest=241), vblank_stop(6, 116, 434)]
+        _, output = replay(rows, trial(3), end=114, gpu=True)
+        self.assertIn("42.000 FPS", output)
+        self.assertIn("102.000000–112.000000 秒，新增锁存=420 帧", output)
+        self.assertIn("最长连续锁存=241 帧", output)
+        rows[4] = rows[4].replace("us=112000000", "us=111999999")
+        self.assertIn("36.100 FPS", replay(rows, trial(3), end=114)[1])
+
+    def test_full_rate_requires_a_new_latch_on_each_physical_frame(self):
+        rows = [vblank_slot(0, 100, 12), vblank_slot(1, 104, 252, run=241, longest=241),
+                vblank_slot(2, 110, 612, run=601, longest=601), vblank_stop(3, 112, 612)]
+        rows[2] = rows[2].replace("us=110000000", "us=110001000")
+        _, output = replay(rows, trial(3), end=110, gpu=True)
+        self.assertIn("快照估算）=59.994 FPS", output)
+        self.assertIn("新增锁存/物理帧=600/600，实测锁存=60.000 FPS", output)
+        self.assertIn("新增锁存=600 帧", output)
+        self.assertIn("最长连续锁存=601 帧", output)
+        rows[1] = rows[1].replace("fence=281/282", "fence=280/282")
+        with self.assertRaisesRegex(ValueError, "GPU 写入记录"):
+            replay(rows, trial(3), end=110)
+
+    def test_shutdown_uses_the_same_trial_and_drains_pending(self):
+        rows = vblank_records()
+        stop = rows[-1].splitlines()[1]
+        vb = rows[2].splitlines()[3]
+        self.reject_changes(-1, ((stop, ""), (stop, stop + "\n" + vb), ("mode=3", "mode=2"),
+                                 ("vb=1360", "vb=1239"), ("vb=1360/15", "vb=1360/14"),
+                                 ("/2/0/1", "/1/0/1"), ("/2/0/1", "/2/1/1"), ("/2/0/1", "/2/0/0"),
+                                 ("pin=15/15", "pin=15/14"), (" vb=1360/15/2/0/1", "")))
+        with self.assertRaises(ValueError):
+            replay([*rows[:-1], vblank_stop(3, 106, 14, repeat=2)], trial(3))
+        tail = vblank_slot(3, 106, 15, repeat=2).splitlines()
+        shutdown = "\n".join([tail[0], tail[2], tail[3], RESET]) + "\n"
+        after = [*rows[:-1], shutdown, vblank_stop(4, 108, 15, repeat=2)]
+        self.assertEqual(replay(after, trial(3))[0], 3)
+        self.reject_changes(3, (("done=15", "done=14"), ("repeat=2", "repeat=3"),
+                                ("err=0/0/0/0", "err=0/1/0/0")), original=after)
+        line = f"Q8B {TAG} {stop}\r\n".encode()
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            log = directory / "boot.log"
+            old = line.replace(TAG.encode(), b"m3b-00000000")
+            log.write_bytes(old + line + line)
+            capture_dpu_stop(trial(3), log, directory)
+            for captures in (rows, rows[:-1]):
+                self.assertEqual(replay(captures, trial(3), directory=directory)[0], 3)
+            for bad in (old, line.replace(b"1360", b"1361"), line.replace(b"mode=3", b"mode=2")):
+                (directory / "dpu-stop.log").write_bytes(bad)
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    replay(rows, trial(3), directory=directory)
 
 
 if __name__ == "__main__":

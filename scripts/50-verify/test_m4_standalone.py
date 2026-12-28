@@ -26,6 +26,8 @@ RENDERER = "GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd"
 POLICY_IMPORT = b"_ODRecordAuthenticationAllowed"
 PROBE_MARKERS = (b"q8b_m5_compute", b"q8b_m5_vertex", b"q8b_m5_fragment",
                  b"_MTLCopyAllDevices", b"registryID", b"Adreno 690")
+SCANOUT_HELPER = b"<key>CAEnableIOSurfaceCompression</key><false/>"
+VBLANK_HELPER = SCANOUT_HELPER + b"\0gop-hw-vblank\0"
 
 
 def trust_fixture(counts):
@@ -191,9 +193,11 @@ def m5_stage_fixture(*, usb_host=False, dpu_mode=0):
                    b"[q8b-gpu] Q8BAdrenoClient NativeAdrenoMetal Q8BUsbXhci [q8b-usb]")
         if dpu_mode:
             markers += b" [q8b-dpu] mode=2 rc=%d vmm-hide"
+        if dpu_mode == 3:
+            markers += b" [q8b-vb]"
         kernel = str(volume).encode() + markers + b"\0"
         original = trust_fixture([1, 1, 1])
-        mount = b"<key>CAEnableIOSurfaceCompression</key><false/>" if dpu_mode else b""
+        mount = {0: b"", 2: SCANOUT_HELPER, 3: VBLANK_HELPER}[dpu_mode]
         files, trust = hardware_fixture(4, resident=True, mount_payload=mount)
         addon_fixture(root / "kernel.macho.gpuaddon", files, renderer=False)
         (root / "kernel.macho.trustcache").write_bytes(trust)
@@ -640,25 +644,43 @@ class StandaloneM4(unittest.TestCase):
 
     def test_m5_dpu_trial_isolation(self):
         with self.trial_packer() as (stage, pack, _, marker):
-            status = marker + b" [q8b-usb] [q8b-gpu] [q8b-dpu] mode=2 rc=%d vmm-hide restore=%x/%x shot=%u"
-            runtime = hardware_fixture(4, mount_payload=b"CAEnableIOSurfaceCompression")
-            for mode in (1, 2):
+            status = marker + b" [q8b-usb] [q8b-gpu] [q8b-dpu] mode=2 rc=%d vmm-hide restore=%x/%x shot=%u [q8b-vb]"
+            runtime = hardware_fixture(4, mount_payload=VBLANK_HELPER)
+            for mode in (1, 2, 3):
                 trial = pack("auth", runtime, status=status, gpu=4, dpu=mode, usb=True)
                 self.assertEqual(trial["dpu_mode"], mode)
-                self.assertIs(trial.get("dpu_export_misr"), True if mode == 2 else None)
+                self.assertIs(trial.get("dpu_export_misr"), True if mode in (2, 3) else None)
                 self.assertEqual(trial["addon_files"], 12)
                 words = trial["boot_args"].split()
-                self.assertIn(f"q8b-dpu={mode}", words)
-                self.assertIn("vmm-hide=WindowServer", words)
+                self.assertNotIn("offline-legacy-transfer=1", words)
+                for word in (f"q8b-dpu={mode}", "vmm-hide=WindowServer", "vsync=60", "dpu-scanout=0",
+                             "gop-hw-vblank=1" if mode == 3 else "gop-hw-vblank=0"):
+                    self.assertEqual(words.count(word), 1)
                 self.assertLessEqual(len(trial["boot_args"].encode("ascii")), 990)
                 with self.assertRaises(SystemExit):
-                    m4_standalone.validate_boot_args(trial["boot_args"], gpu_mode=4, dpu_mode=2)
+                    m4_standalone.validate_boot_args(trial["boot_args"], gpu_mode=4, dpu_mode=mode)
                 with self.assertRaisesRegex(SystemExit, "CAEnableIOSurfaceCompression"):
                     pack("auth", hardware_fixture(4), status=status, gpu=4, dpu=mode)
                 self.assertFalse((stage / "trial/trial.json").exists())
-            for extra in (b" q8b-dpu=2", b" vmm-hide=WindowServer", b" dpu-scanout=1"):
-                with self.subTest(extra=extra), self.assertRaises(SystemExit):
-                    pack("auth", runtime, status=status, gpu=4, extra=extra)
+            for dpu, extra in product((0, 3), (b" q8b-dpu=2", b" vmm-hide=WindowServer", b" dpu-scanout=1",
+                                               b" vsync=30", b" gop-hw-vblank=1", b" fb-gpu=1",
+                                               b" offline-legacy-transfer=1")):
+                with self.subTest(dpu=dpu, extra=extra), self.assertRaisesRegex(SystemExit, "display selectors"):
+                    pack("auth", runtime, status=status, gpu=4, dpu=dpu, extra=extra)
+
+    def test_m5_vblank_trial_requires_both_kernel_markers_and_new_mount_helper(self):
+        with self.trial_packer() as (stage, pack, _, marker):
+            status = marker + b" [q8b-gpu] [q8b-dpu] mode=2 rc=%d [q8b-vb] vmm-hide"
+            runtime = hardware_fixture(4, mount_payload=VBLANK_HELPER)
+            for missing in (b"mode=2 rc=", b"[q8b-vb]"):
+                with self.subTest(missing=missing), self.assertRaisesRegex(SystemExit, "kernel marker"):
+                    pack("auth", runtime, status=status.replace(missing, b""), gpu=4, dpu=3)
+                self.assertFalse((stage / "trial/BOOT_XNU.FLAG").exists())
+            old = hardware_fixture(4, mount_payload=SCANOUT_HELPER)
+            pack("auth", old, status=status.replace(b"[q8b-vb]", b""), gpu=4, dpu=2)
+            with self.assertRaisesRegex(SystemExit, "m5-runtime"):
+                pack("auth", old, status=status, gpu=4, dpu=3)
+            self.assertFalse((stage / "trial/trial.json").exists())
 
     def test_gpu_auth_directory_permissions_and_trust_membership(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -866,23 +888,27 @@ class StandaloneM4(unittest.TestCase):
                     "Q8B_LUN0_TOTAL_SECTORS", "Q8B_EARLYLOG_START_LBA", "Q8B_SECTOR_SIZE", "Q8B_BOOT_MODE"):
             with self.subTest(key=key), self.assertRaises(SystemExit):
                 validate_m5_layout({**cfg, key: "0"})
-        for backend, host, rescue, dpu in product(("host", "docker"), (0, 1), (0, 1), (None, 0, 2)):
+        for backend, host, rescue, dpu in product(("host", "docker"), (0, 1), (0, 1), (None, 0, 2, 3)):
             with self.subTest(backend=backend, host=host, rescue=rescue, dpu=dpu):
                 selection = [] if dpu is None else [f"M5_DPU={dpu}"]
                 output = subprocess.check_output(
                     ["make", "-n", "--no-print-directory", "stage", "esp-image", "edl-bundle", "qemu-smoke",
+                     "qemu-usb-boot", "qemu-fastboot",
                      "Q8B_CONFIG=" + config, f"Q8B_BACKEND={backend}", f"M4_USB={host}", f"Q8B_USB_FASTBOOT={rescue}",
                      *selection],
                     cwd=ROOT, env={"PATH": os.defpath}, text=True)
-                suffix = "-dpu2" if dpu else ""
+                suffix = f"-dpu{dpu}" if dpu else ""
                 stage = "m5-init" + ("-host" if host else "") + suffix
                 target = "q8b-macos27-edl-m5" + ("-host" if host else "") + ("-usb" if rescue else "") + suffix
                 self.assertEqual(release_target(cfg, usb_host=host, usb_fastboot=rescue, dpu_mode=dpu or 0), target)
                 self.assertIn(f'--out-dir "build/stage/{stage}"', output)
                 self.assertIn(f'--stage-dir "build/stage/{stage}"', output)
                 self.assertIn("--memory-mib 12256", output)
-                self.assertEqual(output.count("--usb-host"), (4 if dpu else 3) * host)
-                self.assertEqual(output.count("--dpu 2"), 4 if dpu else 0)
+                self.assertEqual(output.count("--usb-host"), (6 if dpu else 3) * host)
+                self.assertEqual(output.count("--dpu "), 6 if dpu else 0)
+                if dpu:
+                    self.assertEqual(output.count(f"--dpu {dpu}"), 6)
+                    self.assertIn(f'qemu-fastboot-smoke.sh "{stage}"', output)
                 self.assertEqual(output.count(f'--esp-image "build/images/{target}/esp.img"'), 2)
                 self.assertIn(f'--out "build/images/{target}/esp.img"', output)
                 self.assertIn(f'--out-dir "out/release/{target}"', output)
@@ -903,13 +929,14 @@ class StandaloneM4(unittest.TestCase):
         m4 = "q8b_macos27_edl_m4_defconfig"
         make = ["make", "--no-print-directory", "-n", "Q8B_BACKEND=docker"]
         env = {"PATH": os.defpath, "Q8B_PYTHON": "echo"}
-        self.assertEqual(image_config(ROOT / "configs" / config, 2)["Q8B_BOOT_PROFILE"], "m5-init")
-        with self.assertRaisesRegex(SystemExit, "M5_DPU"):
-            image_config(ROOT / "configs" / m4, 2)
-        invalid = [[f"M5_DPU={mode}"] for mode in ("", "1", "02", "2 ", "2 0", "3", "-1")]
-        invalid += [["M5_DPU=2", entry] for entry in ("Q8B_CONFIG=" + m4, "M5_GPU=3", "M5_GPU=0",
-                                                      "Q8B_BOOT_MODE=oneshot", "m4-pack", "M4_TRACE=auth",
-                                                      "M4_RAM_SEED=trial.dbr", "M4_SNAPSHOT=save", "M4_UART=1")]
+        invalid = [[f"M5_DPU={mode}"] for mode in ("", "1", "02", "03", "2 ", "2 0", "3 2", "4", "-1")]
+        for mode in (2, 3):
+            self.assertEqual(image_config(ROOT / "configs" / config, mode)["Q8B_BOOT_PROFILE"], "m5-init")
+            with self.assertRaisesRegex(SystemExit, "M5_DPU"):
+                image_config(ROOT / "configs" / m4, mode)
+            invalid += [[f"M5_DPU={mode}", entry] for entry in (
+                "Q8B_CONFIG=" + m4, "M5_GPU=3", "M5_GPU=0", "Q8B_BOOT_MODE=oneshot", "m4-pack",
+                "M4_TRACE=auth", "M4_RAM_SEED=trial.dbr", "M4_SNAPSHOT=save", "M4_UART=1")]
         for flags in invalid:
             with self.subTest(flags=flags):
                 result = subprocess.run([*make, "stage", "Q8B_CONFIG=" + config, *flags], cwd=ROOT,
@@ -917,19 +944,21 @@ class StandaloneM4(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("M5_DPU", result.stderr)
                 self.assertNotIn("stage-payload.sh", result.stdout)
-        for mode in (1, 2):
+        for mode in (1, 2, 3):
             trial = subprocess.check_output(
                 [*make, "_m4-pack", "M3B_TRIAL_DIR=trial", "M4_SESSION=setup", "M4_TRACE=auth", "M4_UART=1",
                  "M4_MEMORY_MIB=12256", "M5_GPU=4", f"M5_DPU={mode}", "Q8B_CONFIG=" + m4],
                 cwd=ROOT, env=env, text=True)
             self.assertEqual(trial.count("--dpu"), 1)
             self.assertIn(f'--dpu "{mode}"', trial)
-            self.assertNotIn("-dpu2", trial)
+            self.assertIn("--out-dir build/m3b/m3b-resume ", trial)
         shell = ["bash", "./scripts/30-storage/stage-payload.sh", "--profile", "m5-init", "--boot-mode", "auto"]
-        result = subprocess.check_output([*shell, "--dpu", "2"], cwd=ROOT, env=env, text=True)
-        self.assertIn("--dpu 2", result)
-        for extra in (["--dpu", "1"], ["--dpu", "02"], ["--dpu", "2", "--dpu", "0"],
-                      ["--profile", "m3b-resume", "--dpu", "2"]):
+        for mode in ("2", "3"):
+            result = subprocess.check_output([*shell, "--dpu", mode], cwd=ROOT, env=env, text=True)
+            self.assertIn(f"--dpu {mode}", result)
+        for extra in (["--dpu", "1"], ["--dpu", "02"], ["--dpu", "03"], ["--dpu", "2", "--dpu", "0"],
+                      ["--dpu", "3", "--dpu", "2"], ["--profile", "m3b-resume", "--dpu", "2"],
+                      ["--profile", "m3b-resume", "--dpu", "3"]):
             with self.subTest(extra=extra):
                 result = subprocess.run([*shell, *extra], cwd=ROOT, env=env, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
@@ -940,12 +969,12 @@ class StandaloneM4(unittest.TestCase):
         marker = b"CAEnableIOSurfaceCompression"
         for resident in (False, True):
             options = dict(gpu_mode=4, resident=resident, auth=not resident)
-            files, trust = hardware_fixture(4, resident=resident, mount_payload=b"<key>" + marker + b"</key>")
+            files, trust = hardware_fixture(4, resident=resident, mount_payload=VBLANK_HELPER)
             addon = addon_fixture(root / "addon", files, renderer=False)
             old, old_trust = hardware_fixture(4, resident=resident, mount_payload=marker + b"Old",
                                               markers=(*PROBE_MARKERS, marker))
             stale = addon_fixture(root / "stale", old, renderer=False)
-            for mode in ((2,) if resident else (1, 2)):
+            for mode in ((2, 3) if resident else (1, 2, 3)):
                 with self.subTest(resident=resident, dpu=mode):
                     count = m4_standalone.validate_renderer(addon, trust, **options, dpu_mode=mode)
                     self.assertEqual(count, 6 if resident else 12)
@@ -953,13 +982,19 @@ class StandaloneM4(unittest.TestCase):
                         m4_standalone.validate_sidecars(stale, old_trust, **options, dpu_mode=mode)
                     with self.assertRaisesRegex(SystemExit, "trust module"):
                         m4_standalone.validate_sidecars(addon, old_trust, **options, dpu_mode=mode)
-            for mode in (True, "2", 2.0, -1, 3):
+            legacy, legacy_trust = hardware_fixture(4, resident=resident, mount_payload=SCANOUT_HELPER)
+            legacy_addon = addon_fixture(root / "legacy", legacy, renderer=False)
+            m4_standalone.validate_renderer(legacy_addon, legacy_trust, **options, dpu_mode=2)
+            with self.assertRaisesRegex(SystemExit, "m5-runtime"):
+                m4_standalone.validate_renderer(legacy_addon, legacy_trust, **options, dpu_mode=3)
+            for mode in (True, "2", "3", 2.0, 3.0, -1, 4):
                 with self.subTest(dpu=mode), self.assertRaisesRegex(SystemExit, "M5_DPU"):
                     m4_standalone.validate_renderer(addon, trust, **options, dpu_mode=mode)
         with self.assertRaisesRegex(SystemExit, "M5_DPU"):
             m4_standalone.validate_renderer(addon, trust, gpu_mode=4, resident=True, dpu_mode=1)
-        with self.assertRaisesRegex(SystemExit, "M5_DPU"):
-            m4_standalone.validate_renderer(addon, trust, gpu_mode=3, auth=True, dpu_mode=2)
+        for mode in (2, 3):
+            with self.assertRaisesRegex(SystemExit, "M5_DPU"):
+                m4_standalone.validate_renderer(addon, trust, gpu_mode=3, auth=True, dpu_mode=mode)
 
     def test_m5_production_and_auth_are_mutually_exclusive(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1052,47 +1087,60 @@ class StandaloneM4(unittest.TestCase):
         import stage_payload
         from mk_esp_image import M5_PAYLOAD, m5_stage_metadata
 
-        required = ("q8b-dpu=2", "vmm-hide=WindowServer", "dpu-scanout=0", "gop-hw-vblank=0",
-                    "q8b-gpu=4", "q8b-metal=2", "fb-gpu=0", "native-ufs-coherent=0", "data-persist=2")
-        for host in (False, True):
-            with self.subTest(usb_host=host), m5_stage_fixture(usb_host=host, dpu_mode=2) as (stage, command, _):
+        for host, dpu in product((False, True), (2, 3)):
+            selectors = (f"q8b-dpu={dpu}", "vmm-hide=WindowServer", "dpu-scanout=0", "vsync=60",
+                         "gop-hw-vblank=1" if dpu == 3 else "gop-hw-vblank=0", "q8b-gpu=4", "q8b-metal=2", "fb-gpu=0")
+            other = 2 if dpu == 3 else 3
+            with self.subTest(usb_host=host, dpu=dpu), m5_stage_fixture(usb_host=host, dpu_mode=dpu) as fixture:
+                stage, command, _ = fixture
                 manifest = json.loads((stage / "manifest.json").read_bytes())
+                default = command.copy()
+                index = default.index("--out-dir")
+                del default[index:index + 2]
+                with patch.object(stage_payload, "REPO_ROOT", stage.parent), patch.object(sys, "argv", default):
+                    stage_payload.main()
+                name = "m5-init" + ("-host" if host else "") + f"-dpu{dpu}"
+                default_stage = stage.parent / "build/stage" / name
+                self.assertEqual(json.loads((default_stage / "manifest.json").read_bytes()), manifest)
                 payload = {name: (stage / name).read_bytes() for name in M5_PAYLOAD}
-                info = m5_stage_metadata(payload, manifest, usb_host=host, dpu_mode=2)
-                self.assertEqual(manifest["dpu_mode"], 2)
-                self.assertEqual(info["dpu_mode"], 2)
+                info = m5_stage_metadata(payload, manifest, usb_host=host, dpu_mode=dpu)
+                self.assertEqual(manifest["dpu_mode"], dpu)
+                self.assertEqual(info["dpu_mode"], dpu)
                 self.assertEqual(info["addon_files"], 6)
                 args = info["boot_args"]
                 self.assertLessEqual(len(args.encode("ascii")), 990)
                 self.assertEqual(args.split().count("q8b-usb=1"), int(host))
                 self.assertNotIn("offline-legacy-transfer", args)
-                for word in required:
+                for word in (*selectors, "native-ufs-coherent=0", "data-persist=2"):
                     self.assertEqual(args.split().count(word), 1)
                     for replacement in ("", word + " " + word, word.partition("=")[0] + "=9"):
                         with self.subTest(word=word, replacement=replacement), self.assertRaises(SystemExit):
-                            m4_standalone.validate_boot_args(args.replace(word, replacement), gpu_mode=4, dpu_mode=2)
+                            m4_standalone.validate_boot_args(args.replace(word, replacement), gpu_mode=4, dpu_mode=dpu)
                 for extra in ("offline-legacy-transfer=0", "q8b-ram=1", "q8b-dpu=1", "vmm-hide=other"):
                     with self.subTest(extra=extra), self.assertRaises(SystemExit):
-                        m4_standalone.validate_boot_args(args + " " + extra, gpu_mode=4, dpu_mode=2)
-                for mode in (0, 1, True, 2.0, "2"):
+                        m4_standalone.validate_boot_args(args + " " + extra, gpu_mode=4, dpu_mode=dpu)
+                for mode in (0, 1, other, True, float(dpu), str(dpu)):
                     with self.subTest(mode=mode), self.assertRaises(SystemExit):
                         m5_stage_metadata(payload, manifest, usb_host=host, dpu_mode=mode)
-                for value in (None, 0, 1, 2.0, "2", True):
+                for value in (None, 0, 1, other, float(dpu), str(dpu), True):
                     wrong = dict(manifest, dpu_mode=value)
                     if value is None:
                         del wrong["dpu_mode"]
                     with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "dpu_mode"):
-                        m5_stage_metadata(payload, wrong, usb_host=host, dpu_mode=2)
-                for marker in (b"[q8b-dpu] mode=2 rc=", b"vmm-hide"):
+                        m5_stage_metadata(payload, wrong, usb_host=host, dpu_mode=dpu)
+                markers = [b"[q8b-dpu] mode=2 rc=", b"vmm-hide"]
+                if dpu == 3:
+                    markers.append(b"[q8b-vb]")
+                for marker in markers:
                     wrong = {**payload, "kernel.macho": payload["kernel.macho"].replace(marker, b"")}
                     with self.subTest(marker=marker), self.assertRaisesRegex(SystemExit, "kernel marker"):
-                        m5_stage_metadata(wrong, manifest, usb_host=host, dpu_mode=2)
+                        m5_stage_metadata(wrong, manifest, usb_host=host, dpu_mode=dpu)
                 old, old_trust = hardware_fixture(4, resident=True)
                 stale = addon_fixture(stage.parent / "old", old, renderer=False)
                 wrong = {**payload, "kernel.macho.gpuaddon": stale, "kernel.macho.trustcache": old_trust}
                 with self.assertRaisesRegex(SystemExit, "CAEnableIOSurfaceCompression"):
-                    m5_stage_metadata(wrong, manifest, usb_host=host, dpu_mode=2)
-                for selector in (*required[:7], "offline-legacy-transfer=1"):
+                    m5_stage_metadata(wrong, manifest, usb_host=host, dpu_mode=dpu)
+                for selector in (*selectors, "offline-legacy-transfer=1"):
                     polluted = command.copy()
                     polluted[polluted.index("--boot-args") + 1] += " " + selector
                     with (self.subTest(selector=selector), patch.object(sys, "argv", polluted),
@@ -1112,7 +1160,7 @@ class StandaloneM4(unittest.TestCase):
             self.assertIn("offline-legacy-transfer=1", info["boot_args"].split())
             with self.assertRaises(SystemExit):
                 m5_stage_metadata(payload, manifest, usb_host=False, dpu_mode=2)
-            for extra in ("q8b-dpu", "q8b-dpu=0", "q8b-dpu=2", "vmm-hide=WindowServer"):
+            for extra in ("q8b-dpu", "q8b-dpu=0", "q8b-dpu=2", "q8b-dpu=3", "vmm-hide=WindowServer"):
                 with self.subTest(extra=extra), self.assertRaises(SystemExit):
                     m4_standalone.validate_boot_args(info["boot_args"] + " " + extra, gpu_mode=4)
 
@@ -1136,7 +1184,7 @@ class StandaloneM4(unittest.TestCase):
                 memory_map_keys(altered, 12256, native=True)
 
     def test_m5_fat_readback_and_edl_metadata(self):
-        for mode in (0, 2):
+        for mode in (0, 2, 3):
             with self.subTest(dpu_mode=mode):
                 self.check_m5_fat_readback(mode)
 
@@ -1161,9 +1209,11 @@ class StandaloneM4(unittest.TestCase):
                         data_sha256=manifest["files"]["scratch-data.img"]["sha256"])
             meta = dict(m3b=data, m5=graphics, usb_fastboot=False, bytes=2 << 20, mib=2, sectors_4k=512)
             validate_m5_esp(image, meta, usb_host=True, dpu_mode=mode)
-            with self.assertRaises(SystemExit):
-                validate_m5_esp(image, meta, usb_host=True, dpu_mode=2 - mode)
-            for value in (2 - mode, "2", 2.0, True):
+            others = {0, 2, 3} - {mode}
+            for other in others:
+                with self.subTest(other=other), self.assertRaises(SystemExit):
+                    validate_m5_esp(image, meta, usb_host=True, dpu_mode=other)
+            for value in (*others, str(mode), float(mode), True):
                 with self.subTest(value=value), self.assertRaises(SystemExit):
                     validate_m5_esp(image, dict(meta, m5=dict(graphics, dpu_mode=value)), usb_host=True, dpu_mode=mode)
             for field in ("bytes", "mib", "sectors_4k"):

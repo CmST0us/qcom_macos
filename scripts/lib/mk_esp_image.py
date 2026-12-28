@@ -49,7 +49,7 @@ def image_config(path, dpu_mode):
     native = cfg["Q8B_BOOT_PROFILE"] == "m5-init"
     m4_standalone.validate_dpu_mode(dpu_mode, native=native)
     if dpu_mode and path.name != "q8b_macos27_edl_m5_defconfig":
-        raise SystemExit("M5_DPU=2 requires q8b_macos27_edl_m5_defconfig")
+        raise SystemExit(f"M5_DPU={dpu_mode} requires q8b_macos27_edl_m5_defconfig")
     if native:
         validate_m5_layout(cfg)
     return cfg

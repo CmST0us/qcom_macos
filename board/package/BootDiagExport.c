@@ -1073,15 +1073,18 @@ void boot_cache_loader_log_capture(unsigned now) {
 }
 
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <uuid/uuid.h>
 #include "Q8BActivationReport.h"
 #include "Q8BBootLogValidate.h"
 #include "Q8BLoginLog.h"
+#include "../runtime/q8b_motion_report.h"
 #include "../runtime/q8b_snapshot_marker.h"
 extern uuid_string_t bootsessionuuid_string;
 
 // Only boot_process_probe owns the summary state, PID list and directory cursor.
-static bool read_trial_summary(const char *path, void *output, int size) {
+static bool read_owned_trial_summary(const char *path, void *output, int size, uid_t owner) {
   vfs_context_t ctx = vfs_context_kernel();
   vnode_t file = NULLVP;
   if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &file, ctx)) return false;
@@ -1093,7 +1096,7 @@ static bool read_trial_summary(const char *path, void *output, int size) {
   VATTR_WANTED(&va, va_nlink);
   if (vnode_vtype(file) != VREG || vnode_authorize(file, NULLVP, KAUTH_VNODE_READ_DATA, ctx) ||
       vnode_getattr(file, &va, ctx) || !VATTR_ALL_SUPPORTED(&va) ||
-      va.va_data_size != (uint64_t)size || va.va_uid != 0 || va.va_nlink != 1 || (va.va_mode & 07777) != 0600) {
+      va.va_data_size != (uint64_t)size || va.va_uid != owner || va.va_nlink != 1 || (va.va_mode & 07777) != 0600) {
     vnode_put(file);
     return false;
   }
@@ -1102,6 +1105,29 @@ static bool read_trial_summary(const char *path, void *output, int size) {
                       vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
   vnode_put(file);
   return !error && !resid;
+}
+
+static bool read_trial_summary(const char *path, void *output, int size) {
+  return read_owned_trial_summary(path, output, size, 0);
+}
+
+static void q8b_motion_capture(void) {
+  static bool reported;
+  static const char path[] BDE_DC = Q8B_MOTION_PATH;
+  unsigned seconds = 0;
+  uuid_t boot;
+  struct q8b_motion_report s;
+  if (reported || !bootsessionuuid_string[0] ||
+      !PE_parse_boot_argn("autoreset", &seconds, sizeof seconds) ||
+      !q8b_motion_trial(PE_boot_args(), seconds) || uuid_parse(bootsessionuuid_string, boot) ||
+      !read_owned_trial_summary(path, &s, sizeof s, Q8B_MOTION_UID) || uuid_compare(s.boot_uuid, boot)) return;
+  uint64_t now_ns;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+  if (!q8b_motion_report_valid(&s, seconds, now_ns / 1000)) return;
+  reported = true;
+  printf("[Q8B] motion pid=%u begin=%llu end=%llu cpu=%llu samples=%u/%u/%u at=%llu/%llu/%llu span=%u\n",
+         s.pid, s.begin_us, s.end_us, s.cpu_us, s.pixels[0], s.pixels[1], s.pixels[2],
+         s.at_us[0], s.at_us[1], s.at_us[2], Q8B_MOTION_SECONDS);
 }
 
 void q8b_bootlog_capture(void) {
@@ -1122,6 +1148,7 @@ void q8b_bootlog_capture(void) {
 }
 
 void q8b_loginlog_capture(void) {
+  q8b_motion_capture();
   static bool reported;
   static const char path[] BDE_DC = Q8B_LOGIN_LOG_PATH;
   static struct q8b_login_log summary;

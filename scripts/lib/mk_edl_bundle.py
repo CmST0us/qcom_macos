@@ -298,7 +298,7 @@ def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode):
     if usb_fastboot:
         target += "-usb"
     if dpu_mode:
-        target += "-dpu2"
+        target += f"-dpu{dpu_mode}"
     return target
 
 

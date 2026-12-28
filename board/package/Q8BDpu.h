@@ -8,15 +8,22 @@ class OSObject;
 
 extern "C" {
 void q8b_dpu_init(IOService *);
-unsigned q8b_dpu_status(char *, unsigned);
+unsigned q8b_dpu_status(char *, unsigned, char *vblank = nullptr, unsigned capacity = 0);
 unsigned q8b_dpu_generation();
+bool q8b_dpu_vblank_active();
 bool q8b_dpu_shutdown();
 
 // Called under the display work loop for a validated full-screen swap.
-// Positive means confirmed. Zero permits the firmware presenter. A negative
-// return keeps both buffers held while the display's DMA target is uncertain.
+// 1 confirmed, 2 queued on INTF6, 0 permits the firmware presenter.
+// A negative return keeps both buffers held while DMA ownership is uncertain.
 int q8b_dpu_present(OSObject *, IOMemoryDescriptor *, uint64_t stride, uint32_t format,
                     uint32_t planes, bool fullscreen);
+// Work-loop only. A successful return reports the confirmed release edge
+// and, separately, the first unambiguous presentation of the same request.
+int q8b_dpu_complete(uint64_t *confirmed, uint64_t *presented = nullptr);
+void q8b_dpu_retired(bool success = true);
+bool q8b_dpu_cancel(bool timeout);
+void q8b_dpu_disconnect(void *owner);
 
 // Diagnostic readers hold the current frame only while sampling pixels.
 const volatile uint32_t *q8b_dpu_begin_read(unsigned *generation);

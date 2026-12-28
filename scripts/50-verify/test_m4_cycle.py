@@ -71,9 +71,14 @@ class CycleTests(unittest.TestCase):
                 if self.error != "missing_gpu":
                     trial["gpu_mode"] = gpu
             if dpu:
-                trial["boot_args"] += f" q8b-dpu={dpu} vmm-hide=WindowServer dpu-scanout=0 gop-hw-vblank=0"
+                trial["boot_args"] += f" q8b-dpu={dpu} vmm-hide=WindowServer vsync=60 dpu-scanout=0"
+                trial["boot_args"] += " gop-hw-vblank=1" if dpu == 3 else " gop-hw-vblank=0"
                 if self.error != "missing_dpu":
                     trial["dpu_mode"] = dpu
+            if options.get("M5_MOTION") == "1" and self.error != "missing_motion":
+                trial["motion_test"] = True
+                trial["motion_report"] = True
+                trial["motion_seconds"] = 26
             if "M4_USB=1" in args and self.error != "missing_usb":
                 trial["boot_args"] += " q8b-usb=1"
             trial.update(self.trial_changes)
@@ -205,7 +210,7 @@ class CycleTests(unittest.TestCase):
     def test_dpu_selection_reaches_the_ram_trial_from_the_environment(self):
         (self.root / "lab.dbr").touch()
         for goal, seed in (("display", ""), ("desktop", "lab.dbr")):
-            for mode in (None, "1", "2"):
+            for mode in (None, "1", "2", "3"):
                 env = dict(M4_GOAL=goal, M4_RAM_SEED=seed, M3B_SECONDS="300", M5_GPU="4")
                 if mode is not None:
                     env["M5_DPU"] = mode
@@ -224,10 +229,10 @@ class CycleTests(unittest.TestCase):
 
     def test_dpu_requires_native_gpu_and_unsnapshotted_display_or_desktop(self):
         self.assertEqual(self.params("display", 180, "", gpu="4")["M5_DPU"], 0)
-        for dpu in ("", "-1", "3", "02", "1 2", "true"):
+        for dpu in ("", "-1", "4", "02", "03", "1 2", "true"):
             with self.subTest(dpu=dpu), self.assertRaisesRegex(ValueError, "M5_DPU"):
                 self.params("display", 180, "", gpu="4", dpu=dpu)
-        for dpu in ("1", "2"):
+        for dpu in ("1", "2", "3"):
             for gpu in ("0", "1", "2", "3"):
                 with self.subTest(dpu=dpu, gpu=gpu), self.assertRaisesRegex(ValueError, "M5_DPU"):
                     self.params("display", 180, "", gpu=gpu, dpu=dpu)
@@ -240,21 +245,66 @@ class CycleTests(unittest.TestCase):
 
     def test_dpu_mismatch_stops_before_preflight_and_publication(self):
         native = RAM_ARGS + " q8b-login-trace=1 q8b-gpu=4 q8b-metal=2"
-        direct = native + " q8b-dpu=2 vmm-hide=WindowServer dpu-scanout=0 gop-hw-vblank=0"
+        direct = native + " q8b-dpu=2 vmm-hide=WindowServer vsync=60 dpu-scanout=0 gop-hw-vblank=0"
+        vblank = native + " q8b-dpu=3 vmm-hide=WindowServer vsync=60 dpu-scanout=0 gop-hw-vblank=1"
         for mode, change in (
                 ("0", dict(dpu_mode=0)), ("2", dict(boot_args=direct + " fb-gpu=1")),
                 ("0", dict(dpu_mode=2)), ("0", dict(boot_args=direct)),
+                ("0", dict(boot_args=native + " gop-hw-vblank=1")),
                 ("1", dict(dpu_mode=True)), ("2", dict(dpu_mode=2.0)), ("2", dict(dpu_mode=1)),
                 ("2", {}), ("2", dict(boot_args=native)),
                 ("2", dict(boot_args=direct.replace("q8b-dpu=2", "q8b-dpu=1"))),
                 ("2", dict(boot_args=direct.replace(" vmm-hide=WindowServer", ""))),
                 ("2", dict(boot_args=direct.replace("dpu-scanout=0", "dpu-scanout=1"))),
-                ("2", dict(boot_args=direct.replace("gop-hw-vblank=0", "gop-hw-vblank=1")))):
+                ("2", dict(boot_args=direct.replace("gop-hw-vblank=0", "gop-hw-vblank=1"))),
+                ("3", dict(dpu_mode=2)), ("3", dict(boot_args=direct)),
+                ("3", dict(boot_args=vblank + " offline-legacy-transfer=1")),
+                ("3", dict(boot_args=vblank.replace("vsync=60", "vsync=30"))),
+                ("3", dict(boot_args=vblank.replace("gop-hw-vblank=1", "gop-hw-vblank=0"))),
+                ("3", dict(boot_args=vblank.replace("dpu-scanout=0", "dpu-scanout=1")))):
             self.calls.clear()
             self.trial_changes = change
             self.error = None if change else "missing_dpu"
             with self.subTest(mode=mode, change=change), self.assertRaisesRegex(ValueError, "M5_DPU"):
                 self.cycle("display", self.params("display", 300, "", gpu="4", dpu=mode), 4, True)
+            self.assertEqual(self.calls, ["_m4-pack"])
+            self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
+            self.assertFalse((self.trial / "trial.json").exists())
+
+    def test_motion_selection_reaches_only_the_configured_ram_desktop(self):
+        (self.root / "lab.dbr").touch()
+        for mode in ("2", "3"):
+            env = dict(M4_GOAL="desktop", M4_RAM_SEED="lab.dbr", M5_GPU="4", M5_DPU=mode, M5_MOTION="1")
+            self.calls.clear()
+            with self.subTest(mode=mode), patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["m4-cycle.py", "--preflight"]), patch("os.umask"):
+                CYCLE["main"]()
+                self.assertCountEqual(self.calls, ["_m4-pack", "-j4", "check"])
+                trial = json.loads((self.trial / "trial.json").read_bytes())
+                self.assertIs(trial["motion_test"], True)
+                self.assertEqual(trial["dpu_mode"], int(mode))
+
+    def test_motion_rejects_incompatible_selectors(self):
+        (self.root / "lab.dbr").touch()
+        desktop = dict(goal="desktop", seconds=300, seed="lab.dbr", gpu="4", dpu="3")
+        self.assertEqual(self.params(**desktop)["M5_MOTION"], 0)
+        for change in (dict(goal="display"), dict(seed=""), dict(gpu="3"), dict(dpu="0"), dict(dpu="1"),
+                       dict(snapshot="save"), dict(snapshot="restore")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.params(**dict(desktop, **change), motion="1")
+        for value in ("", "01", "2", "true", "1 "):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "M5_MOTION"):
+                self.params(**desktop, motion=value)
+
+    def test_motion_manifest_mismatch_stops_before_preflight_and_publication(self):
+        (self.root / "lab.dbr").touch()
+        for requested, reported in (("0", True), ("1", None), ("1", False), ("1", 1), ("1", "1"), ("1", True)):
+            self.calls.clear()
+            self.error = "missing_motion"
+            self.trial_changes = {} if reported is None else dict(motion_test=reported)
+            config = self.params("desktop", 300, "lab.dbr", gpu="4", dpu="3", motion=requested)
+            with self.subTest(requested=requested, reported=reported), self.assertRaisesRegex(ValueError, "M5_MOTION"):
+                self.cycle("desktop", config, 4, True)
             self.assertEqual(self.calls, ["_m4-pack"])
             self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
             self.assertFalse((self.trial / "trial.json").exists())
@@ -322,13 +372,49 @@ class CycleTests(unittest.TestCase):
 
     def test_make_passes_only_selected_dpu_modes_to_the_bundle(self):
         for backend in ("host", "docker"):
-            for mode in ("0", "1", "2"):
+            for mode in ("0", "1", "2", "3"):
                 with self.subTest(backend=backend, mode=mode):
                     config = self.params("display", 180, "", gpu="4", dpu=mode)
-                    _, bundle = self.pack_commands(backend, config)
+                    stage, bundle = self.pack_commands(backend, config)
+                    self.assertNotIn("--dpu", stage)
                     self.assertEqual(bundle.count("--dpu"), int(mode != "0"))
                     if mode != "0":
                         self.assertEqual(bundle[bundle.index("--dpu") + 1], mode)
+
+    def test_motion_make_selects_matching_native_runtime_and_seed(self):
+        (self.root / "lab.dbr").touch()
+        for backend in ("host", "docker"):
+            for mode, motion, runtime in (("2", "1", "motion"), ("3", "1", "motion"), ("3", "0", "auth")):
+                with self.subTest(backend=backend, mode=mode, motion=motion):
+                    config = self.params("desktop", 300, "lab.dbr", gpu="4", dpu=mode, motion=motion)
+                    stage, bundle = self.pack_commands(backend, config)
+                    self.assertEqual(stage[stage.index("--mount-runtime") + 1], "build/m5/native-runtime/" + runtime)
+                    self.assertIn("--trial-auth", stage)
+                    self.assertEqual(bundle[bundle.index("--ram-seed") + 1], "lab.dbr")
+                    self.assertEqual(bundle[bundle.index("--dpu") + 1], mode)
+                    self.assertNotIn("--first-install", bundle)
+
+    def test_direct_make_rejects_invalid_motion_before_staging(self):
+        (self.root / "lab.dbr").touch()
+        config = self.params("desktop", 300, "lab.dbr", gpu="4", dpu="3", motion="1")
+        for change in (dict(M5_MOTION=2), dict(M5_MOTION="01"), dict(M5_MOTION="0 1"), dict(M5_MOTION="1 "),
+                       dict(M4_GOAL="display"), dict(M5_GPU=3),
+                       dict(M5_DPU=0), dict(M5_DPU=1), dict(M4_RAM_SEED=""), dict(M4_SNAPSHOT="save")):
+            with self.subTest(change=change):
+                result = self.pack_recipe("docker", dict(config, **change))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("M5_", result.stderr)
+                self.assertNotIn("docker run", result.stdout)
+
+    def test_direct_make_rejects_invalid_dpu_before_staging(self):
+        config = self.params("display", 180, "", gpu="4", dpu="3")
+        for change in (dict(M5_GPU=0), dict(M5_GPU=3), dict(M5_DPU=4), dict(M5_DPU="03"),
+                       dict(M5_DPU="3 "), dict(M5_DPU="2 3"), dict(M5_DPU="")):
+            with self.subTest(change=change):
+                result = self.pack_recipe("docker", dict(config, **change))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("M5_DPU", result.stderr)
+                self.assertNotIn("docker run", result.stdout)
 
     def test_dedicated_native_build_keeps_both_kernel_targets(self):
         recipe = subprocess.run(

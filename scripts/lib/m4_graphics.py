@@ -744,7 +744,7 @@ def graphics(directory: Path, window, h, trial, desktop):
     status, frame, checksum = gop.get("shot", "").split("/")
     from m5_gpu import check_gpu
     from m5_dpu import check_dpu
-    direct = trial.get("dpu_mode") == 2
+    direct = trial.get("dpu_mode") in (2, 3)
     if (status != "1" or int(frame) != h.get("export_generation")
             or not 0 < int(frame) <= display_generation(gop, direct=direct)):
         check_gpu(trial, _slots(window, h, tag), now)

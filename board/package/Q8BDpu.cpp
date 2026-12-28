@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SC8280XP MDSS0. All offsets include the 0x1000 MDP subregion.
 #include "Q8BDpu.h"
+#include "Q8BDpuIrq.h"
 #include "Q8BDpuPipe.h"
 #include "Q8BDpuMisr.h"
 #include "Q8BDpuSmmu.h"
 #include "Q8BScanout.h"
+#ifndef Q8B_DPU_ASYNC_TEST
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#endif
 
 namespace {
+#ifndef Q8B_DPU_ASYNC_TEST
 struct Window {
     uint32_t writes;
     IOMemoryMap *mapping;
@@ -33,7 +39,8 @@ struct Window {
     void write(unsigned offset, uint32_t value) {
         words[offset / 4] = value;
         asm volatile("dsb sy" ::: "memory");
-        ++writes;
+        // Count only scanout programming. IRQ acknowledge runs concurrently.
+        if (offset == Q8BDpuPipe::sspp + 0x14 || offset == Q8BDpuPipe::ctl + 0x18) ++writes;
     }
 
     uint32_t read(unsigned offset) const {
@@ -42,6 +49,7 @@ struct Window {
         return v;
     }
 };
+#endif
 
 Window mdss;
 unsigned mode, version, initial, pitch, offered;
@@ -110,13 +118,236 @@ struct Slot {
     uint64_t pages[kPageCount];
 };
 Slot slots[2];
-Slot *front;
+Slot *front, *pending;
 IOMemoryMap *reader;
 uint64_t verifiedPages[kPageCount];
 unsigned pins, releases, submitted, latched, repeated, fallbacks, latchErrors, producerErrors, stopped;
 int failure;
-uint32_t faults, finalBase;
-bool attached, uncertain, draining, diagnostic;
+uint32_t faults, finalBase, drainFrame;
+bool attached, uncertain, draining, diagnostic, closing, publishing;
+
+// The ArmCpu route lives until reset. Only irqLock is taken by the ISR.
+// Process-context code can take it under displayLock, never in reverse.
+extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+extern "C" IOReturn armcpu_spi_mask(uint32_t, bool);
+constexpr uint32_t kMdssIntid = 32 + 83;
+IOSimpleLock *irqLock;
+Q8BDpuIrq irq;
+struct Interrupt {
+    Q8BDpuPipe::Edge edge;
+    uint64_t time;
+    uint32_t count, gaps, duplicates, underruns, foreign;
+};
+Interrupt latest;
+void (*wake)(void *);
+void *wakeOwner;
+bool routed, disabled, vsyncClient, awaiting;
+uint32_t baseline, consumed, work, completions, timeouts, cancels;
+uint32_t lastFlip, streak, longest;
+// One in-flight trigger. An IRQ may be coalesced while the work loop is
+// busy. Preserve the earliest reliable presentation independently of the
+// later IRQ that authorizes returning the buffer.
+struct Posted {
+    uint32_t frame, source;
+    uint64_t first;
+    bool ambiguous;
+};
+Posted posted;
+
+// INTF6 reports the completed scan. The next scan can start several frames
+// before the work loop finishes returning the old producer's lease.
+struct PresentTimes {
+    uint64_t write, completed, offered, acquired, armed, returned;
+};
+struct Visible {
+    uint32_t generation, fence, frame;
+    PresentTimes times;
+};
+struct Pixel {
+    uint64_t time;
+    uint32_t frame, crc;
+    Visible image;
+};
+constexpr unsigned kSamples = 512; // > two extended BootLog periods at 60 Hz
+Pixel *pixels;
+Q8BDpuMisr monitor;
+unsigned motionPid, sampled, exported, missing;
+bool streaming;
+Visible visible, armedImage;
+
+// The display lock protects begin/end against both the still-frame diagnostic
+// and a new submission. The primary interrupt can only read an active stream.
+void updateMonitor(bool allow) {
+    if (mode != 3 || !diagnostic || !irqLock) return;
+    const bool wanted = allow && latched >= 64 && __atomic_load_n(&motionPid, __ATOMIC_ACQUIRE);
+    if (wanted == streaming) return;
+    if (wanted && !pixels) {
+        pixels = static_cast<Pixel *>(IOMallocData(kSamples * sizeof(Pixel)));
+        if (!pixels) return;
+    }
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    const uint32_t endFrame = latest.edge.frame;
+    if (wanted) {
+        streaming = monitor.begin(mdss, pipe);
+        if (streaming) {
+            visible = {latched, front->ticket.target, lastFlip, {}};
+        } else if (monitor.owned()) {
+            diagnostic = false;
+        }
+    } else {
+        streaming = false;
+        if (!monitor.end(mdss)) diagnostic = false;
+    }
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    if (wanted && streaming)
+        IOLog("[Q8B] stream begin hw=%u ctl=%x idle=%x\n", monitor.armed, monitor.control, monitor.original);
+    if (!wanted)
+        IOLog("[Q8B] stream end hw=%u samples=%u missing=%u restore=%x/%x\n",
+              endFrame, sampled, missing, monitor.original, monitor.restored);
+}
+
+void observeScan(const Q8BDpuPipe::Edge &edge, uint64_t timestamp, uint32_t step) {
+    if (streaming && edge.frame - monitor.armed > 2) {
+        uint32_t crc;
+        if (sampled - exported >= kSamples || !monitor.stream(mdss, edge.frame, crc))
+            ++missing;
+        else
+            pixels[sampled++ % kSamples] = {timestamp, edge.frame, crc, visible};
+    }
+    // Attribute the next CRC to the first stable post-arm hardware edge.
+    // This observation cannot retire a swap or release either mapping.
+    if (!awaiting) return;
+    if (step != 1) posted.ambiguous = true;
+    if (edge.source != posted.source || (edge.flush & Q8BDpuPipe::flushMask)) {
+        if (posted.first) posted.ambiguous = true;
+        return;
+    }
+    // A trigger spanning this very edge cannot identify which image went
+    // live first. Keep both leases and invalidate the diagnostic stream.
+    const uint32_t delta = edge.frame - posted.frame;
+    if (!delta || delta >= 0x80000000u || edge.frame != edge.end) {
+        posted.ambiguous = true;
+        if (streaming) ++missing;
+        return;
+    }
+    if (posted.first) return;
+    posted.first = timestamp;
+    if (streaming) {
+        visible = armedImage;
+        visible.frame = edge.frame;
+    }
+}
+
+void vblank(void *) {
+    const uint64_t timestamp = mach_absolute_time();
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    if (!irq.active) {
+        armcpu_spi_mask(kMdssIntid, true);
+        IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+        return;
+    }
+    const auto bits = irq.ack(mdss);
+    if (bits & Q8BDpuIrq::underrun) ++latest.underruns;
+    if (bits & Q8BDpuIrq::vsync) {
+        const auto edge = Q8BDpuPipe::capture(mdss);
+        const uint32_t delta = edge.frame - latest.edge.frame;
+        if (latest.count && !delta) {
+            // A second delivery in this frame cannot revise a busy edge.
+            ++latest.duplicates;
+        } else {
+            if (latest.count) {
+                if (delta < 0x80000000u) latest.gaps += delta - 1;
+                else ++latest.foreign;
+            }
+            latest.edge = edge;
+            latest.time = timestamp;
+            observeScan(edge, timestamp, delta);
+        }
+        ++latest.count;
+    }
+    if (irq.fault || !bits || latest.foreign) {
+        if (!(bits & Q8BDpuIrq::underrun)) ++latest.foreign;
+        armcpu_spi_mask(kMdssIntid, true);
+    }
+    if (wake && (vsyncClient || awaiting)) wake(wakeOwner);
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+}
+
+Interrupt snapshot() {
+    if (!irqLock) return {};
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    const Interrupt result = latest;
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    return result;
+}
+
+bool stopInterrupts() {
+    if (!routed) return monitor.end(mdss);
+    updateMonitor(false);
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    const bool masked = armcpu_spi_mask(kMdssIntid, true) == kIOReturnSuccess;
+    disabled = irq.disable(mdss) && masked;
+    const bool restored = monitor.end(mdss);
+    wake = nullptr;
+    wakeOwner = nullptr;
+    awaiting = vsyncClient = false;
+    posted = {};
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    return disabled && restored;
+}
+
+int startInterrupts() {
+    irqLock = IOSimpleLockAlloc();
+    if (!irqLock || !irq.probe(mdss)) return 50;
+    uint32_t config = 0;
+    const IOReturn rc = armcpu_spi_attach(kMdssIntid, false, vblank, nullptr, &config, nullptr);
+    if (rc != kIOReturnSuccess) {
+        IOLog("[Q8B] INTF6 attach=%x\n", rc);
+        return 51;
+    }
+    routed = true;
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    const bool enabled = armcpu_spi_mask(kMdssIntid, true) == kIOReturnSuccess &&
+                         (config & 6u) == 2u && irq.enable(mdss) &&
+                         armcpu_spi_mask(kMdssIntid, false) == kIOReturnSuccess;
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    if (!enabled) return 52;
+    IOSleep(65);
+    const Interrupt sample = snapshot();
+    IOLog("[Q8B] INTF6 intid=%u cfg=%x irq=%u frame=%u line=%u src=%x flush=%x\n",
+          kMdssIntid, config, sample.count, sample.edge.frame, mdss.read(Q8BDpuPipe::intf + 0xb0),
+          sample.edge.source, sample.edge.flush);
+    if (sample.underruns || sample.foreign || sample.count < 2 || sample.count == sample.duplicates + 1)
+        return 53;
+    return 0;
+}
+
+// Serialize the MMIO trigger and IRQ baseline. The ISR must never observe
+// the new address with the previous generation's ownership record.
+int submitFlip(Slot &next, PresentTimes &times) {
+    const bool async = mode == 3;
+    const auto flags = async ? IOSimpleLockLockDisableInterrupt(irqLock) : 0;
+    int result = 0;
+    if (async && (!irq.active || !wake || latest.foreign || latest.underruns)) {
+        result = 54;
+    } else if (!pipe.submit(mdss, next.iova)) {
+        result = 23;
+    } else {
+        ++submitted;
+        pending = &next;
+        if (async) {
+            baseline = latest.count - latest.duplicates;
+            posted = {pipe.frame, next.iova, 0, false};
+            awaiting = true;
+            if (streaming) {
+                times.armed = native_adreno_now_us();
+                armedImage = {submitted, next.ticket.target, pipe.frame, times};
+            }
+        }
+    }
+    if (async) IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    return result;
+}
 
 bool describe(Slot &slot, OSObject *surface, IOMemoryDescriptor *memory) {
     if (slot.memory || memory->getLength() < Q8BDpuPipe::bytes ||
@@ -158,16 +389,16 @@ bool releaseSlot(Slot &slot) {
 // Require the new address for an additional physical refresh before unpinning.
 bool waitLatch() {
     const uint64_t start = native_adreno_now_us();
-    uint32_t accepted = 0;
-    bool confirmed = false;
+    // A newly posted trigger supersedes the old drain. A retry after
+    // confirmation must resume from the original accepted frame.
+    if (pipe.pending) draining = false;
     for (unsigned attempt = 0; attempt < 100 && native_adreno_now_us() - start < 90000; ++attempt) {
-        if (!confirmed && pipe.confirm(mdss)) {
-            confirmed = true;
-            accepted = pipe.frame;
+        if (!draining && pipe.confirm(mdss)) {
+            drainFrame = pipe.frame;
             draining = true;
         }
-        if (confirmed && mdss.read(Q8BDpuPipe::intf + 0xac) != accepted && pipe.validate(mdss) &&
-            pipe.frame != accepted && pipe.frame - accepted < 0x80000000u) {
+        if (draining && mdss.read(Q8BDpuPipe::intf + 0xac) != drainFrame && pipe.validate(mdss) &&
+            pipe.frame != drainFrame && pipe.frame - drainFrame < 0x80000000u) {
             draining = false;
             return true;
         }
@@ -176,13 +407,18 @@ bool waitLatch() {
     ++latchErrors;
     IOLog("[Q8B] DPU timeout phase=%u current=%x pending=%x src=%x flush=%x frame=%u/%u line=%u\n",
           pipe.phase, pipe.current, pipe.pending, mdss.read(Q8BDpuPipe::sspp + 0x14),
-          mdss.read(Q8BDpuPipe::ctl + 0x18), accepted, pipe.frame, pipe.line);
+          mdss.read(Q8BDpuPipe::ctl + 0x18), drainFrame, pipe.frame, pipe.line);
     return false;
 }
 
 bool restore() {
     if (!attached) return !uncertain;
-    if (!pipe.restore(mdss) || (pipe.pending && !waitLatch()) || draining || pipe.current != Q8BDpuPipe::gop)
+    // A timeout, cancellation or shutdown can race a posted trigger. Do not
+    // overwrite a live FLUSH. Retain both leases through the GOP drain.
+    if (pipe.pending && pipe.pending != Q8BDpuPipe::gop) {
+        for (unsigned n = 0; n < 90 && !pipe.confirm(mdss); ++n) IOSleep(1);
+    }
+    if (!pipe.restore(mdss) || ((pipe.pending || draining) && !waitLatch()) || pipe.current != Q8BDpuPipe::gop)
         return false;
     // If translation recovery failed, leave all potentially referenced memory
     // pinned. TLB synchronization is required even after the address changes.
@@ -192,7 +428,7 @@ bool restore() {
         slot.iova = 0;
         if (!releaseSlot(slot)) return false;
     }
-    front = nullptr;
+    front = pending = nullptr;
     attached = false;
     return true;
 }
@@ -225,24 +461,62 @@ int acquireProducer(Slot &slot) {
 void sampleOutput(bool captured) {
     if (!diagnostic) return;
     if (!captured && latched != 1 && latched != 4 && latched != 16 && latched != 64) return;
-    for (unsigned repeat = 0; repeat < 2; ++repeat) {
-        Q8BDpuMisr sample;
-        const bool armed = sample.begin(mdss, pipe);
-        if (armed) IOSleep(40);
-        const bool ok = armed && sample.sample(mdss);
-        IOLog("[Q8B] DPU MISR generation=%u addr=%x fp=%08x fence=%u ok=%u hw=%u/%u ctl=%x crc=%08x restore=%x/%x shot=%u\n",
-              latched, sample.address, front->identity, front->ticket.target, unsigned(ok),
-              sample.armed, sample.frame, sample.control, sample.signature, sample.original, sample.restored,
-              unsigned(captured));
-        if (sample.restored != sample.original) {
+    if (streaming) updateMonitor(false);
+    if (monitor.owned()) return;
+    // Keep logging out of the gap between two independent arms. Their
+    // shared boundary is checked by the replay against the physical clock.
+    struct Record {
+        uint32_t armed, frame, control, signature, original, restored, address;
+        uint32_t discarded, finalFrame, finalControl, phase;
+        bool retried, ok;
+    } results[2];
+    const auto boundary = captured ? Q8BDpuMisr::Boundary::ReadNext : Q8BDpuMisr::Boundary::Reject;
+    unsigned count = 0;
+    for (auto &record : results) {
+        const bool armed = monitor.begin(mdss, pipe);
+        // INTF6 may still report ENABLE without READY on the second edge.
+        // Allow three periods before reading the diagnostic signature.
+        if (armed) IOSleep(55);
+        const bool ok = armed && monitor.sample(mdss, boundary);
+        record = {monitor.armed, monitor.frame, monitor.control, monitor.signature,
+                  monitor.original, monitor.restored, monitor.address, monitor.discardedFrame,
+                  monitor.finalFrame, monitor.finalControl, pipe.phase, monitor.retried, ok};
+        ++count;
+        if (monitor.owned()) {
             diagnostic = false;
-            return;
+            break;
         }
     }
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &sample = results[i];
+        if (!sample.ok || sample.retried)
+            IOLog("[Q8B] INTF6 still generation=%u phase=%u retry=%u discarded=%u hw=%u/%u ctl=%x/%x ok=%u\n",
+                  latched, sample.phase, unsigned(sample.retried), sample.discarded, sample.frame,
+                  sample.finalFrame, sample.control, sample.finalControl, unsigned(sample.ok));
+        IOLog("[Q8B] DPU MISR generation=%u addr=%x fp=%08x fence=%u ok=%u hw=%u/%u ctl=%x crc=%08x restore=%x/%x shot=%u\n",
+              latched, sample.address, front->identity, front->ticket.target, unsigned(sample.ok),
+              sample.armed, sample.frame, sample.control, sample.signature, sample.original, sample.restored,
+              unsigned(captured));
+    }
+}
+
+int promote(Slot &next) {
+    if (!dma.ready()) return 24;
+    if (front && !releaseSlot(*front)) return 25;
+    front = &next;
+    pending = nullptr;
+    __atomic_add_fetch(&latched, 1u, __ATOMIC_RELEASE);
+    if (latched <= 3)
+        IOLog("[Q8B] DPU latched=%u frame=%u addr=%x hash=%08x/%08x/%08x fence=%u/%u\n",
+              latched, pipe.frame, next.iova, next.identity, next.mapped,
+              next.ticket.fingerprint, next.ticket.target, next.ticket.done);
+    sampleOutput(false);
+    return 0;
 }
 
 int flip(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride, uint32_t format,
          uint32_t planes, bool fullscreen) {
+    if (pending) return 27;
     if (!fullscreen || !surface || !memory || stride != Q8BDpuPipe::stride ||
         format != kBgra || planes) {
         IOLog("[Q8B] DPU layout full=%u surface=%u memory=%u stride=%llu format=%x planes=%u\n",
@@ -262,30 +536,43 @@ int flip(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride, uint32_
     }
     const unsigned index = front == &slots[0] ? 1 : 0;
     auto &next = slots[index];
+    PresentTimes preparing{};
+    if (streaming) preparing.offered = native_adreno_now_us();
     if (!describe(next, surface, memory)) return 21;
     next.format = format;
     if (int rc = acquireProducer(next)) return rc;
+    if (streaming) {
+        preparing.write = next.ticket.submittedUs;
+        preparing.completed = next.ticket.completedUs;
+        preparing.acquired = native_adreno_now_us();
+    }
     next.iova = dma.map(index, next.pages, kPageCount);
     if (!next.iova || !dma.verify(index, next.pages, kPageCount, verifiedPages)) return 22;
     next.mapped = q8b_scan_fingerprint(verifiedPages, kPageCount);
-    if (next.mapped != next.identity || !pipe.submit(mdss, next.iova)) return 23;
-    ++submitted;
-    if (!waitLatch() || !dma.ready()) return 24;
-    if (front && !releaseSlot(*front)) return 25;
-    front = &next;
-    __atomic_add_fetch(&latched, 1u, __ATOMIC_RELEASE);
-    sampleOutput(false);
-    if (latched <= 3)
-        IOLog("[Q8B] DPU latched=%u frame=%u addr=%x hash=%08x/%08x/%08x fence=%u/%u\n",
-              latched, pipe.frame, next.iova, next.identity, next.mapped,
-              next.ticket.fingerprint, next.ticket.target, next.ticket.done);
-    return 0;
+    if (next.mapped != next.identity) return 23;
+    if (int rc = submitFlip(next, preparing)) return rc;
+    if (mode == 3) return 0;
+    if (!waitLatch()) return 24;
+    return promote(next);
 }
 
 void reportFailure() {
     IOLog("[Q8B] DPU rc=%d phase=%u flip=%u/%u fault=%x mismatch=%x/%x/%x/%x pins=%u/%u\n",
           failure, pipe.phase, submitted, latched, faults, dma.mismatchOffset, dma.mismatchExpected,
           dma.mismatchActual, dma.mismatchMask, pins, releases);
+}
+
+void recover() {
+    const bool quiet = stopInterrupts();
+    if (irqLock) {
+        const auto event = snapshot();
+        IOLog("[Q8B] VBlank rc=%d irq=%u hw=%u src=%x flush=%x summary=%x en=%x status=%x raw=%x/%x/%x\n",
+              failure, event.count, event.edge.frame, event.edge.source, event.edge.flush,
+              irq.top, irq.en, irq.status, mdss.read(0x10), mdss.read(0x1010), mdss.read(0x1014));
+    }
+    if (attached) faults |= dma.faults();
+    reportFailure();
+    uncertain = !restore() || !quiet;
 }
 } // namespace
 
@@ -294,7 +581,7 @@ void reportFailure() {
 extern "C" void q8b_dpu_init(IOService *panel) {
     unsigned gpu = 0, selected = 0;
     if (!panel || !PE_parse_boot_argn("q8b-gpu", &gpu, sizeof gpu) || gpu != 4 ||
-        !PE_parse_boot_argn("q8b-dpu", &selected, sizeof selected) || (selected != 1 && selected != 2))
+        !PE_parse_boot_argn("q8b-dpu", &selected, sizeof selected) || selected < 1 || selected > 3)
         return;
     displayLock = IOLockAlloc();
     if (!displayLock) return;
@@ -321,10 +608,55 @@ extern "C" void q8b_dpu_init(IOService *panel) {
             uncertain = failure == -10;
             faults = dma.faults();
         }
-        if (failure) reportFailure();
+        if (!failure && selected == 3) failure = startInterrupts();
+        if (failure) recover();
         else IOLog("[Q8B] DPU VIG2 CTL2 INTF6 frame=%u CB4 ASID=%u\n", pipe.frame, dma.asid);
     }
     __atomic_store_n(&mode, selected, __ATOMIC_RELEASE);
+}
+
+// registerService runs inside the family start, before startVsync installs
+// its work-loop callback. The board has already brought up the IRQ by then.
+extern "C" bool q8b_dpu_vblank_active() {
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) != 3 || !irqLock) return false;
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    const bool active = irq.active && !latest.foreign && !latest.underruns;
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    return active;
+}
+
+extern "C" int sheng_dpu_vblank_register(void (*callback)(void *), void *owner) {
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) != 3 || !irqLock || !callback || !owner) return -1;
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    const bool ok = irq.active && !wake && !latest.foreign && !latest.underruns;
+    if (ok) {
+        wake = callback;
+        wakeOwner = owner;
+    }
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    return ok ? 0 : -1;
+}
+
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+    if (!irqLock) return;
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    vsyncClient = enable;
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+}
+
+extern "C" uint64_t sheng_dpu_vblank_last_abs() {
+    return snapshot().time;
+}
+
+extern "C" void q8b_dpu_disconnect(void *owner) {
+    if (!irqLock) return;
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    if (wakeOwner == owner) {
+        wake = nullptr;
+        wakeOwner = nullptr;
+        vsyncClient = false;
+    }
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
 }
 
 extern "C" int q8b_dpu_present(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride,
@@ -340,18 +672,14 @@ extern "C" int q8b_dpu_present(OSObject *surface, IOMemoryDescriptor *memory, ui
             pitch = (unsigned)stride;
             ++offered;
         }
-    } else if (stopped) {
+    } else if (closing || stopped) {
         result = -1;
     } else {
         if (!failure) {
             failure = flip(surface, memory, stride, format, planes, fullscreen);
-            if (failure) {
-                faults |= dma.faults();
-                reportFailure();
-                uncertain = !restore();
-            }
+            if (failure) recover();
         }
-        if (!failure) result = 1;
+        if (!failure) result = pending ? 2 : 1;
         else if (uncertain) result = -1;
         else ++fallbacks;
     }
@@ -359,12 +687,150 @@ extern "C" int q8b_dpu_present(OSObject *surface, IOMemoryDescriptor *memory, ui
     return result;
 }
 
+extern "C" int q8b_dpu_complete(uint64_t *confirmed, uint64_t *presented) {
+    IOLockLock(displayLock);
+    int result = -1;
+    if (!stopped && !failure && pending) {
+        const Interrupt event = snapshot();
+        const uint32_t sequence = event.count - event.duplicates;
+        result = 0;
+        if (event.underruns || event.foreign) {
+            failure = 55;
+        } else if (sequence != baseline && sequence != consumed) {
+            consumed = sequence;
+            ++work;
+            // Like dpu_encoder_phys_vid_vblank_irq, check the flush at the
+            // edge itself. Also require post-arm frame progression and live
+            // readback of our actual pipe before freeing the old DMA target.
+            if (pipe.confirm(mdss, &event.edge)) {
+                const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+                awaiting = false;
+                const uint64_t first = posted.first && !posted.ambiguous && posted.first <= event.time
+                    ? posted.first : event.time;
+                posted = {};
+                IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+                failure = promote(*pending);
+                if (!failure) {
+                    *confirmed = event.time;
+                    if (presented) *presented = first;
+                    streak = completions && event.edge.frame - lastFlip == 1 ? streak + 1 : 1;
+                    if (streak > longest) longest = streak;
+                    lastFlip = event.edge.frame;
+                    ++completions;
+                    updateMonitor(true);
+                    publishing = true;
+                    result = 1;
+                }
+            } else if (pipe.phase != Q8BDpuPipe::WaitingFrame) {
+                // A contradictory live MMIO read invalidates the early
+                // presentation time. A worker merely crossing a frame does not.
+                const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+                posted.ambiguous = true;
+                IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+            }
+        }
+        if (failure) {
+            recover();
+            result = -1;
+        }
+    }
+    IOLockUnlock(displayLock);
+    return result;
+}
+
+extern "C" void q8b_dpu_retired(bool success) {
+    IOLockLock(displayLock);
+    if (streaming) {
+        const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+        if (visible.generation == latched) visible.times.returned = native_adreno_now_us();
+        else ++missing;
+        IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    }
+    publishing = false;
+    if (!success && !failure && !stopped) {
+        ++cancels;
+        failure = 58;
+        recover();
+    }
+    IOLockUnlock(displayLock);
+}
+
+extern "C" bool q8b_dpu_cancel(bool timeout) {
+    IOLockLock(displayLock);
+    if (!stopped && !failure && pending) {
+        if (timeout) ++timeouts;
+        else ++cancels;
+        failure = timeout ? 56 : 57;
+        recover();
+    }
+    const bool safe = !uncertain && !stopped;
+    IOLockUnlock(displayLock);
+    return safe;
+}
+
 extern "C" unsigned q8b_dpu_generation() {
     return __atomic_load_n(&latched, __ATOMIC_ACQUIRE);
 }
 
+extern "C" void q8b_dpu_motion(unsigned pid, int active) {
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) != 3) return;
+    if (active) __atomic_store_n(&motionPid, pid, __ATOMIC_RELEASE);
+    else __atomic_compare_exchange_n(&motionPid, &pid, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+// One consumer, BootLog. Peek a batch without consuming it. A failed slot
+// write must be able to retry the exact same sequence on the next round.
+extern "C" unsigned q8b_dpu_pixels(char *out, unsigned capacity, unsigned *through) {
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) != 3 || !irqLock) return 0;
+    IOLockLock(displayLock);
+    if (!stopped && !failure && !pending && front) updateMonitor(true);
+    IOLockUnlock(displayLock);
+    unsigned n = 0;
+    unsigned cursor = exported;
+    while (capacity - n >= 224) {
+        const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+        if (cursor == sampled) {
+            IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+            break;
+        }
+        const Pixel pixel = pixels[cursor % kSamples];
+        IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(pixel.time, &ns);
+        const auto &image = pixel.image;
+        const auto &times = image.times;
+        const int length = snprintf(out + n, capacity - n, "[q8b-px] %u %llu %08x %u %u %u "
+                                    "%llu/%llu/%llu/%llu/%llu/%llu\n",
+                                    pixel.frame, (unsigned long long)(ns / 1000), pixel.crc,
+                                    image.generation, image.fence, image.frame,
+                                    (unsigned long long)times.write, (unsigned long long)times.completed,
+                                    (unsigned long long)times.offered, (unsigned long long)times.acquired,
+                                    (unsigned long long)times.armed, (unsigned long long)times.returned);
+        if (length < 1 || unsigned(length) >= capacity - n) break;
+        n += unsigned(length);
+        ++cursor;
+    }
+    *through = cursor;
+    return n;
+}
+
+extern "C" void q8b_dpu_pixels_commit(unsigned through) {
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) != 3 || !irqLock) return;
+    IOLockLock(displayLock);
+    Pixel *finished = nullptr;
+    const auto flags = IOSimpleLockLockDisableInterrupt(irqLock);
+    if (through - exported <= sampled - exported) exported = through;
+    if (!streaming && exported == sampled) {
+        finished = pixels;
+        pixels = nullptr;
+    }
+    IOSimpleLockUnlockEnableInterrupt(irqLock, flags);
+    IOLockUnlock(displayLock);
+    if (finished) IOFreeData(finished, kSamples * sizeof(Pixel));
+}
+
 extern "C" const volatile uint32_t *q8b_dpu_begin_read(unsigned *generation) {
-    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) != 2) return nullptr;
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) < 2) return nullptr;
     IOLockLock(displayLock);
     if (front && !failure && !stopped && front->iova == pipe.current &&
         pipe.validate(mdss) && dma.verify(unsigned(front - slots), front->pages, kPageCount)) {
@@ -389,10 +855,21 @@ extern "C" void q8b_dpu_end_read(bool captured) {
 }
 
 extern "C" bool q8b_dpu_shutdown() {
-    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) != 2) return true;
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) < 2) return true;
     IOLockLock(displayLock);
+    // The GPU coordinator has dropped its gate. Give the display work loop
+    // time to latch and retire the last real swap with interrupts still live.
+    closing = true;
+    for (unsigned i = 0; i < 120 && !stopped && !failure && (pending || publishing); ++i) {
+        IOLockUnlock(displayLock);
+        IOSleep(1);
+        IOLockLock(displayLock);
+    }
     if (!stopped) {
-        if (!restore()) {
+        const bool drained = !pending && !publishing && submitted == latched;
+        if (!drained) ++timeouts;
+        const bool quiet = stopInterrupts();
+        if (!restore() || !quiet || !drained) {
             if (!failure) failure = 41;
             reportFailure();
             stopped = 2;
@@ -409,33 +886,56 @@ extern "C" bool q8b_dpu_shutdown() {
     return ok;
 }
 
-extern "C" unsigned q8b_dpu_status(char *row, unsigned cap) {
+extern "C" unsigned q8b_dpu_status(char *row, unsigned cap, char *vblank, unsigned capacity) {
+    if (vblank && capacity) vblank[0] = 0;
     if (!__atomic_load_n(&mode, __ATOMIC_ACQUIRE)) return 0;
     IOLockLock(displayLock);
+    const char *prefix = mode == 3 ? "[q8b-dpu] mode=3 rc=" : "[q8b-dpu] mode=2 rc=";
     unsigned n;
     if (mode == 1) {
         n = snprintf(row, cap, "[q8b-dpu] mode=1 ver=%x start=%u hw=%u pitch=%u offer=%u formats=%u/%u/%u",
                      version, initial, mdss.read(Q8BDpuPipe::intf + 0xac), pitch, offered,
                      native_legacy_formats[0], native_legacy_formats[1], native_legacy_formats[2]);
     } else if (stopped) {
-        n = snprintf(row, cap, "[q8b-dpu] mode=2 rc=%d stop=%u base=%x flip=%u/%u copy=%u/%u/%u err=%x/%u/%u pin=%u/%u",
-                     failure, stopped, finalBase, submitted, latched, native_legacy_formats[8] + native_legacy_formats[9],
+        n = snprintf(row, cap, "%s%d stop=%u base=%x flip=%u/%u copy=%u/%u/%u err=%x/%u/%u pin=%u/%u",
+                     prefix, failure, stopped, finalBase, submitted, latched, native_legacy_formats[8] + native_legacy_formats[9],
                      native_legacy_formats[6] + native_legacy_formats[7], fallbacks,
                      faults, producerErrors, latchErrors, pins, releases);
+        if (mode == 3 && n < cap) {
+            const Interrupt event = snapshot();
+            n += snprintf(row + n, cap - n, " vb=%u/%u/%u/%u/%u", event.count, completions, repeated,
+                          event.underruns + event.foreign + timeouts + cancels, unsigned(disabled));
+        }
     } else {
+        const Interrupt event = snapshot();
         const uint32_t base = mdss.read(Q8BDpuPipe::sspp + 0x14);
         const uint32_t frame = mdss.read(Q8BDpuPipe::intf + 0xac);
         const uint64_t us = native_adreno_now_us();
         if (attached) faults |= dma.faults();
         Q8BScanTicket ticket = front ? front->ticket : Q8BScanTicket{};
-        n = snprintf(row, cap, "[q8b-dpu] mode=2 rc=%d pipe=2/6 base=%x frame=%u us=%llu wr=%u err=%x/%u/%u "
+        n = snprintf(row, cap, "%s%d pipe=2/6 base=%x frame=%u us=%llu wr=%u err=%x/%u/%u "
                      "ws=%u surf=%u/%u addr=%x fmt=%x ref=%u fence=%u/%u flip=%u/%u copy=%u/%u/%u pin=%u/%u",
-                     failure, base, frame, us, mdss.writes, faults, producerErrors, latchErrors,
+                     prefix, failure, base, frame, (unsigned long long)us, mdss.writes, faults, producerErrors, latchErrors,
                      ticket.writer, front ? front->identity : 0, front ? front->mapped : 0,
                      front ? front->iova : 0, front ? front->format : 0, ticket.fingerprint,
                      ticket.target, ticket.done, submitted, latched,
                      native_legacy_formats[8] + native_legacy_formats[9], native_legacy_formats[6] + native_legacy_formats[7],
                      fallbacks, pins, releases);
+        if (mode == 3 && n < cap) {
+            const auto queued = pending ? pending->ticket : Q8BScanTicket{};
+            n += snprintf(row + n, cap - n, " pending=%u/%u/%u/%u",
+                          pending ? pending->iova : 0, queued.fingerprint, queued.target, queued.done);
+            if (vblank && capacity) {
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(event.time, &ns);
+                snprintf(vblank, capacity,
+                         "[q8b-vb] irq=%u hw=%u us=%llu work=%u done=%u repeat=%u gaps=%u dup=%u "
+                         "err=%u/%u/%u/%u run=%u/%u last=%u",
+                         event.count, event.edge.frame, (unsigned long long)(ns / 1000), work, completions, repeated,
+                         event.gaps, event.duplicates, event.underruns, event.foreign, timeouts,
+                         cancels, streak, longest, lastFlip);
+            }
+        }
     }
     IOLockUnlock(displayLock);
     return n < cap ? n : 0;

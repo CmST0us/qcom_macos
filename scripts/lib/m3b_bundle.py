@@ -18,7 +18,8 @@ from m3b_trial import TRIAL, pending_trial
 from m4_graphics import LARGE_TRIAL_ARGS
 from m4_ram import configured_seed, snapshot_mode
 from m4_signin import persistent_login
-from m4_standalone import (METAL_CONTENTS, validate_auth_kernel, validate_gpu_addon as validate_gpu_addon,
+from m4_standalone import (METAL_CONTENTS, SCANOUT_SELECTORS, scanout_args, validate_auth_kernel,
+                           validate_dpu_kernel, validate_dpu_mode, validate_gpu_addon as validate_gpu_addon,
                            validate_original_trust, validate_renderer, validate_sidecars)
 
 TOP = Path(__file__).resolve().parents[2]
@@ -81,7 +82,12 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
                   snapshot=None, *, usb=False, gpu=0, dpu=0):
     if type(gpu) is not int or gpu not in range(5):
         raise SystemExit("M5_GPU must be 0, 1, 2, 3 or 4")
+    validate_dpu_mode(dpu, native=gpu == 4, trial=True)
     meta = json.loads((stage / "manifest.json").read_text())
+    motion = meta.get("motion_test", False)
+    if type(motion) is not bool or (motion and (gpu != 4 or dpu not in (2, 3) or not ram_seed
+                                                or first_install or snapshot or session != "setup")):
+        raise SystemExit("Motion requires direct scanout and a configured, transient RAM desktop")
     if meta["profile"] not in ("m3b-init", "m3b-resume") or "PackedRAMDisk" not in meta["adt_memory_map"]:
         raise SystemExit("Stage an M3b profile with a packed Data seed")
     # Another invocation can restage the same directory while a pack is running.
@@ -93,10 +99,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit(f"Staging checksum mismatch for {name}")
         staged[name] = payload
     kernel = staged["kernel.macho"]
-    if (type(dpu) is not int or dpu not in (0, 1, 2)
-            or dpu == 2 and b"[q8b-dpu] mode=2 rc=" not in kernel
-            or dpu and (gpu != 4 or b"[q8b-dpu]" not in kernel)):
-        raise SystemExit("M5_DPU requires M5_GPU=4 and the Q8B DPU kernel")
+    validate_dpu_kernel(kernel, dpu)
     kernel_target = "m5-kernel" if gpu else "m3b-kernel"
     if (usb or gpu) and (meta.get("boot_mode") != "oneshot" or session != "setup" or not uart
                          or not display or not delta_base or snapshot):
@@ -203,7 +206,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         raise SystemExit("Restage M3b without a q8b-usb selector")
     if staged_keys & {"q8b-gpu", "q8b-metal"}:
         raise SystemExit("Restage M3b without q8b-gpu or q8b-metal selectors")
-    if staged_keys & {"q8b-dpu", "vmm-hide", "dpu-scanout"}:
+    if staged_keys & SCANOUT_SELECTORS:
         raise SystemExit("Restage M3b without display selectors")
     if "q8b-login-trace" in staged_keys or service_traces["activation"] in staged_words:
         raise SystemExit("Restage M3b without login or activation trace arguments")
@@ -237,8 +240,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         shot_lead = 30 if kernel_trace == "login" else 18
         base += (" offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4"
                  " offline-legacy-gop=1 offline-legacy-cpu-present=1 offline-legacy-pm=1"
-                 " offline-legacy-validate=1 offline-legacy-transfer=1 vsync=60"
-                 " dpu-scanout=0 gop-hw-vblank=0 fb-gpu=0 fb-half=2"
+                 f" offline-legacy-validate=1 {scanout_args(dpu)} fb-gpu=0 fb-half=2"
                  f" ethernet=1 log-display=1 q8b-shot={seconds - shot_lead}")
         base += " boot-ui-trace=1" if trace else " backlight-control=0"
     if uart and (not delta_base or b"[q8b-uart]" not in kernel):
@@ -269,10 +271,6 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         base += " q8b-usb=1"
     if gpu:
         base += f" q8b-gpu={gpu}"
-    if dpu:
-        # On the physical HDMI display QuartzCore should choose BGRA8, not a
-        # virtual display's RGhA. NativeLegacyDisplay::kickOnce defaults to 1.
-        base = base.replace(" offline-legacy-transfer=1 ", f" q8b-dpu={dpu} vmm-hide=WindowServer ")
     if snapshot:
         if (snapshot not in ("save", "restore") or session != "setup" or trace != "auth" or
                 first_install or meta.get("boot_mode") != "oneshot" or
@@ -292,6 +290,13 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         raise SystemExit("Invalid M3b payload lengths")
     extra = b""
     trial_flags = {}
+    if motion:
+        if b"[Q8B] motion pid=" not in kernel or b"/private/tmp/q8b-motion-v2\0" not in kernel:
+            raise SystemExit("Rebuild m5-kernel with the motion report")
+        if dpu == 3 and b"[q8b-px]" not in kernel:
+            raise SystemExit("Rebuild m5-kernel with the INTF6 pixel stream")
+        trial_flags["motion_report"] = True
+        trial_flags["motion_seconds"] = 26
     if delta_base and "GpuAddon" not in meta["adt_memory_map"]:
         raise SystemExit("A graphics delta requires the staged Metal addon")
     if "GpuAddon" in meta["adt_memory_map"]:
@@ -301,7 +306,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit("Invalid Q8B mount runtime")
         if signin or gpu in (3, 4):
             trial_flags["addon_files"] = validate_renderer(addon, trust, auth=True, trial_flags=trial_flags,
-                                                           gpu_mode=gpu, dpu_mode=dpu)
+                                                           gpu_mode=gpu, dpu_mode=dpu, motion=motion)
             if gpu:
                 validate_original_trust(trust, meta.get("original_trustcache"))
         else:
@@ -369,7 +374,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     info.update(trial_flags)
     if dpu:
         info["dpu_mode"] = dpu
-        if dpu == 2 and b"restore=%x/%x shot=%u" in kernel:
+        if dpu in (2, 3) and b"restore=%x/%x shot=%u" in kernel:
             info["dpu_export_misr"] = True
     if gpu:
         info["gpu_mode"] = gpu
@@ -408,8 +413,8 @@ if __name__ == "__main__":
     parser.add_argument("--usb", action="store_true", help="Enable the native USB host for one-shot UART RAM graphics")
     parser.add_argument("--gpu", choices=("0", "1", "2", "3", "4"), default="0",
                         help="Adreno trial: 0 off, 1 power/SMMU, 2 CP, 3 Turnip, 4 NativeMetal")
-    parser.add_argument("--dpu", choices=("0", "1", "2"), default="0",
-                        help="MDSS0 display: 0 firmware GOP, 1 read-only survey, 2 direct scanout")
+    parser.add_argument("--dpu", choices=("0", "1", "2", "3"), default="0",
+                        help="MDSS0 display: 0 firmware GOP, 1 read-only survey, 2 direct scanout, 3 VBlank flips")
     parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation", "login", "auth"),
                         help="Trace setup, registration, activation or first-user login with optional public logs")
     options = parser.parse_args()

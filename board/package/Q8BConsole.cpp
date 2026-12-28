@@ -338,7 +338,11 @@ void console(void *, wait_result_t) {
                 failures = line(message) ? 0 : failures + 1;
 #ifdef Q8B_BUILD_ADRENO
                 if (!failures && q8b_gpu_status(message, sizeof message)) line(message);
-                if (!failures && q8b_dpu_status(message, sizeof message)) line(message);
+                char vblank[384];
+                if (!failures && q8b_dpu_status(message, sizeof message, vblank, sizeof vblank)) {
+                    line(message);
+                    if (vblank[0]) line(vblank);
+                }
 #endif
                 clock_interval_to_deadline(3, NSEC_PER_SEC, &heartbeat);
             }

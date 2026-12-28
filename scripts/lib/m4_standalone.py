@@ -31,7 +31,10 @@ NATIVE_PROBE_MARKERS = (b"q8b_m5_compute", b"q8b_m5_vertex", b"q8b_m5_fragment",
 METAL_TEST_FILES = {
     METAL_TEST_PROGRAM.encode(), f"Library/LaunchDaemons/{METAL_TEST_JOB}.plist".encode(),
 }
-DIAGNOSTIC_FILES = BOOTLOG_FILES | ACCOUNT_FILES | LOGINLOG_FILES | METAL_TEST_FILES
+MOTION_JOB = "org.unixnu.q8b.motion"
+MOTION_PROGRAM = "Library/PrivilegedHelperTools/q8b-motion"
+MOTION_FILES = {MOTION_PROGRAM.encode(), f"Library/LaunchAgents/{MOTION_JOB}.plist".encode()}
+DIAGNOSTIC_FILES = BOOTLOG_FILES | ACCOUNT_FILES | LOGINLOG_FILES | METAL_TEST_FILES | MOTION_FILES
 
 MOUNT_PROGRAM = b"bootshim/apfs_boot_util"
 RENDER_JOB = "org.unixnu.q8b.renderd"
@@ -77,23 +80,11 @@ M5_AUTH_FILES = {mode: files.keys() | ACCOUNT_FILES | LOGINLOG_FILES | METAL_TES
 RESIDENT_PROFILES = {"m4-init": 0, "m5-init": 4}
 M5_MEMORY_MIB = 12256
 GRAPHICS_MEMORY_MAP = {"PackedRAMDisk", "TrustCache", "RootPolicies", "GpuAddon"}
-
-GRAPHICS_ARGS = (
-    "offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 "
-    "offline-legacy-gop=1 offline-legacy-cpu-present=1 offline-legacy-pm=1 "
-    "offline-legacy-validate=1 offline-legacy-transfer=1 vsync=60 "
-    "dpu-scanout=0 gop-hw-vblank=0 fb-gpu=0 fb-half=2 backlight-control=0 "
-    "ethernet=1 log-display=1 gpu-addon=1 q8b-metal=1 log-gpu=1 ci-mps=0 "
-    "q8b-hid=1 aks-keybag=1 data-fua=1 launchdsuffix=release"
-)
-NATIVE_GRAPHICS_ARGS = GRAPHICS_ARGS.replace("q8b-metal=1", "q8b-gpu=4 q8b-metal=2")
-# NativeLegacyDisplay defaults to transfer=1. Spend those bytes on the board
-# selector and the WindowServer-only display policy, as in the RAM trial.
-DPU_GRAPHICS_ARGS = NATIVE_GRAPHICS_ARGS.replace("offline-legacy-transfer=1", "q8b-dpu=2 vmm-hide=WindowServer")
+SCANOUT_SELECTORS = {"q8b-dpu", "vmm-hide", "vsync", "dpu-scanout", "gop-hw-vblank", "fb-gpu", "offline-legacy-transfer"}
 
 
 def parse_standalone_args(parser):
-    parser.add_argument("--dpu", choices=("0", "2"), action="append", help="M5 resident display mode")
+    parser.add_argument("--dpu", choices=("0", "2", "3"), action="append", help="M5 resident display mode")
     args = parser.parse_args()
     if args.dpu and len(args.dpu) != 1:
         parser.error("Specify --dpu only once")
@@ -102,16 +93,28 @@ def parse_standalone_args(parser):
 
 
 def validate_dpu_mode(dpu_mode, *, native, trial=False):
-    modes = (0, 1, 2) if trial else (0, 2)
+    modes = (0, 1, 2, 3) if trial else (0, 2, 3)
     if type(dpu_mode) is not int or dpu_mode not in modes or (dpu_mode and not native):
-        raise SystemExit("M5_DPU requires native M5 graphics and mode 1 is one-shot only")
+        raise SystemExit("M5_DPU requires native M5_GPU=4 and mode 1 is one-shot only")
+
+
+def scanout_args(dpu_mode):
+    # NativeLegacyDisplay defaults to transfer=1. Spend those bytes on the
+    # board selector and WindowServer's linear BGRA policy in both profiles.
+    transfer = f"q8b-dpu={dpu_mode} vmm-hide=WindowServer" if dpu_mode else "offline-legacy-transfer=1"
+    return f"{transfer} vsync=60 dpu-scanout=0 gop-hw-vblank={int(dpu_mode == 3)}"
 
 
 def graphics_args(gpu_mode, dpu_mode):
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
-    if dpu_mode:
-        return DPU_GRAPHICS_ARGS
-    return NATIVE_GRAPHICS_ARGS if gpu_mode == 4 else GRAPHICS_ARGS
+    metal = "q8b-gpu=4 q8b-metal=2" if gpu_mode == 4 else "q8b-metal=1"
+    return (
+        "offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 "
+        "offline-legacy-gop=1 offline-legacy-cpu-present=1 offline-legacy-pm=1 "
+        f"offline-legacy-validate=1 {scanout_args(dpu_mode)} fb-gpu=0 fb-half=2 backlight-control=0 "
+        f"ethernet=1 log-display=1 gpu-addon=1 {metal} log-gpu=1 ci-mps=0 "
+        "q8b-hid=1 aks-keybag=1 data-fua=1 launchdsuffix=release"
+    )
 
 
 def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0):
@@ -152,6 +155,17 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0):
         raise SystemExit(f"Missing resident boot arguments: {sorted(missing)}")
 
 
+def validate_dpu_kernel(kernel: bytes, dpu_mode):
+    if not dpu_mode:
+        return
+    markers = (b"[q8b-dpu]",) if dpu_mode == 1 else (b"[q8b-dpu] mode=2 rc=",)
+    if dpu_mode == 3:
+        markers += (b"[q8b-vb]",)
+    for marker in markers:
+        if marker not in kernel:
+            raise SystemExit(f"Missing M5_DPU={dpu_mode} kernel marker {marker.decode()}")
+
+
 def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0):
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
     if (type(gpu_mode) is not int or gpu_mode not in RESIDENT_PROFILES.values()
@@ -160,7 +174,8 @@ def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0):
     if usb_host and (b"Q8BUsbXhci" not in kernel or b"[q8b-usb]" not in kernel):
         raise SystemExit("Rebuild m3b-kernel with Q8B USB host support")
     metal = (b"NativeAdrenoMetal", b"Q8BAdrenoClient", b"data-init-empty") if gpu_mode == 4 else (b"Q8BSoftwareMetal",)
-    dpu = (b"[q8b-dpu] mode=2 rc=", b"vmm-hide") if dpu_mode else ()
+    validate_dpu_kernel(kernel, dpu_mode)
+    dpu = (b"vmm-hide",) if dpu_mode else ()
     for marker in (b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BEthernet", b"q8b-hid", b"aks-keybag", *metal, *dpu):
         if marker not in kernel:
             raise SystemExit(f"Missing resident graphics kernel marker {marker.decode()}")
@@ -185,13 +200,17 @@ def validate_auth_kernel(kernel: bytes):
         raise SystemExit("Rebuild m3b-kernel with loginlog diagnostics")
 
 
-def validate_gpu_addon(files, gpu, *, resident=False):
+def validate_gpu_addon(files, gpu, *, resident=False, motion=False):
+    if motion and (gpu != 4 or resident):
+        raise SystemExit("Motion requires a native Metal RAM trial")
     if gpu not in M5_FILES:
         if (files & METAL_TEST_FILES or TURNIP_DRIVER in files or NATIVE_PUBLISH in files
                 or any(path.startswith(b"GPUBundles/NativeAdrenoMetal.bundle/") for path in files)):
             raise SystemExit("Hardware Metal addon requires M5_GPU=3 or 4")
         return
     expected = NATIVE_FILES.keys() if resident else M5_AUTH_FILES[gpu]
+    if motion:
+        expected = expected | MOTION_FILES
     if files != expected:
         raise SystemExit(f"M5_GPU={gpu} addon entries mismatch: {sorted(files ^ expected)}")
 
@@ -383,9 +402,11 @@ def _probe_cdhash(binary, label, signature, offset, *, bundle=None, library=Fals
 
 
 def _check_diagnostic(entries, label, program, *, user=None):
+    agent = label == MOTION_JOB
+    folder = "LaunchAgents" if agent else "LaunchDaemons"
     try:
         mode, binary = entries.pop(program.encode())
-        job_mode, plist = entries.pop(f"Library/LaunchDaemons/{label}.plist".encode())
+        job_mode, plist = entries.pop(f"Library/{folder}/{label}.plist".encode())
     except KeyError as exc:
         raise SystemExit("Missing RAM diagnostic helper or job") from exc
     if (mode, job_mode) != (0o755, 0o644):
@@ -394,10 +415,16 @@ def _check_diagnostic(entries, label, program, *, user=None):
                     ProcessType="Background", LaunchOnlyOnce=True)
     if user:
         expected["UserName"] = user
+    if agent:
+        expected["ProgramArguments"].append("--ram-motion")
+        expected.update(ProcessType="Interactive", LimitLoadToSessionType="Aqua")
     job = _load_plist(plist, "diagnostic launchd")
     if job != expected or job["RunAtLoad"] is not True or job["LaunchOnlyOnce"] is not True:
         raise SystemExit("Unexpected diagnostic launchd job")
     end, limit, signature, symtab = _probe_commands(binary)
+    if agent and any(key not in binary[:limit] for key in
+                     (b"--ram-motion", b"q8b-ram", b"lab", b"q8s", b"/private/tmp/q8b-motion-v2\0")):
+        raise SystemExit("Invalid diagnostic motion program")
     digest = _probe_cdhash(binary, label, signature, limit)
     policy = label == ACCOUNT_JOB and _imports_account_policy(binary, symtab, end, limit)
     return digest, policy
@@ -440,8 +467,12 @@ def _check_mount_helper(entries, trust, *, dpu_mode):
             or end > len(trust) or struct.unpack_from("<I16xI", trust, start) != (2, 1)
             or trust[start + 24:end] != mount_hash + struct.pack("<I", 2)):
         raise SystemExit("M5 APFS helper and trust module do not match")
-    if dpu_mode and not re.search(rb"\bCAEnableIOSurfaceCompression\b", mount[body_start:limit]):
+    body = mount[body_start:limit]
+    if dpu_mode and not re.search(rb"\bCAEnableIOSurfaceCompression\b", body):
         raise SystemExit("M5_DPU requires CAEnableIOSurfaceCompression in the signed APFS mount helper")
+    # Earlier helpers also set the compression preference, but only for modes 1 and 2.
+    if dpu_mode == 3 and b"\0gop-hw-vblank\0" not in body:
+        raise SystemExit("Rebuild m5-runtime for M5_DPU=3 (missing gop-hw-vblank in the signed APFS mount helper)")
 
 
 def _check_m5_binaries(files, entries, gpu_mode):
@@ -492,7 +523,7 @@ def _check_m5_binaries(files, entries, gpu_mode):
     return [plugin_hash, *children.values()]
 
 
-def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False,
+def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False, motion=False,
                       trial_flags=None, require_renderer=False, gpu_mode=0, resident=False, dpu_mode=0) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
@@ -505,7 +536,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     require_renderer = require_renderer or resident
     entries = {}
     files = addon_files(addon, diagnostics=entries, renderer=require_renderer, gpu_mode=gpu_mode)
-    validate_gpu_addon(files, gpu_mode, resident=resident)
+    validate_gpu_addon(files, gpu_mode, resident=resident, motion=motion)
     probes = []
     if gpu_mode in M5_FILES:
         _check_mount_helper(entries, trust, dpu_mode=dpu_mode)
@@ -528,6 +559,8 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
                 raise SystemExit(f"NativeMetal test helper is missing {name.decode()}")
     if gpu_mode in M5_FILES and auth:
         helpers.append(_check_diagnostic(entries, METAL_TEST_JOB, METAL_TEST_PROGRAM))
+    if motion:
+        helpers.append(_check_diagnostic(entries, MOTION_JOB, MOTION_PROGRAM))
     if entries:
         raise SystemExit("RAM diagnostic helper and job do not match the selected trial")
     probes.extend(digest for digest, _ in helpers)
@@ -562,14 +595,17 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if gpu_mode == 4 and auth and trial_flags is not None:
         trial_flags["metal_shader_test"] = True
         trial_flags["metal_device_check"] = True
+        if motion:
+            trial_flags["motion_test"] = True
     return files
 
 
 def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None, gpu_mode=0, resident=False,
-                      dpu_mode=0) -> int:
+                      dpu_mode=0, motion=False) -> int:
     """Check the selected graphics runtime and return the expected BootLog A files count."""
     files = validate_sidecars(addon, trust, auth=auth, trial_flags=trial_flags,
-                              require_renderer=True, gpu_mode=gpu_mode, resident=resident, dpu_mode=dpu_mode)
+                              require_renderer=True, gpu_mode=gpu_mode, resident=resident, dpu_mode=dpu_mode,
+                              motion=motion)
     return len(files)
 
 
