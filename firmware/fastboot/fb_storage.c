@@ -558,7 +558,16 @@ int fb_storage_flash_target(void *user, const char *target, const uint8_t *data,
 int fb_storage_erase_target(void *user, const char *target, char *err, size_t err_cap) {
     fb_storage_t *stor = (fb_storage_t *)user;
     if (cstr_eq_ci(target, "bootfail")) {
-        (void)delete_esp_file(stor->root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT");
+        EFI_FILE_PROTOCOL *file = NULL;
+        EFI_STATUS st = EFI_DEVICE_ERROR;
+        if (stor->root)
+            st = stor->root->Open(stor->root, &file, u"\\EFI\\Q8B\\BOOT_FAIL.CNT",
+                                  EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+        if (st == EFI_NOT_FOUND) return 0;
+        if (st != EFI_SUCCESS || !file || file->Delete(file) != EFI_SUCCESS) {
+            set_err(err, err_cap, "cannot clear boot counter");
+            return -1;
+        }
         return 0;
     }
     if (cstr_eq_ci(target, "earlylog")) {
@@ -642,7 +651,7 @@ int fb_storage_oem_cmd(void *user, const char *args, fb_info_fn info, void *info
         return 0;
     }
     if (cstr_eq_ci(args, "clear-bootfail")) {
-        (void)delete_esp_file(stor->root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT");
+        if (fb_storage_erase_target(stor, "bootfail", err, err_cap)) return -1;
         info(info_ctx, "BOOT_FAIL.CNT cleared");
         return 0;
     }
@@ -700,7 +709,6 @@ EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, EFI_HANDLE volume) {
     if (!stor->root || !volume) return EFI_NOT_FOUND;
 
     (void)delete_esp_file(stor->root, u"\\EFI\\Q8B\\ENTER_FASTBOOT.FLAG");
-    (void)delete_esp_file(stor->root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT");
 
     void *drv_buf = NULL;
     UINTN drv_sz = 0;

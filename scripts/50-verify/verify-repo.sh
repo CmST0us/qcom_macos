@@ -105,6 +105,14 @@ fi
 "$python" -B "$BOARD_DIR/scripts/test_q8b_network_trace.py"
 "$python" -B "$BOARD_DIR/scripts/test_q8b_radio.py"
 "$python" -B "$REPO_ROOT/firmware/loader/test_qfb_delta.py"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/loader/test_boot_log_reader.c" \
+  -o "$BUILD_DIR/m4/test-boot-reader"
+"$BUILD_DIR/m4/test-boot-reader"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I"$THIRD_PARTY_DIR/lz4/lib" \
+  "$REPO_ROOT/firmware/loader/test_boot_attempt.c" "$REPO_ROOT/firmware/loader/kernel_volume.c" \
+  "$REPO_ROOT/firmware/fastboot/boot_image.c" "$THIRD_PARTY_DIR/lz4/lib/lz4.c" -lz \
+  -o "$BUILD_DIR/m4/test-boot-attempt"
+"$BUILD_DIR/m4/test-boot-attempt"
 "$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m[4567]_*.py'
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh"
 

@@ -12,6 +12,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #ifdef Q8B_BUILD_ADRENO
+#include "Q8BAdreno.h"
 #include "Q8BDpu.h"
 #endif
 
@@ -35,6 +36,8 @@ extern void q8b_usb_init();
 extern void q8b_gpu_init();
 #endif
 extern volatile uint32_t native_legacy_formats[10];
+extern volatile uint32_t native_legacy_panel_off;
+unsigned q8b_display_generation();
 
 static IOService *panel;
 static PE_Video video;
@@ -49,6 +52,7 @@ static int shotStatus;
 static unsigned shotAttempts, shotBusy, shotChanged, shotAllocFail, shotSuccess, shotTry, shotTimeout;
 static unsigned long long lastBytes, copyTicks;
 static int lastClient, compositor;
+static unsigned compositorStart;
 static IOReturn clientStatus, lastTransfer;
 
 static void increment(unsigned &value) {
@@ -201,7 +205,14 @@ void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
     if (!status && client) {
         increment(opens);
         proc_t p = current_proc();
-        if (p && !strcmp(proc_best_name(p), "WindowServer")) compositor = proc_pid(p);
+        if (p && !strcmp(proc_best_name(p), "WindowServer")) {
+            const int pid = proc_pid(p);
+            if (pid != __atomic_load_n(&compositor, __ATOMIC_ACQUIRE)) {
+                // A replacement WindowServer must present its own first frame.
+                __atomic_store_n(&compositorStart, q8b_display_generation(), __ATOMIC_RELAXED);
+                __atomic_store_n(&compositor, pid, __ATOMIC_RELEASE);
+            }
+        }
     }
 }
 
@@ -283,7 +294,8 @@ unsigned q8b_display_status(char *row, unsigned cap) {
         "swap=%u/%u reason=%u format=%x step=%u copy=%u bytes=%llu ticks=%llu fail=%u status=%x "
         "retire=%u cpu=%u/%u surface=%u blank=%u shot=%d/%u/%08x "
         "shotstat=%u/%u/%u/%u/%u/%u/%u direct=%u shutdown_refused=%u",
-        stage, registered, opens, attempts, lastClient, lastType, clientStatus, compositor, vsyncs, power,
+        stage, registered, opens, attempts, lastClient, lastType, clientStatus,
+        __atomic_load_n(&compositor, __ATOMIC_ACQUIRE), vsyncs, power,
         accepted, rejected, reason, lastFormat, lastStage, copied, lastBytes, copyTicks, failed, lastTransfer,
         retired, native_legacy_formats[8], native_legacy_formats[9], surfaces, blanks,
         shotStatus, shotNumber, shotSum,
@@ -296,6 +308,29 @@ extern "C" int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, u
 
 extern "C" unsigned q8b_display_generation() {
     return __atomic_load_n(&copied, __ATOMIC_ACQUIRE) + directFrames();
+}
+
+extern "C" unsigned q8b_display_ready(unsigned ws) {
+    if (ws <= 1 || __atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 10 ||
+        unsigned(__atomic_load_n(&compositor, __ATOMIC_ACQUIRE)) != ws ||
+        !__atomic_load_n(&registered, __ATOMIC_RELAXED) || !__atomic_load_n(&opens, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&surfaces, __ATOMIC_RELAXED) || !__atomic_load_n(&retired, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&failed, __ATOMIC_RELAXED) || __atomic_load_n(&shutdownRefused, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE)) return 0;
+
+    // A static login screen can keep the same confirmed frame indefinitely.
+    const unsigned generation = q8b_display_generation();
+    if (!generation || generation == __atomic_load_n(&compositorStart, __ATOMIC_RELAXED)) return 0;
+#ifdef Q8B_BUILD_ADRENO
+    if (directFrames()) {
+        Q8BGpuClients clients{};
+        q8b_gpu_clients(clients);
+        if (!q8b_gpu_native() || clients.compositor != ws || !clients.compositeDone) return 0;
+        unsigned mode = 0;
+        if (PE_parse_boot_argn("q8b-dpu", &mode, sizeof mode) && mode == 3 && !q8b_dpu_vblank_active()) return 0;
+    }
+#endif
+    return unsigned(__atomic_load_n(&compositor, __ATOMIC_ACQUIRE)) == ws ? generation : 0;
 }
 
 // The console can sample only the confirmed front buffer. The DPU's holder

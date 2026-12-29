@@ -92,6 +92,21 @@ const char *boot_route(void) {
     }
 }
 
+// A failed automatic boot stays in rescue across the USB idle timeout.
+// Re-arm it only on an explicit request on a standalone ESP.
+int clear_bootfail(void) {
+    if (select_route() != STANDALONE) {
+        errno = EPERM;
+        return -1;
+    }
+    int dir = open(DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return -1;
+    int rc = unlinkat(dir, "BOOT_FAIL.CNT", 0);
+    if (!rc || errno == ENOENT) rc = fsync(dir);
+    if (close(dir)) return -1;
+    return rc;
+}
+
 static int arm_boot_next(void) {
     int fd = open(NEXT, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return -1;

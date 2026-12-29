@@ -87,7 +87,7 @@ def run_tlc_specs(specs: tuple[str, ...] | None = None) -> list[str]:
 
 def source_order_checker(model: str, root: Path, errors: list[str]):
     """Check source order only. Device responses and successful shutdown need trial evidence."""
-    def ordered(path: str, *markers: str):
+    def ordered(path: str, *markers: str, forbidden: str | None = None):
         try:
             source = (root / path).read_text(encoding="utf-8")
         except OSError as error:
@@ -96,6 +96,9 @@ def source_order_checker(model: str, root: Path, errors: list[str]):
         if path.endswith(".patch"):
             # Removed lines cannot witness a check in the patched driver.
             source = "\n".join(line[1:] for line in source.splitlines() if line.startswith(("+", " ")))
+        if forbidden and re.search(forbidden, source):
+            errors.append(f"CONFORMANCE FAIL: {model} {path} unexpected pattern: {forbidden}")
+            return
         for marker in markers:
             _, found, source = source.partition(marker)
             if not found:
@@ -103,6 +106,50 @@ def source_order_checker(model: str, root: Path, errors: list[str]):
                 return
 
     return ordered
+
+
+def check_boot_pipeline_conformance() -> list[str]:
+    errors = []
+    ordered = source_order_checker("BootPipelineLifecycle", REPO_ROOT, errors)
+    start = "firmware/loader/q8b_start.c"
+    ordered(start, 'Q8BBootHealth.h"', "BOOT_FAIL.CNT", "read_attempt(", "!attempt->id", "q8b_health_crc(",
+            "store_attempt(", "file->Write(", "file->Flush(", "read_attempt(root, &check)", "boot_log_equal(",
+            forbidden=r"delete_named_file\s*\([^;]*(?:counter_path|BOOT_FAIL\.CNT)")
+    ordered("firmware/loader/boot_log_reader.h", "boot_log_find_userdata(", "part.parent_bytes != esp->parent_bytes",
+            "!boot_log_equal(part.path, esp->path,", "read_boot_log(", "boot_log_path(bs, esp,",
+            "boot_log_find_userdata(bs, &source,", "io->ReadBlocks(")
+    ordered(start, "begin_auto_boot(", "read_attempt(root, &previous)", 'return "FASTBOOT_COUNTER_READ"',
+            "read_boot_log(bs, esp,", "if (q8b_health_matches(record, first, previous.id, previous.required))",
+            "count = 0;", "record->attempt == id", 'if (count >= 3) return "FASTBOOT_FAILSAFE"',
+            "'1' + count", "q8b-boot=", 'if (!store_attempt(root, &next)) return "FASTBOOT_COUNTER_WRITE"')
+
+    # Both paths must handle a failed counter update before handing off to the installed kernel.
+    begin = "fastboot_reason = begin_auto_boot(BS, li->DeviceHandle, root,"
+    rescue = ("if (fastboot_reason)", "enter_fastboot(", "return EFI_SUCCESS;")
+    ordered(start, "efi_main(", "if (!fastboot_reason && auto_boot && root)", begin, *rescue,
+            "BS->LoadImage(", "loader->Boot(loader, &req)", "if (download.handle)", "if (auto_present &&",
+            begin, *rescue, "req.Volume = li->DeviceHandle", "loader->Boot(loader, &req)")
+
+    ordered("board/package/Q8BBootHealth.h", "q8b_health_sample(", "Q8BHealthSamples", "q8b_health_encode(",
+            "record.attempt = health->attempt", "record.crc = q8b_health_crc(", "q8b_health_matches(",
+            "!attempt || record->attempt != attempt", "record->crc != q8b_health_crc(", '"SHLOG001"',
+            "!log->boot_id", "log->first_lba != first_lba", "log->state != 2", "log->write_errors",
+            "record->ready_round < Q8BHealthSamples", "record->ready_round > log->rounds",
+            "required == record->required", "(record->observed & required) == required")
+    # A synced header carries the previous samples. Only then can this round count toward readiness.
+    ordered("board/package/BootLog.c", '"Q8BBootHealth.h"', 'PE_parse_boot_argn("q8b-boot", &boot_health.attempt',
+            "init_health();", "q8b_health_encode(boot_log_buffer,", "native_ufs_log_write(0, 1, boot_log_buffer)",
+            "native_ufs_log_sync()", "if (ok && !h.write_errors", "q8b_health_sample(")
+    ordered("firmware/fastboot/usb/transport.c", '"clear-bootfail"', "clear_bootfail()")
+    ordered("firmware/fastboot/usb/boot.c", "int clear_bootfail(", "select_route() != STANDALONE",
+            'unlinkat(dir, "BOOT_FAIL.CNT",', "fsync(dir)")
+    ordered("firmware/fastboot/fb_storage.c", 'cstr_eq_ci(target, "bootfail")', "BOOT_FAIL.CNT",
+            "file->Delete(file) != EFI_SUCCESS", 'cstr_eq_ci(args, "clear-bootfail")',
+            'fb_storage_erase_target(stor, "bootfail",', "fb_storage_boot_darwin(",
+            forbidden=r"delete_esp_file\s*\([^;]*BOOT_FAIL\.CNT")
+    if not errors:
+        print("[tla-check] PASS BootPipelineLifecycle source order (health, counter, USB fallback and recovery)")
+    return errors
 
 
 def check_radio_conformance() -> list[str]:
@@ -318,6 +365,8 @@ def main() -> int:
     model = parser.parse_args().model
     specs = (model,) if model else SPECS
     errs = run_tlc_specs(specs)
+    if "BootPipelineLifecycle" in specs:
+        errs.extend(check_boot_pipeline_conformance())
     if "M6Radio" in specs:
         errs.extend(check_radio_conformance())
     if "M6Lan" in specs:

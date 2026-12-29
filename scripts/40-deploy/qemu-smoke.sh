@@ -351,6 +351,7 @@ if [[ "$PROFILE" = m5-init || ( "$PROFILE" = m4-init && "$BOOT_MODE" = auto ) ]]
   grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "$PROFILE 未读取常驻引导参数"
   grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "$PROFILE 缺少 Data"
   "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" "$PROFILE" "$ESP_IMG" "$DPU_MODE" "$VIDEO" <<'PY'
+import re
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -361,11 +362,18 @@ args = [line.removeprefix("BootArgs: ") for line in lines if line.startswith("Bo
 if len(args) != 1:
     raise SystemExit("Expected a single resident BootArgs line")
 mode = RESIDENT_PROFILES[sys.argv[3]]
-validate_boot_args(args[0], gpu_mode=mode, dpu_mode=int(sys.argv[5]), video=sys.argv[6] == "1")
+handoff = args[0]
+if "BootMode: STANDALONE_AUTO" in lines:
+    handoff, _, attempt = handoff.rpartition(" q8b-boot=0x")
+    if not re.fullmatch(r"[0-9a-f]{16}", attempt) or not int(attempt, 16):
+        raise SystemExit("Missing resident boot attempt")
+elif "q8b-boot=" in handoff:
+    raise SystemExit("A one-shot boot received a resident attempt")
+validate_boot_args(handoff, gpu_mode=mode, dpu_mode=int(sys.argv[5]), video=sys.argv[6] == "1")
 if mode == 4:
     from mk_esp_image import run_mtools
     source = run_mtools(["mcopy", "-i", sys.argv[4], "::/EFI/Q8B/BOOT_ARGS.TXT", "-"])
-    if args[0] != source.removesuffix("\n"):
+    if handoff != source.removesuffix("\n"):
         raise SystemExit("M5 QEMU handoff differs from the resident ESP arguments")
 PY
 fi

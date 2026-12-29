@@ -364,7 +364,7 @@ static void fb_handle_erase(fb_ctx_t *ctx, const char *target) {
 static void fb_handle_oem(fb_ctx_t *ctx, const char *args) {
     while (*args == ' ') args++;
     if (fb_streq(args, "help")) {
-        fb_send_prefixed(ctx, "INFO", ctx->ops.userspace ? "oem status | oem help" :
+        fb_send_prefixed(ctx, "INFO", ctx->ops.userspace ? "oem status | oem clear-bootfail | oem help" :
                          "oem status | oem read-earlylog | oem clear-bootfail | oem help");
         fb_send_okay(ctx, "");
         return;

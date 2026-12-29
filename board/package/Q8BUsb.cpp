@@ -42,6 +42,7 @@ struct Sample {
     int stage, dmaResult;
     unsigned kext, power, cmd, sts, port[6], fsr, irq, progress, sources, stormCount;
     unsigned polls, maxGap, frame, iman[3], dequeue[3];
+    uint64_t pollDeadline;
     unsigned domain, master, cfg, axi, id, global, cap, params;
     unsigned slot, bank, previousBank, sctlr, cba2r;
     unsigned mismatch, expected, actual, mask;
@@ -409,7 +410,13 @@ int observe(Sample &sample) {
         sample.sources = __atomic_load_n(&registered, __ATOMIC_RELAXED);
         sample.stormCount = __atomic_load_n(&storms, __ATOMIC_RELAXED);
         sample.progress = __atomic_load_n(&transfers, __ATOMIC_RELAXED);
-        sample.polls = __atomic_load_n(&polls, __ATOMIC_RELAXED);
+        const unsigned currentPolls = __atomic_load_n(&polls, __ATOMIC_RELAXED);
+        if (currentPolls != sample.polls) {
+            // Allow two 2-second scans plus scheduling slack. Both the
+            // independent xHCI timer and this observer must keep running.
+            clock_interval_to_deadline(5, NSEC_PER_SEC, &sample.pollDeadline);
+            sample.polls = currentPolls;
+        }
         sample.maxGap = __atomic_load_n(&slowestPollUs, __ATOMIC_RELAXED);
         sample.frame = hw.read(hw.runtime) & 0x3fff;
         for (unsigned i = 0; i < 3; ++i) {
@@ -502,6 +509,20 @@ extern "C" void q8b_usb_init() {
         publish(sample);
         __atomic_store_n(&workerDone, 1u, __ATOMIC_RELEASE);
     }
+}
+
+extern "C" unsigned q8b_usb_ready(void) {
+    Sample s;
+    if (!snapshot(s) || s.stage != 10 || s.dmaResult || s.fsr || s.stormCount ||
+        shuttingDown() || __atomic_load_n(&retire, __ATOMIC_ACQUIRE)) return 0;
+
+    // An empty bus needs all three interrupt sources but may have no HID
+    // clients, transfers or port-change interrupts. Use host state only.
+    constexpr unsigned running = Q8BUsbHardware::run | Q8BUsbHardware::interrupt;
+    constexpr unsigned hostErrors = (1u << 2) | (1u << 12); // USBSTS.HSE and HCE
+    return s.power == 3 && s.sources == 7 && (s.cmd & (running | Q8BUsbHardware::reset)) == running &&
+           !(s.sts & (Q8BUsbHardware::halted | Q8BUsbHardware::notReady | hostErrors)) &&
+           mach_absolute_time() < s.pollDeadline;
 }
 
 extern "C" unsigned q8b_usb_status(char *row, unsigned cap) {

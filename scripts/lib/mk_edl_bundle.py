@@ -289,6 +289,7 @@ def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
             or data["data_sha256"] != hashlib.sha256(staged["scratch-data.img"]).hexdigest()
             or data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"]).hexdigest()):
         raise SystemExit("M5 ESP contents do not match the graphics or Data metadata")
+    return staged
 
 
 def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode, video=False):

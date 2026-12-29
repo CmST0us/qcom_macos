@@ -163,6 +163,14 @@ static void release(void *user, void *buffer, size_t size) {
 static int oem(void *user, const char *args, fb_info_fn info, void *ctx,
                char *error, size_t capacity) {
     struct transport *usb = user;
+    if (!strcmp(args, "clear-bootfail")) {
+        if (!usb->esp_ready || clear_bootfail()) {
+            snprintf(error, capacity, "cannot clear standalone boot counter");
+            return -1;
+        }
+        info(ctx, "BOOT_FAIL.CNT cleared");
+        return 0;
+    }
     if (strcmp(args, "status")) {
         snprintf(error, capacity, "unknown oem command");
         return -1;

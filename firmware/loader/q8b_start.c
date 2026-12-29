@@ -252,21 +252,6 @@ failed:
     con_puts(st, u"[Q8BStart] USB Fastboot failed, see USB_BOOT.LOG\r\n");
 }
 
-static int read_bootfail_count(EFI_BOOT_SERVICES *BS, EFI_FILE_PROTOCOL *root) {
-    void *buf = NULL;
-    UINTN sz = 0;
-    if (!root || EFI_ERROR(read_file_all(BS, root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT", &buf, &sz)) || !buf) {
-        return 0;
-    }
-    int v = 0;
-    if (sz > 0) {
-        char c = ((const char *)buf)[0];
-        if (c >= '0' && c <= '9') v = c - '0';
-    }
-    BS->FreePool(buf);
-    return v;
-}
-
 static int check_fastboot_hotkey(EFI_SYSTEM_TABLE *st) {
     EFI_SIMPLE_TEXT_INPUT_PROTOCOL *con_in = (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *)st->ConIn;
     if (!con_in || !con_in->ReadKeyStroke) return 0;
@@ -676,11 +661,6 @@ static enum usb_request consume_boot_request(EFI_FILE_PROTOCOL *root, struct ker
     return USB_CONSUMED;
 }
 
-static void count_auto_boot(EFI_FILE_PROTOCOL *root, int previous) {
-    char next = (char)('0' + (previous < 3 ? previous + 1 : 3));
-    write_named_bytes(root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT", &next, 1);
-}
-
 /* The board RTC runs in UTC even when firmware leaves the zone unspecified.
  * Only the adjustment policy bit may be set. Active DST is ambiguous here. */
 static UINT32 rtc_utc_seconds(const EFI_TIME *time) {
@@ -826,6 +806,111 @@ static void finalize_boot_args(CHAR16 *args, UINTN length, const struct trial_in
     lb_str(lb, "BootArgs: "); lb_wstr(lb, args); lb_str(lb, "\r\n");
 }
 
+#include "../../board/package/Q8BBootHealth.h"
+#include "boot_log_reader.h"
+
+// The first byte stays readable by older Fastboot status commands.
+static const CHAR16 counter_path[] = u"\\EFI\\Q8B\\BOOT_FAIL.CNT";
+struct boot_attempt {
+    UINT8 count, tag[2], required;
+    UINT32 crc;
+    UINT64 id;
+};
+_Static_assert(sizeof(struct boot_attempt) == 16, "BOOT_FAIL.CNT layout");
+
+static EFI_STATUS read_attempt(EFI_FILE_PROTOCOL *root, struct boot_attempt *attempt) {
+    EFI_FILE_PROTOCOL *file = NULL;
+    UINTN size = 0;
+    EFI_STATUS st = open_file_limit(root, counter_path, sizeof *attempt, &file, &size);
+    if (st != EFI_SUCCESS) return st;
+    UINTN got = size;
+    st = file->Read(file, &got, attempt);
+    if (file->Close(file) != EFI_SUCCESS || st != EFI_SUCCESS || got != size ||
+        attempt->count < '0' || attempt->count > '9') return EFI_DEVICE_ERROR;
+    if (size == 1) return EFI_SUCCESS; // Legacy counters have no matching receipt.
+    UINT32 crc = attempt->crc;
+    attempt->crc = 0;
+    if (size != sizeof *attempt || !attempt->id || attempt->tag[0] != 'B' || attempt->tag[1] != '1' ||
+        crc != q8b_health_crc(attempt, sizeof *attempt)) return EFI_DEVICE_ERROR;
+    attempt->crc = crc;
+    return EFI_SUCCESS;
+}
+
+static int store_attempt(EFI_FILE_PROTOCOL *root, struct boot_attempt *attempt) {
+    EFI_FILE_PROTOCOL *file = NULL;
+    EFI_STATUS st = root->Open(root, &file, (CHAR16 *)counter_path,
+                               EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (st != EFI_SUCCESS || !file) return 0;
+    // Overwrite at offset zero. Never unlink the old counter before a write.
+    UINTN size = sizeof *attempt;
+    attempt->crc = q8b_health_crc(attempt, size);
+    int ok = file->Write(file, &size, attempt) == EFI_SUCCESS && size == sizeof *attempt &&
+             file->Flush(file) == EFI_SUCCESS;
+    if (file->Close(file) != EFI_SUCCESS || !ok) return 0;
+    struct boot_attempt check = {0};
+    return read_attempt(root, &check) == EFI_SUCCESS && boot_log_equal(&check, attempt, sizeof check);
+}
+
+static UINT8 required_health(const CHAR16 *args) {
+    UINT8 mask = Q8BHealthInit;
+    while (*args) {
+        while (*args == ' ') ++args;
+        const CHAR16 *key = args;
+        while (*args && *args != ' ' && *args != '=') ++args;
+        if (arg_equals(key, args, "q8b-boot")) return 0;
+        while (*args && *args != ' ') ++args;
+        if (arg_equals(key, args, "data-persist=2")) mask |= Q8BHealthData;
+        if (arg_equals(key, args, "log-display=1")) mask |= Q8BHealthDisplay;
+        if (arg_equals(key, args, "q8b-usb=1")) mask |= Q8BHealthUsb;
+    }
+    return mask;
+}
+
+// Acknowledgement precedes the limit check, including the third attempt.
+// A saved receipt may survive an early boot failure, so match the exact
+// pending attempt and never issue its id again after clearing the counter.
+static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FILE_PROTOCOL *root,
+                                   CHAR16 *args, UINT64 ticks, LOGBUF *lb) {
+    struct boot_attempt previous = {0};
+    EFI_STATUS st = read_attempt(root, &previous);
+    if (st != EFI_SUCCESS && st != EFI_NOT_FOUND) return "FASTBOOT_COUNTER_READ";
+    unsigned count = st == EFI_SUCCESS ? previous.count - '0' : 0;
+    UINT64 id = previous.id ? previous.id + 1 : ticks;
+    if (!id) id = 1;
+    void *block = NULL;
+    UINT64 first = 0;
+    st = bs->AllocatePool(EfiLoaderData, 4096, &block);
+    if (st == EFI_SUCCESS && block) {
+        st = read_boot_log(bs, esp, block, &first);
+        if (st == EFI_SUCCESS) {
+            const struct q8b_health_block *record = block;
+            if (q8b_health_matches(record, first, previous.id, previous.required)) {
+                count = 0;
+                lb_str(lb, "BootHealth: accepted\r\n");
+            }
+            if (record->attempt == id) id = id == UINT64_MAX ? 1 : id + 1;
+        } else {
+            log_status(lb, "BootHealth: log unavailable", st);
+        }
+        bs->FreePool(block);
+    }
+    lb_str(lb, "BOOT_FAIL.CNT: "); lb_dec(lb, count); lb_str(lb, "\r\n");
+    if (count >= 3) return "FASTBOOT_FAILSAFE";
+
+    struct boot_attempt next = { '1' + count, {'B','1'}, required_health(args), 0, id };
+    char suffix[sizeof(" q8b-boot=0x") + 16];
+    LOGBUF arg = { suffix, sizeof suffix, 0 };
+    lb_str(&arg, " q8b-boot=");
+    lb_hex(&arg, id, 16);
+    UINTN length = 0;
+    while (length < BOOT_ARGS_CAP && args[length]) ++length;
+    if (!next.required || length + arg.len >= BOOT_ARGS_CAP) return "FASTBOOT_COUNTER_ARGS";
+    if (!store_attempt(root, &next)) return "FASTBOOT_COUNTER_WRITE";
+    for (UINTN i = 0; i < arg.len; ++i) args[length++] = arg.buf[i];
+    args[length] = 0;
+    return NULL;
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
     EFI_STATUS st;
@@ -918,16 +1003,13 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     lb_str(&lb, auto_present ? "YES\r\n" : "NO\r\n");
     lb_str(&lb, "ENTER_FASTBOOT.FLAG consumed: "); lb_str(&lb, fastboot_reason ? "YES\r\n" : "NO\r\n");
 
-    int fail_cnt = 0;
+    CHAR16 boot_args[BOOT_ARGS_CAP];
+    UINTN args_length = 0;
+    if (boot_xnu && root) args_length = load_boot_args(BS, root, &trial, boot_args);
     if (!fastboot_reason && auto_boot && root) {
-        fail_cnt = read_bootfail_count(BS, root);
-        lb_str(&lb, "BOOT_FAIL.CNT: "); lb_dec(&lb, (UINT64)fail_cnt); lb_str(&lb, "\r\n");
-        if (fail_cnt >= 3) {
-            delete_named_file(root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT");
-            fastboot_reason = "FASTBOOT_FAILSAFE";
-        } else if (check_fastboot_hotkey(SystemTable)) {
-            fastboot_reason = "FASTBOOT_KEY";
-        }
+        if (check_fastboot_hotkey(SystemTable)) fastboot_reason = "FASTBOOT_KEY";
+        else fastboot_reason = begin_auto_boot(BS, li->DeviceHandle, root, boot_args,
+                                               read_physical_counter().ticks, &lb);
     }
     if (fastboot_reason) {
         enter_fastboot(SystemTable, ImageHandle, li->DeviceHandle, sfs, &root, &lb, fastboot_reason, auto_boot);
@@ -982,9 +1064,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 
     if (boot_xnu && loader && loader->Boot && li && li->DeviceHandle && root) {
         EFI_HANDLE volume = download.handle ? download.handle : li->DeviceHandle;
-        CHAR16 boot_args[BOOT_ARGS_CAP];
-        UINTN args_length = load_boot_args(BS, root, &trial, boot_args);
-
         const CHAR16 *kpath = Q8B_KERNEL_PATH;
         void *rd_buf = trial.seed;
         UINTN rd_sz = trial.seed_size;
@@ -1006,7 +1085,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
                            read_physical_counter, &lb);
         lb_str(&lb, "Calling Loader->Boot()...\r\n");
 
-        if (auto_boot) count_auto_boot(root, fail_cnt);
         write_named_log(root, preboot_log, &lb);
         root->Close(root);
         root = NULL;
@@ -1032,17 +1110,17 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
              * to BDS can drop into the EFI shell. Retry the installed kernel
              * once after a failed pre-ExitBootServices handoff. */
             if (auto_present && sfs->OpenVolume(sfs, &root) == EFI_SUCCESS && root) {
-                fail_cnt = read_bootfail_count(BS, root);
-                if (fail_cnt >= 3) {
-                    delete_named_file(root, u"\\EFI\\Q8B\\BOOT_FAIL.CNT");
+                fastboot_reason = begin_auto_boot(BS, li->DeviceHandle, root, boot_args,
+                                                  read_physical_counter().ticks, &lb);
+                if (fastboot_reason) {
                     if (rd_buf) BS->FreePool(rd_buf);
                     enter_fastboot(SystemTable, ImageHandle, li->DeviceHandle, sfs, &root, &lb,
-                                   "FASTBOOT_FAILSAFE", 1);
+                                   fastboot_reason, 1);
                     BS->FreePool(raw);
                     return EFI_SUCCESS;
                 }
-                count_auto_boot(root, fail_cnt);
                 lb_str(&lb, "BootMode: STANDALONE_AUTO\r\nRetrying installed kernel\r\n");
+                lb_str(&lb, "RetryArgs: "); lb_wstr(&lb, boot_args); lb_str(&lb, "\r\n");
                 write_named_log(root, preboot_log, &lb);
                 root->Close(root);
                 root = NULL;

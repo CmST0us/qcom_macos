@@ -61,6 +61,8 @@ else
 fi
 printf '1' > "$QEMU_DIR/ENTER_FASTBOOT.FLAG"
 MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/ENTER_FASTBOOT.FLAG" ::/EFI/Q8B/ENTER_FASTBOOT.FLAG
+printf '3' > "$QEMU_DIR/BOOT_FAIL.CNT"
+MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/BOOT_FAIL.CNT" ::/EFI/Q8B/BOOT_FAIL.CNT
 
 python3 - "$ESP_IMG" "$DISK_IMG" "$VARS_FD" <<'PY'
 import struct, uuid, zlib, sys
@@ -184,6 +186,11 @@ with log_path.open("wb") as lf:
         out_oem = run_fb("oem", "status", expect_ok=True)
         if "esp=ok" not in out_oem or "gpt_parts=2" not in out_oem:
             raise SystemExit("[qemu-fastboot] FAIL: expected esp=ok and gpt_parts=2 in oem status")
+        if "boot_fail_cnt=3" not in out_oem:
+            raise SystemExit("[qemu-fastboot] FAIL: rescue lost the pending counter")
+        run_fb("oem", "clear-bootfail", expect_ok=True)
+        if "boot_fail_cnt=0" not in run_fb("oem", "status", expect_ok=True):
+            raise SystemExit("[qemu-fastboot] FAIL: explicit clear did not reset the counter")
 
         run_fb("flash", "bootargs", tmp_args, expect_ok=True)
         run_fb("flash", "testpart", tmp_part, expect_ok=True)

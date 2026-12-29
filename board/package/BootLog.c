@@ -26,6 +26,7 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
 #include <pexpert/pexpert.h>
 #include "Q8BSignIn.h"
 #include "Q8BLoginProgress.h"
+#include "Q8BBootHealth.h"
 #include <kern/misc_protos.h>
 #include <IOKit/IOLib.h>
 
@@ -577,24 +578,8 @@ enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 1024, LogSlotFirst = LogM
       LogExportStage = 64};   // export bytes staged per write: 256 KiB
 
 
-struct boot_log_header {
-  char magic[8];                 // "SHLOG001"
-  uint32_t version, header_bytes;
-  uint64_t boot_id;              // CNTPCT when the writer started: tells one run from the next
-  uint64_t first_lba;            // absolute 4096-byte LBA of block 0 on LUN 0
-  uint32_t window_blocks, msg_first, msg_blocks, msg_bytes, slot_first, slot_blocks, slot_count, slots_written;
-  uint32_t uptime_s, rounds, write_errors, gpt_open, gpt_last, state;
-  char tag[32];
-  // version 3: the newest complete export at block export_first of the export region (export_blocks long, ending export_below blocks
-  // below block 0 of this window); export_bytes 0 = nothing exported yet
-  uint32_t export_first, export_blocks, export_bytes, export_generation;
-  uint32_t export_below;
-  // version 4: the diagnostic file export (BootDiagExport.c) at block diag_first of the export region, diag_bytes long (0 = none)
-  uint32_t diag_first, diag_bytes;
-  // version 5: the message area's form (0 linear, 1 stream ring), the times the stream restarted from a fresh copy (the kernel ring
-  // moved or was replaced), and the stream bytes appended in all (low and high word)
-  uint32_t msg_mode, msg_resyncs, msg_head_lo, msg_head_hi;
-};
+static struct q8b_health boot_health;
+static unsigned init_ready, data_mounted, allow_fresh;
 // Writer state for the board page: 0 off, 1 waiting for the window, 2 writing, 3 stopped after errors, 4 stopped (GPT changed);
 // 5 in a header written by boot_log_panic_flush.
 volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
@@ -671,6 +656,10 @@ void boot_log_startup_stage(int pid, const char *stage) {
 }
 
 void boot_log_startup_result(const char *stage, int result) {
+  if (!strcmp(stage, "kern.initproc_spawned"))
+    __atomic_store_n(&init_ready, result != 0, __ATOMIC_RELEASE);
+  if (!strcmp(stage, "Data mount returned"))
+    __atomic_store_n(&data_mounted, result == 0, __ATOMIC_RELEASE);
   char text[160];
   snprintf(text, sizeof text, "%s result=%d", stage, result);
   boot_log_startup_stage(0, text);
@@ -983,6 +972,8 @@ extern uint32_t sheng_prof_head __attribute__((weak_import));
 extern uint32_t sheng_prof_cpu[8] __attribute__((weak_import));
 extern void proc_name(int pid, char *buf, int size);
 extern unsigned q8b_display_status(char *, unsigned);
+extern unsigned q8b_display_ready(unsigned);
+extern unsigned q8b_usb_ready(void);
 extern unsigned q8b_dpu_status(char *, unsigned, char *, unsigned) __attribute__((weak_import));
 extern void q8b_dpu_motion(unsigned, int) __attribute__((weak_import));
 extern unsigned q8b_dpu_pixels(char *, unsigned, unsigned *) __attribute__((weak_import));
@@ -1023,6 +1014,36 @@ unsigned q8b_activation_exits(void) {
 
 static int ui_pid(unsigned index) {
   return __atomic_load_n(&q8b_ui_pids[index], __ATOMIC_ACQUIRE);
+}
+
+// Only the installed path gets a nonzero attempt from Q8BStart. Trials
+// still exercise the observations, but cannot acknowledge an installed boot.
+static void init_health(void) {
+  unsigned persist = 0, usb = 0, ram = 0, reset = 0;
+  boot_health.required = Q8BHealthInit;
+  if (PE_parse_boot_argn("data-persist", &persist, sizeof persist) && persist == 2)
+    boot_health.required |= Q8BHealthData;
+  if (log_display_on) boot_health.required |= Q8BHealthDisplay;
+  if (PE_parse_boot_argn("q8b-usb", &usb, sizeof usb) && usb == 1)
+    boot_health.required |= Q8BHealthUsb;
+  PE_parse_boot_argn("data-init-empty", &allow_fresh, sizeof allow_fresh);
+  if (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) &&
+      !PE_parse_boot_argn("autoreset", &reset, sizeof reset))
+    PE_parse_boot_argn("q8b-boot", &boot_health.attempt, sizeof boot_health.attempt);
+}
+
+static unsigned health_observations(unsigned window, unsigned page, unsigned state) {
+  unsigned observed = 0;
+  if (__atomic_load_n(&init_ready, __ATOMIC_ACQUIRE)) observed |= Q8BHealthInit;
+  if (__atomic_load_n(&data_mounted, __ATOMIC_ACQUIRE) && !native_ram_block_failures &&
+      &native_data_persist_header && &native_data_persist_gpt && &native_data_persist_gpt_after &&
+      &native_data_persist_first_lba && &native_data_persist_pages && &native_data_persist_errors &&
+      q8b_store_ready(state, native_data_persist_header, allow_fresh == 1, native_data_persist_gpt,
+                      native_data_persist_gpt_after, native_data_persist_first_lba,
+                      native_data_persist_pages, native_data_persist_errors)) observed |= Q8BHealthData;
+  if (window > 1 && page > 1 && q8b_display_ready(window)) observed |= Q8BHealthDisplay;
+  if ((boot_health.required & Q8BHealthUsb) && q8b_usb_ready()) observed |= Q8BHealthUsb;
+  return observed;
 }
 
 // First login may start a second loginwindow before the old one exits.
@@ -3611,6 +3632,7 @@ static void writer(void *arg, wait_result_t result) {
   uint64_t round_last = 0, round_max = 0, step_worst = 0;
   const char *step_worst_where = "";
   uint32_t rounds_slow = 0;
+  init_health();
   boot_log_live = &h;
   boot_log_state = 2;
   round_watch_start();
@@ -3737,15 +3759,27 @@ static void writer(void *arg, wait_result_t result) {
     uint32_t next_gpt = h.gpt_last;
     if (&native_ufs_store_gpt_check && !((h.rounds + 1) % 30)) next_gpt = native_ufs_store_gpt_check();
     if (boot_log_panicked) return;
+    const unsigned window = ui_pid(0);
+    unsigned page = ui_pid(2);
+    if (!page) page = ui_pid(7);
+    if (!page) page = ui_pid(1);
+    const unsigned data_state = &native_data_persist_state ? native_data_persist_state : 0;
+    const unsigned observed = health_observations(window, page, data_state);
     if (writer_lock) IOLockLock(writer_lock);
     h.uptime_s = now; h.rounds = ++boot_log_rounds; h.state = boot_log_state; h.gpt_last = next_gpt;
     if (boot_log_panicked) {if (writer_lock) IOLockUnlock(writer_lock); return;}
     memset(boot_log_buffer, 0, LogBlock);
-    memcpy(boot_log_buffer, &h, sizeof h);
+    // Only publish observations from previously synced rounds. Revoke
+    // them immediately if the persistent store has failed since then.
+    if ((boot_health.required & Q8BHealthData) && !(observed & Q8BHealthData))
+      boot_health.ready_round = 0;
+    q8b_health_encode(boot_log_buffer, &h, &boot_health);
     LOG_AT("ufs header write");
     ok &= native_ufs_log_write(0, 1, boot_log_buffer);
     LOG_AT("ufs sync");
     ok &= native_ufs_log_sync();
+    if (ok && !h.write_errors && !next_gpt)
+      q8b_health_sample(&boot_health, h.rounds, observed, data_state, window, page);
     if (writer_lock) IOLockUnlock(writer_lock);
     if (ok) hci_committed = hci_next;
     else if (slot_written) ++h.write_errors;
@@ -3813,7 +3847,7 @@ void boot_log_flush_now(void) {
     live->msg_head_hi = (uint32_t)(head >> 32);
     live->msg_bytes = (uint32_t)(head < cap ? head : cap);
     memset(flush_hdr_block, 0, LogBlock);
-    memcpy(flush_hdr_block, live, sizeof *live);
+    q8b_health_encode(flush_hdr_block, live, &boot_health);
     ok &= native_ufs_log_write(0, 1, flush_hdr_block);
     ok &= native_ufs_log_sync();
     (void)ok;

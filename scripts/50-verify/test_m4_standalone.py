@@ -1345,9 +1345,11 @@ class StandaloneM4(unittest.TestCase):
         self.assertFalse({"autoreset", "q8b-shot", "build-tag", "data-reset"} & {s.split("=")[0] for s in args.split()})
         for extra in ("autoreset=120", "q8b-shot=90", "data-reset=1", "passcode-reset=1", "vc-text=1",
                       "q8b-lan=0", "q8b-lan=1",
-                      "q8b-ram=1", "exc-name=mobileactivationd", "q8b-rtc=1", "q8b-login-trace=1", "x" * 991):
+                      "q8b-ram=1", "exc-name=mobileactivationd", "q8b-rtc=1", "q8b-boot=1", "q8b-login-trace=1", "x" * 991):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 m4_standalone.validate_boot_args(args + " " + extra)
+        with self.assertRaises(SystemExit):
+            m4_standalone.validate_boot_args(args.replace("log=1", "log=0"))
         with self.assertRaises(SystemExit):
             m4_standalone.validate_boot_args(args.replace("q8b-hid=1", "q8b-hid=2"))
         with self.assertRaises(SystemExit):

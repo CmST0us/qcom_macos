@@ -17,6 +17,7 @@
 #define ENTRY EFIVARS "/Boot000A-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 #define NEXT EFIVARS "/BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 #define STANDALONE ESP_MOUNT "/EFI/Q8B/AUTO_BOOT.FLAG"
+#define COUNTER ESP_MOUNT "/EFI/Q8B/BOOT_FAIL.CNT"
 #define REQUEST ESP_MOUNT "/EFI/Q8B/FBBOOT.LZ4"
 #define TMP ESP_MOUNT "/EFI/Q8B/FBBOOT.TMP"
 
@@ -71,6 +72,8 @@ int main(int argc, char **argv) {
     assert(prepare(kernel, size) < 0);
     write_bytes(ENTRY, entry, sizeof(entry));
     assert(!strcmp(boot_route(), "boot=BootNext-000A"));
+    write_bytes(COUNTER, "3", 1);
+    assert(clear_bootfail() < 0 && !access(COUNTER, F_OK));
     write_bytes(NEXT, "busy", 4);
     assert(prepare(kernel, size) < 0 && access(REQUEST, F_OK));
     size_t length;
@@ -88,6 +91,8 @@ int main(int argc, char **argv) {
 
     write_bytes(STANDALONE, "1", 1);
     assert(!strcmp(boot_route(), "boot=standalone"));
+    assert(!clear_bootfail() && access(COUNTER, F_OK));
+    assert(!clear_bootfail() && !access(STANDALONE, F_OK));
     assert(!prepare(kernel, size) && access(NEXT, F_OK));
     struct fb_payload *p = read_bytes(REQUEST, &length);
     assert(fb_payload_valid(p, length) && !fb_payload_valid(p, length - 1));

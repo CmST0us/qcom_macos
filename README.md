@@ -120,6 +120,36 @@ Q8BStart 读取请求，删除并复查文件消失后验证解压长度、CRC32
 
 UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu-fastboot` 时，若已暂存 `kernel.macho`、配套文件及 `DarwinBoot.efi`，会在原有的分区和文件测试后，通过 TCP 发送内核并检查交权记录。详见[真机和 QEMU 验收记录](./docs/milestones.md)。
 
+## 启动与发布
+
+[主力机路线图](./docs/roadmap.html) 的 OS-1 使用含 USB 主机、USB 救援、DPU 模式 3 和 VPU 的独立包。下列命令在仓库根执行，用 [M5 构建输入](./docs/m5.md) 和 [视频固件](./docs/m7.md) 生成候选版本。首次发布前把上一版完整目录独立备份，使用 `OS1_RELEASE=备份相对目录` 核验回退基线。
+
+```sh
+make -j1 Q8B_BACKEND=docker Q8B_CONFIG=q8b_macos27_edl_m5_defconfig \
+  M4_USB=1 Q8B_USB_FASTBOOT=1 M5_DPU=3 M7_VIDEO=1 Q8B_COPY_USERDATA=1 \
+  release qemu-smoke qemu-usb-boot qemu-fastboot
+make Q8B_BACKEND=host os1-rehearsal
+make Q8B_BACKEND=docker os2-qemu
+```
+
+两项演练均先执行 `os1-verify`，默认读取 `./out/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu/`。可单跑 `make Q8B_BACKEND=host os1-verify` 核对 10 项摘要、实际 ESP 内容、救援组件、SHNGROOT 头、双份 GPT、EDL 写入范围及脚本。旧版包会标记为回退基线。记录本次构建的 ESP、内核与根镜像三个摘要。
+
+| 入口 | 实际操作 | 验收依据 |
+| --- | --- | --- |
+| [os1-rehearsal](./scripts/50-verify/os1-rehearsal.py) | 新建等容量稀疏文件，执行 6 条 program、15 条 patch，备份 ESP，翻转默认加载器首字节的一位并恢复 | 主备 GPT、两处日志头、ESP 和 SHNGROOT 回读通过。准备至少 18 GiB 临时空间。 |
+| [os2-qemu](./scripts/50-verify/os2-qemu.py) | 同一份虚拟盘运行 16 个独立 QEMU 进程，使用包内真实 EFI 和模拟 XNU 回执 | 三次无回执后第 4 次进救援，恢复 ESP 后消费 10 份匹配回执，最后一次拒绝残留回执。 |
+| [os3-rehearsal](./scripts/50-verify/os1-rehearsal.py) | 用两个完整发布包在稀疏盘安装 A，中断一次 ESP 写入、恢复 A，再完成 A → B → A | 每次完整切换回读 GPT、ESP、SHNGROOT，逐步复核含合成标记的整个 Data 窗口。 |
+
+用 `make Q8B_BACKEND=host os3-rehearsal OS1_BASELINE=backups/os1/d2beeab` 复现两版切换。将 `OS1_BASELINE` 指向本机已留存的旧包 A，`OS1_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的分区、根镜像、卷标识、种子和持久窗口必须一致。实际文件权限、用户设置和登录需要在专用盘逐版验收。
+
+### 常驻系统的启动确认与救援
+
+1. [Q8BStart](./firmware/loader/q8b_start.c) 从同盘 `userdata` 尾部的 SHLOG001 日志窗口只读前 4096 字节。上次回执与 `BOOT_FAIL.CNT` 的代号和健康条件匹配时，先把有效失败次数清零，再检查阈值。新尝试写入计数、代号和 CRC，刷新并回读后才加载 DarwinBoot。预引导日志显示的 0 和盘上新尝试的 1 属于相邻两步。
+2. [XNU 日志线程](./board/package/BootLog.c) 在既有 v5 头块偏移 256 写入 [QBH1 回执](./board/package/Q8BBootHealth.h)。桌面配置要求 PID 1 就绪、正确的持久 Data 已挂载、窗口服务与初装或登录进程稳定、已确认出帧。启用 USB 时还要求控制器正常。连续 3 个已同步采样满足条件后，在下一次头写入公布结果。实体键鼠操作和密码登录另外验收。
+3. 连续三次没有有效回执，第 4 次开机进入 Fastboot。读写计数文件失败也进入救援。保留 `USB_BOOT.LOG` 和 `XNU_PREBOOT.LOG`。核对 `fastboot -s Q8B-MACOS-01 oem status`，在独立盘上修复故障并核验版本后执行 `fastboot -s Q8B-MACOS-01 oem clear-bootfail`，再执行 `fastboot -s Q8B-MACOS-01 reboot`。临时内核、空闲超时和单独重启均保留失败计数。
+
+整盘安装会重分 LUN 0，使用已核对容量、逻辑块长、盘身份和可恢复备份的专用测试目标。先在断开调试线的条件下冷启至初始设置并记录显示输出，再验证连续登录、故障救援及恢复耗时。若默认 EFI 本身无法启动，从独立救援环境恢复已校验的同版 ESP。完整 EDL 安装涉及 GPT 和根镜像，板载 USB Fastboot 只提供文件级更新。当前双系统开发板用一次性 RAM 路径回归。
+
 ## 目录与分层
 
 | 路径 | 职责 | Git 跟踪 |

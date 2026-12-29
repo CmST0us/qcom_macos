@@ -16,6 +16,7 @@ int mount_esp(void);
 int prepare_boot(void *user, const uint8_t *data, size_t size, fb_info_fn info,
                  void *info_ctx, char *error, size_t capacity);
 const char *boot_route(void);
+int clear_bootfail(void);
 int flash_esp(void *user, const char *name, const uint8_t *data, size_t size,
               char *error, size_t capacity);
 int usb_serve(int esp_ready);

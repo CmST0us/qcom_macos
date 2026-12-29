@@ -167,7 +167,7 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
         raise SystemExit("Unsupported resident graphics mode")
     graphics = graphics_args(gpu_mode, dpu_mode)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
-                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-login-trace", "lab"} | RADIO_SELECTORS
+                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-boot", "q8b-login-trace", "lab"} | RADIO_SELECTORS
     if dpu_mode:
         forbidden.add("offline-legacy-transfer")
     else:
@@ -191,7 +191,7 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     required = (
         "vc-text=0 window-auto=0 native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 "
         "smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks=1 aks-sls=3 data-init-empty=1 "
-        "aks-data-identity=2 data-persist=2 log-reserve=1024 apfs-boot-shim=1 "
+        "aks-data-identity=2 data-persist=2 log=1 log-reserve=1024 apfs-boot-shim=1 "
     ) + graphics
     missing = set(required.split()).difference(words)
     if missing:

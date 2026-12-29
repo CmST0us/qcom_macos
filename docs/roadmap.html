@@ -432,22 +432,34 @@ const firstRound = ["OS-1", "ID-1", "NET-1", "APP-1"];
 const baseline = "d2beeab";
 const evidence = {
   boot: {
-    title: "独立包已生成，实装待验", kind: "部分验证",
-    fact: "第 205–208 轮的真机清单均为 RAM 试验。常驻包回读内核为 12cc07a7ebca…，与这四轮一致。QEMU 自动启动、USB 临启及坏 CRC 回退、TCP Fastboot 和刷写预演已过。",
-    gap: "独立包会重分 LUN 0。现有双系统板保留 Ubuntu 和原 Data。用专用可恢复目标验证安装、救援和上电自启。",
-    refs: ["里程碑 832–836|./milestones.md", "安装边界 445–447|./m4.md","构建输入 136–141|../README.md"]
+    title: "整盘演练已过，等待专用 UFS", kind: "部分验证",
+    fact: "候选包内核 1772c978f60a… 与第 209 轮真机 RAM 启动相同。10 项摘要、主备 GPT 和 EDL 范围核验通过。等容量虚拟盘检测到默认 EFI 的单比特损坏，从独立 ESP 备份恢复并完成回读。",
+    gap: "当前唯一 UFS 承载 Ubuntu 和已有 Data。专盘到位后先核对盘身份与备份，再验证断开调试线后的上电自启、独立救援和恢复耗时。",
+    command: "make Q8B_BACKEND=host os1-rehearsal",
+    result: "虚拟盘恢复及回读用时 11.6 秒。原发布包 d2beeab 已另存并通过核验。",
+    refs: ["启动与发布实测|./milestones.md", "发布与救援操作|../README.md","发布包核验|../scripts/50-verify/os1-release.py","安装演练|../scripts/50-verify/os1-rehearsal.py"]
   },
   counter: {
-    title: "常驻启动计数需实测", kind: "代码风险",
-    fact: "Q8BStart 在向 DarwinBoot 交权前写 BOOT_FAIL.CNT；启动时读到 3 或更高会进入 Fastboot 救援。",
-    gap: "应核对健康启动后的清零回执。在专用盘看第 4 次正常启动是否误入救援，另做连续失败对照。当前属于代码推断。",
-    refs: ["加载器 680、925、1009|../firmware/loader/q8b_start.c", "启动模型|../specs/tla/BootPipelineLifecycle.tla"]
+    title: "启动回执与失败救援已通过模拟", kind: "部分验证",
+    fact: "第 209–211 轮真机均在第 20 个采样确认 PID 1、窗口出帧与 USB 就绪。第 210 轮 EFI 读回上轮日志，整块与回执 CRC 均匹配。临启代号为 0，只有同盘且代号匹配的常驻回执能抵消失败计数。",
+    gap: "还需在专盘上确认持久 Data 就绪、10 次冷启均可登录、实体键鼠可操作，并实测故障后的救援与恢复。",
+    command: "make Q8B_BACKEND=docker os2-qemu",
+    result: "16 次独立 QEMU 启动。连续 3 次无回执，第 4 次进入 USB 救援。恢复后消费 10 份模拟回执，再次使用旧回执时计数增至 2。",
+    refs: ["引导计数|../firmware/loader/q8b_start.c", "内核回执|../board/package/Q8BBootHealth.h","连续启动|../scripts/50-verify/os2-qemu.py","启动模型|../specs/tla/BootPipelineLifecycle.tla"]
+  },
+  rollback: {
+    title: "升级中断与版本回退已在虚拟盘复现", kind: "部分验证",
+    fact: "两版的 GPT、根镜像和 Data 身份一致。在首个不同的 4 KiB 块中断写入后恢复 A，再切换到 B 并回退到 A。四次回读含合成标记的 Data 窗口，摘要完全一致。",
+    gap: "专盘上还需逐版登录同一账户，核对实际文件、权限及设置，并记录中断后的恢复耗时。",
+    command: "make Q8B_BACKEND=host os3-rehearsal OS1_BASELINE=backups/os1/d2beeab",
+    result: "A 为 d2beeab，B 为 QBH1 候选。覆盖同一根镜像上的 ESP 切换。",
+    refs: ["回退记录|./milestones.md","演练脚本|../scripts/50-verify/os1-rehearsal.py"]
   },
   data: {
     title: "可恢复一次，仍需连续写回", kind: "部分验证",
     fact: "第 75–76 轮在预置管理员 RAM 卷保存并还原约 1.50 GB 快照，手动登录和 Finder 状态恢复通过。恢复轮只读快照，后续修改留在 RAM。限时 USB 或 GPU 组合与快照互斥。",
     gap: "常驻 Data 走另一条 SHNGDATA 路径。必须在第二次启动改写，再由第三次启动读回。现有持久区固定为 10 GiB 加 81 个元数据块，种子身份也参与匹配。",
-    refs: ["快照语义 214–216|../specs/tla/README.md","持久布局 61|./m3b.md","组合限制 190–192|../scripts/lib/m3b_bundle.py","登录实测 505–520|./milestones.md"],
+    refs: ["快照语义 220–222|../specs/tla/README.md","持久布局 61|./m3b.md","组合限制 190–192|../scripts/lib/m3b_bundle.py","登录实测 505–520|./milestones.md"],
     command: "make m4-snapshot-verify M4_FIRST=m3b-5aaca4db M4_SECOND=m3b-9eaf741c M4_OBSERVED_FIRST=m3b-5aaca4db M4_OBSERVED_SECOND=m3b-9eaf741c",
     result: "PASS · 对照原轮观察记录，确认快照跨启动复用。"
   },
@@ -489,7 +501,7 @@ const evidence = {
     title: "系统应用和第三方应用需分测", kind: "代码限制",
     fact: "Finder、计算器、WindowServer 与 Metal 自测有记录。当前 Adreno 客户端按受支持的调用方身份分配角色，普通第三方客户端直接打开设备会被拒绝。",
     gap: "逐个检查浏览器、沟通软件和编辑器的真实渲染与兼容路径。现有构建工作流使用外部 Mac 的 SDK 和签名工具，本机开发能力还需单测。",
-    refs: ["客户端 200–224、1218|../board/package/Q8BAdrenoClient.cpp","Metal 交互 573|./milestones.md","宿主边界 136–141|../README.md"]
+    refs: ["客户端 200–224、1218|../board/package/Q8BAdrenoClient.cpp","Metal 交互 573|./milestones.md","宿主边界 168–171|../README.md"]
   },
   video: {
     title: "硬件视频回环已通过", kind: "真机通过",
@@ -522,16 +534,16 @@ function task(id, name, requires, source, action, checks) {
 }
 
 task("OS-1", "专盘试装与救援", "", "boot counter",
-  "锁定 d2beeab、镜像输入和校验清单。先在副本验证救援路径，再在获准使用的专用 UFS 上安装。保留现有双系统板和原始备份。", [
+  "核对候选包 ESP c98af0418ed1… 和回退基线 d2beeab。在获准使用的专用 UFS 上完成首次安装和救援，记录盘身份与恢复耗时。", [
   "专用盘身份与可恢复备份均有记录，10 项包校验通过。",
   "从物理关机上电进入初始设置，记录镜像、内核、盘身份和显示输出。",
   "演练一次启动失败，从独立救援介质恢复可启动版本，记录恢复耗时。"]);
 task("OS-2", "无人值守冷启动", "OS-1 FS-1 ID-1 PM-1", "counter boot",
-  "把启动尝试与系统健康回执配对，检查成功后计数清零和失败回退。健康状态同时要求正确 Data、登录窗口和本地输入可用。", [
+  "在独立盘逐轮对照预引导日志、启动计数和 QBH1 回执。确认首次初始化后均复用同一 Data，逐次验证登录窗口和实体键鼠。", [
   "移除宿主线、串口注入和限时重启，10 次冷启动均到登录页，尤其核对第 4 次。",
   "每次均可用同一账户进入桌面，记录启动耗时和成功回执。",
   "在专用测试盘模拟连续失败，按设计进入救援并恢复；正常启动不触发误回退。"]);
-task("OS-3", "升级与版本回退", "OS-2 FS-3 ID-2", "boot data",
+task("OS-3", "升级与版本回退", "OS-2 FS-3 ID-2", "rollback boot data",
   "保留已知良好内核、启动参数、信任清单、根镜像与种子绑定。用候选构建验证升级、回切及中断恢复。", [
   "版本 A 升至 B，再回到 A，三次均可登录；文件、权限、用户设置一致。",
   "在副本上中断一次升级，旧版本可启动且工作文件无损。",
@@ -712,7 +724,9 @@ const format = "q8b-daily-1";
 const builtIn = JSON.parse(el("seed").textContent);
 const storeKey = format + "-" + baseline + "-" + (builtIn?.edition || "default");
 const blank = t => ({
-  status:"todo", owner:"", due:"", note:"", round:firstRound.includes(t.id),
+  status:({"OS-1":"hold","OS-2":"doing","OS-3":"doing"})[t.id] || "todo",
+  owner:"", due:"", note:t.id==="OS-1" ? "等待可整盘安装并已核验备份的专用 UFS。" : "",
+  round:firstRound.includes(t.id),
   checks:t.checks.map(() => false)
 });
 function initial() {
