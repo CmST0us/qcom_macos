@@ -155,25 +155,43 @@ def check_receipt(window, attempt):
     return h, ready, state, required, observed
 
 
-def check_messages(data, attempt):
-    if any(token in data for token in (b"[panic]", b"panic(cpu ", b"Boot task failed:",
-                                        b"offline scratch Data mount failed", b"persistent store refused:")):
-        raise Invalid("内核报告 panic、持久化或启动任务失败")
+def check_attempt(data, attempt):
     for token in re.findall(rb"(?<![\w-])q8b-boot=(0x[0-9a-fA-F]{16})", data):
         if int(token, 16) != attempt:
             raise Invalid("内核日志出现其他启动代号")
 
 
-def check_early(raw, attempt):
+def check_messages(data, attempt):
+    check_attempt(data, attempt)
+    if any(token in data for token in (b"[panic]", b"panic(cpu ", b"Boot task failed:",
+                                        b"offline scratch Data mount failed", b"persistent store refused:")):
+        raise Invalid("内核报告 panic、持久化或启动任务失败")
+
+
+def check_early(raw, attempt, *, empty_log_header=False):
     lines = raw[:BLOCK].split(b"\0", 1)[0].splitlines()
     fields = dict(line.split(b"=", 1) for line in lines[1:])
+    if (lines[:1] != [b"Q8BLOG01"] or len(fields) != len(lines) - 1 or fields.get(b"errs") != b"0"
+            or not all(fields.get(key, b"").isdigit() for key in (b"total_bytes", b"sec_pos", b"cur_lba"))):
+        raise Invalid("Q8BLOG01 早期日志头或写入状态异常")
     total = int(fields[b"total_bytes"])
     pos = int(fields[b"sec_pos"])
-    if (lines[:1] != [b"Q8BLOG01"] or len(fields) != len(lines) - 1 or fields[b"errs"] != b"0"
-            or fields.get(b"stage") == b"panic dump" or not 0 < total <= 239 * BLOCK
-            or not 0 <= pos < BLOCK or total != (int(fields[b"cur_lba"]) - 17) * BLOCK + pos):
-        raise Invalid("Q8BLOG01 早期日志长度或写入状态异常")
-    check_messages(raw[BLOCK:BLOCK + total], attempt)
+    if not 0 < total <= 239 * BLOCK or pos >= BLOCK or total != (int(fields[b"cur_lba"]) - 17) * BLOCK + pos:
+        raise Invalid("Q8BLOG01 早期日志长度或位置异常")
+
+    # A newline can flush the current sector before the next header update.
+    # Only extend a failed boot with a cleared SHLOG001 header. At a sector
+    # boundary the following block may belong entirely to a previous boot.
+    end = BLOCK + total
+    limit = end + (-end % BLOCK) if empty_log_header else end
+    evidence = raw[BLOCK:limit].split(b"\0", 1)[0]
+    panic = re.search(rb"(?m)^panic\(cpu [0-9]+\b[^)\r\n]*\):[ \t]*(kmem_range_init:)?", evidence)
+    if panic or fields.get(b"stage") == b"panic dump":
+        check_attempt(evidence, attempt)
+        if panic and panic[1]:
+            raise Invalid("Q8BLOG01 早期内核 panic (kmem_range_init)")
+        raise Invalid("Q8BLOG01 早期内核 panic")
+    check_messages(raw[BLOCK:end], attempt)
 
 
 def data_sample(slot, state, present):
@@ -230,16 +248,16 @@ def capture(directory):
     before = snapshot(directory)
     files = read_esp(directory / "esp.img")
     attempt, accepted, words = preboot(files)
+    window = (directory / "logwin.bin").read_bytes()
+    if "early.bin" in before:
+        check_early((directory / "early.bin").read_bytes(), attempt, empty_log_header=not any(window[:BLOCK]))
     store = (directory / "store.bin").read_bytes()
     generation, bitmap = check_store(store, files["scratch-data.img"])
     present = bin(bitmap).count("1")  # Also works with the macOS system Python 3.9.
-    window = (directory / "logwin.bin").read_bytes()
     h, ready, state, required, observed = check_receipt(window, attempt)
     if state == 3 and (generation != 1 or accepted):
         raise Invalid("Fresh 代次或上轮回执异常")
     check_messages(READER["messages"](window, h), attempt)
-    if "early.bin" in before:
-        check_early((directory / "early.bin").read_bytes(), attempt)
     details = check_slots(window, h, state, present, "log-sys=1" in words)
     if snapshot(directory) != before:
         raise Invalid("核验期间采集文件发生变化")

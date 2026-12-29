@@ -111,6 +111,28 @@ def source_order_checker(model: str, root: Path, errors: list[str]):
 def check_boot_pipeline_conformance() -> list[str]:
     errors = []
     ordered = source_order_checker("BootPipelineLifecycle", REPO_ROOT, errors)
+    # Check the shared budget at generation and again on the staged ESP inputs.
+    limits = ('"vm_compression_limit=294912"', '"vm_max_num_swap_files=1"', '"kern.compressor_pool_multiplier=3"')
+    ordered("specs/tla/BootPipelineLifecycle.tla", "FixedWindowArgs ==", '"vm_compressor=2"', *limits)
+    ordered("scripts/lib/m4_graphics.py", "LARGE_TRIAL_ARGS =", *limits,
+            'FIXED_WINDOW_ARGS = ("vm_compressor=2", *LARGE_TRIAL_ARGS)')
+    budget_import = "from m4_graphics import FIXED_WINDOW_ARGS"
+    ordered("scripts/lib/m3b_bundle.py", budget_import, 'large = meta.get("memory_mib") == 12256',
+            'if session in ("setup", "signin"):', '" ".join(FIXED_WINDOW_ARGS) if large else "vm_compressor=2"')
+    ordered("scripts/lib/m4_standalone.py", budget_import, '"m5-init": 4', "M5_MEMORY_MIB = 12256", "def graphics_args(",
+            '" ".join(FIXED_WINDOW_ARGS) + " " if gpu_mode == 4 else ""', "return memory +",
+            "def validate_boot_args(", "graphics = graphics_args(gpu_mode, dpu_mode)",
+            "if len(keys) != len(words)", "raise SystemExit(", "window-auto=0", ") + graphics",
+            "missing = set(required.split()).difference(words)", "if missing:", "raise SystemExit(")
+    ordered("scripts/lib/stage_payload.py", 'native = args.profile == "m5-init"',
+            "args.memory_mib = m4_standalone.M5_MEMORY_MIB", "m4_standalone.graphics_args(gpu_mode,",
+            "m4_standalone.validate_boot_args(args.boot_args,", 'out_dir / "BOOT_ARGS.TXT"')
+    ordered("scripts/lib/mk_esp_image.py", "def m5_metadata(", 'args = payload["BOOT_ARGS.TXT"]',
+            "m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4,",
+            "memory_map_keys(adt, m4_standalone.M5_MEMORY_MIB, native=True)",
+            "def m5_stage_metadata(", "m5_metadata(staged,", "m5_stage_metadata(staged, manifest, usb_host=",
+            'tmp_img = work / "esp.img"')
+
     start = "firmware/loader/q8b_start.c"
     ordered(start, 'Q8BBootHealth.h"', "BOOT_FAIL.CNT", "read_attempt(", "!attempt->id", "q8b_health_crc(",
             "store_attempt(", "file->Write(", "file->Flush(", "read_attempt(root, &check)", "boot_log_equal(",
@@ -148,7 +170,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             'fb_storage_erase_target(stor, "bootfail",', "fb_storage_boot_darwin(",
             forbidden=r"delete_esp_file\s*\([^;]*BOOT_FAIL\.CNT")
     if not errors:
-        print("[tla-check] PASS BootPipelineLifecycle source order (health, counter, USB fallback and recovery)")
+        print("[tla-check] PASS BootPipelineLifecycle source order (window budget, health, counter, USB fallback and recovery)")
     return errors
 
 

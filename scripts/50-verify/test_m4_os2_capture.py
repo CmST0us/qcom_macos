@@ -71,9 +71,14 @@ def log(attempt=41, state=3, boot_id=100, detail="", message=b"startup", require
     return raw
 
 
-def early(message):
-    header = f"Q8BLOG01\ncur_lba=17\nsec_pos={len(message)}\ntotal_bytes={len(message)}\nerrs=0\n"
-    return header.encode().ljust(PAGE, b"\0") + message
+def early(message, tail=b""):
+    blocks, pos = divmod(len(message), PAGE)
+    header = f"Q8BLOG01\ncur_lba={17 + blocks}\nsec_pos={pos}\ntotal_bytes={len(message)}\nerrs=0\n"
+    return header.encode().ljust(PAGE, b"\0") + message + tail
+
+
+EARLY_PREFIX = b"A" * 364 + b"\n"
+EARLY_PANIC = f"panic(cpu 0 caller 0x1234): kmem_range_init: {PRIVATE} @vm_kern.c:3241\n".encode()
 
 
 DETAIL = ("[q8b-gop] stage=10 ws=14 copy=0 direct=7 fail=0\n"
@@ -206,6 +211,54 @@ class CaptureTests(unittest.TestCase):
         del data["early.bin"]
         data["logwin.bin"][(1025 + 3 * 16) * PAGE + 6] = ord("8")
         self.cli("--capture", "first", passed=False)
+
+    def test_early_panic_precedes_empty_store_and_ignores_old_log_body(self):
+        data = self.inputs["first"]
+        data["store.bin"][:PAGE] = bytes(PAGE)
+        data["logwin.bin"][:PAGE] = bytes(PAGE)
+        data["logwin.bin"][PAGE:PAGE + len(EARLY_PANIC)] = EARLY_PANIC
+        tail = b"B" * 53 + b"\n" + EARLY_PANIC
+        data["early.bin"] = early(EARLY_PREFIX, tail)
+        result = self.cli("--capture", "first", "--expect", "fresh", passed=False)
+        self.assertEqual(result["error"], "Q8BLOG01 早期内核 panic (kmem_range_init)")
+
+        other = f"panic(cpu 1 caller 0x5678): {PRIVATE}\nkmem_range_init:\n".encode()
+        data["early.bin"] = early(b"C" * PAGE + EARLY_PREFIX, other)
+        self.assertEqual(self.cli("--capture", "first", passed=False)["error"], "Q8BLOG01 早期内核 panic")
+        data["early.bin"] = early(EARLY_PREFIX + EARLY_PANIC)
+        self.assertEqual(self.cli("--capture", "first", passed=False)["error"],
+                         "Q8BLOG01 早期内核 panic (kmem_range_init)")
+
+    def test_early_tail_requires_valid_header_and_contiguous_current_sector(self):
+        data = self.inputs["first"]
+        data["store.bin"][:PAGE] = bytes(PAGE)
+        data["logwin.bin"][:PAGE] = bytes(PAGE)
+        valid = early(EARLY_PREFIX, EARLY_PANIC)
+        cases = {
+            "magic": valid.replace(b"Q8BLOG01", b"Q8BLOG00"),
+            "nondecimal": valid.replace(b"total_bytes=365\nerrs=0\n\0", b"total_bytes=3_65\nerrs=0\n"),
+            "duplicate": valid.replace(b"errs=0\n" + bytes(7), b"errs=1\nerrs=0\n"),
+            "position": valid.replace(b"sec_pos=365", b"sec_pos=364"),
+            "lba": valid.replace(b"cur_lba=17", b"cur_lba=18"),
+            "errors": valid.replace(b"errs=0", b"errs=1"),
+            "other boot": early(b"q8b-boot=0x000000000000002a\n", EARLY_PANIC),
+            "other boot in tail": early(EARLY_PREFIX, b"q8b-boot=0x000000000000002a\n" + EARLY_PANIC),
+            "after zero": early(EARLY_PREFIX, b"\0\n" + EARLY_PANIC),
+            "next sector": early(EARLY_PREFIX, b"X" * (PAGE - 366) + b"\n" + EARLY_PANIC),
+            "aligned": early(b"X" * (PAGE - 1) + b"\n", EARLY_PANIC),
+            "mid-line": early(EARLY_PREFIX, b"quoted " + EARLY_PANIC),
+        }
+        for name, raw in cases.items():
+            with self.subTest(name=name):
+                data["early.bin"] = raw
+                self.assertNotIn("panic", self.cli("--capture", "first", passed=False)["error"])
+
+    def test_committed_receipt_ignores_unconfirmed_early_tail(self):
+        data = self.inputs["first"]
+        data["early.bin"] = early(EARLY_PREFIX, EARLY_PANIC)
+        self.cli("--capture", "first", "--expect", "fresh")
+        data["store.bin"][:PAGE] = bytes(PAGE)
+        self.assertIn("SHNGDATA", self.cli("--capture", "first", passed=False)["error"])
 
     def test_seed_crc_generation_and_nonempty_bitmap(self):
         bad_crc = store()

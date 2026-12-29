@@ -9,6 +9,8 @@ import zlib
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
+from m4_graphics import FIXED_WINDOW_ARGS
+
 BOOTLOG_JOB = "org.unixnu.q8b.bootlog"
 BOOTLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-bootlog"
 BOOTLOG_FILES = {
@@ -148,7 +150,8 @@ def scanout_args(dpu_mode, *, bluetooth=False):
 def graphics_args(gpu_mode, dpu_mode):
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
     metal = "q8b-gpu=4 q8b-metal=2" if gpu_mode == 4 else "q8b-metal=1"
-    return (
+    memory = " ".join(FIXED_WINDOW_ARGS) + " " if gpu_mode == 4 else ""
+    return memory + (
         "offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 "
         "offline-legacy-gop=1 offline-legacy-cpu-present=1 offline-legacy-pm=1 "
         f"offline-legacy-validate=1 {scanout_args(dpu_mode)} fb-gpu=0 fb-half=2 backlight-control=0 "

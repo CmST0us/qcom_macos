@@ -1060,7 +1060,9 @@ class StandaloneM4(unittest.TestCase):
                 self.assertLessEqual(len(args), 990)
                 self.assertEqual(args.split().count("q8b-usb=1"), int(usb_host))
                 for required in ("q8b-gpu=4", "q8b-metal=2", "gpu-addon=1", "data-init-empty=1",
-                                 "data-persist=2", "data-fua=1", "native-ufs-coherent=0", "window-auto=0"):
+                                 "data-persist=2", "data-fua=1", "native-ufs-coherent=0", "window-auto=0",
+                                 "vm_compressor=2", "vm_compression_limit=294912",
+                                 "vm_max_num_swap_files=1", "kern.compressor_pool_multiplier=3"):
                     self.assertIn(required, args.split())
                     with self.subTest(missing=required), self.assertRaises(SystemExit):
                         m4_standalone.validate_boot_args(args.replace(required, ""), gpu_mode=4)

@@ -20,6 +20,9 @@ FRAME_BLOCKS = (FRAME_BYTES + BLOCK - 1) // BLOCK
 # virtual space for the freezer, and a separate limit on input pages.
 LARGE_TRIAL_ARGS = ("vm_compression_limit=294912", "vm_max_num_swap_files=1",
                     "kern.compressor_pool_multiplier=3")
+# XNU's default compression reservation exhausts kernel VA at 12,256 MiB.
+# The resident M5 window needs the same budget as the handoff trials.
+FIXED_WINDOW_ARGS = ("vm_compressor=2", *LARGE_TRIAL_ARGS)
 
 
 def large_trial_args_match(words):

@@ -6,7 +6,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的
 | --- | --- | --- |
 | [UfsPartitionSafety.tla](./UfsPartitionSafety.tla) | LUN 0 4K 扇区布局（`StandaloneEDL` 512 MiB ESP + `userdata 131328..31246079` 与 `DualBootDev`）、`SPI-NOR/XBL/UEFI` 只读、备份与 `bps=512` 挂载 | `SpiNorBootloaderImmutable`、`DualBootUbuntuImmutable`、`EarlyLoggerBounded`、`RootImageImmutableAtRuntime`、`EspMountSectorSize512`、`LoopDetachedOnPowerCycle`、`BackupBeforeMutate` |
 | [UfsOwnershipHandoff.tla](./UfsOwnershipHandoff.tla) | UFSHC `0x01d84000` 权属交接、`apps_smmu` 1 MiB `CB[0]` 旁路、`BootLog` 与 panic 导出时序 | `MutualExclusionOwner`、`QuiesceBeforeRebind`、`SmmuBypassPreserved`、`PanicFlushOrder`、`NoCrashdumpWarmReset`、`EventuallyPersistsOnPanic` |
-| [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) | Docker/Host 构建、EDL 发布、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
+| [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) | Docker/Host 构建、EDL 发布、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`FixedWindowBudget`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
 | [FastbootProtocol.tla](./FastbootProtocol.tla) | UEFI Fastboot 传输与状态机（`Idle`→`HandshakeOK`→`Downloading`→`ReadyToFlash`→`Flashing`→`ActionPending`）、任意断连恢复、`boot` 不覆写 `kernel.macho`、仅用 `ColdReset` | `NoPartialFlashCommit`、`NoStaleDownloadAfterDisconnect`、`KernelGoodPreservedOnRamBoot`、`ColdResetOnly`、`AlwaysReturnsToIdleOrAction` |
 | [UsbFastbootLifecycle.tla](./UsbFastbootLifecycle.tla) · [TLC 配置](./UsbFastbootLifecycle.cfg) | Q8B 一次性 Linux EFI stub、FunctionFS 断开与重连、ESP 单文件替换、超时及重启 | `BootSelection`、`EntryOrder`、`OneShot`、`NoStaleDownload`、`CompleteFilesOnly`、`OnlyRenamePublishes` 及下表五项活性 |
 | [FastbootBootLifecycle.tla](./FastbootBootLifecycle.tla) · [TLC 配置](./FastbootBootLifecycle.cfg) | 独立 Linux initramfs 中的 USB `fastboot boot`、一次性发布、Q8BStart 消费、DarwinBoot 读取和运行失败恢复 | `DefaultsPreserved`、`CompleteDownload`、`OneShot`、`PublishOrder`、`LoaderOrder`、`VerifiedHandoff`、`FaultDisposition` 及下表五项活性 |
@@ -24,6 +24,8 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的
 | [M7Video.tla](./M7Video.tla) · [TLC 配置](./M7Video.cfg) | Iris 乱序回调、HDR10 码流检查、逐帧验收、异常停机与 DMA 持有 | `Ownership`、`Order`、`HDR`、`Acceptance`、`Resolves` |
 
 ## 常驻启动计数
+
+M5 常驻自动启动的 12,256 MiB 窗口要求 `window-auto=0`，并与同容量试启动共用 [FIXED_WINDOW_ARGS](../../scripts/lib/m4_graphics.py) 中的四项预算。每个键仅出现一次且值正确才算匹配。`RetryCoverage` 覆盖 16 种匹配组合。`FixedWindowBudget` 要求四项齐全才能自动交权，其余 15 种均在打包阶段拒绝。小窗口与双系统沿用各自的打包规则。见[常驻参数校验](../../scripts/lib/m4_standalone.py)和 [ESP 打包校验](../../scripts/lib/mk_esp_image.py)。
 
 `BootPipelineLifecycle` 用三个非零代号区分当前尝试、残留回执和新尝试。代号 0 表示临时启动或缺少有效绑定。健康条件由 [QBH1](../../board/package/Q8BBootHealth.h) 收敛为匹配、过期和无效等结果。向持久盘写入新尝试后才能加载已安装内核。临启交权前失败的回退路径也执行这一步。
 

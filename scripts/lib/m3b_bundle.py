@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import zlib
 
 from m3b_trial import TRIAL, pending_trial
-from m4_graphics import LARGE_TRIAL_ARGS
+from m4_graphics import FIXED_WINDOW_ARGS
 from m4_ram import configured_seed, snapshot_mode
 from m4_signin import persistent_login
 from m4_standalone import (METAL_CONTENTS, RADIO_BT, RADIO_PRELOAD, RADIO_SELECTORS, SCANOUT_SELECTORS, radio_trial, scanout_args,
@@ -277,9 +277,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if session in ("setup", "signin"):
         # Hold the same compressor budget in RAM and UFS trials. Keep swap
         # writes off the disk when measuring the two persistent sessions.
-        base += " vm_compressor=2"
-        if large:
-            base += " " + " ".join(LARGE_TRIAL_ARGS)
+        base += " " + (" ".join(FIXED_WINDOW_ARGS) if large else "vm_compressor=2")
     if trace and (not uart or session not in ("setup", "signin") or b"process worker stacks=" not in kernel):
         raise SystemExit("UI tracing requires the diagnostic kernel, M4_UART=1 and M4_SESSION=setup or signin")
     if trace == "auth":

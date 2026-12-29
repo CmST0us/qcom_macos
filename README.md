@@ -132,7 +132,7 @@ make Q8B_BACKEND=host os1-rehearsal
 make Q8B_BACKEND=docker os2-qemu
 ```
 
-两项演练均先执行 `os1-verify`，默认读取 `./out/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu/`。可单跑 `make Q8B_BACKEND=host os1-verify` 核对 10 项摘要、实际 ESP 内容、救援组件、SHNGROOT 头、双份 GPT、EDL 写入范围及脚本。旧版包会标记为回退基线。记录本次构建的 ESP、内核与根镜像三个摘要。
+两项演练均先执行 `os1-verify`，默认读取 `./out/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu/`。可单跑 `make Q8B_BACKEND=host os1-verify` 核对 10 项摘要、实际 ESP 内容、救援组件、SHNGROOT 头、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/m4_graphics.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
 
 | 入口 | 实际操作 | 验收依据 |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ make Q8B_BACKEND=docker os2-qemu
 | [os2-qemu](./scripts/50-verify/os2-qemu.py) | 同一份虚拟盘运行 16 个独立 QEMU 进程，使用包内真实 EFI 和模拟 XNU 回执 | 三次无回执后第 4 次进救援，恢复 ESP 后消费 10 份匹配回执，最后一次拒绝残留回执。 |
 | [os3-rehearsal](./scripts/50-verify/os1-rehearsal.py) | 用两个完整发布包在稀疏盘安装 A，中断一次 ESP 写入、恢复 A，再完成 A → B → A | 每次完整切换回读 GPT、ESP、SHNGROOT，逐步复核含合成标记的整个 Data 窗口。 |
 
-用 `make Q8B_BACKEND=host os3-rehearsal OS1_BASELINE=backups/os1/d2beeab` 复现两版切换。将 `OS1_BASELINE` 指向本机已留存的旧包 A，`OS1_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的分区、根镜像、卷标识、种子和持久窗口必须一致。实际文件权限、用户设置和登录需要在专用盘逐版验收。
+用 `make Q8B_BACKEND=host os3-rehearsal OS1_BASELINE=backups/os1/d11350a-fixed` 复现两版切换。将 `OS1_BASELINE` 指向本机保留且通过当前核验的旧包 A，`OS1_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的分区、根镜像、卷标识、种子和持久窗口必须一致。实际文件权限、用户设置和登录需要在专用盘逐版验收。
 
 ### 常驻系统的启动确认与救援
 

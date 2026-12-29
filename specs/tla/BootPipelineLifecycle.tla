@@ -10,6 +10,13 @@ OsStates == {"EDL9008", "Ubuntu", "UEFI", "AutoRecorded", "Fastboot", "Crashdump
              "MacRunning", "MacPanicked", "MacHung"} \cup AutoChecks
 IpiModes == {"SingleCore", "NativeSGI"}
 
+\* A key matches only when it occurs once with the exact value. The other
+\* profiles, including one-shot trials, keep their own packing rules.
+FixedWindowArgs == {"vm_compressor=2", "vm_compression_limit=294912",
+                    "vm_max_num_swap_files=1", "kern.compressor_pool_multiplier=3"}
+OtherWindow == [profile |-> "Other", matched |-> {}]
+LargeWindows == [profile : {"M5-12256"}, matched : SUBSET FixedWindowArgs]
+
 \* Three names suffice to distinguish a fresh attempt from both BOOT_FAIL.CNT
 \* and the retained SHLOG001. Zero denotes an absent counter or a manual boot.
 Attempts == 1..3
@@ -34,6 +41,7 @@ VARIABLES
   receipt,
   osState,
   staged,
+  window,
   adtTrust,
   adtVroot,
   adtData,
@@ -45,7 +53,7 @@ VARIABLES
   ipiMode
 
 platform == <<layout, buildEnv, bootOrder>>
-payload == <<edlBundleReady, staged, adtTrust, adtVroot, adtData, adtAddon,
+payload == <<edlBundleReady, staged, window, adtTrust, adtVroot, adtData, adtAddon,
              hasTrust, hasVroot, hasData, hasAddon, ipiMode>>
 flags == <<bootNext, bootNextSticky, autoBootFlag, oneShotFlag, enterFastbootFlag>>
 counter == <<bootFailCount, attempt>>
@@ -69,6 +77,7 @@ TypeOK ==
   /\ receipt \in {NoLog} \cup [attempt : Attempts \cup {0}, status : LogStates]
   /\ osState \in OsStates
   /\ staged \in BOOLEAN
+  /\ window \in {OtherWindow} \cup LargeWindows
   /\ adtTrust \in BOOLEAN
   /\ adtVroot \in BOOLEAN
   /\ adtData \in BOOLEAN
@@ -96,6 +105,7 @@ Init ==
   /\ receipt = NoLog
   /\ osState = IF layout = "StandaloneEDL" THEN "EDL9008" ELSE "Ubuntu"
   /\ staged = FALSE
+  /\ window = OtherWindow
   /\ adtTrust = FALSE
   /\ adtVroot = FALSE
   /\ adtData = FALSE
@@ -110,17 +120,19 @@ Init ==
 StagePayload ==
   /\ osState \in {"EDL9008", "Ubuntu"}
   /\ \E wantData \in BOOLEAN, mode \in IpiModes :
-       /\ staged' = TRUE
+       /\ window' \in IF layout = "StandaloneEDL" /\ wantData /\ mode = "NativeSGI"
+                      THEN {OtherWindow} \cup LargeWindows ELSE {OtherWindow}
+       /\ staged' = (window' = OtherWindow \/ window'.matched = FixedWindowArgs)
+       /\ edlBundleReady' = (layout = "StandaloneEDL" /\ staged')
        /\ adtTrust' = TRUE
        /\ hasTrust' = TRUE
        /\ adtVroot' = TRUE
        /\ hasVroot' = TRUE
        /\ adtData' = wantData
        /\ hasData' = wantData
-       /\ adtAddon' = FALSE
-       /\ hasAddon' = FALSE
+       /\ adtAddon' = (window' # OtherWindow)
+       /\ hasAddon' = adtAddon'
        /\ ipiMode' = mode
-       /\ edlBundleReady' = (layout = "StandaloneEDL")
   /\ UNCHANGED <<platform, flags, health, osState>>
 
 \* Standalone EDL flash installs Q8BStart as BOOTAA64.EFI with persistent AUTO_BOOT.FLAG
@@ -351,6 +363,13 @@ Spec ==
 
 DualBootOrderPreserved == layout = "DualBootDev" => bootOrder = "UbuntuDefault"
 
+\* Reject the candidate before flash, including a failed restage over a good build.
+FixedWindowBudget ==
+  /\ (window # OtherWindow =>
+        IF window.matched = FixedWindowArgs THEN staged /\ edlBundleReady
+        ELSE osState = "EDL9008" /\ ~staged /\ ~edlBundleReady)
+  /\ (osState = "AutoRecorded" \/ runningAttempt # 0 => staged /\ edlBundleReady)
+
 AdtSidecarConsistency ==
   staged => (
     /\ adtTrust = hasTrust
@@ -382,6 +401,9 @@ AttemptBinding ==
 \* Witness both entries, a pre-log failure, a healthy reboot, and recovery
 \* with and without clearing the counter. No fairness assumption forces repair.
 RetryCoverage ==
+  /\ (osState = "EDL9008" /\ ~staged /\ window = OtherWindow =>
+        /\ ENABLED (Next /\ window' = OtherWindow /\ edlBundleReady')
+        /\ \A candidate \in LargeWindows : ENABLED (Next /\ window' = candidate))
   /\ (osState = "EDL9008" =>
         IF staged THEN ENABLED (Next /\ osState' = "UEFI" /\ autoBootFlag' /\ bootFailCount' = 0)
         ELSE ENABLED (Next /\ staged'))
