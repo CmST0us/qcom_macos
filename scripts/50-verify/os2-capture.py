@@ -8,6 +8,7 @@ import runpy
 import stat
 import struct
 import sys
+from types import SimpleNamespace
 import zlib
 
 if __name__ == "__main__":
@@ -18,14 +19,18 @@ sys.path.insert(0, str(ROOT / "third_party/UniXNU/drivers/DarwinBoot/Test"))
 import m4_graphics as graphics  # noqa: E402
 import packed_ramdisk  # noqa: E402
 from mk_esp_image import run_mtools  # noqa: E402
+from ufs_layout import BLOCK, FULL  # noqa: E402
 
 OS2 = runpy.run_path(str(Path(__file__).with_name("os2-qemu.py")))
 READER = runpy.run_path(str(ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
-BLOCK = graphics.BLOCK
-PAGES = 2_621_440
-STORE_LBA = 28_362_415
-SIZES = {"esp.img": 512 << 20, "logwin.bin": graphics.LOG_BLOCKS * BLOCK,
-         "store.bin": 81 * BLOCK, "early.bin": 240 * BLOCK}
+LEGACY = SimpleNamespace(data_bytes=10 << 30, data_pages=(10 << 30) // BLOCK, store_first=28_362_415,
+                         metadata_blocks=81, log_first=OS2["LOG_LBA"], log_reserve_mib=1024)
+LAYOUTS = {layout.data_bytes: layout for layout in (LEGACY, FULL)}
+ESP_BYTES = 512 << 20
+SIZES = {"esp.img": (ESP_BYTES,), "logwin.bin": (graphics.LOG_BLOCKS * BLOCK,),
+         "store.bin": tuple(layout.metadata_blocks * BLOCK for layout in LAYOUTS.values()),
+         "early.bin": (240 * BLOCK,)}
+BYTE_COUNTS = bytes(bin(value).count("1") for value in range(256))
 STATES = {3: "fresh", 2: "resume"}
 HEALTH = struct.Struct("<4sIQIIII")  # Q8BBootHealth.h, byte 256 in SHLOG001 v5.
 
@@ -38,14 +43,14 @@ def snapshot(directory):
     if not stat.S_ISDIR(directory.lstat().st_mode) or "@@" in str(directory):
         raise Invalid("需要普通采集目录")
     files = {}
-    for name, size in SIZES.items():
+    for name, sizes in SIZES.items():
         try:
             info = (directory / name).lstat()
         except FileNotFoundError:
             if name == "early.bin":
                 continue
             raise Invalid(f"缺少 {name}") from None
-        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        if not stat.S_ISREG(info.st_mode) or info.st_size not in sizes:
             raise Invalid(f"{name} 类型或长度不符")
         files[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     return files
@@ -56,7 +61,7 @@ def read_esp(image):
         bpb = stream.read(512)
     if (bpb[82:90] != b"FAT32   " or bpb[510:] != b"\x55\xaa"
             or struct.unpack_from("<H", bpb, 11)[0] != 512
-            or struct.unpack_from("<I", bpb, 32)[0] * 512 != SIZES["esp.img"]):
+            or struct.unpack_from("<I", bpb, 32)[0] * 512 != ESP_BYTES):
         raise Invalid("esp.img FAT32 容量或扇区不符")
     prefix = OS2["Q8B"]
     try:
@@ -73,7 +78,7 @@ def read_esp(image):
         raise Invalid("mtools 读取 ESP 失败") from exc
 
 
-def preboot(files):
+def preboot(files, layout):
     if files["AUTO_BOOT.FLAG"] != b"1":
         raise Invalid("AUTO_BOOT.FLAG 无效")
     try:
@@ -89,10 +94,12 @@ def preboot(files):
     args = re.sub(rb"[^ -~]", b" ", raw[:990].rstrip(b" \t\r\n\0")).decode("ascii")
     words = args.split()
     keys = {word.partition("=")[0] for word in words}
-    required = {"data-init-empty=1", "data-persist=2", "data-fua=1", "log-reserve=1024",
+    required = {"data-init-empty=1", "data-persist=2", "data-fua=1", f"log-reserve={layout.log_reserve_mib}",
                 "log=1", "log-display=1", "q8b-usb=1", "native-ufs-root=1", "native-ufs-coherent=0"}
     forbidden = {"q8b-boot", "build-tag", "q8s", "q8b-ram", "data-reset", "passcode-reset", "autoreset",
                  "q8b-uart", "q8b-login-trace", "q8b-radio", "armcpu-spi-ipi"}
+    if layout is FULL:
+        forbidden.update(("q8b-shot", "diag", "diag-export", "gpu-trace", "phase1-obs"))
     if (len(keys) != len(words) or keys & forbidden or not required.issubset(words)
             or any(key in keys and f"{key}=1" not in words and f"{key}=0" not in words
                    for key in ("q8b-commission", "log-sys", "exec-log"))):
@@ -116,20 +123,42 @@ def preboot(files):
     return attempt, accepted, words
 
 
-def check_store(store, seed):
-    size, extents = packed_ramdisk.regions(seed)
+def check_store(store, layout, extents):
+    if len(store) != layout.metadata_blocks * BLOCK:
+        raise Invalid("store.bin 长度与 DBRDISK1 所需的卷头及位图不符")
     magic, version, length, pages, identity, generation, crc = struct.unpack_from("<8sIIQ32sII", store)
-    if ((magic, version, length, pages) != (b"SHNGDATA", 1, 64, PAGES) or size != pages * BLOCK
+    if ((magic, version, length, pages) != (b"SHNGDATA", 1, 64, layout.data_pages)
             or not generation or crc != zlib.crc32(store[:60]) or any(store[64:BLOCK])
-            or identity.hex() != packed_ramdisk.seed_identity(size, extents)):
+            or identity.hex() != packed_ramdisk.seed_identity(layout.data_bytes, extents)):
         raise Invalid("SHNGDATA 头、种子身份、代次或 CRC 无效")
-    bitmap = int.from_bytes(store[BLOCK:], "little")
+    raw = store[BLOCK:]
+    bitmap = int.from_bytes(raw, "little")
+    if bitmap.bit_length() > pages:
+        raise Invalid("SHNGDATA 位图超出 Data 容量的尾位非零")
     if not bitmap:
         raise Invalid("SHNGDATA 无已提交页")
-    return generation, bitmap
+    # macOS Python 3.9 lacks int.bit_count(). Count bytes without expanding the bitmap to text.
+    present = bitmap.bit_count() if hasattr(int, "bit_count") else sum(raw.translate(BYTE_COUNTS))
+    return generation, bitmap, present
 
 
-def check_receipt(window, attempt):
+def check_exports(h, layout):
+    # The log window starts at the same LBA on both disks. The old export
+    # buffers below it would overlap macos-data on v2, even if still empty.
+    blocks = 0 if layout is FULL else graphics.EXPORT_BLOCKS
+    if h["export_blocks"] != blocks or h["export_below"] != blocks:
+        raise Invalid("SHLOG001 导出区与 Data 布局冲突")
+    half = blocks // 2
+    for prefix in ("export", "diag"):
+        first, size = h[prefix + "_first"], h[prefix + "_bytes"]
+        if first not in (0, half) or size > half * BLOCK or (first and not size):
+            raise Invalid("SHLOG001 导出位置或长度无效")
+    if (bool(h["export_generation"]) != bool(h["export_bytes"])
+            or (h["export_bytes"] and h["diag_bytes"] and h["export_first"] == h["diag_first"])):
+        raise Invalid("SHLOG001 导出代次无效或导出区重叠")
+
+
+def check_receipt(window, attempt, layout):
     magic, required, current, ready, state, observed, crc = HEALTH.unpack_from(window, 256)
     if magic != b"QBH1" or zlib.crc32(window[:284]) != crc:
         raise Invalid("QBH1 标识或 CRC 无效")
@@ -139,10 +168,11 @@ def check_receipt(window, attempt):
         raise Invalid(f"QBH1 健康掩码异常 required={required} observed={observed}")
     h = READER["header"](window)
     if (h["magic"] != b"SHLOG001" or h["version"] != 5 or h["header_bytes"] != 168 or not h["boot_id"]
-            or h["first_lba"] != OS2["LOG_LBA"] or h["window_blocks"] != graphics.LOG_BLOCKS
+            or h["first_lba"] != layout.log_first or h["window_blocks"] != graphics.LOG_BLOCKS
             or (h["msg_first"], h["msg_blocks"], h["slot_first"], h["slot_blocks"], h["slot_count"])
             != (1, 1024, 1025, 16, 447)):
         raise Invalid("SHLOG001 v5 布局错误")
+    check_exports(h, layout)
     if h["state"] != 2 or h["write_errors"] or h["gpt_open"] or h["gpt_last"]:
         raise Invalid(f"SHLOG001 state={h['state']} write_errors={h['write_errors']} "
                       f"gpt={h['gpt_open']}/{h['gpt_last']}")
@@ -194,30 +224,35 @@ def check_early(raw, attempt, *, empty_log_header=False):
     check_messages(raw[BLOCK:end], attempt)
 
 
-def data_sample(slot, state, present):
+def data_sample(slot, state, present, layout):
     rows = re.findall(r"^\[data\]\n(D .*)$", slot, re.M)
-    if not rows:
-        return None
+    if len(rows) != 1 or slot.count("[data]") != 1 or slot.count("\nD st=") != 1:
+        raise Invalid("Data 日志缺失或重复")
     fields = rows[0].split()[1:]
     data = dict(field.split("=", 1) for field in fields)
-    if len(rows) != 1 or len(fields) != len(data) or data["er"] != "0":
-        raise Invalid("Data 计数重复或出现写入错误")
+    if (len(fields) != len(data) or data["er"] != "0"
+            or any(not re.fullmatch(r"[0-9]{1,20}", data[key]) for key in ("pres", "wr", "cm"))
+            or int(data["pres"]) > present):
+        raise Invalid("Data 计数重复、越界或出现写入错误")
+    lba, pages = f"{layout.store_first:x}", str(layout.data_pages)
     if data["st"] == "0":
+        if data["lba"] not in ("0", lba) or data["pages"] not in ("0", pages):
+            raise Invalid("Data 挂接中的位置或页数与 SHNGDATA 不符")
         return None  # The store may still be attaching during the first samples.
     expected_header = "1" if state == 3 else "0"
     if (data["st"] != str(state) or data["hdr"] != expected_header or data["gpt"] != "0/0"
-            or int(data["lba"], 16) != STORE_LBA or int(data["pages"]) != PAGES
-            or not 0 <= int(data["pres"]) <= present):
+            or data["lba"] != lba or data["pages"] != pages):
         raise Invalid("Data 快照与 QBH1 或 SHNGDATA 不符")
     return {"wr": int(data["wr"]), "cm": int(data["cm"])}
 
 
-def check_slots(window, h, state, present, detailed):
+def check_slots(window, h, state, present, layout, detailed):
     # Without log-sys the resident filter also drops q8b-ui and q8b-gop.
     # The display bit in QBH1 still requires three synced samples with a confirmed frame.
     tag = h["tag"].split(b"\0", 1)[0].decode("ascii")
     last_time = -1
     last_data = None
+    data_required = detailed
     display = False
     desktop = None
     for second, ui, gop, slot in graphics._slots(window, h, tag):
@@ -232,11 +267,14 @@ def check_slots(window, h, state, present, detailed):
             graphics._session_pids(ui)
             desktop = desktop or (all(ui[key] != "0" for key in ("login", "finder", "dock"))
                                   and ui["setup"] == ui["chooser"] == "0")
-        sample = data_sample(slot, state, present)
+        sample = None
+        if "[data]" in slot or "\nD st=" in slot:
+            data_required = True
+            sample = data_sample(slot, state, present, layout)
         if last_data is not None and sample is None:
             raise Invalid("已提交槽的持久化记录中断")
         last_data = sample
-    if last_time != h["uptime_s"] or (detailed and (not display or last_data is None)):
+    if last_time != h["uptime_s"] or (detailed and not display) or (data_required and last_data is None):
         raise Invalid("缺少已提交的末槽或已启用的显示、Data 明细")
     if last_data is not None and min(last_data.values()) <= 0:
         raise Invalid("缺少本轮 Data 写入或提交")
@@ -247,24 +285,37 @@ def check_slots(window, h, state, present, detailed):
 def capture(directory):
     before = snapshot(directory)
     files = read_esp(directory / "esp.img")
-    attempt, accepted, words = preboot(files)
+    try:
+        size, extents = packed_ramdisk.regions(files["scratch-data.img"])
+    except ValueError:
+        raise Invalid("DBRDISK1 头、区段或页对齐无效") from None
+    layout = LAYOUTS.get(size)
+    if layout is None:
+        raise Invalid("DBRDISK1 逻辑容量与已知 UFS 布局不符")
+    attempt, accepted, words = preboot(files, layout)
     window = (directory / "logwin.bin").read_bytes()
     if "early.bin" in before:
         check_early((directory / "early.bin").read_bytes(), attempt, empty_log_header=not any(window[:BLOCK]))
     store = (directory / "store.bin").read_bytes()
-    generation, bitmap = check_store(store, files["scratch-data.img"])
-    present = bin(bitmap).count("1")  # Also works with the macOS system Python 3.9.
-    h, ready, state, required, observed = check_receipt(window, attempt)
+    if len(store) != before["store.bin"][2]:
+        raise Invalid("store.bin 读取长度与采集记录不符")
+    generation, bitmap, present = check_store(store, layout, extents)
+    h, ready, state, required, observed = check_receipt(window, attempt, layout)
     if state == 3 and (generation != 1 or accepted):
         raise Invalid("Fresh 代次或上轮回执异常")
     check_messages(READER["messages"](window, h), attempt)
-    details = check_slots(window, h, state, present, "log-sys=1" in words)
+    details = check_slots(window, h, state, present, layout, detailed="log-sys=1" in words)
     if snapshot(directory) != before:
         raise Invalid("核验期间采集文件发生变化")
     summary = dict(mode=STATES[state], data_state=state, attempt=f"0x{attempt:016x}",
                    boot_id=f"0x{h['boot_id']:016x}", previous_accepted=accepted, count_before=0, count_after=1,
                    required=required, observed=observed, ready_round=ready, rounds=h["rounds"],
-                   log_lba=h["first_lba"], log_state=h["state"], store_lba=STORE_LBA, pages=PAGES,
+                   layout_version=2 if layout is FULL else 1, block_bytes=BLOCK,
+                   log_lba=h["first_lba"], log_state=h["state"], log_blocks=h["window_blocks"],
+                   log_reserve_mib=layout.log_reserve_mib, store_lba=layout.store_first,
+                   metadata_blocks=layout.metadata_blocks, page_first_lba=layout.store_first + layout.metadata_blocks,
+                   pages=layout.data_pages, data_bytes=layout.data_bytes, data_gib=layout.data_bytes / (1 << 30),
+                   data_gb=layout.data_bytes / 1_000_000_000,
                    gpt=[h["gpt_open"], h["gpt_last"]], write_errors=h["write_errors"], uptime_s=h["uptime_s"],
                    generation=generation, present=present, early="early.bin" in before,
                    commission="q8b-commission=1" in words, log_sys="log-sys=1" in words,
@@ -283,7 +334,9 @@ def verify(directory, previous=None, expect=None):
         if (current["mode"] != "resume" or not current["previous_accepted"]
                 or current["boot_id"] == prior["boot_id"] or int(current["attempt"], 16) != next_id):
             raise Invalid("两轮启动未连续、代号复用或前一轮回执未被接受")
-        if header != prior_header or prior_bits & ~bits:
+        if current["layout_version"] != prior["layout_version"]:
+            raise Invalid("两轮采集的 UFS 布局版本不一致")
+        if header != prior_header or (prior_bits & bits) != prior_bits:
             raise Invalid("续启改变了 Data 身份、代次或丢失已提交页")
         current.update(paired=True, previous_mode=prior["mode"], previous_attempt=prior["attempt"],
                        previous_present=prior["present"], added_pages=current["present"] - prior["present"])

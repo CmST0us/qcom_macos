@@ -2,39 +2,57 @@
 
 Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的 **Buildroot / Yocto 风格容器化构建脚手架与独立刷机包工程**。
 
-本机 Q8B 已转为 **macOS 独占 UFS**。日常启动由 UEFI 自动交给 macOS，维护使用[启动与发布](#启动与发布)的 M5、USB、DPU3 和 VPU 配置。2026 年 12 月 29 日已验证 EDL 安装、USB Fastboot 救援和预置账户连续三次冷启动密码登录。正式包使用空白种子，设备上的临时账户保存在该板的 Data。个人首次建账待验证。详见[实机记录](./docs/milestones.md#启动与发布)。
+**Q8B 独占安装使用 GPT v2 和 109.80 GB 的可写 APFS Data。** 设备从 UEFI 直接启动。首次安装在 Mac 上选择本机管理员，开机后通过 macOS 登录窗口输入密码。见[启动与发布](#启动与发布)、[真机记录](./docs/milestones.md#启动与发布)和[主力机路线图](./docs/roadmap.html)。
 
-后续排期使用 [Q8B 主力机路线图](./docs/roadmap.html)。在浏览器中打开本地 HTML，按使用场景选择必需项，填写负责人、日期和验收记录。用 JSON 迁移进度，或导出本轮 Markdown 任务书。
+## 安装与更新
 
-构建产出为**独立启动的完整 LUN 0 刷机包**（`gpt_main0.bin`、`gpt_backup0.bin`、512 MiB FAT32 `esp.img`、`userdata-root.img`、`rawprogram0.xml`、`patch0.xml`、`flash-edl.sh`、`flash-fastboot.sh`、`build-info.json`、`LICENSE.lz4`、`SHA256SUMS`）。通过 Qualcomm EDL（`edl-ng` / `qdl`）或支持整分区写入的 Fastboot 刷入 Q8B。可选的 USB 救援版自带 Linux EFI stub 和 initramfs，无需板载 Ubuntu。
+从同一份交付目录 `./out/install/q8b-macos27/` 取得下列文件。Mac 需要 Python 3.9 或更新版本和系统 APFS 工具。安装目标是包含 31,246,336 个 4096 字节块的 Q8B LUN 0。
 
-## 快速开始（Buildroot / Yocto 工作流）
+| 目标板状态 | 需要下载 | 实测或验证范围 |
+| --- | --- | --- |
+| 空盘或系统镜像有差异 | ZIP 和 XZ，合计约 12.54 GB | 每段独立判断，写入缺失或不同的系统段，按原始逻辑字节回读 |
+| 系统镜像相同，重新安装 | ZIP，约 120 MB | 当前板复用全部 17 段，重建 GPT 和个人 Data，写入约 542 MB |
+| 同系统、同种子的常驻版更新 | ZIP，约 120 MB | 先核对现有分区、系统和用户卷，再写入 512 MiB EFI |
+
+| 文件 | 用途 |
+| --- | --- |
+| `Q8B-Install.zip` | 小安装包。含 GPT、EFI 系统分区、内核、空白 Data、同版用户模板、USB 救援、EDL 工具、匹配的 DDR Firehose 和系统分段摘要。 |
+| `macos-system-<SHA256>.simg.xz` | 空盘或系统内容有差异时与 ZIP 放在同一目录。只要 SHNGROOT 摘要一致，各版安装器可共用这一份。 |
+| `SHA256SUMS` | 两个交付文件的摘要。 |
+
+1. 将唯一目标板的下载口接到 Mac。在 UEFI 倒计时按 F2，选择“重启到 EDL/9008 模式”。确认 USB 枚举为 `05c6:9008`。
+2. 在交付目录先运行预演。**`--install --yes` 会重建分区并初始化此板的用户数据。** 在 Mac 终端输入管理员短名、显示名称和两次密码。安装器使用本机管理员权限保留 APFS 文件属主，个人卷仅在安装时生成。
+3. 等待 `[UFS] PASS`，再将板卡断电并重新上电。在 macOS 原生登录窗口输入刚设置的密码。
 
 ```sh
-# 1. 加载环境（同时兼容 bash 与 zsh）
+python3 -I -B Q8B-Install.zip --install --dry-run
+python3 -I -B Q8B-Install.zip --install --yes
+```
+
+**同一系统的后续升级**使用 `python3 -I -B Q8B-Install.zip --update --yes`。安装器校验主备 GPT、系统镜像、Data 种子与提交头，只写入 EFI 分区，最后逐字节比较 Data 头和整个位图。旧版 10 GiB 布局切换到新布局需首次安装。所有实际操作均要求明确模式和 `--yes`，预演优先。
+
+安装器逐段读取板上的系统分区。每段最大 1 GiB，匹配的段原位复用。首次安装时，差异段从[压缩稀疏镜像](./scripts/lib/ufs_sparse.py)按 64 MiB 帧解码，每个写入范围都要求最终 ACK 和回读一致。安装器将所有读回段按顺序汇入同一个 SHA-256，确认整个系统镜像匹配后才继续。仅有小包且系统内容不匹配时，补齐对应的 XZ 文件。也可以通过 `--media` 指定已有文件。更新时系统不匹配则停止，改用匹配当前板的 ZIP。
+
+个人建账沿用固定版本 UniXNU 的本地管理员模板，在空白 Data 的临时分身中完成。[安装器](./scripts/40-deploy/os-install.py)将个人差分按待提交标记、逻辑页、位图、提交头的顺序写入板卡。首次开机识别有效的第一代数据并走 `resume`。管理员使用本地密码认证，当前缺少 Secure Token。Apple 设置助理内的首次设密、FileVault 和钥匙串另见[账户状态](./docs/roadmap.html)。
+
+## 构建
+
+从仓库根运行。先按 [M3b 输入准备](./docs/m3b.md)、[Metal](./docs/m5.md)、[VPU](./docs/m7.md) 和 [USB 救援](#q8b-usb-fastboot)准备固定版本的源、10 GiB 空白模板、三份系统映像与板级固件。DDR 加载器位于 `./dl/q8b-261015/prog_firehose_ddr.elf`，工具包位于 `./docker/vendor/edl-ng-dist-v1.6.0.zip`。打包时核对两者摘要。
+
+```sh
 source ./envsetup.sh
-
-# 2. 选择构建目标（默认：q8b_macos27_edl_standalone_defconfig）
-q8b_configs
-q8b_lunch q8b_macos27_edl_standalone_defconfig
-
-# 3. 构建 Docker 镜像（sdk-lite 轻量快速；full-xnu 含开源 Linux XNU 交叉编译器）
 make fetch
 q8b_docker_build sdk-lite
-
-# 4. 在容器内一键生成独立 EDL / Fastboot 刷机包
-q8b_make release
-
-# 5. 验证 TLA+ 规约，并在 QEMU AAVMF 中启动独立 512 MiB esp.img
-q8b_tla
-q8b_qemu
-
-# 6. 一键刷入（默认 DRY-RUN，加 --yes 执行真机写入）
-q8b_flash edl
-q8b_flash edl --yes --loader "$Q8B_EDL_LOADER"
-# 或 Fastboot：
-q8b_flash fastboot --yes
+make ufs-layout
+make -j1 Q8B_BACKEND=docker os-release
+make os-install
 ```
+
+`os-release` 在 macOS 构建绑定卷 UUID 的内核、签名运行组件及 APFS 种子，容器构建 UEFI 和底层发布包，最后生成压缩介质与小安装包。已有底层发布目录时可运行 `make os-package OS1_RELEASE=发布目录`。用 `OS_INSTALL_DIR` 指定独立交付目录。原始 OS 镜像可用 `OS_IMAGE` 指定。缺少本地 DMG 时，打包器从 SHNGROOT 提取 OS 窗口读取用户模板，临时需要约 14.5 GB。仓库入口 `make os-install FLASH_ARGS=--yes` 执行首次安装，`make os-update FLASH_ARGS=--yes` 执行同系统的 EFI 更新。
+
+`make userdata` 可单独运行 `os-release` 使用的 SHNGROOT v2 重建步骤。它复用已验证的镜像，缺少镜像时从 OS、SystemOS、App 及三份匹配的卷校验表生成。使用 `make policies` 可以单独重建校验表。整镜像与固定版本的 SHA-256 一致才进入打包。
+
+`make install-seed` 将原始模板扩展到精确的物理可用页数，并将非零页、逻辑长度、页号打包为 DBRDISK1。新目标文件与身份回执为 `./dl/q8b-install/data.dbr`、`data.dbr.json`。保留同一份输入供后续构建复用，避免更换已安装卷的基础身份。首次制卷在临时稀疏文件上完成，解包后再用 `fsck_apfs -n` 检查。系统挂载时直接按最终大小使用 UFS，上电后无需再调整 APFS 容量。
 
 ## M3b 真机启动
 
@@ -124,7 +142,7 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 
 ## 启动与发布
 
-[主力机路线图](./docs/roadmap.html) 的 OS-1 使用含 USB 主机、USB 救援、DPU 模式 3 和 VPU 的独立包。下列命令在仓库根执行，用 [M5 构建输入](./docs/m5.md) 和 [视频固件](./docs/m7.md) 生成候选版本。首次发布前把上一版完整目录独立备份，使用 `OS1_RELEASE=备份相对目录` 核验回退基线。
+[主力机路线图](./docs/roadmap.html) 的 OS-1 使用含 USB 主机、USB 救援、DPU 模式 3 和 VPU 的独立包。下列命令在仓库根执行，用 [M5 构建输入](./docs/m5.md) 和 [视频固件](./docs/m7.md) 生成候选版本。可用 `OS1_RELEASE=发布包相对目录` 指定待核验的版本。
 
 ```sh
 make -j1 Q8B_BACKEND=docker Q8B_CONFIG=q8b_macos27_edl_m5_defconfig \
@@ -134,32 +152,29 @@ make Q8B_BACKEND=host os1-rehearsal
 make Q8B_BACKEND=docker os2-qemu
 ```
 
-两项演练均先执行 `os1-verify`，默认读取 `./out/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu/`。可单跑 `make Q8B_BACKEND=host os1-verify` 核对 10 项摘要、实际 ESP 内容、救援组件、SHNGROOT 头、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/m4_graphics.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
+两项演练均先执行 `os1-verify`，默认读取 `./out/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu/`。可单跑 `make Q8B_BACKEND=host os1-verify` 核对 18 项摘要、实际 ESP 内容、救援组件、SHNGROOT 六项清单与 VerifiedRoot 策略、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/m4_graphics.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
 
 | 入口 | 实际操作 | 验收依据 |
 | --- | --- | --- |
-| [os1-rehearsal](./scripts/50-verify/os1-rehearsal.py) | 新建等容量稀疏文件，执行 6 条 program、15 条 patch，备份 ESP，翻转默认加载器首字节的一位并恢复 | 主备 GPT、两处日志头、ESP 和 SHNGROOT 回读通过。准备至少 18 GiB 临时空间。 |
+| [os1-rehearsal](./scripts/50-verify/os1-rehearsal.py) | 新建等容量稀疏文件，执行 7 条固定 LBA program，在稀疏盘内保存 ESP，翻转默认加载器首字节的一位并恢复 | 主备 GPT、两处日志头、Data 初始头、ESP 和 SHNGROOT 回读通过。准备至少 18 GiB 临时空间。 |
 | [os2-qemu](./scripts/50-verify/os2-qemu.py) | 同一份虚拟盘运行 16 个独立 QEMU 进程，使用包内真实 EFI 和模拟 XNU 回执 | 三次无回执后第 4 次进救援，恢复 ESP 后消费 10 份匹配回执，最后一次拒绝残留回执。 |
 | [os3-rehearsal](./scripts/50-verify/os1-rehearsal.py) | 用两个完整发布包在稀疏盘安装 A，中断一次 ESP 写入、恢复 A，再完成 A → B → A | 每次完整切换回读 GPT、ESP、SHNGROOT，逐步复核含合成标记的整个 Data 窗口。 |
 
-用 `make Q8B_BACKEND=host os3-rehearsal OS1_BASELINE=backups/os1/d11350a-fixed` 复现两版切换。将 `OS1_BASELINE` 指向本机保留且通过当前核验的旧包 A，`OS1_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的分区、根镜像、卷标识、种子和持久窗口必须一致。实际文件权限、用户设置和登录需要在专用盘逐版验收。
+用 `make Q8B_BACKEND=host os3-rehearsal OS1_BASELINE=旧版目录` 复现同布局的两版切换。将 `OS1_BASELINE` 指向本机保留且通过当前核验的旧包 A，`OS1_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的分区、根镜像、卷标识、种子和持久窗口必须一致。实际文件权限、用户设置和登录需要在专用盘逐版验收。
 
 ### 常驻系统的启动确认与救援
 
-1. [Q8BStart](./firmware/loader/q8b_start.c) 从同盘 `userdata` 尾部的 SHLOG001 日志窗口只读前 4096 字节。上次回执与 `BOOT_FAIL.CNT` 的代号和健康条件匹配时，先把有效失败次数清零，再检查阈值。新尝试写入计数、代号和 CRC，刷新并回读后才加载 DarwinBoot。预引导日志显示的 0 和盘上新尝试的 1 属于相邻两步。
+1. [Q8BStart](./firmware/loader/q8b_start.c) 从同盘 `q8b-log` 的 SHLOG001 日志窗口只读前 4096 字节。上次回执与 `BOOT_FAIL.CNT` 的代号和健康条件匹配时，先把有效失败次数清零，再检查阈值。新尝试写入计数、代号和 CRC，刷新并回读后才加载 DarwinBoot。预引导日志显示的 0 和盘上新尝试的 1 属于相邻两步。
 2. [XNU 日志线程](./board/package/BootLog.c) 在既有 v5 头块偏移 256 写入 [QBH1 回执](./board/package/Q8BBootHealth.h)。桌面配置要求 PID 1 就绪、正确的持久 Data 已挂载、窗口服务与初装或登录进程稳定、已确认出帧。启用 USB 时还要求控制器正常。连续 3 个已同步采样满足条件后，在下一次头写入公布结果。实体键鼠操作和密码登录另外验收。
 3. 连续三次没有有效回执，第 4 次开机进入 Fastboot。读写计数文件失败也进入救援。保留 `USB_BOOT.LOG` 和 `XNU_PREBOOT.LOG`。核对 `fastboot -s Q8B-MACOS-01 oem status`，在独立盘上修复故障并核验版本后执行 `fastboot -s Q8B-MACOS-01 oem clear-bootfail`，再执行 `fastboot -s Q8B-MACOS-01 reboot`。临时内核、空闲超时和单独重启均保留失败计数。
 
-整盘安装会重分 LUN 0。用已核对容量、块长、盘身份和备份的专用 UFS。独占部署从 UEFI 引导，无需 Ubuntu、ADB 或一次性 BootNext。双系统开发板继续用 [M4 试验入口](./docs/m4.md)，该入口依赖原有 Ubuntu 分区。
+整盘安装会重分 LUN 0。安装前核对目标 UFS 的容量、块长和盘身份。独占部署从 UEFI 引导，无需 Ubuntu、ADB 或一次性 BootNext。双系统开发板继续用 [M4 试验入口](./docs/m4.md)，该入口依赖原有 Ubuntu 分区。
 
 本次实测的文件级救援适用于 `DarwinBoot.efi` 缺失且板载 USB Fastboot 已启动的情形。先确认 `oem status` 显示 `transport=usb`、`esp=ok` 和 `boot=standalone`，从匹配发布包的 ESP 提取 `EFI/UniXNU/Drivers/DarwinBoot.efi` 并核验摘要。执行 `fastboot -s Q8B-MACOS-01 flash darwinboot "$DRIVER"`，成功后按上文清除计数并重启。若默认 EFI 本身无法启动，走 UEFI 设置中的 EDL/9008 入口恢复已核验的同版 ESP。
 
-### 独占盘备份与装机取证
-
-本机原盘备份位于 `./backups/os1/standalone-1229/`。在 UEFI 的下载模式离线采集 LUN 0，使用与 Q8B 固件配套的 `prog_firehose_ddr.elf` 和 `edl-ng`。按 `lun0.json` 中的绝对扇区顺序，`first.img`、`efi.img`、`ubuntu.img`、`userdata.img`、`last.img` 连续覆盖全盘。保留 `before.json` 及采集前的主备 GPT、Data 头和位图。核验器同时检查每段和整盘的摘要、GPT、ESP、ext4 与 Data 子区。校验 Ubuntu 文件系统内容时使用 `e2fsck -fn` 只读检查离线镜像。
+### 独占盘装机取证
 
 ```sh
-make Q8B_BACKEND=host os1-rollback OS1_BACKUP=backups/os1/standalone-1229
 make Q8B_BACKEND=host os2-bench
 make Q8B_BACKEND=host os2-console Q8B_UART="$Q8B_UART" OS2_OUTPUT=build/os2/boot-1
 ```
@@ -177,12 +192,12 @@ read_ufs() {
 }
 read_ufs 16 240 early.bin
 read_ufs 256 131072 esp.img
-read_ufs 28362415 81 store.bin
+read_ufs 4430080 820 store.bin
 read_ufs 31237888 8192 logwin.bin
-make os2-capture OS2_CAPTURE="$capture" OS2_EXPECT=fresh
+make os2-capture OS2_CAPTURE="$capture" OS2_EXPECT=resume
 ```
 
-第二次冷启后用新目录重做四段回读，运行 `make os2-capture OS2_CAPTURE=build/os2/readback-2 OS2_PREVIOUS=build/os2/readback-1 OS2_EXPECT=resume`。[回放工具](./scripts/50-verify/os2-capture.py) 核对 EFI 计数、预引导参数、QBH1 代号、Data 代次和已提交页。更换整份 ESP 会重建 EFI 计数，恢复后的首轮单独核验。实体键鼠、登录及实际文件改写分别取证。
+上述命令对应个人初装。工程用全零表头路径的首启为 `OS2_EXPECT=fresh`。第二次冷启后用新目录重做四段回读，运行 `make os2-capture OS2_CAPTURE=build/os2/readback-2 OS2_PREVIOUS=build/os2/readback-1 OS2_EXPECT=resume`。[回放工具](./scripts/50-verify/os2-capture.py) 核对 EFI 计数、预引导参数、QBH1 代号、Data 代次和已提交页。更换整份 ESP 会重建 EFI 计数，恢复后的首轮单独核验。实体键鼠、登录及实际文件改写分别取证。
 
 ## 目录与分层
 
@@ -206,12 +221,21 @@ make os2-capture OS2_CAPTURE="$capture" OS2_EXPECT=fresh
 - **macOS 宿主机**负责准备 IPSW 磁盘镜像、保留属主的 APFS 制种、M3b 板级内核编译和挂载程序签名。Q8B 的板级构建脚本使用 Xcode SDK、`xcrun` 和 Homebrew LLVM。已验证的 Docker 链路从这些输入生成 ADT、QFB2、UEFI 与发布包。
 - **USB 刷写**：macOS 下 Docker Desktop/OrbStack 不直通 USB，因此 `flash-edl` / `flash-fastboot` 在宿主机直接调用 `edl-ng` / `qdl` / `fastboot`（Linux 宿主机也可在容器内透传 USB）。
 
-## 独立 EDL LUN 0 分区布局（默认）
+## 独占 UFS 的 GPT v2
 
-| 分区 / 区域 | 4K LBA 范围 | 大小 | 说明 |
-| --- | --- | --- | --- |
-| Primary GPT | `0..5` | 24 KiB | `gpt_main0.bin`（`patch0.xml` 按实际盘容量重算 CRC） |
-| Early UFSHCI Log | `16..255` | 960 KiB | `q8b_ufs_log.c` 硬保护，启动前清零 LBA 16 |
-| `efi` | `256..131327` | 512 MiB | `esp.img`（FAT32 `bps=512`，含 `\EFI\BOOT\BOOTAA64.EFI` 与常驻 `AUTO_BOOT.FLAG`） |
-| `userdata` | `131328..31246079` | 118.69 GiB | `userdata-root.img`（`SHNGROOT` v2）+ 4 MiB 隔离带 + 256 MiB 导出区 + 32 MiB `SHLOG001` v5 `BootLog`（`31237888..31246079`） |
-| Backup GPT | `31246331..31246335` | 20 KiB | `gpt_backup0.bin`（`physical_partition_number="0"`，**永不触碰 SPI-NOR / XBL / UEFI**） |
+下表为 LUN 0 的 4096 字节块，起止均包含。分区依据见[容量算法](./scripts/lib/ufs_layout.py)、[内核 GPT 校验](./board/drivers/ShengUfs/RootLayout.h)与[完整性模型](./specs/tla/UfsPartitionSafety.tla)。
+
+| 区域 | LBA 范围 | 说明 |
+| --- | --- | --- |
+| 前端 1 MiB | 0–255 | 保护 MBR 和主 GPT 占 0–5，早期启动日志占 16–255 |
+| `efi` | 256–131327 | 512 MiB，FAT32，逻辑扇区 512 B，UEFI 自动启动和 USB 救援 |
+| `macos-system` | 131328–4430079 | 4,297,728 块 SHNGROOT 和末端 4 MiB 隔离带 |
+| `macos-data` | 4430080–31237887 | 1 块提交头、819 块位图、26,806,988 个 APFS 数据页。首个数据页在 4430900 |
+| `q8b-log` | 31237888–31246079 | 32 MiB SHLOG001 与 QBH1。旧调试导出和快照区域已归 Data |
+| 尾端 1 MiB | 31246080–31246335 | 备 GPT 位于最后 5 块 |
+
+给定 Data 分区块数 `D`，逻辑页数取 `floor((D - 1) × 32768 / 32769)`，位图块数取 `ceil(页数 / 32768)`。本板的提交头、位图与页区恰好占满分区，再加一页即越界。APFS 容器为 109,801,422,848 B，文件可用空间还要扣除文件系统元数据和实际文件。Data 的磁盘格式为 SHNGDATA，驱动合并原始种子与持久页后向 macOS 提供 APFS 设备。
+
+`./out/release/` 保留适合工程核验和 QEMU 的底层材料。GPT v2 固定目标容量，`patch0.xml` 为空。工程初装 `rawprogram-install.xml` 将一次性 `Q8BINIT2` 请求写至 Data 表头。常驻驱动只在收到该请求时创建空卷。全零头、损坏头、空提交位图以及未完成的个人安装都会停止挂载。正式个人首装通过 ZIP 生成有效的第一代卷，`--update` 会拒绝损坏的卷。
+
+整盘首装走 EDL。板上 USB Fastboot 支持单个 EFI 文件救援。UEFI TCP4 的 `flash-fastboot.sh` 使用匹配版本的 512 MiB ESP 做分区救援，要求目标通过产品、GPT、LUN 0 与下载上限检查。常规更新使用上面的 ZIP 入口核对系统内容及 Data 身份。

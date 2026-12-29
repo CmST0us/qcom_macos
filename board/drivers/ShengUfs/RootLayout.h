@@ -4,13 +4,14 @@
 // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
 struct RootWindow {
   char name[32];
-  uint64_t offset;   // bytes from the start of the userdata partition
+  uint64_t offset;   // bytes from the start of macos-system or legacy userdata
   uint64_t size;     // bytes
   uint8_t sha256[32];
 };
 
 struct RootLayout {
-  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
+  uint64_t userdataFirst, userdataLast;   // root partition only, inclusive 4096-byte LBAs on LUN 0
+  bool q8bV2;                             // separate macos-system, macos-data and q8b-log partitions
   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
@@ -56,8 +57,95 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+static bool rootEntryNamed (const uint8_t *entry, const char *name)
+{
+  for (unsigned i = 0; i < 36; ++i) {
+    if (entry[56 + 2 * i] != static_cast<uint8_t> (name[i]) || entry[57 + 2 * i]) return false;
+    if (!name[i]) return true;
+  }
+  return false;
+}
+
+namespace q8bV2 {
+constexpr uint64_t kLunBlocks = 31246336, kRootBlocks = 4297728, kDataPages = 26806988;
+constexpr uint64_t kStoreBlocks = 1 + (kDataPages + 32767) / 32768 + kDataPages;
+constexpr uint64_t kLogBlocks = 8192;
+constexpr uint32_t kTableBlocks = 4;
+constexpr size_t kTableBytes = kTableBlocks * 4096;
+constexpr size_t kCheckBytes = 2 * kTableBytes + 4096;
+static_assert (kDataMax >= kCheckBytes, "GPT tables must fit in the root scratch buffer");
+
+// GUIDs in GPT byte order. A role is identified by all its fields and its slot.
+struct Partition {
+  char name[16];
+  uint64_t first, last;
+  uint8_t type[16], guid[16];
+};
+constexpr Partition kPartitions[] = {
+  { "efi", 256, 131327,
+    { 0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b },
+    { 0xc3, 0x1c, 0xa2, 0xb8, 0x53, 0xff, 0xf4, 0x4a, 0xad, 0xb3, 0x67, 0x24, 0x15, 0xb8, 0xdb, 0xda } },
+  { "macos-system", 131328, 4430079,
+    { 0x88, 0xb9, 0x59, 0x5d, 0x56, 0xf3, 0xc0, 0x5b, 0x89, 0x7b, 0xdc, 0x32, 0xe8, 0xb6, 0x98, 0xde },
+    { 0xf9, 0x04, 0xd7, 0xe5, 0x0c, 0x4d, 0x18, 0x5c, 0x9e, 0x4f, 0x2a, 0x93, 0x4a, 0x36, 0x9d, 0x89 } },
+  { "macos-data", 4430080, 31237887,
+    { 0x69, 0x9e, 0x49, 0xe4, 0x8a, 0xc0, 0x23, 0x53, 0x8a, 0xf9, 0x97, 0x13, 0xdc, 0x7f, 0xcc, 0x57 },
+    { 0x25, 0xa1, 0x5c, 0x5f, 0x68, 0xa7, 0x51, 0x52, 0x8f, 0x14, 0x8f, 0x43, 0x1f, 0x07, 0xcd, 0x73 } },
+  { "q8b-log", 31237888, 31246079,
+    { 0x7e, 0x5b, 0xda, 0x51, 0x33, 0xaf, 0xe7, 0x58, 0x8b, 0x27, 0x68, 0x3b, 0xbe, 0xf0, 0x4f, 0x77 },
+    { 0xf0, 0x7f, 0x12, 0x8f, 0x61, 0x8f, 0xb4, 0x55, 0xab, 0x10, 0xe6, 0x8c, 0x04, 0xac, 0xbb, 0x6a } }
+};
+constexpr auto &kSystem = kPartitions[1], &kData = kPartitions[2], &kLog = kPartitions[3];
+static_assert (kPartitions[0].last + 1 == kSystem.first &&
+               kSystem.first + kRootBlocks + 1024 == kSystem.last + 1 && kSystem.last + 1 == kData.first &&
+               kData.first + kStoreBlocks == kData.last + 1 && kData.last + 1 == kLog.first &&
+               kLog.first + kLogBlocks == kLog.last + 1 && kLog.last + 257 == kLunBlocks,
+               "Q8B root, guard, SHNGDATA, log and GPT margins must be disjoint and contiguous");
+
+// Even one leftover role in a legacy table makes it unsafe to infer a writable userdata tail.
+static bool hasRole (const uint8_t *entry)
+{
+  for (unsigned i = 1; i < 4; ++i) {
+    const auto &role = kPartitions[i];
+    if (!memcmp (entry, role.type, 16) || !memcmp (entry + 16, role.guid, 16) || rootEntryNamed (entry, role.name)) return true;
+  }
+  return false;
+}
+
+static bool matches (const uint8_t *header, const uint8_t *entries)
+{
+  if (le32 (header + 12) != 92 || le64 (header + 32) != kLunBlocks - 1 ||
+      le64 (header + 40) != kPartitions[0].first || le64 (header + 48) != kLog.last ||
+      !rootEntryUsed (header + 56) || le64 (header + 72) != 2 || le32 (header + 80) != 128) return false;
+  for (const auto &role : kPartitions) {
+    if (memcmp (entries, role.type, 16) || memcmp (entries + 16, role.guid, 16) ||
+        le64 (entries + 32) != role.first || le64 (entries + 40) != role.last || le64 (entries + 48) ||
+        !rootEntryNamed (entries, role.name)) return false;
+    for (size_t i = 56 + 2 * strlen (role.name); i < 128; ++i) if (entries[i]) return false;
+    entries += 128;
+  }
+  for (size_t i = 0; i < kTableBytes - 4 * 128; ++i) if (entries[i]) return false;
+  return true;
+}
+
+// Q8B publishes the backup before the primary. Also check an old primary against a new
+// backup after an interrupted upgrade. Both copies fit in permanent DMA scratch space.
+static bool mirrorMatches (const uint8_t *header, uint8_t *entries)
+{
+  if (le64 (header + 32) != kLunBlocks - 1 || le32 (header + 80) != 128) return true;
+  const uint64_t tableLba = kLunBlocks - 1 - kTableBlocks;
+  uint8_t *backup = entries + kTableBytes;
+  if (hostRead4k (0, tableLba, kTableBlocks + 1, backup) != kIOReturnSuccess) return false;
+  const uint8_t *other = backup + kTableBytes;
+  return !memcmp (entries, backup, kTableBytes) && !memcmp (header, other, 16) && !le32 (other + 20) &&
+         le64 (other + 24) == kLunBlocks - 1 && le64 (other + 32) == 1 && !memcmp (header + 40, other + 40, 32) &&
+         le64 (other + 72) == tableLba && !memcmp (header + 80, other + 80, 12) &&
+         rootCrc32 (other, le32 (other + 12), true) == le32 (other + 16);
+}
+} // namespace q8bV2
+
+// Validate the LUN 0 GPT before reading SHNGROOT. A damaged split layout must never
+// fall back to the legacy partition search. The manifest has its own status below.
 static bool findRootLayout (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
@@ -96,6 +184,8 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT usable range";
     return false;
   }
+  uint8_t primary[92];
+  memcpy (primary, gScratch, sizeof (primary));
   gRootDiagnostic.stage = "GPT entries";
   if (hostRead4k (0, entriesLba, blocks, gScratch) != kIOReturnSuccess) {
     *why = "GPT entries read";
@@ -105,10 +195,10 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  static const char wanted[] = "userdata";
-  bool found = false;
+  bool found = false, split = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
+    if (q8bV2::hasRole (entry)) split = true;
     if (!rootEntryUsed (entry)) continue;
     uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);
     if (entryFirst < first || entryLast < entryFirst || entryLast > last) {
@@ -122,14 +212,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         return false;
       }
     }
-    bool match = true;
-    for (unsigned c = 0; c < sizeof (wanted); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
+    if (rootEntryNamed (entry, "userdata")) {
       if (found) {
         *why = "duplicate userdata partition";
         return false;
@@ -139,8 +222,20 @@ static bool findRootLayout (RootLayout *layout, const char **why)
       found = true;
     }
   }
-  if (!found || layout->userdataLast < layout->userdataFirst) {
+  if (split) {
+    if (found || !q8bV2::matches (primary, gScratch)) {
+      *why = "incomplete or mixed Q8B GPT";
+      return false;
+    }
+    layout->q8bV2 = true;
+    layout->userdataFirst = q8bV2::kSystem.first;
+    layout->userdataLast = q8bV2::kSystem.last;
+  } else if (!found) {
     *why = "no userdata partition";
+    return false;
+  }
+  if (!q8bV2::mirrorMatches (primary, gScratch)) {
+    *why = "Q8B backup GPT mismatch";
     return false;
   }
   gRootDiagnostic.first = layout->userdataFirst;
@@ -162,7 +257,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     layout->manifestStatus = 2;
     // Version 1 holds windows only. Version 2 adds data objects (flags 3, 4096-byte blocks), which are read
     // by the kernel and never published as block devices; a version 1 parser refuses such a manifest.
-    if ((version == 1 && n && n <= 4) || (version == 2 && n && n <= 8)) {
+    if ((version == 1 && !layout->q8bV2 && n && n <= 4) || (version == 2 && n && n <= 8)) {
       SHA256_CTX context;
       uint8_t digest[32];
       SHA256_Init (&context);
@@ -173,6 +268,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         uint64_t partitionBytes = (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
         layout->manifestStatus = 4;
         bool bounds = imageBytes >= 4096 && !(imageBytes & 4095) && imageBytes <= partitionBytes;
+        if (layout->q8bV2 && imageBytes != q8bV2::kRootBlocks * 4096) bounds = false;
         for (uint32_t index = 0; index < n && bounds; index++) {
           const uint8_t *entry = gScratch + 24 + 128 * index;
           uint64_t offset = le64 (entry + 32), size = le64 (entry + 40);

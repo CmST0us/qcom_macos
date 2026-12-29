@@ -14,6 +14,7 @@ import zlib
 from pathlib import Path
 
 import m4_standalone
+from ufs_layout import ARCHIVE, BLOCK, FULL, INIT_DATA, LOADER, NO_PATCH, TOOL_PINS
 from mk_esp_image import image_config, m5_metadata, read_m5_esp, sha256_file
 
 EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
@@ -272,6 +273,174 @@ echo "[flash-fastboot] DONE"
 '''
 
 
+INSTALL_EDL_SH = r'''#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+exec "${Q8B_PYTHON:-python3}" -B ./install-ufs.py "$@"
+'''
+
+INSTALL_FASTBOOT_SH = r'''#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+echo "Q8B GPT v2: EFI rescue only. Use the release matching the installed system and Data seed."
+echo "Full installation via EDL: python3 -I -B Q8B-Install.zip --install --dry-run"
+case "$#:${1-}" in
+  0:|1:--dry-run)
+    echo "DRY-RUN: ANDROID_SERIAL=tcp:<host>:<port> ./flash-fastboot.sh --yes restores esp.img to efi."
+    echo "USB Fastboot supports individual ESP files only."
+    exit 0 ;;
+  1:--yes) ;;
+  *) echo "Usage: flash-fastboot.sh [--dry-run|--yes]" >&2; exit 2 ;;
+esac
+
+exec "${Q8B_PYTHON:-python3}" -I -B - <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+
+SIZES = @SIZES@
+USB = "Q8B-MACOS-01"
+serial = os.environ.get("ANDROID_SERIAL") or USB
+client = [os.environ.get("FASTBOOT_BIN") or "fastboot", "-s", serial]
+
+
+def probe(*args):
+    result = subprocess.run([*client, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, timeout=15)
+    if result.returncode:
+        raise SystemExit(f"Fastboot {' '.join(args)} failed: {result.stdout.strip()}")
+    return [line.strip().removeprefix("(bootloader)").strip() for line in result.stdout.splitlines()]
+
+
+def check_target():
+    tcp = re.fullmatch(r"tcp:([a-zA-Z0-9_.-]+):([0-9]{1,5})", serial)
+    if serial != USB and not (tcp and 1 <= int(tcp[2]) <= 65535):
+        raise SystemExit("Set ANDROID_SERIAL=tcp:<host>:<port> for Q8B UEFI Fastboot")
+    variables = {}
+    for line in probe("getvar", "all"):
+        key, sep, value = line.partition(": ")
+        if sep:
+            if key in variables:
+                raise SystemExit(f"Duplicate Fastboot variable: {key}")
+            variables[key] = value.strip()
+
+    def expect(name, value):
+        if variables.get(name) != value:
+            raise SystemExit(f"Incompatible Fastboot {name}: expected {value}")
+
+    def size(name):
+        value = variables.get(name, "")
+        if not re.fullmatch(r"0[xX][0-9a-fA-F]{1,16}", value):
+            raise SystemExit(f"Invalid Fastboot {name}")
+        return int(value, 16)
+
+    expect("product", "Q8B-SC8280XP")
+    expect("serialno", USB)
+    if variables.get("is-userspace") == "yes":
+        status = probe("oem", "status")
+        if (serial != USB or not any(line.startswith("transport=usb ") for line in status)
+                or "esp=ok" not in status or "boot=standalone" not in status):
+            raise SystemExit("USB file rescue requires a mounted standalone Q8B ESP. Check fastboot oem status.")
+        expect("partition-type:darwinboot", "file")
+        raise SystemExit('USB Fastboot supports individual ESP files only. For a verified matching driver use '
+                         'fastboot -s Q8B-MACOS-01 flash darwinboot "$DRIVER"')
+    expect("is-userspace", "no")
+    if not tcp:
+        raise SystemExit("EFI partition rescue requires ANDROID_SERIAL=tcp:<host>:<port>")
+    if not SIZES["efi"] <= size("max-download-size") <= 0x24000000:
+        raise SystemExit("Incompatible max-download-size for a single raw EFI download")
+    for label, expected in SIZES.items():
+        expect("partition-type:" + label, "vfat" if label == "efi" else "raw")
+        if size("partition-size:" + label) != expected:
+            raise SystemExit(f"Incompatible GPT v2 partition-size:{label}")
+    # getvar also lists protected GPT entries. Only a validated disk exposes lun0=ok.
+    status = [line for line in probe("oem", "status") if line.startswith(("esp=", "transport="))]
+    if len(status) != 1 or not re.fullmatch(r"esp=ok lun0=ok auto_boot=(yes|no) gpt_parts=4", status[0]):
+        raise SystemExit("Q8B UEFI Fastboot did not confirm the GPT v2 LUN 0 target")
+
+
+def stage_esp(destination):
+    image = Path("esp.img")
+    info = json.loads(Path("build-info.json").read_bytes())
+    if (info["layout_version"] != 2 or info["layout"] != "standalone" or info["sector_size"] != 4096
+            or type(info["lun"]) is not int or info["lun"] != 0
+            or info["boot_mode"] != "auto" or info["boot_profile"] != "m5-init"):
+        raise SystemExit("Expected a standalone Q8B GPT v2 release")
+    metadata = image.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != SIZES["efi"]:
+        raise SystemExit("Invalid esp.img file or size")
+    expected = info["sha256"]["esp.img"]
+    sums = Path("SHA256SUMS").read_text(encoding="ascii").splitlines()
+    if [line for line in sums if line.endswith("  esp.img")] != [expected + "  esp.img"]:
+        raise SystemExit("Invalid SHA256SUMS entry for esp.img")
+    digest = hashlib.sha256()
+    with image.open("rb") as source, destination.open("xb") as target:
+        bpb = source.read(512)
+        if int.from_bytes(bpb[:4], "little") == 0xED26FF3A:
+            raise SystemExit("Android sparse images are unsupported by Q8B Fastboot")
+        if (bpb[82:90] != b"FAT32   " or bpb[510:] != b"\x55\xaa" or bpb[11:13] != b"\x00\x02"
+                or int.from_bytes(bpb[32:36], "little") * 512 != SIZES["efi"]):
+            raise SystemExit("Invalid esp.img FAT32 geometry")
+        source.seek(0)
+        for chunk in iter(lambda: source.read(4 << 20), b""):
+            digest.update(chunk)
+            target.write(chunk)
+    if destination.stat().st_size != SIZES["efi"] or digest.hexdigest() != expected:
+        raise SystemExit("Invalid esp.img SHA-256 or length")
+
+
+try:
+    check_target()
+    # The firmware writes every download at offset zero. Send one verified raw snapshot.
+    with tempfile.TemporaryDirectory() as work:
+        snapshot = Path(work) / "esp.img"
+        stage_esp(snapshot)
+        subprocess.run([*client, "-S", "0", "flash", "efi", snapshot], check=True)
+    subprocess.run([*client, "reboot"], check=True)
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    raise SystemExit(f"Q8B EFI rescue failed: {error}")
+PY
+'''.replace("@SIZES@", repr({p["label"]: p["sectors"] * BLOCK for p in FULL.partitions()}))
+
+PROJECT = Path(__file__).resolve().parents[2]
+INSTALL_SCRIPTS = {
+    "install-ufs.py": PROJECT / "scripts/40-deploy/install-ufs.py",
+    "q8b_edl.py": PROJECT / "scripts/lib/q8b_edl.py",
+    "ufs_layout.py": PROJECT / "scripts/lib/ufs_layout.py",
+    "ufs_sparse.py": PROJECT / "scripts/lib/ufs_sparse.py",
+}
+
+
+def install_files():
+    primary, backup = FULL.gpt()
+    return {"gpt_main0.bin": primary, "gpt_backup0.bin": backup, "zero_4k.bin": bytes(BLOCK),
+            "init-data-v2.bin": INIT_DATA,
+            "rawprogram0.xml": FULL.xml(first_install=False),
+            "rawprogram-install.xml": FULL.xml(first_install=True), "patch0.xml": NO_PATCH,
+            "flash-edl.sh": INSTALL_EDL_SH.encode(), "flash-fastboot.sh": INSTALL_FASTBOOT_SH.encode(),
+            **{name: path.read_bytes() for name, path in INSTALL_SCRIPTS.items()}}
+
+
+def write_install_files(directory):
+    files = install_files()
+    for name, data in files.items():
+        (directory / name).write_bytes(data)
+        if name.endswith(".sh"):
+            (directory / name).chmod(0o755)
+    dl = Path(os.environ.get("Q8B_DL_DIR") or PROJECT / "dl")
+    for name, source in ((ARCHIVE, PROJECT / "docker/vendor" / ARCHIVE),
+                         (LOADER, dl / "q8b-261015" / LOADER)):
+        if not source.is_file() or sha256_file(source) != TOOL_PINS[name]:
+            raise SystemExit(f"Missing or mismatched Q8B installer input: {name}")
+        shutil.copyfile(source, directory / name)
+    return [*files, *TOOL_PINS]
+
+
 def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
     size = image.stat().st_size
     with image.open("rb") as stream:
@@ -283,8 +452,15 @@ def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
     staged = read_m5_esp(image, usb_fastboot=meta["usb_fastboot"])
     data = meta["m3b"]
     graphics = meta["m5"]
+    legacy = data.get("log_reserve_mib") == 1024
     actual = m5_metadata(staged, graphics["original_trustcache_sha256"], data["data_volume_uuid"],
-                         usb_host=usb_host, dpu_mode=dpu_mode, video=video)
+                         usb_host=usb_host, dpu_mode=dpu_mode, video=video, legacy=legacy)
+    if not legacy and "data_pages" in data:
+        from m4_seed_layout import packed_ramdisk
+        identity = packed_ramdisk.seed_identity(*packed_ramdisk.regions(staged["scratch-data.img"]))
+        if (data.get("seed_identity") != identity or data["data_pages"] != FULL.data_pages
+                or data.get("log_reserve_mib") != FULL.log_reserve_mib):
+            raise SystemExit("M5 ESP has incompatible UFS geometry or seed identity")
     if (actual != graphics or any(type(graphics[k]) is not type(v) for k, v in actual.items())
             or data["data_sha256"] != hashlib.sha256(staged["scratch-data.img"]).hexdigest()
             or data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"]).hexdigest()):
@@ -348,7 +524,9 @@ def main() -> int:
     ud_img_sectors = ud_bytes // sector
     if esp_sectors != (efi_last - efi_first + 1):
         raise SystemExit(f"esp.img sector count {esp_sectors} != GPT efi partition {efi_last - efi_first + 1}")
-    if ud_img_sectors > (ud_last - ud_first + 1 - 1024 - bootlog_blocks - 65536):
+    if native and ud_img_sectors != FULL.root_blocks:
+        raise SystemExit("SHNGROOT size differs from the dedicated GPT system slot")
+    if not native and ud_img_sectors > (ud_last - ud_first + 1 - 1024 - bootlog_blocks - 65536):
         raise SystemExit("userdata-root.img exceeds safe userdata capacity (must keep guard + export + BootLog)")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -375,16 +553,38 @@ def main() -> int:
             else:
                 m4_standalone.validate_boot_args(meta["m4"]["boot_args"], usb_host=args.usb_host)
         data = meta.get("m3b", {})
-        if data.get("data_pages") != 2621440 or data.get("log_reserve_mib") != 1024:
-            raise SystemExit("Rebuild the M3b ESP with the fixed Data layout")
-        pages = data["data_pages"]
-        first = ud_last + 1 - data["log_reserve_mib"] * 256 - pages - (pages + 32767) // 32768 - 1
-        if first != 28362415 or ud_first + ud_img_sectors + 1024 > first:
-            raise SystemExit("M3b persistent Data window moved or overlaps the root image")
-    gpt_main, gpt_backup = build_gpt_4k(total_sectors, efi_first, efi_last, ud_first, ud_last)
-    (args.out_dir / "gpt_main0.bin").write_bytes(gpt_main)
-    (args.out_dir / "gpt_backup0.bin").write_bytes(gpt_backup)
-    (args.out_dir / "zero_4k.bin").write_bytes(bytes(sector))
+        if native:
+            if data.get("data_pages") != FULL.data_pages or data.get("log_reserve_mib") != FULL.log_reserve_mib:
+                raise SystemExit("Rebuild the M5 ESP for the full UFS layout")
+            with args.userdata_image.open("rb") as image:
+                root = image.read(BLOCK)
+            if root[:8] != b"SHNGROOT" or root[24:56] != b"OS".ljust(32, b"\0"):
+                raise SystemExit("Expected the first SHNGROOT window to hold the macOS image")
+            data = dict(data, os_sha256=root[80:112].hex(), **FULL.store())
+        else:
+            if data.get("data_pages") != 2621440 or data.get("log_reserve_mib") != 1024:
+                raise SystemExit("Rebuild the M3b ESP with the fixed Data layout")
+            pages = data["data_pages"]
+            first = ud_last + 1 - data["log_reserve_mib"] * 256 - pages - (pages + 32767) // 32768 - 1
+            if first != 28362415 or ud_first + ud_img_sectors + 1024 > first:
+                raise SystemExit("M3b persistent Data window moved or overlaps the root image")
+            data = dict(data, store_first_lba=first)
+    if native:
+        args.copy_userdata = True
+        plan_files = write_install_files(args.out_dir)
+    else:
+        gpt_main, gpt_backup = build_gpt_4k(total_sectors, efi_first, efi_last, ud_first, ud_last)
+        (args.out_dir / "gpt_main0.bin").write_bytes(gpt_main)
+        (args.out_dir / "gpt_backup0.bin").write_bytes(gpt_backup)
+        (args.out_dir / "zero_4k.bin").write_bytes(bytes(sector))
+        write_rawprogram_and_patch(args.out_dir, sector, total_sectors, efi_first, esp_sectors,
+                                   ud_first, ud_img_sectors, bootlog_blocks, earlylog_lba)
+        for fname, content in (("flash-edl.sh", FLASH_EDL_SH), ("flash-fastboot.sh", FLASH_FASTBOOT_SH)):
+            fp = args.out_dir / fname
+            fp.write_text(content, encoding="utf-8")
+            fp.chmod(0o755)
+        plan_files = ("gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawprogram0.xml", "patch0.xml",
+                      "flash-edl.sh", "flash-fastboot.sh")
 
     esp_dst = args.out_dir / "esp.img"
     with tempfile.TemporaryDirectory(dir=args.out_dir) as work:
@@ -411,18 +611,10 @@ def main() -> int:
             candidate.symlink_to(rel_src)
         candidate.replace(ud_dst)
 
-    write_rawprogram_and_patch(args.out_dir, sector, total_sectors, efi_first, esp_sectors,
-                               ud_first, ud_img_sectors, bootlog_blocks, earlylog_lba)
-
-    for fname, content in (("flash-edl.sh", FLASH_EDL_SH), ("flash-fastboot.sh", FLASH_FASTBOOT_SH)):
-        fp = args.out_dir / fname
-        fp.write_text(content, encoding="utf-8")
-        fp.chmod(0o755)
-
     hashes = {}
     hashes["LICENSE.lz4"] = digest(args.out_dir / "LICENSE.lz4")
     hashes["esp.img"] = esp_sha if native else sha256_cached(esp_dst)
-    for fname in ("gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawprogram0.xml", "patch0.xml", "flash-edl.sh", "flash-fastboot.sh"):
+    for fname in plan_files:
         hashes[fname] = digest(args.out_dir / fname)
     hashes["userdata-root.img"] = digest(ud_dst if native else args.userdata_image)
 
@@ -447,9 +639,9 @@ def main() -> int:
         "sha256": hashes,
     }
     if persistent:
-        info["m3b"] = dict(data, store_first_lba=first)
+        info["m3b"] = data
     if native:
-        info["m5"] = meta["m5"]
+        info.update(layout_version=2, partitions=FULL.partitions(), m5=meta["m5"])
     elif resident:
         info["m4"] = meta["m4"]
     (args.out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")

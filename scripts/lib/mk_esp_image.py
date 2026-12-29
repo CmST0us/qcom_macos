@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 import m4_standalone
+from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL
 
 M5_PAYLOAD = ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot",
               "kernel.macho.gpuaddon", "scratch-data.img", "BOOT_ARGS.TXT", "AUTO_BOOT.FLAG")
@@ -36,10 +37,15 @@ def sha256_file(path: Path) -> str:
 
 
 def validate_m5_layout(cfg):
-    # M5 changes the graphics stack only. The verified LUN 0 layout remains
-    # exactly the standalone M4 layout, including both reserved log ranges.
-    base = parse_kv_config(Path(__file__).resolve().parents[2] / "configs/q8b_macos27_edl_m4_defconfig")
-    expected = dict(base, Q8B_BOOT_PROFILE="m5-init", Q8B_TARGET_NAME="q8b-macos27-edl-m5")
+    expected = dict(Q8B_BOOT_PROFILE="m5-init", Q8B_TARGET_NAME="q8b-macos27-edl-m5",
+                    Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto", Q8B_FLASH_METHOD="edl",
+                    Q8B_UFS_LAYOUT="2", Q8B_WANT_DATA_RAMDISK="1", Q8B_SECTOR_SIZE=str(BLOCK),
+                    Q8B_LUN0_TOTAL_SECTORS=str(FULL.total), Q8B_BOOTLOG_BLOCKS=str(FULL.log_blocks),
+                    Q8B_EARLYLOG_START_LBA=str(EARLY_LOG), Q8B_EARLYLOG_COUNT=str(ALIGN - EARLY_LOG),
+                    Q8B_EFI_FIRST_LBA=str(ALIGN), Q8B_EFI_LAST_LBA=str(FULL.system_first - 1),
+                    Q8B_ESP_SIZE_MIB=str(FULL.efi_blocks // ALIGN),
+                    Q8B_USERDATA_FIRST_LBA=str(FULL.system_first), Q8B_USERDATA_LAST_LBA=str(FULL.total - ALIGN - 1),
+                    Q8B_USERDATA_BLOCKS=str(FULL.total - ALIGN - FULL.system_first))
     if any(cfg.get(key) != value for key, value in expected.items()):
         raise SystemExit("M5 requires the standalone Q8B LUN 0 layout and auto boot")
 
@@ -55,7 +61,7 @@ def image_config(path, dpu_mode):
     return cfg
 
 
-def m5_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0, video=False):
+def m5_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0, video=False, legacy=False):
     """Validate the actual stage or FAT bytes before publishing their digests."""
     from stage_payload import memory_map_keys, seed_volume_uuid, validate_install_seed
 
@@ -68,10 +74,10 @@ def m5_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0, vid
     vroot = payload["kernel.macho.vroot"]
     if payload["AUTO_BOOT.FLAG"] != b"1" or not vroot:
         raise SystemExit("Invalid M5 auto boot flag or root policies")
-    m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video)
-    m4_standalone.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video)
+    m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video, legacy=legacy)
+    m4_standalone.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video, legacy=legacy)
     validate_install_seed(seed)
-    if seed_volume_uuid(seed) != data_uuid or data_uuid.encode("ascii") not in kernel:
+    if seed_volume_uuid(seed, full=not legacy) != data_uuid or data_uuid.encode("ascii") not in kernel:
         raise SystemExit("M5 Data volume UUID differs from the kernel or manifest")
     memory_map_keys(adt, m4_standalone.M5_MEMORY_MIB, native=True)
     count = m4_standalone.validate_renderer(addon, trust, resident=True, gpu_mode=4, dpu_mode=dpu_mode)
@@ -215,7 +221,8 @@ def build_esp(args, work):
         validate_staged_files(staged, files, native=native)
         boot_args = staged["BOOT_ARGS.TXT"].decode().removesuffix("\n")
         params = boot_args.split()
-        if ("data-init-empty=1" not in params or "log-reserve=1024" not in params
+        reserve = FULL.log_reserve_mib if native else 1024
+        if ("data-init-empty=1" not in params or f"log-reserve={reserve}" not in params
                 or any(s.startswith("data-reset=") for s in params)):
             raise SystemExit("Restage with blank-only Data initialization")
         if native:
@@ -290,10 +297,12 @@ def build_esp(args, work):
             "data_volume_uuid": manifest["data_volume_uuid"],
             "data_sha256": files["scratch-data.img"]["sha256"],
             "kernel_sha256": files["kernel.macho"]["sha256"],
-            "data_pages": 10 * 1024**3 // 4096,
-            "log_reserve_mib": 1024,
+            "data_pages": struct.unpack_from("<Q", staged["scratch-data.img"], 16)[0] // BLOCK,
+            "log_reserve_mib": reserve,
         }
     if native:
+        from m4_seed_layout import packed_ramdisk
+        meta["m3b"]["seed_identity"] = packed_ramdisk.seed_identity(*packed_ramdisk.regions(staged["scratch-data.img"]))
         meta["m5"] = graphics
     elif resident:
         meta["m4"] = {

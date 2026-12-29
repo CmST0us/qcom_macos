@@ -4,15 +4,19 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import struct
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from test_m4_standalone import m5_stage_fixture
+from test_m4_standalone import m5_stage_fixture, seed_fixture
+from uuid import UUID
 import mk_edl_bundle as edl
 import mk_esp_image as esp
 
@@ -200,7 +204,16 @@ class Release(unittest.TestCase):
 
     def test_cli_checks_the_package_read_only(self):
         # Keep the actual ESP geometry (sparse file) and scale just the synthetic SHNGROOT to one block.
-        _, pins = self.build_resident_esp()
+        image, pins = self.build_resident_esp()
+        # This fixture intentionally exercises the historical two-partition package.
+        data = self.info["m3b"]
+        legacy = seed_fixture(UUID(data["data_volume_uuid"]))
+        graphics = self.info["m5"]
+        graphics["boot_args"] = graphics["boot_args"].replace("log-reserve=32", "log-reserve=1024")
+        data.update(data_pages=2621440, log_reserve_mib=1024, data_sha256=hashlib.sha256(legacy).hexdigest())
+        data.pop("seed_identity")
+        for name, content in (("BOOT_ARGS.TXT", graphics["boot_args"].encode("ascii")), ("scratch-data.img", legacy)):
+            esp.run_mtools(["mcopy", "-o", "-i", str(image), "-", f"::/EFI/Q8B/{name}"], content)
         self.info["partitions"][1]["image_sectors"] = 1
         self.write_xml()
         header = struct.pack("<8sIIQ", b"SHNGROOT", 2, 1, 4096).ljust(4064, b"\0")
@@ -247,6 +260,155 @@ class Release(unittest.TestCase):
             esp.run_mtools(["mattrib", "-i", str(image), "+h", flag])
             with self.assertRaisesRegex((SystemExit, ValueError), "auto boot flag|单次启动"):
                 os1.verify_boot(image, self.info, 512)
+
+
+class FastbootRescue(unittest.TestCase):
+    TCP = "tcp:127.0.0.1:15554"
+    USB = "Q8B-MACOS-01"
+    STATUS = "(bootloader) esp=ok lun0=ok auto_boot=yes gpt_parts=4"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.package = Path(directory.name)
+        self.script = self.package / "flash-fastboot.sh"
+        self.script.write_bytes(edl.install_files()[self.script.name])
+        self.image = self.package / "esp.img"
+        self.log = self.package / "calls"
+        self.fastboot = self.package / "fastboot"
+        self.fastboot.write_text(r"""#!/usr/bin/env bash
+set -eu
+echo "$*" >> "$FB_LOG"
+[ "$1" = -s ]
+shift 2
+case "$*" in
+  "getvar all") echo "$FB_VARS" >&2 ;;
+  "oem status") echo "$FB_STATUS" >&2 ;;
+  "-S 0 flash efi "*)
+    [ "$#" = 5 ]
+    cmp "$5" esp.img
+    if [ "$FB_FAIL" = flash ]; then exit 1; fi ;;
+  reboot) ;;
+  *) exit 99 ;;
+esac
+[ "$*" != "$FB_FAIL" ]
+""")
+        self.fastboot.chmod(0o755)
+        self.variables = {"product": "Q8B-SC8280XP", "serialno": self.USB,
+                          "is-userspace": "no", "max-download-size": "0x24000000"}
+        for part in edl.FULL.partitions():
+            name = part["label"]
+            self.variables["partition-type:" + name] = "vfat" if name == "efi" else "raw"
+            self.variables["partition-size:" + name] = hex(part["sectors"] * edl.BLOCK)
+
+    def invoke(self, *args, serial=TCP, status=STATUS, fail="", extra=""):
+        variables = "".join(f"(bootloader) {k}: {v}\n" for k, v in self.variables.items())
+        self.log.write_text("")
+        env = dict(os.environ, PATH=str(self.package) + os.pathsep + os.environ["PATH"],
+                   Q8B_PYTHON=sys.executable, FASTBOOT_BIN=str(self.fastboot), ANDROID_SERIAL=serial,
+                   FB_LOG=str(self.log), FB_VARS=variables + extra, FB_STATUS=status, FB_FAIL=fail,
+                   FLASH_CONFIRM="1")
+        result = subprocess.run(["bash", self.script, *args], cwd=self.package.parent, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        prefix = f"-s {serial or self.USB} "
+        self.calls = self.log.read_text().splitlines()
+        self.assertTrue(all(line.startswith(prefix) for line in self.calls), self.calls)
+        self.calls = [line[len(prefix):] for line in self.calls]
+        return result
+
+    def refused(self, message, **options):
+        result = self.invoke("--yes", **options)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(message, result.stdout)
+        self.assertTrue(all(call in ("getvar all", "oem status") for call in self.calls), self.calls)
+
+    def test_preview_and_invalid_arguments_never_contact_fastboot(self):
+        for args in ((), ("--dry-run",)):
+            result = self.invoke(*args)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("EFI rescue only", result.stdout)
+            self.assertIn("Q8B-Install.zip --install --dry-run", result.stdout)
+            self.assertIn("ANDROID_SERIAL=tcp:", result.stdout)
+            self.assertEqual(self.calls, [])
+        for args in (("--yes", "--dry-run"), ("--dry-run", "--yes"), ("--install",), ("--yes", "efi")):
+            self.assertEqual(self.invoke(*args).returncode, 2)
+            self.assertEqual(self.calls, [])
+
+    def test_usb_file_mode_only_offers_verified_standalone_driver_recovery(self):
+        status = ("(bootloader) transport=usb udc=a600000.usb root=initramfs\n"
+                  "(bootloader) esp=ok\n(bootloader) boot=standalone")
+        self.variables = {k: v for k, v in self.variables.items() if not k.startswith("partition-")}
+        self.variables.update({"is-userspace": "yes", "partition-type:darwinboot": "file"})
+        self.refused('fastboot -s Q8B-MACOS-01 flash darwinboot "$DRIVER"', serial="", status=status)
+        self.assertEqual(self.calls, ["getvar all", "oem status"])
+        for wrong in ("esp=ok", "boot=standalone", "transport=usb"):
+            self.refused("mounted standalone", serial=self.USB, status=status.replace(wrong, "unknown"))
+        self.refused("mounted standalone", status=status)
+        self.variables["partition-type:darwinboot"] = "raw"
+        self.refused("partition-type:darwinboot", serial=self.USB, status=status)
+
+    def test_incompatible_targets_fail_before_any_write(self):
+        for name, value in (("product", "Q8B-SC8280XP-other"), ("serialno", "other"),
+                            ("is-userspace", ""), ("max-download-size", "0x1fffffff"),
+                            ("max-download-size", "0x24000000junk"), ("partition-type:efi", "file"),
+                            ("partition-size:efi", "0x10000000"), ("partition-size:macos-system", "0x1"),
+                            ("partition-type:macos-data", "vfat"), ("partition-size:q8b-log", "")):
+            with self.subTest(name=name, value=value), patch.dict(self.variables, {name: value}):
+                self.refused(name)
+        self.refused("Duplicate", extra="(bootloader) product: Q8B-SC8280XP")
+        self.refused("ANDROID_SERIAL", serial="udp:127.0.0.1:5554")
+        self.refused("ANDROID_SERIAL", serial=self.USB)
+        self.refused("LUN 0", status=self.STATUS.replace("lun0=ok", "lun0=missing"))
+        self.refused("LUN 0", status=self.STATUS.replace("gpt_parts=4", "gpt_parts=2"))
+        self.refused("LUN 0", status=self.STATUS + "\n(bootloader) transport=usb")
+        for command in ("getvar all", "oem status"):
+            self.refused(command + " failed", fail=command)
+
+    def prepare_image(self):
+        # Use the real GPT v2 length with sparse backing. No system image is present.
+        with self.image.open("wb") as stream:
+            stream.truncate(edl.FULL.efi_blocks * edl.BLOCK)
+        esp.run_mtools(["mformat", "-F", "-i", str(self.image), "::"])
+        digest = esp.sha256_file(self.image)
+        info = dict(layout_version=2, layout="standalone", lun=0, sector_size=edl.BLOCK,
+                    boot_mode="auto", boot_profile="m5-init", sha256={"esp.img": digest})
+        (self.package / "build-info.json").write_text(json.dumps(info))
+        (self.package / "SHA256SUMS").write_text(f"{digest}  esp.img\n")
+
+    def test_only_a_complete_raw_efi_flash_can_trigger_reboot(self):
+        self.prepare_image()
+        for failure, code in (("", 0), ("flash", 1)):
+            with self.subTest(failure=failure):
+                result = self.invoke("--yes", fail=failure)
+                self.assertEqual(result.returncode, code, result.stdout)
+                self.assertEqual(self.calls[:2], ["getvar all", "oem status"])
+                self.assertTrue(self.calls[2].startswith("-S 0 flash efi "), self.calls)
+                snapshot = Path(self.calls[2].split(" ", 4)[-1])
+                self.assertEqual(snapshot.name, "esp.img")
+                self.assertFalse(snapshot.exists())
+                self.assertEqual(self.calls[3:], [] if failure else ["reboot"])
+
+    def test_efi_size_geometry_and_digest_are_checked_before_flash(self):
+        self.prepare_image()
+        sums = self.package / "SHA256SUMS"
+        original = sums.read_text()
+        for invalid in ("", original * 2, "0" * 64 + "  esp.img\n"):
+            sums.write_text(invalid)
+            self.refused("SHA256SUMS")
+        sums.write_text(original)
+        with self.image.open("r+b") as stream:
+            stream.seek(-1, 2)
+            stream.write(b"X")
+        self.refused("esp.img SHA-256")
+        with self.image.open("r+b") as stream:
+            stream.seek(11)
+            stream.write(b"\0\x10")
+        self.refused("FAT32")
+        with self.image.open("r+b") as stream:
+            stream.write(struct.pack("<I", 0xED26FF3A))
+        self.refused("Android sparse")
+        self.image.write_bytes(b"truncated")
+        self.refused("esp.img file or size")
 
 
 if __name__ == "__main__":

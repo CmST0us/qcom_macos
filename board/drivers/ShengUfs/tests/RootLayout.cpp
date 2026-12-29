@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#define OPENSSL_SUPPRESS_DEPRECATED
-#include <openssl/sha.h>
+#include "RootTestDigest.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

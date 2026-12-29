@@ -27,10 +27,19 @@ edl-bundle:
 		--config "configs/$(Q8B_CONFIG)" \
 		--esp-image "build/images/$(Q8B_TARGET_NAME)/esp.img" \
 		--userdata-image "third_party/UniXNU/out/q8b/macos-27.3-26C5035r/q8b_macos/userdata/userdata-root.img" \
-		--out-dir "out/release/$(Q8B_TARGET_NAME)" \
+		--out-dir "$(Q8B_ENV_OUT_DIR)/release/$(Q8B_TARGET_NAME)" \
 		$(Q8B_STANDALONE_DPU) $(Q8B_STANDALONE_VIDEO) \
 		$(if $(filter 1,$(M4_USB)),--usb-host,) \
 		$(if $(filter 1,$(Q8B_USB_FASTBOOT)),--usb-fastboot,) \
 		$(if $(filter 1,$(Q8B_COPY_USERDATA)),--copy-userdata,))
 
 fastboot-bundle: edl-bundle
+
+.PHONY: os-package
+OS_INSTALL_DIR ?= $(Q8B_OUT_DIR)/install/q8b-macos27
+# APFS user templates and the portable kit are always produced on the host.
+OS_PACKAGE_SOURCE = $(if $(filter release edl-bundle,$(MAKECMDGOALS)),$(Q8B_RELEASE_DIR),$(OS1_RELEASE))
+os-package:
+	@"$(Q8B_PYTHON)" -I -B "$(Q8B_TOP)/scripts/30-storage/build-install-kit.py" \
+		--release "$(OS_PACKAGE_SOURCE)" --out "$(OS_INSTALL_DIR)" --pack \
+		$(if $(OS_IMAGE),--os "$(OS_IMAGE)",)

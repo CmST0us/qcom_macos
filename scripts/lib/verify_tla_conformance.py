@@ -6,10 +6,17 @@ import argparse
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
+from contextlib import redirect_stdout
+from importlib import import_module
 from pathlib import Path
+from unittest.mock import patch
+from uuid import UUID
+from xml.etree import ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPECS_DIR = REPO_ROOT / "specs" / "tla"
@@ -42,6 +49,7 @@ def find_tla2tools() -> Path | None:
         "/opt/homebrew/share/tla/tla2tools.jar",
         "/opt/tla/tla2tools.jar",
         str(REPO_ROOT / "tools/tla2tools.jar"),
+        str(REPO_ROOT / "docker/vendor/tla2tools.jar"),
     ]
     for c in candidates:
         if c and Path(c).is_file():
@@ -106,6 +114,181 @@ def source_order_checker(model: str, root: Path, errors: list[str]):
                 return
 
     return ordered
+
+
+# Disk ABI, independent of the layout and package generators.
+V2_INIT_BLOCK = b"Q8BINIT2" + bytes(4088)
+V2_SLOTS = (
+    ("efi", 256, 131327, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA"),
+    ("macos-system", 131328, 4430079, "5D59B988-F356-5BC0-897B-DC32E8B698DE", "E5D704F9-4D0C-5C18-9E4F-2A934A369D89"),
+    ("macos-data", 4430080, 31237887, "E4499E69-C08A-5323-8AF9-9713DC7FCC57", "5F5CA125-A768-5251-8F14-8F431F07CD73"),
+    ("q8b-log", 31237888, 31246079, "51DA5B7E-AF33-58E7-8B27-683BBEF04F77", "8F127FF0-8F61-55B4-AB10-E68C04ACBB6A"),
+)
+
+
+def check_ufs_plan() -> None:
+    """Compare the packaged bytes and write extents with the fixed LUN 0 contract."""
+    from mk_edl_bundle import install_files
+    from mk_esp_image import parse_kv_config, validate_m5_layout
+    from ufs_layout import BLOCK, FULL, PACKAGE_FILES
+
+    validate_m5_layout(parse_kv_config(REPO_ROOT / "configs/q8b_macos27_edl_m5_defconfig"))
+    files = install_files()
+    primary, backup = files["gpt_main0.bin"], files["gpt_backup0.bin"]
+    entries = b"".join(struct.pack("<16s16sQQQ72s", UUID(kind).bytes_le, UUID(ident).bytes_le,
+                                   first, last, 0, label.encode("utf-16le"))
+                       for label, first, last, kind, ident in V2_SLOTS).ljust(128 * 128, b"\0")
+    if (BLOCK != 4096 or FULL.total != 31246336 or (primary, backup) != FULL.gpt()
+            or len(primary) != 6 * BLOCK or primary[510:512] != b"\x55\xaa"
+            or struct.unpack_from("<B3xII", primary, 450) != (0xee, 1, 31246335)
+            or primary[2 * BLOCK:] != entries or backup[:-BLOCK] != entries):
+        raise ValueError("GPT v2 slot order, bounds, GUIDs, attributes or mirror differ")
+    headers = ((primary[BLOCK:2 * BLOCK], 1, 31246335, 2), (backup[-BLOCK:], 31246335, 1, 31246331))
+    for header, here, other, table in headers:
+        crc = zlib.crc32(header[:16] + bytes(4) + header[20:92])
+        if struct.unpack_from("<8sIIIIQQQQ16sQIII", header) != (
+                b"EFI PART", 0x10000, 92, crc, 0, here, other, 256, 31246079,
+                UUID("8A4E5138-4200-4D41-834F-533237323032").bytes_le, table, 128, 128, zlib.crc32(entries)):
+            raise ValueError(f"GPT header, usable range or CRC mismatch at LBA {here}")
+
+    patches = ET.fromstring(files["patch0.xml"])
+    if files["zero_4k.bin"] != bytes(BLOCK) or patches.tag != "patches" or len(patches):
+        raise ValueError("expected a zero log block and no GPT patches")
+    if PACKAGE_FILES.count("init-data-v2.bin") != 1 or files.get("init-data-v2.bin") != V2_INIT_BLOCK:
+        raise ValueError("DataInit requires a separate 4096-byte Q8BINIT2 block with zero padding")
+    for first, name in ((True, "rawprogram-install.xml"), (False, "rawprogram0.xml")):
+        plan = [("macos-system", "userdata-root.img", 131328, 4297728),
+                ("EarlyLogClear", "zero_4k.bin", 16, 1), ("BootLogClear", "zero_4k.bin", 31237888, 1)]
+        if first:
+            plan.append(("DataInit", "init-data-v2.bin", 4430080, 1))
+        plan.extend([("efi", "esp.img", 256, 131072), ("BackupGPT", "gpt_backup0.bin", 31246331, 5),
+                     ("PrimaryGPT", "gpt_main0.bin", 0, 6)])
+        xml = ET.fromstring(files[name])
+        if xml.tag != "data" or len(xml) != len(plan) or list(FULL.programs(first_install=first)) != plan:
+            raise ValueError(f"{name} and installer must use the same ordered extents")
+        for node, (label, filename, start, count) in zip(xml, plan):
+            expected = dict(label=label, filename=filename, start_sector=str(start), num_partition_sectors=str(count),
+                            physical_partition_number="0", SECTOR_SIZE_IN_BYTES="4096", file_sector_offset="0", sparse="false")
+            if (node.tag != "program" or len(node) or not expected.items() <= node.attrib.items()
+                    or int(node.attrib["start_byte_hex"], 0) != start * BLOCK):
+                raise ValueError(f"{name} incorrect range or target for {label}")
+
+    errors = []
+    ordered = source_order_checker("UfsPartitionSafety", REPO_ROOT, errors)
+    ordered("scripts/40-deploy/os-install.py", "class FirstAccount:", "def __call__(",
+            'installer.put("Data pending", FULL.store_first, b"Q8BPEND1"',
+            'installer.put("Data pages", FULL.page_first + first,', 'installer.put("Data bitmap", FULL.store_first + 1,',
+            'b"SHNGDATA"', 'installer.put("Data commit", FULL.store_first, header)',
+            "installer.read(FULL.store_first, FULL.metadata_blocks)")
+    if errors:
+        raise ValueError(errors[0])
+
+
+def check_data_boot() -> None:
+    """Check runtime admission, marker readback and ESP-only update preflight."""
+    from ufs_layout import BLOCK, FULL
+
+    if FULL.store() != dict(store_first_lba=4430080, metadata_blocks=820, page_first_lba=4430900,
+                            data_pages=26806988, data_bytes=109801422848, log_reserve_mib=32):
+        raise ValueError("SHNGDATA v1 geometry or log reserve changed")
+
+    errors = []
+    ordered = source_order_checker("M3bDataBoot", REPO_ROOT, errors)
+    ordered("scripts/20-kernel/prepare-m3b-ramblock.sh", "init-empty.patch", "direct-store.patch")
+    ordered("board/patches/ramblock/init-empty.patch",
+            'bool initEmpty = PE_parse_boot_argn("data-init-empty", &init, sizeof init) && init == 1;')
+    ordered("board/patches/ramblock/direct-store.patch",
+            "kBlock = 4096;", "kHeaderBytes = 64;", f"kQ8BDataPages = {FULL.data_pages};",
+            "if (pages == kQ8BDataPages)", 'reset = initEmpty && !memcmp (block, "Q8BINIT2", 8);',
+            "if (reset)", "i = 8; i < kBlock; ++i) if (block[i]) return Open::Failed;",
+            "else if (header == 0)", "if (!generation) return Open::Failed;",
+            "i = kHeaderBytes; i < kBlock; ++i) if (block[i]) return Open::Failed;",
+            "else if (initEmpty)", "reset = occupied == 0;",
+            "if (pages == kQ8BDataPages && !total) return Open::Failed;", "return Open::Resumed;")
+    if errors:
+        raise ValueError(errors[0])
+
+    seed = bytes(range(32))
+
+    def committed_header(generation):
+        # Give even the zero-generation case the correct seed and CRC.
+        fields = struct.pack("<8sIIQ32sI", b"SHNGDATA", 1, 64, FULL.data_pages, seed, generation)
+        return (fields + struct.pack("<I", zlib.crc32(fields))).ljust(BLOCK, b"\0")
+
+    header = committed_header(1)
+    bitmap = b"\x01" + bytes((FULL.metadata_blocks - 1) * BLOCK - 1)
+    primary, backup = FULL.gpt()
+    disk = {0: primary, FULL.total - 5: backup, FULL.store_first: header + bitmap}
+    actions = []
+
+    # The image transfers are stubbed. Supply the final on-disk bytes to deploy().
+    class MemoryInstaller(import_module("install-ufs").Installer):
+        def read(self, lba, blocks):
+            return bytes(disk[lba][:blocks * BLOCK])
+
+        def image(self, package, pieces, op, *, verify_only=False):
+            actions.append((op, verify_only))
+
+    device = MemoryInstaller(None, None)
+    info = {"m3b": {"seed_identity": seed.hex()}}
+    device.deploy(None, info, {}, install=False)
+    if actions != [(("macos-system", "userdata-root.img", 131328, 4297728), True),
+                   (("efi", "esp.img", 256, 131072), False)]:
+        raise ValueError("update must verify the system and write only the ESP")
+
+    def reject_update(reason):
+        actions.clear()
+        try:
+            device.deploy(None, info, {}, install=False)
+        except ValueError:
+            if not actions:
+                return
+        raise ValueError(f"update must reject {reason} before transferring images")
+
+    disk[FULL.total - 5] = bytes(len(backup))
+    reject_update("mismatched GPT")
+    disk[FULL.total - 5] = backup
+    invalid_headers = {
+        "zero header": bytes(BLOCK),
+        "unconsumed marker": V2_INIT_BLOCK,
+        "pending account": b"Q8BPEND1".ljust(BLOCK, b"\0"),
+        "zero generation": committed_header(0),
+        "nonzero reserved byte": header[:-1] + b"\x01",
+    }
+    for reason, invalid in invalid_headers.items():
+        disk[FULL.store_first] = invalid + bitmap
+        reject_update(reason)
+    disk[FULL.store_first] = header + bytes(len(bitmap))
+    reject_update("empty bitmap")
+
+    actions.clear()
+    disk[FULL.store_first] = V2_INIT_BLOCK
+    device.deploy(None, info, {}, install=True)
+    plan = [(op, False) for op in FULL.programs(first_install=True)]
+    if actions != plan:
+        raise ValueError("engineering install must follow the complete DataInit plan")
+    for invalid in (bytes(BLOCK), V2_INIT_BLOCK[:-1] + b"\x01"):
+        actions.clear()
+        disk[FULL.store_first] = invalid
+        try:
+            device.deploy(None, info, {}, install=True)
+        except ValueError:
+            continue
+        raise ValueError("engineering install accepted an invalid initialization marker on readback")
+
+    # FirstAccount replaces DataInit at its exact position, before any ESP or GPT writes.
+    init_index = plan.index((("DataInit", "init-data-v2.bin", FULL.store_first, 1), False))
+
+    def personalize(installer, identity):
+        if installer is not device or identity != seed.hex() or actions != plan[:init_index]:
+            raise ValueError("personal install must commit Data at DataInit")
+        disk[FULL.store_first] = header + bitmap
+
+    actions.clear()
+    disk[FULL.store_first] = V2_INIT_BLOCK
+    device.deploy(None, info, {}, install=True, personalize=personalize)
+    if actions != plan[:init_index] + plan[init_index + 1:]:
+        raise ValueError("personal install must replace the engineering marker with the account transaction")
 
 
 def check_boot_pipeline_conformance() -> list[str]:
@@ -408,6 +591,17 @@ def main() -> int:
     model = parser.parse_args().model
     specs = (model,) if model else SPECS
     errs = run_tlc_specs(specs)
+    paths = [str(REPO_ROOT / "scripts" / folder) for folder in ("lib", "40-deploy")]
+    for name, check in (("UfsPartitionSafety", check_ufs_plan), ("M3bDataBoot", check_data_boot)):
+        if name not in specs:
+            continue
+        try:
+            with patch.object(sys, "path", paths + sys.path), redirect_stdout(None):
+                check()
+        except (OSError, ValueError, KeyError, TypeError, ImportError, struct.error, ET.ParseError, SystemExit) as error:
+            errs.append(f"CONFORMANCE FAIL: {name}: {error}")
+        else:
+            print(f"[tla-check] PASS {name} installation contract")
     if "BootPipelineLifecycle" in specs:
         errs.extend(check_boot_pipeline_conformance())
     if "M4Console" in specs:

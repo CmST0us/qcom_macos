@@ -1,4 +1,5 @@
-# Standalone GOP + NativeAdrenoMetal, standard Setup Assistant on a fresh Data seed
+# Dedicated GPT system, full-size persistent Data and health log. USERDATA spans the three slots.
+Q8B_UFS_LAYOUT=2
 Q8B_TARGET_NAME=q8b-macos27-edl-m5
 Q8B_FLASH_LAYOUT=standalone
 Q8B_BOOT_MODE=auto

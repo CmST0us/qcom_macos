@@ -21,6 +21,7 @@ BUILD = TOP / "build"
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from mk_edl_bundle import build_gpt_4k, crc32, write_rawprogram_and_patch  # noqa: E402
 from mk_esp_image import run_mtools  # noqa: E402
+from ufs_layout import FULL, INIT_DATA, NO_PATCH  # noqa: E402
 
 # Standalone 26C5035r, LUN 0. Only the tests substitute a smaller layout.
 BLOCK = 4096
@@ -70,7 +71,15 @@ def image_hashes(release):
     return hashes
 
 
-def checked_plan(release, work):
+def checked_plan(release, work, *, full=False):
+    if full:
+        for name, expected in (("rawprogram0.xml", FULL.xml(first_install=False)),
+                               ("rawprogram-install.xml", FULL.xml(first_install=True)), ("patch0.xml", NO_PATCH)):
+            with release_file(release / name, len(expected)) as stream:
+                if stream.read() != expected:
+                    raise ValueError(f"Unexpected production plan in {name}")
+        return [node.attrib for node in ET.fromstring(FULL.xml(first_install=True))], []
+
     # The packager is the allowlist for all six programs and fifteen patches,
     # including order, LUN, filenames, offsets and the exact CRC expressions.
     write_rawprogram_and_patch(work, BLOCK, TOTAL, EFI_FIRST, USER_FIRST - EFI_FIRST,
@@ -150,6 +159,10 @@ def install(disk, release, programs, patches):
     for lba in log_heads():
         disk.seek(lba * BLOCK)
         disk.write(b"\xa5" * BLOCK)
+    if any(program["label"] == "DataInit" for program in programs):
+        # Simulate a former installation that requires a deliberate first-boot request.
+        disk.seek(FULL.store_first * BLOCK)
+        disk.write(b"\xa5" * BLOCK)
     for program in programs:
         name = program["filename"]
         start = sector(program["start_sector"]) * BLOCK
@@ -167,8 +180,11 @@ def install(disk, release, programs, patches):
             apply_patch(disk, patch)
 
 
-def verify_gpt(disk):
-    primary, backup = build_gpt_4k(TOTAL, EFI_FIRST, USER_FIRST - 1, USER_FIRST, TOTAL - 257)
+def verify_gpt(disk, *, full=False):
+    if full:
+        primary, backup = FULL.gpt()
+    else:
+        primary, backup = build_gpt_4k(TOTAL, EFI_FIRST, USER_FIRST - 1, USER_FIRST, TOTAL - 257)
     for label, start, expected, header_lba, table_lba in (
             ("PrimaryGPT", 0, primary, 1, 2), ("BackupGPT", TOTAL - 5, backup, 4, 0)):
         disk.seek(start * BLOCK)
@@ -218,13 +234,18 @@ def boot_payload(disk):
     return start + offset, loader
 
 
-def verify_install(disk, hashes):
+def verify_install(disk, hashes, *, first_install=True):
     disk.flush()
     os.fsync(disk.fileno())
     info = os.fstat(disk.fileno())
     if info.st_size != TOTAL * BLOCK or info.st_blocks * 512 >= info.st_size:
         raise ValueError("Expected sparse LUN 0 geometry")
-    verify_gpt(disk)
+    full = "rawprogram-install.xml" in hashes
+    verify_gpt(disk, full=full)
+    if full and first_install:
+        disk.seek(FULL.store_first * BLOCK)
+        if read_exact(disk, BLOCK) != INIT_DATA:
+            raise ValueError("Missing first-boot Data initialization request")
     for lba in log_heads():
         disk.seek(lba * BLOCK)
         if read_exact(disk, BLOCK) != bytes(BLOCK):
@@ -251,7 +272,7 @@ def recover(disk, backup, hashes):
     start = time.monotonic()
     verify_backup(backup, hashes["esp.img"])
     copy_region(backup, 0, esp_bytes(), disk, EFI_FIRST * BLOCK)
-    verify_install(disk, hashes)
+    verify_install(disk, hashes, first_install=False)
     return time.monotonic() - start
 
 
@@ -332,7 +353,7 @@ def rehearse(release, baseline=None):
         raise ValueError("Expected a local build directory")
     with tempfile.TemporaryDirectory(prefix="os1-rehearsal-", dir=BUILD) as temp:
         work = Path(temp)
-        programs, patches = checked_plan(release, work)
+        programs, patches = checked_plan(release, work, full="rawprogram-install.xml" in hashes)
         # Charge the full programmed extents, independent ESP backup and filesystem headroom.
         programmed = sum(int(p["num_partition_sectors"]) for p in programs) * BLOCK
         required = programmed + esp_bytes() + (64 << 20)

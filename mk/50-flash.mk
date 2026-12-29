@@ -1,4 +1,8 @@
-.PHONY: flash-edl flash-fastboot flash-adb-dev boot-once harvest
+.PHONY: flash-edl flash-fastboot flash-adb-dev boot-once harvest os-install os-update
+
+os-install os-update:
+	@"$(Q8B_PYTHON)" -I -B "$(OS_INSTALL_DIR)/Q8B-Install.zip" \
+		$(if $(filter os-install,$@),--install,--update) $(FLASH_ARGS)
 
 .PHONY: m4-console m4-slirp
 M4_NET ?= 0

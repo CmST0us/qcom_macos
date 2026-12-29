@@ -557,6 +557,8 @@ int main(int argc, char **argv)
     if (!memcmp(&system.f_fsid, &data.f_fsid, sizeof(data.f_fsid)))
         errx(EX_CONFIG, "System and Data must be separate volumes");
     if (!strcmp(argv[1], "1")) {
+        dprintf(STDERR_FILENO, "q8b-data: bsize=%u blocks=%llu available=%llu writable=1\n",
+                data.f_bsize, (unsigned long long)data.f_blocks, (unsigned long long)data.f_bavail);
         prepare_scanout(&data.f_fsid);
         prepare_radio(&data.f_fsid);
     }

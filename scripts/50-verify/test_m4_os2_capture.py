@@ -18,11 +18,20 @@ spec.loader.exec_module(os2)
 
 ARGS = ("-v native-ufs-root=1 native-ufs-coherent=0 data-init-empty=1 data-persist=2 "
         "data-fua=1 log-reserve=1024 log=1 log-display=1 q8b-usb=1 q8b-dpu=3")
+V2_ARGS = ARGS.replace("log-reserve=1024", "log-reserve=32")
 PAGE = 4096
 SIZE = 10 << 30
-SEED = struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, PAGE, SIZE, 1, PAGE, PAGE) + b"A" * PAGE
-IDENTITY = hashlib.sha256(b"SHNGSEED2" + struct.pack("<QQ", SIZE, 1) + b"A" * PAGE).digest()
+V2_PAGES = 26_806_988
+V2_SIZE = 109_801_422_848
 PRIVATE = "sensitive-fixture-never-echo"
+
+
+def seed(size):
+    return struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, PAGE, size, 1, PAGE, PAGE) + b"A" * PAGE
+
+
+SEED = seed(SIZE)
+V2_SEED = seed(V2_SIZE)
 
 
 def counter(attempt, digit=b"1"):
@@ -31,23 +40,26 @@ def counter(attempt, digit=b"1"):
     return bytes(raw)
 
 
-def esp(attempt, args=ARGS, accepted=False):
+def esp(attempt, args=ARGS, accepted=False, image=SEED):
     lines = ["BOOT_XNU.FLAG consumed: NO", "AUTO_BOOT.FLAG present: YES", "ENTER_FASTBOOT.FLAG consumed: NO"]
     if accepted:
         lines.append("BootHealth: accepted")
     lines.extend(["BOOT_FAIL.CNT: 0", "BootMode: STANDALONE_AUTO", r"KernelPath: \EFI\Q8B\kernel.macho",
-                  f"Ramdisk: {len(SEED)} bytes", "ArgsSource: BOOT_ARGS.TXT",
+                  f"Ramdisk: {len(image)} bytes", "ArgsSource: BOOT_ARGS.TXT",
                   f"BootArgs: {args} q8b-boot=0x{attempt:016x}", "Calling Loader->Boot()..."])
     return {"AUTO_BOOT.FLAG": b"1", "BOOT_FAIL.CNT": counter(attempt),
-            "BOOT_ARGS.TXT": (args + "\r\n").encode(), "scratch-data.img": SEED,
+            "BOOT_ARGS.TXT": (args + "\r\n").encode(), "scratch-data.img": image,
             "XNU_PREBOOT.LOG": ("\r\n".join(lines) + "\r\n").encode()}
 
 
-def store(bits=5, generation=1, identity=IDENTITY):
-    data = bytearray(81 * PAGE)
-    struct.pack_into("<8sIIQ32sI", data, 0, b"SHNGDATA", 1, 64, 2621440, identity, generation)
+def store(bits=5, generation=1, identity=None, *, pages=SIZE // PAGE):
+    if identity is None:
+        identity = hashlib.sha256(b"SHNGSEED2" + struct.pack("<QQ", pages * PAGE, 1) + b"A" * PAGE).digest()
+    bitmap_bytes = ((pages + 32767) // 32768) * PAGE
+    data = bytearray(PAGE + bitmap_bytes)
+    struct.pack_into("<8sIIQ32sI", data, 0, b"SHNGDATA", 1, 64, pages, identity, generation)
     struct.pack_into("<I", data, 60, zlib.crc32(data[:60]))
-    data[PAGE:] = bits.to_bytes(80 * PAGE, "little")
+    data[PAGE:] = bits.to_bytes(bitmap_bytes, "little")
     return data
 
 
@@ -55,11 +67,13 @@ def seal(window):
     struct.pack_into("<I", window, 284, zlib.crc32(window[:284]))
 
 
-def log(attempt=41, state=3, boot_id=100, detail="", message=b"startup", required=15, observed=15):
+def log(attempt=41, state=3, boot_id=100, detail="", message=b"startup", required=15, observed=15, *, v2=False):
     # Only materialize the prefix through the last committed sample.
     raw = bytearray((1025 + 4 * 16) * PAGE)
     struct.pack_into("<8sIIQQ8I6I", raw, 0, b"SHLOG001", 5, 168, boot_id, 31237888,
                      8192, 1, 1024, len(message), 1025, 16, 447, 4, 6, 4, 0, 0, 0, 2)
+    if not v2:
+        struct.pack_into("<5I", raw, 120, 0, 65536, 0, 0, 65536)
     struct.pack_into("<4I", raw, 148, 1, 0, len(message), 0)
     struct.pack_into("<4sIQIII", raw, 256, b"QBH1", required, attempt, 3, state, observed)
     seal(raw)
@@ -84,6 +98,7 @@ EARLY_PANIC = f"panic(cpu 0 caller 0x1234): kmem_range_init: {PRIVATE} @vm_kern.
 DETAIL = ("[q8b-gop] stage=10 ws=14 copy=0 direct=7 fail=0\n"
           "[q8b-ui] ws=14 login=15 setup=0 chooser=0 finder=17 dock=18\n"
           "[data]\nD st=3 hdr=1 gpt=0/0 lba=1b0c6af pres=2 ld=1 wr=22 cm=8 er=0 pages=2621440\n")
+V2_DETAIL = DETAIL.replace("lba=1b0c6af", "lba=439900").replace("pages=2621440", "pages=26806988")
 
 
 class CaptureTests(unittest.TestCase):
@@ -97,12 +112,24 @@ class CaptureTests(unittest.TestCase):
         struct.pack_into("<H", self.bpb, 11, 512)
         struct.pack_into("<I", self.bpb, 32, 1 << 20)
 
+    def full_capture(self, name="first", *, bits=5, detailed=False):
+        resume = name == "next"
+        attempt = 42 if resume else 41
+        args = V2_ARGS + (" log-sys=1" if detailed else "")
+        detail = V2_DETAIL.replace("st=3 hdr=1", "st=2 hdr=0") if resume else V2_DETAIL
+        self.fat[name] = esp(attempt, args, accepted=resume, image=V2_SEED)
+        self.inputs[name] = {"store.bin": store(bits, pages=V2_PAGES),
+                             "logwin.bin": log(attempt, 2 if resume else 3, 101 if resume else 100,
+                                               detail=detail if detailed else "", v2=True)}
+
     def metadata(self, path):
         if path.name in self.inputs:
             return SimpleNamespace(st_mode=stat.S_IFDIR)
         if path.name != "esp.img" and path.name not in self.inputs[path.parent.name]:
             raise FileNotFoundError
-        return SimpleNamespace(st_mode=stat.S_IFREG, st_size=os2.SIZES[path.name], st_dev=1,
+        sizes = {"esp.img": 512 << 20, "early.bin": 240 * PAGE, "logwin.bin": 8192 * PAGE,
+                 "store.bin": len(self.inputs[path.parent.name]["store.bin"])}
+        return SimpleNamespace(st_mode=stat.S_IFREG, st_size=sizes[path.name], st_dev=1,
                                st_ino=2, st_mtime_ns=3, st_ctime_ns=4)
 
     def mtools(self, cmd, *, binary=False):
@@ -141,6 +168,148 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual((second["previous_mode"], second["present"], second["added_pages"]), ("fresh", 3, 1))
         self.cli("--capture", "first", "--expect", "resume", passed=False)
 
+    def test_legacy_reserved_export_window_and_capacity(self):
+        raw = self.inputs["first"]["logwin.bin"]
+        result = self.cli("--capture", "first")
+        self.assertEqual((result["layout_version"], result["pages"], result["data_bytes"], result["data_gib"]),
+                         (1, 2_621_440, SIZE, 10))
+        self.assertEqual((result["store_lba"], result["metadata_blocks"], result["log_reserve_mib"]),
+                         (28_362_415, 81, 1024))
+        with patch.dict(self.inputs["first"], {"logwin.bin": log(v2=True)}):
+            self.cli("--capture", "first", passed=False)
+        struct.pack_into("<7I", raw, 120, 0, 65536, PAGE, 1, 65536, 32768, PAGE)
+        seal(raw)
+        self.cli("--capture", "first")
+        struct.pack_into("<I", raw, 140, 0)
+        seal(raw)
+        self.cli("--capture", "first", passed=False)
+        struct.pack_into("<2I", raw, 136, 0, 32768)
+        seal(raw)
+        self.cli("--capture", "first", passed=False)
+
+    def test_v2_resident_geometry_and_last_page(self):
+        self.full_capture(bits=(1 << (V2_PAGES - 1)) | 5)
+        result = self.cli("--capture", "first", "--expect", "fresh")
+        self.assertEqual((result["layout_version"], result["block_bytes"], result["pages"], result["present"]),
+                         (2, PAGE, V2_PAGES, 3))
+        self.assertEqual((result["data_bytes"], result["data_gb"], result["data_gib"]),
+                         (V2_SIZE, 109.801422848, 102.26054382324219))
+        self.assertEqual((result["store_lba"], result["metadata_blocks"], result["page_first_lba"]),
+                         (4_430_080, 820, 4_430_900))
+        self.assertEqual((result["log_lba"], result["log_blocks"], result["log_reserve_mib"]),
+                         (31_237_888, 8192, 32))
+        self.assertEqual(result["page_first_lba"] + result["pages"], result["log_lba"])
+        self.assertFalse(result["log_sys"] or result["login_verified"])
+        self.assertIsNone(result["data_counters"])
+        self.inputs["first"]["store.bin"] = store((1 << V2_PAGES) - 1, pages=V2_PAGES)
+        self.assertEqual(self.cli("--capture", "first")["present"], V2_PAGES)
+
+    def test_v2_detailed_pair_requires_high_page_and_same_layout(self):
+        args = ("--capture", "next", "--previous", "first", "--expect", "resume")
+        high = 1 << (V2_PAGES - 1)
+        self.full_capture("next", bits=high | 13, detailed=True)
+        self.assertIn("布局", self.cli(*args, passed=False)["error"])
+        self.full_capture(bits=high | 5, detailed=True)
+        result = self.cli(*args)
+        self.assertEqual((result["previous_present"], result["present"], result["added_pages"]), (3, 4, 1))
+        self.assertEqual(result["data_counters"], {"wr": 22, "cm": 8})
+        self.assertTrue(result["paired"] and result["desktop_observed"])
+        self.inputs["next"]["store.bin"] = store(15, pages=V2_PAGES)
+        self.cli(*args, passed=False)
+
+    def test_v2_metadata_length_and_bitmap_padding(self):
+        self.full_capture()
+        data = self.inputs["first"]
+        valid = data["store.bin"]
+        self.assertEqual(len(valid), 820 * PAGE)
+        for size in (81 * PAGE, 819 * PAGE, len(valid) - 1, len(valid) + 1, 821 * PAGE):
+            with self.subTest(size=size), patch.dict(data, {"store.bin": valid[:size].ljust(size, b"\0")}):
+                self.cli("--capture", "first", passed=False)
+        for bit in (V2_PAGES, V2_PAGES + 4, 819 * PAGE * 8 - 1):
+            with self.subTest(bit=bit):
+                data["store.bin"] = store((1 << bit) | 5, pages=V2_PAGES)
+                self.assertIn("尾位", self.cli("--capture", "first", passed=False)["error"])
+        data["store.bin"] = store(0, pages=V2_PAGES)
+        self.cli("--capture", "first", passed=False)
+
+    def test_v2_seed_capacity_alignment_and_resealed_store_header(self):
+        self.full_capture()
+        files = self.fat["first"]
+        for offset, fmt, value in ((8, "I", 2), (12, "I", 512), (16, "Q", V2_SIZE + 1),
+                                   (16, "Q", V2_SIZE - PAGE), (16, "Q", V2_SIZE + PAGE),
+                                   (32, "Q", PAGE + 1), (40, "Q", PAGE - 1)):
+            image = bytearray(V2_SEED)
+            struct.pack_into("<" + fmt, image, offset, value)
+            with self.subTest(offset=offset, value=value), patch.dict(files, {"scratch-data.img": image}):
+                self.cli("--capture", "first", passed=False)
+        for offset, fmt, value in ((8, "I", 2), (12, "I", 128), (16, "Q", 2_621_440),
+                                   (16, "Q", V2_PAGES + 1), (24, "32s", bytes(32)), (64, "I", 1)):
+            raw = store(pages=V2_PAGES)
+            struct.pack_into("<" + fmt, raw, offset, value)
+            struct.pack_into("<I", raw, 60, zlib.crc32(raw[:60]))
+            with self.subTest(offset=offset, value=value), patch.dict(self.inputs["first"], {"store.bin": raw}):
+                self.cli("--capture", "first", passed=False)
+
+    def test_self_consistent_but_unsupported_capacity_is_rejected(self):
+        pages = V2_PAGES - 4
+        self.fat["first"] = esp(41, V2_ARGS + " log-sys=1", image=seed(pages * PAGE))
+        self.inputs["first"] = {"store.bin": store(pages=pages),
+                                "logwin.bin": log(detail=V2_DETAIL.replace("26806988", str(pages)), v2=True)}
+        self.assertIn("DBRDISK1", self.cli("--capture", "first", passed=False)["error"])
+
+    def test_v2_rejects_mixed_seed_arguments_and_store(self):
+        with patch.dict(self.inputs["first"], {"store.bin": store(pages=V2_PAGES)}):
+            self.cli("--capture", "first", passed=False)
+        self.full_capture()
+        with patch.dict(self.inputs["first"], {"store.bin": store()}):
+            self.cli("--capture", "first", passed=False)
+        for args, image in ((ARGS, V2_SEED), (V2_ARGS, SEED), (V2_ARGS + " log-reserve=1024", V2_SEED),
+                            (V2_ARGS.replace("log-reserve=32", "log-reserve=31"), V2_SEED),
+                            (V2_ARGS.replace("log-reserve=32", ""), V2_SEED)):
+            with self.subTest(args=args), patch.dict(self.fat, first=esp(41, args, image=image)):
+                self.cli("--capture", "first", passed=False)
+        for key in ("diag", "diag-export", "gpu-trace", "q8b-shot", "phase1-obs"):
+            with self.subTest(key=key), patch.dict(self.fat, first=esp(41, V2_ARGS + f" {key}=1", image=V2_SEED)):
+                self.cli("--capture", "first", passed=False)
+
+    def test_v2_rejects_shifted_log_and_all_export_fields_even_with_valid_crc(self):
+        self.full_capture()
+        for offset, value in ((8, 4), (24, 31_237_887), (32, 8191), (36, 2), (48, 1024),
+                              (120, 1), (124, 65536), (128, 1), (132, 1), (136, 65536), (140, 1), (144, 1)):
+            raw = log(v2=True)
+            struct.pack_into("<I", raw, offset, value)
+            seal(raw)
+            with self.subTest(offset=offset), patch.dict(self.inputs["first"], {"logwin.bin": raw}):
+                self.cli("--capture", "first", passed=False)
+        self.inputs["first"]["logwin.bin"] = log()
+        self.cli("--capture", "first", passed=False)
+
+    def test_v2_checks_data_rows_even_when_optional(self):
+        self.full_capture()
+        for before, after in (("lba=439900", "lba=1b0c6af"), ("lba=439900", "lba=439901"),
+                              ("pages=26806988", "pages=2621440"), ("pages=26806988", "pages=26806989"),
+                              ("pres=2", "pres=3"), ("st=3", "st=0"), ("hdr=1", "hdr=0"),
+                              ("er=0", "er=1"), ("gpt=0/0", "gpt=1/0"), ("[data]", "[data]\n[data]")):
+            detail = V2_DETAIL.replace(before, after)
+            self.inputs["first"]["logwin.bin"] = log(detail=detail, v2=True)
+            with self.subTest(before=before, after=after):
+                self.cli("--capture", "first", passed=False)
+        self.full_capture(detailed=True)
+        self.inputs["first"]["logwin.bin"] = log(detail=V2_DETAIL.partition("[data]")[0], v2=True)
+        self.cli("--capture", "first", passed=False)
+
+    def test_v2_checks_earlier_slots_while_store_attaches(self):
+        self.full_capture(detailed=True)
+        raw = self.inputs["first"]["logwin.bin"]
+        start = 1025 * PAGE
+        for lba, pages, passed in (("0", 0, True), ("439900", V2_PAGES, True),
+                                   ("1b0c6af", V2_PAGES, False), ("0", 2_621_440, False)):
+            row = ("#slot 0 t=0s tag=\n[data]\nD st=0 hdr=9 gpt=ff/ff "
+                   f"lba={lba} pres=0 ld=0 wr=0 cm=0 er=0 pages={pages}\n\0").encode()
+            raw[start:start + len(row)] = row
+            with self.subTest(lba=lba, pages=pages):
+                self.cli("--capture", "first", passed=passed)
+
     def test_preboot_binds_actual_args_and_rejects_fallback_or_duplicates(self):
         files = self.fat["first"]
         report = files["XNU_PREBOOT.LOG"]
@@ -169,7 +338,8 @@ class CaptureTests(unittest.TestCase):
 
     def test_reject_short_file_symlink_and_change_during_read(self):
         metadata = self.metadata
-        for field, value in (("st_size", 80 * PAGE), ("st_mode", stat.S_IFLNK), ("st_ino", 12)):
+        for field, value in (("st_size", 80 * PAGE), ("st_size", 820 * PAGE),
+                             ("st_mode", stat.S_IFLNK), ("st_ino", 12)):
             calls = 0
 
             def changed(path):

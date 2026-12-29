@@ -14,6 +14,7 @@ from unittest.mock import patch
 rehearsal = importlib.import_module("os1-rehearsal")
 from mk_edl_bundle import build_gpt_4k, write_rawprogram_and_patch  # noqa: E402
 from mk_esp_image import run_mtools, sha256_file  # noqa: E402
+from ufs_layout import Layout, INIT_DATA, NO_PATCH  # noqa: E402
 
 BLOCK = 4096
 TOTAL = 12_288
@@ -114,6 +115,26 @@ class RehearsalTests(unittest.TestCase):
         self.assertEqual(list(self.build.iterdir()), [])
 
     def test_interrupted_upgrade_restores_baseline_and_preserves_data(self):
+        self.check_upgrade(1500, 12)
+
+    def test_v2_efi_recovery_preserves_the_committed_data_header(self):
+        layout = Layout(total=TOTAL, efi_blocks=USER - EFI, root_blocks=256, log_blocks=8192)
+        root = bytearray(layout.root_blocks * BLOCK)
+        struct.pack_into("<8sIIQ", root, 0, b"SHNGROOT", 2, 1, len(root))
+        root[BLOCK - 32:BLOCK] = hashlib.sha256(root[:BLOCK - 32]).digest()
+        main, backup = layout.gpt()
+        for name, content in (("userdata-root.img", root), ("gpt_main0.bin", main), ("gpt_backup0.bin", backup),
+                              ("init-data-v2.bin", INIT_DATA), ("patch0.xml", NO_PATCH),
+                              ("rawprogram-install.xml", layout.xml(first_install=True)),
+                              ("rawprogram0.xml", layout.xml(first_install=False))):
+            (self.release / name).write_bytes(content)
+        (self.release / "SHA256SUMS").write_text("".join(
+            f"{sha256_file(path)}  {path.name}\n" for path in sorted(self.release.iterdir())
+            if path.name != "SHA256SUMS"))
+        with patch.multiple(rehearsal, FULL=layout, ROOT_BLOCKS=layout.root_blocks):
+            self.check_upgrade(layout.store_first, layout.data_pages)
+
+    def check_upgrade(self, start, pages):
         candidate = self.work / "candidate"
         shutil.copytree(self.release, candidate)
         image = candidate / "esp.img"
@@ -122,7 +143,7 @@ class RehearsalTests(unittest.TestCase):
         with image.open("r+b") as stream:
             stream.seek(67)
             stream.write(b"test")
-        data = dict(data_pages=12, store_first_lba=1500, data_sha256="seed",
+        data = dict(data_pages=pages, store_first_lba=start, data_sha256="seed",
                     data_volume_uuid="uuid", log_reserve_mib=1)
         old = dict(sha256=rehearsal.image_hashes(self.release), partitions=[], m3b=data)
         new = dict(old, sha256={**old["sha256"], "esp.img": sha256_file(image)})

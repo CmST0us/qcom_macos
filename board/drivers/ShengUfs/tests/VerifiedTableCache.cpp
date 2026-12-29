@@ -9,7 +9,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#include <openssl/sha.h>
+#include "RootTestDigest.h"
 #include "verified_root.h"
 #include "../VerifiedTableCache.h"
 

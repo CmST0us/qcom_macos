@@ -51,7 +51,9 @@ BOOT_ARGS="$(boot_args_for_profile "$base_profile")"
 if [[ "$base_profile" == m3b-* ]]; then
   if [ "$(uname -s)" = Darwin ]; then export PATH="$BUILD_DIR/m3b/python/bin:$PATH"; fi
   work="$out/q8b/$OS_PROFILE/q8b_macos"
-  seed="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-m3b/data.dbr}"
+  seed_dir=q8b-m3b
+  if [ "$PROFILE" = m5-init ]; then seed_dir=q8b-install; fi
+  seed="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/$seed_dir/data.dbr}"
   EXTRA_ARGS=(--kernel "$work/kernel/kernel.macho" --unixnu-out "$out"
               --vroot "$work/tree/build/sheng-source-storage/root-policies.bin"
               --mount-runtime "$runtime" --data-ramdisk "$seed"

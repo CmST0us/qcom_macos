@@ -55,7 +55,7 @@ static bool snapshotArguments (const char *args, unsigned mode)
 }
 
 // READ CAPACITY(10) on a pooled slot. Root reads and BootLog may already be in flight.
-static bool snapshotCapacityMatches ()
+static bool q8bLun0CapacityMatches (uint64_t blocks)
 {
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
@@ -66,7 +66,7 @@ static bool snapshotCapacityMatches ()
     status = hostScsiDir (slot, 0, cdb, sizeof (cdb), 2, 8, 10000000, &scsi);
     if (!hostRetryable (status, scsi, attempt)) break;
   }
-  const bool ok = status == kIOReturnSuccess && loadBe32 (slot.data) == kSnapshotLunBlocks - 1 &&
+  const bool ok = status == kIOReturnSuccess && loadBe32 (slot.data) == blocks - 1 &&
                   loadBe32 (slot.data + 4) == 4096;
   hostSlotGive (slot, pooled);
   return ok;
@@ -103,11 +103,12 @@ static int snapshotTransfer (uint64_t rel, uint32_t blocks, Byte *buffer, Transf
 
 extern "C" int q8b_snapshot_open (unsigned mode)
 {
-  if (!gHost.ready || gHost.poisoned || gHostPanic || hostSnapshotMode () || !gStoreGeometry.valid ||
+  if (!gHost.ready || gHost.poisoned || gHostPanic || hostSnapshotMode () ||
+      !__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) ||
       gStoreGeometry.first != kSnapshotUserFirst || gStoreGeometry.last != kSnapshotUserEnd - 1 ||
       gStoreGeometry.imageBytes != kSnapshotRootBlocks * 4096 || gPhysSize != (12256ULL << 20) ||
       !snapshotArguments (PE_boot_args (), mode) || storeMode () || gStoreRegionBlocks ||
-      reserveBlocks () != kSnapshotReserve || !snapshotCapacityMatches () || native_ufs_store_gpt_check ()) return 0;
+      reserveBlocks () != kSnapshotReserve || !q8bLun0CapacityMatches (kSnapshotLunBlocks) || native_ufs_store_gpt_check ()) return 0;
 
   // Publish once, after the last fallible check. Restore owns the same extents read-only.
   IOLockLock (gSlotLock);

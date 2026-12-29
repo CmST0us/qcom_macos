@@ -1,7 +1,10 @@
 .DEFAULT_GOAL := help
 
-Q8B_TOP := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-Q8B_CONFIG ?= $(if $(wildcard $(Q8B_TOP)/.q8b-config),$(strip $(shell cat $(Q8B_TOP)/.q8b-config)),q8b_macos27_edl_standalone_defconfig)
+# Includes and wildcard arguments need escaped spaces. Shell arguments use the original path.
+Q8B_TOP := $(if $(filter Makefile,$(lastword $(MAKEFILE_LIST))),$(CURDIR),$(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST))))))
+space := $(empty) $(empty)
+Q8B_MAKE_TOP := $(subst $(space),\ ,$(Q8B_TOP))
+Q8B_CONFIG ?= $(if $(wildcard $(Q8B_MAKE_TOP)/.q8b-config),$(strip $(shell cat "$(Q8B_TOP)/.q8b-config")),q8b_macos27_edl_standalone_defconfig)
 Q8B_BACKEND ?= host
 Q8B_DOCKER_IMAGE ?= qcom-macos-builder:sdk-lite
 Q8B_DOCKER_FULL_IMAGE ?= qcom-macos-builder:full-xnu
@@ -9,15 +12,15 @@ Q8B_DL_DIR ?= $(Q8B_TOP)/dl
 Q8B_OUT_DIR ?= $(Q8B_TOP)/out
 FLASH_ARGS ?=
 
-include $(Q8B_TOP)/mk/config.mk
-include $(Q8B_TOP)/mk/docker.mk
-include $(Q8B_TOP)/mk/00-env.mk
-include $(Q8B_TOP)/mk/10-firmware.mk
-include $(Q8B_TOP)/mk/20-kernel.mk
-include $(Q8B_TOP)/mk/30-storage.mk
-include $(Q8B_TOP)/mk/40-image.mk
-include $(Q8B_TOP)/mk/50-flash.mk
-include $(Q8B_TOP)/mk/60-verify.mk
+include $(Q8B_MAKE_TOP)/mk/config.mk
+include $(Q8B_MAKE_TOP)/mk/docker.mk
+include $(Q8B_MAKE_TOP)/mk/00-env.mk
+include $(Q8B_MAKE_TOP)/mk/10-firmware.mk
+include $(Q8B_MAKE_TOP)/mk/20-kernel.mk
+include $(Q8B_MAKE_TOP)/mk/30-storage.mk
+include $(Q8B_MAKE_TOP)/mk/40-image.mk
+include $(Q8B_MAKE_TOP)/mk/50-flash.mk
+include $(Q8B_MAKE_TOP)/mk/60-verify.mk
 
 .PHONY: help list-configs defconfig release clean-build
 
@@ -41,6 +44,12 @@ help:
 	@echo "  usb-smoke          真机 USB 枚举、查询及内存传输校验（可覆盖 USB_TEST_FILE）"
 	@echo "  usb-boot-smoke     双系统真机启动带标记的 XNU 副本，回 Ubuntu 后核对日志（ADB_SERIAL=...）"
 	@echo "  kernel             构建 XNU 内核与预链接镜像"
+	@echo "  ufs-layout         显示量产 GPT、Data 容量和元数据位置"
+	@echo "  install-seed       按独占盘实际容量扩展 APFS，复用同一份空白安装种子"
+	@echo "  os-release         构建独占 UFS 常驻包和可复用的压缩安装介质"
+	@echo "  os-package         从已核验的常驻包生成小安装包与 XZ 稀疏系统介质"
+	@echo "  os-install         预演首装，FLASH_ARGS=--yes 交互建账并安装至目标 Q8B"
+	@echo "  os-update          预演同版本更新，FLASH_ARGS=--yes 仅写入匹配的 EFI"
 	@echo "  m3b-seed           在 macOS 生成或复用 10 GiB APFS Data 种子"
 	@echo "  m3b-kernel         用种子绑定的 UUID 编译内核和挂载工具"
 	@echo "  m3b-pack           生成双系统 QFB2，M3B_PROFILE=m3b-init 或 m3b-resume（默认）"
@@ -133,6 +142,12 @@ ifneq ($(filter release,$(MAKECMDGOALS)),)
 esp-image: firmware stage
 edl-bundle: esp-image
 endif
+
+.PHONY: os-release
+OS_RELEASE_FLAGS := Q8B_CONFIG=q8b_macos27_edl_m5_defconfig M4_USB=1 Q8B_USB_FASTBOOT=1 M5_DPU=3 M7_VIDEO=1 Q8B_COPY_USERDATA=1
+os-release:
+	@$(MAKE) -C "$(Q8B_TOP)" -j1 Q8B_BACKEND=host $(OS_RELEASE_FLAGS) userdata m7-kernel m5-runtime
+	@$(MAKE) -C "$(Q8B_TOP)" -j1 $(OS_RELEASE_FLAGS) release os1-verify os-package
 
 release: firmware stage esp-image edl-bundle
 	@echo "[make] release bundle ready: $(Q8B_RELEASE_DIR)"

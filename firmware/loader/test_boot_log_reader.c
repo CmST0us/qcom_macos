@@ -13,6 +13,15 @@ static const EFI_GUID esp_guid = {
 static const EFI_GUID userdata_guid = {
     0x91a50c01, 0x7d42, 0x4888, {0x9f, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70}
 };
+static const EFI_GUID system_guid = {
+    0xe5d704f9, 0x4d0c, 0x5c18, {0x9e, 0x4f, 0x2a, 0x93, 0x4a, 0x36, 0x9d, 0x89}
+};
+static const EFI_GUID data_guid = {
+    0x5f5ca125, 0xa768, 0x5251, {0x8f, 0x14, 0x8f, 0x43, 0x1f, 0x07, 0xcd, 0x73}
+};
+static const EFI_GUID log_guid = {
+    0x8f127ff0, 0x8f61, 0x55b4, {0xab, 0x10, 0xe6, 0x8c, 0x04, 0xac, 0xbb, 0x6a}
+};
 
 struct device_path {
     EFI_DEVICE_PATH_PROTOCOL pci;
@@ -30,9 +39,11 @@ struct device {
     EFI_BLOCK_IO_PROTOCOL io;
 };
 
-static struct device esp, userdata, extra;
+static struct device esp, userdata, extra, macos_system, macos_data, log_partition;
 static struct boot_log_fixture {
-    EFI_HANDLE devices[3];
+    EFI_HANDLE devices[5];
+    UINTN count;
+    struct device *expected;
     EFI_HANDLE *handles;
     UINT8 *pool;
     UINTN pool_bytes;
@@ -63,7 +74,7 @@ static EFI_STATUS locate_handles(EFI_LOCATE_SEARCH_TYPE type, EFI_GUID *guid, vo
     assert(fixture.handles);
     memcpy(fixture.handles, fixture.devices, sizeof(fixture.devices));
     *out = fixture.handles;
-    *count = sizeof(fixture.devices) / sizeof(fixture.devices[0]);
+    *count = fixture.count;
     return EFI_SUCCESS;
 }
 
@@ -94,7 +105,7 @@ static EFI_STATUS free_pool(void *buffer) {
 
 static EFI_STATUS read_blocks(EFI_BLOCK_IO_PROTOCOL *io, UINT32 media_id, UINT64 lba,
                               UINTN bytes, void *buffer) {
-    assert(io == &userdata.io && media_id == userdata.media.MediaId);
+    assert(io == &fixture.expected->io && media_id == fixture.expected->media.MediaId);
     assert(!fixture.reads && lba == fixture.relative && bytes == sizeof(raw));
     assert(fixture.pool && (UINT8 *)buffer >= fixture.pool);
     assert((UINT8 *)buffer + bytes <= fixture.pool + fixture.pool_bytes);
@@ -140,8 +151,20 @@ static void setup(UINT32 block_size) {
     partition(&extra, 2, &userdata_guid, 131328 * scale, 31114752 * scale, block_size);
     extra.path.lun = 1;
     fixture = (struct boot_log_fixture){
-        .devices = {&extra, &esp, &userdata},
+        .devices = {&extra, &esp, &userdata}, .count = 3, .expected = &userdata,
         .relative = 31106560 * scale, .absolute_4k = 31237888
+    };
+}
+
+static void setup_v2(UINT32 block_size) {
+    UINT64 scale = 4096 / block_size;
+    setup(block_size);
+    partition(&macos_system, 2, &system_guid, 131328 * scale, 4298752 * scale, block_size);
+    partition(&macos_data, 3, &data_guid, 4430080 * scale, 26807808 * scale, block_size);
+    partition(&log_partition, 4, &log_guid, 31237888 * scale, 8192 * scale, block_size);
+    fixture = (struct boot_log_fixture){
+        .devices = {&log_partition, &macos_data, &esp, &macos_system, &extra},
+        .count = 5, .expected = &log_partition, .relative = 0, .absolute_4k = 31237888
     };
 }
 
@@ -193,6 +216,18 @@ static void test_read(void) {
     fixture.relative = 0;
     fixture.absolute_4k = 150000;
     assert(attempt() == EFI_SUCCESS);
+
+    /* The development disk has its own slot-3 GUID and a smaller ESP. */
+    setup(4096);
+    partition(&esp, 1, &esp_guid, 256, 65536, 4096);
+    partition(&extra, 2, &(EFI_GUID){.Data1 = 7}, 65792, 23592960, 4096);
+    partition(&userdata, 3, &(EFI_GUID){0x124c6960, 0x40fe, 0x4d48,
+              {0x8d, 0x66, 0x27, 0x4c, 0x51, 0xe5, 0x9c, 0xea}}, 23658752, 7587328, 4096);
+    fixture.relative = 7587328 - 8192;
+    assert(attempt() == EFI_SUCCESS);
+    fixture.reads = 0;
+    userdata.path.hd.PartitionStart++;
+    reject_before_read();
 }
 
 static void test_identity(void) {
@@ -242,6 +277,67 @@ static void test_identity(void) {
     setup(4096);
     userdata.path.hd.SignatureType = 1;
     reject_before_read();
+}
+
+static void test_dedicated_log(UINT32 block_size) {
+    UINT64 scale = 4096 / block_size;
+    setup_v2(block_size);
+    log_partition.media.ReadOnly = TRUE;
+    log_partition.media.IoAlign = 65536;
+    assert(attempt() == EFI_SUCCESS);
+
+    setup_v2(block_size);
+    partition(&extra, 4, &log_guid, 31237888 * scale, 8192 * scale, block_size);
+    extra.path.lun = 1;
+    fixture.devices[0] = &extra;
+    fixture.devices[4] = &log_partition;
+    assert(attempt() == EFI_SUCCESS);
+
+    setup_v2(block_size);
+    log_partition.path.lun = 1;
+    reject_before_read();
+    setup_v2(block_size);
+    log_partition.path.hd.Signature[15] ^= 1;
+    reject_before_read();
+    setup_v2(block_size);
+    log_partition.path.hd.PartitionNumber = 5;
+    reject_before_read();
+    setup_v2(block_size);
+    log_partition.path.hd.PartitionStart += scale;
+    reject_before_read();
+    setup_v2(block_size);
+    log_partition.media.BlockSize = block_size == 512 ? 4096 : 512;
+    reject_before_read();
+    setup_v2(block_size);
+    macos_data.path.hd.PartitionSize--;
+    reject_before_read();
+    setup_v2(block_size);
+    macos_system.path.hd.Signature[0] ^= 1;
+    reject_before_read();
+    for (int delta = -1; delta <= 1; delta += 2) {
+        setup_v2(block_size);
+        partition(&log_partition, 4, &log_guid, 31237888 * scale, 8192 * scale + delta, block_size);
+        reject_before_read();
+    }
+    /* Neither enumeration order nor a disjoint extent can disambiguate
+     * legacy and v2 candidates on the same LUN. */
+    for (unsigned i = 0; i < 2; i++) {
+        setup_v2(block_size);
+        partition(&userdata, 2, &userdata_guid, 131328 * scale, 31106560 * scale, block_size);
+        fixture.count = 3;
+        fixture.devices[i] = &userdata;
+        fixture.devices[1 - i] = &log_partition;
+        reject_before_read();
+    }
+    setup_v2(block_size);
+    partition(&extra, 5, &log_guid, 32000000 * scale, 8192 * scale, block_size);
+    reject_before_read();
+    setup_v2(block_size);
+    partition(&log_partition, 4, &userdata_guid, 31237888 * scale, 8192 * scale, block_size);
+    reject_before_read();
+    setup_v2(block_size);
+    fixture.read_status = EFI_DEVICE_ERROR;
+    assert(attempt() == EFI_DEVICE_ERROR && fixture.reads == 1);
 }
 
 static void test_bounds(void) {
@@ -332,8 +428,10 @@ static void test_errors(void) {
 int main(void) {
     test_read();
     test_identity();
+    test_dedicated_log(4096);
+    test_dedicated_log(512);
     test_bounds();
     test_errors();
-    puts("PASS: boot log partition identity, bounds, aligned 4K/512 reads and failures");
+    puts("PASS: dedicated and legacy boot logs, identity, bounds, aligned 4K/512 reads and failures");
     return 0;
 }

@@ -166,6 +166,17 @@ def seed_fixture(volume):
     return struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, 4096, 10 * 1024**3, 1, 0, 4096) + page
 
 
+def install_seed_fixture(volume):
+    from m4_seed_layout import fletcher64
+    from ufs_layout import BLOCK, FULL
+
+    nx = bytearray(BLOCK)
+    struct.pack_into("<4sIQ", nx, 32, b"NXSB", BLOCK, FULL.data_pages)
+    nx[:8] = fletcher64(nx[8:])
+    header = struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, BLOCK, FULL.data_bytes, 1, 0, 2 * BLOCK)
+    return header + nx + seed_fixture(volume)[-BLOCK:]
+
+
 def m5_adt(**overrides):
     from stage_payload import devicetree
 
@@ -193,8 +204,8 @@ def m5_stage_fixture(*, usb_host=False, dpu_mode=0, video=False):
         stage = root / "stage"
         work = root / "unixnu/q8b/macos-27.3-26C5035r/q8b_macos"
         volume = uuid.UUID(int=1)
-        seed = seed_fixture(volume)
-        markers = (b"data-init-empty [q8b-gop] NativeLegacyDisplay Q8BEthernet q8b-hid aks-keybag "
+        seed = install_seed_fixture(volume)
+        markers = (b"Q8B UFS layout v2 Q8B direct store v2 data-init-empty [q8b-gop] NativeLegacyDisplay Q8BEthernet q8b-hid aks-keybag "
                    b"[q8b-gpu] Q8BAdrenoClient NativeAdrenoMetal Q8BUsbXhci [q8b-usb]")
         if dpu_mode:
             markers += b" [q8b-dpu] mode=2 rc=%d vmm-hide"

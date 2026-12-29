@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """在同一块临时 GPT 盘上冷启动已通过 os1-verify 的常驻 EFI，模拟 XNU 健康回执。"""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
 import mk_edl_bundle as edl  # noqa: E402
 from m4_standalone import validate_m5_handoff  # noqa: E402
+from ufs_layout import FULL  # noqa: E402
 
 SECTOR = 512
 BLOCK = 4096
@@ -35,7 +37,7 @@ USB_START = b"[Q8BStart] Launching USB Fastboot"
 BOOT_TIMEOUT = 60
 
 
-def write_gpt(disk, esp_size):
+def write_gpt(disk, esp_size, *, full=True):
     # virtio-blk uses 512-byte LBAs. Preserve both 1 MiB margins of LUN 0.
     first = ESP_OFFSET // SECTOR
     data = first + esp_size // SECTOR
@@ -48,6 +50,15 @@ def write_gpt(disk, esp_size):
     if not stat.S_ISREG(info.st_mode) or info.st_blocks * SECTOR >= ESP_OFFSET:
         raise ValueError("Expected a regular sparse file")
     disk.truncate((backup + 1) * SECTOR)
+
+    if full:
+        if esp_size != FULL.efi_blocks * BLOCK:
+            raise ValueError("Invalid production ESP size")
+        primary, secondary = FULL.gpt(SECTOR)
+        disk.write(primary)
+        disk.seek(-len(secondary), os.SEEK_END)
+        disk.write(secondary)
+        return
 
     mbr = bytearray(SECTOR)
     struct.pack_into("<B3xII", mbr, 450, 0xEE, 1, backup)
@@ -213,9 +224,9 @@ def boot(disk, edk2, args, attempts, count, *, accepted=False):
     return attempt
 
 
-def verify(disk, esp, edk2):
+def verify(disk, esp, edk2, *, full=True):
     size = os.fstat(esp.fileno()).st_size
-    write_gpt(disk, size)
+    write_gpt(disk, size, full=full)
     restore_esp(disk, esp, size)
     args = read_file(disk, "BOOT_ARGS.TXT").decode("ascii").rstrip("\r\n")
     attempts = []
@@ -249,7 +260,8 @@ def main():
                                        LIB / "common.sh"], text=True, timeout=10).strip()
         with tempfile.TemporaryDirectory(prefix="os2-qemu-") as temp:
             with (Path(temp) / "disk.img").open("x+b") as disk, image.open("rb") as esp:
-                verify(disk, esp, edk2)
+                manifest = json.loads(image.with_name("build-info.json").read_bytes())
+                verify(disk, esp, edk2, full=manifest.get("layout_version") == 2)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"[os2-qemu] FAIL  {exc}", file=sys.stderr)
         return 1

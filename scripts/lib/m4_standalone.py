@@ -10,6 +10,7 @@ from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 from m4_graphics import FIXED_WINDOW_ARGS
+from ufs_layout import FULL
 
 BOOTLOG_JOB = "org.unixnu.q8b.bootlog"
 BOOTLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-bootlog"
@@ -160,7 +161,7 @@ def graphics_args(gpu_mode, dpu_mode):
     )
 
 
-def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, video=False):
+def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, video=False, legacy=False):
     # Q8BStart reads at most 990 ASCII bytes from BOOT_ARGS.TXT.
     if not args.isascii() or not args.isprintable() or len(args) > 990:
         raise SystemExit("Resident boot arguments would be truncated or changed by Q8BStart")
@@ -191,10 +192,11 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
         raise SystemExit("Invalid resident USB host selector")
     if usb_host is not None and ("q8b-usb=1" in words) != usb_host:
         raise SystemExit("Restage the image with the requested USB host setting")
+    reserve = FULL.log_reserve_mib if gpu_mode == 4 and not legacy else 1024
     required = (
         "vc-text=0 window-auto=0 native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 "
         "smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks=1 aks-sls=3 data-init-empty=1 "
-        "aks-data-identity=2 data-persist=2 log=1 log-reserve=1024 apfs-boot-shim=1 "
+        f"aks-data-identity=2 data-persist=2 log=1 log-reserve={reserve} apfs-boot-shim=1 "
     ) + graphics
     missing = set(required.split()).difference(words)
     if missing:
@@ -212,7 +214,11 @@ def validate_dpu_kernel(kernel: bytes, dpu_mode):
             raise SystemExit(f"Missing M5_DPU={dpu_mode} kernel marker {marker.decode()}")
 
 
-def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0, video=False, bench=False):
+def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0, video=False, bench=False, legacy=False):
+    if gpu_mode == 4 and not legacy:
+        for marker in (b"Q8B UFS layout v2", b"Q8B direct store v2"):
+            if marker not in kernel:
+                raise SystemExit(f"Rebuild the dedicated UFS kernel with {marker.decode()}")
     if (b"q8b-commission\0" in kernel) != bench:
         raise SystemExit("Commissioning kernel and resident release profiles must be kept separate")
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4)

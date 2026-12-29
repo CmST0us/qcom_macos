@@ -1,0 +1,293 @@
+--- a/PersistOverlay.h
++++ b/PersistOverlay.h
+@@ -28,6 +28,7 @@
+ namespace persist {
+ constexpr uint32_t kBlock = 4096;
+ constexpr uint32_t kHeaderBytes = 64;
++constexpr uint64_t kQ8BDataPages = 26806988;   // GPT v2, excluding the header and 819 bitmap blocks
+
+ inline uint32_t crc32 (const uint8_t *data, size_t bytes)
+ {
+@@ -97,19 +98,43 @@
+     uint8_t block[kBlock];
+     if (!pages || !ops.read (0, 1, block)) return Open::Failed;
+     header = checkHeader (block, pages, seed, &generation);
+-    // Q8B standalone images can initialize an unused window once. The
+-    // existing bitmap/header commit order handles an interrupted first boot.
+-    if (initEmpty) {
++    if (pages == kQ8BDataPages) {
++      // Only the engineering install plan publishes this request. Losing a
++      // header on a used disk must not reset its map, even with data-reset.
++      reset = initEmpty && !memcmp (block, "Q8BINIT2", 8);
++      if (reset) {
++        for (uint32_t i = 8; i < kBlock; ++i) if (block[i]) return Open::Failed;
++      } else if (header == 0) {
++        if (!generation) return Open::Failed;
++        for (uint32_t i = kHeaderBytes; i < kBlock; ++i) if (block[i]) return Open::Failed;
++      }
++    } else if (initEmpty) {
+       uint8_t occupied = 0;
+       for (uint8_t byte : block) occupied |= byte;
+       reset = occupied == 0;
+     }
+     if (header == 0 && reset && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
+     if (header == 0) {
+-      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
+-      // Bits past the last page must be clear, or the loader would read blocks outside the window.
+-      for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
+-      for (uint64_t i = 0; i < pages; ++i) present += has (i);
++      // One ShengUfs transfer is at most 1 MiB. Read directly into the final bitmap.
++      constexpr uint32_t batch = (1U << 20) / kBlock;
++      for (uint64_t b = 0; b < bb;) {
++        const uint32_t count = bb - b > batch ? batch : static_cast<uint32_t> (bb - b);
++        if (!ops.read (1 + b, count, bitmap + b * kBlock)) return Open::Failed;
++        b += count;
++      }
++      // Check the partial byte as well as the padding through the end of the last block.
++      const uint64_t bytes = (pages + 7) / 8;
++      if ((pages & 7) && (bitmap[bytes - 1] >> (pages & 7))) return Open::Failed;
++      for (uint64_t i = bytes; i < bb * kBlock; ++i) if (bitmap[i]) return Open::Failed;
++      // No readers or writers until active. The last word is padded with validated zeroes.
++      uint64_t total = 0;
++      for (uint64_t i = 0; i < bytes; i += sizeof (uint64_t)) {
++        uint64_t word;
++        __builtin_memcpy (&word, bitmap + i, sizeof (word));
++        total += __builtin_popcountll (word);
++      }
++      if (pages == kQ8BDataPages && !total) return Open::Failed;
++      present = total;
+       active = true;
+       return Open::Resumed;
+     }
+@@ -161,7 +186,7 @@
+     return ops.write (pageBlock (pages, index), count, data);
+   }
+
+-  template <class Ops> bool commitRun (Ops &ops, uint64_t index, uint32_t count)
++  template <class Ops> bool commitRun (Ops &ops, uint64_t index, uint32_t count, uint8_t *scratch = nullptr)
+   {
+     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
+     uint64_t firstBlock = ~0ULL, lastBlock = 0;
+@@ -171,15 +196,25 @@
+       if (firstBlock == ~0ULL) firstBlock = b;
+       lastBlock = b;
+     }
+-    // Set the bits only after the pages are written; in write through the bitmap blocks follow before this call returns.
++    if (firstBlock == ~0ULL) return true;
++    // Direct FUA writes can reuse the finished page transfer buffer. Publish
++    // the bits to concurrent readers only after the bitmap reaches the disk.
++    if (!dirty && scratch) {
++      for (uint64_t b = firstBlock; b <= lastBlock; ++b) {
++        memcpy (scratch, bitmap + b * kBlock, kBlock);
++        for (uint64_t i = index; i < index + count; ++i)
++          if (i / (8ULL * kBlock) == b) scratch[(i >> 3) % kBlock] |= uint8_t (1 << (i & 7));
++        if (!ops.write (1 + b, 1, scratch)) return false;
++      }
++    }
+     for (uint64_t i = index; i < index + count; ++i)
+       if (!has (i)) { __atomic_fetch_or (&bitmap[i >> 3], uint8_t (1 << (i & 7)), __ATOMIC_RELEASE); ++present; }
+-    if (firstBlock == ~0ULL) return true;
+     if (dirty) {
+       for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!dirty[b]) { dirty[b] = 1; ++dirtyBlocks; }
+       return true;
+     }
+-    for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
++    if (!scratch)
++      for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
+     return true;
+   }
+
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -40,8 +40,7 @@
+ volatile uint32_t native_ram_block_sparse = 0;
+ volatile uint32_t native_ram_block_seed_released = 0;   // pages of the loader's packed seed returned to the VM
+ uint8_t native_ram_block_seed_sha256[32];
+-// Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
+-// without the provider keeps the volatile disk.
++// Store callbacks are weak. Large disks require the provider except for explicit RAM trials.
+ unsigned native_ufs_store_mode(void) __attribute__((weak_import));
+ int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak_import));
+ int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
+@@ -55,7 +54,7 @@
+ unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
+ // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
+ // error, 6 resumed read-only (probe), 7 kept: the store holds no Data of this seed and no reset was asked, so it is left untouched and
+-// this boot's Data runs from the seed alone (header: why). header: persist::checkHeader result.
++// only small disks can continue from the seed alone. header: persist::checkHeader result.
+ volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9, native_data_persist_gpt = 0xff, native_data_persist_gpt_after = 0xff;
+ // Data disk I/O, in mach_absolute_time ticks: requests and bytes by direction, time from entry to completion (lock waits included),
+ // time waiting for locks (the gate; in direct mode also a staging buffer, the page range of a write and a running flush), the longest
+@@ -139,14 +138,15 @@
+     bool sync() { return native_ufs_store_sync(); }
+   };
+   static bool fuaRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-fua", &v, sizeof v) && v == 1; }
++  bool directHealthy() const { return !__atomic_load_n(&directFailed, __ATOMIC_ACQUIRE); }
+   // Makes the written pages and their bitmap blocks durable; a failure stops all further writes, as a failed store write does. Nothing
+   // written since the last flush: every page and bit is already durable, so no command is sent.
+   bool flushStore(bool timer) {
+-    if (!writeBack || !overlay.active) return true;
++    if (!direct || !overlay.active) return true;
+     IOLockLock(flushMutex);
+     IORWLockWrite(flushRw);   // waits for the writes in progress; their bits are set when they release it
+     bool ok = true;
+-    if (__atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) ok = false;
++    if (!directHealthy()) ok = false;
+     else if (unflushed) {
+       const uint64_t t0 = mach_absolute_time();
+       StoreOps store; store.cached = true;
+@@ -233,10 +233,11 @@
+     IOLockUnlock(rangeLock);
+   }
+   struct BitCommit {
+-    NativeRamBlock *disk; StoreOps &store;
++    NativeRamBlock *disk; StoreOps &store; uint8_t *scratch;
+     bool operator()(uint64_t index, uint32_t count) {
+       IOLockLock(disk->bitLock);
+-      const bool ok = disk->overlay.commitRun(store, index, count);
++      const bool ok = disk->directHealthy() && disk->overlay.commitRun(store, index, count, scratch);
++      if (!ok) __atomic_store_n(&disk->directFailed, true, __ATOMIC_RELEASE);
+       IOLockUnlock(disk->bitLock);
+       return ok;
+     }
+@@ -244,12 +245,9 @@
+   IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);
+   void persistFailed() { overlay.active = false; native_data_persist_state = 5; __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED); }
+ public:
+-  // Called once, before the Data volume is mounted (native_ram_block_volume_seed): open the store window, put the pages that
+-  // earlier boots changed back into the sparse disk, and from then on write changed pages through. The seed identity
+-  // (seedHash) is not affected. Any refusal or error leaves the disk volatile, exactly as without persistence.
+-  // data-reset=1 or 2 (the boot menu's Install and boot) starts the overlay over (the old pages are dropped, not applied); 2 also
+-  // asks for Setup (BootWatchdogPolicy.c). It is the only way the store is made anew: a store of another seed, a blank or a damaged one
+-  // is kept as it is on any other boot.
++  // Before mounting Data, large persistent disks require a writable direct store.
++  // Small sparse disks can also run volatile or restore a read-only probe into RAM.
++  // Legacy layouts support a boot-menu reset. GPT v2 requires an installer request on disk.
+   static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-reset", &v, sizeof v) && (v == 1 || v == 2); }
+   void saveCheckpoint() {
+     IOLockLock(gate);
+@@ -266,13 +264,19 @@
+     storeAttached = true;
+     if (trial.enabled()) { IOLockUnlock(gate); return; }
+     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
+-    if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
++    // Only small disks have the per-page array used by the mode 1 loader below.
++    const bool useStore = isBig ? mode == 2 : mode && sparse.pages;
++    if (useStore && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
+       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
+       const char *why = "";
+       native_data_persist_pages = pages;
+-      native_data_persist_gpt = native_ufs_store_gpt_check();
+-      if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
++      const unsigned before = native_ufs_store_gpt_check();
++      native_data_persist_gpt = before;
++      if (isBig && before) {
++        // A failed preflight must not reach the blank-window initializer.
++        native_data_persist_state = 4;
++      } else if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why) || (isBig && !first)) {
+         native_data_persist_state = 4;
+         IOLog("NativeRamBlock: persistent store refused: %s\n", why);
+       } else {
+@@ -287,6 +291,12 @@
+             ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(), initEmpty)
+             : persist::Open::Failed;
+         native_data_persist_header = static_cast<uint32_t>(overlay.header);
++        if (isBig) {
++          // Check again under the gate before publishing direct I/O or arming write back.
++          const unsigned after = native_ufs_store_gpt_check();
++          native_data_persist_gpt_after = after;
++          if (after) result = persist::Open::Failed;
++        }
+         if (result == persist::Open::Failed) {
+           native_data_persist_state = 4;
+           overlay.active = false;
+@@ -295,8 +305,7 @@
+         } else if (result == persist::Open::Kept) {
+           native_data_persist_state = 7;
+           overlay.active = false;
+-          IOLog("NativeRamBlock: the persistent store holds no Data of this seed (header %d); kept, Data runs from the seed: "
+-                "use Install and boot to start it over\n", overlay.header);
++          IOLog("NativeRamBlock: persistent store kept (header %d)\n", overlay.header);
+         } else if (result == persist::Open::Fresh) {
+           native_data_persist_state = 3;
+           direct = mode == 2;
+@@ -356,14 +365,28 @@
+           }
+           stageFree = (1u << stageCount) - 1;
+         }
+-        native_data_persist_present = overlay.present;
+-        native_data_persist_gpt_after = native_ufs_store_gpt_check();
++        native_data_persist_present = isBig && !direct ? 0 : overlay.present;
++        if (!isBig) native_data_persist_gpt_after = native_ufs_store_gpt_check();
+       }
++    } else if (isBig) {
++      native_data_persist_state = 4;
++    }
++    if (isBig && !direct) {
++      // UUID probes may read the seed before attach. A refused store must never
++      // leave a seed-only device available to the mount path or subsequent I/O.
++      online = false;
++      native_ram_block_ready = 0;
++      IOLog("NativeRamBlock: persistent store refused: Q8B direct store v2 (state %u, GPT %x/%x)\n",
++            native_data_persist_state, native_data_persist_gpt, native_data_persist_gpt_after);
+     }
+     IOLockUnlock(gate);
+   }
+
+-  bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
++  bool available() const {
++    if (!online || !capacity) return false;
++    if (!isBig) return memory || sparse.pages;
++    return trial.enabled() || (direct && overlay.active && !overlay.readOnly && directHealthy());
++  }
+   bool seedInfo(uint64_t *base,uint64_t *bytes,uint8_t hash[32]) {
+     if(!gate || !base || !bytes || !hash)return false;
+     IOLockLock(gate);bool ready=available();
+@@ -394,9 +417,7 @@
+       if (trial.enabled()) __atomic_fetch_add(&q8b_ram_offline, 1, __ATOMIC_RELAXED);
+       return kIOReturnNotReady;
+     }
+-    // Write through: every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h).
+-    if (!writeBack) return kIOReturnSuccess;
+-    // Write back: the pages written so far, then their bitmap blocks. Barrier and full requests are both served as a full flush.
++    // Also wait for in-flight write-through requests and report any latched failure.
+     return flushStore(false) ? kIOReturnSuccess : kIOReturnIOError;
+   }
+   IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+@@ -708,13 +729,13 @@
+   const bool write = buffer->getDirection() == kIODirectionOut;
+   const uint64_t first = offset / 4096, last = (offset + bytes - 1) / 4096;
+   *actual = 0;
+-  if (write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) return kIOReturnIOError;
++  if (!directHealthy()) return kIOReturnIOError;
+   const uint64_t t0 = mach_absolute_time();
+   uint8_t *buf = takeStage();
+   if (write) { takeRange(first, last); IORWLockRead(flushRw); }
+   *waited += mach_absolute_time() - t0;
+   StoreOps store; store.cached = writeBack;
+-  BitCommit commit = {this, store};
++  BitCommit commit = {this, store, buf};
+   bool storeError = false;
+   // A read longer than one stage may borrow up to kReadExtra more for ShengUfs's pipelined store reads (DirectDisk.h readv).
+   uint8_t *extra[kReadExtra] = {};
+@@ -726,8 +747,10 @@
+       extra[extraCount++] = more;
+     }
+   }
+-  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)
+-                  : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);
++  if (directHealthy()) {
++    *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)
++                    : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);
++  }
+   for (unsigned k = 0; k < extraCount; ++k) giveStage(extra[k]);
+   if (storeError) {
+     if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+@@ -743,5 +766,6 @@
+   }
+   if (write) { IORWLockUnlock(flushRw); giveRange(first, last); }
+   giveStage(buf);
++  if (!directHealthy()) { *actual = 0; return kIOReturnIOError; }
+   return *actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
+ }

@@ -3,10 +3,11 @@
 # When building and verifying together, always check the newly built bundle.
 .PHONY: os1-verify os1-rehearsal os2-qemu os3-rehearsal
 ifneq ($(filter release edl-bundle,$(MAKECMDGOALS)),)
-OS1_RELEASE ?= out/release/$(Q8B_TARGET_NAME)
+override OS1_RELEASE := $(Q8B_ENV_OUT_DIR)/release/$(Q8B_TARGET_NAME)
 os1-verify os3-rehearsal: edl-bundle
+os-package: os1-verify
 else
-OS1_RELEASE ?= out/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu
+OS1_RELEASE ?= $(if $(filter os-package,$(MAKECMDGOALS)),$(Q8B_OUT_DIR),$(Q8B_ENV_OUT_DIR))/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu
 endif
 os1-verify:
 	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" -B ./scripts/50-verify/os1-release.py --release "$(OS1_RELEASE)")

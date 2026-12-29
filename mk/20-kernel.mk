@@ -15,6 +15,11 @@ test-m3b-store:
 	@$(call RUN_IN_ENV,bash ./scripts/20-kernel/prepare-m3b-ramblock.sh)
 
 .PHONY: os2-bench-kernel
+ifeq ($(strip $(Q8B_DATA_RAMDISK)),)
+INSTALL_KERNELS := os2-bench-kernel $(if $(filter 2,$(Q8B_UFS_LAYOUT)),m5-kernel m6-kernel m7-kernel)
+$(INSTALL_KERNELS): install-seed
+$(INSTALL_KERNELS): Q8B_DATA_RAMDISK := $(Q8B_DL_DIR)/q8b-install/data.dbr
+endif
 m3b-kernel m5-kernel m6-kernel m7-kernel os2-bench-kernel: m3b-runtime test-m3b-store
 	@Q8B_BUILD_ADRENO="$(if $(filter-out m3b-kernel,$@),1,0)" \
 		Q8B_BUILD_RADIO="$(if $(filter m6-kernel m7-kernel os2-bench-kernel,$@),1,0)" \

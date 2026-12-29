@@ -22,16 +22,14 @@ KERNEL=""
 [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
 [ -f "$Q8B_FASTBOOT" ] || die "缺少 $Q8B_FASTBOOT，请先运行 build-uefi"
 
-QEMU_DIR="$BUILD_DIR/qemu-fastboot"
-rm -rf "$QEMU_DIR"
-mkdir -p "$QEMU_DIR"
+QEMU_DIR="$(mktemp -d "${TMPDIR:-$BUILD_DIR}/q8b-fastboot.XXXXXXXX")"
+trap 'rm -rf "$QEMU_DIR"' EXIT
 
-ESP_IMG="$QEMU_DIR/esp.img"
 DISK_IMG="$QEMU_DIR/disk.img"
 VARS_FD="$QEMU_DIR/vars.fd"
 LOG_FILE="$QEMU_DIR/qemu.log"
 TMP_ARGS="$QEMU_DIR/test-bootargs.txt"
-TMP_PART="$QEMU_DIR/testpart-16k.bin"
+TMP_PART="$QEMU_DIR/system-16k.bin"
 if [[ "${1:-}" = m5-init* ]]; then
   [ -f "$DARWIN_BOOT" ] || die "缺少 DarwinBoot.efi，请先运行 build-darwinboot"
   verify_qemu_m5_stage "$STAGE"
@@ -39,15 +37,34 @@ if [[ "${1:-}" = m5-init* ]]; then
 else
   printf '%s\n' "-v serial=3 window-auto=0 native-ufs-coherent=0 fb-e2e=ok" > "$TMP_ARGS"
 fi
-python3 - "$TMP_PART" <<'PY'
-import sys
+# Format only the ESP inside the sparse LUN. A 512-byte GPT has 32 entry
+# sectors per copy, and all four partitions retain their physical byte offsets.
+read -r ESP_OFFSET ESP_SECTORS < <(python3 -B - "$SCRIPTS_DIR/lib" "$DISK_IMG" "$VARS_FD" "$TMP_PART" <<'PY'
+import os
 from pathlib import Path
-pattern = (b"Q8B-GPT-DYNAMIC-OK-2026!" * 700)[:16384]
-Path(sys.argv[1]).write_bytes(pattern)
-PY
+import sys
 
-dd if=/dev/zero of="$ESP_IMG" bs=1048576 count=64 status=none
-MTOOLS_SKIP_CHECK=1 mformat -F -i "$ESP_IMG" -v Q8BFB ::
+sys.path.insert(0, sys.argv[1])
+from ufs_layout import ALIGN, BLOCK, FULL
+
+disk, variables, sample = map(Path, sys.argv[2:])
+primary, backup = FULL.gpt(512)
+with disk.open("xb") as stream:
+    stream.truncate(ALIGN * BLOCK)
+    if os.fstat(stream.fileno()).st_blocks * 512 >= ALIGN * BLOCK:
+        raise SystemExit("QEMU Fastboot requires sparse files")
+    stream.truncate(FULL.total * BLOCK)
+    stream.write(primary)
+    stream.seek(-len(backup), os.SEEK_END)
+    stream.write(backup)
+with variables.open("xb") as stream:
+    stream.truncate(64 << 20)
+sample.write_bytes((b"Q8B-GPT-DYNAMIC-OK-2026!" * 700)[:16384])
+print(ALIGN * BLOCK, FULL.efi_blocks * BLOCK // 512)
+PY
+)
+ESP_IMG="$DISK_IMG@@$ESP_OFFSET"
+MTOOLS_SKIP_CHECK=1 mformat -F -T "$ESP_SECTORS" -i "$ESP_IMG" -v Q8BFB ::
 MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/Q8B
 MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
 MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_FASTBOOT" ::/EFI/Q8B/Q8BFastboot.efi
@@ -64,70 +81,50 @@ MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/ENTER_FASTBOOT.FLAG" ::/EFI/Q
 printf '3' > "$QEMU_DIR/BOOT_FAIL.CNT"
 MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/BOOT_FAIL.CNT" ::/EFI/Q8B/BOOT_FAIL.CNT
 
-python3 - "$ESP_IMG" "$DISK_IMG" "$VARS_FD" <<'PY'
-import struct, uuid, zlib, sys
-from pathlib import Path
-
-esp = Path(sys.argv[1]).read_bytes()
-esp_secs = len(esp) // 512
-esp_first = 2048
-esp_last = esp_first + esp_secs - 1
-test_secs = 4096  # 2 MiB raw partition
-test_first = esp_last + 1
-test_last = test_first + test_secs - 1
-total_secs = test_last + 2048
-
-buf = bytearray(total_secs * 512)
-buf[446 + 4] = 0xEE
-struct.pack_into("<I", buf, 446 + 8, 1)
-struct.pack_into("<I", buf, 446 + 12, min(total_secs - 1, 0xFFFFFFFF))
-buf[510:512] = b"\x55\xAA"
-
-entries = bytearray(128 * 128)
-def put_entry(idx, type_guid, uniq_guid, first, last, name):
-    off = idx * 128
-    entries[off:off + 16] = uuid.UUID(type_guid).bytes_le
-    entries[off + 16:off + 32] = uuid.UUID(uniq_guid).bytes_le
-    struct.pack_into("<QQQ", entries, off + 32, first, last, 0)
-    u16 = name.encode("utf-16le")
-    entries[off + 56:off + 56 + len(u16)] = u16
-
-put_entry(0, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA", esp_first, esp_last, "efi")
-put_entry(1, "0FC63DAF-8483-4772-8E79-3D69D8477DE4", "77777777-2222-3333-4444-555555555555", test_first, test_last, "testpart")
-
-entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
-dg = uuid.UUID("11223344-5566-7788-99AA-BBCCDDEEFF00").bytes_le
-
-def make_hdr(cur_lba, bak_lba, entry_lba):
-    h = bytearray(92)
-    h[0:8] = b"EFI PART"
-    struct.pack_into("<IIII", h, 8, 0x00010000, 92, 0, 0)
-    struct.pack_into("<QQQQ", h, 24, cur_lba, bak_lba, 2048, total_secs - 34)
-    h[56:72] = dg
-    struct.pack_into("<QIII", h, 72, entry_lba, 128, 128, entries_crc)
-    struct.pack_into("<I", h, 16, zlib.crc32(h) & 0xFFFFFFFF)
-    return h
-
-buf[512:512 + 92] = make_hdr(1, total_secs - 1, 2)
-buf[2 * 512:2 * 512 + len(entries)] = entries
-buf[esp_first * 512:esp_first * 512 + len(esp)] = esp
-bak = total_secs - 33
-buf[bak * 512:bak * 512 + len(entries)] = entries
-buf[(total_secs - 1) * 512:(total_secs - 1) * 512 + 92] = make_hdr(total_secs - 1, 1, bak)
-Path(sys.argv[2]).write_bytes(buf)
-Path(sys.argv[3]).write_bytes(bytes(64 * 1024 * 1024))
-PY
-
 log "启动 QEMU AAVMF + virtio-net-pci Fastboot TCP 端到端测试 (port=$PORT)"
-python3 -u - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$PORT" "$TMP_ARGS" "$TMP_PART" "$TIMEOUT_S" "$KERNEL" <<'PY'
-import subprocess, sys, time
+python3 -B -u - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$PORT" "$TMP_ARGS" "$TMP_PART" "$TIMEOUT_S" "$KERNEL" "$SCRIPTS_DIR/lib" <<'PY'
+import struct, subprocess, sys, time
 from pathlib import Path
+
+sys.path.insert(0, sys.argv[10])
+from ufs_layout import ALIGN, BLOCK, FULL
 
 edk2, vars_fd, disk, log_path, port, tmp_args, tmp_part, timeout_s = (
     sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]),
     sys.argv[5], sys.argv[6], sys.argv[7], float(sys.argv[8])
 )
 kernel = sys.argv[9]
+primary, backup = FULL.gpt(512)
+sample = Path(tmp_part).read_bytes()
+# Nonzero witnesses catch an erase even if a failed request writes before
+# reporting its error. Include the system guard and both protected tails.
+markers = {
+    FULL.store_first - 1: b"G" * BLOCK,
+    FULL.store_first: b"D" * len(sample),
+    FULL.log_first - 1: b"d" * BLOCK,
+    FULL.log_first: b"L" * len(sample),
+    FULL.total - ALIGN - 1: b"l" * BLOCK,
+}
+
+def check_gpt(stream):
+    stream.seek(0)
+    if stream.read(len(primary)) != primary:
+        raise SystemExit("[qemu-fastboot] FAIL: primary GPT mismatch")
+    stream.seek(FULL.total * BLOCK - len(backup))
+    if stream.read(len(backup) + 1) != backup:
+        raise SystemExit("[qemu-fastboot] FAIL: backup GPT or disk size mismatch")
+
+with open(disk, "r+b") as stream:
+    check_gpt(stream)
+    stream.seek(ALIGN * BLOCK)
+    bpb = stream.read(512)
+    if (struct.unpack_from("<H", bpb, 11)[0] != 512 or
+            struct.unpack_from("<I", bpb, 32)[0] * 512 != FULL.efi_blocks * BLOCK):
+        raise SystemExit("[qemu-fastboot] FAIL: ESP FAT geometry mismatch")
+    for lba, value in markers.items():
+        stream.seek(lba * BLOCK)
+        stream.write(value)
+
 cmd = [
     "qemu-system-aarch64",
     "-M", "virt",
@@ -173,19 +170,20 @@ with log_path.open("wb") as lf:
         time.sleep(0.3)
 
         out_all = run_fb("getvar", "all", expect_ok=True)
+        sizes = {p["label"]: p["sectors"] * BLOCK for p in FULL.partitions()}
+        sizes["userdata"] = sizes["macos-system"]
         for needle in (
             "product: Q8B-SC8280XP",
             "serialno: Q8B-MACOS-01",
             "max-download-size: 0x24000000",
-            "partition-size:efi: 0x4000000",
-            "partition-size:testpart: 0x200000",
+            *(f"partition-size:{name}: {size:#x}" for name, size in sizes.items()),
         ):
-            if needle not in out_all:
+            if not any(line.rstrip().endswith(needle) for line in out_all.splitlines()):
                 raise SystemExit(f"[qemu-fastboot] FAIL: missing '{needle}' in getvar all")
 
         out_oem = run_fb("oem", "status", expect_ok=True)
-        if "esp=ok" not in out_oem or "gpt_parts=2" not in out_oem:
-            raise SystemExit("[qemu-fastboot] FAIL: expected esp=ok and gpt_parts=2 in oem status")
+        if "esp=ok" not in out_oem.split() or "gpt_parts=4" not in out_oem.split():
+            raise SystemExit("[qemu-fastboot] FAIL: expected esp=ok and gpt_parts=4 in oem status")
         if "boot_fail_cnt=3" not in out_oem:
             raise SystemExit("[qemu-fastboot] FAIL: rescue lost the pending counter")
         run_fb("oem", "clear-bootfail", expect_ok=True)
@@ -193,7 +191,12 @@ with log_path.open("wb") as lf:
             raise SystemExit("[qemu-fastboot] FAIL: explicit clear did not reset the counter")
 
         run_fb("flash", "bootargs", tmp_args, expect_ok=True)
-        run_fb("flash", "testpart", tmp_part, expect_ok=True)
+        run_fb("flash", "macos-system", tmp_part)
+        for name in ("macos-data", "q8b-log"):
+            for request in (("flash", name, tmp_part), ("erase", name)):
+                response = run_fb(*request, expect_ok=False)
+                if "protected partition" not in response:
+                    raise SystemExit(f"[qemu-fastboot] FAIL: missing firmware denial for {request[:2]}")
         out_missing = run_fb("flash", "nonexistent_part", tmp_args, expect_ok=False)
         if "unknown partition" not in out_missing or "TLA+" in out_missing:
             raise SystemExit("[qemu-fastboot] FAIL: nonexistent_part should report 'unknown partition' without runtime TLA+ gate text")
@@ -221,16 +224,23 @@ with log_path.open("wb") as lf:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+
+with open(disk, "rb") as stream:
+    check_gpt(stream)
+    stream.seek(FULL.system_first * BLOCK)
+    if stream.read(len(sample)) != sample:
+        raise SystemExit("[qemu-fastboot] FAIL: macos-system readback mismatch")
+    for lba, value in markers.items():
+        stream.seek(lba * BLOCK)
+        if stream.read(len(value)) != value:
+            raise SystemExit(f"[qemu-fastboot] FAIL: protected data changed at 4K LBA {lba}")
 PY
 
-dd if="$DISK_IMG" of="$QEMU_DIR/esp-after.img" bs=512 skip=2048 count=$((64 * 2048)) status=none
-MTOOLS_SKIP_CHECK=1 mcopy -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/BOOT_ARGS.TXT "$QEMU_DIR/BOOT_ARGS.after"
+MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" ::/EFI/Q8B/BOOT_ARGS.TXT "$QEMU_DIR/BOOT_ARGS.after"
 cmp "$TMP_ARGS" "$QEMU_DIR/BOOT_ARGS.after" || die "读回的 BOOT_ARGS.TXT 与写入内容不一致！"
 
-dd if="$DISK_IMG" of="$QEMU_DIR/testpart-after.bin" bs=512 skip=$((2048 + 64 * 2048)) count=32 status=none
-cmp "$TMP_PART" "$QEMU_DIR/testpart-after.bin" || die "读回的 testpart 原始块数据与写入内容不一致！"
-
-if MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/ | grep -qi "ENTER_FA"; then
-  die "ENTER_FASTBOOT.FLAG 未被消费！"
+files="$(MTOOLS_SKIP_CHECK=1 mdir -a -b -i "$ESP_IMG" ::/EFI/Q8B/)"
+if grep -Eqi '/(ENTER_FASTBOOT\.FLAG|BOOT_FAIL\.CNT)$' <<<"$files"; then
+  die "ESP 留有已消费的 Fastboot 请求或已清除的启动计数"
 fi
-log "PASS: Q8BStart -> Q8BFastboot TCP4 dynamic GPT E2E verified (efi + testpart discovered, bootargs & testpart byte-exact, nonexistent_part rejected)"
+log "PASS: TCP4 Fastboot GPT v2, bootargs and macos-system readback, Data and log protection"

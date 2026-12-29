@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Run the kernel's GPT, Data and log paths on an in-memory Q8B LUN 0."""
+from pathlib import Path
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+TESTS = Path(__file__).resolve().parent
+DRIVER = TESTS.parent
+REPO = DRIVER.parents[2]
+sys.path.insert(0, str(REPO / "scripts/lib"))
+from ufs_layout import BLOCK, FULL  # noqa: E402
+
+
+def sections_of(path, sections):
+    # Compile the production entry points, omitting unrelated IOKit methods.
+    source = path.read_text()
+    parts = []
+    for start, end in sections:
+        begin = source.index(start)
+        line = source.count("\n", 0, begin) + 1
+        parts.append(f'#line {line} "{path.name}"\n' + source[begin:source.index(end, begin)])
+    return "\n".join(parts)
+
+
+def prepare_ramblock(work):
+    # common.sh resolves build/ from its own location. Run the real patch chain
+    # in an isolated tree, including the existing overlay and RAM trial tests.
+    prepare = Path("scripts/20-kernel/prepare-m3b-ramblock.sh")
+    trial = Path("board/scripts/test_q8b_ram_trial.cpp")
+    for pattern in (str(prepare), str(trial), "scripts/lib/common.sh", "board/patches/ramblock/*.patch",
+                    "board/patches/ramblock/*.h", "third_party/lz4/lib/lz4.[ch]",
+                    "third_party/UniXNU/drivers/RamBlock/*.h", "third_party/UniXNU/drivers/RamBlock/*.cpp",
+                    "third_party/UniXNU/drivers/RamBlock/LICENSE", "third_party/UniXNU/drivers/RamBlock/Test/*.cpp"):
+        for src in REPO.glob(pattern):
+            target = work / src.relative_to(REPO)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, target)
+    subprocess.run(["bash", work / prepare], cwd=work, check=True, timeout=60)
+    driver = work / "build/m3b/RamBlock"
+    native = driver / "NativeRamBlock.cpp"
+    (work / "TrialHost.inc").write_text(sections_of(work / trial, [
+        ("#include <algorithm>", "static constexpr uint32_t blocks"),
+    ]))
+    (work / "RamGlobals.inc").write_text(sections_of(native, [
+        ("volatile uint32_t native_ram_block_ready", "\n}"),
+    ]))
+    (work / "RamAttach.inc").write_text(sections_of(native, [
+        ("  IOLock *gate =", "  static void flushTimer("),
+        ("  uint8_t *takeStage()", "  void persistFailed()"),
+        ("  static bool discardRequested()", "  void saveCheckpoint()"),
+        ("  void attachStore()", "  bool start(IOService *)"),
+        ("  IOReturn doSynchronizeCache()", "  IOReturn doSynchronize("),
+    ]))
+    (work / "RamDirect.inc").write_text(sections_of(native, [
+        ("IOReturn NativeRamBlock::directReadWrite(", "void NativeRamBlock::stop("),
+    ]))
+    (work / "RamFree.inc").write_text(sections_of(native, [
+        ("void NativeRamBlock::free()", "static int selectVolumeSeed"),
+    ]))
+    return driver
+
+
+def refresh(gpt):
+    """Update both copies after a semantic mutation, so the CRC checks still pass."""
+    gpt[5 * BLOCK:9 * BLOCK] = gpt[BLOCK:5 * BLOCK]
+    table_crc = zlib.crc32(gpt[BLOCK:5 * BLOCK])
+    for start in (0, 9 * BLOCK):
+        struct.pack_into("<I", gpt, start + 88, table_crc)
+        struct.pack_into("<I", gpt, start + 16, 0)
+        struct.pack_into("<I", gpt, start + 16, zlib.crc32(gpt[start:start + 92]))
+    return bytes(gpt)
+
+
+def legacy(original, dual):
+    gpt = bytearray(original)
+    gpt[BLOCK + 128:5 * BLOCK] = bytes(4 * BLOCK - 128)
+    start = 23_658_752 if dual else 131_328
+    if dual:
+        struct.pack_into("<16s16sQQQ72s", gpt, BLOCK + 128, b"L", b"U", 131_328,
+                         start - 1, 0, "rootfs".encode("utf-16le"))
+    struct.pack_into("<16s16sQQQ72s", gpt, BLOCK + (256 if dual else 128), b"L", b"D",
+                     start, 31_246_079, 0, "userdata".encode("utf-16le"))
+    if dual:
+        for header in (0, 9 * BLOCK):
+            struct.pack_into("<QQ", gpt, header + 40, 6, 31_246_330)
+    return refresh(gpt)
+
+
+def invalid_tables(original, old):
+    # Bad header/array checksums, a divergent disk identity, and both interrupted
+    # transitions between the legacy and the split partition tables.
+    for offset in (16, BLOCK + 16, 5 * BLOCK + 16, 9 * BLOCK + 16):
+        data = bytearray(original)
+        data[offset] ^= 1
+        yield bytes(data)
+    yield old[:5 * BLOCK] + original[5 * BLOCK:]
+    yield original[:5 * BLOCK] + old[5 * BLOCK:]
+    for offset in (32, 40, 48, 56, 9 * BLOCK + 24, 9 * BLOCK + 32, 9 * BLOCK + 72):
+        data = bytearray(original)
+        data[offset] ^= 1
+        yield refresh(data)
+    for index in range(4):
+        start = BLOCK + 128 * index
+        for field in (0, 16, 32, 40, 48, 56, 57, 127):
+            data = bytearray(original)
+            data[start + field] ^= 1
+            yield refresh(data)
+        data = bytearray(original)
+        data[start:start + 128] = bytes(128)
+        yield refresh(data)
+    data = bytearray(original)
+    data[BLOCK + 128:BLOCK + 384] = original[BLOCK + 256:BLOCK + 384] + original[BLOCK + 128:BLOCK + 256]
+    yield refresh(data)
+    for offset in (BLOCK + 512, 5 * BLOCK - 1):
+        data = bytearray(original)
+        data[offset] = 1
+        yield refresh(data)
+    # No v2 role can redirect legacy tail writes, even when only the GUID or
+    # UTF-16 label survived and the type was cleared.
+    for field, length in ((0, 16), (16, 16), (56, 72)):
+        data = bytearray(old)
+        data[BLOCK + 128 + field:BLOCK + 128 + field + length] = original[BLOCK + 256 + field:BLOCK + 256 + field + length]
+        yield refresh(data)
+    data = bytearray(old)
+    data[BLOCK + 512 + 56:BLOCK + 640] = original[BLOCK + 384 + 56:BLOCK + 512]
+    yield refresh(data)
+
+
+def main():
+    primary, backup = FULL.gpt()
+    original = primary[BLOCK:] + backup
+    assert len(original) == 10 * BLOCK and FULL.data_bytes == 109_801_422_848
+    old = legacy(original, False)
+    invalid = list(invalid_tables(original, old))
+    with tempfile.TemporaryDirectory(prefix="q8b-layout-") as tmp:
+        work = Path(tmp)
+        ramblock = prepare_ramblock(work)
+        (work / "Q8BWindows.inc").write_text(sections_of(DRIVER / "NativeUfs.cpp", [
+            ("// ---- Persistent Data store window", 'extern "C" int native_ufs_query_desc'),
+            ("// ---- Diagnostic log window", "// ---- UniPro attributes"),
+            ('extern "C" int native_ufs_log_sync', "// Root window requests, for the log"),
+        ]))
+        binary = work / "Q8BLayout"
+        compiler = [os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    "-I", work, "-I", DRIVER, "-I", ramblock]
+        crypto = [] if sys.platform == "darwin" else ["-lcrypto"]
+        mount = work / "RamBlockMount"
+        subprocess.run([*compiler, "-I", work / "third_party/lz4/lib", TESTS / "RamBlockMount.cpp",
+                        work / "build/m3b/test-lz4.o", *crypto, "-o", mount], check=True, timeout=60)
+        subprocess.run([mount], check=True, timeout=30)
+        subprocess.run([*compiler, TESTS / "Q8BLayout.cpp", *crypto, "-o", binary], check=True, timeout=60)
+
+        def run(mode, image, reserve=32, persist=2):
+            subprocess.run([binary, mode, str(reserve), str(persist)], input=image, check=True, timeout=30)
+
+        run("invalid", b"".join(invalid))
+        run("split", original)
+        run("reserve", original, 1024)
+        run("reserve", original, 0)
+        run("reserve", original, (1 << 32) + 32)
+        run("readonly", original, persist=1)
+        run("off", original, persist=0)
+        run("legacy", old, 1024)
+        run("dual", legacy(original, True), 1024)
+        run("reserve", old, 32)
+        print(f"PASS: Q8B GPT v2, {len(invalid)} malformed tables, 102+ GiB Data, log isolation and legacy layouts")
+
+
+if __name__ == "__main__":
+    main()

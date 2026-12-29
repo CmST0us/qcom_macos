@@ -1,8 +1,9 @@
 --------------------------- MODULE M3bDataBoot ---------------------------
 EXTENDS Naturals
 
-\* Half-open 4 KiB LUN 0 extents. The 10 GiB logical disk excludes metadata.
-Layouts == {"DualBootDev", "StandaloneEDL"}
+\* Half-open 4 KiB LUN 0 extents. Only legacy userdata has a 10 GiB
+\* store followed by a 1 GiB reserve that includes a 256 MiB export.
+Layouts == {"DualBootDev", "StandaloneEDL", "StandaloneV2"}
 EarlyFirst == 16
 EspFirst == 256
 UbuntuFirst == 65792
@@ -10,19 +11,15 @@ UbuntuLimit == 23658752
 UserFirst(l) == IF l = "DualBootDev" THEN 23658752 ELSE 131328
 UserLimit == 31246080
 RootBlocks == 4297728
-Pages == 10 * 1024 * 256
-BitmapBlocks == (Pages + 32767) \div 32768
-StoreBlocks == 1 + BitmapBlocks + Pages
-Reserve == 1024 * 256
-StoreFirst == UserLimit - Reserve - StoreBlocks
+Bitmap(p) == (p + 32767) \div 32768
+Window(p) == 1 + Bitmap(p) + p
 LogFirst == UserLimit - 8192
-ExportFirst == LogFirst - 65536
 
 Parts == {"MachO", "ADT", "DBRDISK1", "BootArgs", "TrustCache", "MountAddon"}
 Resident == 3   \* Source 0 is absent, 1 and 2 are distinct one-shot requests.
 Bundle(id) == [p \in Parts |-> id]
-Installed(l) == [files |-> Bundle(Resident), policy |-> "ESP", initEmpty |-> (l = "StandaloneEDL"),
-                 auto |-> (l = "StandaloneEDL"),
+Installed(l) == [files |-> Bundle(Resident), policy |-> "ESP", initEmpty |-> (l # "DualBootDev"),
+                 auto |-> (l # "DualBootDev"),
                  order |-> IF l = "DualBootDev" THEN "Ubuntu" ELSE "AutoBoot"]
 EmptyLoad == [packed |-> 0, deleted |-> FALSE, absent |-> FALSE,
               delta |-> FALSE, base |-> "None", inputs |-> Bundle(0), reset |-> 0]
@@ -34,10 +31,13 @@ BaseIO == {"BaseMissing", "BaseSize", "BaseRead", "BaseSeek"}
 BaseFaults == BaseIO \cup {"WrongBase"}
 DualFaults == BadPack \cup {"Backup", "NoSpace", "ArmInterrupted", "Read", "Delete", "StillPresent", "Reopen"}
 BadLayout == {"WrongLUN", "BadGPT", "RootOverlap", "MovedReserve"}
-BadHeader == {"Foreign", "BadCRC", "WrongPages"}
+V2Mismatch == {"MixedGPT", "WrongCapacity", "LegacySeed", "Snapshot"}
+V2StoreFaults == {"ZeroHeader", "ZeroGeneration", "BadReserved", "EmptyBitmap"}
+InitCuts == {"BitmapWrite", "BitmapSync", "TornHeader", "HeaderSync", "AfterCommit"}
+BadHeader == {"Foreign", "BadCRC", "WrongPages", "Pending"}
 BeforeWrite == {"HeaderRead", "BlankResume", "ExistingReset", "Consume",
                 "Interrupted", "DarwinReturn", "StoreRefused", "ReadOnlyStore"}
-ResumeFaults == {"WrongUUID", "WrongHash", "BitmapRead", "Replay", "Reset1", "Reset2"}
+ResumeFaults == {"WrongUUID", "WrongHash", "BitmapRead", "BitmapTail", "Replay", "Reset1", "Reset2"}
 NoHandshake == {"ReadOnlySysctl", "WrongPID", "WriteError", "WriteZero"}
 Mounted == {"Mounted"}
 Executed == Mounted \cup {"Exec"}
@@ -46,45 +46,69 @@ Started == Activated \cup {"Service"}
 Complete == Started \cup {"MountPhases", "StillRunning"}
 Cases(l) ==
   BadLayout \cup BadHeader \cup BeforeWrite \cup ResumeFaults \cup NoHandshake
-  \cup {"OK", "BitmapWrite", "BitmapSync", "TornHeader", "HeaderSync",
-        "AfterCommit", "Mount", "Exec", "NoService", "MountPhase", "Pid1Exit"}
+  \cup InitCuts \cup {"OK", "Mount", "Exec", "NoService", "MountPhase", "Pid1Exit"}
   \cup (IF l = "DualBootDev" THEN DualFaults \cup BaseFaults ELSE {})
+  \cup (IF l = "StandaloneV2" THEN V2Mismatch \cup V2StoreFaults \cup {"DirtyInit", "GptBefore", "GptAfter"} ELSE {})
 
 \* Cycle 1 provisions, cycle 2 uses a fresh request or AUTO_BOOT, cycle 3
 \* represents all further ordinary standalone boots. One fault per scenario.
-VARIABLES layout, fault, esp, cycle, phase, bootNext, file, load, attempts,
+VARIABLES layout, origin, fault, esp, cycle, phase, bootNext, file, load, attempts,
           ticket, header, bitmap, clears, evidence
-fixed == <<layout, fault, esp>>
+fixed == <<layout, origin, fault, esp>>
 loader == <<bootNext, file, load, attempts>>
 disk == <<header, bitmap, clears>>
 vars == <<fixed, cycle, phase, loader, ticket, disk, evidence>>
 Dual == layout = "DualBootDev"
+Split == layout = "StandaloneV2"
+Pages == IF Split THEN 26806988 ELSE 2621440
+Reserve == (IF Split THEN 32 ELSE 1024) * 256
+StoreFirst == IF Split THEN 4430080 ELSE UserLimit - Reserve - Window(Pages)
+ExportFirst == IF Split THEN LogFirst ELSE LogFirst - 65536
 ResumeIssue == ResumeFaults \cup BaseFaults
-Issue == CASE cycle = 1 /\ fault \notin ResumeIssue -> fault
+Issue == CASE fault \in V2Mismatch -> fault
+           [] cycle = 1 /\ fault \notin ResumeIssue -> fault
            [] cycle = 2 /\ fault \in ResumeIssue -> fault
            [] Dual /\ cycle = 2 /\ fault = "Interrupted" -> "Replay"
            [] OTHER -> "OK"
-InitEmpty == Issue # "BlankResume" /\ (esp.initEmpty \/ cycle = 1)
+InitEmpty == Issue # "BlankResume" /\ (IF Dual THEN cycle = 1 ELSE esp.initEmpty)
 InvalidRequest == Issue \in {"Reset1", "Reset2", "Replay", "Consume"}
 Seed == [uuid |-> IF Issue = "WrongUUID" THEN "B" ELSE "A",
          hash |-> IF Issue = "WrongHash" THEN "HashB" ELSE "HashA"]
 StoreMode == IF Issue = "ReadOnlyStore" THEN 1 ELSE 2
-InitialHeader == CASE fault \in BadHeader -> fault
-                   [] fault = "ExistingReset" -> "HashA"
-                   [] OTHER -> "Zero"
+\* Exact 4 KiB Q8BINIT2 block, including zero padding. DirtyInit has the
+\* right prefix only. Pending represents an interrupted Q8BPEND1 install.
+ResetHeader == IF Split THEN "Q8BINIT2" ELSE "Zero"
+InitialHeader == CASE fault = "ZeroHeader" -> "Zero"
+                   [] fault \in BadHeader \cup {"DirtyInit"} -> fault
+                   [] origin # "Blank" \/ fault = "ExistingReset" -> "HashA"
+                   [] OTHER -> ResetHeader
+\* Synced is a durable but empty bitmap. Live includes at least one page.
+InitialBitmap == CASE fault = "EmptyBitmap" -> "Synced"
+                   [] InitialHeader = ResetHeader -> "Unknown"
+                   [] OTHER -> "Live"
+\* Corrupt fields are independent of the seed: these cases still match HashA.
+Generation == IF fault = "ZeroGeneration" THEN 0 ELSE 1
+ReservedZero == fault # "BadReserved"
+ResumeMetadataOK == ~Split \/ (Generation > 0 /\ ReservedZero /\ bitmap = "Live")
+Resumable == header = "HashA" /\ ResumeMetadataOK
 GeometryOK ==
   LET lun == IF Issue = "WrongLUN" THEN 1 ELSE 0
-      reserve == IF Issue = "MovedReserve" THEN 0 ELSE Reserve
+      reserve == IF Issue = "MovedReserve" THEN (IF Split THEN 1024 ELSE 32) * 256 ELSE Reserve
+      pages == IF Issue = "LegacySeed" THEN 2621440 ELSE Pages
       rootLimit == IF Issue = "RootOverlap" THEN StoreFirst ELSE UserFirst(layout) + RootBlocks
-  IN /\ lun = 0 /\ Issue # "BadGPT" /\ reserve = Reserve
-     /\ rootLimit + 1024 <= UserLimit - reserve - StoreBlocks
+  IN /\ lun = 0 /\ Issue \notin {"BadGPT", "MixedGPT", "WrongCapacity", "Snapshot"}
+     /\ reserve = Reserve /\ rootLimit + 1024 <= StoreFirst
+     /\ StoreFirst + Window(pages) = UserLimit - reserve
 
 Init ==
-  /\ layout \in Layouts /\ fault \in Cases(layout) /\ esp = Installed(layout)
+  /\ layout \in Layouts /\ esp = Installed(layout)
+  /\ origin \in IF Split THEN {"Blank", "Private", "Preserved"} ELSE {"Blank"}
+  /\ fault \in IF origin = "Blank" THEN Cases(layout) \ V2StoreFaults
+                ELSE {"OK", "GptAfter"} \cup ResumeFaults \cup V2StoreFaults
   /\ cycle = 1 /\ phase = "Inspect" /\ bootNext = FALSE
   /\ file = 0 /\ load = EmptyLoad /\ attempts = {}
   /\ ticket = "None" /\ header = InitialHeader /\ clears = 0
-  /\ bitmap = IF header = "Zero" THEN "Unknown" ELSE "Live"
+  /\ bitmap = InitialBitmap
   /\ evidence = {}
 
 \* BackedUp includes verification of the complete original store extent.
@@ -92,9 +116,10 @@ Init ==
 Prepare ==
   /\ UNCHANGED <<disk, load, attempts>>
   /\ \/ /\ phase = "Inspect"
-        /\ phase' = CASE ~GeometryOK \/ Issue = "HeaderRead" -> "Reset"
+        /\ phase' = CASE ~Dual -> "Select"
+                       [] ~GeometryOK \/ Issue = "HeaderRead" -> "Reset"
                        [] header \notin {"Zero", Seed.hash} -> "Reset"
-                       [] ~Dual \/ ~InitEmpty -> "Publish"
+                       [] ~InitEmpty -> "Publish"
                        [] header = "Zero" -> "Backup"
                        [] OTHER -> "Reset"
         /\ UNCHANGED <<ticket, bootNext, file>>
@@ -103,9 +128,7 @@ Prepare ==
         /\ phase' = IF ticket' = "BackedUp" THEN "Publish" ELSE "Reset"
         /\ UNCHANGED <<bootNext, file>>
      \/ /\ phase = "Publish"
-        /\ phase' = CASE Issue = "NoSpace" -> "Reset"
-                       [] Dual -> "Arm"
-                       [] OTHER -> "Select"
+        /\ phase' = IF Issue = "NoSpace" THEN "Reset" ELSE "Arm"
         /\ file' = IF phase' = "Arm" THEN (IF Issue = "Replay" THEN 1 ELSE cycle) ELSE 0
         /\ UNCHANGED <<ticket, bootNext>>
      \/ /\ phase = "Arm" /\ phase' = "Select"
@@ -152,12 +175,11 @@ Firmware ==
                    ELSE load
         /\ UNCHANGED <<bootNext, file>>
 
-\* load.reset represents the effective initialization, never a data-reset
-\* argument. A standalone target owns a dedicated window. On every boot
-\* the driver can initialize only an entirely zero header.
+\* The effective reset requires both init-empty and the layout's exact
+\* authorization block. A data-reset request cannot substitute for either.
 Authorize ==
   /\ phase = "Authorize" /\ UNCHANGED <<disk, bootNext, file>>
-  /\ LET fresh == InitEmpty /\ header = "Zero"
+  /\ LET fresh == InitEmpty /\ header = ResetHeader
          accept == ~InvalidRequest /\ (~fresh \/ ~Dual \/ ticket = "BackedUp")
      IN /\ ticket' = IF accept /\ fresh THEN "Spent" ELSE ticket
         /\ phase' = IF ~accept \/ Issue = "Interrupted" THEN "Reset" ELSE "DarwinBoot"
@@ -165,20 +187,25 @@ Authorize ==
         /\ attempts' = IF Dual /\ phase' = "DarwinBoot" THEN attempts \cup {load.packed}
                        ELSE attempts
 
-\* UUID selects the APFS provider. Only the logical seed hash and page
-\* count are bound by the SHNGDATA v1 header. Kept/volatile is not a resume.
+\* Large disks require direct mode and a stable GPT both before opening
+\* the overlay and before publishing it. A rejected store stays offline.
+Opened == IF Split THEN "CheckGPT" ELSE "Mount"
 OpenStore ==
   /\ UNCHANGED <<loader, disk, ticket>>
   /\ \/ /\ phase = "DarwinBoot"
         /\ phase' = IF Issue = "DarwinReturn" THEN "Reset" ELSE "Open"
      \/ /\ phase = "Open"
-        /\ phase' = CASE Seed.uuid # "A" \/ StoreMode # 2 \/ Issue = "StoreRefused" -> "Reset"
-                       [] load.reset = 1 /\ header = "Zero" -> "Clear"
-                       [] header = Seed.hash /\ Issue # "BitmapRead" -> "Mount"
+        /\ phase' = CASE ~GeometryOK \/ Seed.uuid # "A" \/ StoreMode # 2 -> "Reset"
+                       [] Issue \in {"GptBefore", "HeaderRead", "StoreRefused"} -> "Reset"
+                       [] load.reset = 1 /\ header = ResetHeader -> "Clear"
+                       [] header = Seed.hash /\ ResumeMetadataOK /\
+                          Issue \notin {"BitmapRead", "BitmapTail"} -> Opened
                        [] OTHER -> "Reset"
+     \/ /\ phase = "CheckGPT"
+        /\ phase' = IF Issue = "GptAfter" THEN "Reset" ELSE "Mount"
 
 \* PersistOverlay::open writes and syncs the cleared bitmap before the
-\* header. A failed final sync can leave a valid, torn or absent header.
+\* header. On a failed sync even a valid header can have no live pages.
 Initialize ==
   /\ UNCHANGED <<loader, ticket>>
   /\ \/ /\ phase = "Clear" /\ clears' = clears + 1 /\ UNCHANGED header
@@ -189,11 +216,11 @@ Initialize ==
         /\ phase' = IF Issue = "BitmapSync" THEN "Reset" ELSE "WriteHeader"
      \/ /\ phase = "WriteHeader" /\ UNCHANGED <<bitmap, clears>>
         /\ header' \in CASE Issue = "TornHeader" -> {"BadCRC"}
-                          [] Issue = "HeaderSync" -> {"Zero", "BadCRC", Seed.hash}
+                          [] Issue = "HeaderSync" -> {ResetHeader, "Zero", "BadCRC", Seed.hash}
                           [] OTHER -> {Seed.hash}
         /\ phase' = IF Issue = "TornHeader" THEN "Reset" ELSE "SyncHeader"
      \/ /\ phase = "SyncHeader" /\ UNCHANGED disk
-        /\ phase' = IF Issue \in {"HeaderSync", "AfterCommit"} THEN "Reset" ELSE "Mount"
+        /\ phase' = IF Issue \in {"HeaderSync", "AfterCommit"} THEN "Reset" ELSE Opened
 
 \* A service exec can be observed even without a successful PID 1 write.
 \* Keep each witness of this boot across the return to Ubuntu.
@@ -203,6 +230,8 @@ Sysctl == [pid |-> IF Issue = "WrongPID" THEN 2 ELSE 1,
 Pid1Write == Sysctl.pid = 1 /\ Sysctl.write /\ Sysctl.ok /\ Sysctl.value # 0
 Launch ==
   /\ UNCHANGED <<loader, ticket, header, clears>>
+  \* A successful normal mount includes the first persisted page. The
+  \* AfterCommit cut covers a restart before any page becomes present.
   /\ \/ /\ phase = "Mount"
         /\ phase' = IF Issue = "Mount" THEN "Reset" ELSE "Exec"
         /\ evidence' = IF Issue = "Mount" THEN evidence ELSE evidence \cup Mounted
@@ -231,27 +260,37 @@ Restart ==
         /\ phase' = "Inspect" /\ cycle' = IF cycle = 3 THEN 3 ELSE cycle + 1
         /\ evidence' = {} /\ load' = EmptyLoad
 
+\* An explicit engineering reinstall is an alternative to a plain reboot
+\* after an initialization cut. Only DataInit writes the new marker.
+CanReinstall == Split /\ cycle = 1 /\ fault \in InitCuts /\ phase = "AutoBoot"
+Reinstall ==
+  /\ UNCHANGED <<loader, ticket, bitmap, clears, evidence>>
+  /\ \/ /\ CanReinstall /\ phase' = "Reinstall" /\ UNCHANGED <<header, cycle>>
+     \/ /\ phase = "Reinstall" /\ header' = "Q8BINIT2" /\ phase' = "Inspect" /\ cycle' = 2
+
 Next ==
   /\ UNCHANGED fixed
   /\ \/ /\ UNCHANGED <<cycle, evidence>>
         /\ (Prepare \/ Firmware \/ Authorize \/ OpenStore \/ Initialize)
      \/ /\ UNCHANGED cycle /\ Launch
      \/ Restart
+     \/ Reinstall
 
 Spec == Init /\ [][Next]_vars /\ WF_vars((phase # "Ubuntu" \/ NextTrial) /\ Next)
 
 TypeOK ==
   /\ layout \in Layouts /\ fault \in Cases(layout) /\ cycle \in 1..3
+  /\ origin \in {"Blank", "Private", "Preserved"}
   /\ phase \in {"Inspect", "Backup", "Publish", "Arm", "Select", "Read", "Delete", "Reopen",
                 "Unpack", "Restore", "Verify", "Authorize", "DarwinBoot", "Open", "Clear", "SyncBitmap",
-                "WriteHeader", "SyncHeader", "Mount", "Exec", "Handshake", "Spawn",
-                "Observe", "Reset", "Ubuntu", "AutoBoot"}
+                "WriteHeader", "SyncHeader", "CheckGPT", "Mount", "Exec", "Handshake", "Spawn",
+                "Observe", "Reset", "Ubuntu", "AutoBoot", "Reinstall"}
   /\ bootNext \in BOOLEAN /\ file \in 0..2 /\ attempts \subseteq {1, 2}
   /\ load \in [packed : 0..2, deleted : BOOLEAN, absent : BOOLEAN,
                delta : BOOLEAN, base : {"None", "Correct", "Wrong"},
                inputs : [Parts -> 0..Resident], reset : 0..2]
   /\ ticket \in {"None", "BackedUp", "Spent"} /\ clears \in 0..2
-  /\ header \in BadHeader \cup {"Zero", "HashA", "HashB"}
+  /\ header \in BadHeader \cup {"Zero", "HashA", "HashB", "Q8BINIT2", "DirtyInit"}
   /\ bitmap \in {"Unknown", "Partial", "Written", "Synced", "Live"}
   /\ evidence \subseteq Complete
 
@@ -260,17 +299,23 @@ WindowSafety ==
   /\ IF Dual THEN EspFirst + 65536 = UbuntuFirst /\ UbuntuLimit = UserFirst(layout)
              ELSE EspFirst + 131072 = UserFirst(layout)
   /\ UserFirst(layout) + RootBlocks + 1024 <= StoreFirst
-  /\ Pages = 2621440 /\ BitmapBlocks = 80 /\ StoreFirst = 28362415
-  /\ StoreFirst + StoreBlocks <= ExportFirst /\ ExportFirst + 65536 = LogFirst
+  /\ StoreFirst + Window(Pages) <= ExportFirst
+  /\ IF Split
+        THEN /\ Pages = 26806988 /\ Bitmap(Pages) = 819 /\ Window(Pages) = 26807808
+             /\ UserFirst(layout) + RootBlocks + 1024 = StoreFirst
+             /\ StoreFirst + Window(Pages) = LogFirst /\ StoreFirst + Window(Pages + 1) > LogFirst
+             /\ Reserve = 8192 /\ ExportFirst = LogFirst
+        ELSE /\ Pages = 2621440 /\ Bitmap(Pages) = 80 /\ StoreFirst = 28362415
+             /\ Reserve = 262144 /\ ExportFirst + 65536 = LogFirst
   /\ LogFirst + 8192 = UserLimit /\ UserLimit + 256 = 31246336
-  /\ (phase \in {"Clear", "SyncBitmap", "WriteHeader", "SyncHeader", "Mount"} =>
+  /\ (phase \in {"Clear", "SyncBitmap", "WriteHeader", "SyncHeader", "CheckGPT", "Mount"} =>
         GeometryOK /\ StoreMode = 2)
 
 OneShot ==
   /\ esp = Installed(layout) /\ esp.initEmpty = ~Dual
   /\ (phase \in {"Ubuntu", "AutoBoot"} => phase = esp.order /\ ~bootNext)
   /\ (bootNext => Dual /\ phase = "Select" /\ file # 0)
-  /\ (~Dual => file = 0 /\ attempts = {})
+  /\ (~Dual => file = 0 /\ attempts = {} /\ phase \notin {"Backup", "Publish", "Arm"} /\ ticket # "BackedUp")
   /\ (fault \in DualFaults => attempts = {})
   /\ (Dual /\ phase \in {"Unpack", "Restore", "Verify", "Authorize", "DarwinBoot"} =>
         file = 0 /\ load.packed # 0 /\ load.deleted /\ load.absent /\ ~bootNext)
@@ -292,13 +337,31 @@ DeltaSafety ==
 
 DataSafety ==
   /\ (cycle = 1 /\ fault \in BeforeWrite \cup BadLayout \cup BadHeader \cup DualFaults => clears = 0)
-  /\ (phase = "Clear" => header = "Zero" /\ load.reset = 1 /\ bitmap # "Live")
-  /\ (clears > 0 => ticket = "Spent" /\ InitialHeader = "Zero")
-  /\ (clears > 1 => ~Dual /\ fault \in {"BitmapWrite", "BitmapSync", "HeaderSync"})
-  /\ (InitialHeader # "Zero" => header = InitialHeader /\ bitmap = "Live")
-  /\ (phase = "WriteHeader" => bitmap = "Synced" /\ header = "Zero")
-  /\ ((phase = "Mount" \/ evidence # {}) =>
+  /\ (phase = "Clear" => InitEmpty /\ header = ResetHeader /\ load.reset = 1 /\ bitmap # "Live")
+  /\ (clears > 0 => ticket = "Spent" /\ InitialHeader = ResetHeader)
+  /\ (clears > 1 => ~Dual /\ fault \in (IF Split THEN InitCuts ELSE {"BitmapWrite", "BitmapSync", "HeaderSync"}))
+  /\ (InitialHeader # ResetHeader => header = InitialHeader /\ bitmap = InitialBitmap)
+  /\ (phase = "WriteHeader" => bitmap = "Synced" /\ header = ResetHeader)
+  /\ ((phase \in {"CheckGPT", "Mount"} \/ evidence # {}) =>
         Seed.uuid = "A" /\ header = Seed.hash /\ bitmap \in {"Synced", "Live"})
+
+DirectStoreSafety ==
+  /\ (origin # "Blank" => Split /\ clears = 0 /\ ticket = "None" /\ header = InitialHeader /\ bitmap = InitialBitmap)
+  /\ (phase = "CheckGPT" => Split)
+  /\ (Issue \in V2Mismatch \cup {"GptBefore"} => clears = 0 /\ evidence = {} /\ phase # "Clear")
+  /\ (Issue \in {"GptAfter", "BitmapTail"} => phase # "Mount" /\ evidence = {})
+  /\ (fault = "Pending" => clears = 0 /\ header = "Pending" /\ evidence = {})
+
+V2InitSafety ==
+  /\ (Split /\ phase = "Clear" => header = "Q8BINIT2" /\ InitEmpty)
+  /\ (Split /\ phase \in {"CheckGPT", "Mount"} =>
+        Generation > 0 /\ ReservedZero /\ (bitmap = "Live" \/ (load.reset = 1 /\ bitmap = "Synced")))
+  /\ (fault \in V2StoreFaults \cup {"DirtyInit"} \/ (Split /\ Issue = "BlankResume") =>
+        clears = 0 /\ ticket = "None" /\ load.reset = 0 /\ evidence = {} /\
+        phase \notin {"Clear", "CheckGPT", "Mount", "Reinstall"})
+  /\ (CanReinstall =>
+        /\ ENABLED (Next /\ phase' = "Inspect")
+        /\ ENABLED (Next /\ phase' = "Reinstall"))
 
 WriteOrder ==
   [][ /\ (ticket' = "BackedUp" /\ ticket # ticket' => phase = "Backup" /\ header = "Zero")
@@ -315,9 +378,14 @@ WriteOrder ==
       /\ (phase' = "DarwinBoot" => phase = "Authorize" /\ (~Dual \/ load.packed \notin attempts))
       /\ (phase' = "Clear" => phase = "Open" /\ ticket = "Spent")
       /\ (phase' = "WriteHeader" => phase = "SyncBitmap")
-      /\ (header' # header => phase = "WriteHeader" /\ bitmap = "Synced")
+      /\ (header' # header => (phase = "WriteHeader" /\ bitmap = "Synced") \/
+                              (phase = "Reinstall" /\ header' = "Q8BINIT2"))
+      /\ (phase' = "Reinstall" => CanReinstall /\ bitmap # "Live")
+      /\ (Split /\ phase = "Open" /\ (header = "Zero" \/ (header = "HashA" /\ bitmap # "Live")) =>
+           phase' = "Reset")
       /\ (bitmap = "Live" => bitmap' = "Live")
-      /\ (phase' = "Mount" => IF load.reset = 1 THEN phase = "SyncHeader" ELSE phase = "Open")
+      /\ (phase' = Opened => phase = (IF load.reset = 1 THEN "SyncHeader" ELSE "Open"))
+      /\ (Split /\ phase' = "Mount" => phase = "CheckGPT" /\ Issue # "GptAfter")
     ]_vars
 
 Expected ==
@@ -326,7 +394,7 @@ Expected ==
     [] Issue = "NoService" -> {Activated}
     [] Issue \in {"MountPhase", "Pid1Exit"} -> {Started}
     [] ~Dual /\ Issue = "ExistingReset" -> {Complete}
-    [] Issue = "OK" /\ (cycle = 1 \/ header = "HashA") -> {Complete}
+    [] Issue = "OK" /\ (cycle = 1 \/ Resumable) -> {Complete}
     [] OTHER -> {{}}
 Checkpoints ==
   /\ (phase = "Exec" => evidence = Mounted)
@@ -339,6 +407,18 @@ Checkpoints ==
 BootResolves == (phase = "Inspect") ~> (phase = esp.order)
 FreshAndResume == NextTrial ~> (cycle = 2 /\ phase = esp.order /\
                                evidence = (IF fault = "OK" THEN Complete ELSE {}))
-AutoReboots == (~Dual /\ header = "HashA" /\ phase = "AutoBoot") ~> (cycle = 3 /\ evidence = Complete)
+AutoReboots == (~Dual /\ Resumable /\ phase = "AutoBoot") ~> (cycle = 3 /\ evidence = Complete)
+V2Boot ==
+  (Split /\ phase = "Inspect" /\ cycle = 1 /\ fault = "OK") ~>
+    (cycle = 1 /\ evidence = Complete /\ clears = (IF origin = "Blank" THEN 1 ELSE 0))
+V2Refusal ==
+  /\ (Split /\ phase = "Inspect" /\ fault \in V2Mismatch \cup V2StoreFaults \cup {"Pending", "DirtyInit"}) ~>
+       (phase = "AutoBoot" /\ evidence = {} /\ clears = 0)
+  /\ (phase = "Inspect" /\ Issue = "GptAfter") ~> (phase = "CheckGPT" /\ Issue = "GptAfter")
+  /\ (phase = "CheckGPT" /\ Issue = "GptAfter") ~> (phase = "AutoBoot" /\ evidence = {} /\ cycle = 1)
+V2Reinstall ==
+  /\ (Split /\ phase = "Inspect" /\ cycle = 1 /\ fault \in InitCuts) ~>
+       (CanReinstall /\ clears = 1 /\ evidence = {})
+  /\ (phase = "Reinstall") ~> (cycle = 2 /\ clears = 2 /\ evidence = Complete)
 
 =============================================================================

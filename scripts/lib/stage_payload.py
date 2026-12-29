@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import m4_standalone
+from ufs_layout import BLOCK, FULL
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UNIXNU_DIR = REPO_ROOT / "third_party" / "UniXNU"
@@ -82,9 +83,19 @@ def validate_install_seed(seed):
         raise SystemExit("M5 requires an unconfigured first-install Data seed")
 
 
-def seed_volume_uuid(seed):
-    if seed[:24] != struct.pack("<8sIIQ", b"DBRDISK1", 1, 4096, 10 * 1024**3):
-        raise SystemExit("Q8B M3b requires a 10 GiB DBRDISK1 seed with 4 KiB pages")
+def seed_volume_uuid(seed, *, full=False):
+    size = FULL.data_bytes if full else 10 << 30
+    if seed[:24] != struct.pack("<8sIIQ", b"DBRDISK1", 1, BLOCK, size):
+        raise SystemExit(f"Data seed must be a {size}-byte DBRDISK1 with 4 KiB pages")
+    if full:
+        from m4_seed_layout import fletcher64, packed_ramdisk
+        _, extents = packed_ramdisk.regions(seed)
+        if not extents or extents[0][0] != 0:
+            raise SystemExit("Data seed has no APFS container at block zero")
+        nx = extents[0][1][:BLOCK]
+        if (struct.unpack_from("<4sIQ", nx, 32) != (b"NXSB", BLOCK, FULL.data_pages)
+                or nx[:8] != fletcher64(nx[8:])):
+            raise SystemExit("APFS container capacity or checksum differs from the production Data slot")
     return unixnu_runtime.seed_uuid(UNIXNU_DIR, SimpleNamespace(read_bytes=lambda: seed))
 
 
@@ -211,7 +222,7 @@ def main() -> int:
         if args.data_ramdisk.stat().st_size > 256 * 1024**2:
             raise SystemExit("Packed Data exceeds the DarwinBoot input limit")
         seed = args.data_ramdisk.read_bytes()
-        data_uuid = seed_volume_uuid(seed)
+        data_uuid = seed_volume_uuid(seed, full=native)
         kernel = args.kernel.read_bytes()
         gpu_mode = m4_standalone.RESIDENT_PROFILES[args.profile] if resident else trial_gpu_runtime(args, kernel)
         variant = args.mount_runtime.resolve().name if gpu_mode == 4 and not resident else ""
@@ -236,7 +247,8 @@ def main() -> int:
             raise SystemExit("Run make m3b-kernel to build the blank-only Data initializer")
         if any(a.startswith(("data-reset=", "log-reserve=")) for a in args.boot_args.split()):
             raise SystemExit("M3b must preserve existing overlays")
-        args.boot_args += " log-reserve=1024 apfs-boot-shim=1"
+        reserve = FULL.log_reserve_mib if native else 1024
+        args.boot_args += f" log-reserve={reserve} apfs-boot-shim=1"
         if resident:
             m4_standalone.validate_kernel(kernel, usb_host=args.usb_host, gpu_mode=gpu_mode,
                                           dpu_mode=args.dpu, video=args.video)

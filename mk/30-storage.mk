@@ -22,6 +22,17 @@ M5_RUNTIME_MODE := $(if $(filter undefined,$(origin M5_GPU)),4,$(M5_GPU))
 M5_GPU ?= 0
 M5_DPU ?= 0
 .PHONY: m3b-seed m3b-stage m3b-pack m4-lab-seed m4-role-seed m4-container-seed m4-sibling-seed m4-group-seed
+.PHONY: install-seed ufs-layout
+ufs-layout:
+	@"$(Q8B_PYTHON)" -B ./scripts/lib/ufs_layout.py
+
+# APFS formatting runs on a Mac. A Linux builder can consume the validated packed input.
+install-seed:
+	@"$(Q8B_PYTHON)" -B ./scripts/30-storage/grow-data-seed.py \
+		--base "$(Q8B_DL_DIR)/q8b-m3b/data.dbr" \
+		--bytes "$$("$(Q8B_PYTHON)" -B ./scripts/lib/ufs_layout.py --data-bytes)" \
+		--output "$(Q8B_DL_DIR)/q8b-install/data.dbr"
+
 m3b-seed:
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh
 
@@ -179,6 +190,11 @@ userdata:
 make-data-seed:
 	@bash "$(Q8B_TOP)/scripts/30-storage/make-data-seed.sh" --dry-run
 
+ifeq ($(Q8B_UFS_LAYOUT),2)
+ifeq ($(strip $(Q8B_DATA_RAMDISK)),)
+stage: install-seed
+endif
+endif
 stage:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(Q8B_BOOT_PROFILE)" \
 		--boot-mode "$(Q8B_BOOT_MODE)" --out-dir "build/stage/$(Q8B_STAGE_NAME)" \

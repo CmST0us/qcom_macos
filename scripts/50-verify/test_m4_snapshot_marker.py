@@ -172,6 +172,9 @@ static int guest_statfs(const char *path, struct statfs *volume)
     strlcpy(volume->f_mntonname, path, sizeof(volume->f_mntonname));
     if (!strcmp(path, DATA_VOLUME)) {
         volume->f_flags &= ~MNT_RDONLY;
+        volume->f_bsize = 4096;
+        volume->f_blocks = 26806988;
+        volume->f_bavail = 25432109;
         if (!strcmp(fault, "wrong-data")) volume->f_fsid.val[0] ^= 2;
         if (!strcmp(fault, "readonly")) volume->f_flags |= MNT_RDONLY;
     } else {
@@ -228,6 +231,8 @@ class SnapshotMarkerTests(unittest.TestCase):
         if exit_code == 0:
             reported = run.stdout.endswith(("0x5100", "0x5200")) and fault != "closed-pipe"
             expected = ["q8b-marker: source=m3b-1a2b3c4d"] if reported else []
+            if phase == "1":
+                expected.insert(0, "q8b-data: bsize=4096 blocks=26806988 available=25432109 writable=1")
             self.assertEqual(lines, expected)
         return run.stdout
 

@@ -71,6 +71,7 @@ PY
 
 log "4/5 ISA、UART、差量载荷、M4 独立包测试和 UEFI 编译"
 bash "$SCRIPTS_DIR/20-kernel/test-isa-emu.sh"
+"$python" -I -B "$BOARD_DIR/drivers/ShengUfs/tests/check_q8b_layout.py"
 mkdir -p "$BUILD_DIR/m4"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_uart.cpp" -o "$BUILD_DIR/m4/test-uart"
 "$BUILD_DIR/m4/test-uart"
@@ -108,6 +109,9 @@ fi
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/loader/test_boot_log_reader.c" \
   -o "$BUILD_DIR/m4/test-boot-reader"
 "$BUILD_DIR/m4/test-boot-reader"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/fastboot/test_fb_storage.c" \
+  "$REPO_ROOT/firmware/fastboot/fb_storage.c" "$REPO_ROOT/firmware/fastboot/fb_proto.c" -o "$BUILD_DIR/m4/test-fb-storage"
+"$BUILD_DIR/m4/test-fb-storage"
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I"$THIRD_PARTY_DIR/lz4/lib" \
   "$REPO_ROOT/firmware/loader/test_boot_attempt.c" "$REPO_ROOT/firmware/loader/kernel_volume.c" \
   "$REPO_ROOT/firmware/fastboot/boot_image.c" "$THIRD_PARTY_DIR/lz4/lib/lz4.c" -lz \
