@@ -2,6 +2,8 @@
 
 Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的 **Buildroot / Yocto 风格容器化构建脚手架与独立刷机包工程**。
 
+本机 Q8B 已转为 **macOS 独占 UFS**。日常启动由 UEFI 自动交给 macOS，维护使用[启动与发布](#启动与发布)的 M5、USB、DPU3 和 VPU 配置。2026 年 12 月 29 日已验证 EDL 安装、USB Fastboot 救援和预置账户连续三次冷启动密码登录。正式包使用空白种子，设备上的临时账户保存在该板的 Data。个人首次建账待验证。详见[实机记录](./docs/milestones.md#启动与发布)。
+
 后续排期使用 [Q8B 主力机路线图](./docs/roadmap.html)。在浏览器中打开本地 HTML，按使用场景选择必需项，填写负责人、日期和验收记录。用 JSON 迁移进度，或导出本轮 Markdown 任务书。
 
 构建产出为**独立启动的完整 LUN 0 刷机包**（`gpt_main0.bin`、`gpt_backup0.bin`、512 MiB FAT32 `esp.img`、`userdata-root.img`、`rawprogram0.xml`、`patch0.xml`、`flash-edl.sh`、`flash-fastboot.sh`、`build-info.json`、`LICENSE.lz4`、`SHA256SUMS`）。通过 Qualcomm EDL（`edl-ng` / `qdl`）或支持整分区写入的 Fastboot 刷入 Q8B。可选的 USB 救援版自带 Linux EFI stub 和 initramfs，无需板载 Ubuntu。
@@ -149,6 +151,8 @@ make Q8B_BACKEND=docker os2-qemu
 3. 连续三次没有有效回执，第 4 次开机进入 Fastboot。读写计数文件失败也进入救援。保留 `USB_BOOT.LOG` 和 `XNU_PREBOOT.LOG`。核对 `fastboot -s Q8B-MACOS-01 oem status`，在独立盘上修复故障并核验版本后执行 `fastboot -s Q8B-MACOS-01 oem clear-bootfail`，再执行 `fastboot -s Q8B-MACOS-01 reboot`。临时内核、空闲超时和单独重启均保留失败计数。
 
 整盘安装会重分 LUN 0。用已核对容量、块长、盘身份和备份的专用 UFS。独占部署从 UEFI 引导，无需 Ubuntu、ADB 或一次性 BootNext。双系统开发板继续用 [M4 试验入口](./docs/m4.md)，该入口依赖原有 Ubuntu 分区。
+
+本次实测的文件级救援适用于 `DarwinBoot.efi` 缺失且板载 USB Fastboot 已启动的情形。先确认 `oem status` 显示 `transport=usb`、`esp=ok` 和 `boot=standalone`，从匹配发布包的 ESP 提取 `EFI/UniXNU/Drivers/DarwinBoot.efi` 并核验摘要。执行 `fastboot -s Q8B-MACOS-01 flash darwinboot "$DRIVER"`，成功后按上文清除计数并重启。若默认 EFI 本身无法启动，走 UEFI 设置中的 EDL/9008 入口恢复已核验的同版 ESP。
 
 ### 独占盘备份与装机取证
 
