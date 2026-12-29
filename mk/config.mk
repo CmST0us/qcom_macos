@@ -25,6 +25,15 @@ endif
 M5_MOTION ?= 0
 export M7_VIDEO ?= 0
 export M7_4K60 ?= 0
+export M7_HDR10 ?= 0
+ifneq ($(M7_HDR10),0)
+ifneq ($(M7_HDR10),1)
+$(error M7_HDR10 must be 0 or 1)
+endif
+ifneq ($(M7_4K60) $(M7_VIDEO),1 1)
+$(error M7_HDR10=1 requires M7_4K60=1 M7_VIDEO=1)
+endif
+endif
 ifneq ($(M7_4K60),0)
 ifneq ($(M7_4K60),1)
 $(error M7_4K60 must be 0 or 1)
@@ -35,7 +44,7 @@ endif
 # The cycle's QEMU and verification submakes inherit the trial selectors.
 ifneq ($(filter-out m4-preflight m4-cycle m4-pack _m4-pack qemu-m4 m4-slirp \
                     m4-display-verify m4-verify m6-verify m7-verify,$(MAKECMDGOALS)),)
-$(error M7_4K60=1 is only valid for an M7_VIDEO RAM trial)
+$(error M7_4K60=1 and M7_HDR10=1 are only valid for an M7_VIDEO RAM trial)
 endif
 endif
 ifneq ($(M7_VIDEO),0)

@@ -20,7 +20,7 @@ enum : uint32_t {
     H264 = 0x34363248, Hevc = 0x43564548, Vp9 = 0x30395056, Av1 = 0x31305641,
     Nv12 = 0x3231564e, P010 = 0x30313050, BFrames = 0x9909ca, Bitrate = 0x9909cf,
     FrameRc = 0x9909d7, ForceKey = 0x9909e5, AvcLevel = 0x990a67, AvcProfile = 0x990a6b,
-    HevcProfile = 0x990b67, HevcLevel = 0x990b68,
+    HevcMinQp = 0x990b58, HevcProfile = 0x990b67, HevcLevel = 0x990b68,
 };
 constexpr int IoError = 5, Busy = 16, Invalid = 22;
 
@@ -99,6 +99,10 @@ void respond(uint32_t type, uint32_t port, const qcom_iris_hfi_buffer *buffer = 
     qcom_iris_hfi_begin(&writer, bytes, sizeof bytes, session->session_id, 1);
     if (picture)
         qcom_iris_hfi_add(&writer, HFI_PROP_PICTURE_TYPE, 0, HFI_PAYLOAD_U32, port, 0, &picture, sizeof picture);
+    if (type == HFI_CMD_SETTINGS_CHANGE) {
+        const uint32_t depth = (10u << 16) | 10;
+        qcom_iris_hfi_add(&writer, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, 0, HFI_PAYLOAD_U32, port, 0, &depth, sizeof depth);
+    }
     qcom_iris_hfi_add(&writer, type, HFI_FW_FLAGS_SUCCESS, buffer ? HFI_PAYLOAD_STRUCTURE : HFI_PAYLOAD_NONE,
                       port, 1, buffer, buffer ? sizeof *buffer : 0);
     assert(qcom_iris_hfi_valid(bytes, qcom_iris_hfi_size(&writer)));
@@ -256,6 +260,20 @@ static void checkFormats() {
         assert(!io(Dec, id, GFmt, f) && f.fourcc == codec);
         uint32_t delay[] = {0x990b8e, 1};
         assert(!io(Dec, id, SCtrl, delay));
+        if (codec == Hevc) {
+            uint32_t src = Output;
+            assert(!io(Dec, id, StreamOn, src));
+            respond(HFI_CMD_SETTINGS_CHANGE, HFI_PORT_BITSTREAM);
+            uint32_t raw[16] = {0, Capture};
+            assert(!io(Dec, id, EnumFmt, raw) && raw[11] == P010);
+            raw[0] = 1;
+            assert(io(Dec, id, EnumFmt, raw) == Invalid);
+            auto capture = format(Capture, 0);
+            assert(!io(Dec, id, GFmt, capture) && capture.fourcc == P010);
+            assert(capture.width == 7680 && capture.plane[0].stride == 15360);
+            pump();
+            assert(events.size() == 1 && events[0].id == id && events[0].type == 5);
+        }
         assert(iris_media_close(Enc, id) == 2);
         assert(!iris_media_close(Dec, id));
     }
@@ -291,7 +309,14 @@ static void encode(uint32_t codec) {
     raw.quantization = 2;
     if (hevc) assert(!io(Enc, id, SFmt, raw)); // raw-first client
     assert(!io(Enc, id, SFmt, capture));
-    if (!hevc) assert(!io(Enc, id, SFmt, raw)); // VtHost order
+    if (!hevc) {
+        uint32_t desc[16] = {1, Output};
+        uint32_t sizes[11] = {0, P010};
+        auto wide = format(Output, P010);
+        assert(io(Enc, id, EnumFmt, desc) == Invalid && io(Enc, id, EnumSizes, sizes) == Invalid);
+        assert(io(Enc, id, SFmt, wide) == Invalid);
+        assert(!io(Enc, id, SFmt, raw)); // VtHost order
+    }
     assert(raw.width == 2048 && raw.height == 1088 && raw.plane[0].stride == 2048);
     assert(!io(Enc, id, GFmt, capture) && capture.width == 1920 && capture.height == 1080);
     assert(capture.quantization == 2 && !capture.plane[0].stride && session->encoder);
@@ -354,6 +379,7 @@ static void encode(uint32_t codec) {
     assert(last(HFI_PROP_LEVEL, HFI_PORT_BITSTREAM).value == (hevc ? 7u : 14u)); // 1080p60 defaults
     assert(last(HFI_PROP_RAW_RESOLUTION, HFI_PORT_RAW).value == (1920u << 16 | 1080));
     assert(last(HFI_PROP_COLOR_FORMAT, HFI_PORT_RAW).value == HFI_COLOR_FMT_NV12);
+    assert(last(HFI_PROP_PROFILE, HFI_PORT_BITSTREAM).value == profile[1]);
     assert(last(HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW).value == (2048u << 16 | 1088));
     assert(last(HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW).second == (2048u << 16 | 544));
     assert(last(HFI_PROP_SIGNAL_COLOR_INFO, HFI_PORT_RAW).value == 0x34000003);
@@ -485,6 +511,125 @@ static void encode4k60(uint32_t codec, bool explicitLevel) {
     assert(!iris_media_close(Enc, id) && !session && !mappings && !allocations);
 }
 
+static void encodeMain10(bool hdr10) {
+    sent.clear();
+    uint32_t id;
+    assert(!iris_media_open(Enc, &id));
+    auto capture = format(Capture, Hevc, 3840, 2160);
+    assert(!io(Enc, id, SFmt, capture));
+    const uint32_t mainSize = capture.plane[0].size;
+    assert(mainSize == 3840 * 2176 * 3 / 4);
+    uint32_t desc[16] = {1, Output};
+    uint32_t sizes[11] = {0, P010};
+    assert(!io(Enc, id, EnumFmt, desc) && desc[11] == P010 && !desc[2]);
+    desc[0] = 2;
+    assert(io(Enc, id, EnumFmt, desc) == Invalid);
+    assert(!io(Enc, id, EnumSizes, sizes) && sizes[5] == 2 && sizes[8] == 2);
+
+    // Exercise both a padded Main10 surface and a late upgrade from a negotiated NV12 layout.
+    auto raw = format(Output, P010, 3840, 2160);
+    raw.plane[0].stride = hdr10 ? 7680 : 7808;
+    raw.quantization = 2;
+    if (hdr10) {
+        auto nv12 = format(Output, Nv12, 3840, 2160);
+        nv12.quantization = 2;
+        assert(!io(Enc, id, SFmt, nv12) && nv12.plane[0].size == 3840 * 2176 * 3 / 2);
+        raw.colorspace = 10;
+        raw.ycbcr = 6;
+        raw.xfer = 7;
+        auto invalid = raw;
+        invalid.quantization = 1;
+        assert(io(Enc, id, SFmt, invalid) == Invalid);
+        invalid = raw;
+        invalid.ycbcr = 0;
+        assert(io(Enc, id, SFmt, invalid) == Invalid);
+        invalid = raw;
+        invalid.fourcc = Nv12;
+        assert(io(Enc, id, SFmt, invalid) == Invalid);
+        assert(!io(Enc, id, GFmt, nv12) && nv12.fourcc == Nv12 && !nv12.xfer);
+    }
+    const uint32_t stride = hdr10 ? 7680 : 7936;
+    const uint32_t rawSize = stride * 2176 * 3 / 2;
+    const uint32_t codedSize = (mainSize * 5 / 4 + 4095) & ~4095u;
+    assert(!io(Enc, id, SFmt, raw) && raw.fourcc == P010 && raw.planes == 1);
+    assert(raw.width == stride / 2 && raw.height == 2176 && raw.plane[0].stride == stride);
+    assert(raw.plane[0].size == rawSize);
+    assert(!io(Enc, id, GFmt, raw) && !io(Enc, id, GFmt, capture));
+    assert(capture.width == 3840 && capture.height == 2160 && capture.plane[0].size == codedSize);
+    for (const Format &f : {raw, capture}) {
+        assert(f.quantization == 2 && f.colorspace == (hdr10 ? 10u : 0u));
+        assert(f.ycbcr == (hdr10 ? 6 : 0) && f.xfer == (hdr10 ? 7 : 0));
+    }
+    uint32_t rate[51] = {Output, 0, 0, 1, 60};
+    uint32_t profile[] = {HevcProfile, 0};
+    uint32_t minQp[] = {HevcMinQp, 18};
+    assert(!io(Enc, id, SParm, rate));
+    assert(io(Enc, id, SCtrl, profile) == Invalid);
+    assert(!io(Enc, id, GCtrl, profile) && profile[1] == 2);
+    assert(!io(Enc, id, SCtrl, profile));
+    assert(!io(Enc, id, SCtrl, minQp));
+
+    auto in = request(id, Output, 4);
+    auto nv12 = format(Output, Nv12, 3840, 2160);
+    nv12.plane[0].stride = stride; // identical byte pitch, different depth and coded buffer size
+    assert(io(Enc, id, SFmt, nv12) == Busy);
+    auto out = request(id, Capture, 6);
+    assert(in.plane.length == rawSize && out.plane.length == codedSize);
+    IOMemoryDescriptor input, output;
+    input.length = rawSize;
+    output.length = codedSize;
+    in.frame = 42;
+    in.plane.used = rawSize / 2;
+    assert(iris_media_qbuf(Enc, id, &in, &input) == Invalid && !mappings);
+    in.plane.used = rawSize;
+    assert(!iris_media_qbuf(Enc, id, &out, &output));
+    uint32_t src = Output, dst = Capture;
+    assert(!io(Enc, id, StreamOn, src) && !io(Enc, id, StreamOn, dst));
+    assert(last(HFI_PROP_PROFILE, HFI_PORT_BITSTREAM).value == 2);
+    // Only Gen2 uses the HEVC 10-bit QpBdOffset of 12 for each of I/P/B.
+    assert(last(HFI_PROP_MIN_QP_PACKED, HFI_PORT_BITSTREAM).value == 0x071e1e1eu);
+    assert(!io(Enc, id, GCtrl, minQp) && minQp[1] == 18);
+    assert(last(HFI_PROP_LEVEL, HFI_PORT_BITSTREAM).value == 8);
+    assert(last(HFI_PROP_FRAME_RATE, HFI_PORT_BITSTREAM).value == 60u << 16);
+    assert(last(HFI_PROP_RAW_RESOLUTION, HFI_PORT_RAW).value == (3840u << 16 | 2160));
+    assert(last(HFI_PROP_CROP_OFFSETS, HFI_PORT_BITSTREAM).second == 16);
+    assert(last(HFI_PROP_COLOR_FORMAT, HFI_PORT_RAW).value == HFI_COLOR_FMT_P010);
+    // set_format takes bytes. Gen2 encodes the padded sample count in the high 16 bits.
+    assert(session->enc_stride == stride && session->src_width == stride / 2);
+    const auto &rows = last(HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW);
+    const uint32_t pixels = stride / 2;
+    assert(rows.value == (pixels << 16 | 2176) && rows.second == (pixels << 16 | 1088));
+    const auto &color = last(HFI_PROP_SIGNAL_COLOR_INFO, HFI_PORT_RAW);
+    // Limited range, with primaries 9, transfer 16 and matrix 9 only for HDR10.
+    assert(color.payloadType == HFI_PAYLOAD_32_PACKED && color.value == (hdr10 ? 0x35091009u : 0x34000003u));
+
+    assert(!iris_media_qbuf(Enc, id, &in, &input) && input.flushed == rawSize);
+    const auto frames = clientBuffers(HFI_BUFFER_RAW);
+    auto coded = clientBuffers(HFI_BUFFER_BITSTREAM);
+    assert(frames.size() == 1 && frames[0].data_size == rawSize && frames[0].buffer_size == rawSize);
+    assert(coded.size() == 1 && coded[0].buffer_size == codedSize);
+    coded[0].timestamp = frames[0].timestamp;
+    coded[0].data_size = 512;
+    respond(HFI_CMD_BUFFER, HFI_PORT_RAW, &frames[0]);
+    respond(HFI_CMD_BUFFER, HFI_PORT_BITSTREAM, &coded[0], HFI_GEN2_PICTURE_IDR);
+    pump();
+    assert(events.size() == 2 && events[0].buffer.type == Output && events[1].buffer.type == Capture);
+    assert(events[1].buffer.frame == in.frame && events[1].buffer.flags == Key && events[1].buffer.plane.used == 512);
+
+    // Either USERPTR pool pins the layout. Releasing both permits a return to Main without stale HDR tags.
+    assert(!io(Enc, id, StreamOff, src) && !io(Enc, id, StreamOff, dst));
+    uint32_t release[] = {0, Output, UserPtr, 0, 0};
+    assert(!io(Enc, id, ReqBufs, release) && io(Enc, id, SFmt, nv12) == Busy);
+    release[1] = Capture;
+    assert(!io(Enc, id, ReqBufs, release) && !mappings);
+    nv12.plane[0].stride = 3840;
+    assert(!io(Enc, id, SFmt, nv12) && nv12.plane[0].size == 3840 * 2176 * 3 / 2);
+    assert(!io(Enc, id, GFmt, capture) && capture.plane[0].size == mainSize);
+    assert(!capture.colorspace && !capture.ycbcr && !capture.xfer && !session->color_described);
+    assert(!io(Enc, id, GCtrl, profile) && !profile[1]);
+    assert(!iris_media_close(Enc, id) && !session && !mappings && !allocations);
+}
+
 static void partialStart() {
     sent.clear();
     uint32_t id;
@@ -527,6 +672,7 @@ static void failedSetup() {
 int main() {
     assert(iris_media_devices() == 2 && iris_media_is_up(Enc));
     iris_media_set_sink(Enc, sink, nullptr);
+    iris_media_set_sink(Dec, sink, nullptr);
     checkFormats();
     failedSetup();
     for (auto codec : {H264, Hevc}) {
@@ -534,6 +680,9 @@ int main() {
         encode4k60(codec, true);
         encode(codec);
     }
+    encodeMain10(false);
+    encodeMain10(true);
     partialStart();
-    puts("PASS Q8B IrisMedia Gen2 formats, AVC/HEVC 1080p60 and 4K60 packets, range, USERPTR, offsets, drain, retry and teardown");
+    puts("PASS Q8B IrisMedia Gen2 formats, AVC/HEVC 1080p60 and 4K60 packets, P010 Main10/HDR10, "
+         "range, USERPTR, offsets, drain, retry and teardown");
 }

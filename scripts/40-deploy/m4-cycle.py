@@ -35,7 +35,9 @@ GUIDES = ("off", "chooser", "form")
 
 
 def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", motion="0", radio="0",
-               bt="probe", wlan="0", lan="0", video="0", video_4k60="0"):
+               bt="probe", wlan="0", lan="0", video="0", video_4k60="0", video_hdr10="0"):
+    if video_hdr10 not in ("0", "1") or (video_hdr10 == "1" and (video_4k60 != "1" or video != "1")):
+        raise ValueError("M7_HDR10 需要为 0 或 1，启用时需要 M7_4K60=1 M7_VIDEO=1")
     if video_4k60 not in ("0", "1") or (video_4k60 == "1" and video != "1"):
         raise ValueError("M7_4K60 需要为 0 或 1，启用时需要 M7_VIDEO=1")
     if video not in ("0", "1") or (video == "1" and (gpu != "4" or motion != "0")):
@@ -83,7 +85,7 @@ def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", m
     return {"M4_GOAL": goal, "M4_SESSION": "signin" if goal == "signin" else "setup",
             "M4_USB": int(usb), "M5_GPU": int(gpu), "M5_DPU": int(dpu), "M5_MOTION": int(motion),
             "M6_RADIO": int(radio), "M6_BT": bt, "M6_WLAN": int(wlan), "M6_LAN": int(lan),
-            "M7_VIDEO": int(video), "M7_4K60": int(video_4k60),
+            "M7_VIDEO": int(video), "M7_4K60": int(video_4k60), "M7_HDR10": int(video_hdr10),
             "M4_SNAPSHOT": snapshot,
             "M4_TRACE": trace, "M4_UART": 1, "M4_MEMORY_MIB": 12256, "M3B_SECONDS": seconds,
             "M4_RAM_SEED": seed, "M4_RAM_FIRST_INSTALL": int(bool(seed) and goal != "desktop")}
@@ -198,7 +200,9 @@ def prepare(config, jobs, timing, preflight):
             raise ValueError("试验清单与 M4_USB 选择不一致")
         gpu = config.get("M5_GPU", 0)
         check_gpu_trial(trial, words, gpu)
-        if video_trial(trial, expect_4k60=bool(config.get("M7_4K60"))) != bool(config.get("M7_VIDEO")):
+        video = video_trial(trial, expect_4k60=bool(config.get("M7_4K60")),
+                            expect_hdr10=bool(config.get("M7_HDR10")))
+        if video != bool(config.get("M7_VIDEO")):
             raise ValueError("试验清单与 M7_VIDEO 选择不一致")
         motion = bool(config.get("M5_MOTION"))
         if (any(trial.get(flag, False) is not motion for flag in ("motion_test", "motion_report"))
@@ -459,7 +463,8 @@ def main():
                             gpu=os.getenv("M5_GPU", "0"), dpu=os.getenv("M5_DPU", "0"),
                             motion=os.getenv("M5_MOTION", "0"), radio=radio, bt=os.getenv("M6_BT", "probe"),
                             wlan=os.getenv("M6_WLAN", "0"), lan=os.getenv("M6_LAN", radio),
-                            video=os.getenv("M7_VIDEO", "0"), video_4k60=os.getenv("M7_4K60", "0"))
+                            video=os.getenv("M7_VIDEO", "0"), video_4k60=os.getenv("M7_4K60", "0"),
+                            video_hdr10=os.getenv("M7_HDR10", "0"))
         if not args.preflight:
             check_bench(DEVICE["ADB"][-1], os.getenv("Q8B_POWER_PORT", "3"))
         with redirect_stdout(BenchOutput(sys.stdout)):

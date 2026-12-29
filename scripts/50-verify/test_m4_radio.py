@@ -43,6 +43,10 @@ KERNEL = (str(UUID_DATA).upper().encode() + b" writable RAM Data online process 
           b" net=%u ntx=%u nrx=%u nerr=%u [q8b-radio] stage= [q8b-mtmcu] MT7925-PCIe q8b_radio_note q8b_bt_handoff"
           b" WIFI_MT7925_PATCH_MCU_1_1_hdr.bin WIFI_RAM_CODE_MT7925_1_1.bin Q8BWifiInterface"
           b" cu.BLTH\0q8b-bth4\0[q8b-blth] register= q8b_bt_h4_ready no-lc\0 [q8b-bt] match=external [q8b-lan] bridge=")
+KERNEL_4K60 = KERNEL + VIDEO_MARKERS + b" [q8b-vpu] rate=%u"
+KERNEL_HDR10 = KERNEL_4K60 + b" enc p010 stride=%u"
+HELPER_4K60 = b"--4k60\0"
+HELPER_HDR10 = HELPER_4K60 + b"--hdr10\0"
 
 
 def entitled_fixture(label, entitlements, *, dylib=None, payload=b""):
@@ -134,7 +138,7 @@ class RadioTests(unittest.TestCase):
         native = self.root / "build/m5/native-runtime"
         directory = native / variant
         directory.mkdir(parents=True, exist_ok=True)
-        variant = variant.removesuffix("-4k60")
+        variant = variant.removesuffix("-hdr10").removesuffix("-4k60")
         files, cache = {"radio": (self.files, self.cache),
                         "radio-h4": (self.h4_files, self.h4_cache),
                         "auth": (self.auth, self.auth_cache)}[variant.removeprefix("video-") if variant != "video" else "auth"]
@@ -191,15 +195,17 @@ class RadioTests(unittest.TestCase):
             self.assertIs(trial["video_resume"], True)
             self.assertNotIn("video_frames", trial)
             self.assertNotIn("video_fps", trial)
+            self.assertNotIn("video_hdr10", trial)
             legacy = dict(trial)
             del legacy["video_resume"], legacy["video_height"]
             self.assertTrue(runtime.video_trial(legacy))
+            self.assertFalse(runtime.video_hdr10_profile(legacy))
             self.assertIs(runtime.radio_trial(trial), wlan)
             self.assertLessEqual(len(trial["boot_args"]), 990)
             with self.assertRaises(ValueError):
                 runtime.video_trial(dict(trial, video_test=False))
 
-    def test_video_runtime_publishes_both_modes_and_checks_staged_4k60(self):
+    def video_jobs(self):
         package = runpy.run_path(str(ROOT / "scripts/30-storage/build-m4-runtime.py"))["package"]
         native = self.root / "NativeAdrenoMetal.bundle"
         native.mkdir()
@@ -222,22 +228,33 @@ class RadioTests(unittest.TestCase):
             package(self.root / "work", False, 4, video=True, radio=True)
         radio.assert_called_once()
         h4.assert_called_once()
-        self.assertEqual(len(jobs), 6)
-        kernel = KERNEL + VIDEO_MARKERS + b" [q8b-vpu] rate=%u"
-        marker = b"--4k60\0"
+        self.assertEqual(len(jobs), 9)
+        return jobs, hashes
+
+    def test_video_runtime_publishes_all_ram_variants(self):
+        jobs, hashes = self.video_jobs()
         for name, bt, wired in (("video", "probe", False), ("video-radio", "probe", True),
                                 ("video-radio-h4", "h4", True)):
-            self.assertEqual(hashes[name], hashes[name + "-4k60"])
             boot_args = []
-            for suffix, mode in (("", "--1080p"), ("-4k60", "--4k60")):
+            for suffix, modes in (("", ["--1080p"]), ("-4k60", ["--4k60"]),
+                                  ("-4k60-hdr10", ["--4k60", "--hdr10"])):
                 variant = name + suffix
                 with self.subTest(variant=variant):
+                    hdr10 = "--hdr10" in modes
+                    self.assertEqual(hashes[name], hashes[variant])
                     job = jobs[variant]
                     self.assertEqual(plistlib.loads(job)["ProgramArguments"],
-                                     ["/" + runtime.VIDEO_PROGRAM, mode, "--resume"])
-                    self.stage_runtime(variant, kernel=kernel, video_job=job, video_marker=marker)
+                                     ["/" + runtime.VIDEO_PROGRAM, *modes, "--resume"])
+                    meta = self.stage_runtime(variant, kernel=KERNEL_HDR10, video_job=job, video_marker=HELPER_HDR10)
                     trial = self.pack(dpu=3, ram_seed=self.seed, bt=bt, wlan=wired, lan=wired)
-                    self.assertTrue(runtime.video_trial(trial, expect_4k60=bool(suffix)))
+                    self.assertTrue(runtime.video_trial(trial, expect_4k60=bool(suffix), expect_hdr10=hdr10))
+                    for record in (meta, trial):
+                        self.assertIs(runtime.video_hdr10_profile(record), hdr10)
+                        self.assertIs(runtime.video_4k60_profile(record), bool(suffix))
+                        if hdr10:
+                            self.assertIs(record["video_hdr10"], True)
+                        else:
+                            self.assertNotIn("video_hdr10", record)
                     self.assertIs(runtime.radio_trial(trial), wired)
                     self.assertEqual(trial["boot_args"].split().count("q8v=1"), 1)
                     boot_args.append(trial["boot_args"].replace(trial["tag"], ""))
@@ -247,14 +264,18 @@ class RadioTests(unittest.TestCase):
                         self.assertIs(trial["video_resume"], True)
             self.assertEqual(len(set(boot_args)), 1)
 
+    def test_video_4k60_accepts_original_kernel_and_helper_and_checks_staged_job(self):
+        jobs, _ = self.video_jobs()
         with self.assertRaisesRegex(SystemExit, "rate="):
             self.stage_runtime("video-4k60", kernel=KERNEL + VIDEO_MARKERS, video_job=jobs["video-4k60"],
-                               video_marker=marker)
+                               video_marker=HELPER_4K60)
         with self.assertRaisesRegex(SystemExit, "signed video helper"):
-            self.stage_runtime("video-4k60", kernel=kernel, video_job=jobs["video-4k60"])
+            self.stage_runtime("video-4k60", kernel=KERNEL_4K60, video_job=jobs["video-4k60"])
         with self.assertRaisesRegex(SystemExit, "launchd"):
-            self.stage_runtime("video-4k60", kernel=kernel, video_job=jobs["video"], video_marker=marker)
-        meta = self.stage_runtime("video-4k60", kernel=kernel, video_job=jobs["video-4k60"], video_marker=marker)
+            self.stage_runtime("video-4k60", kernel=KERNEL_4K60, video_job=jobs["video"], video_marker=HELPER_4K60)
+        meta = self.stage_runtime("video-4k60", kernel=KERNEL_4K60, video_job=jobs["video-4k60"],
+                                  video_marker=HELPER_4K60)
+        self.assertNotIn("video_hdr10", self.pack())
         (self.stage / "manifest.json").write_text(json.dumps(dict(meta, video_frames=599)))
         with self.assertRaisesRegex(SystemExit, "M7_4K60"):
             self.pack()
@@ -262,6 +283,51 @@ class RadioTests(unittest.TestCase):
             del meta[key]
         (self.stage / "manifest.json").write_text(json.dumps(meta))
         with self.assertRaisesRegex(SystemExit, "launchd"):
+            self.pack()
+
+    def test_video_hdr10_requires_exact_4k60_profile(self):
+        for meta in ({}, {"video_test": True}, runtime.VIDEO_1080P, runtime.VIDEO_4K60):
+            self.assertFalse(runtime.video_hdr10_profile(meta))
+        for meta in ({"video_hdr10": True}, dict(runtime.VIDEO_1080P, video_hdr10=True),
+                     dict(runtime.VIDEO_HDR10, video_test=False), dict(runtime.VIDEO_HDR10, video_frames=599),
+                     dict(runtime.VIDEO_HDR10, video_fps=60.0), dict(runtime.VIDEO_HDR10, video_resume=1)):
+            with self.subTest(meta=meta), self.assertRaises(ValueError):
+                runtime.video_hdr10_profile(meta)
+        for value in (False, None, 0, 1, "1"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "M7_HDR10"):
+                runtime.video_hdr10_profile(dict(runtime.VIDEO_4K60, video_hdr10=value))
+
+    def test_video_hdr10_rechecks_kernel_helper_and_manifest_before_publication(self):
+        jobs, _ = self.video_jobs()
+        name = "video-4k60-hdr10"
+        options = dict(kernel=KERNEL_HDR10, video_job=jobs[name], video_marker=HELPER_HDR10)
+        for change, error in ((dict(kernel=KERNEL_4K60 + b" enc p010x"), "enc p010"),
+                              (dict(video_marker=HELPER_4K60), "--hdr10"),
+                              (dict(video_marker=b"--hdr10\0"), "--4k60"),
+                              (dict(video_job=jobs["video-4k60"]), "launchd")):
+            with self.subTest(error=error), self.assertRaisesRegex(SystemExit, error):
+                self.stage_runtime(name, **dict(options, **change))
+            self.assertFalse((self.stage / "manifest.json").exists())
+        with self.assertRaisesRegex(SystemExit, "launchd"):
+            self.stage_runtime("video-4k60", **options)
+        meta = self.stage_runtime(name, **options)
+        self.assertIs(self.pack()["video_hdr10"], True)
+        manifest = self.stage / "manifest.json"
+        for change in (dict(video_hdr10=1), dict(video_hdr10=False), dict(video_fps=30)):
+            manifest.write_text(json.dumps(dict(meta, **change)))
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "M7_"):
+                self.pack()
+            self.assertFalse((self.out / "trial.json").exists())
+            self.assertFalse((self.out / "BOOT_XNU.FLAG").exists())
+        stripped = meta.copy()
+        del stripped["video_hdr10"]
+        manifest.write_text(json.dumps(stripped))
+        with self.assertRaisesRegex(SystemExit, "launchd"):
+            self.pack()
+        (self.stage / "kernel.macho").write_bytes(KERNEL_4K60)
+        meta["files"]["kernel.macho"].update(sha256=hashlib.sha256(KERNEL_4K60).hexdigest(), bytes=len(KERNEL_4K60))
+        manifest.write_text(json.dumps(meta))
+        with self.assertRaisesRegex(SystemExit, "enc p010"):
             self.pack()
 
     def test_radio_and_auth_use_distinct_network_paths_and_fit_the_efi_budget(self):

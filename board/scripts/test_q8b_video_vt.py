@@ -24,6 +24,19 @@ def stage_replay(work):
     if sys.platform != "darwin":
         source = source.replace(" ASAN+UBSAN PASS", " PASS")
     source = source.replace("gNextIova = 0x20000000u", "gNextIova = 0x25800000u")
+    # The upstream NV12 case relied on silently clamping Main10 to Main.
+    # Keep its Main assertions and exercise actual x420 separately below.
+    source = source.replace('"HEVC_Main10_AutoLevel"', '"HEVC_Main_AutoLevel"')
+    source = source.replace("uint32_t sawStrideScanline = 0;", "uint32_t sawStrideScanline = 0, colorFormat = 0;")
+    source = source.replace("case HFI_PROP_LINEAR_STRIDE_SCANLINE:", """case HFI_PROP_COLOR_FORMAT:
+            fw.colorFormat = p->payload[0];
+            break;
+        case HFI_PROP_LINEAR_STRIDE_SCANLINE:""")
+    original = "appendStart(bs, kHevcSpsEpb, sizeof kHevcSpsEpb);"
+    assert source.count(original) == 1
+    source = source.replace(original, """if (fw.colorFormat == HFI_COLOR_FMT_P010)
+                        appendStart(bs, kMain10Sps, sizeof kMain10Sps);
+                    else """ + original)
     # epfr commits the static encoder properties before the firmware checks.
     marker = "    /* Check firmware got aligned stride/scanline"
     assert source.count(marker) == 1
@@ -123,6 +136,15 @@ def check_lists(work):
             assert all(key.startswith(f"com.unixnu.video{role}.iris.") for key in ids)
             assert all(row["VTRating"] == 400 for row in rows)
     assert load("encoder.hw") is True and load("decoder.hw") is True
+    hdr = load("hdr10.ext")
+    atoms = hdr["SampleDescriptionExtensionAtoms"]
+    assert hdr["CVImageBufferColorPrimaries"] == hdr["CVImageBufferYCbCrMatrix"] == "ITU_R_2020"
+    assert hdr["CVImageBufferTransferFunction"] == "SMPTE_ST_2084_PQ"
+    assert atoms["colr"] == b"nclc\x00\x09\x00\x10\x00\x09"
+    assert atoms["mdcv"] == hdr["MasteringDisplayColorVolume"] == bytes.fromhex(
+        "21349baa199608fc8a4839083d1340420098968000000032")
+    assert atoms["clli"] == hdr["ContentLightLevelInfo"] == bytes.fromhex("03e80190")
+    assert atoms["hvcC"][1] & 31 == 2 and atoms["hvcC"][16:19] == b"\xfd\xfa\xfa"
     for codec in ("avc1", "hvc1"):
         props = load(f"{codec}.sup")
         assert props["UsingHardwareAcceleratedVideoEncoder"]["ReadWriteStatus"] == "ReadOnly"
@@ -130,8 +152,12 @@ def check_lists(work):
             assert props[key] == {"PropertyType": "Number", "ReadWriteStatus": "ReadWrite"}
         assert props["AllowFrameReordering"]["PropertyType"] == "Boolean"
         profiles = props["ProfileLevel"]["SupportedValueList"]
-        assert profiles == (["HEVC_Main_AutoLevel"] if codec == "hvc1" else
+        assert profiles == (["HEVC_Main_AutoLevel", "HEVC_Main10_AutoLevel"] if codec == "hvc1" else
                             ["H264_Baseline_AutoLevel", "H264_Main_AutoLevel", "H264_High_AutoLevel"])
+        if codec == "hvc1":
+            assert props["TransferFunction"]["SupportedValueList"] == ["SMPTE_ST_2084_PQ"]
+            for key in ("ColorPrimaries", "YCbCrMatrix", "MasteringDisplayColorVolume", "ContentLightLevelInfo"):
+                assert props[key]["ReadWriteStatus"] == "ReadWrite"
     print("PASS: Q8B numeric encs, string-array decs, availability, boot options and codec properties")
 
 

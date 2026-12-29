@@ -72,6 +72,7 @@ help:
 	@echo "  m7-kernel m7-runtime  构建 SC8280XP VPU 和 VideoToolbox 硬件编解码试验组件"
 	@echo "                     M7_VIDEO=1 启用 RAM 回环自测或 m5-init 常驻 VPU，见 docs/m7.md"
 	@echo "                     M7_4K60=1 仅用于 M7_VIDEO=1 的 RAM 试验，默认 1080p"
+	@echo "                     M7_HDR10=1 在 M7_VIDEO=1 M7_4K60=1 的 RAM 试验中选择 HEVC Main10 HDR10"
 	@echo "  m7-verify          以 M3B_TAG 回放 VideoToolbox 硬件编解码及像素检查"
 	@echo "  m6-peer            编译宿主 BLE 测试外设，详见 docs/m6.md"
 	@echo "                     M6_RADIO=1 M5_GPU=4 M4_USB=1 选择无线试验并独占网络接口"

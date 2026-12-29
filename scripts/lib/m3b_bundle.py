@@ -22,7 +22,7 @@ from m4_standalone import (METAL_CONTENTS, RADIO_BT, RADIO_PRELOAD, RADIO_SELECT
                            validate_auth_kernel, validate_dpu_kernel, validate_dpu_mode,
                            validate_gpu_addon as validate_gpu_addon, validate_original_trust,
                            validate_radio_kernel, validate_renderer, validate_sidecars, validate_video_kernel,
-                           video_4k60_profile, video_trial)
+                           video_4k60_profile, video_hdr10_profile, video_trial)
 
 TOP = Path(__file__).resolve().parents[2]
 UNIXNU = TOP / "third_party/UniXNU"
@@ -157,6 +157,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         raise SystemExit("M7_VIDEO requires native Metal and an independent RAM trial")
     try:
         video_4k60 = video_4k60_profile(meta)
+        video_hdr10 = video_hdr10_profile(meta)
     except ValueError as error:
         raise SystemExit(str(error)) from error
     radio_h4 = meta.get("radio_h4_userland", False)
@@ -365,7 +366,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if gpu:
         base += f" q8b-gpu={gpu}"
     if video:
-        validate_video_kernel(kernel, video_4k60=video_4k60)
+        validate_video_kernel(kernel, video_4k60=video_4k60, video_hdr10=video_hdr10)
         base = base.replace(" offline-legacy-validate=1 ", " ")
         base += " q8v=1"
     if radio:
@@ -430,7 +431,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             trial_flags["addon_files"] = validate_renderer(addon, trust, auth=True, trial_flags=trial_flags,
                                                            gpu_mode=gpu, dpu_mode=dpu, motion=motion, radio=radio,
                                                            usb_bt=usb_bt, bt=bt, lan=lan, video=video,
-                                                           video_4k60=video_4k60)
+                                                           video_4k60=video_4k60, video_hdr10=video_hdr10)
             if gpu:
                 validate_original_trust(trust, meta.get("original_trustcache"))
         else:
@@ -539,7 +540,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         snapshot_mode(info)
     if radio:
         radio_trial(info)
-    if video_trial(info, expect_4k60=video_4k60) != video:
+    if video_trial(info, expect_4k60=video_4k60, expect_hdr10=video_hdr10) != video:
         raise SystemExit("M7_VIDEO stage and packed runtime disagree")
     (work / "BOOT_XNU.FLAG").write_bytes(blob)
     (work / "trial.json").write_text(json.dumps(info, indent=2) + "\n")

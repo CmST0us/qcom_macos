@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // The replay driver includes the pinned guest and firmware from QcomIris/tests/vthost_host.cpp.
 #include <functional>
+#include "../runtime/q8b_hdr10.h"
+
+// SPS from a local x265 Main10 3840x2160p60 fixture, VUI 9/16/9.
+static constexpr uint8_t kMain10Sps[] = {
+    0x42, 0x01, 0x01, 0x22, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x03, 0x00, 0x99, 0xa0, 0x01, 0xe0, 0x20, 0x02, 0x1c,
+    0x4d, 0x96, 0xe9, 0x29, 0x30, 0xbc, 0x05, 0xa8, 0x48, 0x80, 0x48, 0x20,
+    0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x07, 0x81,
+};
+static constexpr uint8_t kMastering[24] = {
+    0x21, 0x34, 0x9b, 0xaa, 0x19, 0x96, 0x08, 0xfc, 0x8a, 0x48, 0x39, 0x08,
+    0x3d, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32,
+};
+static constexpr uint8_t kLight[4] = {0x03, 0xe8, 0x01, 0x90};
 
 struct GuestHarness;
 struct qcom_iris_session;
@@ -69,10 +83,11 @@ static std::vector<uint8_t> sampleDescription(const std::vector<uint8_t> &sample
 
 // Drive the same efrm path with returned pool surfaces and inspect the actual RAW
 // USERPTRs, including the nonzero plane offset and the bytes flushed per QBUF.
-static void check4kInputs(GuestHarness &g, uint32_t codec, const std::function<void(unsigned, uint32_t)> &send) {
+static void check4kInputs(GuestHarness &g, uint32_t codec, bool hdr, const std::function<void(unsigned, uint32_t)> &send) {
     constexpr uint32_t width = 3840, height = 2160, rows = 2176;
-    constexpr uint32_t yBytes = width * rows, rawBytes = yBytes + width * 1088;
-    const uint32_t format = codec == cc("avc1") ? cc("420v") : cc("420f");
+    const uint32_t stride = hdr ? 7680 : width;
+    const uint32_t yBytes = stride * rows, rawBytes = yBytes + stride * 1088;
+    const uint32_t format = hdr ? cc("x420") : (codec == cc("avc1") ? cc("420v") : cc("420f"));
     const char bottom[] = "ExtendedPixelsBottom";
     CHECK(g.epbaCount == 1);
     CHECK(containsBytes(g.lastEpbaRaw, reinterpret_cast<const uint8_t *>(bottom), sizeof bottom - 1) == directModeTest);
@@ -92,7 +107,12 @@ static void check4kInputs(GuestHarness &g, uint32_t codec, const std::function<v
         IOLockLock(&gDeviceLock);
         CHECK(gFwSessions.size() == 1 && lastRaw.timestamp == i + 1);
         const FwSession &fw = gFwSessions.begin()->second;
+        // HFI uses samples, while the memory and USERPTR sizes use bytes.
         CHECK(fw.sawFrameRate == (60u << 16) && fw.sawStrideScanline == ((width << 16) | rows));
+        if (hdr) {
+            CHECK(fw.colorFormat == HFI_COLOR_FMT_P010 && fw.sawProfile == 2);
+            CHECK(fw.sawSignalColorInfo == 0x35091009);
+        }
         CHECK(lastRaw.size == rawBytes && lastRaw.data_size == rawBytes);
         CHECK(fw.lastInputData.size() == rawBytes && fw.lastInputData[0] == y && fw.lastInputData[yBytes] == uv);
         const auto &mapping = gIovaMap.at(uint32_t(lastRaw.addr));
@@ -102,7 +122,8 @@ static void check4kInputs(GuestHarness &g, uint32_t codec, const std::function<v
             CHECK(mapping.cpu == surface->mem + surface->plane0Off);
             CHECK(mapping.desc->flushes == uses && mapping.desc->flushed == uint64_t(rawBytes) * uses);
         } else {
-            CHECK(fw.lastInputData[width * height] == 0 && fw.lastInputData[yBytes + width * (height / 2)] == 0x80);
+            CHECK(fw.lastInputData[stride * height] == 0);
+            CHECK(fw.lastInputData[yBytes + stride * (height / 2) + (hdr ? 1 : 0)] == 0x80);
         }
         const uint32_t iova = mapping.iova;
         IOLockUnlock(&gDeviceLock);
@@ -116,7 +137,7 @@ static void check4kInputs(GuestHarness &g, uint32_t codec, const std::function<v
     --shortTail->size;
     submit(3, shortTail, false);
     auto *packed = make(903);
-    packed->plane1Off = packed->plane0Off + width * height;
+    packed->plane1Off = packed->plane0Off + stride * height;
     submit(4, packed, false);
     auto *unaligned = make(904);
     unaligned->plane0Off -= 64;
@@ -169,12 +190,12 @@ static void check4kInputs(GuestHarness &g, uint32_t codec, const std::function<v
         if (strstr(line, directModeTest ? "direct=1" : "direct=0")) ++markers;
     }
     CHECK(layouts == 1 && markers == 1);
-    printf("PASS: 4K60 NV12 %s, %s\n", format == cc("420v") ? "420v" : "420f",
+    printf("PASS: 4K60 %s, %s\n", hdr ? "HDR10 x420" : (format == cc("420v") ? "420v" : "420f"),
            directModeTest ? "direct, reuse, flush, fallback and delayed RAW" : "forced copy");
 }
 
 // Match q8b_video.c's burst and session boundary. Only compressed samples cross from encode to decode.
-static void roundTrip(GuestHarness &g, uint32_t codec, uint16_t width, uint16_t height) {
+static void roundTrip(GuestHarness &g, uint32_t codec, uint16_t width, uint16_t height, bool hdr = false) {
     constexpr unsigned frames = 12;
     const uint32_t in = vt_host_frames_in, out = vt_host_frames_out;
     const unsigned index = codec == cc("avc1") ? 0 : 1;
@@ -186,13 +207,13 @@ static void roundTrip(GuestHarness &g, uint32_t codec, uint16_t width, uint16_t 
         w.header(type, FlagRequest, uuid, g.nextReq++);
         return msg;
     };
-    auto submit = [&](const std::vector<uint8_t> &msg, uint32_t id = 0) {
+    auto submit = [&](const std::vector<uint8_t> &msg, uint32_t id = 0, int32_t expected = 0) {
         Header h;
         CHECK(header(msg.data(), uint32_t(msg.size()), h));
         CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), &id, id ? 1 : 0) == 0);
         const GuestMsg reply = g.waitReply(h.type, h.request);
         int32_t err = -1;
-        CHECK(paramS32(reply.raw.data(), uint32_t(reply.raw.size()), cc(",err"), err) && err == 0);
+        CHECK(paramS32(reply.raw.data(), uint32_t(reply.raw.size()), cc(",err"), err) && err == expected);
     };
     auto open = [&](uint32_t type) {
         auto msg = packet(type);
@@ -219,6 +240,29 @@ static void roundTrip(GuestHarness &g, uint32_t codec, uint16_t width, uint16_t 
     auto start = packet(cc("esta"));
     appendRawPara(start, cc(",vdi"), cc("=dat"), size, sizeof size);
     submit(start);
+    if (hdr) {
+        auto set = [&](const char *name, const void *bytes, uint32_t length = 0, int32_t expected = 0) {
+            std::vector<uint8_t> msg(384);
+            Writer w(msg.data(), uint32_t(msg.size()));
+            Plist key, value;
+            w.header(cc("eset"), FlagRequest, uuid, g.nextReq++);
+            w.plist(cc(",key"), key, key.string(name));
+            int v = length ? value.data(static_cast<const uint8_t *>(bytes), length) : value.string(static_cast<const char *>(bytes));
+            w.plist(cc(",val"), value, v);
+            CHECK(w.ok());
+            msg.resize(w.size());
+            submit(msg, 0, expected);
+        };
+        set("ProfileLevel", "HEVC_Main10_AutoLevel");
+        // A prepare can precede the guest's final color properties.
+        submit(packet(cc("epfr")));
+        set("ColorPrimaries", "ITU_R_2020");
+        set("TransferFunction", "SMPTE_ST_2084_PQ");
+        set("YCbCrMatrix", "ITU_R_2020");
+        set("MasteringDisplayColorVolume", kMastering, 23, -12902);
+        set("MasteringDisplayColorVolume", kMastering, 24);
+        set("ContentLightLevelInfo", kLight, 4);
+    }
     // macOS requests the layout before setting the expected frame rate.
     const unsigned rate = width == 3840 ? 60 : 30;
     if (rate == 60) {
@@ -253,7 +297,7 @@ static void roundTrip(GuestHarness &g, uint32_t codec, uint16_t width, uint16_t 
         submit(msg, id);
     };
     if (width == 3840) {
-        check4kInputs(g, codec, sendFrame);
+        check4kInputs(g, codec, hdr, sendFrame);
     } else {
         for (unsigned i = 0; i < frames; ++i) {
             createSurface(900 + i, cc("420v"), width, height);
@@ -267,6 +311,7 @@ static void roundTrip(GuestHarness &g, uint32_t codec, uint16_t width, uint16_t 
     CHECK(g.eemtCount == frames && g.efdsCount == 1 && gIovaMap.empty());
     std::vector<std::vector<uint8_t>> samples;
     for (const auto &msg : g.received) {
+        if (hdr && msg.h.type == cc("Efds")) savePropertyList(msg, cc(",ext"), "hdr10.ext");
         if (msg.h.type != cc("Eemt")) continue;
         Param sbf;
         CHECK(param(msg.raw.data(), uint32_t(msg.raw.size()), cc(",sbf"), sbf));
@@ -280,10 +325,21 @@ static void roundTrip(GuestHarness &g, uint32_t codec, uint16_t width, uint16_t 
         CHECK(duration == 1 && pts == rate - 1 + samples.size());
     }
     CHECK(samples.size() == frames);
+    if (hdr) {
+        Atom sample, data;
+        CHECK(find(samples[0].data(), uint32_t(samples[0].size()), cc("sbuf"), sample));
+        CHECK(find(sample.body, sample.size, cc("sdat"), data) && data.size > 6);
+        const uint32_t bytes = be32(data.body);
+        CHECK(bytes <= data.size - 4 && q8b_hdr10_sei(data.body + 4, bytes, kMastering, kLight) == 3);
+        CHECK(q8b_hdr10_sps(kMain10Sps, sizeof kMain10Sps));
+        const uint8_t depths[] = {0xfd, 0xfa, 0xfa, 0, 0, 0x0f, 3};
+        CHECK(containsBytes(samples[0], depths, sizeof depths));
+    }
     g.resetStats();
     g.poolWidth = width;
     g.poolHeight = height;
-    g.poolFormat = cc("420v");
+    g.poolFormat = hdr ? cc("x420") : cc("420v");
+    gNextDecBitDepth = hdr ? 0x000a000a : 0x00080008;
     ++uuid[0];
     open(cc("+dec"));
     auto desc = sampleDescription(samples.front(), codec, width, height);
@@ -315,6 +371,7 @@ static void roundTrip(GuestHarness &g, uint32_t codec, uint16_t width, uint16_t 
     g.sendSimple(cc("-dec"), uuid);
     destroyAllSurfaces();
     CHECK(g.demtCount == frames && !g.demtDropCount && gIovaMap.empty() && gFwSessions.empty());
+    gNextDecBitDepth = 0x00080008;
     if (directModeTest) CHECK(g.dbufCount > frames);  // CAPTURE preallocates the initial pool
     CHECK(vt_host_frames_in - in == 2 * frames && vt_host_frames_out - out == 2 * frames);
     CHECK(q8b_iris_frames[index] - encoded == frames && q8b_iris_frames[index + 2] - decoded == frames);
@@ -389,6 +446,7 @@ static void checkQ8bCapabilities(GuestHarness &g) {
         roundTrip(g, codec, 1920, 1080);
         roundTrip(g, codec, 3840, 2160);
     }
+    roundTrip(g, cc("hvc1"), 3840, 2160, true);
 }
 
 int main(int argc, char **argv) {

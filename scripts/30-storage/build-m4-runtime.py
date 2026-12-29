@@ -18,7 +18,7 @@ from m4_activation import IMAGE_UUID  # noqa: E402
 from m4_standalone import (ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM,  # noqa: E402
                            LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM,
                            MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, RADIO_JOB, RADIO_PROGRAM,
-                           VIDEO_4K60_SUFFIX, VIDEO_JOB, VIDEO_PROGRAM)
+                           VIDEO_ARGUMENTS, VIDEO_JOB, VIDEO_PROGRAM)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
 QCA_BT = TOP / "third_party/QcaBluetooth"
@@ -239,11 +239,11 @@ def write_runtime(work, out, hashes, graphics, *, extra_dirs=()):
 
 
 def write_video_variants(work, out, hashes, graphics, *, extra_dirs=()):
-    # Both trials use the same signed helpers and trust records. Only the launchd job differs.
+    # All video modes share the signed helpers and trust records. Only the launchd job differs.
     path = work / "jobs" / f"{VIDEO_JOB}.plist"
     job = plistlib.loads(path.read_bytes())
-    for suffix, mode in (("", "--1080p"), (VIDEO_4K60_SUFFIX, "--4k60")):
-        job["ProgramArguments"] = ["/" + VIDEO_PROGRAM, mode, "--resume"]
+    for suffix, arguments in VIDEO_ARGUMENTS.items():
+        job["ProgramArguments"] = ["/" + VIDEO_PROGRAM, *arguments]
         path.write_bytes(plistlib.dumps(job))
         write_runtime(work, out.with_name(out.name + suffix), hashes, graphics, extra_dirs=extra_dirs)
 

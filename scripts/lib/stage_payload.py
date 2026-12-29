@@ -17,10 +17,12 @@ UNIXNU_DIR = REPO_ROOT / "third_party" / "UniXNU"
 BOARD_DIR = REPO_ROOT / "board"
 UNIXNU_WORK = UNIXNU_DIR / "out" / "q8b" / "macos-27.3-26C5035r" / "q8b_macos"
 IPSW_DIR = UNIXNU_DIR / "out" / "ipsw" / "26C5035r"
-VIDEO_VARIANTS = {"video", "video-radio", "video-radio-h4"}
-NATIVE_VARIANTS = {"auth", "motion", "radio", "radio-h4"} | VIDEO_VARIANTS | {
-    name + m4_standalone.VIDEO_4K60_SUFFIX for name in VIDEO_VARIANTS
+VIDEO_VARIANTS = {
+    name + suffix: (name, suffix)
+    for name in ("video", "video-radio", "video-radio-h4")
+    for suffix in m4_standalone.VIDEO_ARGUMENTS
 }
+NATIVE_VARIANTS = {"auth", "motion", "radio", "radio-h4"} | VIDEO_VARIANTS.keys()
 
 sys.path.insert(0, str(UNIXNU_DIR / "scripts"))
 from unixnu import config, devicetree, runtime as unixnu_runtime  # noqa: E402
@@ -213,12 +215,13 @@ def main() -> int:
         kernel = args.kernel.read_bytes()
         gpu_mode = m4_standalone.RESIDENT_PROFILES[args.profile] if resident else trial_gpu_runtime(args, kernel)
         variant = args.mount_runtime.resolve().name if gpu_mode == 4 and not resident else ""
-        video_4k60 = variant.endswith(m4_standalone.VIDEO_4K60_SUFFIX)
-        variant = variant.removesuffix(m4_standalone.VIDEO_4K60_SUFFIX)
-        motion = variant == "motion"
         video = variant in VIDEO_VARIANTS
+        variant, suffix = VIDEO_VARIANTS.get(variant, (variant, ""))
+        video_4k60 = suffix.startswith(m4_standalone.VIDEO_4K60_SUFFIX)
+        video_hdr10 = suffix == m4_standalone.VIDEO_HDR10_SUFFIX
+        motion = variant == "motion"
         if video:
-            m4_standalone.validate_video_kernel(kernel, video_4k60=video_4k60)
+            m4_standalone.validate_video_kernel(kernel, video_4k60=video_4k60, video_hdr10=video_hdr10)
         radio_h4 = variant in ("radio-h4", "video-radio-h4")
         radio = radio_h4 or variant in ("radio", "video-radio")
         if radio:
@@ -278,7 +281,7 @@ def main() -> int:
             trust = trust_out.read_bytes()
             m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(), trust,
                                             motion=motion, radio=radio, video=video, video_4k60=video_4k60,
-                                            bt="h4" if radio_h4 else "probe",
+                                            video_hdr10=video_hdr10, bt="h4" if radio_h4 else "probe",
                                             activation=args.trial_bootlog, login=args.trial_account,
                                             auth=args.trial_auth, gpu_mode=gpu_mode)
             if gpu_mode:
@@ -383,7 +386,9 @@ def main() -> int:
         manifest["data_volume_uuid"] = data_uuid
         if motion:
             manifest["motion_test"] = True
-        if video_4k60:
+        if video_hdr10:
+            manifest.update(m4_standalone.VIDEO_HDR10)
+        elif video_4k60:
             manifest.update(m4_standalone.VIDEO_4K60)
         elif video:
             manifest["video_test"] = True

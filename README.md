@@ -64,9 +64,9 @@ Q8B 已用 `NativeAdrenoMetal` 在真机上运行 WindowServer、Finder 和计�
 
 ## M7 视频硬件编解码
 
-Q8B 真机已通过 VideoToolbox 的 H.264 和 HEVC 4K60 硬件编解码。每种格式先编码 600 帧动态色条，再解码本次压缩样本并逐帧核对图像。应用提交至排空、Iris 固件完成事件两组实测吞吐均超过 60 FPS。两种格式之间验证空闲挂起与恢复。
+Q8B 真机已通过 VideoToolbox 的 H.264、HEVC 8 位和 HEVC Main10 HDR10 4K60 硬件编解码。每种格式先编码 600 帧动态色条，再解码本次压缩样本并逐帧核对图像。应用和 Iris 固件分别计时，两个方向均超过 60 FPS。HDR10 还核对 P010 像素有效位、BT.2020、PQ 和两项静态元数据。
 
-用 `m7-firmware`、`m7-kernel` 和 `m7-runtime` 构建。`M7_VIDEO=1` 在原生 Metal 常驻包中启用驱动，在 RAM 试验中默认运行 1080p 短测。追加 `M7_4K60=1` 选择 3840×2160 吞吐试验。参见[构建、验证与实测范围](./docs/m7.md)。
+用 `m7-firmware`、`m7-kernel` 和 `m7-runtime` 构建。`M7_VIDEO=1` 在原生 Metal 常驻包中启用驱动，在 RAM 试验中默认运行 1080p 短测。追加 `M7_4K60=1` 运行 8 位双格式试验，追加 `M7_4K60=1 M7_HDR10=1` 运行 10 位 HEVC 试验。参见[构建、验证与实测范围](./docs/m7.md)。
 
 ## Q8B USB Fastboot
 

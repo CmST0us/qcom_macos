@@ -1,5 +1,5 @@
 diff --git a/kernel/IrisMedia.cpp b/kernel/IrisMedia.cpp
-index b88da5a..d76858e 100644
+index b88da5a..0102d05 100644
 --- a/kernel/IrisMedia.cpp
 +++ b/kernel/IrisMedia.cpp
 @@ -1,5 +1,5 @@
@@ -30,7 +30,15 @@ index b88da5a..d76858e 100644
      CidMinBuffersForOutput = 0x00980928,
      CidBFrames = 0x009909ca, CidGopSize = 0x009909cb, CidBitrateMode = 0x009909ce, CidBitrate = 0x009909cf,
      CidBitratePeak = 0x009909d0, CidFrameRcEnable = 0x009909d7, CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5,
-@@ -47,7 +48,7 @@ enum : uint32_t {
+@@ -40,6 +41,7 @@ enum : uint32_t {
+     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
+     CidPrependSpsPpsToIdr = 0x00990b84, CidFrameSkipMode = 0x00990b86,
+     QuantizationDefault = 0, QuantizationFullRange = 1, QuantizationLimRange = 2,
++    ColorspaceBt2020 = 10, YcbcrBt2020 = 6, XferSmpte2084 = 7,
+ #endif
+     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryUserPtr = 2,
+     EventEos = 2, EventSourceChange = 5,
+@@ -47,7 +49,7 @@ enum : uint32_t {
      CidMinBuffersForCapture = 0x00980927, CidDisplayDelay = 0x00990b8d, CidDisplayDelayEnable = 0x00990b8e,
      DecCmdStart = 0, DecCmdStop = 1,
      EvtError = 0, EvtDqbuf = 1, EvtEvent = 2,
@@ -39,7 +47,7 @@ index b88da5a..d76858e 100644
      FrmsizeStepwise = 3,
  };
  /* Linux errno values, as the ioctls return them. */
-@@ -71,19 +72,36 @@ struct V4l2Format {   /* struct v4l2_format with v4l2_pix_format_mplane */
+@@ -71,19 +73,43 @@ struct V4l2Format {   /* struct v4l2_format with v4l2_pix_format_mplane */
      uint8_t rest[200 - 192];
  };
  static_assert(sizeof(V4l2Format) == 208, "v4l2_format");
@@ -56,6 +64,13 @@ index b88da5a..d76858e 100644
 +constexpr uint32_t MinWidth = 128, MinHeight = 128, MaxWidth = 8192, MaxHeight = 8192, MaxMbpf = 138240;
 +
 +#ifdef QCOM_IRIS_ENABLE_ENCODER
++struct EncoderLayout {
++    uint32_t stride, scanline;  /* byte pitch and padded luma rows */
++    uint8_t quantization;
++    bool p010, hdr10;
++    uint32_t pixelWidth() const { return p010 ? stride / 2 : stride; }
++    int32_t hevcProfile() const { return p010 ? QcomIrisHevcProfileMain10 : QcomIrisHevcProfileMain; }
++};
 +struct PendingBuffer {
 +    uint32_t index, bytesused;
 +    uint64_t timestamp;
@@ -79,16 +94,20 @@ index b88da5a..d76858e 100644
      uint32_t delay;
      uint32_t id;
      struct qcom_iris_session iris;
-@@ -99,6 +117,8 @@ struct Media {
+@@ -97,8 +123,10 @@ struct Media {
+     Slot in[MaxInputs], out[MaxCaptures];
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
      bool encoder, fmtInSet;
-     uint32_t encStride, encScanline, outSize, frameRate;
-     uint8_t encQuantization;
+-    uint32_t encStride, encScanline, outSize, frameRate;
+-    uint8_t encQuantization;
++    EncoderLayout enc;
++    uint32_t outSize, frameRate;
 +    PendingBuffer pendingIn[MaxInputs], pendingOut[MaxCaptures];
 +    unsigned pendingInCount, pendingOutCount;
  #endif
  };
  struct Note {   /* what the event thread hands to the sink */
-@@ -168,12 +188,14 @@ Media *ofIris(struct qcom_iris_session *is) {
+@@ -168,12 +196,14 @@ Media *ofIris(struct qcom_iris_session *is) {
  }
  uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
  
@@ -109,7 +128,7 @@ index b88da5a..d76858e 100644
  }
  
  /* The lock held: a note for the event thread. A full ring drops the note and fails the session, which the client then closes. */
-@@ -198,7 +220,8 @@ void noteEvent(Media *m, uint32_t kind, uint32_t event) {
+@@ -198,7 +228,8 @@ void noteEvent(Media *m, uint32_t kind, uint32_t event) {
  #endif
      note(n);
  }
@@ -119,7 +138,7 @@ index b88da5a..d76858e 100644
      Note n = {};
      n.kind = EvtDqbuf; n.session = m->id;
  #ifdef QCOM_IRIS_ENABLE_ENCODER
-@@ -208,6 +231,7 @@ void noteBuffer(Media *m, uint32_t type, uint32_t index, const Slot &slot, uint3
+@@ -208,6 +239,7 @@ void noteBuffer(Media *m, uint32_t type, uint32_t index, const Slot &slot, uint3
      b.index = index; b.type = type; b.flags = flags; b.memory = MemoryUserPtr; b.length = 1;
      b.sec = int64_t(timestamp);
      b.plane.bytesused = bytesused; b.plane.length = slot.length; b.plane.m = slot.user;
@@ -127,7 +146,7 @@ index b88da5a..d76858e 100644
      note(n);
  }
  
-@@ -251,6 +275,9 @@ void inputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fram
+@@ -251,6 +283,9 @@ void inputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fram
      Media *m = ofIris(is);
      if (f->index >= m->inCount) return;
      Slot &slot = m->in[f->index];
@@ -137,7 +156,7 @@ index b88da5a..d76858e 100644
      slot.queued = false;
      noteBuffer(m, TypeOutputMplane, f->index, slot, 0, f->error ? uint32_t(BufFlagError) : 0, f->timestamp);
  }
-@@ -258,20 +285,26 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
+@@ -258,20 +293,26 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
      Media *m = ofIris(is);
      if (f->index >= m->outCount) return;
      Slot &slot = m->out[f->index];
@@ -170,7 +189,7 @@ index b88da5a..d76858e 100644
      if (f->last && m->eos) { m->eos = false; noteEvent(m, EvtEvent, EventEos); }
  }
  void settingsChange(void *, struct qcom_iris_session *is, const struct qcom_iris_stream_info *info) {
-@@ -280,8 +313,9 @@ void settingsChange(void *, struct qcom_iris_session *is, const struct qcom_iris
+@@ -280,8 +321,9 @@ void settingsChange(void *, struct qcom_iris_session *is, const struct qcom_iris
      iris_media_stats[2] = iris_media_stats[2] + 1;
      iris_media_stats[7] = info->bit_depth;
      iris_media_stats[8] = info->coded_width << 16 | (info->coded_height & 0xffff);
@@ -182,7 +201,7 @@ index b88da5a..d76858e 100644
          m->failed = true;
          noteEvent(m, EvtError, 0);
          return;
-@@ -298,7 +332,15 @@ void sessionFailed(void *, struct qcom_iris_session *is, uint32_t error) {
+@@ -298,7 +340,15 @@ void sessionFailed(void *, struct qcom_iris_session *is, uint32_t error) {
  }
  
  /* ---- the session ops' plumbing ---- */
@@ -199,7 +218,7 @@ index b88da5a..d76858e 100644
  int opAllocate(void *, uint32_t bytes, uint64_t *address, void **handle) { return QcomIrisDeviceAllocateInternal(bytes, address, handle); }
  void opRelease(void *, void *handle) { QcomIrisDeviceReleaseInternal(handle); }
  bool opWait(void *, struct qcom_iris_session *is, unsigned ms) { return QcomIrisDeviceWait(is, ms) || is->responded; }
-@@ -312,16 +354,22 @@ void unmapQueue(Media *m, bool input) {
+@@ -312,16 +362,22 @@ void unmapQueue(Media *m, bool input) {
      Slot *slots = input ? m->in : m->out;
      const unsigned count = input ? MaxInputs : MaxCaptures;
      for (unsigned i = 0; i < count; ++i) unmapSlot(slots[i]);
@@ -225,7 +244,7 @@ index b88da5a..d76858e 100644
      if (r) return Eio;
      m->ops.context = m;
      m->ops.send = opSend; m->ops.allocate = opAllocate; m->ops.release = opRelease; m->ops.wait = opWait; m->ops.signal = opSignal;
-@@ -341,6 +389,7 @@ int openIris(Media *m) {
+@@ -341,6 +397,7 @@ int openIris(Media *m) {
  }
  void closeIris(Media *m) {
      struct qcom_iris_core *core = QcomIrisDeviceCore();
@@ -233,7 +252,7 @@ index b88da5a..d76858e 100644
      if (m->opened) {
          if (m->iris.state == QcomIrisStreaming || m->iris.state == QcomIrisOutputStreaming) qcom_iris_session_stop(&m->iris, false);
          if (m->iris.state == QcomIrisStreaming || m->iris.state == QcomIrisInputStreaming) qcom_iris_session_stop(&m->iris, true);
-@@ -348,11 +397,43 @@ void closeIris(Media *m) {
+@@ -348,11 +405,48 @@ void closeIris(Media *m) {
          m->opened = false;
      }
      if (m->added && core) { qcom_iris_core_remove_session(core, &m->iris); m->added = false; }
@@ -243,6 +262,10 @@ index b88da5a..d76858e 100644
  /* The firmware's bit depth word: luma << 16 | chroma. */
  bool tenBit(const Media *m) { return (m->info.bit_depth & 0xffff) == 10; }
  
++bool encRawFormatSupported(const Media *m, uint32_t format) {
++    return format == FourccNv12 || (format == FourccP010 && m->codecSet && m->codec == QcomIrisCodecHevc);
++}
++
 +/* The compressed port is OUTPUT on the decoder and CAPTURE on the encoder. */
 +int enumFormat(const Media *m, V4l2FmtDesc *f) {
 +    if (f->type != TypeOutputMplane && f->type != TypeCaptureMplane) return Einval;
@@ -254,7 +277,8 @@ index b88da5a..d76858e 100644
 +    const bool coded = f->type == (encoder ? TypeCaptureMplane : TypeOutputMplane);
 +    const uint32_t index = f->index;
 +    const unsigned codedCount = encoder ? 2 : 3;
-+    if (index >= (coded ? codedCount : 1u)) return Einval;
++    const unsigned rawCount = encoder && encRawFormatSupported(m, FourccP010) ? 2 : 1;
++    if (index >= (coded ? codedCount : rawCount)) return Einval;
 +    const uint32_t type = f->type;
 +    *f = {};
 +    f->index = index;
@@ -267,7 +291,7 @@ index b88da5a..d76858e 100644
 +        memcpy(f->description, names[index], sizeof names[index]);
 +    } else {
 +        /* After a source change the decoder's raw format is fixed by the stream. */
-+        const bool p010 = !encoder && m->haveInfo && tenBit(m);
++        const bool p010 = encoder ? index == 1 : m->haveInfo && tenBit(m);
 +        f->pixelformat = p010 ? FourccP010 : FourccNv12;
 +        memcpy(f->description, p010 ? "P010" : "NV12", 5);
 +    }
@@ -277,7 +301,7 @@ index b88da5a..d76858e 100644
  uint32_t outputBytes(const Media *m) {
      const struct qcom_iris_buffer_query q = {.encoder = false, .codec = m->codec, .src_width = m->info.coded_width,
                                               .src_height = m->info.coded_height, .dst_width = m->info.output_width,
-@@ -363,92 +444,27 @@ uint32_t outputBytes(const Media *m) {
+@@ -363,100 +457,40 @@ uint32_t outputBytes(const Media *m) {
  }
  
  #ifdef QCOM_IRIS_ENABLE_ENCODER
@@ -287,12 +311,13 @@ index b88da5a..d76858e 100644
 +qcom_iris_buffer_query encBufferQuery(const Media *m) {
 +    return {
          .encoder = true, .codec = m->codec,
-         .src_width = m->encStride, .src_height = m->encScanline,
+-        .src_width = m->encStride, .src_height = m->encScanline,
 -        .dst_width = alignUp(m->width, align), .dst_height = alignUp(m->height, align),
++        .src_width = m->enc.pixelWidth(), .src_height = m->enc.scanline,
 +        .dst_width = m->iris.dst_width, .dst_height = m->iris.dst_height,
          .crop_width = m->width, .crop_height = m->height,
 -        .num_vpp_pipe = m->iris.num_vpp_pipe,
-+        .num_vpp_pipe = m->iris.num_vpp_pipe, .max_mbpf = MaxMbpf,
++        .num_vpp_pipe = m->iris.num_vpp_pipe, .ten_bit = m->enc.p010, .max_mbpf = MaxMbpf,
          .bitrate_mode = uint32_t(m->iris.caps[QcomIrisCapBitrateMode].value),
          .frame_rc = uint32_t(m->iris.caps[QcomIrisCapFrameRcEnable].value),
      };
@@ -377,12 +402,56 @@ index b88da5a..d76858e 100644
      f->type = type;
 +    f->field = 1;   /* V4L2_FIELD_NONE */
      f->num_planes = 1;
++    f->quantization = m->enc.quantization;
++    if (m->enc.hdr10) {
++        f->colorspace = ColorspaceBt2020;
++        f->ycbcr = YcbcrBt2020;
++        f->xfer = XferSmpte2084;
++    }
      if (type == TypeOutputMplane) {
          if (!m->fmtInSet && !m->codecSet) return Einval;
-@@ -468,23 +484,71 @@ int encGetFormat(Media *m, V4l2Format *f) {
+-        f->width = m->encStride;
+-        f->height = m->encScanline;
+-        f->pixelformat = FourccNv12;
+-        f->quantization = m->encQuantization;
+-        f->planes[0].bytesperline = m->encStride;
++        f->width = m->enc.pixelWidth();
++        f->height = m->enc.scanline;
++        f->pixelformat = m->enc.p010 ? FourccP010 : FourccNv12;
++        f->planes[0].bytesperline = m->enc.stride;
+         f->planes[0].sizeimage = m->inSize;
+         return 0;
+     }
+@@ -464,27 +498,99 @@ int encGetFormat(Media *m, V4l2Format *f) {
+     f->width = m->width;
+     f->height = m->height;
+     f->pixelformat = m->codec == QcomIrisCodecH264 ? FourccH264 : FourccHevc;
+-    f->quantization = m->encQuantization;
      f->planes[0].sizeimage = m->outSize;
      return 0;
  }
++/* START and RESUME may already have handed buffers to the firmware. Retain their mappings
++ * until teardown and let VtHost open a new session if the configuration cannot be recovered. */
++int encFailed(Media *m, int reason) {
++    if (!m->failed) noteEvent(m, EvtError, 0);
++    m->failed = true;
++    return reason < 0 ? -reason : Eio;
++}
++int encApplyFormat(Media *m, uint32_t width, uint32_t height, const EncoderLayout &layout) {
++    /* A raw-only restart can change the range while the bitstream port is still running. */
++    if (!m->outputOn) {
++        const bool hevc = m->codec == QcomIrisCodecHevc;
++        int r = hevc ? qcom_iris_encoder_set_p010(&m->iris, layout.p010) : 0;
++        if (!r) r = qcom_iris_encoder_set_format(&m->iris, width, height, layout.stride, layout.scanline, m->frameRate);
++        if (!r && hevc) r = qcom_iris_encoder_set_hdr10(&m->iris, layout.hdr10);
++        if (r) return r;
++    }
++    if (layout.quantization != QuantizationDefault)
++        return qcom_iris_encoder_set_color_range(&m->iris, layout.quantization == QuantizationFullRange);
++    m->iris.color_range_set = false;
++    m->iris.full_range = 0;
++    return 0;
++}
 +int encSetFormat(Media *m, V4l2Format *f) {
 +    const bool raw = f->type == TypeOutputMplane;
 +    if (!raw && f->type != TypeCaptureMplane) return Einval;
@@ -392,23 +461,32 @@ index b88da5a..d76858e 100644
 +    if (((width | height) & 1) || !validSize(width, height, 128, 32)) return Einval;
 +
 +    const bool sameSize = m->width == width && m->height == height;
-+    uint32_t stride = alignUp(width, 128);
-+    const uint32_t scanline = alignUp(height, 32);
-+    uint8_t quant = m->encQuantization;
++    EncoderLayout layout = m->enc;
++    uint32_t pitch = sameSize && m->fmtInSet ? layout.stride : 0;
 +    auto codec = m->codec;
 +    if (raw) {
-+        if (f->pixelformat != FourccNv12 || f->quantization > QuantizationLimRange) return Einval;
-+        if (f->planes[0].bytesperline > MaxWidth) return Einval;
-+        if (f->planes[0].bytesperline > stride) stride = alignUp(f->planes[0].bytesperline, 128);
-+        quant = f->quantization;
++        if (!encRawFormatSupported(m, f->pixelformat) || f->quantization > QuantizationLimRange) return Einval;
++        layout.p010 = f->pixelformat == FourccP010;
++        layout.quantization = f->quantization;
++        layout.hdr10 = f->xfer == XferSmpte2084;
++        if (layout.hdr10 && (!layout.p010 || f->colorspace != ColorspaceBt2020 ||
++                             f->ycbcr != YcbcrBt2020 || f->quantization != QuantizationLimRange)) return Einval;
++        if (layout.p010 && !layout.hdr10 && (f->colorspace || f->ycbcr || f->xfer)) return Einval;
++        pitch = f->planes[0].bytesperline;
 +    } else {
 +        if (f->pixelformat != FourccH264 && f->pixelformat != FourccHevc) return Einval;
 +        codec = f->pixelformat == FourccH264 ? QcomIrisCodecH264 : QcomIrisCodecHevc;
 +        if (m->opened && codec != m->codec) return Ebusy;
-+        if (m->fmtInSet && sameSize) stride = m->encStride;
 +    }
++    const uint32_t bytesPerSample = layout.p010 ? 2 : 1;
++    if (pitch > MaxWidth * bytesPerSample) return Einval;
++    if (pitch < width * bytesPerSample) pitch = width * bytesPerSample;
++    layout.stride = alignUp(pitch, 128 * bytesPerSample);
++    layout.scanline = alignUp(height, 32);
 +    /* VtHost switches range by restarting just the raw port. Keep both USERPTR layouts fixed until REQBUFS(0). */
-+    if ((m->inCount || m->outCount || m->outputOn) && (!sameSize || stride != m->encStride)) return Ebusy;
++    if ((m->inCount || m->outCount || m->outputOn) &&
++        (!sameSize || layout.stride != m->enc.stride || layout.p010 != m->enc.p010)) return Ebusy;
++    if (m->outputOn && layout.hdr10 != m->enc.hdr10) return Ebusy;
 +    const bool opening = !raw && !m->opened;
 +    if (opening) {
 +        m->codec = codec;
@@ -416,25 +494,19 @@ index b88da5a..d76858e 100644
 +        if (r) { closeIris(m); return r; }
 +    }
 +    if (m->opened) {
-+        int r = qcom_iris_encoder_set_format(&m->iris, width, height, stride, scanline, m->frameRate);
-+        if (!r && quant != QuantizationDefault)
-+            r = qcom_iris_encoder_set_color_range(&m->iris, quant == QuantizationFullRange);
++        const int r = encApplyFormat(m, width, height, layout);
 +        if (r) {
++            /* Restore the last negotiated session if a later setter rejected the new layout. */
 +            if (opening) closeIris(m);
-+            return Einval;
-+        }
-+        if (quant == QuantizationDefault) {
-+            m->iris.color_range_set = false;
-+            m->iris.full_range = 0;
++            else if (encApplyFormat(m, m->width, m->height, m->enc)) return encFailed(m, Eio);
++            return r < 0 ? -r : Eio;
 +        }
 +    }
 +    m->codecSet = m->opened;
 +    m->fmtInSet = raw || (sameSize && m->fmtInSet);
 +    m->width = width;
 +    m->height = height;
-+    m->encStride = stride;
-+    m->encScanline = scanline;
-+    m->encQuantization = quant;
++    m->enc = layout;
 +    encUpdateSizes(m);
 +    return encGetFormat(m, f);
 +}
@@ -462,7 +534,7 @@ index b88da5a..d76858e 100644
      return 0;
  }
  int encQueryBuffer(Media *m, V4l2Buffer *b) {
-@@ -496,43 +560,84 @@ int encQueryBuffer(Media *m, V4l2Buffer *b) {
+@@ -496,43 +602,77 @@ int encQueryBuffer(Media *m, V4l2Buffer *b) {
      b->plane.length = input ? m->inSize : m->outSize;
      return 0;
  }
@@ -494,13 +566,6 @@ index b88da5a..d76858e 100644
 +    const unsigned counter = input ? 9 : 10;
 +    iris_media_stats[counter] = iris_media_stats[counter] + 1;
 +    return 0;
-+}
-+/* START and RESUME each send several commands. A failed prefix may already have handed buffers to
-+ * the firmware. Retain their mappings until teardown and let VtHost open a new session. */
-+int encFailed(Media *m, int reason) {
-+    if (!m->failed) noteEvent(m, EvtError, 0);
-+    m->failed = true;
-+    return reason < 0 ? -reason : Eio;
 +}
 +int encSubmitPending(Media *m, bool input) {
 +    const PendingBuffer *pending = input ? m->pendingIn : m->pendingOut;
@@ -576,7 +641,7 @@ index b88da5a..d76858e 100644
  }
  bool encControlCap(const Media *m, uint32_t cid, enum qcom_iris_cap *cap) {
      switch (cid) {
-@@ -570,8 +675,11 @@ bool encControlCap(const Media *m, uint32_t cid, enum qcom_iris_cap *cap) {
+@@ -570,8 +710,11 @@ bool encControlCap(const Media *m, uint32_t cid, enum qcom_iris_cap *cap) {
  }
  int encGetControl(Media *m, uint32_t *control) {
      if (!m->opened) return Einval;
@@ -590,7 +655,7 @@ index b88da5a..d76858e 100644
      enum qcom_iris_cap cap;
      if (!encControlCap(m, control[0], &cap) || !m->iris.caps[cap].valid) return Einval;
      control[1] = uint32_t(m->iris.caps[cap].value);
-@@ -581,24 +689,43 @@ int encSetControl(Media *m, uint32_t *control) {
+@@ -581,29 +724,48 @@ int encSetControl(Media *m, uint32_t *control) {
      if (!m->opened) return Einval;
      if (control[0] == CidForceKeyFrame) return qcom_iris_encoder_request_sync_frame(&m->iris) ? Eio : 0;
      enum qcom_iris_cap cap;
@@ -602,8 +667,8 @@ index b88da5a..d76858e 100644
 +    const auto previous = m->iris.caps[cap];
 +    const int32_t value = int32_t(control[1]);
 +    if ((m->inputOn || m->outputOn) && !(previous.flags & QcomIrisCapDynamic)) return Ebusy;
-+    /* NV12 is 8-bit 4:2:0. The numeric profile ranges in the session include holes and 10-bit profiles. */
-+    if (cap == QcomIrisCapProfileHevc && value != QcomIrisHevcProfileMain) return Einval;
++    /* The profile must match the negotiated input depth, including before STREAMON. */
++    if (cap == QcomIrisCapProfileHevc && value != m->enc.hevcProfile()) return Einval;
 +    if (cap == QcomIrisCapProfileH264 && value != QcomIrisH264ProfileBaseline &&
 +        value != QcomIrisH264ProfileConstrainedBaseline && value != QcomIrisH264ProfileMain &&
 +        value != QcomIrisH264ProfileHigh && value != QcomIrisH264ProfileConstrainedHigh) return Einval;
@@ -647,8 +712,15 @@ index b88da5a..d76858e 100644
 +    parm[4] = m->frameRate;
      return 0;
  }
- int encEnumFramesizes(uint32_t *sizes) {
-@@ -618,19 +745,21 @@ int setFormat(Media *m, V4l2Format *f) {
+-int encEnumFramesizes(uint32_t *sizes) {
++int encEnumFramesizes(const Media *m, uint32_t *sizes) {
+     if (sizes[0]) return Einval;
+-    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccNv12) return Einval;
++    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && !encRawFormatSupported(m, sizes[1])) return Einval;
+     sizes[2] = FrmsizeStepwise;
+     sizes[3] = MinWidth; sizes[4] = MaxWidth; sizes[5] = 2;
+     sizes[6] = MinHeight; sizes[7] = MaxHeight; sizes[8] = 2;
+@@ -618,19 +780,21 @@ int setFormat(Media *m, V4l2Format *f) {
      if (f->pixelformat == FourccH264) m->codec = QcomIrisCodecH264;
      else if (f->pixelformat == FourccHevc) m->codec = QcomIrisCodecHevc;
      else if (f->pixelformat == FourccVp9) m->codec = QcomIrisCodecVp9;
@@ -674,7 +746,7 @@ index b88da5a..d76858e 100644
      f->num_planes = 1;
      f->planes[0].sizeimage = m->inSize;
      f->planes[0].bytesperline = 0;
-@@ -644,8 +773,7 @@ int getFormat(Media *m, V4l2Format *f) {
+@@ -644,8 +808,7 @@ int getFormat(Media *m, V4l2Format *f) {
      if (type == TypeOutputMplane) {
          if (!m->codecSet) return Einval;
          f->width = m->width; f->height = m->height;
@@ -684,7 +756,7 @@ index b88da5a..d76858e 100644
          f->planes[0].sizeimage = m->inSize;
          return 0;
      }
-@@ -709,11 +837,26 @@ int streamOff(Media *m, uint32_t type) {
+@@ -709,11 +872,26 @@ int streamOff(Media *m, uint32_t type) {
      const bool input = type == TypeOutputMplane;
      if (!input && type != TypeCaptureMplane) return Einval;
      bool &on = input ? m->inputOn : m->outputOn;
@@ -713,7 +785,7 @@ index b88da5a..d76858e 100644
      if (!input) m->draining = false;
      return 0;
  }
-@@ -745,9 +888,7 @@ int getControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
+@@ -745,9 +923,7 @@ int getControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
  /* V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE with a delay of 0: the pictures in decode order, each as soon as it is decoded
   * (before the input streams). Any other delay is the firmware's own: display order. */
  int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, value */
@@ -724,7 +796,7 @@ index b88da5a..d76858e 100644
      if (control[0] == CidDisplayDelayEnable) m->delayEnabled = control[1] != 0;
      else if (control[0] == CidDisplayDelay) m->delay = control[1];
      else return Einval;
-@@ -755,12 +896,57 @@ int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
+@@ -755,12 +931,57 @@ int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
  }
  int enumFramesizes(uint32_t *sizes) {   /* struct v4l2_frmsizeenum: index, pixel_format, type, stepwise (6), reserved */
      if (sizes[0]) return Einval;
@@ -745,7 +817,7 @@ index b88da5a..d76858e 100644
 +#ifdef QCOM_IRIS_ENABLE_ENCODER
 +    if (m->encoder) {
 +        if (b.memory != MemoryUserPtr || b.length != 1) return Einval;
-+        if (input && (b.plane.data_offset || b.plane.bytesused < m->encStride * m->encScanline * 3 / 2)) return Einval;
++        if (input && (b.plane.data_offset || b.plane.bytesused < m->enc.stride * m->enc.scanline * 3 / 2)) return Einval;
 +        if (!input) need = m->outSize;
 +    } else
 +#endif
@@ -783,7 +855,7 @@ index b88da5a..d76858e 100644
  }   // namespace
  
  unsigned iris_media_devices(void) { return IrisMediaDevices; }
-@@ -839,6 +1025,7 @@ int iris_media_close(unsigned device, uint32_t session) {
+@@ -839,6 +1060,7 @@ int iris_media_close(unsigned device, uint32_t session) {
  #else
      Media *m = find(session);
  #endif
@@ -791,7 +863,7 @@ index b88da5a..d76858e 100644
      if (m) {
          closeIris(m);
          unmapQueue(m, true);
-@@ -865,7 +1052,9 @@ int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *pay
+@@ -865,7 +1087,9 @@ int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *pay
  #endif
      int r = Enotty;
      if (!m) r = Enoent;
@@ -801,17 +873,19 @@ index b88da5a..d76858e 100644
  #ifdef QCOM_IRIS_ENABLE_ENCODER
      else if (m->encoder) switch (code) {
      case IocSFmt: r = size >= sizeof(V4l2Format) ? encSetFormat(m, static_cast<V4l2Format *>(payload)) : Einval; break;
-@@ -876,7 +1065,8 @@ int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *pay
+@@ -876,8 +1100,9 @@ int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *pay
      case IocStreamoff: r = size >= 4 ? streamOff(m, *static_cast<uint32_t *>(payload)) : Einval; break;
      case IocGCtrl: r = size >= 8 ? encGetControl(m, static_cast<uint32_t *>(payload)) : Einval; break;
      case IocSCtrl: r = size >= 8 ? encSetControl(m, static_cast<uint32_t *>(payload)) : Einval; break;
 -    case IocSParm: r = size >= 20 ? encSetParm(m, static_cast<uint32_t *>(payload)) : Einval; break;
+-    case IocEnumFramesizes: r = size >= 44 ? encEnumFramesizes(static_cast<uint32_t *>(payload)) : Einval; break;
 +    case IocGParm:
 +    case IocSParm: r = size >= 20 ? encParm(m, static_cast<uint32_t *>(payload), code == IocSParm) : Einval; break;
-     case IocEnumFramesizes: r = size >= 44 ? encEnumFramesizes(static_cast<uint32_t *>(payload)) : Einval; break;
++    case IocEnumFramesizes: r = size >= 44 ? encEnumFramesizes(m, static_cast<uint32_t *>(payload)) : Einval; break;
      case IocSubscribeEvent: r = 0; break;
      case IocEncoderCmd: r = size >= 4 ? encoderCommand(m, static_cast<uint32_t *>(payload)) : Einval; break;
-@@ -915,49 +1105,11 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
+     default: break;
+@@ -915,49 +1140,11 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
  #else
      Media *m = find(session);
  #endif

@@ -84,6 +84,8 @@ class CycleTests(unittest.TestCase):
                 trial.update(video_test=True, video_height=1080, video_resume=True)
                 if options["M7_4K60"] == "1":
                     trial.update(video_height=2160, video_frames=600, video_fps=60)
+                    if options["M7_HDR10"] == "1" and self.error != "missing_hdr10":
+                        trial["video_hdr10"] = True
             if "M4_USB=1" in args and self.error != "missing_usb":
                 trial["boot_args"] += " q8b-usb=1"
             trial.update(self.trial_changes)
@@ -314,14 +316,21 @@ class CycleTests(unittest.TestCase):
             self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
             self.assertFalse((self.trial / "trial.json").exists())
 
-    def test_video_4k60_reaches_pack_and_verifies_the_same_trial(self):
-        env = dict(M5_GPU="4", M7_VIDEO="1", M7_4K60="1", M3B_SECONDS="300")
+    def run_video_4k60(self, **options):
+        env = dict(M5_GPU="4", M7_VIDEO="1", M7_4K60="1", M3B_SECONDS="300", **options)
         with (patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["m4-cycle.py"]),
               patch("os.umask")):
             CYCLE["main"]()
         trial = json.loads((self.trial / "trial.json").read_bytes())
         self.assertEqual(trial["video_height"], 2160)
         self.assertEqual(self.calls[-2:], ["m4-display-verify", "m7-verify"])
+        return trial
+
+    def test_video_4k60_reaches_pack_and_verifies_the_same_trial(self):
+        self.assertNotIn("video_hdr10", self.run_video_4k60())
+
+    def test_video_hdr10_reaches_pack_and_verifies_the_same_trial(self):
+        self.assertIs(self.run_video_4k60(M7_HDR10="1")["video_hdr10"], True)
 
     def test_failed_display_still_replays_video_and_fails_cycle(self):
         self.error = "m4-display-verify"
@@ -344,6 +353,20 @@ class CycleTests(unittest.TestCase):
         self.trial_changes = dict(video_height=2160, video_frames=600, video_fps=60)
         with self.assertRaisesRegex(ValueError, "M7_4K60"):
             self.cycle("display", default, 4, True)
+
+    def test_video_hdr10_mismatch_stops_before_publication(self):
+        config = self.params("display", 300, "", gpu="4", video="1", video_4k60="1")
+        self.assertEqual(config["M7_HDR10"], 0)
+        self.error = "missing_hdr10"
+        for requested, change in ((1, {}), (0, dict(video_hdr10=True)), (1, dict(video_hdr10=1)),
+                                  (1, dict(video_hdr10="1")), (0, dict(video_hdr10=False))):
+            self.calls.clear()
+            self.trial_changes = change
+            with self.subTest(requested=requested, change=change), self.assertRaisesRegex(ValueError, "M7_HDR10"):
+                self.cycle("display", dict(config, M7_HDR10=requested), 4, True)
+            self.assertEqual(self.calls, ["_m4-pack"])
+            self.assertFalse((self.trial / "trial.json").exists())
+            self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
 
     def test_gpu_desktop_with_usb_uses_the_desktop_verifier(self):
         (self.root / "lab.dbr").touch()
@@ -421,30 +444,43 @@ class CycleTests(unittest.TestCase):
         for backend in ("host", "docker"):
             for radio, bt, name in (("0", "probe", "video"), ("1", "probe", "video-radio"),
                                     ("1", "h4", "video-radio-h4")):
-                for mode, suffix in (("0", ""), ("1", "-4k60")):
-                    with self.subTest(backend=backend, name=name, mode=mode):
+                for mode, hdr10, suffix in (("0", "0", ""), ("1", "0", "-4k60"), ("1", "1", "-4k60-hdr10")):
+                    with self.subTest(backend=backend, name=name, suffix=suffix):
                         config = self.params("display", 150, "", gpu="4", usb="1", video="1", video_4k60=mode,
-                                             radio=radio, lan=radio, bt=bt)
+                                             video_hdr10=hdr10, radio=radio, lan=radio, bt=bt)
                         stage, bundle = self.pack_commands(backend, config)
                         self.assertEqual(stage[stage.index("--mount-runtime") + 1],
                                          "build/m5/native-runtime/" + name + suffix)
                         self.assertEqual("--lan" in bundle, radio == "1")
                         self.assertIn("--trial-auth", stage)
         config = dict(M7_VIDEO=1, M7_4K60=1, M5_GPU=4)
-        for target in ("m4-pack", "m4-cycle", "m4-preflight", "qemu-m4", "m4-slirp", "m4-display-verify",
-                       "m4-verify", "m6-verify", "m7-verify"):
-            result = self.pack_recipe("docker", config, target)
-            self.assertEqual(result.returncode, 0, result.stderr)
-        for target in ("stage", "esp-image", "release", "qemu-smoke", "m3b-pack", "m4-gop-pack"):
-            result = self.pack_recipe("docker", dict(config, Q8B_CONFIG="q8b_macos27_edl_m5_defconfig"), target)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("M7_4K60", result.stderr)
+        for flags in (config, dict(config, M7_HDR10=1)):
+            for target in ("m4-pack", "m4-cycle", "m4-preflight", "qemu-m4", "m4-slirp", "m4-display-verify",
+                           "m4-verify", "m6-verify", "m7-verify"):
+                result = self.pack_recipe("docker", flags, target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            for target in ("stage", "esp-image", "release", "qemu-smoke", "m3b-pack", "m4-gop-pack"):
+                result = self.pack_recipe("docker", dict(flags, Q8B_CONFIG="q8b_macos27_edl_m5_defconfig"), target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("M7_4K60", result.stderr)
         for video, mode in (("0", "1"), ("1", "2"), ("1", "01"), ("1", "1 "), ("1", "")):
             with self.subTest(video=video, mode=mode), self.assertRaisesRegex(ValueError, "M7_4K60"):
                 self.params("display", 150, "", gpu="4", video=video, video_4k60=mode)
             result = self.pack_recipe("docker", dict(config, M7_VIDEO=video, M7_4K60=mode))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("M7_4K60", result.stderr)
+
+    def test_video_hdr10_requires_a_4k60_ram_trial(self):
+        for video, mode, hdr10 in (("0", "1", "1"), ("1", "0", "1"), ("0", "0", "1"), ("1", "1", "2"),
+                                   ("1", "1", "01"), ("1", "1", "1 "), ("1", "1", "")):
+            with self.subTest(video=video, mode=mode, hdr10=hdr10):
+                with self.assertRaisesRegex(ValueError, "M7_HDR10"):
+                    self.params("display", 150, "", gpu="4", video=video, video_4k60=mode, video_hdr10=hdr10)
+                config = dict(M5_GPU=4, M7_VIDEO=video, M7_4K60=mode, M7_HDR10=hdr10)
+                result = self.pack_recipe("docker", config)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("M7_HDR10", result.stderr)
+                self.assertNotIn("docker run", result.stdout)
 
     def test_motion_make_selects_matching_native_runtime_and_seed(self):
         (self.root / "lab.dbr").touch()

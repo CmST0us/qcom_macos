@@ -26,6 +26,44 @@ SLOT = """[video] 6 0 24000102 92 92 1 0 0 1 1 0 0 0/0 7 0 512 0 video-firmware.
 
 
 class VideoTests(unittest.TestCase):
+    def test_hdr10_requires_real_p010_sps_static_metadata_and_hevc_timing(self):
+        report = ("width=3840 height=2160 frames=600 enc_hw=1 dec_hw=1 encoded=600 decoded=600 "
+                  "verified=600 bytes=9327400 stage=done status=0 rc=0 fps=60 enc_ns=9000000000 "
+                  "dec_ns=7000000000 depth=10 sps=1 sei=3 pixels10=600")
+        probe = f"""[  12.040000]: exec: pid 190 q8b-video
+[  60.120000]: [q8b-vt] pid=190 [q8b-video] codec=hevc {report}
+[  60.121000]: [q8b-vt] pid=190 [q8b-video] done=1 passed=1 total=1 rc=0
+[  60.130000]: exit: pid 190 q8b-video status 0
+"""
+        slot = """[video] 6 0 24000207 2310 2310 2 0 0 2 1 0 0 0/0 7 0 1024 0 video-firmware.2.4.2
+[video vt] 2 3 3032 0 | 2 1200 1200 0 0 0/0
+[video timing] khz=560000/840000/1680000 idle_error=0 enc_ns=0/8950000000 dec_ns=0/6970000000
+[video vt log] 1 enc p010 1 stride=7680 rows=2176 hdr=1f
+[video vt log] 2 enc start 1 fps=60 bps=20000000 gop=60
+[video vt log] 22 vt: capture 3840x2176 stride 7680, 6 buffers, P010
+[video hfi] enc=0/600 dec=0/600
+[video media] 2 2 1 0 0 0 0 a000a f000880 1200 1209 1200 0 0
+"""
+        def verify(messages, snapshot):
+            rows = video["check_probe"](messages, uhd=True, hdr10=True)
+            video["check_hardware"](snapshot, resume=True, uhd=True, hdr10=True)
+            with redirect_stdout(StringIO()):
+                video["check_rates"](rows, snapshot)
+
+        verify(probe, slot)
+        for before, after in (("depth=10", "depth=8"), ("sps=1", "sps=0"), ("sei=3", "sei=1"),
+                              ("pixels10=600", "pixels10=599"), ("hevc", "h264"), ("passed=1", "passed=0")):
+            with self.subTest(field=before), self.assertRaises(ValueError):
+                verify(probe.replace(before, after), slot)
+        for before, after in (("a000a", "80008"), ("f000880", "7800440"), ("hdr=1f", "hdr=7"),
+                              ("start 1", "start 2"), ("fps=60", "fps=30"), ("6 buffers", "0 buffers"),
+                              ("P010", "NV12"), ("0/600", "600/0"), ("0/8950000000", "8950000000/0"),
+                              ("6970000000", "11000000000"), ("1200 1200", "1200 1199")):
+            with self.subTest(field=before), self.assertRaises(ValueError):
+                verify(probe, slot.replace(before, after, 1))
+        with self.assertRaises(ValueError):
+            video["check_probe"](probe, uhd=True)
+
     def test_uhd_requires_both_timers_all_frames_and_pixels(self):
         probe = LOG.replace("640 height=480", "3840 height=2160").replace("=12 ", "=600 ")
         probe = probe.replace("stage=done status=0 rc=0", "stage=done status=0 rc=0 fps=60 enc_ns=10000000000 dec_ns=7000000000")

@@ -21,7 +21,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的
 | [M5VBlank.tla](./M5VBlank.tla) · [TLC 配置](./M5VBlank.cfg) | INTF6 中断采样、单笔异步翻页、IOMFB 队首完成与停机竞态 | `ScanLifetime`、`Confirmation`、`QueueOwnership`、`RetirementOrder`、`WorkerCoverage`、`RaceCoverage`、`RecoveryCoverage`、`Resolves` |
 | [M6Radio.tla](./M6Radio.tla) · [TLC 配置](./M6Radio.cfg) | MT7925 固件、DMA 所有权、关联与网络验收、USB 接管和 H4 双向传输 | `Ownership`、`H4Safety`、`FailClosed`、`Acceptance`、`USBOrder`、`H4Order`、`Cleanup` |
 | [M6Lan.tla](./M6Lan.tla) · [TLC 配置](./M6Lan.cfg) | TC9563 共享地址转换、双口独立运行与有线验收 | `DMAOwnership`、`Retention`、`Acceptance`、`DMAOrder`、`EvidenceOrder`、`Resolves` |
-| [M7Video.tla](./M7Video.tla) · [TLC 配置](./M7Video.cfg) | Iris 硬件编解码乱序回调、逐帧内容验收、异常停机与 DMA 持有 | `Ownership`、`Order`、`Acceptance`、`Resolves` |
+| [M7Video.tla](./M7Video.tla) · [TLC 配置](./M7Video.cfg) | Iris 乱序回调、HDR10 码流检查、逐帧验收、异常停机与 DMA 持有 | `Ownership`、`Order`、`HDR`、`Acceptance`、`Resolves` |
 
 ## Q8B 一次性 USB Fastboot
 
@@ -273,4 +273,4 @@ make Q8B_BACKEND=docker verify-tla
 
 ## M7 视频
 
-[M7Video](./M7Video.tla) 用两种格式、每种两个帧号模拟短测和 600 帧回环。协商像素布局、配置帧率后才能启动队列。固件可以按任意顺序归还 RAW 输入和输出压缩样本，两者齐备后才能交付这一帧。失败退出时仍有在途帧就保留 DMA 映射。全部帧完成编解码、像素核对和映射回收后才能通过。电源恢复、固件响应和实际吞吐见[视频验收](../../docs/m7.md#真机验收)。
+[M7Video](./M7Video.tla) 用每种格式两个帧号模拟 8 位双格式和 HDR10 单格式回环。协商像素布局、配置帧率后才能启动队列。固件可以按任意顺序归还 RAW 输入和输出压缩样本，两者齐备后才能交付这一帧。HDR10 路径在编码排空、输入归还且确认 Main10 PQ、MDCV 和 CLLI 后才进入解码。失败退出时仍有在途帧就保留 DMA 映射。全部帧完成编解码、像素核对和映射回收后才能通过。电源恢复、固件响应和实际吞吐见[视频验收](../../docs/m7.md#真机验收)。

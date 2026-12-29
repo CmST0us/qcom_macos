@@ -83,6 +83,8 @@ mkdir -p "$BUILD_DIR/m4"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_usb_dma.cpp" -o "$BUILD_DIR/m4/test-usb-dma"
 "$BUILD_DIR/m4/test-usb-dma"
 mkdir -p "$BUILD_DIR/m5"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_hdr10.c" -o "$BUILD_DIR/m5/test-hdr10"
+"$BUILD_DIR/m5/test-hdr10"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_adreno_board.cpp" -o "$BUILD_DIR/m5/test-board"
 "$BUILD_DIR/m5/test-board" --strict
 for part in pipe smmu misr irq async; do

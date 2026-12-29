@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // The short macOS round trips require both hardware codecs. The UHD tests
-// feed synthetic NV12 pictures directly to the decoder callback.
+// feed synthetic NV12 and P010 pictures directly to the decoder callback.
 #include <VideoToolbox/VideoToolbox.h>
 #include <assert.h>
 #include <errno.h>
@@ -16,7 +16,7 @@ static struct {
     unsigned uptime, count, checks;
     char rows[3][301];
     bool missingEndpoint;
-    unsigned rejectRow, replaceCheck;
+    unsigned rejectRow, replaceCheck, rejectSetting, settings;
     CFTypeRef replacement;
     OSStatus error;
 } board;
@@ -54,9 +54,36 @@ static uint64_t fakeClock(clockid_t clock)
 static unsigned delay(unsigned seconds)
 {
     if (board.uptime < 35) assert(seconds == 35 - board.uptime);
-    else assert(board.count == 1 && seconds == 3);
+    else {
+        assert(seconds == 3);
+        if (board.settings) assert(!board.count && board.checks == 2);
+        else assert(board.count == 1);
+    }
     board.uptime += seconds;
     return 0;
+}
+
+static OSStatus setting(VTSessionRef session, CFStringRef key, CFTypeRef value)
+{
+    if (!board.rejectSetting) return VTSessionSetProperty(session, key, value);
+    const CFStringRef keys[] = {kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_ColorPrimaries,
+        kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
+        kVTCompressionPropertyKey_MasteringDisplayColorVolume, kVTCompressionPropertyKey_ContentLightLevelInfo};
+    const CFStringRef strings[] = {kVTProfileLevel_HEVC_Main10_AutoLevel, kCVImageBufferColorPrimaries_ITU_R_2020,
+        kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferYCbCrMatrix_ITU_R_2020};
+    unsigned i = board.settings++;
+    assert(i < 6 && key == keys[i]);
+    if (i < 4) assert(CFEqual(value, strings[i]));
+    else {
+        static const uint8_t expected[] = {
+            0x21, 0x34, 0x9b, 0xaa, 0x19, 0x96, 0x08, 0xfc, 0x8a, 0x48, 0x39, 0x08,
+            0x3d, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32,
+            0x03, 0xe8, 0x01, 0x90,
+        };
+        assert(CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength(value) == (i == 4 ? 24 : 4));
+        assert(!memcmp(CFDataGetBytePtr(value), expected + (i == 4 ? 0 : 24), CFDataGetLength(value)));
+    }
+    return board.settings == board.rejectSetting ? kVTPropertyNotSupportedErr : 0;
 }
 
 static OSStatus property(VTSessionRef session, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -75,6 +102,7 @@ static OSStatus property(VTSessionRef session, CFStringRef key, CFAllocatorRef a
 #define clock_gettime_nsec_np fakeClock
 #define sleep delay
 #define VTSessionCopyProperty property
+#define VTSessionSetProperty setting
 #define main videoMain
 #include "../runtime/q8b_video.c"
 #undef main
@@ -158,7 +186,7 @@ static void checkSamples(void)
 {
     reset(35);
     struct trial t = trial();
-    CFDictionaryRef attrs = attributes(false);
+    CFDictionaryRef attrs = attributes(&t);
     assert(attrs);
     encode(&t, attrs);
     assert(!t.status && t.encoded == Frames && t.enc_hw);
@@ -176,10 +204,11 @@ static void checkSamples(void)
     CMBlockBufferRef block = NULL;
     assert(!CMBlockBufferCreateWithMemoryBlock(NULL, packet, sizeof packet, kCFAllocatorNull, NULL,
                                               0, prefix + 2, 0, &block));
-    assert(!containsPicture(format, block));
+    unsigned sei = 0;
+    assert(!containsPicture(&t, format, block, &sei));
     packet[prefix - 1] = 3;
     packet[prefix] = 0x65; // A truncated IDR.
-    assert(!containsPicture(format, block));
+    assert(!containsPicture(&t, format, block, &sei));
     CFRelease(block);
 
     struct trial duplicate = trial();
@@ -242,6 +271,97 @@ static struct trial uhdTrial(CMVideoCodecType codec)
     _Static_assert(UhdFrames == 600 && UhdFPS == 60 && Depth == 4, "4K60 probe profile");
     return (struct trial){.codec = codec, .width = 3840, .height = 2160, .count = UhdFrames,
                           .fps = UhdFPS, .lock = OS_UNFAIR_LOCK_INIT};
+}
+
+static void checkHdrFailures(void)
+{
+    char *args[] = {"q8b-video", "--4k60", "--hdr10", "--resume", NULL};
+    const char *stages[] = {"enc_profile", "enc_primaries", "enc_transfer", "enc_matrix", "enc_mdcv", "enc_clli"};
+    for (unsigned i = 0; i < 6; ++i) {
+        reset(35);
+        board.rejectSetting = i + 1;
+        assert(videoMain(4, args) == 1);
+        assert(board.count == 2 && board.uptime == 35 && board.settings == i + 1 && !board.checks);
+        char error[96];
+        snprintf(error, sizeof error, " stage=%s status=%d rc=1 fps=60 ", stages[i], (int)kVTPropertyNotSupportedErr);
+        assert(strstr(board.rows[0], "codec=hevc width=3840 height=2160 frames=600 "));
+        assert(strstr(board.rows[0], error) && strstr(board.rows[0], " depth=0 sps=0 sei=0 pixels10=0"));
+        assert(!strcmp(board.rows[1], "[q8b-video] done=1 passed=0 total=1 rc=1"));
+    }
+    reset(35);
+    struct trial t = uhdTrial(kCMVideoCodecType_HEVC);
+    t.hdr10 = true;
+    unsigned sei = 0;
+    const uint8_t mastering[] = {
+        0x4e, 1, 137, 24, 0x21, 0x34, 0x9b, 0xaa, 0x19, 0x96, 0x08, 0xfc,
+        0x8a, 0x48, 0x39, 0x08, 0x3d, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80,
+        0x00, 0x00, 0x03, 0x00, 0x32, 0x80,
+    };
+    const uint8_t light[] = {0x4e, 1, 144, 4, 0x03, 0xe8, 0x01, 0x90, 0x80};
+    assert(hdrNal(&t, mastering, sizeof mastering, &sei) && sei == 1);
+    assert(hdrNal(&t, light, sizeof light, &sei) && sei == 3);
+    uint8_t bad[100] = {0x42, 1, 0x01, 0x02};
+    assert(!hdrNal(&t, bad, sizeof bad, &sei) && !strcmp(t.stage, "enc_sps"));
+    bad[3] = 3;
+    assert(!hdrNal(&t, bad, sizeof bad, &sei));
+    noteSps(true, &t);
+    assert(board.count == 1 && strlen(board.rows[0]) == strlen("[q8b-video] sps_hex=") + 2 * 96);
+    assert(strstr(board.rows[0], "sps_hex=42010102"));
+    t.hdr10 = false;
+    noteSps(true, &t);
+    assert(board.count == 1);
+}
+
+static void checkP010(void)
+{
+    struct trial t = uhdTrial(kCMVideoCodecType_HEVC);
+    t.hdr10 = true;
+    CFDictionaryRef attrs = attributes(&t);
+    assert(attrs);
+    CVPixelBufferRef slots[Depth] = {};
+    for (unsigned i = 0; i < Depth; ++i) {
+        assert(!CVPixelBufferCreate(NULL, t.width, t.height, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                                    attrs, &slots[i]));
+        size_t bottom = 0;
+        CVPixelBufferGetExtendedPixels(slots[i], NULL, NULL, NULL, &bottom);
+        assert(bottom == 16 && CVPixelBufferGetBytesPerRowOfPlane(slots[i], 0) == 7680);
+        assert(CVPixelBufferGetBytesPerRowOfPlane(slots[i], 1) == 7680);
+    }
+    CFRelease(attrs);
+    for (unsigned i = 0; i < t.count; ++i) {
+        CVPixelBufferRef image = slots[i % Depth];
+        assert(!pixels(&t, image, i, false));
+        assert(!CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
+        const uint16_t *y = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+        unsigned tag = 0;
+        for (unsigned bit = 0; bit < 16; ++bit) {
+            unsigned x = (bit % 8) * 480 + 240, row = (4 + bit / 8) * 360 + 180;
+            uint16_t v = y[row * 3840 + x];
+            assert(v == (518 << 6) || v == (291 << 6));
+            if (v == (291 << 6)) tag |= 1u << bit;
+        }
+        assert(tag == (0xac00 | (i + 1)));
+        assert(!CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
+        if (i >= Depth) assert(pixels(&t, image, i - Depth, true) == EILSEQ);
+        decoded(&t, &t.frames[i], 0, 0, image, presentation(&t, i), CMTimeMake(1, UhdFPS));
+        assert(!t.status && t.decoded == i + 1 && t.verified == i + 1);
+    }
+    CVPixelBufferRef image = slots[0];
+    for (unsigned c = 0; c < 3; ++c) {
+        unsigned plane = c != 0;
+        for (unsigned bits = 1; bits <= 2; ++bits) {
+            assert(!pixels(&t, image, 0, false));
+            assert(!CVPixelBufferLockBaseAddress(image, 0));
+            uint16_t *p = CVPixelBufferGetBaseAddressOfPlane(image, plane);
+            for (unsigned i = c == 2; i < 3840 * 2160 / (1 + plane); i += 1 + plane)
+                p[i] &= ~((1u << (6 + bits)) - 1);
+            assert(!CVPixelBufferUnlockBaseAddress(image, 0));
+            assert(pixels(&t, image, 0, true) == EILSEQ);
+        }
+    }
+    struct trial nv12 = uhdTrial(kCMVideoCodecType_HEVC);
+    assert(pixels(&nv12, image, 0, true) == EINVAL);
+    for (unsigned i = 0; i < Depth; ++i) CVPixelBufferRelease(slots[i]);
 }
 
 static void checkUhdTag(const struct trial *t, CVPixelBufferRef image, unsigned frame)
@@ -365,6 +485,8 @@ int main(void)
     checkPictures();
     checkUhdPictures(kCMVideoCodecType_H264);
     checkUhdPictures(kCMVideoCodecType_HEVC);
-    puts("PASS q8b-video hardware round trips, console, hardware gates, sample timing, NV12 and synthetic 4K60");
+    checkHdrFailures();
+    checkP010();
+    puts("PASS q8b-video hardware round trips, console, hardware gates, sample timing, NV12, HDR10 and synthetic 4K60 P010");
     return 0;
 }
