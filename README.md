@@ -2,6 +2,8 @@
 
 Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的 **Buildroot / Yocto 风格容器化构建脚手架与独立刷机包工程**。
 
+后续排期使用 [Q8B 主力机路线图](./docs/roadmap.html)。在浏览器中打开本地 HTML，按使用场景选择必需项，填写负责人、日期和验收记录。用 JSON 迁移进度，或导出本轮 Markdown 任务书。
+
 构建产出为**独立启动的完整 LUN 0 刷机包**（`gpt_main0.bin`、`gpt_backup0.bin`、512 MiB FAT32 `esp.img`、`userdata-root.img`、`rawprogram0.xml`、`patch0.xml`、`flash-edl.sh`、`flash-fastboot.sh`、`build-info.json`、`LICENSE.lz4`、`SHA256SUMS`）。通过 Qualcomm EDL（`edl-ng` / `qdl`）或支持整分区写入的 Fastboot 刷入 Q8B。可选的 USB 救援版自带 Linux EFI stub 和 initramfs，无需板载 Ubuntu。
 
 ## 快速开始（Buildroot / Yocto 工作流）
