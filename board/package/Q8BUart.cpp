@@ -41,6 +41,7 @@ struct Snapshot {
 };
 
 static Snapshot state, published;
+enum { FullDuplex = 1, TransmitOnly = 2 };
 static bool copying;
 static uintptr_t base;
 static uint64_t frequency;
@@ -148,7 +149,7 @@ static void acknowledgeRx() {
     if (handled) writeReg(SClear, handled);
 }
 
-static bool attach() {
+static bool attach(bool receive) {
     if (!base) base = ml_io_map(0x00884000, 0x4000);
     if (!base) {
         fault(MapFailed);
@@ -177,11 +178,12 @@ static bool attach() {
     rxDepth = (state.rxParam >> 16) & 0x3f;
     txWidth = packing(state.txPack0, state.txPack1);
     rxWidth = packing(state.rxPack0, state.rxPack1);
-    if (!txWidth || !rxWidth || !txDepth || !rxDepth ||
-        ((state.txParam >> 24) & 0x3f) != 32 || ((state.rxParam >> 24) & 0x3f) != 32) {
+    if (!txWidth || !txDepth || ((state.txParam >> 24) & 0x3f) != 32 ||
+        (receive && (!rxWidth || !rxDepth || ((state.rxParam >> 24) & 0x3f) != 32))) {
         fault(InvalidPacking);
         return false;
     }
+    if (!receive) return true;
     acknowledgeRx();
     return ensureRx(start);
 }
@@ -247,13 +249,19 @@ static unsigned transmit(const uint8_t *bytes, unsigned count) {
 } // namespace
 
 extern "C" bool q8b_uart_init(void) {
-    if (!state.ready) state.ready = attach();
+    if (!state.ready && attach(true)) state.ready = FullDuplex;
     publish();
-    return state.ready;
+    return state.ready == FullDuplex;
+}
+
+extern "C" bool q8b_uart_init_tx(void) {
+    if (!state.ready && attach(false)) state.ready = TransmitOnly;
+    publish();
+    return state.ready == TransmitOnly;
 }
 
 extern "C" unsigned q8b_uart_read(uint8_t *bytes, unsigned capacity) {
-    if (!state.ready || !bytes || !capacity) return 0;
+    if (state.ready != FullDuplex || !bytes || !capacity) return 0;
     const uint64_t start = ticks();
     acknowledgeRx();
     unsigned copied = 0;

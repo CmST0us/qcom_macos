@@ -29,7 +29,7 @@ q8b_qemu
 
 # 6. 一键刷入（默认 DRY-RUN，加 --yes 执行真机写入）
 q8b_flash edl
-q8b_flash edl --yes --loader /path/to/prog_firehose_ufs.elf
+q8b_flash edl --yes --loader "$Q8B_EDL_LOADER"
 # 或 Fastboot：
 q8b_flash fastboot --yes
 ```
@@ -148,7 +148,37 @@ make Q8B_BACKEND=docker os2-qemu
 2. [XNU 日志线程](./board/package/BootLog.c) 在既有 v5 头块偏移 256 写入 [QBH1 回执](./board/package/Q8BBootHealth.h)。桌面配置要求 PID 1 就绪、正确的持久 Data 已挂载、窗口服务与初装或登录进程稳定、已确认出帧。启用 USB 时还要求控制器正常。连续 3 个已同步采样满足条件后，在下一次头写入公布结果。实体键鼠操作和密码登录另外验收。
 3. 连续三次没有有效回执，第 4 次开机进入 Fastboot。读写计数文件失败也进入救援。保留 `USB_BOOT.LOG` 和 `XNU_PREBOOT.LOG`。核对 `fastboot -s Q8B-MACOS-01 oem status`，在独立盘上修复故障并核验版本后执行 `fastboot -s Q8B-MACOS-01 oem clear-bootfail`，再执行 `fastboot -s Q8B-MACOS-01 reboot`。临时内核、空闲超时和单独重启均保留失败计数。
 
-整盘安装会重分 LUN 0，使用已核对容量、逻辑块长、盘身份和可恢复备份的专用测试目标。先在断开调试线的条件下冷启至初始设置并记录显示输出，再验证连续登录、故障救援及恢复耗时。若默认 EFI 本身无法启动，从独立救援环境恢复已校验的同版 ESP。完整 EDL 安装涉及 GPT 和根镜像，板载 USB Fastboot 只提供文件级更新。当前双系统开发板用一次性 RAM 路径回归。
+整盘安装会重分 LUN 0。用已核对容量、块长、盘身份和备份的专用 UFS。独占部署从 UEFI 引导，无需 Ubuntu、ADB 或一次性 BootNext。双系统开发板继续用 [M4 试验入口](./docs/m4.md)，该入口依赖原有 Ubuntu 分区。
+
+### 独占盘备份与装机取证
+
+本机原盘备份位于 `./backups/os1/standalone-1229/`。在 UEFI 的下载模式离线采集 LUN 0，使用与 Q8B 固件配套的 `prog_firehose_ddr.elf` 和 `edl-ng`。按 `lun0.json` 中的绝对扇区顺序，`first.img`、`efi.img`、`ubuntu.img`、`userdata.img`、`last.img` 连续覆盖全盘。保留 `before.json` 及采集前的主备 GPT、Data 头和位图。核验器同时检查每段和整盘的摘要、GPT、ESP、ext4 与 Data 子区。校验 Ubuntu 文件系统内容时使用 `e2fsck -fn` 只读检查离线镜像。
+
+```sh
+make Q8B_BACKEND=host os1-rollback OS1_BACKUP=backups/os1/standalone-1229
+make Q8B_BACKEND=host os2-bench
+make Q8B_BACKEND=host os2-console Q8B_UART="$Q8B_UART" OS2_OUTPUT=build/os2/boot-1
+```
+
+正式内核在整块 QBH1 同步成功后经串口单向发送一次回执。上电前启动 [串口工具](./scripts/40-deploy/os2-console.py)，收到健康回执后自动退出。需要装机交互时，`os2-bench` 用已验证发布包生成独立的 `./build/os2/bench-esp.img`，复用正式 Data 种子、ADT、根卷策略、签名组件及救援文件。专用内核和 `q8b-commission=1` 同时生效时，串口按本轮代号接收 `small`、`frame`、`key tab`、`click 960 540` 和 `restart` 等命令。预览图在会话结束时清理。重启时等待 GPU 交接和实际 UEFI 倒计时，随后按 F2 进入设置，选择重启到 EDL/9008。只在完成 I/O 且已回到固件或下载环境后冷断电。
+
+在仅连接目标板的宿主执行下列只读采集。每次使用单独目录，`Q8B_EDL_LOADER` 指向匹配的 DDR 加载程序。下列偏移限定为 31,246,336 个 4096 字节块的本机独占布局。
+
+```sh
+umask 077
+capture=build/os2/readback-1
+mkdir "$capture"
+read_ufs() {
+  "$EDL_NG_BIN" --loader "$Q8B_EDL_LOADER" --memory UFS read-sector "$1" "$2" "$capture/$3" --lun 0
+}
+read_ufs 16 240 early.bin
+read_ufs 256 131072 esp.img
+read_ufs 28362415 81 store.bin
+read_ufs 31237888 8192 logwin.bin
+make os2-capture OS2_CAPTURE="$capture" OS2_EXPECT=fresh
+```
+
+第二次冷启后用新目录重做四段回读，运行 `make os2-capture OS2_CAPTURE=build/os2/readback-2 OS2_PREVIOUS=build/os2/readback-1 OS2_EXPECT=resume`。[回放工具](./scripts/50-verify/os2-capture.py) 核对 EFI 计数、预引导参数、QBH1 代号、Data 代次和已提交页。更换整份 ESP 会重建 EFI 计数，恢复后的首轮单独核验。实体键鼠、登录及实际文件改写分别取证。
 
 ## 目录与分层
 

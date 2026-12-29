@@ -14,6 +14,23 @@ os1-verify:
 os1-rehearsal: os1-verify
 	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" -B ./scripts/50-verify/os1-rehearsal.py --release "$(OS1_RELEASE)")
 
+.PHONY: os1-rollback os2-bench os2-console os2-capture
+os1-rollback:
+	@test -n "$(OS1_BACKUP)" || { echo "请指定 OS1_BACKUP=原盘备份目录" >&2; exit 1; }
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/os1-rollback.py --backup "$(OS1_BACKUP)"
+
+os2-bench: os2-bench-kernel
+	@"$(Q8B_PYTHON)" -B ./scripts/30-storage/os2-bench.py --release "$(OS1_RELEASE)"
+
+os2-console:
+	@test -n "$(Q8B_UART)" && test -n "$(OS2_OUTPUT)" || { echo "请指定 Q8B_UART 和 OS2_OUTPUT" >&2; exit 1; }
+	@"$(Q8B_PYTHON)" -u -B ./scripts/40-deploy/os2-console.py --port "$(Q8B_UART)" --output "$(OS2_OUTPUT)"
+
+os2-capture:
+	@test -n "$(OS2_CAPTURE)" || { echo "请指定 OS2_CAPTURE=回读目录" >&2; exit 1; }
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/os2-capture.py --capture "$(OS2_CAPTURE)" \
+		$(if $(OS2_PREVIOUS),--previous "$(OS2_PREVIOUS)",) $(if $(OS2_EXPECT),--expect "$(OS2_EXPECT)",)
+
 os2-qemu: os1-verify
 	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" -B ./scripts/50-verify/os2-qemu.py --release "$(OS1_RELEASE)")
 

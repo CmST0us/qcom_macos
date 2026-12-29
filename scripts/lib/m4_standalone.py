@@ -167,7 +167,7 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
         raise SystemExit("Unsupported resident graphics mode")
     graphics = graphics_args(gpu_mode, dpu_mode)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
-                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-boot", "q8b-login-trace", "lab"} | RADIO_SELECTORS
+                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-boot", "q8b-commission", "q8b-login-trace", "lab"} | RADIO_SELECTORS
     if dpu_mode:
         forbidden.add("offline-legacy-transfer")
     else:
@@ -209,7 +209,9 @@ def validate_dpu_kernel(kernel: bytes, dpu_mode):
             raise SystemExit(f"Missing M5_DPU={dpu_mode} kernel marker {marker.decode()}")
 
 
-def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0, video=False):
+def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0, video=False, bench=False):
+    if (b"q8b-commission\0" in kernel) != bench:
+        raise SystemExit("Commissioning kernel and resident release profiles must be kept separate")
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
     if video:
         if gpu_mode != 4:

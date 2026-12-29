@@ -560,6 +560,13 @@ static void clean_reboot(void *arg, wait_result_t result) {
   if (&q8b_gpu_shutdown) q8b_gpu_shutdown();
   reboot_kernel(0 /* RB_AUTOBOOT */, (char *)"autoreset");
 }
+
+int q8b_schedule_reboot(void) {
+  thread_t thread = NULL;
+  if (kernel_thread_start(clean_reboot, NULL, &thread) != KERN_SUCCESS) return 0;
+  thread_deallocate(thread);
+  return 1;
+}
 extern int boot_reset_watchdog(uint32_t, char *, unsigned) __attribute__((weak_import));
 extern volatile uint64_t native_adreno_import_diag[10] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_import_stage __attribute__((weak_import));
@@ -985,6 +992,7 @@ extern unsigned q8b_gpu_status(char *, unsigned) __attribute__((weak_import));
 extern void q8b_gpu_test_process(int, int, unsigned) __attribute__((weak_import));
 extern void q8b_input_tick(unsigned, int);
 extern unsigned q8b_uart_status(char *, unsigned);
+extern int q8b_console_receipt(const char *);
 extern void q8b_display_export(unsigned, const char *);
 // Run-time blocks: the kernel's __DATA has no room for these (prelink: native __DATA overlaps a retained segment).
 static uint64_t *prof_snap, *prof_rank;
@@ -1044,6 +1052,22 @@ static unsigned health_observations(unsigned window, unsigned page, unsigned sta
   if (window > 1 && page > 1 && q8b_display_ready(window)) observed |= Q8BHealthDisplay;
   if ((boot_health.required & Q8BHealthUsb) && q8b_usb_ready()) observed |= Q8BHealthUsb;
   return observed;
+}
+
+// Mirror only the block that was actually synced. The next sample in RAM
+// can be a round ahead. Serial delivery never determines boot acceptance.
+static void report_receipt(const struct q8b_health_block *record) {
+  static unsigned tries;
+  if (tries >= 3 || !boot_health.attempt || !record->ready_round ||
+      !q8b_health_matches(record, record->log.first_lba, boot_health.attempt, Q8BHealthAll)) return;
+  char row[192];
+  snprintf(row, sizeof row,
+           "QBH1 attempt=0x%016llx ready=%u rounds=%u observed=%u data=%u hdr=%u uptime=%u",
+           (unsigned long long)record->attempt, record->ready_round, record->log.rounds,
+           record->observed, record->data_state, native_data_persist_header, record->log.uptime_s);
+  const int sent = q8b_console_receipt(row);
+  if (sent > 0) tries = 3;
+  else if (sent == 0) ++tries;
 }
 
 // First login may start a second loginwindow before the old one exits.
@@ -3781,6 +3805,7 @@ static void writer(void *arg, wait_result_t result) {
     if (ok && !h.write_errors && !next_gpt)
       q8b_health_sample(&boot_health, h.rounds, observed, data_state, window, page);
     if (writer_lock) IOLockUnlock(writer_lock);
+    if (ok) report_receipt((const struct q8b_health_block *)boot_log_buffer);
     if (ok) hci_committed = hci_next;
     else if (slot_written) ++h.write_errors;
     LOG_AT("autoreset");
@@ -3796,10 +3821,9 @@ static void writer(void *arg, wait_result_t result) {
     // its last write (macOS run35/run37: the log stopped 90 s and 25 s after WindowServer started of 300 s). If the tablet is still up
     // 40 s later, the direct reset below follows.
     if (autoreset && now >= autoreset && !clean_tried && ok && reset_ok && clean) {
-      clean_tried = 1;
-      thread_t thread = NULL;
-      if (kernel_thread_start(clean_reboot, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-      strlcpy(boot_log_reset_result, "autoreset: orderly reboot started", sizeof boot_log_reset_result);
+      clean_tried = q8b_schedule_reboot();
+      if (clean_tried)
+        strlcpy(boot_log_reset_result, "autoreset: orderly reboot started", sizeof boot_log_reset_result);
     }
     if (autoreset && now >= autoreset + (clean ? 40 : 0) && !reset_tried && ok) {
       reset_tried = 1; reset_tried_at = now;

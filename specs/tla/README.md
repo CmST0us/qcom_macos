@@ -13,7 +13,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的
 | [M3bDataBoot.tla](./M3bDataBoot.tla) · [TLC 配置](./M3bDataBoot.cfg) | 双系统 QFB2、QFD2 和 QFD3 临时启动、10 GiB Data 首次初始化与续启、独立 ESP 重复启动、launchd 激活 | `WindowSafety`、`OneShot`、`DeltaSafety`、`DataSafety`、`WriteOrder`、`Checkpoints` 及下表三项活性 |
 | [M4Display.tla](./M4Display.tla) · [TLC 配置](./M4Display.cfg) | 两组图形客户端、渲染进程、命令和帧回读 | 单次配对、先读后发布、断开和映射回收 |
 | [M4RamTrial.tla](./M4RamTrial.tla) · [TLC 配置](./M4RamTrial.cfg) | 双系统 10 GiB RAM 试验、独立预配置卷、UFS 续启与两轮登录 | `Exclusive`、`RuntimeIsolation`、`SigninSafety`、`SigninContinuity`、`FreshManifest`、`SeedBinding`、`Isolation`、`WriteEvidence`、`Acceptance`、`Resolves` |
-| [M4Console.tla](./M4Console.tla) · [TLC 配置](./M4Console.cfg) | 单次启动中的串口键盘、指针和画面预览请求 | `ConsoleGate`、`SequenceOrder`、`Resolved` |
+| [M4Console.tla](./M4Console.tla) · [TLC 配置](./M4Console.cfg) | 试验串口交互、装机诊断、ACK 与有序重启 | `ConsoleGate`、`CommissionGate`、`ConsoleProgress`、`SequenceOrder`、`AckOrder`、`NetworkGate`、`NetworkProgress`、`FrameOrder`、`Resolved`、`LinkExpires` |
 | [M4BenchCycle.tla](./M4BenchCycle.tla) · [TLC 配置](./M4BenchCycle.cfg) | 台架并行预检、串口关机、UEFI 自启与供电决策、同轮回收 | `Publication`、`Supply`、`Acceptance`、`Choices`、`Round47`、`Resolves`、`Success` |
 | [M4Snapshot.tla](./M4Snapshot.tla) · [TLC 配置](./M4Snapshot.cfg) | 独立 RAM 卷保存、提交与冷启动恢复 | `WindowSafety`、`SaveOnly`、`Isolation`、`NoFallback`、`Acceptance`、`WriteOrder`、`Resolves` |
 | [M5Adreno.tla](./M5Adreno.tla) · [TLC 配置](./M5Adreno.cfg) | GPU 上电、认证、按任务切换页表、完成回读和关机排空 | `Authentication`、`Isolation`、`Lifetime`、`HardwareProof`、`DrainBeforeSleep`、`PowerSequence`、`Recover` |
@@ -137,11 +137,15 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 
 ## M4 串口辅助交互
 
-[打包入口](../../mk/30-storage.mk)的 `M4_UART=1` 经[打包脚本](../../scripts/lib/m3b_bundle.py)启用 `q8b-uart=1 q8b-hid=1`。`M4Console` 用两个不同的 8 字节后缀和一个无效启动标签模拟 `m3b-` 格式。只有两个开关均为 1、28 字节请求完整、魔数为 `Q8I1`、后缀匹配本轮标签、CRC32 正确且序号严格大于已消费值时，[控制台](../../board/package/Q8BConsole.cpp)才分发键盘、指针或预览请求。
+[控制台](../../board/package/Q8BConsole.cpp)先检查 `q8b-hid=1`。缺少 `q8b-boot` 的试验沿用[打包入口](../../mk/30-storage.mk)和[打包脚本](../../scripts/lib/m3b_bundle.py)的 `M4_UART=1` 路径，要求 `q8b-uart=1` 和有效的 `m3b-` 标签。串口网络覆盖 RAM 试验及通过 [q8b_persistent_login](../../board/package/Q8BSignIn.h) 校验的 UFS 登录试验。两种试验都拒绝装机重启命令。
 
-序号 0、1、2、3 覆盖初始零、跳号、重复和回退。忽略的请求保持上次序号。分发前即消费新序号，返回 `ERR` 后重放同一请求仍被忽略。`OK` 和 `ERR` 表示板端分发结果，串口 MMIO、字节流重新同步、CRC 算法、应答送达和[主机预览解码](../../scripts/40-deploy/m4-console.py)需另行验证。
+标准常驻允许单向发送已同步的 QBH1 回执，默认关闭命令 RX。`CommissionGate` 检查装机诊断收发须同时满足[编译开关](../../board/scripts/build-q8b-display.py) `Q8B_BOOT_BENCH=1`、`q8b-commission=1`、非零 `q8b-boot`、`data-persist=2 data-init-empty=1 data-fua=1` 和 `q8b-usb=1 log-display=1`。模型交叉枚举开关、启动代号、HID、RAM 和持久化模式，逐项注入其余配置错误，覆盖 `autoreset`、`data-reset`、`q8b-login-trace`、`q8b-radio`、`q8b-uart`、`build-tag` 冲突。即使带齐试验串口参数，零代号也会拒绝。装机期间无线和串口网络请求均返回 `ERR`。
 
-串口网络同样使用 `Q8I1` 请求。模型在握手与数据帧之间区分就绪、半包、完成、超时和校验失败。`NetworkGate` 检查内存试验范围，`NetworkProgress` 检查有效握手与帧分支可达，`FrameOrder` 检查完整接收后才确认帧。`LinkExpires` 验证失联后的断开路径。实际 FIFO 容量、IPv4 交换和输入调度由[串口测试](../../scripts/50-verify/test_m4_uart_net.py)及[真机试验](../../docs/m4.md#串口网络与初装复现)核对。
+每个 28 字节请求都检查 `Q8I1`、标签、CRC32 和递增序号。装机标签取启动代号低 32 位的八位十六进制文本，模型假定 A、B 两轮后缀不同。序号 0 至 3 覆盖初始零、跳号、重复和回退。分发前即消费新序号，返回 `ERR` 或 ACK 写失败后重放也会被忽略。
+
+`AckOrder` 检查装机键盘、指针、预览和重启的应答顺序。[主机](../../scripts/40-deploy/os2-console.py)只确认同标签、同序号的 ACK。板端仅在收到精确的 `06 01 00 00 00 00 00 00` 且完整写出 `ACK … OK` 后尝试[调度有序重启](../../board/package/BootLog.c)。主机漏收不影响调度。调度失败后板端允许新序号，成功后本轮停止分发。`ConsoleProgress` 检查成功、拒绝、漏收及调度失败分支可达。串口 MMIO、字节流同步、CRC 算法、[预览解码](../../scripts/50-verify/test_m4_os2_console.py)和实际重启结果另行验证。
+
+串口网络同样使用 `Q8I1` 请求。模型在握手与数据帧之间区分就绪、半包、完成、超时和校验失败。`NetworkGate` 检查试验范围，`NetworkProgress` 检查有效握手与帧分支可达，`FrameOrder` 检查完整接收后才确认帧。`LinkExpires` 验证失联后的断开路径。实际 FIFO 容量、IPv4 交换和输入调度由[串口测试](../../scripts/50-verify/test_m4_uart_net.py)及[真机试验](../../docs/m4.md#串口网络与初装复现)核对。
 
 ## M4 台架单轮验证
 
@@ -169,7 +173,7 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 | USB boot · `RestartReturns` | 成功运行和正常引导均可无限驻留。交接后若发生后续重启，固件最终回到原布局的默认入口。 |
 | M3b · `BootResolves`、`FreshAndResume`、`AutoReboots` | 对进行中的验收步骤施加弱公平。假设 I/O 最终返回，验收结束或失败后冷重启或固件回退能够完成，安排的下一轮确实发起。各轮到达默认入口，正常首启和续启都取得完整证据，故障续启保留 Data。独立自动启动假设后续请求继续、常驻文件可用、单次故障消失且正常入口可选。已有有效表头最终恢复。最后一次返回 Ubuntu 后可无限驻留。 |
 | M4 Data · `Resolves` | 假设有限的准备、写入、重启与核对步骤最终推进，所有路径到达通过或拒绝的终态。 |
-| M4 串口 · `Resolved` | 仅对已有待处理请求的步骤施加弱公平。每个候选帧最终被忽略或得到分发结果。允许串口一直空闲。 |
+| M4 串口 · `Resolved`、`LinkExpires` | 对待处理请求和失联链路施加弱公平。每个请求最终被忽略或得到分发结果，装机请求还会完成 ACK 处理及适用的重启调度尝试。失联链路最终断开。允许串口一直空闲。 |
 | M4 台架 · `Round47`、`Resolves`、`Success` | `Next` 弱公平，等待最终得到结果或超时。稳定期自启直接回收。每轮最终结束，正常运行通过，仅预检停在 `Checked`，恢复或验收异常到达 `Failed`。 |
 | M5 异步翻页 · `Resolves` | `Next` 弱公平，每笔请求只注入有限次异常采样。三条正常路径都要依次完成三个队首并归还 GOP。竞态允许看门狗、取消或关机先到，最终完成恢复或在恢复证据不足时保留租约。 |
 | BootPipelineLifecycle · `AlwaysRecoverable`、`FailsafeReachesFastboot`、`HealthyBootRearms` | 假设 `Recover`、`SelectAutoBoot`、`BeginAutoBoot`、`EnterFastboot`、`LaunchMac`、`EdlOrMenuRecover` 弱公平。连续失败达到阈值后的回退依赖 `EnterFastboot` 推进。 |

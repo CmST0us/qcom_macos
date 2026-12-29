@@ -1107,6 +1107,12 @@ class StandaloneM4(unittest.TestCase):
                 self.assertNotIn("video_test", manifest)
                 self.assertEqual(info["boot_args"].split().count("q8v=1"), 1)
                 self.assertNotIn(b"q8b-video", payload["kernel.macho.gpuaddon"])
+                with self.assertRaisesRegex(SystemExit, "Commissioning"):
+                    debug = payload["kernel.macho"] + b"q8b-commission\0"
+                    m5_stage_metadata({**payload, "kernel.macho": debug}, manifest, video=True, **options)
+                with self.assertRaises(SystemExit):
+                    args = payload["BOOT_ARGS.TXT"].rstrip() + b" q8b-commission=1\n"
+                    m5_stage_metadata({**payload, "BOOT_ARGS.TXT": args}, manifest, video=True, **options)
                 with self.assertRaises(SystemExit):
                     m5_stage_metadata(payload, manifest, **options)
                 for marker in (VIDEO_MARKERS, b"q8v\0", b"[q8b-vpu] resident"):

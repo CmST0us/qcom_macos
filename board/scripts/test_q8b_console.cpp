@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <zlib.h>
 
@@ -22,7 +23,14 @@ static void *IOMallocZero(size_t n) { return calloc(1, n); }
 static void *IOMallocData(size_t n) { return malloc(n); }
 static void IOFree(void *p, size_t) { free(p); }
 static void IOFreeData(void *p, size_t) { free(p); }
-static bool PE_parse_boot_argn(const char *, void *, int) { return false; }
+static std::map<std::string, uint64_t> args;
+static bool PE_parse_boot_argn(const char *key, void *value, int size) {
+    auto found = args.find(key);
+    if (found == args.end()) return false;
+    assert(size == 4 || size == 8);
+    memcpy(value, &found->second, size);
+    return true;
+}
 static int kernel_thread_start(void (*)(void *, int), void *, thread_t *) { return -1; }
 static void thread_deallocate(thread_t) {}
 static thread_t current_thread() { return nullptr; }
@@ -84,6 +92,7 @@ extern "C" unsigned q8b_display_preview(uint16_t *out, unsigned scale) {
 }
 
 extern "C" bool q8b_uart_init() { return scenario != "offline"; }
+extern "C" bool q8b_uart_init_tx() { return scenario == "resident"; }
 extern "C" unsigned q8b_uart_read(uint8_t *out, unsigned cap) {
     assert(!uartIdle);
     if (scenario != "frame" || sequence) return 0;
@@ -154,9 +163,78 @@ static void IOSleep(unsigned ms) {
     stopGpu();
 }
 
+static void residentBoot() {
+    args = {{"q8b-boot", 0x123456781234abcdull}, {"q8b-hid", 1}, {"data-persist", 2},
+            {"data-init-empty", 1}, {"data-fua", 1}, {"q8b-usb", 1}, {"log-display", 1}};
+    assert(!configureConsole() && !tag[0] && !networkAllowed);
+    if (scenario == "resident") {
+        assert(q8b_console_receipt("QBH1 test"));
+        assert(wire == "\r\nQ8B QBH1 test\r\n");
+    }
+    args["q8b-commission"] = 1;
+#ifdef Q8B_BOOT_BENCH
+    for (auto &entry : args) {
+        const auto prior = entry.second;
+        entry.second = 0;
+        assert(!configureConsole() && !tag[0]);
+        entry.second = prior;
+    }
+    for (const char *key : {"q8b-ram", "autoreset", "q8b-uart", "data-reset",
+                            "q8b-login-trace", "q8b-radio", "build-tag"}) {
+        args[key] = 1;
+        assert(!configureConsole() && !tag[0]);
+        args.erase(key);
+    }
+    assert(configureConsole() && commissioning && !networkAllowed && !strcmp(tag, "m3b-1234abcd"));
+    assert(q8b_console_receipt("QBH1 test") == -1);
+    releaseUart();
+    assert(q8b_console_receipt("QBH1 test") && wire == row("QBH1 test"));
+    assert(takeUart());
+    wire.clear();
+    auto send = [](unsigned seq, unsigned opcode, bool stale = false, bool bad = false) {
+        Command request = {{'Q','8','I','1'}, {}, seq, {uint8_t(opcode), 1}, 0};
+        memcpy(request.tag, stale ? "11223344" : tag + 4, 8);
+        request.data[7] = bad;
+        auto raw = reinterpret_cast<const Bytef *>(&request);
+        request.checksum = crc32(0, raw, sizeof request - 4);
+        receive(raw, sizeof request);
+    };
+    send(1, 6, true);
+    assert(wire.empty() && !sequence);
+    send(1, 4);
+    send(2, 5);
+    send(3, 6, false, true);
+    assert(wire == row("ACK 1 ERR") + row("ACK 2 ERR") + row("ACK 3 ERR"));
+    wire.clear();
+    stalls = 5;
+    send(4, 6);
+    send(4, 6);
+    assert(!requested && wire.empty());
+    send(5, 6);
+    send(6, 6);
+    assert(requested && restartScheduled && sequence == 5);
+#else
+    assert(!configureConsole() && !tag[0]);
+    const uint8_t restart[8] = {6, 1};
+    assert(!dispatch(restart));
+#endif
+}
+
+#ifdef Q8B_BOOT_BENCH
+extern "C" int q8b_schedule_reboot() {
+    assert(!requested && wire == "\r\n" + row("ACK 5 OK"));
+    requested = true;
+    return 1;
+}
+#endif
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     scenario = argv[1];
+    if (scenario == "resident" || scenario == "bench") {
+        residentBoot();
+        return 0;
+    }
     strcpy(tag, "m3b-1234abcd");
     if (scenario == "partial" || scenario == "stalled") {
         releaseUart();

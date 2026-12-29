@@ -53,9 +53,13 @@ class BoardShutdown(unittest.TestCase):
             exe = Path(work).resolve() / "console"
             subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra",
                             "-Werror", source, "-lz", "-o", exe], check=True, timeout=30)
-            for case in ("success", "lan", "failed", "absent", "late", "frame", "offline", "partial", "stalled", "retired"):
+            for case in ("success", "lan", "failed", "absent", "late", "frame", "offline", "partial", "stalled",
+                         "retired", "resident"):
                 with self.subTest(case=case):
                     subprocess.run([exe, case], cwd=work, check=True, timeout=5)
+            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra",
+                            "-Werror", "-DQ8B_BOOT_BENCH=1", source, "-lz", "-o", exe], check=True, timeout=30)
+            subprocess.run([exe, "bench"], cwd=work, check=True, timeout=5)
 
 
 class M4Console(unittest.TestCase):

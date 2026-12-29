@@ -145,7 +145,16 @@ int main() {
     reg(RxPack1) = 0;
     assert(!q8b_uart_init() && !writes);
     resetModel();
+    reg(Status) &= ~SActive;
+    reg(SIrq) |= Done;
+    reg(RxPack1) = reg(RxParam) = 0;
+    available = 1;
+    assert(q8b_uart_init_tx() && !q8b_uart_init() && !writes);
+    assert(!q8b_uart_read(data, 1) && !consumed && !starts && (reg(SIrq) & Done));
+    assert(q8b_uart_write(data, 4) == 4 && !consumed && !starts);
+    resetModel();
     assert(q8b_uart_init() && q8b_uart_init() && maps == 1 && !writes);
+    assert(!q8b_uart_init_tx());
     const unsigned before = accesses;
     const unsigned rowSize = q8b_uart_status(row, sizeof row);
     assert(rowSize == std::strlen(row));

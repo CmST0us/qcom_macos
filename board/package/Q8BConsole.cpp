@@ -33,6 +33,9 @@ extern "C" unsigned q8b_gpu_status(char *, unsigned);
 extern "C" unsigned q8b_display_preview(uint16_t *, unsigned);
 extern "C" unsigned q8b_display_generation();
 extern "C" int q8b_input_report(bool, const uint8_t *);
+#ifdef Q8B_BOOT_BENCH
+extern "C" int q8b_schedule_reboot();
+#endif
 
 namespace {
 struct Command {
@@ -44,6 +47,25 @@ struct Command {
 static_assert(sizeof(Command) == 28, "Q8B console request size");
 char tag[16];
 uint32_t sequence;
+#ifdef Q8B_BOOT_BENCH
+bool commissioning, restartScheduled;
+
+bool benchBoot(uint64_t attempt) {
+    auto matches = [](const char *key, unsigned expected) {
+        unsigned value = 0;
+        return PE_parse_boot_argn(key, &value, sizeof value) && value == expected;
+    };
+    unsigned unused = 0;
+    if (!attempt || !matches("q8b-commission", 1) || !matches("data-persist", 2) ||
+        !matches("data-init-empty", 1) || !matches("data-fua", 1) ||
+        !matches("q8b-usb", 1) || !matches("log-display", 1)) return false;
+    const char *excluded[] = {"q8b-ram", "autoreset", "q8b-uart", "data-reset",
+                              "q8b-login-trace", "q8b-radio", "build-tag"};
+    for (const char *key : excluded)
+        if (PE_parse_boot_argn(key, &unused, sizeof unused)) return false;
+    return true;
+}
+#endif
 struct Checkpoint {
     unsigned current, sent;
 
@@ -341,6 +363,12 @@ bool preview(unsigned scale) {
 }
 
 bool dispatch(const uint8_t *data) {
+#ifdef Q8B_BOOT_BENCH
+    if (commissioning && data[0] > 3) {
+        static const uint8_t restart[8] = {6, 1};
+        return !memcmp(data, restart, sizeof restart);
+    }
+#endif
 #ifdef Q8B_BUILD_RADIO
     if (data[0] == 5 && !networkAllowed) {
         uint16_t size;
@@ -379,6 +407,9 @@ bool dispatch(const uint8_t *data) {
 }
 
 void receive(const uint8_t *data, unsigned length) {
+#ifdef Q8B_BOOT_BENCH
+    if (restartScheduled) return;
+#endif
     static Command request;
     static unsigned used;
     auto *raw = reinterpret_cast<uint8_t *>(&request);
@@ -396,7 +427,15 @@ void receive(const uint8_t *data, unsigned length) {
         bool ok = dispatch(request.data);
         char ack[48];
         snprintf(ack, sizeof ack, "ACK %u %s", sequence, ok ? "OK" : "ERR");
-        line(ack);
+        if (!line(ack)) continue;
+#ifdef Q8B_BOOT_BENCH
+        // The shutdown thread needs this worker to release the UART first.
+        if (commissioning && ok && request.data[0] == 6) {
+            restartScheduled = q8b_schedule_reboot();
+            if (!restartScheduled) line("RESTART ERR");
+            return;
+        }
+#endif
     }
 }
 
@@ -432,6 +471,10 @@ void console(void *, wait_result_t) {
                 if (networkAllowed)
                     snprintf(net, sizeof net, " net=%u ntx=%u nrx=%u nerr=%u",
                              networkUntil != 0, txPackets, rxPackets, netErrors);
+#ifdef Q8B_BOOT_BENCH
+                if (commissioning)
+                    snprintf(net, sizeof net, " restart=%u", restartScheduled ? 1u : 0u);
+#endif
                 snprintf(message, sizeof message, "LIVE %u %s%s frame=%u %s%s",
                          sequence, ui, usb, q8b_display_generation(), memory, net);
                 failures = line(message) ? 0 : failures + 1;
@@ -506,19 +549,52 @@ extern "C" void q8b_gpu_request_uart() {
 extern "C" void q8b_gpu_point(unsigned point) { gpu.update(point); }
 #endif
 
-extern "C" void q8b_console_init() {
+// Called by the log writer only after a full, synced QBH1 receipt. The
+// ordinary installed image never launches a command worker or starts RX.
+extern "C" int q8b_console_receipt(const char *message) {
+#ifdef Q8B_BOOT_BENCH
+    if (commissioning) {
+        if (!takeUart()) return -1;  // An outstanding preview owns this turn.
+        bool sent = line(message, true);
+        releaseUart();
+        return sent;
+    }
+#endif
+    if (tag[0] || !q8b_uart_init_tx()) return 0;
+    char text[256];
+    int n = snprintf(text, sizeof text, "\r\nQ8B %s\r\n", message);
+    return n > 0 && (unsigned)n < sizeof text && sendBytes((const uint8_t *)text, n, true);
+}
+
+static bool configureConsole() {
     unsigned enabled = 0, hid = 0;
+    if (!PE_parse_boot_argn("q8b-hid", &hid, sizeof hid) || hid != 1) return false;
+    uint64_t attempt = 0;
+    if (PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt)) {
+#ifdef Q8B_BOOT_BENCH
+        if (!benchBoot(attempt)) return false;
+        snprintf(tag, sizeof tag, "m3b-%08x", (unsigned)attempt);
+        commissioning = true;
+        return true;
+#else
+        return false;
+#endif
+    }
     if (!PE_parse_boot_argn("q8b-uart", &enabled, sizeof enabled) || enabled != 1 ||
-        !PE_parse_boot_argn("q8b-hid", &hid, sizeof hid) || hid != 1) return;
-    static bool scheduled = false;
-    if (__atomic_exchange_n(&scheduled, true, __ATOMIC_RELAXED)) return;
-    if (!PE_parse_boot_argn("build-tag", tag, sizeof tag) || strlen(tag) != 12 || strncmp(tag, "m3b-", 4)) return;
+        !PE_parse_boot_argn("build-tag", tag, sizeof tag) || strlen(tag) != 12 || strncmp(tag, "m3b-", 4))
+        return false;
     unsigned ram = 0, persistent = 1;
     networkAllowed = q8b_persistent_login() ||
                      (PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) && ram == 1 &&
                       PE_parse_boot_argn("data-persist", &persistent, sizeof persistent) && persistent == 0);
     unsigned radio = 0;
     if (PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio) networkAllowed = false;
+    return true;
+}
+
+extern "C" void q8b_console_init() {
+    static bool scheduled = false;
+    if (__atomic_exchange_n(&scheduled, true, __ATOMIC_RELAXED) || !configureConsole()) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(console, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

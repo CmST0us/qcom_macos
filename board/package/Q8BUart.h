@@ -11,6 +11,8 @@ extern "C" {
 // One late worker owns init, read and write. Poll again later on zero progress.
 // Raw octets, including CR, LF and NUL. Supply CRLF explicitly for text lines.
 bool q8b_uart_init(void);
+// Resident boot receipt only. Leave the RX sequencer and its FIFO alone.
+bool q8b_uart_init_tx(void);
 // Drain up to 64 bytes. RX polling and START_READ share a 500 us budget.
 unsigned q8b_uart_read(uint8_t *bytes, unsigned capacity);
 // At most 32 bytes, 4 ms total polling, 1 ms without progress. Advance by the result.

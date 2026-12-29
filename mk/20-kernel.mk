@@ -14,10 +14,12 @@ m3b-runtime:
 test-m3b-store:
 	@$(call RUN_IN_ENV,bash ./scripts/20-kernel/prepare-m3b-ramblock.sh)
 
-m3b-kernel m5-kernel m6-kernel m7-kernel: m3b-runtime test-m3b-store
-	@Q8B_BUILD_ADRENO="$(if $(filter m5-kernel m6-kernel m7-kernel,$@),1,0)" \
-		Q8B_BUILD_RADIO="$(if $(filter m6-kernel m7-kernel,$@),1,0)" \
-		Q8B_BUILD_VIDEO="$(if $(filter m7-kernel,$@),1,0)" \
+.PHONY: os2-bench-kernel
+m3b-kernel m5-kernel m6-kernel m7-kernel os2-bench-kernel: m3b-runtime test-m3b-store
+	@Q8B_BUILD_ADRENO="$(if $(filter-out m3b-kernel,$@),1,0)" \
+		Q8B_BUILD_RADIO="$(if $(filter m6-kernel m7-kernel os2-bench-kernel,$@),1,0)" \
+		Q8B_BUILD_VIDEO="$(if $(filter m7-kernel os2-bench-kernel,$@),1,0)" \
+		Q8B_BOOT_BENCH="$(if $(filter os2-bench-kernel,$@),1,0)" \
 		Q8B_DL_DIR="$(abspath $(Q8B_DL_DIR))" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" \
 		bash ./scripts/20-kernel/build-m3b.sh
 

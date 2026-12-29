@@ -8,6 +8,7 @@ seed="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-m3b/data.dbr}"
 out="$BUILD_DIR/m3b/unixnu"
 if [ "${Q8B_BUILD_ADRENO:-0}" = 1 ]; then
     out="$BUILD_DIR/m5/unixnu"
+    if [ "${Q8B_BOOT_BENCH:-0}" = 1 ]; then out="$BUILD_DIR/os2/unixnu"; fi
     export Q8B_ADRENO_FIRMWARE="${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-m5"
     export Q8B_VIDEO_FIRMWARE="${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-m7"
 fi

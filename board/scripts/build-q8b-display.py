@@ -20,6 +20,9 @@ adreno = os.getenv("Q8B_BUILD_ADRENO") == "1"
 graphics_flags = ["-DQ8B_BUILD_ADRENO=1"] if adreno else []
 radio = adreno and os.getenv("Q8B_BUILD_RADIO") == "1"
 video = adreno and os.getenv("Q8B_BUILD_VIDEO") == "1"
+if os.getenv("Q8B_BOOT_BENCH") == "1":
+    require(adreno and video, "Commissioning requires the standalone Adreno + VPU build")
+    graphics_flags.append("-DQ8B_BOOT_BENCH=1")
 if video:
     graphics_flags.append("-DQ8B_BUILD_VIDEO=1")
 if radio:

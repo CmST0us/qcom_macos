@@ -152,6 +152,27 @@ def check_boot_pipeline_conformance() -> list[str]:
     return errors
 
 
+def check_console_conformance() -> list[str]:
+    errors = []
+    ordered = source_order_checker("M4Console", REPO_ROOT, errors)
+    console = "board/package/Q8BConsole.cpp"
+    ordered(console, "bool benchBoot(", "!attempt", 'matches("q8b-commission", 1)', 'matches("data-persist", 2)',
+            'matches("data-init-empty", 1)', 'matches("data-fua", 1)', "return true")
+    ordered(console, "configureConsole()", 'PE_parse_boot_argn("q8b-boot"', "#ifdef Q8B_BOOT_BENCH",
+            "if (!benchBoot(attempt)) return false", "commissioning = true", "#else", "return false",
+            'PE_parse_boot_argn("q8b-uart"', "q8b_persistent_login()", "!configureConsole()",
+            "kernel_thread_start(console,")
+    ordered(console, "bool dispatch(", "if (commissioning && data[0] > 3)", "memcmp(data, restart, sizeof restart)",
+            "q8b_radio_join(", "return networkCommand(")
+    ordered(console, "void receive(", "if (restartScheduled) return", "memcmp(request.tag,", "request.checksum",
+            "request.sequence <= sequence", "sequence = request.sequence", "dispatch(request.data)",
+            "if (!line(ack)) continue", "commissioning && ok && request.data[0] == 6", "q8b_schedule_reboot()")
+    ordered("board/package/BootLog.c", "int q8b_schedule_reboot(", "kernel_thread_start(clean_reboot,")
+    if not errors:
+        print("[tla-check] PASS M4Console source order (resident gate, dispatch, ACK and orderly reboot)")
+    return errors
+
+
 def check_radio_conformance() -> list[str]:
     errors = []
     ordered = source_order_checker("M6Radio", REPO_ROOT / "board", errors)
@@ -367,6 +388,8 @@ def main() -> int:
     errs = run_tlc_specs(specs)
     if "BootPipelineLifecycle" in specs:
         errs.extend(check_boot_pipeline_conformance())
+    if "M4Console" in specs:
+        errs.extend(check_console_conformance())
     if "M6Radio" in specs:
         errs.extend(check_radio_conformance())
     if "M6Lan" in specs:
