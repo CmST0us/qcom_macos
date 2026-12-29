@@ -104,15 +104,28 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      uint32_t pendingFrames = 0;
      // The frames given and not yet handed over, by ID: at dfin's deadline each gets a Demt with an error, or VideoToolbox would
      // wait for it forever.
-@@ -502,6 +496,7 @@
+@@ -491,3 +485,3 @@
+     // An encoder's frames (efrm), in the order given: the frame ID, its pixel buffer's UUID, its times, its IOSurface; fed once
+-    // copied into an OUTPUT buffer, forgotten once handed over (Eemt).
++    // queued on OUTPUT, forgotten once handed over (Eemt).
+     struct Frame {
+@@ -502,6 +496,15 @@
  #endif
      } frames[64];
      unsigned frameHead = 0, frameTail = 0;
 +    bool encoderFailed = false;   // guarded by lock, reset by teardown before a new esta
++    // One cached USERPTR per RAW slot. The worker owns the descriptors. The surface LRU
++    // also checks surfaceId so the connection keeps even an idle mapping alive.
++    struct {
++        Mapped surface;
++        int64_t frame = 0;
++    } encInputs[OutputBuffers];
++    unsigned encNextSlot = 0;
++    bool encLayoutLogged = false, encDirectLogged = false, encClosed = false;
      // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
      uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
      uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
-@@ -510,7 +505,7 @@
+@@ -510,7 +513,7 @@
      uint32_t encStride = 0, encScanline = 0;
      uint32_t encBitrate = 0, encGopSize = 0, encFrameRate = 0;
      uint32_t encFinishType = cc("ecfr");
@@ -121,7 +134,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  #endif
  
      // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
-@@ -540,7 +535,10 @@
+@@ -540,7 +543,10 @@
  IOLock *gTableLock;
  Session *gTable[32];
  
@@ -132,7 +145,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      IOLockLock(gTableLock);
      for (Session *&slot : gTable) if (!slot) { slot = s; break; }
      IOLockUnlock(gTableLock);
-@@ -551,19 +549,21 @@
+@@ -551,19 +557,21 @@
      IOLockUnlock(gTableLock);
  }
  
@@ -156,7 +169,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      } else if (kind == MediaEvtEvent && size >= 12) {
          memcpy(&e.type, event + 8, 4);
      }
-@@ -578,28 +578,46 @@
+@@ -578,28 +586,46 @@
      IOLockUnlock(gTableLock);
  }
  
@@ -225,7 +238,22 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  }
  
  int ioctl(Session *s, uint32_t code, void *payload, uint32_t out, uint32_t in) {
-@@ -684,10 +702,9 @@
+@@ -654,12 +680,13 @@
+ // free. A wired allocation (inTaskWithOptions without kIOMemoryPageable) does not: at the lock screen, with 20-50 MB free, every
+ // 4K buffer (13 MB capture, 6.6 MB bitstream) came back null, and VideoToolbox fell back to software decoding.
+ bool scatter(Mapped &m, IOMemoryDescriptor *memory);
+-bool mapBuffer(Session *s, uint32_t type, uint32_t index, Mapped &m) {
++bool mapBuffer(Session *s, uint32_t type, uint32_t index, Mapped &m, bool queryOnly = false) {
+     V4l2Buffer b = {};
+     b.index = index; b.type = type; b.memory = MemoryUserPtr; b.length = 1;
+     int r = ioctl(s, IocQuerybuf, &b, sizeof b, sizeof b);
+     if (r || !b.plane.length) { failed(10, r ? r : -1); return false; }
+     m.length = b.plane.length;
++    if (queryOnly) return true;
+     m.buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPageable),
+                                                            m.length, 16384);
+     if (!m.buffer || m.buffer->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(m.buffer); failed(11, int32_t(m.length)); return false; }
+@@ -684,10 +711,9 @@
  }
  
  // The parameter sets of an avcC or hvcC, as Annex B, and the NAL length size.
@@ -237,7 +265,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      const uint8_t start[4] = {0, 0, 0, 1};
      s->parameterSetsSize = 0;
      auto add = [&](const uint8_t *nal, uint32_t n) {
-@@ -708,7 +725,7 @@
+@@ -708,7 +734,7 @@
          s->parameterSetsSize += 4 + n;
          return true;
      };
@@ -246,7 +274,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          const uint8_t *p = ext.body, *end = ext.body + ext.size;
          if (ext.size < 7) return false;
          s->nalLength = (p[4] & 3) + 1;
-@@ -725,7 +742,7 @@
+@@ -725,7 +751,7 @@
          }
          return true;
      }
@@ -255,7 +283,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          const uint8_t *p = ext.body, *end = ext.body + ext.size;
          if (ext.size < 23) return false;
          s->nalLength = (p[21] & 3) + 1;
-@@ -746,30 +763,11 @@
+@@ -746,30 +772,11 @@
          }
          return true;
      }
@@ -287,7 +315,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          return true;
      }
      return false;
-@@ -798,7 +796,12 @@
+@@ -798,7 +805,12 @@
      s->replyHasUuid = false;
      s->replyHasSurface = false;
      IOLockUnlock(s->lock);
@@ -301,7 +329,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      IOLockLock(s->lock);
      AbsoluteTime deadline;
      clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-@@ -842,8 +845,8 @@
+@@ -842,8 +854,8 @@
      if (!count) return;
      uint8_t message[64 + 16 * MaxCaptureBuffers];
      Writer w(message, sizeof message);
@@ -312,7 +340,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      sendToGuest(s->client, w, message);
  }
  
-@@ -868,10 +871,10 @@
+@@ -868,10 +880,10 @@
      if (!surfaceFits(s, view, m.length)) {
          static uint32_t told;
          if (told++ < 4)
@@ -327,7 +355,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          forgetSurfaces(s, &uuid, 1);
          return false;
      }
-@@ -1314,12 +1317,13 @@
+@@ -1314,12 +1326,13 @@
      return n;
  }
  
@@ -344,7 +372,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  }
  
  // Select temporal layers from the requested delivery limit and measured period.
-@@ -1360,7 +1364,7 @@
+@@ -1360,7 +1373,7 @@
          IOFree(input.bytes, input.capacity);
          if (first)
              IOLog("vt %u keeps layers 0-%u of %u (%lld us)\n", s->v4l2, keptLayer(s),
@@ -353,7 +381,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          uint8_t message[160];
          const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
          Writer e(message, sizeof message);
-@@ -1491,7 +1495,8 @@
+@@ -1491,7 +1504,8 @@
      const unsigned outstanding = s->outstandingCount, pending = s->pendingFrames, waiting = s->inputHead - s->inputTail;
      const uint64_t sinceIn = s->lastInputAt ? (now - s->lastInputAt) / ms : 0, sinceOut = s->lastOutAt ? (now - s->lastOutAt) / ms : 0;
      IOLockUnlock(s->lock);
@@ -363,7 +391,52 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  }
  
  // Whether an evicted session lets its device session go now (the lock held): not while a drain started for it brings its last
-@@ -1634,8 +1639,8 @@
+@@ -1537,9 +1551,16 @@
+             }
+             AbsoluteTime deadline;
+             clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);
+-            if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
++            // A decoder retaining the whole async window cannot receive a
++            // fifth frame or dfin. Drain only after a full no-progress timeout.
++            bool blocked = false;
++            if (s->decodeOrder && s->pendingFrames > AsyncInFlight) {
++                for (unsigned i = 0; i < s->syncReplyCount; ++i)
++                    if (s->syncReplies[i].async) { blocked = true; break; }
++            }
++            if ((!s->decodeOrder || blocked) && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
+                 uint64_t idleFor;
+-                nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
++                nanoseconds_to_absolutetime(uint64_t(blocked ? FinishMs : IdleDrainMs) * 1000000, &idleFor);
+                 if (mach_absolute_time() - s->lastInputAt >= idleFor) {
+                     s->idleDrained = s->draining = true;
+                     const unsigned pending = s->pendingFrames, outstanding = s->outstandingCount;
+@@ -1554,7 +1575,14 @@
+             }
+             if (s->finishWanted && s->finishDeadline < deadline) deadline = s->finishDeadline;
+             if (s->evictDrainUntil && s->evictDrainUntil < deadline) deadline = s->evictDrainUntil;
+-            IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
++            const int wake = IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
++            if (wake == THREAD_TIMED_OUT && s->syncReplyCount && !s->stopping) {
++                // A lost Demt acknowledgement may be the last event. Let
++                // asyncOut expire it even when the sender is backpressured.
++                IOLockUnlock(s->lock);
++                releaseAsync(s);
++                IOLockLock(s->lock);
++            }
+         }
+         if (idle || (s->evict && !s->stopping && evictNow(s))) {
+             // Let go: what still waits and what is inside the codec handed over (dropped), the device session closed. The next
+@@ -1603,6 +1631,9 @@
+                 IOLockLock(s->lock);
+                 if (s->pendingFrames) --s->pendingFrames;
+                 IOLockUnlock(s->lock);
++                // A fast Demt acknowledgement can arrive inside emitFrame,
++                // while this picture still consumes a submission credit.
++                releaseAsync(s);
+             } else if ((e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
+                 // The device could not decode it (after a drain: the references it let go): dropped, now.
+                 forgetFrame(s, e.sec);
+@@ -1634,8 +1665,8 @@
          }
      }
      s->workerRunning = false;
@@ -373,7 +446,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      thread_terminate(current_thread());
  }
  
-@@ -1647,7 +1652,7 @@
+@@ -1647,7 +1678,7 @@
  // and answers with it) and Eemt (,frm ,err ,efl ,uui and ,sbf the sample buffer: atoms sbuf{opts stia sdat nsmp ssiz fdsc{mdia
  // vdim codc extn{dict}} sary{aray{dict}}}, little endian inside, keys as strings or indices; a message to the guest is at most
  // 16 KiB, so a larger one goes in pieces flagged 0x10, the last with the request), ecfr (answered once every frame given is
@@ -382,7 +455,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  // the parameter sets alone in a buffer of their own or before a key frame), V4L2_ENC_CMD_STOP to drain.
  void teardown(Session *s);
  
-@@ -1675,13 +1680,13 @@
+@@ -1675,13 +1706,13 @@
      offsetSize = trailer[6]; refSize = trailer[7];
      objects = be64(trailer + 8); top = be64(trailer + 16); table = be64(trailer + 24);
      return offsetSize >= 1 && offsetSize <= 8 && refSize >= 1 && refSize <= 8 && objects > 0 && top < objects &&
@@ -398,7 +471,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  }
  
  bool plistLength(const uint8_t *p, uint32_t n, uint64_t &at, uint8_t marker, uint64_t &length) {
-@@ -1744,7 +1749,7 @@
+@@ -1744,7 +1775,7 @@
              !plistObjOffset(p, n, offsetSize, objects, table, vRef, vOff)) continue;
          if ((p[kOff] & 0xf0) != 0x50) continue;
          uint64_t kAt = kOff + 1, kLen = 0;
@@ -407,7 +480,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          if (kLen != keyLen || memcmp(p + kAt, key, keyLen)) continue;
          int64_t iv = 0;
          if (!plistNodeInt(p, n, vOff, iv)) return false;
-@@ -1754,65 +1759,87 @@
+@@ -1754,65 +1785,87 @@
      return false;
  }
  
@@ -471,7 +544,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 +        !param(m, n, cc(",val"), val)) return -12902;
 +    if (!strcmp(name, "ProfileLevel")) {
 +        char profile[64];
-+        if (s->open) return -12901;
++        if (s->outputStreaming) return -12901;
 +        if (!plistString(val.value, val.size, profile, sizeof profile)) return -12902;
 +        if (hevcSession(s)) {
 +            // NV12 input limits the bitstream to Main, including a guest's Main10 auto-level hint.
@@ -488,7 +561,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 +    if (!strcmp(name, "AllowFrameReordering")) return 0;   // permitted, never required
 +    if (iv < 0) return -12902;
 +    if (!strcmp(name, "ExpectedFrameRate")) {
-+        if (s->open) return -12901;
++        if (s->outputStreaming) return -12901;
          s->encFrameRate = iv > 240 ? 240u : uint32_t(iv);
 -    } else if (!strcmp(name, "AllowFrameReordering") && plistInt(val.value, val.size, iv)) {
 -        // emitEncoded() always sends invalid DTS (no reordering); force B-frames off even when requested.
@@ -536,7 +609,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 +    const bool bitrate = !strcmp(name, "AverageBitRate");
 +    if (!bitrate && strcmp(name, "MaxKeyFrameInterval")) return -1;
 +    uint32_t control[2] = {bitrate ? CidBitrate : CidGopSize, bitrate ? s->encBitrate : s->encGopSize};
-+    if (s->open && ioctl(s, IocGCtrl, control, sizeof control, sizeof control)) return -1;
++    if (s->outputStreaming && ioctl(s, IocGCtrl, control, sizeof control, sizeof control)) return -1;
 +    return p->integer(control[1]);
  }
  #endif
@@ -544,7 +617,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  
  // Atoms written as FigAtomWriter does: 32-bit big-endian size, type, body.
  class AtomOut {
-@@ -1822,8 +1849,8 @@
+@@ -1822,8 +1875,8 @@
      void end(uint32_t at) { if (good) put32(out + at, len - at); }
      void leaf(uint32_t type, const void *data, uint32_t n) { const uint32_t at = begin(type); bytes(data, n); end(at); }
      void bytes(const void *data, uint32_t n) {
@@ -555,7 +628,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          len += n;
      }
      bool ok() const { return good; }
-@@ -1860,7 +1887,7 @@
+@@ -1860,7 +1913,7 @@
  }
  
  void plistLeaf(AtomOut &a, uint32_t type, char kind, const void *data, uint32_t n) {
@@ -564,7 +637,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      const uint32_t size = tinyPlist(buffer, sizeof buffer, kind, data, n);
      if (size) a.leaf(type, buffer, size);
      else a.leaf(type, nullptr, 0);
-@@ -1962,12 +1989,25 @@
+@@ -1962,12 +2015,25 @@
      return sent;
  }
  
@@ -591,7 +664,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      uint32_t sbufSize = 0;
      if (data) {
          AtomOut a(sbuf, capacity);
-@@ -2032,61 +2072,39 @@
+@@ -2032,69 +2098,97 @@
      bool first = true;
      for (;;) {
          Writer w(message, MaxGuestMessage);
@@ -662,15 +735,83 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      IOFree(message, MaxGuestMessage);
  }
  
--#ifdef QCOM_IRIS_ENABLE_ENCODER
- void retireFrame(Session *s, Session::Frame *f);
--#endif
++void retireFrame(Session *s, Session::Frame *f);
++
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+-void retireFrame(Session *s, Session::Frame *f);
++// The plane heights may describe visible rows or include the bottom extension.
++// Verify the actual UV displacement and the full QUERYBUF span, including the tail.
++bool mapEncoderInput(Session *s, Mapped &slot, const SurfaceView &view, uint64_t length) {
++    const auto &y = view.plane[0], &uv = view.plane[1];
++    const uint64_t stride = s->encStride, rows = s->encScanline;
++    if (!directAllowed() || !view.id || y.bytesPerRow != stride || uv.bytesPerRow != stride ||
++        y.width > stride || uv.width > stride / 2 || y.height > rows || uv.height > rows / 2 ||
++        y.offset > view.size || length > view.size - y.offset || (length & 4095) ||
++        uv.offset != y.offset + stride * rows || ((view.base + y.offset) & 4095)) return false;
++    if (slot.memory && slot.surfaceId == view.id) return true;
++
++    // Use the session's lookup in the owning task. IrisMedia retains a separate prepare
++    // while mapped, and flushes bytesused on every QBUF, including a reused descriptor.
++    const uint64_t start = view.base + y.offset;
++    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(start, length, kIODirectionInOut, s->client->task);
++    if (!memory || memory->prepare() != kIOReturnSuccess) {
++        OSSafeReleaseNULL(memory);
++        return false;
++    }
++    dropSurface(slot);
++    slot.memory = memory;
++    slot.bytes = reinterpret_cast<uint8_t *>(uintptr_t(start));   // USERPTR cookie only
++    slot.length = length;
++    __atomic_store_n(&slot.surfaceId, view.id, __ATOMIC_RELEASE);
++    return true;
++}
++
++void logEncoderLayout(Session *s, const SurfaceView &view, uint64_t length) {
++    const auto &y = view.plane[0], &uv = view.plane[1];
++    IOLog("vt %u enc %ux%u 420%c Y %llux%llu/%llu+%llu UV %llux%llu/%llu+%llu bytes %llu\n",
++          s->v4l2, s->width, s->height, char(view.format),
++          static_cast<unsigned long long>(y.width), static_cast<unsigned long long>(y.height),
++          static_cast<unsigned long long>(y.bytesPerRow), static_cast<unsigned long long>(y.offset),
++          static_cast<unsigned long long>(uv.width), static_cast<unsigned long long>(uv.height),
++          static_cast<unsigned long long>(uv.bytesPerRow), static_cast<unsigned long long>(uv.offset),
++          static_cast<unsigned long long>(view.size));
++    IOLog("vt %u enc stride %u rows %u need %llu aligned %u\n", s->v4l2, s->encStride, s->encScanline,
++          static_cast<unsigned long long>(length), unsigned(!((view.base + y.offset) & 4095)));
++}
+ #endif
 -// The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
-+// The oldest frame not yet fed, into a free OUTPUT buffer as stride-aligned NV12 (the lock held, released for the copy).
++
++// Prefer the same free slot for a returning pool surface, then an empty slot.
++// Replace idle mappings in rotation. Only OUTPUT DQBUF returns a slot to the worker.
  bool feedFrame(Session *s) {
-     unsigned index = OutputBuffers;
-     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
-@@ -2121,20 +2139,22 @@
+-    unsigned index = OutputBuffers;
+-    for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
+-    if (index == OutputBuffers) return false;
+     Session::Frame *f = nullptr;
+     for (unsigned i = s->frameTail; i != s->frameHead; ++i)
+         if (!s->frames[i % 64].fed) { f = &s->frames[i % 64]; break; }
+     if (!f) return false;
++    unsigned index = OutputBuffers;
++    for (unsigned i = 0; i < OutputBuffers; ++i) {
++        const unsigned j = (s->encNextSlot + i) % OutputBuffers;
++        if (s->output[j].queued) continue;
++        const Mapped &slot = s->encInputs[j].surface;
++        if (slot.surfaceId == f->view.id) { index = j; break; }
++        if (index == OutputBuffers || (!slot.memory && s->encInputs[index].surface.memory)) index = j;
++    }
++    if (index == OutputBuffers) return false;
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+     const bool validFmt = (f->view.format == cc("420v") || f->view.format == cc("420f"));
+     const int32_t frameFullRange = f->view.format == cc("420f") ? 1 : 0;
+@@ -2105,6 +2199,7 @@
+             if (s->output[i].queued) return false;
+     }
+     const Session::Frame frameCopy = *f;
++    if (directAllowed()) s->encNextSlot = (index + 1) % OutputBuffers;
+ #endif
+     f->fed = true;
+     s->output[index].queued = true;
+@@ -2121,20 +2216,32 @@
      const uint32_t stride = s->encStride ? s->encStride : w;
      const uint32_t scanline = s->encScanline ? s->encScanline : h;
      const uint32_t yBytes = stride * scanline, uvRows = scanline / 2, need = yBytes + stride * uvRows;
@@ -687,8 +828,20 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 +                          view.plane[0].height >= yRows && view.plane[1].height >= uvInRows &&
                            planeFits(view.plane[0].offset, view.plane[0].bytesPerRow, yRows) &&
                            planeFits(view.plane[1].offset, view.plane[1].bytesPerRow, uvInRows);
-     bool copied = false;
-     if (formatOk && need <= out.length) {
+-    bool copied = false;
+-    if (formatOk && need <= out.length) {
++    Mapped &raw = s->encInputs[index].surface;
++    const bool fits = formatOk && need <= out.length;
++    const bool first = !s->encLayoutLogged;
++    if (first) {
++        logEncoderLayout(s, view, out.length);
++        s->encLayoutLogged = true;
++    }
++    // A lookup outside the connection's cache is released just after the CPU copy.
++    bool direct = fits && !releaseAfterFeed && mapEncoderInput(s, raw, view, out.length);
++    auto copyInput = [&]() {
++        if (!out.buffer && !mapBuffer(s, TypeOutputMplane, index, out)) return false;
++        if (need > out.length) return false;
          IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
 -        IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
 +        const bool prepared = memory && memory->prepare() == kIOReturnSuccess;
@@ -696,17 +849,31 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
          if (surface) {
              for (uint32_t y = 0; y < yRows; ++y) {
-@@ -2152,7 +2172,8 @@
-             copied = true;
+@@ -2149,17 +2256,19 @@
+                 if (stride > w) memset(dst + w, 0x80, stride - w);
+             }
+             if (uvRows > uvInRows) memset(out.bytes + yBytes + uint64_t(uvInRows) * stride, 0x80, uint64_t(uvRows - uvInRows) * stride);
+-            copied = true;
          }
          OSSafeReleaseNULL(map);
 -        if (memory) { memory->complete(); memory->release(); }
+-    }
 +        if (prepared) memory->complete();
 +        OSSafeReleaseNULL(memory);
-     }
++        return surface != nullptr;
++    };
++    const bool ready = direct || (fits && copyInput());
      if (releaseAfterFeed) {
          IOLockLock(s->surfaceLock);
-@@ -2187,15 +2208,16 @@
+         releaseSurface(s->surfaces, view.id);
+         IOLockUnlock(s->surfaceLock);
+     }
+-    if (!copied) {
++    if (!ready) {
+         failed(84, formatOk ? int32_t(need) : int32_t(view.format));
+         emitEncoded(s, frameCopy, nullptr, 0, false, -12902);
+         retireFrame(s, f);
+@@ -2187,15 +2296,16 @@
          }
          if (rr) {
              failed(95, rr);
@@ -725,14 +892,39 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      const uint32_t w = s->width, h = s->height, need = w * h * 3 / 2;
      IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
      IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
-@@ -2215,9 +2237,14 @@
+@@ -2215,9 +2325,39 @@
      b.index = index; b.type = TypeOutputMplane;
      b.sec = frame;
      b.plane.bytesused = need;
 -    const int r = queueBuffer(s, b, out);
++#ifdef QCOM_IRIS_ENABLE_ENCODER
++    int r = keyError ? keyError : queueBuffer(s, b, direct ? raw : out);
++    // IrisMedia returns Linux ENOMEM only on DeviceMap failure, before handing
++    // anything to HFI. Never replay an ambiguous send failure.
++    constexpr int mapFailed = 12;
++    if (direct && !keyError && r == mapFailed) {
++        direct = false;
++        if (copyInput()) r = queueBuffer(s, b, out);
++    }
++    if (!direct && raw.memory) dropSurface(raw);
++    if (!r && direct) s->encInputs[index].frame = frame;
++    if (first || (direct && !r && !s->encDirectLogged)) {
++        IOLog("vt %u enc direct=%u qbuf=%d\n", s->v4l2, unsigned(direct && !r), r);
++        s->encDirectLogged = direct && !r;
++    }
++#else
 +    const int r = keyError ? keyError : queueBuffer(s, b, out);
++#endif
 +    if (r) {
 +        failed(85, r);
++#ifdef QCOM_IRIS_ENABLE_ENCODER
++        if (direct && !keyError) {
++            // Submission ownership is uncertain. Close before reporting any drops.
++            IOLockLock(s->lock);
++            s->encoderFailed = true;
++            return true;
++        }
++#endif
 +        emitEncoded(s, *f, nullptr, 0, false, -12912);
 +        retireFrame(s, f);
 +    }
@@ -742,7 +934,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      return true;
  }
  
-@@ -2236,29 +2263,41 @@
+@@ -2236,29 +2376,41 @@
  }
  
  // A coded CAPTURE buffer: its parameter sets kept, its picture handed over.
@@ -799,7 +991,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          const uint32_t n = uint32_t(next - nal);
          p = next;
          if (!n) continue;
-@@ -2279,28 +2318,23 @@
+@@ -2279,28 +2431,23 @@
          if (hevc ? (type == 35) : (type == 9)) continue;   // access unit delimiters
          const bool vcl = hevc ? type < 32 : (type >= 1 && type <= 5);
          if (vcl) { picture = true; if (hevc ? (type >= 16 && type <= 21) : type == 5) key = true; }
@@ -832,7 +1024,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  }
  
  int encoderCommand(Session *s, uint32_t command) {
-@@ -2311,27 +2345,40 @@
+@@ -2311,27 +2458,52 @@
  // ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
  // still out are handed over dropped. The lock held.
  void answerEncodeFinish(Session *s) {
@@ -865,8 +1057,20 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 +        failed(87, r);
 +        s->encoderFailed = true;
 +    }
-+    if (s->encoderFailed) s->draining = false;
-+    else if (pending || s->draining) return;
++    if (s->encoderFailed) {
++        s->draining = false;
++        // A timeout/error can leave DMA in flight. Revoke the device mappings
++        // before an error Eemt lets VT recycle any of these pixel buffers.
++        for (unsigned i = 0; !s->encClosed && i < OutputBuffers; ++i) {
++            if (!s->output[i].queued || !s->encInputs[i].surface.memory) continue;
++            IOLockUnlock(s->lock);
++            unregisterSession(s);
++            iris_media_close(s->device, s->v4l2);
++            IOLockLock(s->lock);
++            s->encClosed = true;
++            s->eventTail = s->eventHead;
++        }
++    } else if (pending || s->draining) return;
      while (s->frameTail != s->frameHead) {
          Session::Frame f = s->frames[s->frameTail % 64];
          ++s->frameTail;
@@ -880,7 +1084,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      Header h;
  #ifdef QCOM_IRIS_ENABLE_ENCODER
      h.type = s->encFinishType;
-@@ -2341,8 +2388,9 @@
+@@ -2341,8 +2513,9 @@
      memcpy(h.uuid, s->uuid, 16);
      h.request = s->finishRequest;
      s->finishWanted = false;
@@ -891,7 +1095,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      IOLockLock(s->lock);
  }
  
-@@ -2353,7 +2401,10 @@
+@@ -2353,21 +2526,40 @@
      IOLockUnlock(s->lock);
      if (draining) {
          const int r = encoderCommand(s, EncCmdStart);
@@ -903,7 +1107,20 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      }
  }
  
-@@ -2363,11 +2414,16 @@
+ void encoderWorkerMain(void *argument, wait_result_t) {
+     Session *s = static_cast<Session *>(argument);
++    // CAPTURE may precede RAW done. Keep the coded buffers in order without
++    // returning the source to VT while the VPU can still read it.
++    Event coded[CaptureInFlight];
++    unsigned codedCount = 0;
++    auto reading = [&](int64_t frame) {
++        for (unsigned i = 0; i < OutputBuffers; ++i) {
++            const auto &input = s->encInputs[i];
++            if (s->output[i].queued && input.surface.memory && input.frame == frame) return true;
++        }
++        return false;
++    };
+     for (;;) {
          IOLockLock(s->lock);
          for (;;) {
              if (s->stopping || s->eventHead != s->eventTail) break;
@@ -923,20 +1140,32 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          }
          if (s->stopping) break;
          const Event e = s->events[s->eventTail++ % 64];
-@@ -2378,18 +2434,19 @@
+@@ -2375,21 +2567,30 @@
+         if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
+             IOLockLock(s->lock);
+             s->output[e.index].queued = false;
++            if ((e.flags & BufFlagError) && s->encInputs[e.index].surface.memory) s->encoderFailed = true;
              IOLockUnlock(s->lock);
          } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
              s->capture[e.index].queued = false;
 -            if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
-+            handleCoded(s, e);
-             if (e.flags & BufFlagLast) endEncodeDrain(s);
+-            if (e.flags & BufFlagLast) endEncodeDrain(s);
 -            requeueCapture(s, e.index);
-+            if (!requeueCapture(s, e.index)) failEncoder(s);
++            if (codedCount < CaptureInFlight) coded[codedCount++] = e;
++            else failEncoder(s);
          } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
              endEncodeDrain(s);
          } else if (e.kind == MediaEvtError) {
              failed(89, 0);
 +            failEncoder(s);
++        }
++        while (codedCount && !s->encoderFailed && !reading(coded[0].sec)) {
++            const Event done = coded[0];
++            --codedCount;
++            if (codedCount) memmove(coded, coded + 1, codedCount * sizeof *coded);
++            handleCoded(s, done);
++            if (done.flags & BufFlagLast) endEncodeDrain(s);
++            if (!requeueCapture(s, done.index)) failEncoder(s);
          }
      }
      s->workerRunning = false;
@@ -946,13 +1175,42 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      thread_terminate(current_thread());
  }
  
-@@ -2419,27 +2476,29 @@
+@@ -2400,18 +2601,22 @@
+     if (!p) return;
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+     const int formats[2] = {p->integer(875704438), p->integer(875704422)};   // '420v', '420f'
+-    const int keys[6] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
+-                         p->string("PlaneAlignment"), p->string("IOSurfaceProperties")};
+-    const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(formats, 2), p->integer(64), p->integer(64),
+-                           p->dict(nullptr, nullptr, 0)};
++    const bool aligned = directLayout();
++    const uint32_t bottom = aligned ? s->encScanline - s->height : 0;
++    const int keys[] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
++                        p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), bottom ? p->string("ExtendedPixelsBottom") : 0};
++    const int values[] = {p->integer(s->width), p->integer(s->height), p->array(formats, 2),
++                          p->integer(aligned ? 128 : 64), p->integer(aligned ? 4096 : 64),
++                          p->dict(nullptr, nullptr, 0), bottom ? p->integer(bottom) : 0};
++    const int attributes = p->dict(keys, values, bottom ? 7 : 6);
+ #else
+     const int format = p->integer(875704438);   // '420v'
+     const int keys[6] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
+                          p->string("PlaneAlignment"), p->string("IOSurfaceProperties")};
+     const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(64), p->integer(64),
+                            p->dict(nullptr, nullptr, 0)};
++    const int attributes = p->dict(keys, values, 6);
+ #endif
+-    const int attributes = p->dict(keys, values, 6);
+     Writer w(buffer, sizeof buffer);
+     w.header(cc("Epba"), FlagHostRequest, s->uuid, __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED));
+     w.plist(cc(",pba"), *p, attributes);
+@@ -2419,27 +2624,29 @@
      delete p;
  }
  
+-// esta: the encoder's iris media session, both queues streaming.
 +bool deviceSupportsSize(Session *s, uint32_t pixelformat);
 +
- // esta: the encoder's iris media session, both queues streaming.
++// esta negotiates the input layout. macOS can send eset after receiving Epba.
  int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
 -    if (!VtEncoder) return -12906;
 +    const Codec *codec = codecFor(s->codec, true);
@@ -983,7 +1241,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      registerSession(s);
      s->fast = true;
      uint32_t subscription[8] = {EventEos, 0, 0, 0, 0, 0, 0, 0};
-@@ -2448,15 +2507,11 @@
+@@ -2448,15 +2655,11 @@
      f.type = TypeCaptureMplane;
      f.width = width;
      f.height = height;
@@ -1001,7 +1259,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      f = {};
      f.type = TypeOutputMplane;
      f.width = width;
-@@ -2469,18 +2524,21 @@
+@@ -2469,77 +2672,71 @@
      f.quantization = QuantizationLimRange;   // default '420v' limited range; reconfigured if '420f' arrives
  #endif
      r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
@@ -1021,22 +1279,43 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 -    applyEncoderControls(s);
 -#else
 -    if (r) { failed(92, r); return -12911; }
-+    r = applyEncoderControls(s);
-+    if (r) { failed(99, r); return refuse(-12912); }
  #endif
      uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
      r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
 -#ifdef QCOM_IRIS_ENABLE_ENCODER
      if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return refuse(-12904); }
++    // Query the exact USERPTR length up front. Allocate copy buffers only on demand.
      for (unsigned i = 0; i < OutputBuffers; ++i)
-         if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return refuse(-12904);
-@@ -2490,43 +2548,19 @@
+-        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return refuse(-12904);
+-    uint32_t captures[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};
++        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i], directAllowed())) return refuse(-12904);
++    uint32_t captures[5] = {CaptureInFlight, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+     r = ioctl(s, IocReqbufs, captures, sizeof captures, sizeof captures);
+     if (r || !captures[0]) { failed(94, r); return refuse(-12904); }
      s->captureCount = captures[0] < MaxCaptureBuffers ? captures[0] : MaxCaptureBuffers;
      for (unsigned i = 0; i < s->captureCount; ++i) {
          if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return refuse(-12904);
 -        requeueCapture(s, i);
+-    }
 +        if (!requeueCapture(s, i)) return refuse(-12912);
-     }
++    }
++    encoderPixelBufferAttributes(s);
++    trace("encoder session %u %ux%u %c%c%c%c", s->v4l2, width, height, s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
++    return 0;
++}
++
++// The client lock serializes epfr and efrm. Commit properties once, before
++// HFI START latches the frame rate and the codec level on the bitstream port.
++int streamEncoder(Session *s) {
++    if (!s->open) return -12903;
++    if (s->outputStreaming) return 0;
++    auto refuse = [s](int error) { closeDevice(s); return error; };
++    int r = 0;
++#ifdef QCOM_IRIS_ENABLE_ENCODER
++    r = applyEncoderControls(s);
++    if (r) { failed(99, r); return refuse(-12912); }
++    trace("enc start %u fps=%u bps=%u gop=%u", s->v4l2, s->encFrameRate, s->encBitrate, s->encGopSize);
++#endif
      uint32_t type = TypeOutputMplane;
      r = ioctl(s, IocStreamon, &type, 4, 0);
 -    if (r) { failed(95, r); return refuse(-12911); }
@@ -1075,22 +1354,26 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 -    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
 -#endif
      thread_deallocate(s->worker);
-     encoderPixelBufferAttributes(s);
-     trace("encoder session %u %ux%u %c%c%c%c", s->v4l2, width, height, s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
-@@ -2535,10 +2569,10 @@
+-    encoderPixelBufferAttributes(s);
+-    trace("encoder session %u %ux%u %c%c%c%c", s->v4l2, width, height, s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
+     return 0;
+ }
  
- // efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
+-// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
++// efrm: look up the IOSurface on the guest's thread. The worker chooses USERPTR or copy.
  int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
 -    if (!VtEncoder) return -12903;
      int64_t frame = 0;
      Param pts, duration, uuid;
 -    if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
-+    if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || frame == INT64_MIN ||
++    if (!s->open || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || frame == INT64_MIN ||
 +        !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
          !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
++    if (int error = streamEncoder(s)) return error;
      SurfaceView view;
      bool surface = false;
-@@ -2558,9 +2592,13 @@
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+@@ -2558,9 +2755,13 @@
      }
      if (!surface) {
          if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
@@ -1105,16 +1388,22 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
              if (!s->holder) s->holder = processSurfaceClient(s->client->pid);
              surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
          }
-@@ -2579,7 +2617,7 @@
+@@ -2579,7 +2780,13 @@
                      bool busy = false;
                      for (unsigned fi = s->frameTail; fi != s->frameHead; ++fi) {
                          const Session::Frame &qf = s->frames[fi % 64];
 -                        if (qf.frame != INT64_MIN && !qf.fed && qf.view.id == s->known[victim].id) { busy = true; break; }
 +                        if (qf.frame != INT64_MIN && qf.view.id == s->known[victim].id) { busy = true; break; }
++                    }
++                    for (const auto &input : s->encInputs) {
++                        if (__atomic_load_n(&input.surface.surfaceId, __ATOMIC_ACQUIRE) == s->known[victim].id) {
++                            busy = true;
++                            break;
++                        }
                      }
                      if (!busy) break;
                  }
-@@ -2604,15 +2642,15 @@
+@@ -2604,15 +2811,15 @@
      Param props;
      if (param(m, n, cc(",prp"), props)) (void)plistDictBool(props.value, props.size, "ForceKeyFrame", forceKey);
      IOLockLock(s->lock);
@@ -1133,7 +1422,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      }
      Session::Frame &f = s->frames[s->frameHead++ % 64];
      f.frame = frame;
-@@ -2638,7 +2676,7 @@
+@@ -2638,7 +2845,7 @@
      IOLockUnlock(s->surfaceLock);
      if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
      IOLockLock(s->lock);
@@ -1142,7 +1431,38 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      Session::Frame &f = s->frames[s->frameHead++ % 64];
      f.frame = frame;
      memcpy(f.uuid, uuid.value, 16);
-@@ -2720,6 +2758,8 @@
+@@ -2664,15 +2871,24 @@
+ // The iris media session and everything of the device's the session holds (teardown, or its worker when the session idles).
+ void closeDevice(Session *s) {
+     if (s->open) {
+-        uint32_t type = TypeOutputMplane;
+-        if (s->outputStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
+-        type = TypeCaptureMplane;
+-        if (s->captureStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
++        if (!s->encClosed) {
++            uint32_t type = TypeOutputMplane;
++            if (s->outputStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
++            type = TypeCaptureMplane;
++            if (s->captureStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
++        }
+         for (Mapped &m : s->output) unmapBuffer(s, m);
+         if (s->direct) giveSurfacesBack(s);
+         for (Mapped &m : s->capture) unmapBuffer(s, m);
+-        unregisterSession(s);
+-        iris_media_close(s->device, s->v4l2);
++        if (!s->encClosed) {
++            unregisterSession(s);
++            iris_media_close(s->device, s->v4l2);
++        }
++        if (s->encoder) {
++            for (auto &input : s->encInputs) dropSurface(input.surface);
++            s->encNextSlot = 0;
++            s->encLayoutLogged = s->encDirectLogged = s->encClosed = false;
++        }
+     }
+     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = false;
+     s->captureCount = 0;
+@@ -2720,6 +2936,8 @@
      s->steps = 0;
      s->skipLogged = false;
      s->frameHead = s->frameTail = 0;
@@ -1151,7 +1471,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      s->finishWanted = s->draining = false;
      if (s->surfaces) {
          IOLockLock(s->surfaceLock);
-@@ -2731,122 +2771,132 @@
+@@ -2731,122 +2949,132 @@
      OSSafeReleaseNULL(s->holder);
  }
  
@@ -1376,7 +1696,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      if (!s) {
          s = new Session();
          if (!s || !(s->lock = IOLockAlloc()) || !(s->surfaceLock = IOLockAlloc())) {
-@@ -2856,6 +2906,8 @@
+@@ -2856,6 +3084,8 @@
              return;
          }
          s->client = c;
@@ -1385,7 +1705,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          PE_parse_boot_argn("vt-max-fps", &s->deliveryLimitFps, sizeof s->deliveryLimitFps);
          if (s->deliveryLimitFps > 1000) s->deliveryLimitFps = 0;
          memcpy(s->uuid, h.uuid, 16);
-@@ -2865,8 +2917,6 @@
+@@ -2865,8 +3095,6 @@
          IOLockUnlock(c->listLock);
          vt_host_sessions = vt_host_sessions + 1;
      }
@@ -1394,7 +1714,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      Plist *p = new Plist();
      uint8_t buffer[256];
      if (p) {
-@@ -2909,40 +2959,28 @@
+@@ -2909,40 +3137,28 @@
      delete p;
  }
  
@@ -1443,7 +1763,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      uint32_t sizes[11] = {0, pixelformat};   // struct v4l2_frmsizeenum: index, pixel_format, type, stepwise, reserved
      const int r = ioctl(s, IocEnumFramesizes, sizes, sizeof sizes, sizeof sizes);
      if (r) return true;   // a device that does not say lets the codec decide
-@@ -3053,7 +3091,7 @@
+@@ -3053,7 +3269,7 @@
              IOLockWakeup(victim->lock, &victim->events, false);
              IOLockWakeup(victim->lock, &victim->replied, false);
              IOLog("vt %u let go (%u open, last %llu ms)\n", victim->v4l2, open,
@@ -1452,7 +1772,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          }
          IOLockUnlock(gTableLock);
          if (!victim) return any;
-@@ -3075,12 +3113,11 @@
+@@ -3075,12 +3291,11 @@
      Param fds;
      ImageDescription d;
      if (!param(m, n, cc(",fds"), fds) || !imageDescription(fds.value, fds.size, d)) return -12902;
@@ -1470,7 +1790,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          trace("vt configuration refused: codec %08x extensions %u copied %u capacity %u",
                d.codec, d.extensionsSize, s->parameterSetsSize, s->parameterSetsCapacity);
          return -12909;
-@@ -3093,7 +3130,7 @@
+@@ -3093,7 +3308,7 @@
      s->height = d.height;
      s->parametersSent = false;
      s->pendingFrames = 0;
@@ -1479,7 +1799,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      if (s->device == ~0u) return -12906;
      makeRoom(s);
      int r = iris_media_open(s->device, &s->v4l2);
-@@ -3104,10 +3141,7 @@
+@@ -3104,10 +3319,7 @@
      auto refuse = [s](int error) { closeDevice(s); return error; };
      registerSession(s);
      s->fast = true;
@@ -1491,7 +1811,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
      r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
      if (r) failed(2, r);
-@@ -3117,7 +3151,7 @@
+@@ -3117,7 +3329,7 @@
      f.type = TypeOutputMplane;
      f.width = d.width;
      f.height = d.height;
@@ -1500,7 +1820,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      f.num_planes = 1;
      f.planes[0].sizeimage = OutputBytes;
      r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
-@@ -3171,68 +3205,11 @@
+@@ -3171,68 +3383,11 @@
      return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
  }
  
@@ -1571,7 +1891,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      }
      while (uint32_t(end - p) > s->nalLength) {
          uint32_t length = 0;
-@@ -3319,47 +3296,30 @@
+@@ -3319,47 +3474,30 @@
                  replayInputs(s);
                  IOLockUnlock(s->lock);
              }
@@ -1626,7 +1946,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      } else while (uint32_t(end - p) > s->nalLength) {
          uint32_t length = 0;
          for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-@@ -3435,15 +3395,17 @@
+@@ -3435,15 +3573,17 @@
  extern "C" {
  
  // Whether the board has a media decoder or encoder: the transport publishes Apple's driver only then.
@@ -1645,7 +1965,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          if (!OSCompareAndSwapPtr(nullptr, lock, &gSgLock)) IOLockFree(lock);
      }
      Client *c = new Client();
-@@ -3454,6 +3416,12 @@
+@@ -3454,6 +3594,12 @@
      c->pid = pid;
      c->lock = IOLockAlloc();
      c->listLock = IOLockAlloc();
@@ -1658,7 +1978,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      c->sessions = nullptr;
      return c;
  }
-@@ -3528,7 +3496,10 @@
+@@ -3528,7 +3674,10 @@
      if (h.flags & FlagGuestReply) {
          IOLockLock(c->listLock);
          Session *s = findSession(c, h.uuid);
@@ -1670,7 +1990,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          int32_t error = 0;
          paramS32(m, n, cc(",err"), error);
          Param uuid;
-@@ -3544,7 +3515,8 @@
+@@ -3544,7 +3693,8 @@
                  surface = s->surfaces && lookupSurface(s->surfaces, surfaces[0], view, nullptr, &lookupErr);
                  // A pool another process made (WebKit's: the task may not look it up by ID, kIOReturnNotPermitted): through the
                  // process's own client, as an efrm's frame.
@@ -1680,7 +2000,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
                      if (!s->holder) s->holder = processSurfaceClient(c->pid);
                      surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
                  }
-@@ -3555,7 +3527,7 @@
+@@ -3555,7 +3705,7 @@
          }
          bool matched = false;
          IOLockLock(s->lock);
@@ -1689,7 +2009,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
              s->replyError = error;
              s->replyHasUuid = hasUuid;
              s->replyHasSurface = surface;
-@@ -3581,14 +3553,20 @@
+@@ -3581,16 +3731,25 @@
      }
      IOLockLock(c->lock);
      Session *s = findSession(c, h.uuid);
@@ -1713,9 +2033,15 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 -        replyStatus(c, h, 0);
 +        replyStatus(c, h, setEncoderProperty(s, m, n));
          break;
-     case cc("emul"): case cc("epfr"):
+-    case cc("emul"): case cc("epfr"):
++    case cc("epfr"):
++        replyStatus(c, h, streamEncoder(s));
++        break;
++    case cc("emul"):
          replyStatus(c, h, 0);
-@@ -3598,9 +3576,9 @@
+         break;
+ #else
+@@ -3598,9 +3757,9 @@
          replyStatus(c, h, 0);
          break;
  #endif
@@ -1727,7 +2053,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
          uint8_t buffer[128];
          Writer w(buffer, sizeof buffer);
          w.header(h.type, FlagReply, h.uuid, h.request);
-@@ -3613,9 +3591,15 @@
+@@ -3613,9 +3772,15 @@
      case cc("ecfr"): case cc("efin"):
          if (s && s->workerRunning) {
              IOLockLock(s->lock);
@@ -1743,7 +2069,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
              clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
              IOLockUnlock(s->lock);
              IOLockWakeup(s->lock, &s->events, false);
-@@ -3654,7 +3638,6 @@
+@@ -3654,7 +3819,6 @@
              delete s;
          }
          break;
@@ -1751,7 +2077,7 @@ diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      case cc("dset"): replyStatus(c, h, 0); break;
      case cc("dmul"): replyStatus(c, h, 0); break;
      case cc("dsta"): {
-@@ -3664,32 +3647,11 @@
+@@ -3664,32 +3828,11 @@
          break;
      }
      case cc("dsup"): case cc("esup"):

@@ -431,6 +431,7 @@ extern char vt_host_trace[64][112] __attribute__((weak_import));
 extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
 extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
 extern volatile uint32_t q8b_iris_frames[4] __attribute__((weak_import));
+extern volatile uint64_t q8b_iris_span[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recover_trace[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_vm_fail[4] __attribute__((weak_import));
@@ -1933,6 +1934,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
       snprintf(row, sizeof row, "[video vt] %u %u %u %u | %u %u %u %u %u %u/%d",
                vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused, vt_host_sessions, vt_host_frames_in,
                vt_host_frames_out, vt_host_frames_dropped, vt_host_errors, vt_host_error_stage, vt_host_error_value);
+      at = put(out, at, cap, row, sizeof row);
+    }
+    if (&q8b_iris_span) {
+      uint64_t ns[4];
+      for (unsigned i = 0; i < 4; ++i) absolutetime_to_nanoseconds(q8b_iris_span[i], &ns[i]);
+      snprintf(row, sizeof row, "[video timing] khz=%d/%d/%d idle_error=%d enc_ns=%llu/%llu dec_ns=%llu/%llu",
+               v[18], v[19], v[20], v[21], (unsigned long long)ns[0], (unsigned long long)ns[1],
+               (unsigned long long)ns[2], (unsigned long long)ns[3]);
       at = put(out, at, cap, row, sizeof row);
     }
     // [video vt log]: the host's last 64 lines (VtHost.cpp, trace), oldest first.

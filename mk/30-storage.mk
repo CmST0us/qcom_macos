@@ -118,7 +118,8 @@ endif
 ifeq ($(M5_GPU),3)
 override M4_RUNTIME := build/m5/turnip-runtime/auth
 else ifeq ($(M7_VIDEO),1)
-override M4_RUNTIME := build/m5/native-runtime/video$(if $(filter 1,$(M6_RADIO)),$(if $(filter h4,$(M6_BT)),-radio-h4,-radio),)
+override M7_RUNTIME := video$(if $(filter 1,$(M6_RADIO)),$(if $(filter h4,$(M6_BT)),-radio-h4,-radio))
+override M4_RUNTIME := build/m5/native-runtime/$(M7_RUNTIME)$(if $(filter 1,$(M7_4K60)),-4k60)
 else ifeq ($(M6_RADIO),1)
 override M4_RUNTIME := build/m5/native-runtime/$(if $(filter h4,$(M6_BT)),radio-h4,radio)
 else ifeq ($(M5_GPU),4)

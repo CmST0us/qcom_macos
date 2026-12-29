@@ -9,8 +9,9 @@
 
 // Radxa linux-7.0.11 d054b30afa13: gcc-sc8280xp, videocc-sm8350, gdsc,
 // clk-alpha-pll, clk-rcg2 and iris_vpu_common. Offsets are bytes.
-// Serialized by the Iris lock. The caller holds MX >= SVS, MMCX >= LOW_SVS
-// and the video interconnect vote from before controllerOn through shutdown.
+// Serialized by the Iris lock. Hold the video interconnect and RPMh votes
+// from before controllerOn through shutdown. sc8280xp.dtsi iris_opp_table
+// requires MX/MMCX >= SVS/LOW_SVS at 240 MHz or NOM/TURBO_L1 at 560 MHz.
 class Q8BVideoPower {
 public:
     // First failed step and its unmodified register sample survive unwind.
@@ -20,7 +21,7 @@ public:
         CorePower, BusReset, CoreReset, AxiClock, PllCheck, PllConfig,
         PllCalibration, PllLock, RootSelect, CoreClock, CodecPower, CodecClock,
         HardwareMode, SoftwareMode, CodecGate, CodecCollapse, CoreGate,
-        RootPark, PllStandby, AxiGate, CoreCollapse
+        RootPark, PllStandby, AxiGate, CoreCollapse, PllLatch
     };
     uint32_t stage = 0;
     uint32_t status = 0;
@@ -31,19 +32,25 @@ public:
 
     // GCC base 0x00100000 (through 0x2802b), VIDEO_CC base 0x0abf0000.
     // Mapping is allowed before the RPMh votes. Defer all MMIO until power-on.
-    bool setup(volatile uint8_t *gcc, volatile uint8_t *video) {
+    bool setup(volatile uint8_t *gcc, volatile uint8_t *videocc, bool fast = false) {
         if (level != Idle) return false;
         stage = status = 0;
         gccBase = videoBase = nullptr;
-        if (!gcc || !video || gcc == video ||
-            ((reinterpret_cast<uintptr_t>(gcc) | reinterpret_cast<uintptr_t>(video)) & 3)) {
+        if (!gcc || !videocc || gcc == videocc ||
+            ((reinterpret_cast<uintptr_t>(gcc) | reinterpret_cast<uintptr_t>(videocc)) & 3)) {
             stage = Mapping;
             return false;
         }
         gccBase = gcc;
-        videoBase = video;
+        videoBase = videocc;
+        // ftbl_video_cc_mvs0_clk_src_8280xp, PLL0 main at 720 or 1680 MHz.
+        // Both use a 19.2 MHz reference and a fractional multiplier of 1/2.
+        pllL = fast ? 0x57 : 0x25;
         return true;
     }
+
+    // A start failure can be fully unwound while stage retains its cause.
+    bool idle() const { return level == Idle; }
 
     int controllerOn() {
         if (!gccBase || level != Idle) return invalidSequence();
@@ -164,6 +171,8 @@ private:
     };
     Level level = Idle;
     bool ownPll = false;
+    bool latchPending = false;
+    uint16_t pllL = 0;
     volatile uint8_t *gccBase = nullptr;
     volatile uint8_t *videoBase = nullptr;
     Step step = Mapping;
@@ -182,6 +191,8 @@ private:
     static constexpr uint32_t Collapse = 1, HwControl = 2, Retain = 1u << 11, PowerOn = 1u << 31;
     static constexpr uint32_t Update = 1, Force = 2, Dirty = 16, RootOff = 1u << 31;
     static constexpr uint32_t Output = 1, ResetN = 4, Calibrated = 1u << 11, Lock = 1u << 31;
+    static constexpr uint32_t AckLatch = 1u << 13, Latch = 1u << 14, UpdateBypass = 1u << 23;
+    static constexpr uint32_t HalfAlpha = 0x8000;
 
     int invalidSequence() {
         if (!stage) {
@@ -325,40 +336,69 @@ private:
     }
 
     bool standby() {
-        if (!modify(Mode, Output, 0) || !modify(User, 7, 0)) return false;
+        if (!modify(Mode, Output | Latch, 0) || !modify(User, 7, 0)) return false;
         write(OpMode, 0);
         return matches(OpMode, 1, 0);
     }
 
-    bool startPll() {
-        step = PllCheck;
-        if (!read(Mode)) return false;
-        const uint32_t mode = sample;
-        if (!read(OpMode)) return false;
-        // Preserve a bootloader-owned PLL. A different live rate would
-        // invalidate both the fixed dividers and the voltage assumptions.
-        if ((sample & 1) || (mode & Output))
-            return (sample & 1) && (mode & Output) && matches(L, 0xffff, 0x25) &&
-                   matches(Alpha, 0xffff, 0x8000) && matches(User, 1, 1) &&
-                   poll(Mode, Lock, Lock, 1500);
-        if (!matches(User, 1u << 21, 0)) return false; // Lucid 5LPE vote-run
+    bool setStandbyRate(Register reg, uint32_t value) {
+        if (!read(reg)) return false;
+        if ((sample & 0xffff) == value) return true;
+        // A shadow readback can match even after a failed latch. Keep the
+        // request pending across unwind until hardware acknowledges it.
+        latchPending = true;
+        write(reg, (sample & ~0xffffu) | value);
+        return matches(reg, 0xffff, value);
+    }
 
-        step = PllConfig;
-        // PLL0, Lucid register layout. 19.2 MHz * (37 + 0x8000/65536).
-        write(L, 0x25);
+    bool configurePll(uint32_t mode) {
+        constexpr uint32_t retained = ResetN | Calibrated | UpdateBypass;
+        if ((mode & retained) == retained) {
+            return matches(CalL, 0xffff, 0x44) && matches(UserHi, 0x805, 0x805) &&
+                   setStandbyRate(L, pllL) && setStandbyRate(Alpha, HalfAlpha);
+        }
+        // Cold configuration takes effect on RESET_N. A PLL already out
+        // of reset also needs the 5LPE latch after restoring lost state.
+        latchPending = (mode & ResetN) != 0;
+        write(L, pllL);
         write(CalL, 0x44);
-        write(Alpha, 0x8000);
+        write(Alpha, HalfAlpha);
         write(Config, 0x20485699);
         write(ConfigHi, 0x2261);
         write(ConfigHi1, 0x2a9a699c);
         write(UserHi, 0x805);
         write(TestHi1, 0x01800000);
-        if (!matches(L, 0xffff, 0x25) || !matches(CalL, 0xffff, 0x44) ||
-            !matches(Alpha, 0xffff, 0x8000) || !matches(UserHi, 0x805, 0x805) ||
-            !modify(Mode, 1u << 23, 1u << 23)) return false;
-        // OpMode was verified in standby before programming.
-        if (!modify(Mode, ResetN, ResetN)) return false;
+        return matches(L, 0xffff, pllL) && matches(CalL, 0xffff, 0x44) &&
+               matches(Alpha, 0xffff, HalfAlpha) && matches(UserHi, 0x805, 0x805) &&
+               modify(Mode, UpdateBypass, UpdateBypass) && modify(Mode, ResetN, ResetN);
+    }
+
+    bool startPll() {
+        step = PllCheck;
+        if (!matches(Mode, Latch, 0)) return false;
+        const uint32_t mode = sample;
+        if (!read(OpMode)) return false;
+        // Preserve a bootloader-owned PLL. A different live rate would
+        // invalidate both the fixed dividers and the voltage assumptions.
+        if ((sample & 1) || (mode & Output))
+            return (sample & 1) && (mode & Output) && !latchPending &&
+                   matches(L, 0xffff, pllL) && matches(Alpha, 0xffff, HalfAlpha) &&
+                   matches(User, 1, 1) && poll(Mode, Lock, Lock, 1500);
+        if (!matches(User, 1u << 21, 0)) return false; // Lucid 5LPE vote-run
+
+        step = PllConfig;
+        if (!configurePll(mode)) return false;
         ownPll = true;
+        if (latchPending) {
+            // Lucid 5LPE set_rate, with the root parked and outputs gated.
+            step = PllLatch;
+            if (!matches(Mode, AckLatch, 0) || !modify(Mode, Latch, Latch)) return false;
+            delay(1);
+            if (!matches(Mode, AckLatch, AckLatch) || !modify(Mode, Latch, 0)) return false;
+            delay(100);
+            latchPending = false;
+        }
+        if (!matches(Mode, ResetN | Latch, ResetN)) return false;
         if (!(sample & Calibrated)) {
             step = PllCalibration;
             if (!runPll() || !standby()) return false;
@@ -382,10 +422,11 @@ private:
         if (!matches(Mvs0c, Enable, 0)) return false;
         step = CheckCodec;
         if (!matches(Mvs0, Enable, 0) || !matches(Mvs0Gdsc, HwControl, 0)) return false;
+        // Both dividers are read-only. Reject an unexpected ratio before reset.
         step = CoreDivider;
-        if (!matches(Mvs0cDiv, 15, 1)) return false; // /2, 360 MHz
+        if (!matches(Mvs0cDiv, 15, 1)) return false; // /2, 360 or 840 MHz
         step = CodecDivider;
-        if (!matches(Mvs0Div, 15, 2)) return false;  // /3, 240 MHz
+        if (!matches(Mvs0Div, 15, 2)) return false;  // /3, 240 or 560 MHz
         step = Park;
         if (!selectRoot(0)) return false;
 

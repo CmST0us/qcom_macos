@@ -64,7 +64,7 @@ diff --git a/include/QcomIrisSession.h b/include/QcomIrisSession.h
 diff --git a/src/IrisSession.c b/src/IrisSession.c
 --- a/src/IrisSession.c
 +++ b/src/IrisSession.c
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,15 @@
  /* SPDX-License-Identifier: GPL-2.0-only */
  #include "QcomIrisSession.h"
  #include "iris_hfi_gen1_defines.h"   /* HFI_RATE_CONTROL_OFF / _CQ, which iris_set_layer_type compares against */
@@ -72,10 +72,15 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
 +/* The core serializes HFI dispatch. Only count nonempty completed outputs
 + * from the firmware, separately for encoding/decoding and each test codec. */
 +volatile uint32_t q8b_iris_frames[4];
++#ifdef KERNEL
++extern uint64_t mach_absolute_time(void);
++static uint64_t first_picture[4];
++volatile uint64_t q8b_iris_span[4];
++#endif
  
  #define EINVAL_ 22
  #define ETIMEDOUT_ 60
-@@ -8,6 +12,16 @@
+@@ -8,6 +17,16 @@
  #define ENOSPC_ 28
  #define ALIGN_UP(x, a) (((x) + (a) - 1) / (a) * (a))
  #define HW_RESPONSE_TIMEOUT_MS 1000
@@ -92,7 +97,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
  #define BITRATE_MAX 245000000
  #define CABAC_MAX_BITRATE 160000000
  #define CAVLC_MAX_BITRATE 220000000
-@@ -26,8 +40,11 @@
+@@ -26,8 +45,11 @@
  #define IN QcomIrisCapInputPort
  #define DYN QcomIrisCapDynamic
  #define MENU QcomIrisCapMenu
@@ -106,7 +111,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
  #ifndef HFI_PROP_DECODE_ORDER_OUTPUT
  #define HFI_PROP_DECODE_ORDER_OUTPUT 0x0300015b
  #endif
-@@ -54,7 +71,7 @@
+@@ -54,7 +76,7 @@
      {QcomIrisCapBitDepth, BIT_DEPTH_8, BIT_DEPTH_10, BIT_DEPTH_8, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, 0, SetNone},
      {QcomIrisCapRapFrame, 0, 1, 1, HFI_PROP_DEC_START_FROM_RAP_FRAME, IN, SetU32},
      /* 1: every picture out as soon as it is decoded (decode order) instead of held back for display order. */
@@ -115,7 +120,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
  };
  static const struct cap_def enc_caps[] = {
      {QcomIrisCapProfileH264, 0, 17, 4, HFI_PROP_PROFILE, OUT | MENU, SetProfile},
-@@ -63,7 +80,7 @@
+@@ -63,7 +85,7 @@
      {QcomIrisCapLevelHevc, 0, 12, 7, HFI_PROP_LEVEL, OUT | MENU, SetLevel},
      {QcomIrisCapStage, 1, 2, 2, HFI_PROP_STAGE, 0, SetStage},
      {QcomIrisCapHeaderMode, 0, 1, 1, HFI_PROP_SEQ_HEADER_MODE, OUT | MENU, SetHeaderModeGen2},
@@ -124,7 +129,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      {QcomIrisCapBitrate, 1, BITRATE_MAX, 20000000, HFI_PROP_TOTAL_BITRATE, OUT | IN | DYN, SetBitrateGen2},
      {QcomIrisCapBitratePeak, 1, BITRATE_MAX, 20000000, HFI_PROP_TOTAL_PEAK_BITRATE, OUT | IN | DYN, SetPeakBitrate},
      {QcomIrisCapBitrateMode, 0, 1, 0, HFI_PROP_RATE_CONTROL, OUT | MENU, SetBitrateModeGen2},
-@@ -167,6 +184,12 @@
+@@ -167,6 +189,12 @@
  static bool output_streaming(const struct qcom_iris_session *s) {return s->state == QcomIrisOutputStreaming || s->state == QcomIrisStreaming;}
  static bool input_streaming(const struct qcom_iris_session *s) {return s->state == QcomIrisInputStreaming || s->state == QcomIrisStreaming;}
  
@@ -137,7 +142,25 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
  static bool res_is_less_than(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh)
  {
      const uint32_t mbs = ((h + 15) / 16) * ((w + 15) / 16), ref = ((rh + 15) / 16) * ((rw + 15) / 16), side = rw > rh ? rw : rh;
-@@ -243,8 +266,7 @@
+@@ -192,8 +220,15 @@
+         return property_u32(s, s->caps[p].hfi_id, port, HFI_PAYLOAD_U32_ENUM, cap_value(s, p));
+     }
+     case SetLevel: {
+-        const enum qcom_iris_cap l = h264(s) ? QcomIrisCapLevelH264 : QcomIrisCapLevelHevc;
+-        return property_u32(s, s->caps[l].hfi_id, port, HFI_PAYLOAD_U32_ENUM, cap_value(s, l));
++        const enum qcom_iris_cap level_cap = h264(s) ? QcomIrisCapLevelH264 : QcomIrisCapLevelHevc;
++        uint32_t level = cap_value(s, level_cap);
++        /* S_PARM can follow S_FMT. Resolve the default at each START from the visible
++         * dimensions so the HEVC padding to 2176 lines does not hide a UHD frame. */
++        if (!client_set(s, level_cap) && s->crop_width == 3840 && s->crop_height == 2160 && s->frame_rate == 60) {
++            enum { H264_LEVEL_5_2 = 16, HEVC_LEVEL_5_1 = 8 };  /* V4L2 menu indices */
++            level = h264(s) ? H264_LEVEL_5_2 : HEVC_LEVEL_5_1;
++        }
++        return property_u32(s, s->caps[level_cap].hfi_id, port, HFI_PAYLOAD_U32_ENUM, level);
+     }
+     case SetHeaderModeGen2: {
+         uint32_t v;
+@@ -243,8 +278,7 @@
          const enum qcom_iris_cap i = min ? (h264(s) ? QcomIrisCapIFrameMinQpH264 : QcomIrisCapIFrameMinQpHevc)
                                           : (h264(s) ? QcomIrisCapIFrameMaxQpH264 : QcomIrisCapIFrameMaxQpHevc);
          const enum qcom_iris_cap p = (enum qcom_iris_cap)(i + 2), b = (enum qcom_iris_cap)(i + 4);
@@ -147,7 +170,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
          if (!enable) return 0;
          uint32_t v[3];
          const enum qcom_iris_cap each[3] = {i, p, b};
-@@ -258,9 +280,7 @@
+@@ -258,9 +292,7 @@
          if (output_streaming(s) && s->hfi_rc_type != HFI_RC_OFF) return 0;
          const enum qcom_iris_cap i = h264(s) ? QcomIrisCapIFrameQpH264 : QcomIrisCapIFrameQpHevc;
          const enum qcom_iris_cap p = (enum qcom_iris_cap)(i + 2), b = (enum qcom_iris_cap)(i + 4);
@@ -158,7 +181,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
          if (!enable) return 0;
          return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_32_PACKED,
                              cap_value(s, i) | cap_value(s, p) << 8 | cap_value(s, b) << 16 | enable << 24);
-@@ -347,12 +367,19 @@
+@@ -347,12 +379,19 @@
  static void apply_caps(struct qcom_iris_session *s)
  {
      for (unsigned id = 1; id < QcomIrisCapMax; ++id) {
@@ -181,7 +204,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      }
  }
  
-@@ -391,13 +418,19 @@
+@@ -391,13 +430,19 @@
      q.encoder = s->encoder;
      q.codec = s->codec;
      q.src_width = s->src_width; q.src_height = s->src_height;
@@ -202,7 +225,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      q.stage = cap_value(s, QcomIrisCapStage);
      q.b_frames = cap_value(s, QcomIrisCapBFrame);
      q.ltr_count = cap_value(s, QcomIrisCapLtrCount);
-@@ -520,7 +553,14 @@
+@@ -520,7 +565,14 @@
      if (b->handle) s->ops->release(s->ops->context, b->handle);
      __builtin_memset(b, 0, sizeof *b);
  }
@@ -218,7 +241,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
  static int release_internal(struct qcom_iris_session *s, uint32_t type)
  {
      for (unsigned k = 0; k < QcomIrisInternalMax; ++k) {
-@@ -535,9 +575,16 @@
+@@ -535,9 +587,16 @@
  /* iris_destroy_dequeued_internal_buffers */
  static void destroy_unqueued(struct qcom_iris_session *s, const uint32_t *types, unsigned n)
  {
@@ -238,7 +261,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
  }
  
  /* sm8550_dec_ip_int_buf_tbl: the partial data buffer belongs to AV1 alone, and the firmware says so of any other codec's. */
-@@ -598,6 +645,9 @@
+@@ -598,6 +657,9 @@
  {
      const uint32_t port = port_of(s, input);
      switch (type) {
@@ -248,7 +271,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      case HFI_PROP_RAW_RESOLUTION:
          return property_u32(s, type, port, HFI_PAYLOAD_32_PACKED, s->enc_raw_width << 16 | s->enc_raw_height);
      case HFI_PROP_BITSTREAM_RESOLUTION: {
-@@ -626,7 +676,8 @@
+@@ -626,7 +688,8 @@
      case HFI_PROP_CODED_FRAMES: s->src_subcr.coded_frames = HFI_BITMASK_FRAME_MBS_ONLY_FLAG;
          return property_u32(s, type, port, HFI_PAYLOAD_U32, HFI_BITMASK_FRAME_MBS_ONLY_FLAG);
      case HFI_PROP_LUMA_CHROMA_BIT_DEPTH:
@@ -258,7 +281,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
          return property_u32(s, type, port, HFI_PAYLOAD_U32, s->src_subcr.bit_depth);
      case HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT: s->src_subcr.fw_min_count = s->output_min_count;
          return property_u32(s, type, port, HFI_PAYLOAD_U32, s->output_min_count);
-@@ -677,16 +728,17 @@
+@@ -677,16 +740,17 @@
      default: return 0;
      }
  }
@@ -285,7 +308,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      HFI_PROP_AV1_FILM_GRAIN_PRESENT, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, HFI_PROP_SIGNAL_COLOR_INFO};
  static const uint32_t dec_out[] = {HFI_PROP_OPB_ENABLE, HFI_PROP_COLOR_FORMAT, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PROP_UBWC_STRIDE_SCANLINE};
  static const uint32_t enc_in[] = {HFI_PROP_COLOR_FORMAT, HFI_PROP_RAW_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LINEAR_STRIDE_SCANLINE,
-@@ -735,9 +787,14 @@
+@@ -735,9 +799,14 @@
      unsigned n;
      input_params(s, &list, &n);
      uint32_t payload[32] = {HFI_MODE_PORT_SETTINGS_CHANGE};
@@ -302,7 +325,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      if (r) return r;
      if (input) {s->ipsc_properties_set = true; return 0;}
      s->dst_subcr = s->src_subcr;
-@@ -899,7 +956,7 @@
+@@ -899,7 +968,7 @@
      const bool drain_active = (s->sub_state & QcomIrisSubDrain) && (s->sub_state & QcomIrisSubDrainLast);
      const bool drc_active = (s->sub_state & QcomIrisSubDrc) && (s->sub_state & QcomIrisSubDrcLast);
      destroy_unqueued(s, dec_output_internal, COUNT(dec_output_internal));
@@ -311,7 +334,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
          r = release_internal(s, QcomIrisBufDpb);
          if (r) return r;
      }
-@@ -915,8 +972,9 @@
+@@ -915,8 +984,9 @@
          for (unsigned t = 0; t < in_int_n; ++t) {r = release_internal(s, in_int[t]); if (r) return r;}
          for (unsigned t = 0; t < in_int_n; ++t) {r = create_internal(s, in_int[t]); if (r) return r;}
          for (unsigned t = 0; t < in_int_n; ++t) {r = queue_internal(s, in_int[t]); if (r) return r;}
@@ -323,7 +346,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      }
      if (s->state == QcomIrisInputStreaming && (s->sub_state & QcomIrisSubInputPause)) {
          r = resume(s, true, drain_active ? HFI_CMD_DRAIN : HFI_CMD_SETTINGS_CHANGE);
-@@ -1097,7 +1155,11 @@
+@@ -1097,7 +1167,11 @@
  static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hfi_packet *p)
  {
      if (p->payload_info == HFI_PAYLOAD_NONE) return;
@@ -336,13 +359,20 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      /* packets are 4-byte aligned in the queue; the buffer descriptor holds 64-bit fields */
      struct qcom_iris_hfi_buffer copy;
      __builtin_memcpy(&copy, p->payload, sizeof copy);
-@@ -1137,13 +1199,25 @@
+@@ -1137,13 +1211,32 @@
          }
          frame_flags(s, b->flags, &f);
          if (!f.data_size && !f.noshow && s->state == QcomIrisStreaming && !(b->flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST))) f.error = true;
 +        if (f.data_size && !f.error && !f.noshow &&
 +            (s->codec == QcomIrisCodecH264 || s->codec == QcomIrisCodecHevc)) {
 +            unsigned i = (s->encoder ? 0u : 2u) + (unsigned)s->codec;
++#ifdef KERNEL
++            /* Measure completion-to-completion at the HFI boundary. The
++             * video trial owns one session in each direction per codec. */
++            const uint64_t now = mach_absolute_time();
++            if (!q8b_iris_frames[i]) first_picture[i] = now;
++            q8b_iris_span[i] = now - first_picture[i];
++#endif
 +            q8b_iris_frames[i] = q8b_iris_frames[i] + 1;
 +        }
          if (s->ops->output_done) s->ops->output_done(s->ops->context, s, &f);
@@ -363,7 +393,7 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
      }
  }
  
-@@ -1271,6 +1345,7 @@
+@@ -1271,6 +1364,7 @@
          settings_change(s);
          break;
      case HFI_CMD_DRAIN:

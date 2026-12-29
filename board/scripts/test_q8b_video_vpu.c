@@ -154,7 +154,7 @@ static void setup(void)
     const struct qcom_iris_vpu_io io = {NULL, read_reg, write_reg, delay_us};
     model = (struct vpu_model){.ctrl = 1};
     qcom_iris_core_setup(&core, &ops, &io, &queues, uc + QCOM_IRIS_QUEUE_BYTES / 4, SfrBase, 4);
-    core.debug_level = 11;
+    core.debug_level = 0x08 | 0x10;  /* error and fatal */
 }
 
 static void expect_boot(bool resume)
@@ -242,7 +242,7 @@ static void cold_boot(void)
     assert(cmd[0] == 64 && cmd[9] == 0x03000001 && cmd[10] == 11);
     cmd += 64 / 4;
     assert(cmd[0] == 104 && cmd[9] == 0x0300000a && cmd[16] == 0);
-    assert(cmd[18] == 0x0300000b && cmd[25] == 11);
+    assert(cmd[18] == 0x0300000b && cmd[25] == 0x18);
     cmd += 104 / 4;
     assert(cmd[0] == 68 && cmd[9] == 0x03000002 && cmd[16] == 1);
     assert(header(QcomIrisCmdQ)->write_idx == (320 + 64 + 104 + 68) / 4);

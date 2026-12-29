@@ -19,7 +19,8 @@ enum : uint32_t {
     Capture = 9, Output = 10, UserPtr = 2, Key = 8, Error = 0x40, Last = 0x100000,
     H264 = 0x34363248, Hevc = 0x43564548, Vp9 = 0x30395056, Av1 = 0x31305641,
     Nv12 = 0x3231564e, P010 = 0x30313050, BFrames = 0x9909ca, Bitrate = 0x9909cf,
-    FrameRc = 0x9909d7, ForceKey = 0x9909e5, AvcProfile = 0x990a6b, HevcProfile = 0x990b67,
+    FrameRc = 0x9909d7, ForceKey = 0x9909e5, AvcLevel = 0x990a67, AvcProfile = 0x990a6b,
+    HevcProfile = 0x990b67, HevcLevel = 0x990b68,
 };
 constexpr int IoError = 5, Busy = 16, Invalid = 22;
 
@@ -41,7 +42,7 @@ struct Buffer {
 static_assert(sizeof(Format) == 208 && sizeof(Buffer) == 152);
 
 struct Packet {
-    uint32_t type, port, value, second;
+    uint32_t type, port, payloadType, value, second;
     qcom_iris_hfi_buffer buffer;
 };
 struct Event {
@@ -190,6 +191,7 @@ int QcomIrisDeviceSend(const void *bytes, uint32_t size) {
         Packet entry = {};
         entry.type = p->type;
         entry.port = p->port;
+        entry.payloadType = p->payload_info;
         if (p->size >= sizeof(*p) + 4) entry.value = p->payload[0];
         if (p->size >= sizeof(*p) + 8) entry.second = p->payload[1];
         if (p->type == HFI_CMD_BUFFER) {
@@ -349,6 +351,7 @@ static void encode(uint32_t codec) {
     assert(io(Enc, id, SParm, rate) == Busy);
     assert(!io(Enc, id, GParm, rate) && rate[4] == 60);
     assert(last(HFI_PROP_FRAME_RATE, HFI_PORT_BITSTREAM).value == 60u << 16);
+    assert(last(HFI_PROP_LEVEL, HFI_PORT_BITSTREAM).value == (hevc ? 7u : 14u)); // 1080p60 defaults
     assert(last(HFI_PROP_RAW_RESOLUTION, HFI_PORT_RAW).value == (1920u << 16 | 1080));
     assert(last(HFI_PROP_COLOR_FORMAT, HFI_PORT_RAW).value == HFI_COLOR_FMT_NV12);
     assert(last(HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW).value == (2048u << 16 | 1088));
@@ -447,6 +450,41 @@ static void encode(uint32_t codec) {
     closingId = 0;
 }
 
+static void encode4k60(uint32_t codec, bool explicitLevel) {
+    sent.clear();
+    uint32_t id;
+    assert(!iris_media_open(Enc, &id));
+    auto coded = format(Capture, codec, 3840, 2160);
+    auto raw = format(Output, Nv12, 3840, 2160);
+    assert(!io(Enc, id, SFmt, coded) && !io(Enc, id, SFmt, raw));
+    uint32_t rate[51] = {Output, 0, 0, 1, 60};
+    uint32_t bitrate[] = {Bitrate, 32000000};
+    assert(!io(Enc, id, SParm, rate) && !io(Enc, id, SCtrl, bitrate));
+
+    const bool hevc = codec == Hevc;
+    // V4L2 menu indices. A client may explicitly request HEVC 5.2 or AVC 6.0.
+    uint32_t level[] = {hevc ? HevcLevel : AvcLevel, hevc ? 9u : 17u};
+    if (explicitLevel) assert(!io(Enc, id, SCtrl, level));
+    const uint32_t defaultLevel = hevc ? 8u : 16u; // HEVC 5.1, AVC 5.2
+    const uint32_t expectedLevel = explicitLevel ? level[1] : defaultLevel;
+    assert(request(id, Output, 4).plane.length == 3840 * 2176 * 3 / 2);
+    assert(request(id, Capture, 6).plane.length == 3840 * 2176 * 3 / 4);
+    uint32_t first = hevc ? Capture : Output, second = hevc ? Output : Capture;
+    for (uint32_t port : {first, second}) {
+        assert(!io(Enc, id, StreamOn, port));
+        const auto &packet = last(HFI_PROP_LEVEL, HFI_PORT_BITSTREAM);
+        assert(packet.payloadType == HFI_PAYLOAD_U32_ENUM && packet.value == expectedLevel);
+    }
+    const auto &fps = last(HFI_PROP_FRAME_RATE, HFI_PORT_BITSTREAM);
+    assert(fps.payloadType == HFI_PAYLOAD_Q16 && fps.value == 60u << 16);
+    assert(last(HFI_PROP_TOTAL_BITRATE, HFI_PORT_RAW).value == bitrate[1]);
+    assert(last(HFI_PROP_STAGE, HFI_PORT_NONE).value == 2);
+    assert(last(HFI_PROP_RAW_RESOLUTION, HFI_PORT_RAW).value == (3840u << 16 | 2160));
+    assert(last(HFI_PROP_BITSTREAM_RESOLUTION, HFI_PORT_BITSTREAM).value == (3840u << 16 | (hevc ? 2176u : 2160u)));
+    assert(last(HFI_PROP_CROP_OFFSETS, HFI_PORT_BITSTREAM).second == (hevc ? 16u : 0u));
+    assert(!iris_media_close(Enc, id) && !session && !mappings && !allocations);
+}
+
 static void partialStart() {
     sent.clear();
     uint32_t id;
@@ -491,8 +529,11 @@ int main() {
     iris_media_set_sink(Enc, sink, nullptr);
     checkFormats();
     failedSetup();
-    encode(H264);
-    encode(Hevc);
+    for (auto codec : {H264, Hevc}) {
+        encode4k60(codec, false);
+        encode4k60(codec, true);
+        encode(codec);
+    }
     partialStart();
-    puts("PASS Q8B IrisMedia Gen2 formats, AVC/HEVC packets, range, USERPTR, offsets, drain, retry and teardown");
+    puts("PASS Q8B IrisMedia Gen2 formats, AVC/HEVC 1080p60 and 4K60 packets, range, USERPTR, offsets, drain, retry and teardown");
 }

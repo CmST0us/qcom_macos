@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import shlex
 import struct
 import subprocess
@@ -129,17 +130,20 @@ class RadioTests(unittest.TestCase):
         self.enterContext(patch.dict(CYCLE["main"].__globals__, ROOT=self.root, TRIAL=self.root / "trial",
                                      CAPTURES=self.root / "captures"))
 
-    def stage_runtime(self, variant="radio", *, kernel=KERNEL, extra=""):
+    def stage_runtime(self, variant="radio", *, kernel=KERNEL, extra="", video_job=None, video_marker=b""):
         native = self.root / "build/m5/native-runtime"
         directory = native / variant
         directory.mkdir(parents=True, exist_ok=True)
+        variant = variant.removesuffix("-4k60")
         files, cache = {"radio": (self.files, self.cache),
                         "radio-h4": (self.h4_files, self.h4_cache),
                         "auth": (self.auth, self.auth_cache)}[variant.removeprefix("video-") if variant != "video" else "auth"]
         if variant.startswith("video"):
             video, module = diagnostic_fixture(runtime.VIDEO_JOB, runtime.VIDEO_PROGRAM, login=False,
                 payload=b"kern.q8b_video_note\0--resume\0_VTCompressionSessionCreate\0_VTDecompressionSessionCreate\0"
-                        b"RequireHardwareAcceleratedVideoEncoder\0RequireHardwareAcceleratedVideoDecoder\0")
+                        b"RequireHardwareAcceleratedVideoEncoder\0RequireHardwareAcceleratedVideoDecoder\0" + video_marker)
+            if video_job is not None:
+                video[f"Library/LaunchDaemons/{runtime.VIDEO_JOB}.plist"] = (0o644, video_job)
             files = {**files, **video}
             fifth, = struct.unpack_from("<I", cache, 20)
             records = [record for record, in struct.iter_unpack("24s", cache[fifth + 24:])]
@@ -185,10 +189,80 @@ class RadioTests(unittest.TestCase):
             self.assertTrue(runtime.video_trial(trial))
             self.assertEqual(trial["video_height"], 1080)
             self.assertIs(trial["video_resume"], True)
+            self.assertNotIn("video_frames", trial)
+            self.assertNotIn("video_fps", trial)
+            legacy = dict(trial)
+            del legacy["video_resume"], legacy["video_height"]
+            self.assertTrue(runtime.video_trial(legacy))
             self.assertIs(runtime.radio_trial(trial), wlan)
             self.assertLessEqual(len(trial["boot_args"]), 990)
             with self.assertRaises(ValueError):
                 runtime.video_trial(dict(trial, video_test=False))
+
+    def test_video_runtime_publishes_both_modes_and_checks_staged_4k60(self):
+        package = runpy.run_path(str(ROOT / "scripts/30-storage/build-m4-runtime.py"))["package"]
+        native = self.root / "NativeAdrenoMetal.bundle"
+        native.mkdir()
+        dest = self.root / "build/m5/native-runtime"
+        jobs = {}
+        hashes = {}
+
+        def record(work, out, records, graphics, *, extra_dirs=()):
+            plist = work / "jobs" / f"{runtime.VIDEO_JOB}.plist"
+            if out == dest:
+                self.assertFalse(plist.exists())
+                return
+            jobs[out.name] = plist.read_bytes()
+            hashes[out.name] = tuple(records)
+
+        radio = Mock(return_value="radio")
+        h4 = Mock(return_value=([], ["h4"]))
+        with patch.dict(package.__globals__, NATIVE=native, GPU_OUTPUT={4: dest}, run=Mock(), sign=Mock(),
+                        cdhash=lambda path: path.name, write_runtime=record, radio_service=radio, radio_h4_userland=h4):
+            package(self.root / "work", False, 4, video=True, radio=True)
+        radio.assert_called_once()
+        h4.assert_called_once()
+        self.assertEqual(len(jobs), 6)
+        kernel = KERNEL + VIDEO_MARKERS + b" [q8b-vpu] rate=%u"
+        marker = b"--4k60\0"
+        for name, bt, wired in (("video", "probe", False), ("video-radio", "probe", True),
+                                ("video-radio-h4", "h4", True)):
+            self.assertEqual(hashes[name], hashes[name + "-4k60"])
+            boot_args = []
+            for suffix, mode in (("", "--1080p"), ("-4k60", "--4k60")):
+                variant = name + suffix
+                with self.subTest(variant=variant):
+                    job = jobs[variant]
+                    self.assertEqual(plistlib.loads(job)["ProgramArguments"],
+                                     ["/" + runtime.VIDEO_PROGRAM, mode, "--resume"])
+                    self.stage_runtime(variant, kernel=kernel, video_job=job, video_marker=marker)
+                    trial = self.pack(dpu=3, ram_seed=self.seed, bt=bt, wlan=wired, lan=wired)
+                    self.assertTrue(runtime.video_trial(trial, expect_4k60=bool(suffix)))
+                    self.assertIs(runtime.radio_trial(trial), wired)
+                    self.assertEqual(trial["boot_args"].split().count("q8v=1"), 1)
+                    boot_args.append(trial["boot_args"].replace(trial["tag"], ""))
+                    if suffix:
+                        self.assertEqual((trial["video_height"], trial["video_frames"], trial["video_fps"]),
+                                         (2160, 600, 60))
+                        self.assertIs(trial["video_resume"], True)
+            self.assertEqual(len(set(boot_args)), 1)
+
+        with self.assertRaisesRegex(SystemExit, "rate="):
+            self.stage_runtime("video-4k60", kernel=KERNEL + VIDEO_MARKERS, video_job=jobs["video-4k60"],
+                               video_marker=marker)
+        with self.assertRaisesRegex(SystemExit, "signed video helper"):
+            self.stage_runtime("video-4k60", kernel=kernel, video_job=jobs["video-4k60"])
+        with self.assertRaisesRegex(SystemExit, "launchd"):
+            self.stage_runtime("video-4k60", kernel=kernel, video_job=jobs["video"], video_marker=marker)
+        meta = self.stage_runtime("video-4k60", kernel=kernel, video_job=jobs["video-4k60"], video_marker=marker)
+        (self.stage / "manifest.json").write_text(json.dumps(dict(meta, video_frames=599)))
+        with self.assertRaisesRegex(SystemExit, "M7_4K60"):
+            self.pack()
+        for key in ("video_height", "video_frames", "video_fps", "video_resume"):
+            del meta[key]
+        (self.stage / "manifest.json").write_text(json.dumps(meta))
+        with self.assertRaisesRegex(SystemExit, "launchd"):
+            self.pack()
 
     def test_radio_and_auth_use_distinct_network_paths_and_fit_the_efi_budget(self):
         seeds = ((None, False), (self.seed, True), (self.seed, False))

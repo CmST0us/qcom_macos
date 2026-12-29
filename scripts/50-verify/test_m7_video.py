@@ -1,4 +1,6 @@
 """Separate firmware, transport and pixel evidence must all be present."""
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import runpy
 import sys
@@ -24,6 +26,32 @@ SLOT = """[video] 6 0 24000102 92 92 1 0 0 1 1 0 0 0/0 7 0 512 0 video-firmware.
 
 
 class VideoTests(unittest.TestCase):
+    def test_uhd_requires_both_timers_all_frames_and_pixels(self):
+        probe = LOG.replace("640 height=480", "3840 height=2160").replace("=12 ", "=600 ")
+        probe = probe.replace("stage=done status=0 rc=0", "stage=done status=0 rc=0 fps=60 enc_ns=10000000000 dec_ns=7000000000")
+        slot = SLOT.replace("12/12", "600/600").replace("48", "2400")
+        slot += ("[video timing] khz=560000/840000/1680000 idle_error=0 "
+                 "enc_ns=9983333333/9970000000 dec_ns=6800000000/6900000000\n")
+        rows = video["check_probe"](probe, uhd=True)
+        video["check_hardware"](slot, uhd=True)
+        with redirect_stdout(StringIO()) as output:
+            video["check_rates"](rows, slot)
+        self.assertIn("VT=60.000 FPS", output.getvalue())
+        for before, after in (("verified=600", "verified=599"), ("fps=60", "fps=30"),
+                              ("enc_ns=10000000000", "enc_ns=0"), ("height=2160", "height=2176")):
+            with self.subTest(field=before), self.assertRaises(ValueError):
+                video["check_probe"](probe.replace(before, after, 1), uhd=True)
+        for before, after in (("600/600", "599/600"), ("600/600", "601/600"), ("2400 2400", "2399 2399")):
+            with self.assertRaises(ValueError):
+                video["check_hardware"](slot.replace(before, after, 1), uhd=True)
+        slow = video["check_probe"](probe.replace("10000000000", "10000000001", 1), uhd=True)
+        for samples, evidence in ((slow, slot), (rows, slot.replace("9983333333", "9983333334")),
+                                  (rows, slot.replace("6900000000", "7000000001")),
+                                  (rows, slot.replace("560000/840000/1680000", "240000/360000/720000")),
+                                  (rows, slot.replace("idle_error=0", "idle_error=1"))):
+            with redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                video["check_rates"](samples, evidence)
+
     def test_both_codecs_and_valid_picture_counts(self):
         self.assertEqual([x[0] for x in video["check_probe"](LOG)], ["h264", "hevc"])
         self.assertIn("enc=12/12", video["check_hardware"](SLOT)[1])

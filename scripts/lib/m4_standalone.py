@@ -38,6 +38,9 @@ RADIO_JOB = "org.unixnu.q8b.radio"
 VIDEO_JOB = "org.unixnu.q8b.video"
 VIDEO_PROGRAM = "Library/PrivilegedHelperTools/q8b-video"
 VIDEO_FILES = {VIDEO_PROGRAM.encode(), f"Library/LaunchDaemons/{VIDEO_JOB}.plist".encode()}
+VIDEO_1080P = dict(video_test=True, video_height=1080, video_resume=True)
+VIDEO_4K60 = dict(video_test=True, video_height=2160, video_resume=True, video_frames=600, video_fps=60)
+VIDEO_4K60_SUFFIX = "-4k60"
 RADIO_PROGRAM = "Library/PrivilegedHelperTools/q8b-radio"
 RADIO_FILES = {RADIO_PROGRAM.encode(), f"Library/LaunchDaemons/{RADIO_JOB}.plist".encode()}
 RADIO_H4_TYPE0 = b"lib/QcaBTType0.dylib"
@@ -318,15 +321,27 @@ def radio_trial(trial):
     return True
 
 
-def validate_video_kernel(kernel):
+def validate_video_kernel(kernel, *, video_4k60=False):
     markers = (b"[q8b-vpu] stage=", b"AppleVideoToolboxParavirtualizationDriver", b"q8b_video_note",
                b"com.unixnu.videodecoder.iris.avc", b"com.unixnu.videodecoder.iris.hevc",
                b"com.unixnu.videoencoder.iris.avc", b"com.unixnu.videoencoder.iris.hevc")
     if any(marker not in kernel for marker in markers):
         raise SystemExit("Rebuild m7-kernel with Q8B Iris and VideoToolbox support")
+    if video_4k60 and b"[q8b-vpu] rate=" not in kernel:
+        raise SystemExit("Rebuild m7-kernel for M7_4K60 (missing [q8b-vpu] rate=)")
 
 
-def video_trial(trial):
+def video_4k60_profile(meta):
+    # Early 480p and 1080p captures predate the frame-rate and resume fields.
+    height = meta.get("video_height", 480)
+    if type(height) is int and height in (480, 1080) and "video_frames" not in meta and "video_fps" not in meta:
+        return False
+    if any(type(meta.get(key)) is not type(value) or meta[key] != value for key, value in VIDEO_4K60.items()):
+        raise ValueError("M7_4K60 需要 2160p、60 FPS、600 帧和唤醒试验")
+    return True
+
+
+def video_trial(trial, *, expect_4k60=None):
     words = trial["boot_args"].split()
     enabled = trial.get("video_test", False)
     selectors = [word for word in words if word.partition("=")[0] == "q8v"]
@@ -336,6 +351,12 @@ def video_trial(trial):
                     or trial.get("motion_test") or "snapshot" in trial or "persistent_login" in trial
                     or not {"q8b-ram=1", "data-persist=0", "q8b-gpu=4", "q8b-uart=1"}.issubset(words)):
         raise ValueError("VPU 硬件自测需要原生 Metal 和独立 RAM 启动")
+    video_4k60 = video_4k60_profile(trial)
+    if expect_4k60 is not None:
+        if video_4k60 != expect_4k60:
+            raise ValueError("试验清单与 M7_4K60 选择不一致")
+        if enabled and (trial.get("video_resume") is not True or trial.get("video_height") not in (1080, 2160)):
+            raise ValueError("新 M7_VIDEO 试验需要指定分辨率并启用唤醒")
     return enabled
 
 
@@ -585,7 +606,7 @@ def _check_radio_h4(entries):
     return [type0_hash, tool_hash, daemon_hash]
 
 
-def _check_diagnostic(entries, label, program, *, user=None):
+def _check_diagnostic(entries, label, program, *, user=None, video_4k60=False):
     agent = label == MOTION_JOB
     folder = "LaunchAgents" if agent else "LaunchDaemons"
     try:
@@ -603,13 +624,15 @@ def _check_diagnostic(entries, label, program, *, user=None):
         expected["ProgramArguments"].append("--ram-motion")
         expected.update(ProcessType="Interactive", LimitLoadToSessionType="Aqua")
     if label == VIDEO_JOB:
-        expected["ProgramArguments"].extend(("--1080p", "--resume"))
+        expected["ProgramArguments"].extend(("--4k60" if video_4k60 else "--1080p", "--resume"))
     job = _load_plist(plist, "diagnostic launchd")
     if label == RADIO_JOB and job.get("ProcessType") == "Interactive":
         expected["ProcessType"] = "Interactive"
     if job != expected or job["RunAtLoad"] is not True or job["LaunchOnlyOnce"] is not True:
         raise SystemExit("Unexpected diagnostic launchd job")
     end, limit, signature, symtab = _probe_commands(binary)
+    if video_4k60 and b"--4k60\0" not in binary[end:limit]:
+        raise SystemExit("Rebuild m7-runtime with --4k60 in the signed video helper")
     if label == VIDEO_JOB and any(key not in binary[:limit] for key in (
             b"kern.q8b_video_note\0", b"--resume\0", b"_VTCompressionSessionCreate", b"_VTDecompressionSessionCreate",
             b"RequireHardwareAcceleratedVideoEncoder", b"RequireHardwareAcceleratedVideoDecoder")):
@@ -723,9 +746,11 @@ def _check_m5_binaries(files, entries, gpu_mode):
 
 def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False, motion=False,
                       radio=False, usb_bt=False, trial_flags=None, require_renderer=False, gpu_mode=0, resident=False,
-                      dpu_mode=0, bt="probe", lan=False, video=False) -> set[bytes]:
+                      dpu_mode=0, bt="probe", lan=False, video=False, video_4k60=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
+    if type(video_4k60) is not bool or (video_4k60 and not video):
+        raise SystemExit("M7_4K60 requires an M7_VIDEO RAM trial")
     if type(usb_bt) is not bool or (usb_bt and not radio):
         raise SystemExit("M6_BT=usb requires an M6_RADIO trial")
     if type(lan) is not bool or (lan and not radio):
@@ -767,7 +792,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if motion:
         helpers.append(_check_diagnostic(entries, MOTION_JOB, MOTION_PROGRAM))
     if video:
-        helpers.append(_check_diagnostic(entries, VIDEO_JOB, VIDEO_PROGRAM))
+        helpers.append(_check_diagnostic(entries, VIDEO_JOB, VIDEO_PROGRAM, video_4k60=video_4k60))
     if radio:
         marker = {"load": b"--preload\0", "auto": b"system=auto", "h4": b"--relay\0"}.get(bt)
         if marker or lan:
@@ -819,20 +844,20 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         if motion:
             trial_flags["motion_test"] = True
         if video:
-            trial_flags["video_test"] = True
-            trial_flags["video_height"] = 1080
-            trial_flags["video_resume"] = True
+            trial_flags.update(VIDEO_4K60 if video_4k60 else VIDEO_1080P)
         if radio:
             trial_flags["radio_test"] = True
     return files
 
 
 def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None, gpu_mode=0, resident=False,
-                      dpu_mode=0, motion=False, radio=False, usb_bt=False, bt="probe", lan=False, video=False) -> int:
+                      dpu_mode=0, motion=False, radio=False, usb_bt=False, bt="probe", lan=False, video=False,
+                      video_4k60=False) -> int:
     """Check the selected graphics runtime and return the expected BootLog A files count."""
     files = validate_sidecars(addon, trust, auth=auth, trial_flags=trial_flags,
                               require_renderer=True, gpu_mode=gpu_mode, resident=resident, dpu_mode=dpu_mode,
-                              motion=motion, radio=radio, usb_bt=usb_bt, bt=bt, lan=lan, video=video)
+                              motion=motion, radio=radio, usb_bt=usb_bt, bt=bt, lan=lan, video=video,
+                              video_4k60=video_4k60)
     return len(files)
 
 

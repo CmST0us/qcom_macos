@@ -18,7 +18,7 @@ from m4_activation import IMAGE_UUID  # noqa: E402
 from m4_standalone import (ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM,  # noqa: E402
                            LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM,
                            MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, RADIO_JOB, RADIO_PROGRAM,
-                           VIDEO_JOB, VIDEO_PROGRAM)
+                           VIDEO_4K60_SUFFIX, VIDEO_JOB, VIDEO_PROGRAM)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
 QCA_BT = TOP / "third_party/QcaBluetooth"
@@ -206,8 +206,6 @@ def diagnostic_service(work, label, program, source, flags, *, user=None):
     if label == RADIO_JOB:
         # USB controller firmware must be ready before the system opens HCI.
         job["ProcessType"] = "Interactive"
-    if label == VIDEO_JOB:
-        job["ProgramArguments"].extend(("--1080p", "--resume"))
     if label == MOTION_JOB:
         job["ProgramArguments"].append("--ram-motion")
         job.update(ProcessType="Interactive", LimitLoadToSessionType="Aqua")
@@ -238,6 +236,16 @@ def write_runtime(work, out, hashes, graphics, *, extra_dirs=()):
     for path in (addon, trust, work / "original.trustcache"):
         print(f"{out.name}/{path.name} {path.stat().st_size} bytes {digest(path)}")
         path.replace(out / path.name)
+
+
+def write_video_variants(work, out, hashes, graphics, *, extra_dirs=()):
+    # Both trials use the same signed helpers and trust records. Only the launchd job differs.
+    path = work / "jobs" / f"{VIDEO_JOB}.plist"
+    job = plistlib.loads(path.read_bytes())
+    for suffix, mode in (("", "--1080p"), (VIDEO_4K60_SUFFIX, "--4k60")):
+        job["ProgramArguments"] = ["/" + VIDEO_PROGRAM, mode, "--resume"]
+        path.write_bytes(plistlib.dumps(job))
+        write_runtime(work, out.with_name(out.name + suffix), hashes, graphics, extra_dirs=extra_dirs)
 
 
 def package(work, host, gpu=0, *, radio=False, video=False):
@@ -452,21 +460,23 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
         test = diagnostic_service(auth, METAL_TEST_JOB, METAL_TEST_PROGRAM, "q8b_metal_test.m", metal_flags)
         base_hashes = [*hashes, account, loginlog, test]
         prefix = ""
+        write_trial = write_runtime
         if video:
             flags = ["-framework", "CoreFoundation", "-framework", "CoreMedia",
                      "-framework", "CoreVideo", "-framework", "VideoToolbox", "-framework", "IOSurface"]
             base_hashes.append(diagnostic_service(auth, VIDEO_JOB, VIDEO_PROGRAM, "q8b_video.c", flags))
-            write_runtime(auth, GPU_OUTPUT[gpu] / "video", base_hashes, graphics)
+            write_trial = write_video_variants
+            write_trial(auth, GPU_OUTPUT[gpu] / "video", base_hashes, graphics)
             if not radio:
                 return
             prefix = "video-"
         if radio:
             helper = radio_service(auth)
             base_hashes.append(helper)
-            write_runtime(auth, GPU_OUTPUT[gpu] / (prefix + "radio"), base_hashes, graphics)
+            write_trial(auth, GPU_OUTPUT[gpu] / (prefix + "radio"), base_hashes, graphics)
             h4_dirs, h4_hashes = radio_h4_userland(auth)
-            write_runtime(auth, GPU_OUTPUT[gpu] / (prefix + "radio-h4"), [*base_hashes, *h4_hashes],
-                          graphics, extra_dirs=h4_dirs)
+            write_trial(auth, GPU_OUTPUT[gpu] / (prefix + "radio-h4"), [*base_hashes, *h4_hashes],
+                        graphics, extra_dirs=h4_dirs)
             return
         write_runtime(auth, GPU_OUTPUT[gpu] / "auth", base_hashes, graphics)
         if gpu == 4:

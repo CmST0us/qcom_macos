@@ -16,7 +16,7 @@
  #include <IOKit/IOLib.h>
  #include <IOKit/IODeviceMemory.h>
  #include <IOKit/IOBufferMemoryDescriptor.h>
-@@ -13,33 +10,32 @@
+@@ -13,50 +10,52 @@
  #include <kern/clock.h>
  #include <pexpert/pexpert.h>
  #include <sys/errno.h>
@@ -54,11 +54,13 @@
   * translation), [3] the step's result, [4] the physical address bits the VPU's table reaches. */
  volatile int32_t native_video_alloc[5];
 -/* The firmware's last debug messages (log-video=1 asks it for errors, fatal and high ones), newest last. */
-+/* The firmware's last debug messages (RAM trials request errors, fatal and high ones), newest last. */
++/* Firmware debug messages, newest last. RAM trials request errors and fatal diagnostics. */
  char native_video_fw_text[4][100];
  volatile uint32_t native_video_fw_lines;
- /* Its error messages (VFW_E), whole: the first two kept, then the newest four. */
-@@ -48,15 +44,13 @@
+-/* Its error messages (VFW_E), whole: the first two kept, then the newest four. */
++/* Its error and fatal messages (VFW_E/F), whole: the first two kept, then the newest four. */
+ char native_video_fw_error[6][200];
+ volatile uint32_t native_video_fw_errors;
  }
  
  namespace {
@@ -75,12 +77,17 @@
 +constexpr uint32_t kIntid = 32 + QCOM_IRIS_SPI, kRscTcs = 0xd00;
 +// apps_rsc DRV 2: only TCS 0 and 1 are active. Q8B does not use the sleep/wake sets.
 +constexpr unsigned kOwnedTcs = 1, kPollBudget = 1000;
-+constexpr uint32_t kLevelNominal = 256;
++// sc8280xp.dtsi: the 560 MHz OPP requires MX NOM and MMCX TURBO_L1.
++// sm8250_bw_table_dec is also the SC8280XP table. Round 2,403 MB/s up
++// to the next 2.4 MB/s MM1 unit. Keep the board's idle floor on suspend.
++constexpr uint32_t kLevelNominal = 256, kLevelTurboL1 = 416;
++constexpr uint32_t kVideoPeak = (2403000u + 2399u) / 2400u;
++constexpr uint32_t kBcmCommit = (1u << 30) | (1u << 29);
 +constexpr uint32_t kSmmuSize = 0x100000;
  enum Stage {StMapped = 1, StDomain, StQueues, StInterrupt, StThreads, StReady};
  
  struct Window {IOMemoryMap *map; volatile uint8_t *va; uint64_t size;};
-@@ -67,7 +61,7 @@
+@@ -67,7 +66,7 @@
      if (memory) memory->release();
      w.va = w.map ? reinterpret_cast<volatile uint8_t *>(w.map->getVirtualAddress()) : nullptr;
      w.size = size;
@@ -89,7 +96,7 @@
  }
  void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
  void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
-@@ -148,9 +142,8 @@
+@@ -148,13 +147,13 @@
      IOLock *lock;
      struct qcom_iris_core core;
      struct qcom_iris_vpu_io vpuIo;
@@ -101,7 +108,12 @@
      struct qcom_iris_mmu mmu;
      TablePages tables;
      QcomIrisBuffer uc;
-@@ -166,10 +159,6 @@
+     bool voted, ready, initSignalled;
++    uint32_t idleMmcx;
+     IOSimpleLock *irqLock;
+     unsigned irqDepth;
+     volatile uint32_t irqPending;
+@@ -166,10 +165,6 @@
  uint32_t vpuRead(void *, uint32_t offset) {return rd(v.vpu, offset);}
  void vpuWrite(void *, uint32_t offset, uint32_t value) {wr(v.vpu, offset, value);}
  void delayUs(void *, unsigned us) {IODelay(us);}
@@ -112,7 +124,7 @@
  int kitRead32(void *, size_t at, uint32_t *value) {if (at + 4 > v.smmu.size) return 1; *value = rd(v.smmu, at); return 0;}
  int kitRead64(void *, size_t at, uint64_t *value)
  {
-@@ -218,38 +207,74 @@
+@@ -218,38 +213,79 @@
  bool scmOk(const ScmResult &r) {return r.x0 == 0 && r.x1 == 0;}
  constexpr uint32_t kSvcBoot = 0x01, kBootSetRemoteState = 0x0a, kSvcMp = 0x0c, kMpVideoVar = 0x08;
  
@@ -192,9 +204,11 @@
 +        QcomRpmhResource mmcx, mx, mm1;
 +        uint32_t mmcxLevel = 0, mxLevel = 0;
 +        ok = !qcom_cmd_db_find(db, kCmdDbSize, "mmcx.lvl", &mmcx) && mmcx.address == 0x30080 &&
-+             !qcom_rpmh_level_index(&mmcx, kLevelNominal, &mmcxLevel) &&
++             !qcom_rpmh_level_index(&mmcx, kLevelNominal, &v.idleMmcx) &&
++             !qcom_rpmh_level_index(&mmcx, kLevelTurboL1, &mmcxLevel) &&
++             mmcx.levels[mmcxLevel] >= kLevelTurboL1 &&
 +             !qcom_cmd_db_find(db, kCmdDbSize, "mx.lvl", &mx) && mx.address == 0x30010 &&
-+             !qcom_rpmh_level_index(&mx, kLevelNominal, &mxLevel) &&
++             !qcom_rpmh_level_index(&mx, kLevelNominal, &mxLevel) && mx.levels[mxLevel] >= kLevelNominal &&
 +             !qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1) && mm1.address == 0x50038;
          if (ok) {
 -            send(mxc.address, mxcLevel);
@@ -205,13 +219,16 @@
 +            native_video_stats[14] = ok ? 2 : 0;
 +            if (ok) ok = sendVote(layout, mmcx.address, mmcxLevel);
 +            if (ok) native_video_stats[14] = 3;
-+            // MM1 is the video path BCM on Q8B. 2.4 MB/s per unit; vote 1.2 GB/s peak.
-+            if (ok) ok = sendVote(layout, mm1.address, (1u << 30) | (1u << 29) | 500u);
++            if (ok && !sendVote(layout, mm1.address, kBcmCommit | kVideoPeak)) {
++                // No clocks have started. Roll back the raised MMCX vote.
++                if (!sendVote(layout, mmcx.address, v.idleMmcx)) native_video_stats[21] = 1;
++                ok = false;
++            }
 +            if (ok) native_video_stats[14] = 7;
          }
      }
      unmap(dbw);
-@@ -258,94 +283,94 @@
+@@ -258,94 +294,128 @@
      return ok;
  }
  
@@ -233,6 +250,21 @@
 +    return result;
 +}
 +
++void idleVotes()
++{
++    if (!v.voted) return;
++    if (!v.cc.idle()) {
++        native_video_stats[21] = 1;
++        return;
++    }
++    const QcomRscLayout layout = qcom_rsc_layout(rd(v.rsc, 0));
++    v.voted = false;
++    if (!sendVote(layout, 0x50038, kBcmCommit | 500u) || !sendVote(layout, 0x30080, v.idleMmcx)) {
++        native_video_stats[21] = 1;
++        IOLog("[q8b-vpu] failed to restore idle votes\n");
++    }
++}
++
  int powerOnController(void *)
  {
 -    if (!vote()) return -EIO;
@@ -241,17 +273,22 @@
 -        return -EIO;
 -    }
 +    if (!vote()) return powerResult(-EIO);
-+    return powerResult(v.cc.controllerOn());
++    const int rc = powerResult(v.cc.controllerOn());
++    if (rc) idleVotes();
++    return rc;
 +}
-+int powerOnHardware(void *) {return powerResult(v.cc.hardwareOn());}
-+int setHwmode(void *) {return powerResult(v.cc.hwmode());}
-+void powerOffHardware(void *) {v.cc.hardwareOff();}
-+void powerOffController(void *) {v.cc.controllerOff();}
-+
-+int fileRead(void *, uint64_t offset, void *to, size_t length)
++int powerOnHardware(void *)
 +{
-+    if (offset > q8b_iris_firmware_size || length > q8b_iris_firmware_size - offset) return EINVAL;
-+    memcpy(to, q8b_iris_firmware + offset, length);
++    const int rc = powerResult(v.cc.hardwareOn());
++    if (rc) return rc;
++    const uint32_t l = rd(v.videocc, 0x430) & 0xffff, alpha = rd(v.videocc, 0x46c) & 0xffff;
++    const uint32_t pll = (uint32_t)(((uint64_t(l) << 16 | alpha) * 19200) >> 16);
++    const uint32_t codec = pll / ((rd(v.videocc, 0xd54) & 15) + 1);
++    const uint32_t controller = pll / ((rd(v.videocc, 0xc54) & 15) + 1);
++    native_video_stats[18] = (int32_t)codec;
++    native_video_stats[19] = (int32_t)controller;
++    native_video_stats[20] = (int32_t)pll;
++    IOLog("[q8b-vpu] rate=%u controller=%u pll=%u kHz mm1=%u\n", codec, controller, pll, kVideoPeak);
      return 0;
  }
 -int powerOnHardware(void *)
@@ -270,6 +307,20 @@
 -
 -int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sheng_fw_read(context, offset, to, length);}
 -// iris_load_fw_to_memory (qcom_mdt_load: metadata, memory setup, segments) and iris_fw_load (authentication, content protection)
++int setHwmode(void *) {return powerResult(v.cc.hwmode());}
++void powerOffHardware(void *) {v.cc.hardwareOff();}
++void powerOffController(void *)
++{
++    v.cc.controllerOff();
++    idleVotes();
++}
++
++int fileRead(void *, uint64_t offset, void *to, size_t length)
++{
++    if (offset > q8b_iris_firmware_size || length > q8b_iris_firmware_size - offset) return EINVAL;
++    memcpy(to, q8b_iris_firmware + offset, length);
++    return 0;
++}
 +
  int loadFirmwareImage()
  {
@@ -353,7 +404,7 @@
      return rc;
  }
  // With the lock held throughout, as iris_core_init holds core->lock: no session sees an initializing core half loaded.
-@@ -353,6 +378,7 @@
+@@ -353,6 +423,7 @@
  {
      const int rc = loadFirmwareImage();
      native_video_stats[10] = rc;
@@ -361,14 +412,13 @@
      return rc;
  }
  void unloadFirmware(void *) {scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0);}
-@@ -400,14 +426,27 @@
+@@ -400,14 +471,26 @@
  uint64_t nowOp(void *) {return nowMs();}
  void logText(void *, const char *text)
  {
 -    if (!strncmp(text, "video-firmware", 14) || !strncmp(text, "vfw", 3)) strlcpy(native_video_text, text, sizeof native_video_text);
-+    // Per-macroblock VFW_L traffic overruns XNU's message buffer in one
-+    // burst. Keep firmware errors and version, never trace the command data.
-+    if (!strncmp(text, "<VFW_L", 6)) return;
++    // Per-frame traces can exhaust the shared log between two captures.
++    if (!strncmp(text, "<VFW_L", 6) || !strncmp(text, "<VFW_M", 6)) return;
 +    // The SC8280XP firmware emits its version on the debug queue as well
 +    // as in HFI_PROP_IMAGE_VERSION. Both identify the same signed image.
 +    const char *version = strnstr(text, "video-firmware.", 192);
@@ -383,16 +433,16 @@
          strlcpy(native_video_fw_text[n & 3], text, sizeof native_video_fw_text[0]);
          native_video_fw_lines = n + 1;
 -        if (!strncmp(text, "<VFW_E", 6) && !strnstr(text, "ParseC2SysPacket", 120)) {   /* not its version and licence lines */
-+        if (!strncmp(text, "<VFW_E", 6) && !strnstr(text, "ParseC2SysPacket", 120) &&
++        if (!strncmp(text, "<VFW_F", 6) || (!strncmp(text, "<VFW_E", 6) && !strnstr(text, "ParseC2SysPacket", 120) &&
 +            !strnstr(text, "IMAGE_VARIANT_STRING=", 120) && !strnstr(text, "OEM_IMAGE_VERSION_STRING=", 120) &&
-+            !strnstr(text, "BUILD_TIME:", 120)) {
++            !strnstr(text, "BUILD_TIME:", 120))) {
              const uint32_t e = native_video_fw_errors;
 -            strlcpy(native_video_fw_error[e < 2 ? e : 2 + (e & 3)], text, sizeof native_video_fw_error[0]);
 +            strlcpy(native_video_fw_error[e < 2 ? e : 2 + ((e - 2) & 3)], text, sizeof native_video_fw_error[0]);
              native_video_fw_errors = e + 1;
          }
          IOLog("[video] %s\n", text);
-@@ -422,6 +461,7 @@
+@@ -422,6 +505,7 @@
      native_video_stats[5] = (int32_t)v.core.state;
      native_video_stats[6] = (int32_t)v.core.last_error;
      native_video_stats[7] = (int32_t)v.core.recoveries;
@@ -400,7 +450,7 @@
      native_video_stats[15] = (int32_t)v.mmu.last_status;
      native_video_stats[16] = (int32_t)(v.mmu.iova.allocated / 4096);
  }
-@@ -429,7 +469,7 @@
+@@ -429,7 +513,7 @@
  // iris_hfi_isr_handler
  void irqThread(void *, wait_result_t)
  {
@@ -409,7 +459,7 @@
      for (;;) {
          assert_wait((event_t)&v.irqPending, THREAD_UNINT);
          if (__atomic_exchange_n(&v.irqPending, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
-@@ -445,7 +485,7 @@
+@@ -445,7 +529,7 @@
  // the deferred work: autosuspend (pm_runtime) and the system error handler
  void workThread(void *, wait_result_t)
  {
@@ -418,7 +468,7 @@
      for (;;) {
          IOLockLock(v.lock);
          const uint64_t now = nowMs();
-@@ -599,22 +639,22 @@
+@@ -599,22 +683,22 @@
  // at the first session (iris_core_init).
  bool start()
  {
@@ -432,7 +482,7 @@
      if (!v.lock || !v.irqLock) {fail(StMapped, -ENOMEM); return false;}
      v.vpuIo = {nullptr, vpuRead, vpuWrite, delayUs};
 -    v.ccIo = {nullptr, ccRead, ccWrite, delayUs};
-+    if (!v.cc.setup(v.gcc.va, v.videocc.va)) {fail(StMapped, -EINVAL); return false;}
++    if (!v.cc.setup(v.gcc.va, v.videocc.va, true)) {fail(StMapped, -EINVAL); return false;}
      native_video_stats[0] = StMapped;
  
      // The domain: bank, ASID and slots picked, the empty table prepared, the bank programmed and enabled, then the streams routed.
@@ -448,7 +498,7 @@
          if (rc) {fail(StDomain, rc); return false;}
          static const uint8_t oas[6] = {32, 36, 40, 42, 44, 48};
          const unsigned code = (v.domain.id2 >> 4) & 15, output = code < 6 ? oas[code] : 0;
-@@ -624,9 +664,17 @@
+@@ -624,9 +708,17 @@
          const struct qcom_iris_mmu_memory memory = {nullptr, hostAllocate, hostRelease};
          const ArmSmmu4KLiveVisibility visibility = {nullptr, publishTable};
          rc = qcom_iris_mmu_prepare(&v.mmu, &memory, &v.tables.provider, &visibility, output);
@@ -468,7 +518,7 @@
          native_video_stats[2] = (int32_t)(v.domain.bank | v.domain.asid << 8 | output << 24);
          native_video_stats[15] = (int32_t)v.mmu.last_status;
          if (rc) {fail(StDomain, rc); return false;}
-@@ -650,9 +698,9 @@
+@@ -650,9 +742,10 @@
      const struct qcom_iris_queues queues = {base, v.uc.iova};
      qcom_iris_core_setup(&v.core, &kOps, &v.vpuIo, &queues, reinterpret_cast<volatile uint32_t *>(base + QCOM_IRIS_QUEUE_BYTES),
                           v.uc.iova + (uint32_t)QCOM_IRIS_QUEUE_BYTES, 4);
@@ -476,11 +526,12 @@
 +    {   /* Request firmware error and fatal messages for the RAM trial. */
          uint32_t logging = 0;
 -        if (PE_parse_boot_argn("log-video", &logging, sizeof logging) && logging) v.core.debug_level = 1 | 2 | 8;
-+        if (PE_parse_boot_argn("q8b-ram", &logging, sizeof logging) && logging == 1) v.core.debug_level = 1 | 2 | 8;
++        constexpr uint32_t hfiError = 0x08, hfiFatal = 0x10;
++        if (PE_parse_boot_argn("q8b-ram", &logging, sizeof logging) && logging == 1) v.core.debug_level = hfiError | hfiFatal;
      }
      native_video_stats[0] = StQueues;
  
-@@ -674,11 +722,41 @@
+@@ -674,11 +767,41 @@
  }
  }  // namespace
  

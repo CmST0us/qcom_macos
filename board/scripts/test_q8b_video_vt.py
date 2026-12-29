@@ -24,13 +24,60 @@ def stage_replay(work):
     if sys.platform != "darwin":
         source = source.replace(" ASAN+UBSAN PASS", " PASS")
     source = source.replace("gNextIova = 0x20000000u", "gNextIova = 0x25800000u")
+    # epfr commits the static encoder properties before the firmware checks.
+    marker = "    /* Check firmware got aligned stride/scanline"
+    assert source.count(marker) == 1
+    source = source.replace(marker, '''    {
+        GuestMsg rep = g.waitReply(cc("epfr"), g.sendSimple(cc("epfr"), uuid));
+        int32_t err = -1;
+        CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && !err);
+    }
+''' + marker)
     # The Q8B XPC encoder holds the frame on its original IOSurface client.
     # Its second client can see BadArgument instead of NotPermitted by ID.
     source = source.replace("if (it->second.requirePort) return kIOReturnNotPermitted;",
                             "if (it->second.requirePort) return directModeTest ? kIOReturnBadArgument : kIOReturnNotPermitted;")
+    # Each lookup belongs to the client that made it. Closing that connection
+    # returns its cached references, including those held for idle RAW slots.
+    source = source.replace("bool isHolder = false;", """bool isHolder = false;
+    std::map<uint32_t, unsigned> held;
+    IOReturn clientClose() override {
+        std::lock_guard<std::mutex> lk(gSurfMu);
+        for (const auto &entry : held) gSurfaces.at(entry.first).refCount -= int(entry.second);
+        held.clear();
+        return kIOReturnSuccess;
+    }""")
+    source = source.replace("it->second.refCount++;", "++held[id]; ++it->second.refCount;")
+    source = source.replace("it->second.refCount--;", "CHECK(held[id]); --held[id]; --it->second.refCount;")
+    source = source.replace("for (auto &kv : gSurfaces) free(kv.second.mem);",
+                            "for (auto &kv : gSurfaces) { CHECK(!kv.second.refCount); free(kv.second.mem); }")
     source = source.replace("const uint32_t stride = ((w * bpp) + 255u) & ~255u;", """
     const uint32_t mask = directModeTest && bpp == 1 ? 127u : 255u;
     const uint32_t stride = (w * bpp + mask) & ~mask;""")
+    # Model the platform's extra descriptor reference until unmap. Let the replay
+    # refuse one surface mapping and deliver the coded result ahead of RAW done.
+    raw_done = "fwDeliverBufferDone(s, HFI_BUFFER_RAW, HFI_PORT_RAW, ib.index, ib.addr, 0, 0, ib.timestamp, 0);"
+    assert source.count(raw_done) == 1
+    source = source.replace(raw_done, "encoderRawDone(s, ib);")
+    # Admit four compressed frames, then return only one. The synchronous
+    # guest callback acknowledges Demt before the worker retires that frame.
+    # The next input must be able to arrive without a drain.
+    marker = "        while (fw.outputStarted && !fw.pendingInputs.empty() && !fw.freeOutputs.empty()) {"
+    assert source.count(marker) == 1
+    source = source.replace(marker, marker + """
+            if (holdDecodeWindow && fw.pendingInputs.size() < 4) return;
+            if (holdDecodeWindow && fw.pendingInputs.front().timestamp != 1) holdDecodeWindow = false;""")
+    source = source.replace("case HFI_CMD_DRAIN: {", "case HFI_CMD_DRAIN: { CHECK(!holdDecodeWindow);")
+    source = source.replace("b->memory = memory;", """
+    if (!memory->ownsBacking && rejectSurfaceMap) {
+        rejectSurfaceMap = false;
+        return -1;
+    }
+    memory->retain();
+    b->memory = memory;""")
+    source = source.replace("gIovaMap.erase(b->iova);", """
+    CHECK(gIovaMap.erase(b->iova) == 1);
+    b->memory->release();""")
     # This firmware accepts decode order as a property but rejects it in PSC subscriptions.
     case = "        case HFI_PROP_CODEC:"
     assert source.count(case) == 1

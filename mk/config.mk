@@ -24,6 +24,20 @@ endif
 # m4-cycle and its child makes own the one-shot selector, including probe mode 1.
 M5_MOTION ?= 0
 export M7_VIDEO ?= 0
+export M7_4K60 ?= 0
+ifneq ($(M7_4K60),0)
+ifneq ($(M7_4K60),1)
+$(error M7_4K60 must be 0 or 1)
+endif
+ifneq ($(M7_VIDEO),1)
+$(error M7_4K60=1 requires M7_VIDEO=1)
+endif
+# The cycle's QEMU and verification submakes inherit the trial selectors.
+ifneq ($(filter-out m4-preflight m4-cycle m4-pack _m4-pack qemu-m4 m4-slirp \
+                    m4-display-verify m4-verify m6-verify m7-verify,$(MAKECMDGOALS)),)
+$(error M7_4K60=1 is only valid for an M7_VIDEO RAM trial)
+endif
+endif
 ifneq ($(M7_VIDEO),0)
 ifneq ($(M7_VIDEO),1)
 $(error M7_VIDEO must be 0 or 1)

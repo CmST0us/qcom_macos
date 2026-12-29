@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import m4_timeline as timeline  # noqa: E402
+from m4_standalone import video_4k60_profile  # noqa: E402
 from m6_radio import ram_capture  # noqa: E402
 
 
@@ -17,7 +18,7 @@ def one(pattern, text, label):
     return matches[0]
 
 
-def check_probe(messages):
+def check_probe(messages, *, uhd=False):
     launch = one(r"exec: pid ([1-9]\d{0,4}) q8b-video$", messages, "q8b-video 启动")
     pid = launch[1]
     exit_event = one(r"exit: pid (\d+) q8b-video status (.*)$", messages, "q8b-video 退出")
@@ -27,26 +28,30 @@ def check_probe(messages):
     if messages.count("[q8b-video] ") != 3 or messages.count("[q8b-vt] ") != 3:
         raise ValueError("视频自测报告不完整或混入其他进程")
     rows = []
+    count = 600 if uhd else 12
+    times = r" fps=60 enc_ns=([1-9]\d*) dec_ns=([1-9]\d*)" if uhd else ""
     previous = launch.end()
     for codec in ("h264", "hevc"):
         result = one(prefix + rf"codec={codec} (.*)$", messages, codec)
-        row = re.fullmatch(r"width=(\d+) height=(\d+) frames=12 enc_hw=1 dec_hw=1 "
-                           r"encoded=12 decoded=12 verified=12 bytes=([1-9]\d*) stage=done status=0 rc=0", result[1])
+        row = re.fullmatch(rf"width=(\d+) height=(\d+) frames={count} enc_hw=1 dec_hw=1 "
+                           rf"encoded={count} decoded={count} verified={count} bytes=([1-9]\d*) stage=done status=0 rc=0"
+                           + times, result[1])
         if not row or result.start() <= previous:
             raise ValueError(f"{codec} 未通过硬件编码、解码及逐帧像素核对，{result[1]}")
         previous = result.end()
-        rows.append((codec, int(row[1]), int(row[2]), int(row[3])))
+        rows.append((codec, *map(int, row.groups())))
     done = one(prefix + r"done=1 passed=2 total=2 rc=0$", messages, "视频自测汇总")
     if not previous < done.start() < exit_event.start():
         raise ValueError("视频报告超出进程生命周期")
     if exit_event[2] != "0":
         raise ValueError(f"q8b-video 进程异常结束，{exit_event[0]}")
-    if rows[0][1:3] != rows[1][1:3] or rows[0][1:3] not in ((640, 480), (1920, 1080)):
+    sizes = ((3840, 2160),) if uhd else ((640, 480), (1920, 1080))
+    if rows[0][1:3] != rows[1][1:3] or rows[0][1:3] not in sizes:
         raise ValueError("视频测试尺寸不一致")
     return rows
 
 
-def check_hardware(slot, *, resume=False):
+def check_hardware(slot, *, resume=False, uhd=False):
     platform = one(r"^\[video\] (.*)$", slot, "VPU 平台")
     fields = platform[1].split(maxsplit=17)
     if (len(fields) != 18 or fields[:2] != ["6", "0"] or not int(fields[2], 16)
@@ -71,27 +76,53 @@ def check_hardware(slot, *, resume=False):
     if (len(counts) != 14 or int(counts[0]) < 4 or counts[0] != counts[1]
             or int(counts[11]) < 48 or counts[12] != "0" or counts[4] != "0"):
         raise ValueError(f"设备回收或帧错误，{media[0]}")
+    if uhd and (submitted != 2400 or list(map(int, hfi.groups())) != [600] * 4
+                or counts[9] != "2400" or counts[11] != "2400" or counts[6] != "0"):
+        raise ValueError(f"4K60 的 VT、HFI、IrisMedia 帧数或队列异常，{vt[0]} {hfi[0]} {media[0]}")
     return fields[17], hfi[0], vt[0], suspended, resumed
+
+
+def check_rates(rows, slot):
+    timing = one(r"^\[video timing\] khz=(\d+)/(\d+)/(\d+) idle_error=0 "
+                 r"enc_ns=([1-9]\d*)/([1-9]\d*) dec_ns=([1-9]\d*)/([1-9]\d*)$", slot, "Iris 完成计时")
+    codec_khz, controller_khz, pll_khz, *spans = map(int, timing.groups())
+    if (codec_khz, controller_khz, pll_khz) != (560000, 840000, 1680000):
+        raise ValueError(f"VPU 时钟读回异常，{timing[0]}")
+    failures = []
+    for index, (codec, width, height, size, enc_ns, dec_ns) in enumerate(rows):
+        for direction, duration, span in (("encode", enc_ns, spans[index]), ("decode", dec_ns, spans[index + 2])):
+            # VT covers first submission through drain. HFI records the 599
+            # intervals between 600 pictures, independently of guest PTS.
+            print(f"[M7] {codec} {width}x{height} {direction} VT={600e9 / duration:.3f} FPS "
+                  f"HFI={599e9 / span:.3f} FPS elapsed_ns={duration} core_khz={codec_khz}")
+            if span > duration or duration * 60 > 600_000_000_000 or span * 60 > 599_000_000_000:
+                failures.append(f"{codec} {direction}")
+    if failures:
+        raise ValueError(f"实测吞吐未达到 60 FPS 或计时矛盾，{', '.join(failures)}")
 
 
 def verify(tag):
     timeline._check_tag(tag)
     _, slots, messages, trial = ram_capture(timeline.CAPTURES / tag, tag, video=True)
     text = messages.decode(errors="replace")
-    rows = check_probe(text)
+    uhd = video_4k60_profile(trial)
+    rows = check_probe(text, uhd=uhd)
     if rows[0][2] != trial.get("video_height", 480):
         raise ValueError("视频回读尺寸与本轮签名自测程序的配置不一致")
     resume = trial.get("video_resume", False)
     if type(resume) is not bool:
         raise ValueError("视频恢复试验标志无效")
-    firmware, hfi, vt, suspended, resumed = check_hardware(slots[-1].text, resume=resume)
+    firmware, hfi, vt, suspended, resumed = check_hardware(slots[-1].text, resume=resume, uhd=uhd)
     if resume:
         print(f"[M7] suspend={suspended} resume={resumed} firmware_errors=0")
     elif "[video fw error]" in slots[-1].text:
         print("[M7] 历史采集含固件错误记录，仅验收编解码回环")
-    for codec, width, height, size in rows:
-        print(f"[M7] {codec} {width}x{height} {size} bytes, encoded=12 decoded=12 verified=12")
+    count = 600 if uhd else 12
+    for codec, width, height, size, *_ in rows:
+        print(f"[M7] {codec} {width}x{height} {size} bytes, encoded={count} decoded={count} verified={count}")
     print(f"[M7] {firmware} {hfi} {vt}")
+    if uhd:
+        check_rates(rows, slots[-1].text)
 
 
 if __name__ == "__main__":

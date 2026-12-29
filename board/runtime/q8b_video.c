@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
-// q8b-video [--codec h264|hevc|both] [--1080p] [--resume]
+// q8b-video [--codec h264|hevc|both] [--1080p|--4k60] [--resume]
 // One launchd invocation. Only compressed samples survive the encoder session.
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <os/lock.h>
 #include <signal.h>
@@ -19,6 +20,8 @@
 #include <unistd.h>
 
 enum { Frames = 12, FPS = 30, Columns = 8, Rows = 6, MaxError = 8 };
+enum { UhdFrames = 600, UhdFPS = 60, Depth = 4 };
+_Static_assert(Columns % Depth == 0, "Each reused surface must keep its color bar phase");
 enum { StartSeconds = 35, CodecTimeout = 30, NoteLimit = 300 };
 static const char noteKey[] = "kern.q8b_video_note";
 
@@ -30,10 +33,13 @@ struct frame {
 struct trial {
     CMVideoCodecType codec;
     int width, height;
+    unsigned count, fps;
     bool enc_hw, dec_hw;
     os_unfair_lock lock;
-    struct frame frames[Frames];
-    unsigned order[Frames];
+    struct frame frames[UhdFrames];
+    unsigned order[UhdFrames];
+    dispatch_semaphore_t reusable[Depth], pictureDone;
+    uint64_t encodeNs, decodeNs;
     unsigned encoded, decoded, verified;
     uint32_t firstSurface;
     size_t bytes;
@@ -56,7 +62,8 @@ static bool check(struct trial *t, const char *stage, OSStatus status)
 
 struct color { uint8_t y, cb, cr; };
 
-// Moving 75% color bars over a binary frame/codec ID and its inverse.
+// Moving 75% color bars over the frame/codec ID. The two bottom rows
+// carry a 16-bit tag, including 10 bits of frame number.
 // The ID distinguishes even frames whose bars have wrapped around.
 static struct color tile(CMVideoCodecType codec, unsigned frame, unsigned col, unsigned row)
 {
@@ -64,13 +71,13 @@ static struct color tile(CMVideoCodecType codec, unsigned frame, unsigned col, u
         {180, 128, 128}, {168, 44, 136}, {145, 147, 44}, {133, 63, 52},
         {63, 193, 204}, {51, 109, 212}, {28, 212, 120}, {16, 128, 128},
     };
-    if (row < 4) return bars[(col + frame) % Columns];
-    unsigned code = 0x80 | (codec == kCMVideoCodecType_HEVC ? 0x40 : 0) | (frame + 1);
-    return bars[3 + (((code >> col) & 1) ^ (row == 5))];
+    if (row < 4) return bars[(col + frame * (Columns / Depth)) % Columns];
+    unsigned code = 0xa800 | (codec == kCMVideoCodecType_HEVC ? 0x400 : 0) | (frame + 1);
+    return bars[3 + ((code >> ((row - 4) * Columns + col)) & 1)];
 }
 
-// Visit the full visible area using each plane's own stride. Limit mean
-// absolute error per tile AND per component so a frozen UV plane cannot hide.
+// The short test visits the entire picture. On UHD, verify the center of
+// every tile on every frame and the full image at each one-second boundary.
 static bool chart(const struct trial *t, CVPixelBufferRef image, unsigned frame, bool verify)
 {
     uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(image, 0);
@@ -80,22 +87,29 @@ static bool chart(const struct trial *t, CVPixelBufferRef image, unsigned frame,
     unsigned w = t->width / Columns, h = t->height / Rows;
     if (!luma || !chroma || yStride < (size_t)t->width || uvStride < (size_t)t->width)
         return false;
+    bool sample = verify && t->count == UhdFrames && frame % UhdFPS && frame + 1 < t->count;
+    unsigned span = sample ? 32 : w, lines = sample ? 16 : h;
 
     for (unsigned row = 0; row < Rows; ++row) {
         for (unsigned col = 0; col < Columns; ++col) {
             struct color c = tile(t->codec, frame, col, row);
+            // The callback returned this exact surface. Repaint changed
+            // tag cells and leave its pre-rendered bars in place.
+            if (!verify && t->count == UhdFrames && frame >= Depth &&
+                c.y == tile(t->codec, frame - Depth, col, row).y) continue;
+            unsigned left = col * w + (w - span) / 2, top = row * h + (h - lines) / 2;
             unsigned dy = 0, du = 0, dv = 0;
-            for (unsigned y = 0; y < h; ++y) {
-                uint8_t *p = luma + (row * h + y) * yStride + col * w;
+            for (unsigned y = 0; y < lines; ++y) {
+                uint8_t *p = luma + (top + y) * yStride + left;
                 if (verify) {
-                    for (unsigned x = 0; x < w; ++x) dy += abs(p[x] - c.y);
+                    for (unsigned x = 0; x < span; ++x) dy += abs(p[x] - c.y);
                 } else {
-                    memset(p, c.y, w);
+                    memset(p, c.y, span);
                 }
             }
-            for (unsigned y = 0; y < h / 2; ++y) {
-                uint8_t *p = chroma + (row * h / 2 + y) * uvStride + col * w;
-                for (unsigned x = 0; x < w; x += 2) {
+            for (unsigned y = 0; y < lines / 2; ++y) {
+                uint8_t *p = chroma + (top / 2 + y) * uvStride + left;
+                for (unsigned x = 0; x < span; x += 2) {
                     if (verify) {
                         du += abs(p[x] - c.cb);
                         dv += abs(p[x + 1] - c.cr);
@@ -105,7 +119,7 @@ static bool chart(const struct trial *t, CVPixelBufferRef image, unsigned frame,
                     }
                 }
             }
-            unsigned limit = MaxError * w * h;
+            unsigned limit = MaxError * span * lines;
             if (dy > limit || du > limit / 4 || dv > limit / 4) return false;
         }
     }
@@ -133,20 +147,20 @@ static OSStatus pixels(const struct trial *t, CVPixelBufferRef image, unsigned f
 
 static unsigned indexOf(const struct trial *t, const void *source)
 {
-    for (unsigned i = 0; i < Frames; ++i)
+    for (unsigned i = 0; i < t->count; ++i)
         if (source == &t->frames[i]) return i;
-    return Frames;
+    return t->count;
 }
 
-static CMTime presentation(unsigned frame)
+static CMTime presentation(const struct trial *t, unsigned frame)
 {
-    return CMTimeMake(FPS + frame, FPS);
+    return CMTimeMake(t->fps + frame, t->fps);
 }
 
-static bool timing(unsigned frame, CMTime pts, CMTime duration)
+static bool timing(const struct trial *t, unsigned frame, CMTime pts, CMTime duration)
 {
-    return CMTIME_IS_NUMERIC(pts) && pts.timescale > 0 && !CMTimeCompare(pts, presentation(frame)) &&
-           CMTIME_IS_NUMERIC(duration) && duration.timescale > 0 && !CMTimeCompare(duration, CMTimeMake(1, FPS));
+    return CMTIME_IS_NUMERIC(pts) && pts.timescale > 0 && !CMTimeCompare(pts, presentation(t, frame)) &&
+           CMTIME_IS_NUMERIC(duration) && duration.timescale > 0 && !CMTimeCompare(duration, CMTimeMake(1, t->fps));
 }
 
 // A parameter-set-only or truncated sample is not a picture. Read just the
@@ -203,10 +217,10 @@ static void encoded(void *context, void *source, OSStatus status, VTEncodeInfoFl
     unsigned i = indexOf(t, source);
     if (!check(t, "enc_callback", status) ||
         !check(t, "enc_dropped", flags & kVTEncodeInfo_FrameDropped ? EIO : 0) ||
-        !check(t, "enc_source", i == Frames ? EINVAL : 0)) return;
+        !check(t, "enc_source", i == t->count ? EINVAL : 0)) return;
     size_t bytes = compressedSize(t, sample);
     if (!check(t, "enc_sample", bytes ? 0 : EINVAL) ||
-        !check(t, "enc_time", timing(i, CMSampleBufferGetPresentationTimeStamp(sample),
+        !check(t, "enc_time", timing(t, i, CMSampleBufferGetPresentationTimeStamp(sample),
                                     CMSampleBufferGetDuration(sample)) ? 0 : EILSEQ)) return;
 
     // VT emits compressed samples in decode order, which can differ from PTS order.
@@ -219,6 +233,7 @@ static void encoded(void *context, void *source, OSStatus status, VTEncodeInfoFl
     }
     os_unfair_lock_unlock(&t->lock);
     if (duplicate) check(t, "enc_duplicate", EEXIST);
+    else if (t->reusable[i % Depth]) dispatch_semaphore_signal(t->reusable[i % Depth]);
 }
 
 static const VTDecodeInfoFlags badDecode = kVTDecodeInfo_FrameDropped |
@@ -231,7 +246,7 @@ static void decoded(void *context, void *source, OSStatus status, VTDecodeInfoFl
     unsigned i = indexOf(t, source);
     if (!check(t, "dec_callback", status) ||
         !check(t, "dec_dropped", flags & badDecode ? EIO : 0) ||
-        !check(t, "dec_source", i == Frames || !image ? EINVAL : 0)) return;
+        !check(t, "dec_source", i == t->count || !image ? EINVAL : 0)) return;
     os_unfair_lock_lock(&t->lock);
     bool duplicate = t->frames[i].decoded;
     if (!duplicate) {
@@ -240,11 +255,12 @@ static void decoded(void *context, void *source, OSStatus status, VTDecodeInfoFl
     }
     os_unfair_lock_unlock(&t->lock);
     if (!check(t, "dec_duplicate", duplicate ? EEXIST : 0) ||
-        !check(t, "dec_time", timing(i, pts, duration) ? 0 : EILSEQ) ||
+        !check(t, "dec_time", timing(t, i, pts, duration) ? 0 : EILSEQ) ||
         !check(t, "dec_pixels", pixels(t, image, i, true))) return;
     os_unfair_lock_lock(&t->lock);
     ++t->verified;
     os_unfair_lock_unlock(&t->lock);
+    if (t->pictureDone) dispatch_semaphore_signal(t->pictureDone);
 }
 
 static CFDictionaryRef requireHardware(CFStringRef key)
@@ -254,19 +270,32 @@ static CFDictionaryRef requireHardware(CFStringRef key)
                               &kCFTypeDictionaryValueCallBacks);
 }
 
-static CFDictionaryRef attributes(void)
+static CFDictionaryRef attributes(bool uhd)
 {
     int nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef format = CFNumberCreate(NULL, kCFNumberIntType, &nv12);
     // CoreVideo copies and populates this dictionary. The copy must retain its values.
     CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
                                                 &kCFTypeDictionaryValueCallBacks);
-    CFDictionaryRef attrs = NULL;
+    CFMutableDictionaryRef attrs = NULL;
     if (format && surface) {
-        const void *keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey};
-        const void *values[] = {format, surface};
-        attrs = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
-                                   &kCFTypeDictionaryValueCallBacks);
+        attrs = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (attrs) {
+            CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, format);
+            CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, surface);
+        }
+        if (attrs && uhd) {
+            // Match Iris' 3840x2176 storage while keeping 2160 visible lines.
+            const CFStringRef keys[] = {kCVPixelBufferExtendedPixelsBottomKey, kCVPixelBufferPlaneAlignmentKey,
+                                        kCVPixelBufferBytesPerRowAlignmentKey};
+            const int values[] = {16, 4096, 256};
+            for (unsigned i = 0; i < 3; ++i) {
+                CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &values[i]);
+                if (!n) { CFRelease(attrs); attrs = NULL; break; }
+                CFDictionarySetValue(attrs, keys[i], n);
+                CFRelease(n);
+            }
+        }
     }
     if (surface) CFRelease(surface);
     if (format) CFRelease(format);
@@ -283,48 +312,79 @@ static OSStatus hardware(VTSessionRef session, CFStringRef key, bool *usingHardw
     return *usingHardware ? 0 : ENOTSUP;
 }
 
+static OSStatus setNumber(VTSessionRef session, CFStringRef key, int value)
+{
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &value);
+    if (!n) return ENOMEM;
+    OSStatus status = VTSessionSetProperty(session, key, n);
+    CFRelease(n);
+    return status;
+}
+
+static bool waitForOutput(struct trial *t, dispatch_semaphore_t signal, const char *stage)
+{
+    if (!check(t, stage, 0)) return false;
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC);
+    return check(t, stage, dispatch_semaphore_wait(signal, deadline) ? ETIMEDOUT : 0);
+}
+
 static void encode(struct trial *t, CFDictionaryRef attrs)
 {
     VTCompressionSessionRef encoder = NULL;
+    CVPixelBufferRef inputs[Frames] = {};
+    bool uhd = t->count == UhdFrames;
+    unsigned poolSize = uhd ? Depth : Frames;
     CFDictionaryRef spec = requireHardware(kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder);
     if (!check(t, "enc_spec", spec ? 0 : ENOMEM)) return;
     OSStatus status = VTCompressionSessionCreate(NULL, t->width, t->height, t->codec, spec, attrs,
                                                 NULL, encoded, t, &encoder);
     CFRelease(spec);
     CFStringRef key = kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder;
-    if (!check(t, "enc_create", status) || !check(t, "enc_session", encoder ? 0 : EIO) ||
-        !check(t, "enc_prepare", VTCompressionSessionPrepareToEncodeFrames(encoder)) ||
+    if (!check(t, "enc_create", status) || !check(t, "enc_session", encoder ? 0 : EIO)) goto out;
+    if (uhd && (!check(t, "enc_fps", setNumber(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, t->fps)) ||
+                !check(t, "enc_rate", setNumber(encoder, kVTCompressionPropertyKey_AverageBitRate, 20000000)) ||
+                !check(t, "enc_gop", setNumber(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, t->fps)) ||
+                !check(t, "enc_order", VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering,
+                                                           kCFBooleanFalse)))) goto out;
+    if (!check(t, "enc_prepare", VTCompressionSessionPrepareToEncodeFrames(encoder)) ||
         !check(t, "enc_hw", hardware(encoder, key, &t->enc_hw))) goto out;
     CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(encoder);
     if (!check(t, "enc_pool", pool ? 0 : ENOMEM)) goto out;
-    for (unsigned i = 0; i < Frames; ++i) {
-        CVPixelBufferRef input = NULL;
-        status = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &input);
-        if (status) {
-            check(t, "enc_buffer", status);
-            break;
+    for (unsigned i = 0; i < poolSize; ++i) {
+        if (uhd) {
+            t->reusable[i] = dispatch_semaphore_create(0);
+            if (!check(t, "enc_slot", t->reusable[i] ? 0 : ENOMEM)) goto out;
         }
+        status = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &inputs[i]);
+        if (!check(t, "enc_buffer", status) || !check(t, "enc_pixels", pixels(t, inputs[i], i, false))) goto out;
+    }
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (unsigned i = 0; i < t->count; ++i) {
+        unsigned slot = i % poolSize;
+        CVPixelBufferRef input = inputs[slot];
+        if (i >= poolSize && (!waitForOutput(t, t->reusable[slot], "enc_wait") ||
+                           !check(t, "enc_pixels", pixels(t, input, i, false)))) break;
         IOSurfaceRef surface = CVPixelBufferGetIOSurface(input);
         if (!i && surface) t->firstSurface = IOSurfaceGetID(surface);
-        bool accepted = check(t, "enc_pixels", pixels(t, input, i, false));
-        if (accepted) {
-            VTEncodeInfoFlags flags = 0;
-            status = VTCompressionSessionEncodeFrame(encoder, input, presentation(i), CMTimeMake(1, FPS),
-                                                     NULL, &t->frames[i], &flags);
-            accepted = check(t, "enc_submit", status) &&
-                       check(t, "enc_dropped", flags & kVTEncodeInfo_FrameDropped ? EIO : 0);
-        }
-        CVPixelBufferRelease(input);
-        if (!accepted) break;
+        VTEncodeInfoFlags flags = 0;
+        status = VTCompressionSessionEncodeFrame(encoder, input, presentation(t, i), CMTimeMake(1, t->fps),
+                                                 NULL, &t->frames[i], &flags);
+        if (!check(t, "enc_submit", status) ||
+            !check(t, "enc_dropped", flags & kVTEncodeInfo_FrameDropped ? EIO : 0)) break;
     }
     check(t, "enc_drain", VTCompressionSessionCompleteFrames(encoder, kCMTimeInvalid));
+    t->encodeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
     check(t, "enc_hw", hardware(encoder, key, &t->enc_hw));
 out:
     if (encoder) {
         VTCompressionSessionInvalidate(encoder);
         CFRelease(encoder);
     }
-    check(t, "enc_count", t->encoded == Frames && t->bytes ? 0 : EIO);
+    for (unsigned i = 0; i < poolSize; ++i) {
+        if (inputs[i]) CFRelease(inputs[i]);
+        if (uhd && t->reusable[i]) dispatch_release(t->reusable[i]);
+    }
+    check(t, "enc_count", t->encoded == t->count && t->bytes ? 0 : EIO);
 }
 
 static void decode(struct trial *t, CFDictionaryRef attrs)
@@ -339,7 +399,13 @@ static void decode(struct trial *t, CFDictionaryRef attrs)
     CFStringRef key = kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder;
     if (!check(t, "dec_create", status) || !check(t, "dec_session", decoder ? 0 : EIO) ||
         !check(t, "dec_hw", hardware(decoder, key, &t->dec_hw))) goto out;
-    for (unsigned i = 0; i < Frames; ++i) {
+    if (t->count == UhdFrames) {
+        t->pictureDone = dispatch_semaphore_create(0);
+        if (!check(t, "dec_slot", t->pictureDone ? 0 : ENOMEM)) goto out;
+    }
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (unsigned i = 0; i < t->count; ++i) {
+        if (i >= Depth && t->pictureDone && !waitForOutput(t, t->pictureDone, "dec_wait")) break;
         struct frame *frame = &t->frames[t->order[i]];
         VTDecodeInfoFlags flags = 0;
         status = VTDecompressionSessionDecodeFrame(decoder, frame->sample,
@@ -349,22 +415,24 @@ static void decode(struct trial *t, CFDictionaryRef attrs)
     }
     // Also finishes delayed frames. Keep the source references alive through invalidation.
     check(t, "dec_drain", VTDecompressionSessionWaitForAsynchronousFrames(decoder));
+    t->decodeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
     check(t, "dec_hw", hardware(decoder, key, &t->dec_hw));
 out:
     if (decoder) {
         VTDecompressionSessionInvalidate(decoder);
         CFRelease(decoder);
     }
-    check(t, "dec_count", t->decoded == Frames && t->verified == Frames ? 0 : EIO);
+    if (t->pictureDone) dispatch_release(t->pictureDone);
+    check(t, "dec_count", t->decoded == t->count && t->verified == t->count ? 0 : EIO);
 }
 
 static void roundTrip(struct trial *t)
 {
-    CFDictionaryRef attrs = attributes();
+    CFDictionaryRef attrs = attributes(t->count == UhdFrames);
     if (!check(t, "attributes", attrs ? 0 : ENOMEM)) return;
     encode(t, attrs);
     if (!t->status) decode(t, attrs);
-    for (unsigned i = 0; i < Frames; ++i)
+    for (unsigned i = 0; i < t->count; ++i)
         if (t->frames[i].sample) CFRelease(t->frames[i].sample);
     CFRelease(attrs);
 }
@@ -384,10 +452,11 @@ static void timedOut(int sig)
 
 int main(int argc, char **argv)
 {
-    bool fullHD = false, resume = false;
+    bool fullHD = false, uhd = false, resume = false;
     const char *codec = NULL;
     for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--1080p") && !fullHD) fullHD = true;
+        if (!strcmp(argv[i], "--1080p") && !fullHD && !uhd) fullHD = true;
+        else if (!strcmp(argv[i], "--4k60") && !fullHD && !uhd) uhd = true;
         else if (!strcmp(argv[i], "--resume") && !resume) resume = true;
         else if (!strcmp(argv[i], "--codec") && !codec && i + 1 < argc) codec = argv[++i];
         else goto usage;
@@ -424,8 +493,15 @@ int main(int argc, char **argv)
         if (!both && strcmp(name, codec)) continue;
         struct trial t = {.codec = i ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
                           .width = fullHD ? 1920 : 640, .height = fullHD ? 1080 : 480,
+                          .fps = FPS, .count = Frames,
                           .lock = OS_UNFAIR_LOCK_INIT, .stage = "done"};
-        alarm(CodecTimeout);
+        if (uhd) {
+            t.width = 3840;
+            t.height = 2160;
+            t.fps = UhdFPS;
+            t.count = UhdFrames;
+        }
+        alarm(uhd ? 60 : CodecTimeout);
         // The Gen2 core autosuspends after 1.5 s idle. Only the hardware
         // counters can confirm that this gap actually exercised resume.
         if (resume && i == 1) sleep(3);
@@ -433,8 +509,12 @@ int main(int argc, char **argv)
         int length = snprintf(line, sizeof line,
             "[q8b-video] codec=%s width=%d height=%d frames=%d enc_hw=%d dec_hw=%d "
             "encoded=%u decoded=%u verified=%u bytes=%zu stage=%s status=%d rc=%d",
-            name, t.width, t.height, Frames, t.enc_hw, t.dec_hw, t.encoded, t.decoded, t.verified,
+            name, t.width, t.height, t.count, t.enc_hw, t.dec_hw, t.encoded, t.decoded, t.verified,
             t.bytes, t.stage, (int)t.status, t.status != 0);
+        if (uhd && length > 0 && (size_t)length < sizeof line)
+            length += snprintf(line + length, sizeof line - (size_t)length,
+                               " fps=%u enc_ns=%llu dec_ns=%llu", t.fps,
+                               (unsigned long long)t.encodeNs, (unsigned long long)t.decodeNs);
         if (t.status && length > 0 && (size_t)length < sizeof line)
             length += snprintf(line + length, sizeof line - (size_t)length, " input_id=%u", t.firstSurface);
         if (note(board, line, length) && !t.status) ++passed;
@@ -446,6 +526,6 @@ int main(int argc, char **argv)
     return !reported || passed != total;
 
 usage:
-    fputs("usage: q8b-video [--codec h264|hevc|both] [--1080p] [--resume]\n", stderr);
+    fputs("usage: q8b-video [--codec h264|hevc|both] [--1080p|--4k60] [--resume]\n", stderr);
     return 2;
 }

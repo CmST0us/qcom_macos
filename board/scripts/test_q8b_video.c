@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Native macOS test. Only the Q8B clock/console and explicit failure cases
-// are injected. Successful runs require both real hardware codecs.
+// The short macOS round trips require both hardware codecs. The UHD tests
+// feed synthetic NV12 pictures directly to the decoder callback.
 #include <VideoToolbox/VideoToolbox.h>
 #include <assert.h>
 #include <errno.h>
@@ -150,7 +150,7 @@ static void hardwareFailures(void)
 
 static struct trial trial(void)
 {
-    return (struct trial){.codec = kCMVideoCodecType_H264, .width = 640, .height = 480,
+    return (struct trial){.codec = kCMVideoCodecType_H264, .width = 640, .height = 480, .count = Frames, .fps = FPS,
                           .lock = OS_UNFAIR_LOCK_INIT};
 }
 
@@ -158,7 +158,7 @@ static void checkSamples(void)
 {
     reset(35);
     struct trial t = trial();
-    CFDictionaryRef attrs = attributes();
+    CFDictionaryRef attrs = attributes(false);
     assert(attrs);
     encode(&t, attrs);
     assert(!t.status && t.encoded == Frames && t.enc_hw);
@@ -210,13 +210,13 @@ static void checkPictures(void)
             assert((pixels(&t, image, j, true) == 0) == (i == j));
     }
     assert(!pixels(&t, image, 0, false));
-    CMTime pts = presentation(0), duration = CMTimeMake(1, FPS);
+    CMTime pts = presentation(&t, 0), duration = CMTimeMake(1, FPS);
     decoded(&t, &t.frames[0], 0, 0, image, pts, duration);
     decoded(&t, &t.frames[0], 0, 0, image, pts, duration);
     assert(t.status == EEXIST && t.decoded == 1 && t.verified == 1);
     struct trial stale = trial(), wrongTime = trial(), dropped = trial(), missingDuration = trial();
-    decoded(&stale, &stale.frames[8], 0, 0, image, presentation(8), duration);
-    decoded(&wrongTime, &wrongTime.frames[0], 0, 0, image, presentation(1), duration);
+    decoded(&stale, &stale.frames[8], 0, 0, image, presentation(&t, 8), duration);
+    decoded(&wrongTime, &wrongTime.frames[0], 0, 0, image, presentation(&t, 1), duration);
     decoded(&dropped, &dropped.frames[0], 0, kVTDecodeInfo_FrameDropped, image, pts, duration);
     decoded(&missingDuration, &missingDuration.frames[0], 0, 0, image, pts, kCMTimeInvalid);
     assert(stale.status && wrongTime.status && dropped.status && missingDuration.status);
@@ -237,12 +237,134 @@ static void checkPictures(void)
     CVPixelBufferRelease(image);
 }
 
+static struct trial uhdTrial(CMVideoCodecType codec)
+{
+    _Static_assert(UhdFrames == 600 && UhdFPS == 60 && Depth == 4, "4K60 probe profile");
+    return (struct trial){.codec = codec, .width = 3840, .height = 2160, .count = UhdFrames,
+                          .fps = UhdFPS, .lock = OS_UNFAIR_LOCK_INIT};
+}
+
+static void checkUhdTag(const struct trial *t, CVPixelBufferRef image, unsigned frame)
+{
+    // Read the chart independently of tile() so matching writer/reader bugs
+    // cannot hide a truncated frame number or a missing codec bit.
+    static const uint8_t firstBar[Depth] = {180, 145, 63, 28};
+    assert(!CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
+    const uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+    assert(luma[0] == firstBar[frame % Depth]);
+    unsigned w = t->width / Columns, h = t->height / Rows;
+    unsigned tag = 0;
+    for (unsigned bit = 0; bit < 16; ++bit) {
+        unsigned x = (bit % Columns) * w + w / 2;
+        unsigned y = (4 + bit / Columns) * h + h / 2;
+        uint8_t value = luma[y * stride + x];
+        assert(value == 133 || value == 63);
+        if (value == 63) tag |= 1u << bit;
+    }
+    assert(!CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
+    unsigned prefix = t->codec == kCMVideoCodecType_HEVC ? 0xac00 : 0xa800;
+    assert(tag == (prefix | (frame + 1)));
+}
+
+// The last tag bit stays set across every slot reuse. Alter one component
+// in its 32x16 center or the rightmost quarter of the tile, then undo it.
+static void shiftUhdPatch(CVPixelBufferRef image, unsigned component, bool center, int delta)
+{
+    unsigned width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image);
+    unsigned w = width / Columns, h = height / Rows;
+    unsigned span = center ? 32 : w / 4, lines = center ? 16 : h;
+    unsigned left = center ? width - (w + span) / 2 : width - span;
+    unsigned top = center ? height - (h + lines) / 2 : height - h;
+    unsigned plane = component != 0;
+    assert(!CVPixelBufferLockBaseAddress(image, 0));
+    uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, plane);
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane);
+    for (unsigned y = 0; y < lines / (1 + plane); ++y) {
+        uint8_t *p = base + (top / (1 + plane) + y) * stride + left;
+        for (unsigned x = component == 2; x < span; x += 1 + plane) p[x] += delta;
+    }
+    assert(!CVPixelBufferUnlockBaseAddress(image, 0));
+}
+
+static void checkUhdCoverage(const struct trial *t, CVPixelBufferRef image, unsigned frame)
+{
+    // Rotate Y, Cb and Cr each second so each sees both verification modes.
+    unsigned component = (frame / UhdFPS) % 3;
+    bool full = frame % UhdFPS == 0 || frame == t->count - 1;
+
+    // The center alone exceeds the sampled limit, but barely affects the full tile.
+    shiftUhdPatch(image, component, true, MaxError);
+    assert(!pixels(t, image, frame, true));
+    shiftUhdPatch(image, component, true, 1);
+    assert(pixels(t, image, frame, true) == (full ? 0 : EILSEQ));
+    shiftUhdPatch(image, component, true, -MaxError - 1);
+
+    // A quarter of the tile at 4x the limit is still exactly in tolerance.
+    shiftUhdPatch(image, component, false, 4 * MaxError);
+    assert(!pixels(t, image, frame, true));
+    shiftUhdPatch(image, component, false, 1);
+    assert(pixels(t, image, frame, true) == (full ? EILSEQ : 0));
+    shiftUhdPatch(image, component, false, -4 * MaxError - 1);
+}
+
+static void rejectUhdReplay(CMVideoCodecType codec, CVPixelBufferRef image, unsigned frame)
+{
+    struct trial t = uhdTrial(codec);
+    decoded(&t, &t.frames[frame], 0, 0, image, presentation(&t, frame), CMTimeMake(1, UhdFPS));
+    assert(t.status == EILSEQ && !strcmp(t.stage, "dec_pixels"));
+    assert(t.decoded == 1 && !t.verified);
+}
+
+static void checkUhdPictures(CMVideoCodecType codec)
+{
+    struct trial t = uhdTrial(codec);
+    unsigned last = t.count - 1;
+    CMTime duration = CMTimeMake(1, UhdFPS);
+    CVPixelBufferRef slots[Depth] = {};
+    for (unsigned i = 0; i < Depth; ++i)
+        assert(!CVPixelBufferCreate(NULL, t.width, t.height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NULL, &slots[i]));
+
+    for (unsigned i = 0; i < t.count; ++i) {
+        CVPixelBufferRef image = slots[i % Depth];
+        if (i == Depth) shiftUhdPatch(image, 0, true, MaxError + 1);
+        assert(!pixels(&t, image, i, false));
+        if (i == Depth) {
+            // Repainting changed bits must leave the unchanged tag cell intact.
+            assert(pixels(&t, image, i, true) == EILSEQ);
+            shiftUhdPatch(image, 0, true, -MaxError - 1);
+        }
+        checkUhdTag(&t, image, i);
+        checkUhdCoverage(&t, image, i);
+
+        decoded(&t, &t.frames[i], 0, 0, image, CMTimeMake(UhdFPS + i, UhdFPS), duration);
+        assert(!t.status && t.decoded == i + 1 && t.verified == i + 1);
+        if (i == 0) {
+            rejectUhdReplay(codec, image, Depth);
+            rejectUhdReplay(codec, image, 256);
+            rejectUhdReplay(codec, image, 512);
+        }
+        if (i + 256 == last) rejectUhdReplay(codec, image, last);
+    }
+
+    CVPixelBufferRef tail = slots[last % Depth];
+    CMVideoCodecType other = codec == kCMVideoCodecType_HEVC ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC;
+    rejectUhdReplay(other, tail, last);
+    decoded(&t, &t.frames[last], 0, 0, tail, presentation(&t, last), duration);
+    assert(t.status == EEXIST && !strcmp(t.stage, "dec_duplicate"));
+    assert(t.decoded == t.count && t.verified == t.count);
+    for (unsigned i = 0; i < Depth; ++i) CVPixelBufferRelease(slots[i]);
+}
+
 int main(void)
 {
     cli();
     hardwareFailures();
     checkSamples();
     checkPictures();
-    puts("PASS q8b-video hardware round trips, console, hardware gates, sample timing and NV12 integrity");
+    checkUhdPictures(kCMVideoCodecType_H264);
+    checkUhdPictures(kCMVideoCodecType_HEVC);
+    puts("PASS q8b-video hardware round trips, console, hardware gates, sample timing, NV12 and synthetic 4K60");
     return 0;
 }

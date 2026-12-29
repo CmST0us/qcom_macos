@@ -79,6 +79,11 @@ class CycleTests(unittest.TestCase):
                 trial["motion_test"] = True
                 trial["motion_report"] = True
                 trial["motion_seconds"] = 26
+            if options.get("M7_VIDEO") == "1":
+                trial["boot_args"] += " q8v=1"
+                trial.update(video_test=True, video_height=1080, video_resume=True)
+                if options["M7_4K60"] == "1":
+                    trial.update(video_height=2160, video_frames=600, video_fps=60)
             if "M4_USB=1" in args and self.error != "missing_usb":
                 trial["boot_args"] += " q8b-usb=1"
             trial.update(self.trial_changes)
@@ -87,7 +92,7 @@ class CycleTests(unittest.TestCase):
         elif target == "-j4":
             self.assertEqual(args, ("qemu-m4", "m4-slirp"))
             self.rendezvous.wait()
-        elif target in ("m4-display-verify", "m4-verify"):
+        elif target in ("m4-display-verify", "m4-verify", "m7-verify"):
             self.assertEqual(args, ("M3B_TAG=" + TAG,))
         else:
             self.fail(target)
@@ -309,6 +314,37 @@ class CycleTests(unittest.TestCase):
             self.assertFalse((self.trial / "BOOT_XNU.FLAG").exists())
             self.assertFalse((self.trial / "trial.json").exists())
 
+    def test_video_4k60_reaches_pack_and_verifies_the_same_trial(self):
+        env = dict(M5_GPU="4", M7_VIDEO="1", M7_4K60="1", M3B_SECONDS="300")
+        with (patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["m4-cycle.py"]),
+              patch("os.umask")):
+            CYCLE["main"]()
+        trial = json.loads((self.trial / "trial.json").read_bytes())
+        self.assertEqual(trial["video_height"], 2160)
+        self.assertEqual(self.calls[-2:], ["m4-display-verify", "m7-verify"])
+
+    def test_failed_display_still_replays_video_and_fails_cycle(self):
+        self.error = "m4-display-verify"
+        config = self.params("display", 300, "", gpu="4", video="1", video_4k60="1")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cycle("display", config, 4, False)
+        self.assertEqual(self.calls[-2:], ["m4-display-verify", "m7-verify"])
+
+    def test_video_mode_mismatch_stops_before_publication(self):
+        default = self.params("display", 300, "", gpu="4", video="1")
+        self.assertEqual(default["M7_4K60"], 0)
+        for change in (dict(video_frames=599), dict(video_fps=60.0), dict(video_resume=1),
+                       dict(video_height=1080), dict(video_fps=None)):
+            self.trial_changes = change
+            self.calls.clear()
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "M7_4K60"):
+                self.cycle("display", dict(default, M7_4K60=1), 4, True)
+            self.assertEqual(self.calls, ["_m4-pack"])
+            self.assertFalse((self.trial / "trial.json").exists())
+        self.trial_changes = dict(video_height=2160, video_frames=600, video_fps=60)
+        with self.assertRaisesRegex(ValueError, "M7_4K60"):
+            self.cycle("display", default, 4, True)
+
     def test_gpu_desktop_with_usb_uses_the_desktop_verifier(self):
         (self.root / "lab.dbr").touch()
         self.stats["account_exit_code"] = 17
@@ -380,6 +416,35 @@ class CycleTests(unittest.TestCase):
                     self.assertEqual(bundle.count("--dpu"), int(mode != "0"))
                     if mode != "0":
                         self.assertEqual(bundle[bundle.index("--dpu") + 1], mode)
+
+    def test_video_make_selects_only_the_requested_ram_variant(self):
+        for backend in ("host", "docker"):
+            for radio, bt, name in (("0", "probe", "video"), ("1", "probe", "video-radio"),
+                                    ("1", "h4", "video-radio-h4")):
+                for mode, suffix in (("0", ""), ("1", "-4k60")):
+                    with self.subTest(backend=backend, name=name, mode=mode):
+                        config = self.params("display", 150, "", gpu="4", usb="1", video="1", video_4k60=mode,
+                                             radio=radio, lan=radio, bt=bt)
+                        stage, bundle = self.pack_commands(backend, config)
+                        self.assertEqual(stage[stage.index("--mount-runtime") + 1],
+                                         "build/m5/native-runtime/" + name + suffix)
+                        self.assertEqual("--lan" in bundle, radio == "1")
+                        self.assertIn("--trial-auth", stage)
+        config = dict(M7_VIDEO=1, M7_4K60=1, M5_GPU=4)
+        for target in ("m4-pack", "m4-cycle", "m4-preflight", "qemu-m4", "m4-slirp", "m4-display-verify",
+                       "m4-verify", "m6-verify", "m7-verify"):
+            result = self.pack_recipe("docker", config, target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for target in ("stage", "esp-image", "release", "qemu-smoke", "m3b-pack", "m4-gop-pack"):
+            result = self.pack_recipe("docker", dict(config, Q8B_CONFIG="q8b_macos27_edl_m5_defconfig"), target)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("M7_4K60", result.stderr)
+        for video, mode in (("0", "1"), ("1", "2"), ("1", "01"), ("1", "1 "), ("1", "")):
+            with self.subTest(video=video, mode=mode), self.assertRaisesRegex(ValueError, "M7_4K60"):
+                self.params("display", 150, "", gpu="4", video=video, video_4k60=mode)
+            result = self.pack_recipe("docker", dict(config, M7_VIDEO=video, M7_4K60=mode))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("M7_4K60", result.stderr)
 
     def test_motion_make_selects_matching_native_runtime_and_seed(self):
         (self.root / "lab.dbr").touch()

@@ -440,8 +440,8 @@ void console(void *, wait_result_t) {
                     const volatile int32_t *s = native_video_stats;
                     snprintf(message, sizeof message,
                              "[q8b-vpu] stage=%d rc=%d iommu=%x/%d irq=%d power=%x/%x pas=%d "
-                             "core=%d/%x pm=%d/%d vt=%u/%u/%u enc=%u/%u dec=%u/%u buffers=%d",
-                             s[0], s[1], s[2], s[15], s[3], s[14], s[11], s[10], s[5], s[6], s[8], s[9],
+                             "khz=%d core=%d/%x pm=%d/%d vt=%u/%u/%u enc=%u/%u dec=%u/%u buffers=%d",
+                             s[0], s[1], s[2], s[15], s[3], s[14], s[11], s[10], s[18], s[5], s[6], s[8], s[9],
                              vt_paravirt_stage, vt_paravirt_messages, vt_host_errors,
                              q8b_iris_frames[0], q8b_iris_frames[1], q8b_iris_frames[2], q8b_iris_frames[3], s[17]);
                     line(message);

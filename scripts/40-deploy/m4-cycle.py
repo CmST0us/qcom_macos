@@ -35,7 +35,9 @@ GUIDES = ("off", "chooser", "form")
 
 
 def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", motion="0", radio="0",
-               bt="probe", wlan="0", lan="0", video="0"):
+               bt="probe", wlan="0", lan="0", video="0", video_4k60="0"):
+    if video_4k60 not in ("0", "1") or (video_4k60 == "1" and video != "1"):
+        raise ValueError("M7_4K60 需要为 0 或 1，启用时需要 M7_VIDEO=1")
     if video not in ("0", "1") or (video == "1" and (gpu != "4" or motion != "0")):
         raise ValueError("M7_VIDEO=1 需要原生 Metal 和关闭动画的独立 RAM 试验")
     if radio not in ("0", "1"):
@@ -81,7 +83,7 @@ def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", m
     return {"M4_GOAL": goal, "M4_SESSION": "signin" if goal == "signin" else "setup",
             "M4_USB": int(usb), "M5_GPU": int(gpu), "M5_DPU": int(dpu), "M5_MOTION": int(motion),
             "M6_RADIO": int(radio), "M6_BT": bt, "M6_WLAN": int(wlan), "M6_LAN": int(lan),
-            "M7_VIDEO": int(video),
+            "M7_VIDEO": int(video), "M7_4K60": int(video_4k60),
             "M4_SNAPSHOT": snapshot,
             "M4_TRACE": trace, "M4_UART": 1, "M4_MEMORY_MIB": 12256, "M3B_SECONDS": seconds,
             "M4_RAM_SEED": seed, "M4_RAM_FIRST_INSTALL": int(bool(seed) and goal != "desktop")}
@@ -196,7 +198,7 @@ def prepare(config, jobs, timing, preflight):
             raise ValueError("试验清单与 M4_USB 选择不一致")
         gpu = config.get("M5_GPU", 0)
         check_gpu_trial(trial, words, gpu)
-        if video_trial(trial) != bool(config.get("M7_VIDEO")):
+        if video_trial(trial, expect_4k60=bool(config.get("M7_4K60"))) != bool(config.get("M7_VIDEO")):
             raise ValueError("试验清单与 M7_VIDEO 选择不一致")
         motion = bool(config.get("M5_MOTION"))
         if (any(trial.get(flag, False) is not motion for flag in ("motion_test", "motion_report"))
@@ -392,7 +394,8 @@ def cycle(goal, config, jobs, preflight, guide_mode="off"):
             row = summarize(tag)
             REPORT["print_row"](row)
             verify = "m4-verify" if goal in ("desktop", "signin", "full") else "m4-display-verify"
-            make(verify, "M3B_TAG=" + tag)
+            checks = [(verify, "M3B_TAG=" + tag)]
+            lan_ok = True
             if config.get("M6_RADIO"):
                 lan_ok = not config.get("M6_LAN") or check_lan(tag, wired)
                 if system:
@@ -401,11 +404,22 @@ def cycle(goal, config, jobs, preflight, guide_mode="off"):
                     radio_goal = "full" if peer == "1" else "online"
                 else:
                     radio_goal = "peer" if peer == "1" else "scan"
-                make("m6-verify", "M3B_TAG=" + tag, "M6_GOAL=" + radio_goal, "M6_PEER=" + peer)
-                if not lan_ok:
-                    raise ValueError(f"TC9563 指定端口 {wired} 未通过联网及停机验证")
+                checks.append(("m6-verify", "M3B_TAG=" + tag, "M6_GOAL=" + radio_goal, "M6_PEER=" + peer))
             if config.get("M7_VIDEO"):
-                make("m7-verify", "M3B_TAG=" + tag)
+                checks.append(("m7-verify", "M3B_TAG=" + tag))
+            # All replays use the recovered capture. Report independent results
+            # even when an earlier check failed, and keep the cycle failed.
+            first_failure = None
+            for command in checks:
+                try:
+                    make(*command)
+                except subprocess.CalledProcessError as error:
+                    if first_failure is None:
+                        first_failure = error
+            if first_failure is not None:
+                raise first_failure
+            if not lan_ok:
+                raise ValueError(f"TC9563 指定端口 {wired} 未通过联网及停机验证")
             if "uart" not in timing.times:
                 raise ValueError("串口缺少与试验标签匹配的 LIVE 心跳")
             check_goal(goal, row)
@@ -445,7 +459,7 @@ def main():
                             gpu=os.getenv("M5_GPU", "0"), dpu=os.getenv("M5_DPU", "0"),
                             motion=os.getenv("M5_MOTION", "0"), radio=radio, bt=os.getenv("M6_BT", "probe"),
                             wlan=os.getenv("M6_WLAN", "0"), lan=os.getenv("M6_LAN", radio),
-                            video=os.getenv("M7_VIDEO", "0"))
+                            video=os.getenv("M7_VIDEO", "0"), video_4k60=os.getenv("M7_4K60", "0"))
         if not args.preflight:
             check_bench(DEVICE["ADB"][-1], os.getenv("Q8B_POWER_PORT", "3"))
         with redirect_stdout(BenchOutput(sys.stdout)):
