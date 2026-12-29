@@ -17,9 +17,13 @@ sys.path.insert(0, str(TOP / "scripts/lib"))
 from m4_activation import IMAGE_UUID  # noqa: E402
 from m4_standalone import (ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM,  # noqa: E402
                            LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM,
-                           MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH)
+                           MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, RADIO_JOB, RADIO_PROGRAM,
+                           VIDEO_JOB, VIDEO_PROGRAM)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
+QCA_BT = TOP / "third_party/QcaBluetooth"
+IPSW_OS_DMG = TOP / "third_party/UniXNU/out/ipsw/26C5035r/141-22233-021.dmg"
+BT_CACHE = TOP / "build/m6/bluetoothd.26C5035r.arm64e"
 BASE = TOP / "build/m3b/runtime"
 OUT = TOP / "build/m4/runtime"
 TRANSPORT = TOP / "third_party/xnulinux/gpu"
@@ -199,6 +203,11 @@ def diagnostic_service(work, label, program, source, flags, *, user=None):
                ProcessType="Background", LaunchOnlyOnce=True)
     if user:
         job["UserName"] = user
+    if label == RADIO_JOB:
+        # USB controller firmware must be ready before the system opens HCI.
+        job["ProcessType"] = "Interactive"
+    if label == VIDEO_JOB:
+        job["ProgramArguments"].extend(("--1080p", "--resume"))
     if label == MOTION_JOB:
         job["ProgramArguments"].append("--ram-motion")
         job.update(ProcessType="Interactive", LimitLoadToSessionType="Aqua")
@@ -206,7 +215,7 @@ def diagnostic_service(work, label, program, source, flags, *, user=None):
     return cdhash(probe)
 
 
-def write_runtime(work, out, hashes, graphics):
+def write_runtime(work, out, hashes, graphics, *, extra_dirs=()):
     if len(hashes) != len(set(hashes)):
         raise SystemExit("Duplicate runtime CDHash")
     directories = ["GPUBundles", graphics]
@@ -216,6 +225,8 @@ def write_runtime(work, out, hashes, graphics):
         directories.extend(["Library/LaunchAgents", work / "agents"])
     if (work / "helpers").is_dir():
         directories.extend(["Library/PrivilegedHelperTools", work / "helpers"])
+    for prefix, folder in extra_dirs:
+        directories.extend([prefix, folder])
     out.mkdir(parents=True, exist_ok=True)
     addon = work / "kernel.macho.gpuaddon"
     trust = work / "kernel.macho.trustcache"
@@ -229,7 +240,7 @@ def write_runtime(work, out, hashes, graphics):
         path.replace(out / path.name)
 
 
-def package(work, host, gpu=0):
+def package(work, host, gpu=0, *, radio=False, video=False):
     if gpu == 4:
         run("codesign", "--verify", "--strict", "--deep", NATIVE)
         dest = work / "GPUBundles" / NATIVE.name
@@ -244,7 +255,7 @@ def package(work, host, gpu=0):
         # Publish a resident runtime containing only the mount utility and
         # signed native bundle. Trial observers are added to auth separately.
         write_runtime(work, GPU_OUTPUT[gpu], hashes, dest.parent)
-        write_variants(work, dest.parent, hashes, gpu)
+        write_variants(work, dest.parent, hashes, gpu, radio=radio, video=video)
         return
     with tarfile.open(source()) as release:
         if any(not (item.isdir() or item.isfile()) or item.name.split("/")[0] != "XnuCpuMetal.bundle"
@@ -290,7 +301,125 @@ def package(work, host, gpu=0):
     write_variants(work, dest.parent, hashes, gpu)
 
 
-def write_variants(work, graphics, hashes, gpu=0):
+def bluetoothd_arm64e(work, expected_sha256):
+    if BT_CACHE.is_file() and digest(BT_CACHE) == expected_sha256:
+        return BT_CACHE
+    if not IPSW_OS_DMG.is_file():
+        raise SystemExit(f"Missing macOS 27.3 OS image for H4 Bluetooth runtime: {IPSW_OS_DMG}")
+    # Reuse an existing read-only mount of the OS DMG if present; otherwise attach briefly.
+    dmg_resolved = str(IPSW_OS_DMG.resolve())
+    info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+    existing = None
+    for image in info.get("images", []):
+        if image.get("image-path") and str(Path(image["image-path"]).resolve()) == dmg_resolved:
+            for entity in image.get("system-entities", []):
+                if entity.get("mount-point"):
+                    existing = Path(entity["mount-point"])
+                    break
+        if existing:
+            break
+    attached = None
+    mount_point = existing
+    if mount_point is None:
+        mount_point = work / "os-dmg-mnt"
+        mount_point.mkdir()
+        run("hdiutil", "attach", "-readonly", "-nobrowse", "-noverify",
+            "-mountpoint", str(mount_point), str(IPSW_OS_DMG))
+        attached = mount_point
+    try:
+        fat = mount_point / "usr/sbin/bluetoothd"
+        if not fat.is_file():
+            raise SystemExit(f"Missing usr/sbin/bluetoothd in {IPSW_OS_DMG}")
+        thin = work / "bluetoothd.arm64e"
+        run("xcrun", "lipo", str(fat), "-thin", "arm64e", "-output", str(thin))
+    finally:
+        if attached is not None:
+            run("hdiutil", "detach", str(attached))
+    if digest(thin) != expected_sha256:
+        raise SystemExit("Extracted 26C5035r bluetoothd arm64e SHA-256 mismatch")
+    BT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = BT_CACHE.with_suffix(".tmp")
+    shutil.copyfile(thin, tmp)
+    tmp.replace(BT_CACHE)
+    return BT_CACHE
+
+
+def radio_h4_userland(work):
+    if not (QCA_BT / "tools/native_macos27.py").is_file():
+        raise SystemExit(f"Missing pinned QcaBluetooth checkout: {QCA_BT}")
+    bt_work = work / "bt-h4"
+    bt_lib = bt_work / "lib"
+    bt_sbin = bt_work / "sbin"
+    bt_build = bt_work / "build"
+    for d in (bt_lib, bt_sbin, bt_build):
+        d.mkdir(parents=True)
+
+    sys.path.insert(0, str(QCA_BT / "tools"))
+    import native_macos27  # noqa: E402
+    from native_ios27 import _inspect  # noqa: E402
+
+    # 1. Build signed arm64e Type0 capability library (/usr/lib/QcaBTType0.dylib).
+    run(sys.executable, QCA_BT / "tools/build-type0.py",
+        "--output", bt_build, "--os", "macos27", "--pagesize", "16384")
+    type0 = bt_lib / "QcaBTType0.dylib"
+    shutil.copyfile(bt_build / "QcaBTType0.dylib", type0)
+    type0.chmod(0o755)
+    run("codesign", "--verify", "--strict", type0)
+
+    # 2. Build signed arm64e Q8B BlueTool XPC bootstrap (/usr/sbin/BlueTool).
+    bluetool = bt_sbin / "BlueTool"
+    run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
+        "-O2", "-Wall", "-Wextra", "-Werror", "-fblocks", "-fstack-protector-strong",
+        BOARD / "q8b_bluetool.c", "-o", bluetool)
+    bt_ent = bt_build / "BlueTool.entitlements.plist"
+    bt_ent.write_bytes(plistlib.dumps({"com.apple.private.security.no-container": True}))
+    sign(bluetool, "--identifier", "org.unixnu.q8b.BlueTool", "--entitlements", bt_ent)
+
+    # 3. Adapt local 26C5035r arm64e bluetoothd for standard H4 type-0 operation.
+    source_daemon = bluetoothd_arm64e(bt_work, native_macos27.ORIGINAL_SHA256)
+    orig_ent = plistlib.loads(subprocess.check_output(
+        ["codesign", "--display", "--entitlements", ":-", str(source_daemon)], stderr=subprocess.DEVNULL))
+    orig_sig = subprocess.check_output(
+        ["codesign", "--display", "--verbose=4", str(source_daemon)], stderr=subprocess.STDOUT, text=True)
+    orig_id = re.search(r"^Identifier=(.+)$", orig_sig, re.M)
+    if not orig_id or orig_id[1] != "com.apple.bluetoothd":
+        raise SystemExit("Unexpected original bluetoothd identifier")
+    patched = native_macos27.NativeImage(source_daemon).vendor_routing().volatile_root_keys().h4_shutdown().capability_adapter()
+    daemon = bt_sbin / "bluetoothd"
+    daemon.write_bytes(patched.data)
+    daemon.chmod(0o755)
+    sign(daemon, "--preserve-metadata=identifier,entitlements,flags")
+    new_ent = plistlib.loads(subprocess.check_output(
+        ["codesign", "--display", "--entitlements", ":-", str(daemon)], stderr=subprocess.DEVNULL))
+    new_sig = subprocess.check_output(
+        ["codesign", "--display", "--verbose=4", str(daemon)], stderr=subprocess.STDOUT, text=True)
+    new_id = re.search(r"^Identifier=(.+)$", new_sig, re.M)
+    if new_ent != orig_ent or not new_id or new_id[1] != orig_id[1]:
+        raise SystemExit("Adapted bluetoothd entitlements or identifier changed")
+    final = _inspect.Image(daemon)
+    if final.uuid != native_macos27.ORIGINAL_UUID or final.subtype != 0x80000002:
+        raise SystemExit("Adapted bluetoothd UUID or arm64e ABI changed")
+    if final.data.count(native_macos27.NATIVE_DYLIB + b"\0") != 1:
+        raise SystemExit("Adapted bluetoothd capability library load command differs")
+
+    return [("lib", bt_lib), ("sbin", bt_sbin)], [cdhash(type0), cdhash(bluetool), cdhash(daemon)]
+
+
+def radio_service(work):
+    sys.path.insert(0, str(TOP / "board/scripts"))
+    from q8b_radio import check_source, firmware_assembly
+    check_source()
+    firmware = firmware_assembly(work, bluetooth=True)
+    support = [BOARD / name for name in ("q8b_btusb_host.m", "q8b_btusb_hci.c",
+                                         "q8b_btusb_peer.c", "q8b_bt_system.m", "q8b_bt_crash.m", "q8b_radio_net.c",
+                                         "q8b_radio_cw.m", "q8b_cw_log.m", "q8b_bt_h4.c", "q8b_bt_compat.c")]
+    flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "IOKit", "-framework", "IOUSBHost",
+             "-framework", "SystemConfiguration", "-framework", "CoreFoundation", "-framework", "OSLog",
+             "-framework", "CoreWLAN", "-framework", "IOBluetooth", "-lresolv", *support, firmware]
+    return diagnostic_service(work, RADIO_JOB, RADIO_PROGRAM, "q8b_radio.m", flags)
+
+
+def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
     jobs = work / "jobs"
     jobs.mkdir()
     job = dict(Label="org.unixnu.q8b.renderd", UserName="_windowserver", RunAtLoad=True,
@@ -321,7 +450,25 @@ def write_variants(work, graphics, hashes, gpu=0):
         if gpu == 4:
             metal_flags.extend(["-DQ8B_NATIVE_SHADERS=1", "-DQ8B_EXPECT_A690=1"])
         test = diagnostic_service(auth, METAL_TEST_JOB, METAL_TEST_PROGRAM, "q8b_metal_test.m", metal_flags)
-        write_runtime(auth, GPU_OUTPUT[gpu] / "auth", [*hashes, account, loginlog, test], graphics)
+        base_hashes = [*hashes, account, loginlog, test]
+        prefix = ""
+        if video:
+            flags = ["-framework", "CoreFoundation", "-framework", "CoreMedia",
+                     "-framework", "CoreVideo", "-framework", "VideoToolbox", "-framework", "IOSurface"]
+            base_hashes.append(diagnostic_service(auth, VIDEO_JOB, VIDEO_PROGRAM, "q8b_video.c", flags))
+            write_runtime(auth, GPU_OUTPUT[gpu] / "video", base_hashes, graphics)
+            if not radio:
+                return
+            prefix = "video-"
+        if radio:
+            helper = radio_service(auth)
+            base_hashes.append(helper)
+            write_runtime(auth, GPU_OUTPUT[gpu] / (prefix + "radio"), base_hashes, graphics)
+            h4_dirs, h4_hashes = radio_h4_userland(auth)
+            write_runtime(auth, GPU_OUTPUT[gpu] / (prefix + "radio-h4"), [*base_hashes, *h4_hashes],
+                          graphics, extra_dirs=h4_dirs)
+            return
+        write_runtime(auth, GPU_OUTPUT[gpu] / "auth", base_hashes, graphics)
         if gpu == 4:
             flags = ["-fobjc-arc", "-framework", "AppKit", "-framework", "Foundation",
                      "-framework", "QuartzCore", "-framework", "CoreGraphics"]
@@ -345,8 +492,14 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--host-test", action="store_true")
     mode.add_argument("--gpu", type=int, choices=(3, 4), default=0)
+    parser.add_argument("--radio", action="store_true", help="MT7925 on the native Q8B RAM profile")
+    parser.add_argument("--video", action="store_true", help="Iris hardware codec trial on the native Q8B RAM profile")
     args = parser.parse_args()
+    if args.radio and args.gpu != 4:
+        parser.error("--radio requires --gpu 4")
+    if args.video and args.gpu != 4:
+        parser.error("--video requires --gpu 4")
     output = GPU_OUTPUT.get(args.gpu, OUT)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        package(Path(directory), args.host_test, args.gpu)
+        package(Path(directory), args.host_test, args.gpu, radio=args.radio, video=args.video)

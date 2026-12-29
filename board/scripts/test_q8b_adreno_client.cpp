@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
+#include <semaphore>
 #include <set>
 #include <string>
 #include <thread>
@@ -46,10 +47,13 @@ Process *current = &probe;
 bool online = true;
 unsigned taskRefs, maps, spinLocks, clockReads, registerReads, cacheReads;
 unsigned shutdownCalls, acknowledgements, sleepCount;
+unsigned gmuPoint = 55, terminalPoint;
 unsigned scanMode, dpuShutdownCalls;
 bool restoreOk = true;
 void (*releaseDisplay)();
 void (*onSleep)();
+const char *stopAt;
+std::binary_semaphore startShutdown{0}, waitingForGate{0}, resumeShutdown{0};
 std::vector<std::string> messages;
 std::mutex logMutex;
 thread_local bool interruptsEnabled = true;
@@ -64,6 +68,11 @@ void IOLog(const char *format, ...) {
     int length = vsnprintf(row, sizeof(row), format, args);
     va_end(args);
     assert(length > 0 && size_t(length) < sizeof(row) && row[length - 1] == '\n');
+    if (stopAt && strstr(row, stopAt)) {
+        stopAt = nullptr;
+        startShutdown.release();
+        waitingForGate.acquire();
+    }
     std::lock_guard guard(logMutex);
     messages.emplace_back(row);
 }
@@ -328,12 +337,30 @@ extern "C" bool q8b_dpu_shutdown() {
     return restoreOk;
 }
 
-extern "C" void q8b_gpu_clients_stopped() {
+extern "C" void q8b_gpu_point(unsigned point) {
+    assert(!terminalPoint && !acknowledgements);
+    terminalPoint = point;
+    for (const auto &message : messages) assert(message.find(" s=safe ") == std::string::npos);
+    const char *failure = q8b_gpu_shutdown_failure();
+    if (shutdownCalls && gmuPoint) {
+        assert(!failure && point == gmuPoint);
+        return;
+    }
+    assert(point == 59 && failure && !device->sampleLock->held);
+    assert(!device->gate->held || strstr(failure, " phase=lock "));
+    assert(strstr(failure, "[q8b-gpu] mode=4 stage=59 stop=client ") == failure);
+    assert(strstr(failure, " retain=1 drained=") && !strstr(failure, " rc=0 "));
+    std::puts(failure);
+}
+
+extern "C" unsigned q8b_gpu_clients_stopped() {
     assert(device->shuttingDown() && !device->gate->held);
     assert(device->stats.submit == device->stats.done && !device->submit.outstanding());
     assert(!device->cp->ring.outstanding() && online);
     assert(dpuShutdownCalls == unsigned(device->scan.mode == 2));
     ++shutdownCalls;
+    if (gmuPoint) q8b_gpu_point(gmuPoint);
+    return gmuPoint;
 }
 
 IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *cpu) {
@@ -569,6 +596,7 @@ void providerFailures() {
     const auto next = device->nextClient;
     device->nextClient = 0;
     fail(kIOReturnNotReady, "attach start stop detach ");
+    assert(sample().failed == before.failed + 1 && !sample().method && sample().result == kIOReturnNotReady);
     device->nextClient = next;
 
     // XNU closes the newly created client before returning a failed MACF
@@ -583,13 +611,14 @@ void providerFailures() {
     assert(after.submit == before.submit && after.done == before.done);
 }
 
-uint64_t newBo(IOUserClient *c) {
+uint64_t newBo(IOUserClient *c, bool checkReserved = true) {
     NativeAdrenoAbiBoAlloc alloc{4096, 12, 0};
     NativeAdrenoAbiBoAllocReply reply{};
     assert(!call(c, 2, &alloc, sizeof(alloc), &reply, sizeof(reply)) && reply.handle);
     NativeAdrenoAbiBoMap request{reply.handle, GpuRingIova, 3, 0, 2, 0};
     NativeAdrenoAbiBoMapReply mapped{};
-    assert(call(c, 3, &request, sizeof(request), &mapped, sizeof(mapped)) == kIOReturnBadArgument);
+    if (checkReserved)
+        assert(call(c, 3, &request, sizeof(request), &mapped, sizeof(mapped)) == kIOReturnBadArgument);
     request.iova = GpuClientVaStart;
     assert(!call(c, 3, &request, sizeof(request), &mapped, sizeof(mapped)));
     assert(mapped.iova == GpuClientVaStart);
@@ -820,7 +849,9 @@ void sessions(unsigned mode) {
     app.flags = signedCode;
     online = false;
     assert(!call(ordinary, 8, nullptr, 0, &status, sizeof(status)) && status.faults == 1);
+    const auto failures = sample().failed;
     assert(call(ordinary, 7) == kIOReturnNotReady && sample().done == 4);
+    assert(sample().failed == failures + 1 && sample().method == 7 && sample().result == kIOReturnNotReady);
     online = true;
     ordinary->stop(clientProvider());
     ordinary->detach(clientProvider());
@@ -873,14 +904,78 @@ void traces(unsigned mode) {
     assert(*sequences.rbegin() == messages.size());
 }
 
+// Let PM publish stopping at an existing trace point, then keep its first
+// gate retry asleep until the client has returned. No timing assumptions.
+void shutdownDuring(const char *checkpoint, auto operation) {
+    const auto before = sample();
+    assert(!before.failed && !before.method && !before.result);
+    stopAt = checkpoint;
+    onSleep = [] {
+        assert(device->shuttingDown() && device->gate->held);
+        waitingForGate.release();
+        resumeShutdown.acquire();
+        onSleep = nullptr;
+    };
+    std::thread pm([] {
+        startShutdown.acquire();
+        published->systemWillShutdown(kIOMessageSystemWillRestart);
+    });
+    operation();
+    assert(!stopAt && device->shuttingDown() && !device->gate->held);
+    resumeShutdown.release();
+    pm.join();
+    const auto after = sample();
+    assert(acknowledgements == 1 && shutdownCalls == 1 && after.done == after.submit);
+    assert(after.failed == before.failed && after.method == before.method && after.result == before.result);
+}
+
 void shutdownTest(const std::string &scenario) {
     assert(published->inPlane(gIOPowerPlane));
+    if (scenario == "stop-open") {
+        shutdownDuring("op=open m=0 s=held ", [] {
+            IOUserClient *client = nullptr;
+            assert(clientProvider()->newUserClient(current, current, 0x4147, nullptr, &client) == kIOReturnNotReady);
+            assert(!client && !taskRefs && !device->connections && !device->context->liveVms());
+        });
+        return;
+    }
     auto *user = openClient(probe);
+    if (scenario == "stop-close") {
+        shutdownDuring("op=close m=0 s=held ", [&] {
+            assert(!user->clientClose());
+            assert(device->connections && !device->connections->closing && !sample().closes);
+        });
+        user->release();
+        assert(!taskRefs);
+        return;
+    }
     NativeAdrenoAbiSubmit request{};
     request.buffer_count = 1;
-    request.buffers[0] = {newBo(user), GpuClientVaStart, 4};
+    // Start shutdown with a clean heartbeat, without the deliberate bad map.
+    request.buffers[0] = {newBo(user, false), GpuClientVaStart, 4};
     NativeAdrenoAbiSubmitReply reply{};
     auto submit = [&]() { return call(user, 5, &request, sizeof(request), &reply, sizeof(reply)); };
+    if (scenario == "stop-submit" || scenario == "stop-issued" || scenario == "stop-collect") {
+        if (scenario == "stop-submit") {
+            shutdownDuring(" s=submit ", [&] {
+                assert(submit() == kIOReturnNotReady && !reply.fence && cp.ring.lastSubmitted() == 2);
+            });
+        } else if (scenario == "stop-issued") {
+            shutdownDuring(" s=issued ", [&] {
+                assert(!submit() && reply.fence == 3 && sample().submit == 1);
+                finish(3);
+            });
+        } else {
+            assert(!submit() && reply.fence == 3);
+            finish(3);
+            shutdownDuring(" s=collect ", [&] { assert(!wait(user, 3) && sample().done == 1); });
+        }
+        assert(submit() == kIOReturnNotReady && cp.ring.lastSubmitted() == 2 + sample().submit);
+        assert(!user->clientClose());
+        user->release();
+        assert(!taskRefs);
+        return;
+    }
     assert(!submit() && reply.fence == 3 && !sample().done);
     if (scenario == "pending") {
         onSleep = [] {
@@ -890,7 +985,10 @@ void shutdownTest(const std::string &scenario) {
     } else if (scenario != "fence") {
         finish(3);
     }
-    const bool success = scenario == "idle" || scenario == "pending";
+    if (scenario == "gmu-failed") gmuPoint = 59;
+    if (scenario == "gmu-skipped") gmuPoint = 0;
+    const bool drained = scenario == "idle" || scenario == "pending" || gmuPoint != 55;
+    assert(!sample().failed);
     if (scenario == "busy") gpu[Q8BA690::RBBM_STATUS] = 2;
     if (scenario == "fault") gpu[Q8BA690::CP_HW_FAULT] = 1;
     if (scenario == "offline") online = false;
@@ -915,14 +1013,21 @@ void shutdownTest(const std::string &scenario) {
     if (scenario == "gate" || scenario == "offline" || scenario == "gx" || scenario == "vm")
         assert(reads == registerReads);
     if (scenario == "fence" || scenario == "gate" || scenario == "busy") assert(sleepCount == 2000);
-    assert(acknowledgements == 1 && shutdownCalls == unsigned(success));
-    assert(sample().done == unsigned(success) && fixture.live.size() == heldPages);
+    assert(acknowledgements == 1 && shutdownCalls == unsigned(drained));
+    assert(sample().failed == unsigned(!drained && scenario != "gate"));
+    assert(sample().done == unsigned(drained) && fixture.live.size() == heldPages);
+    assert(terminalPoint == (drained && gmuPoint ? gmuPoint : 59));
+    assert((messages.back().find(" s=safe ") != std::string::npos) == (terminalPoint == 55));
+    if (scenario == "gate") assert(strstr(q8b_gpu_shutdown_failure(), " phase=lock rc=8 retain=1 drained=1/0 "));
+    if (scenario == "fence") assert(strstr(q8b_gpu_shutdown_failure(), " phase=fence rc=8 "));
+    if (scenario == "busy") assert(strstr(q8b_gpu_shutdown_failure(), " phase=idle rc=8 "));
+    if (scenario == "gmu-skipped") assert(strstr(q8b_gpu_shutdown_failure(), " phase=gmu "));
     assert(submit() == kIOReturnNotReady && cp.ring.lastSubmitted() == 3);
     IOUserClient *newUser = nullptr;
     assert(clientProvider()->newUserClient(current, current, 0x4147, nullptr, &newUser) == kIOReturnNotReady);
     assert(!newUser);
     published->systemWillShutdown(kIOMessageSystemWillRestart);
-    assert(acknowledgements == 2 && shutdownCalls == unsigned(success));
+    assert(acknowledgements == 2 && shutdownCalls == unsigned(drained));
     assert(!user->clientClose());
     user->release();
     assert(!taskRefs && fixture.live.size() == heldPages);
@@ -947,7 +1052,7 @@ uint64_t scanImport(IOUserClient *client, uint64_t address, uint64_t iova, unsig
 }
 
 Q8BScanTicket frontTicket{};
-void scanoutTest() {
+void scanoutTest(const std::string &scenario) {
     assert(device->scan.mode == (scanMode == 3 ? 2u : scanMode));
     auto *server = openClient(ws);
     const auto ib = newBo(server);
@@ -1091,10 +1196,28 @@ void scanoutTest() {
     manifest.accesses[0] = {scanImport(server, 0x13000000, imageVa + 0x3000000, 1, a[617]), 0, write | 1u, 0};
     assert(submitManifest() == kIOReturnBusy && cp.ring.lastSubmitted() == 7);
     frontTicket = ticket;
-    releaseDisplay = [] { q8b_gpu_scan_release(&frontTicket); };
-    published->systemWillShutdown(kIOMessageSystemWillRestart);
-    assert(acknowledgements == 1 && dpuShutdownCalls == 1 && shutdownCalls == unsigned(restoreOk));
-    assert(device->scan.leased() == !restoreOk && reserve() == -2);
+    if (scenario != "scan-leased") releaseDisplay = [] { q8b_gpu_scan_release(&frontTicket); };
+    const bool released = restoreOk && releaseDisplay;
+    const auto before = sample();
+    if (scenario == "scan-stop") {
+        onSleep = [] {
+            assert(!device->gate->held);
+            onSleep = nullptr;
+            published->systemWillShutdown(kIOMessageSystemWillRestart);
+        };
+        assert(submitManifest() == kIOReturnNotReady && !onSleep && cp.ring.lastSubmitted() == 7);
+    } else {
+        published->systemWillShutdown(kIOMessageSystemWillRestart);
+    }
+    assert(sample().failed == before.failed + unsigned(!released));
+    assert(acknowledgements == 1 && dpuShutdownCalls == 1 && shutdownCalls == unsigned(released));
+    assert(device->scan.leased() == !released && reserve() == -2);
+    assert(terminalPoint == (released ? 55u : 59u));
+    if (!released) {
+        assert(strstr(q8b_gpu_shutdown_failure(), restoreOk ? " phase=lease " : " phase=display "));
+        published->systemWillShutdown(kIOMessageSystemWillPowerOff);
+        assert(acknowledgements == 2 && dpuShutdownCalls == 1 && !shutdownCalls && device->scan.leased());
+    }
     assert(!server->clientClose());
     server->release();
 }
@@ -1121,8 +1244,8 @@ int main(int argc, char **argv) {
     const unsigned mode = unsigned(std::atoi(argv[1]));
     const std::string scenario = argc == 3 ? argv[2] : "";
     if (scenario == "scan-probe") scanMode = 1;
-    if (scenario == "scan" || scenario == "scan-failed") scanMode = 2;
-    if (scenario == "scan-vblank") scanMode = 3;
+    if (scenario == "scan" || scenario == "scan-failed" || scenario == "scan-stop") scanMode = 2;
+    if (scenario == "scan-vblank" || scenario == "scan-leased") scanMode = 3;
     restoreOk = scenario != "scan-failed";
     boot();
     assert(!q8b_gpu_publish(cp, 2, 48) && !q8b_gpu_publish(cp, mode, 36));
@@ -1133,7 +1256,7 @@ int main(int argc, char **argv) {
     assert(device->submit.tableMode() == 1 && !cp.ring.preemption());
     if (argc == 3) {
         if (scanMode) {
-            scanoutTest();
+            scanoutTest(scenario);
             std::printf("PASS Q8B %s, GPU scanout identity and leases\n", argv[2]);
             return 0;
         }

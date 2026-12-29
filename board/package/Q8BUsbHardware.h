@@ -98,9 +98,23 @@ struct Q8BUsbHardware {
         // disable HS/SS parking, use the 1.80a packet gap and split control.
         write(0xc110, read(0xc110) | 1);
         uint32_t control = read(0xc11c) | (1u << 8) | (3u << 16);
-        if (read(0xc1a0) >= 0x3137302a) control = (control & ~(7u << 21)) | (1u << 21);
+        const uint32_t version = read(0xc1a0);
+        if (version >= 0x3137302a) control = (control & ~(7u << 21)) | (1u << 21);
         write(0xc11c, control);
         write(0xc12c, read(0xc12c) | (1u << 17));
+        // DWC_usb31 STAR 9001346572 (Linux dwc3_core_init): a USB2
+        // endpoint continuously returning NAK can pin its cache index
+        // and starve another endpoint. Only 1.70a and 1.80a need this.
+        if (version == 0x3137302a || version == 0x3138302a) {
+            constexpr uint32_t guctl3 = 0xc60c, disableRetry = 1u << 16;
+            const uint32_t before = read(guctl3);
+            if (!(before & disableRetry)) write(guctl3, before | disableRetry);
+            const uint32_t after = read(guctl3);
+            IOLog("[Q8B] USB MP version=%x guctl3=%x/%x\n", version, before, after);
+            if (!(after & disableRetry)) return -12;
+        } else {
+            IOLog("[Q8B] USB MP version=%x\n", version);
+        }
         return 0;
     }
 };

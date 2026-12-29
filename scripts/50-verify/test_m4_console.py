@@ -6,6 +6,8 @@ from pathlib import Path
 import pty
 import runpy
 import struct
+import subprocess
+import tempfile
 import termios
 from types import SimpleNamespace
 import unittest
@@ -34,6 +36,26 @@ def frame(sequence, width=320, payload=None):
         payload = zlib.compress(bytes(width * height * 2))
     header = row(f"FRAME {sequence} 42 {width} {height} {len(payload)} {zlib.crc32(payload):08x}")
     return header + payload + b"\r\n"
+
+
+class BoardShutdown(unittest.TestCase):
+    def test_radio_receipt_precedes_usb_removal(self):
+        boot = (ROOT / "board/package/BootLog.c").read_text()
+        reboot = boot.split("static void clean_reboot(", 1)[1].split("\n}", 1)[0]
+        for call in ("q8b_radio_shutdown();", "q8b_console_radio_stop();", "q8b_usb_shutdown();",
+                     "q8b_gpu_shutdown();", "reboot_kernel(0"):
+            _, found, reboot = reboot.partition(call)
+            self.assertTrue(found, call)
+
+    def test_uart_handoff(self):
+        source = ROOT / "board/scripts/test_q8b_console.cpp"
+        with tempfile.TemporaryDirectory(prefix="q8b-console-") as work:
+            exe = Path(work).resolve() / "console"
+            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra",
+                            "-Werror", source, "-lz", "-o", exe], check=True, timeout=30)
+            for case in ("success", "lan", "failed", "absent", "late", "frame", "offline", "partial", "stalled", "retired"):
+                with self.subTest(case=case):
+                    subprocess.run([exe, case], cwd=work, check=True, timeout=5)
 
 
 class M4Console(unittest.TestCase):

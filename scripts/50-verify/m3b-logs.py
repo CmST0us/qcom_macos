@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from m4_ram import configured_seed, snapshot_mode  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
-from m4_standalone import M5_AUTH_FILES, MOTION_FILES  # noqa: E402
+from m4_standalone import M5_AUTH_FILES, MOTION_FILES, RADIO_FILES, RADIO_H4_FILES, VIDEO_FILES, radio_trial, video_trial  # noqa: E402
 
 READER = ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"
 BLOCK = 4096
@@ -191,7 +191,7 @@ def runtime_gpu_mode(trial):
     return mode
 
 
-def check_login_runtime(slot, messages, expected, *, gpu_mode=0, motion=False):
+def check_login_runtime(slot, messages, expected, *, gpu_mode=0, motion=False, radio=False, h4_userland=False, video=False):
     # An interrupted installation can leave old files and still launch helpers.
     rows = re.findall(r"^A files=(-?\d+) wr=(\d+) same=(\d+) fail=0 err=0 mount=5/0(?: |$)", slot, re.M)
     if len(rows) != 1 or slot.count("A files=") != 1:
@@ -201,7 +201,15 @@ def check_login_runtime(slot, messages, expected, *, gpu_mode=0, motion=False):
         raise ValueError("图形组件安装数量与一次性包不符")
     if type(motion) is not bool or (motion and gpu_mode != 4):
         raise ValueError("动态画面需要原生 Metal 的桌面试验")
+    if type(radio) is not bool or (radio and (motion or gpu_mode != 4)):
+        raise ValueError("无线组件需要独立的原生 Metal 试验")
+    if type(h4_userland) is not bool or (h4_userland and not radio):
+        raise ValueError("H4 系统蓝牙运行组件需要无线试验")
     extra = len(MOTION_FILES) if motion else 0
+    if radio:
+        extra = len(RADIO_FILES) + (len(RADIO_H4_FILES) if h4_userland else 0)
+    if video:
+        extra += len(VIDEO_FILES)
     if gpu_mode in M5_AUTH_FILES and files != len(M5_AUTH_FILES[gpu_mode]) + extra:
         raise ValueError("图形组件安装数量与 GPU 模式不符")
     report = re.findall(r"owner Data: GPU addon (\d+) files, (\d+) written, (\d+) same, "
@@ -209,6 +217,11 @@ def check_login_runtime(slot, messages, expected, *, gpu_mode=0, motion=False):
     renderd = re.search(r"exec: pid [1-9]\d* q8b-renderd\b", messages)
     if report != rows or bool(renderd) != (gpu_mode != 4):
         raise ValueError("组件保护、挂载或渲染服务启动记录与运行模式不符")
+    if h4_userland and (
+        "owner Data: addon /private/var/ngpu/lib over /usr/lib: 0" not in messages
+        or "owner Data: addon /private/var/ngpu/sbin over /usr/sbin: 0" not in messages
+    ):
+        raise ValueError("缺少 H4 系统蓝牙运行组件 /usr/lib 或 /usr/sbin 联合挂载成功记录")
     if gpu_mode in (3, 4):
         probes = re.findall(r"exec: pid ([1-9]\d*) q8b-metal-test$", messages, re.M)
         if len(probes) != 1 or not 1 < int(probes[0]) <= 99999:
@@ -421,13 +434,15 @@ def window(blob, trial, resume, errors, directory=None, graphics_level=None, han
         ram_identity = trial["seed_identity"]
     signin = persistent_login(trial)
     gpu_mode = runtime_gpu_mode(trial)
+    radio = radio_trial(trial)
     if signin and "[Q8B] persistent login period=" not in text:
         errors.append("内核未确认持久化登录模式")
     if signin or gpu_mode in (3, 4):
         last = (h["slot_first"] + (h["slots_written"] - 1) % h["slot_count"] * h["slot_blocks"]) * BLOCK
         slot = blob[last:last + h["slot_blocks"] * BLOCK].split(b"\0", 1)[0].decode(errors="replace")
         expected = trial.get("addon_files", 16 if signin else None)
-        check_login_runtime(slot, text, expected, gpu_mode=gpu_mode, motion=trial.get("motion_test", False))
+        check_login_runtime(slot, text, expected, gpu_mode=gpu_mode, motion=trial.get("motion_test", False),
+                            radio=radio, h4_userland=trial.get("radio_h4_userland", False), video=video_trial(trial))
     if trial.get("account_check") and trial.get("login_trace") and (trial.get("ram_trial") == "setup" or signin):
         provisioned = bool(configured) and not trial.get("ram_first_install")
         print("[M4 账户]", account_status(text, policy=trial.get("account_policy") is True,

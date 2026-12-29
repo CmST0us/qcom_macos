@@ -21,6 +21,12 @@ extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern void native_legacy_display_static_init() __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern IOService *native_legacy_display_allocate();
 extern void q8b_ethernet_init();
+#ifdef Q8B_BUILD_VIDEO
+extern void q8b_video_init();
+#endif
+#ifdef Q8B_BUILD_RADIO
+extern void q8b_radio_init();
+#endif
 extern bool q8b_metal_init();
 extern void q8b_input_init();
 extern void q8b_console_init();
@@ -36,6 +42,7 @@ static IOMemoryMap *scanout;
 static unsigned stage, registered, opens, attempts, accepted, rejected, reason;
 static unsigned copied, retired, failed, vsyncs, lastType, lastFormat, lastStage, power;
 static unsigned surfaces, blanks, writing, shotNumber, shotSum;
+static unsigned shutdownRefused;
 static int shotStatus;
 // BootLog is the sole caller. It samples these totals before export, so a
 // successful shot and its attempt number first appear together next round.
@@ -137,9 +144,16 @@ void native_legacy_display_late_probe() {
     // Inspect the inherited CB4 before the USB worker selects a free bank.
     if (panel && stage == 3) q8b_dpu_init(panel);
 #endif
+#ifdef Q8B_BUILD_VIDEO
+    // Reserve the VPU domain before the asynchronous USB and PCIe workers.
+    q8b_video_init();
+#endif
     q8b_usb_init();
 #ifdef Q8B_BUILD_ADRENO
     q8b_gpu_init();
+#ifdef Q8B_BUILD_RADIO
+    q8b_radio_init();
+#endif
 #endif
     if (!panel || stage != 3) return;
     if (surfaceReady()) {
@@ -230,6 +244,12 @@ bool native_legacy_prepare_scanout() {
 
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t) { copyTicks = ticks; }
 
+void q8b_display_shutdown_refused(bool prepared) {
+    // No transfer took place. Preserve the previous transfer's status.
+    increment(shutdownRefused);
+    if (prepared) __atomic_store_n(&writing, 0u, __ATOMIC_RELEASE);
+}
+
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
     lastTransfer = status;
     if (status) increment(failed);
@@ -262,12 +282,13 @@ unsigned q8b_display_status(char *row, unsigned cap) {
         "[q8b-gop] stage=%u reg=%u open=%u/%u client=%d/%u/%x ws=%d vsync=%u power=%u "
         "swap=%u/%u reason=%u format=%x step=%u copy=%u bytes=%llu ticks=%llu fail=%u status=%x "
         "retire=%u cpu=%u/%u surface=%u blank=%u shot=%d/%u/%08x "
-        "shotstat=%u/%u/%u/%u/%u/%u/%u direct=%u",
+        "shotstat=%u/%u/%u/%u/%u/%u/%u direct=%u shutdown_refused=%u",
         stage, registered, opens, attempts, lastClient, lastType, clientStatus, compositor, vsyncs, power,
         accepted, rejected, reason, lastFormat, lastStage, copied, lastBytes, copyTicks, failed, lastTransfer,
         retired, native_legacy_formats[8], native_legacy_formats[9], surfaces, blanks,
         shotStatus, shotNumber, shotSum,
-        shotAttempts, shotBusy, shotChanged, shotAllocFail, shotSuccess, shotTry, shotTimeout, directFrames());
+        shotAttempts, shotBusy, shotChanged, shotAllocFail, shotSuccess, shotTry, shotTimeout, directFrames(),
+        __atomic_load_n(&shutdownRefused, __ATOMIC_RELAXED));
 }
 }
 

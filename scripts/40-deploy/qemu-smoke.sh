@@ -6,6 +6,7 @@ PROFILE="smp"
 BOOT_MODE="auto"
 ESP_INPUT=""
 DPU_MODE=""
+VIDEO=0
 USB_HOST=0
 TIMEOUT_S=20
 while [ "$#" -gt 0 ]; do
@@ -17,6 +18,7 @@ while [ "$#" -gt 0 ]; do
       [[ -z "$DPU_MODE" && "$2" = [023] ]] || die "独立包仅允许指定一次 --dpu 0、2 或 3"
       DPU_MODE="$2"; shift 2 ;;
     --usb-host) USB_HOST=1; shift ;;
+    --video) VIDEO=1; shift ;;
     --timeout) TIMEOUT_S="$2"; shift 2 ;;
     *) die "未知参数: $1" ;;
   esac
@@ -24,11 +26,12 @@ done
 
 DPU_MODE="${DPU_MODE:-0}"
 STAGE_NAME="$PROFILE"
-if [ "$DPU_MODE" != 0 ]; then
-  [ "$PROFILE" = m5-init ] || die "--dpu $DPU_MODE 需要 m5-init 常驻配置"
-  if [[ "$BOOT_MODE" = auto && -z "$ESP_INPUT" ]]; then die "直扫常驻测试需要 --esp-image"; fi
-  if [ "$USB_HOST" = 1 ]; then STAGE_NAME="$STAGE_NAME-host"; fi
-  STAGE_NAME="$STAGE_NAME-dpu$DPU_MODE"
+if [[ "$PROFILE" = m5-init && "$USB_HOST" = 1 ]]; then STAGE_NAME="$STAGE_NAME-host"; fi
+if [[ "$DPU_MODE" != 0 || "$VIDEO" = 1 ]]; then
+  [ "$PROFILE" = m5-init ] || die "DPU 和 VPU 需要 m5-init 常驻配置"
+  if [[ "$BOOT_MODE" = auto && -z "$ESP_INPUT" ]]; then die "原生图形常驻测试需要 --esp-image"; fi
+  if [ "$DPU_MODE" != 0 ]; then STAGE_NAME="$STAGE_NAME-dpu$DPU_MODE"; fi
+  if [ "$VIDEO" = 1 ]; then STAGE_NAME="$STAGE_NAME-vpu"; fi
 fi
 
 require_cmd qemu-system-aarch64 "brew install qemu"
@@ -74,7 +77,7 @@ if [ -n "$ESP_INPUT" ]; then
   ESP_BYTES=$(wc -c < "$ESP_IMG" | tr -d ' ')
   ESP_MIB=$((ESP_BYTES / 1048576))
   if [ "$PROFILE" = m5-init ]; then
-    "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$ESP_INPUT" "$ESP_IMG" "$DPU_MODE" "$USB_HOST" <<'PY'
+    "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$ESP_INPUT" "$ESP_IMG" "$DPU_MODE" "$USB_HOST" "$VIDEO" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -85,13 +88,14 @@ from mk_esp_image import sha256_file
 meta = json.loads(Path(sys.argv[2]).with_suffix(".json").read_text())
 image = Path(sys.argv[3])
 dpu = int(sys.argv[4])
+video = sys.argv[6] == "1"
 host = meta.get("m5", {}).get("usb_host")
 if ("m4" in meta or type(host) is not bool or type(meta.get("usb_fastboot")) is not bool
-        or (dpu and host != (sys.argv[5] == "1"))
+        or host != (sys.argv[5] == "1")
         or meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
         or meta.get("fat_bps") != 512 or meta.get("sha256") != sha256_file(image)):
     raise SystemExit("M5 QEMU input does not match the resident ESP metadata")
-validate_m5_esp(image, meta, usb_host=host, dpu_mode=dpu)
+validate_m5_esp(image, meta, usb_host=host, dpu_mode=dpu, video=video)
 PY
   fi
 else
@@ -104,21 +108,7 @@ else
   [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
   [ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
   [ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
-  if [ "$DPU_MODE" != 0 ]; then
-    "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$STAGE_DIR" "$USB_HOST" "$DPU_MODE" <<'PY'
-import json
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-from mk_esp_image import M5_PAYLOAD, m5_stage_metadata, validate_staged_files
-
-stage = Path(sys.argv[2])
-manifest = json.loads((stage / "manifest.json").read_bytes())
-payload = {name: (stage / name).read_bytes() for name in M5_PAYLOAD}
-validate_staged_files(payload, manifest["files"], native=True)
-m5_stage_metadata(payload, manifest, usb_host=sys.argv[3] == "1", dpu_mode=int(sys.argv[4]))
-PY
-  fi
+  if [ "$PROFILE" = m5-init ]; then verify_qemu_m5_stage "$STAGE_DIR"; fi
 
   FLAG_NAME="BOOT_XNU.FLAG"
   if [ "$M3B" = 1 ]; then
@@ -357,6 +347,29 @@ dd if="$DISK_IMG" of="$QEMU_DIR/esp-after.img" bs=1048576 skip=1 count="$ESP_MIB
 MTOOLS_SKIP_CHECK=1 mcopy -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/XNU_PREBOOT.LOG "$PREBOOT_LOG"
 cat "$PREBOOT_LOG"
 
+if [[ "$PROFILE" = m5-init || ( "$PROFILE" = m4-init && "$BOOT_MODE" = auto ) ]]; then
+  grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "$PROFILE 未读取常驻引导参数"
+  grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "$PROFILE 缺少 Data"
+  "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" "$PROFILE" "$ESP_IMG" "$DPU_MODE" "$VIDEO" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from m4_standalone import RESIDENT_PROFILES, validate_boot_args
+
+lines = Path(sys.argv[2]).read_text().splitlines()
+args = [line.removeprefix("BootArgs: ") for line in lines if line.startswith("BootArgs: ")]
+if len(args) != 1:
+    raise SystemExit("Expected a single resident BootArgs line")
+mode = RESIDENT_PROFILES[sys.argv[3]]
+validate_boot_args(args[0], gpu_mode=mode, dpu_mode=int(sys.argv[5]), video=sys.argv[6] == "1")
+if mode == 4:
+    from mk_esp_image import run_mtools
+    source = run_mtools(["mcopy", "-i", sys.argv[4], "::/EFI/Q8B/BOOT_ARGS.TXT", "-"])
+    if args[0] != source.removesuffix("\n"):
+        raise SystemExit("M5 QEMU handoff differs from the resident ESP arguments")
+PY
+fi
+
 if [ "$M3B" = 1 ]; then
   list=$(MTOOLS_SKIP_CHECK=1 mdir -b -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/)
   if grep -qi 'BOOT_XNU.FLAG' <<< "$list"; then die "一次性 M3b 请求未消费"; fi
@@ -416,27 +429,5 @@ elif [ "$BOOT_MODE" = usb-boot ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
 elif [ "$BOOT_MODE" = "auto" ]; then
   grep -q "BootMode: STANDALONE_AUTO" "$PREBOOT_LOG" || die "XNU_PREBOOT.LOG 未记录 BootMode: STANDALONE_AUTO"
   MTOOLS_SKIP_CHECK=1 mdir -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/ | grep -qi "AUTO_BOOT" || die "AUTO_BOOT.FLAG 被意外删除！"
-  if [[ "$PROFILE" == m4-init || "$PROFILE" == m5-init ]]; then
-    grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "$PROFILE 未读取常驻引导参数"
-    grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "$PROFILE 缺少 Data"
-    python3 -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" "$PROFILE" "$ESP_IMG" "$DPU_MODE" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from m4_standalone import RESIDENT_PROFILES, validate_boot_args
-
-lines = Path(sys.argv[2]).read_text().splitlines()
-args = [line.removeprefix("BootArgs: ") for line in lines if line.startswith("BootArgs: ")]
-if len(args) != 1:
-    raise SystemExit("Expected a single resident BootArgs line")
-mode = RESIDENT_PROFILES[sys.argv[3]]
-validate_boot_args(args[0], gpu_mode=mode, dpu_mode=int(sys.argv[5]))
-if mode == 4:
-    from mk_esp_image import run_mtools
-    source = run_mtools(["mcopy", "-i", sys.argv[4], "::/EFI/Q8B/BOOT_ARGS.TXT", "-"])
-    if args[0] != source.removesuffix("\n"):
-        raise SystemExit("M5 QEMU handoff differs from the resident ESP arguments")
-PY
-  fi
   log "PASS: STANDALONE_AUTO verified and AUTO_BOOT.FLAG preserved"
 fi

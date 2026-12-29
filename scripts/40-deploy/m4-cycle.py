@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build, preflight and observe one tagged Q8B development trial."""
 import argparse
+import getpass
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -20,7 +22,10 @@ from m3b_trial import TRIAL, stage_trial, trial_lock  # noqa: E402
 from m4_guide import SetupGuide  # noqa: E402
 from m4_ram import snapshot_mode  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
+from m4_standalone import RADIO_BT, RADIO_PRELOAD, hardware_selectors, radio_trial, video_trial  # noqa: E402
 from m4_timeline import CAPTURES, has_volume_error, summarize, summarize_window  # noqa: E402
+from m6_lan import verify as verify_lan  # noqa: E402
+from m6_peer import ble_peer  # noqa: E402
 
 DEVICE = runpy.run_path(str(Path(__file__).with_name("m3b-device.py")))
 CONSOLE = runpy.run_path(str(Path(__file__).with_name("m4-console.py")))
@@ -29,7 +34,23 @@ WINDOWS = {"display": 150, "setup": 300, "account": 720, "desktop": 300, "signin
 GUIDES = ("off", "chooser", "form")
 
 
-def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", motion="0"):
+def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", motion="0", radio="0",
+               bt="probe", wlan="0", lan="0", video="0"):
+    if video not in ("0", "1") or (video == "1" and (gpu != "4" or motion != "0")):
+        raise ValueError("M7_VIDEO=1 需要原生 Metal 和关闭动画的独立 RAM 试验")
+    if radio not in ("0", "1"):
+        raise ValueError("M6_RADIO 需要为 0 或 1")
+    if bt not in RADIO_BT:
+        raise ValueError("M6_BT 需要为 probe、usb、load、auto 或 h4")
+    if wlan not in ("0", "1"):
+        raise ValueError("M6_WLAN 需要为 0 或 1")
+    if lan not in ("0", "1"):
+        raise ValueError("M6_LAN 需要为 0 或 1")
+    if radio != "1" and (bt != "probe" or wlan == "1" or lan == "1"):
+        raise ValueError("硬件 M6_BT、M6_WLAN=1 和 M6_LAN=1 需要 M6_RADIO=1")
+    if radio == "1" and (gpu != "4" or usb != "1" or motion != "0" or snapshot
+                         or goal not in ("display", "desktop")):
+        raise ValueError("M6_RADIO=1 需要 M5_GPU=4、M4_USB=1 且关闭快照和动画的 display 或 desktop RAM 试验")
     if gpu not in ("0", "1", "2", "3", "4"):
         raise ValueError("M5_GPU 需要为 0、1、2、3 或 4")
     if gpu != "0" and (goal not in ("display", "desktop") or snapshot):
@@ -59,6 +80,8 @@ def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", m
         raise ValueError(f"{goal} 试验观察窗口为 100–{maximum} 秒")
     return {"M4_GOAL": goal, "M4_SESSION": "signin" if goal == "signin" else "setup",
             "M4_USB": int(usb), "M5_GPU": int(gpu), "M5_DPU": int(dpu), "M5_MOTION": int(motion),
+            "M6_RADIO": int(radio), "M6_BT": bt, "M6_WLAN": int(wlan), "M6_LAN": int(lan),
+            "M7_VIDEO": int(video),
             "M4_SNAPSHOT": snapshot,
             "M4_TRACE": trace, "M4_UART": 1, "M4_MEMORY_MIB": 12256, "M3B_SECONDS": seconds,
             "M4_RAM_SEED": seed, "M4_RAM_FIRST_INSTALL": int(bool(seed) and goal != "desktop")}
@@ -66,7 +89,7 @@ def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", m
 
 def make(*args):
     command = [os.getenv("Q8B_MAKE", "make"), "--no-print-directory", *args]
-    subprocess.run(command, cwd=ROOT, check=True)
+    subprocess.run(command, cwd=ROOT, check=True, stdin=subprocess.DEVNULL)
 
 
 class BenchOutput:
@@ -173,16 +196,37 @@ def prepare(config, jobs, timing, preflight):
             raise ValueError("试验清单与 M4_USB 选择不一致")
         gpu = config.get("M5_GPU", 0)
         check_gpu_trial(trial, words, gpu)
+        if video_trial(trial) != bool(config.get("M7_VIDEO")):
+            raise ValueError("试验清单与 M7_VIDEO 选择不一致")
         motion = bool(config.get("M5_MOTION"))
         if (any(trial.get(flag, False) is not motion for flag in ("motion_test", "motion_report"))
                 or (trial.get("motion_seconds") != (26 if motion else None))):
             raise ValueError("试验清单与 M5_MOTION 选择不一致")
+        radio = radio_trial(trial)
+        if radio != bool(config.get("M6_RADIO")):
+            raise ValueError("试验清单与 M6_RADIO 选择不一致")
+        bt = config.get("M6_BT", "probe")
+        usb_bt = RADIO_BT[bt] is not None
+        if radio and trial.get("radio_stop_report") is not True:
+            raise ValueError("M6_RADIO 新试验需要停机回执标记")
+        if (trial.get("radio_hardware", False) is not usb_bt or trial.get("radio_bt_transport") != RADIO_BT[bt]
+                or trial.get("radio_wmt_only", False) is not (bt in RADIO_PRELOAD)
+                or trial.get("radio_preload", False) is not (bt in RADIO_PRELOAD)
+                or trial.get("radio_bt_auto", False) is not (bt == "auto")
+                or trial.get("radio_h4_reopen", False) is not (bt == "h4")
+                or trial.get("radio_h4_relay", False) is not (bt == "h4")
+                or trial.get("radio_h4_userland", False) is not (bt == "h4")):
+            raise ValueError("试验清单与 M6_BT 选择不一致")
+        if any(trial.get(key, False) is not bool(config.get("M6_WLAN")) for key in ("radio_wlan", "radio_p2p")):
+            raise ValueError("试验清单与 M6_WLAN 选择不一致")
+        if trial.get("radio_lan", False) is not bool(config.get("M6_LAN")):
+            raise ValueError("试验清单与 M6_LAN 选择不一致")
         dpu = config.get("M5_DPU", 0)
         selected = [word for word in words if word.partition("=")[0] in ("q8b-dpu", "vmm-hide")]
         keys = {word.partition("=")[0] for word in words}
         if (("dpu_mode" in trial) != bool(dpu)
                 or type(trial.get("dpu_mode", 0)) is not int or trial.get("dpu_mode", 0) != dpu
-                or selected != ([f"q8b-dpu={dpu}", "vmm-hide=WindowServer"] if dpu else [])
+                or selected != hardware_selectors(dpu, usb_bt)
                 or (dpu and "dpu-scanout=0" not in words)
                 or ((dpu or "gop-hw-vblank" in keys) and f"gop-hw-vblank={int(dpu == 3)}" not in words)
                 or (dpu == 3 and ("vsync=60" not in words or "offline-legacy-transfer" in keys))
@@ -192,9 +236,9 @@ def prepare(config, jobs, timing, preflight):
             raise ValueError("本次试验标签已被使用，请重新打包")
         if snapshot_mode(trial) != (config.get("M4_SNAPSHOT") or None):
             raise ValueError("试验清单与快照选择不一致")
-        if not (trial.get("uart_ethernet") and trial.get("shot_stats") and trial.get("live_progress")):
+        if not (trial.get("shot_stats") and trial.get("live_progress") and (radio or trial.get("uart_ethernet"))):
             target = "m5-kernel" if gpu else "m3b-kernel"
-            raise ValueError(f"请执行 make {target}，更新串口网络、实时观察和抓帧统计")
+            raise ValueError(f"请执行 make {target}，更新串口、实时观察和抓帧统计")
         if config["M4_SESSION"] == "signin":
             if not persistent_login(trial):
                 raise ValueError("需要已初始化的持久卷登录配置")
@@ -210,7 +254,10 @@ def prepare(config, jobs, timing, preflight):
     print(f"[M4] {trial['tag']}，{config['M3B_SECONDS']} 秒，{config['M4_TRACE']}")
 
     def verify_qemu():
-        make(f"-j{jobs}", "qemu-m4", "m4-slirp")
+        targets = ["qemu-m4"]
+        if trial["uart_ethernet"]:
+            targets.append("m4-slirp")
+        make(f"-j{jobs}", *targets)
         timing.record("qemu_checked")
 
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -228,17 +275,58 @@ def prepare(config, jobs, timing, preflight):
     return trial, prefetched
 
 
-def run_board(trial, timing, guide, prefetched):
-    with CONSOLE["session"](trial, os.getenv("Q8B_UART"), True) as connection:
-        shutdown = DEVICE["BenchShutdown"](timing.shutdown)
+def wifi_request(trial):
+    source = os.getenv("M6_WIFI", "")
+    if not source:
+        return None
+    if not trial.get("radio_test") or source not in ("prompt", "stdin"):
+        raise ValueError("M6_WIFI=prompt 或 stdin 需要无线 RAM 试验")
+    if source == "prompt":
+        if not sys.stdin.isatty():
+            raise ValueError("M6_WIFI=prompt 需要终端")
+        name = getpass.getpass("Wi-Fi SSID（隐藏输入） ").encode()
+        password = getpass.getpass("WPA2 密码（隐藏输入） ").encode()
+    else:
+        if sys.stdin.isatty():
+            raise ValueError("M6_WIFI=stdin 需要专用管道")
+        name, password = (sys.stdin.buffer.readline(128).rstrip(b"\r\n") for _ in range(2))
+    if not 1 <= len(name) <= 32 or not 8 <= len(password) <= 63:
+        raise ValueError("Wi-Fi SSID 需为 1–32 字节，WPA2 密码需为 8–63 字节")
+    return bytearray(name + hashlib.pbkdf2_hmac("sha1", password, name, 4096, 32))
+
+
+@contextmanager
+def wifi_pipe(config, preflight):
+    # Consume the two input lines before make, adb or the BLE peer can
+    # inherit the pipe. Keep interactive prompts after the board checks.
+    payload = None
+    if not preflight and os.getenv("M6_WIFI") == "stdin":
+        payload = wifi_request({"radio_test": config.get("M6_RADIO") == 1})
+    try:
+        yield payload
+    finally:
+        if payload is not None:
+            payload[:] = bytes(len(payload))
+
+
+def run_board(trial, timing, guide, prefetched, wifi=None):
+    with CONSOLE["session"](trial, os.getenv("Q8B_UART"), trial["uart_ethernet"]) as connection:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            worker = pool.submit(DEVICE["execute"], "run", progress=timing.record,
-                                 prefetched=prefetched, shutdown=shutdown)
+            if wifi is None:
+                wifi = wifi_request(trial)
             try:
-                CONSOLE["monitor"](*connection, finished=worker.done, on_live=timing.live, guide=guide,
-                                   on_shutdown=shutdown.observe)
-            except KeyboardInterrupt:
-                print("已退出串口输入，等待本轮有序重启及回收")
+                shutdown = DEVICE["BenchShutdown"](timing.shutdown)
+                options = {"wifi": wifi} if wifi else {}
+                worker = pool.submit(DEVICE["execute"], "run", progress=timing.record,
+                                     prefetched=prefetched, shutdown=shutdown)
+                try:
+                    CONSOLE["monitor"](*connection, finished=worker.done, on_live=timing.live, guide=guide,
+                                       on_shutdown=shutdown.observe, **options)
+                except KeyboardInterrupt:
+                    print("已退出串口输入，等待本轮有序重启及回收")
+            finally:
+                if wifi:
+                    wifi[:] = bytes(len(wifi))
             worker.result()
     timing.record("recovered")
 
@@ -262,9 +350,34 @@ def check_bench(serial, port):
         raise ValueError("m4-cycle 仅绑定本台架已核实的 Q8B 与 C2 端口 3，请核对 ADB_SERIAL 与 Q8B_POWER_PORT")
 
 
+def check_lan(tag, required):
+    # Default trials may have no cable. Always show each port's own
+    # result, and require the specified port when requested by the caller.
+    passed = set()
+    for port in (1, 0):
+        try:
+            verify_lan(tag, port)
+            passed.add(str(port))
+        except ValueError as error:
+            print(f"[M6 LAN] {tag} port={port} 未通过  {error}")
+    return not required or required in passed
+
+
 def cycle(goal, config, jobs, preflight, guide_mode="off"):
     timing = Timing()
-    with trial_lock(TRIAL):
+    peer = os.getenv("M6_PEER", "0")
+    wifi = os.getenv("M6_WIFI", "")
+    wired = os.getenv("M6_PORT", "")
+    if wired and (wired not in ("0", "1") or not config.get("M6_LAN")):
+        raise ValueError("指定 M6_PORT 时需要 M6_LAN=1，端口为 0 或 1")
+    if peer not in ("0", "1") or wifi not in ("", "prompt", "stdin"):
+        raise ValueError("请使用 M6_PEER=0 或 1 及 M6_WIFI=prompt 或 stdin")
+    if (peer == "1" or wifi) and not config.get("M6_RADIO"):
+        raise ValueError("M6_PEER 和 M6_WIFI 需要 M6_RADIO=1")
+    system = config.get("M6_BT") in (*RADIO_PRELOAD, "h4")
+    if system and peer == "1":
+        raise ValueError("M6_PEER=1 需要 M6_BT=probe 或 usb")
+    with trial_lock(TRIAL), wifi_pipe(config, preflight) as payload:
         trial, prefetched = prepare(config, jobs, timing, preflight)
         guide = SetupGuide(goal, guide_mode, trial, timing.record) if guide_mode != "off" else None
         if preflight:
@@ -272,11 +385,27 @@ def cycle(goal, config, jobs, preflight, guide_mode="off"):
         tag = trial["tag"]
         passed = False
         try:
-            run_board(trial, timing, guide, prefetched)
+            peripheral = (ble_peer(ROOT, CAPTURES / tag, tag, config["M3B_SECONDS"])
+                          if peer == "1" else nullcontext())
+            with peripheral:
+                run_board(trial, timing, guide, prefetched, payload)
             row = summarize(tag)
             REPORT["print_row"](row)
             verify = "m4-verify" if goal in ("desktop", "signin", "full") else "m4-display-verify"
             make(verify, "M3B_TAG=" + tag)
+            if config.get("M6_RADIO"):
+                lan_ok = not config.get("M6_LAN") or check_lan(tag, wired)
+                if system:
+                    radio_goal = "system-online" if wifi else "system"
+                elif wifi:
+                    radio_goal = "full" if peer == "1" else "online"
+                else:
+                    radio_goal = "peer" if peer == "1" else "scan"
+                make("m6-verify", "M3B_TAG=" + tag, "M6_GOAL=" + radio_goal, "M6_PEER=" + peer)
+                if not lan_ok:
+                    raise ValueError(f"TC9563 指定端口 {wired} 未通过联网及停机验证")
+            if config.get("M7_VIDEO"):
+                make("m7-verify", "M3B_TAG=" + tag)
             if "uart" not in timing.times:
                 raise ValueError("串口缺少与试验标签匹配的 LIVE 心跳")
             check_goal(goal, row)
@@ -309,11 +438,14 @@ def main():
         parser.error("M4_GUIDE=chooser 或 form 仅用于 setup、account 或 full，默认 off")
     default_seconds = 360 if args.goal == "setup" and args.guide == "form" else WINDOWS[args.goal]
     seconds = default_seconds if args.seconds is None else args.seconds
+    radio = os.getenv("M6_RADIO", "0")
     try:
         config = parameters(args.goal, seconds, os.getenv("M4_RAM_SEED", ""),
                             snapshot=os.getenv("M4_SNAPSHOT", ""), usb=os.getenv("M4_USB", "0"),
                             gpu=os.getenv("M5_GPU", "0"), dpu=os.getenv("M5_DPU", "0"),
-                            motion=os.getenv("M5_MOTION", "0"))
+                            motion=os.getenv("M5_MOTION", "0"), radio=radio, bt=os.getenv("M6_BT", "probe"),
+                            wlan=os.getenv("M6_WLAN", "0"), lan=os.getenv("M6_LAN", radio),
+                            video=os.getenv("M7_VIDEO", "0"))
         if not args.preflight:
             check_bench(DEVICE["ADB"][-1], os.getenv("Q8B_POWER_PORT", "3"))
         with redirect_stdout(BenchOutput(sys.stdout)):

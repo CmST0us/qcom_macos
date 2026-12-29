@@ -21,7 +21,7 @@ TRIAL = TOP / "build/m3b/trial"
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from m4_graphics import write_png  # noqa: E402
 from m4_signin import persistent_login  # noqa: E402
-from m4_uart_net import network_peer  # noqa: E402
+from m4_uart_net import network_peer, write_payload  # noqa: E402
 
 KEYS = {"enter": 40, "escape": 41, "backspace": 42, "tab": 43, "space": 44,
         "right": 79, "left": 80, "down": 81, "up": 82}
@@ -191,7 +191,10 @@ def login_progress(display):
     return tuple(notes)
 
 
-def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, guide=None, on_shutdown=None):
+def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, guide=None, on_shutdown=None,
+            wifi=None):
+    if wifi and network:
+        raise ValueError("MT7925 和串口网络不能同时占用 en0")
     prefix = b"Q8B " + tag.encode() + b" "
     data = bytearray()
     commands = deque()
@@ -206,6 +209,14 @@ def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, gu
     screen = None
     previous = b""
     read_stdin = True
+    join_request = None
+
+    def discard_wifi():
+        nonlocal wifi
+        if wifi is not None:
+            wifi[:] = bytes(len(wifi))
+            wifi = None
+
     print(f"监听 {tag} 115200 8N1，等待板端 LIVE。输入 help 查看命令。")
     with (directory / "boot.log").open("ab") as log:
         while not finished or not finished():
@@ -222,6 +233,8 @@ def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, gu
                 network.from_host()
             if (screen or pending is not None) and now >= deadline:
                 print("画面接收超时，等待下一次 LIVE" if screen else f"请求 {pending} 超时，等待下一次 LIVE")
+                if join_request is not None and pending == join_request:
+                    discard_wifi()
                 if guided:
                     guide.stop("串口请求超时")
                 guided = preview_data = expected = None
@@ -274,6 +287,8 @@ def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, gu
                         log.flush()
                         print(row[:82].decode(errors="replace"))
                     if b"UEFI Ver" in row or b"Exit EBS" in row:
+                        if live is not None or join_request is not None:
+                            discard_wifi()
                         if guide and guide.started:
                             guide.stop("板卡已重新启动")
                         guided = preview_data = expected = None
@@ -299,11 +314,39 @@ def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, gu
                 if body.startswith(b"READY "):
                     if network and body == f"READY {pending}".encode():
                         network.ready(fd)
+                    if (wifi and join_request is not None and join_request == pending and
+                            body == f"READY {pending}".encode()):
+                        try:
+                            sent = write_payload(fd, wifi)
+                        finally:
+                            discard_wifi()
+                        if not sent:
+                            print("Wi-Fi 请求短写，丢弃本次关联参数")
                     continue
                 log.write(row + b"\n")
                 log.flush()
-                if re.fullmatch(rb"(USB|GPU) point=\d{1,3}|\[q8b-(gpu|dpu|vb)\] [a-z0-9=/ .-]+", body):
+                if re.fullmatch(rb"(USB|GPU) point=\d{1,3}|\[q8b-(gpu|dpu|vb|radio|vpu)\] [a-z0-9=/ .-]+", body):
                     print(body.decode())
+                    if (wifi and join_request is None and pending is None and live is not None and
+                            time.monotonic() - live < REQUEST_TIMEOUT and
+                            body.startswith(b"[q8b-radio] stage=7 rc=0 ")):
+                        sequence += 1
+                        join_request = sequence
+                        header = struct.pack("<BBHI", 5, 1, len(wifi), zlib.crc32(wifi))
+                        packet = request_packet(header, tag, sequence)
+                        try:
+                            written = os.write(fd, packet)
+                        except BlockingIOError:
+                            written = 0
+                        except OSError:
+                            discard_wifi()
+                            raise
+                        if written == len(packet):
+                            pending = sequence
+                            deadline = time.monotonic() + REQUEST_TIMEOUT
+                        else:
+                            discard_wifi()
+                            print("Wi-Fi 请求头短写")
                     continue
                 state = re.fullmatch(rb"LIVE (\d{1,10}) (\[q8b-ui\] [a-z0-9= ]+)", body)
                 if state:
@@ -329,6 +372,8 @@ def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, gu
                     continue
                 ack = re.fullmatch(rb"ACK (\d{1,10}) (OK|ERR)", body)
                 if ack and int(ack[1]) == pending:
+                    if pending == join_request:
+                        discard_wifi()
                     if ack[2] == b"OK" and expected is not None:
                         print(f"请求 {pending} 缺少有效画面")
                     if guided:

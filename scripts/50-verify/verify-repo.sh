@@ -93,10 +93,17 @@ done
 if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ]; then
   "$python" -B "$BOARD_DIR/scripts/test_q8b_adreno_smmu.py"
   "$python" -B "$BOARD_DIR/scripts/test_q8b_adreno_client.py"
+  xcrun --sdk macosx clang -std=gnu11 -O2 -Wall -Wextra -Werror -framework VideoToolbox \
+    -framework CoreMedia -framework CoreVideo -framework CoreFoundation -framework IOSurface \
+    "$BOARD_DIR/scripts/test_q8b_video.c" -o "$BUILD_DIR/m5/test-video"
+  "$BUILD_DIR/m5/test-video"
 fi
+"$python" -B "$BOARD_DIR/scripts/test_q8b_video_vt.py"
+"$python" -B "$BOARD_DIR/scripts/test_q8b_video_media.py"
 "$python" -B "$BOARD_DIR/scripts/test_q8b_network_trace.py"
+"$python" -B "$BOARD_DIR/scripts/test_q8b_radio.py"
 "$python" -B "$REPO_ROOT/firmware/loader/test_qfb_delta.py"
-"$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m[45]_*.py'
+"$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_m[4567]_*.py'
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh"
 
 log "5/5 TLA+ 模型穷举检验与代码静态一致性核验"

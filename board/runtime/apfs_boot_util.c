@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include "q8b_login_trial.h"
+#include "q8b_radio_trial.h"
 #include "q8b_snapshot_marker.h"
 #include <copyfile.h>
 #include <dirent.h>
@@ -13,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -378,10 +380,10 @@ static bool linear_display(void)
     char args[2048];
     if (!read_boot_string("kern.bootargs", args, sizeof(args)))
         return false;
-    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, INIT, TIMER, VSYNC, SCANOUT, VBLANK, COUNT };
+    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, INIT, TIMER, VSYNC, SCANOUT, VBLANK, RADIO, BT, WMT, COUNT };
     static const char *const keys[COUNT] = {
         "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "data-init-empty", "autoreset",
-        "vsync", "dpu-scanout", "gop-hw-vblank"
+        "vsync", "dpu-scanout", "gop-hw-vblank", "q8b-radio", "bt-transport-override", "q8b-wmt"
     };
     const char *value[COUNT] = {0};
     char *cursor = args, *word;
@@ -397,8 +399,15 @@ static bool linear_display(void)
             value[i] = word;
         }
     }
+    if (value[RADIO] && (!value[RAM] || strcmp(value[RADIO], "1")))
+        return false;
+    if (value[BT] && (!value[RADIO] || (strcmp(value[BT], "0") && strcmp(value[BT], "1"))))
+        return false;
+    if (value[WMT] && (!value[RADIO] || strcmp(value[WMT], "1") || (value[BT] && strcmp(value[BT], "0"))))
+        return false;
+    const char *consumers = (value[BT] || value[WMT]) ? "WindowServer,bluetoothd" : "WindowServer";
     if (!value[DPU] || !value[GPU] || strcmp(value[GPU], "4") || !value[METAL] || strcmp(value[METAL], "2") ||
-        !value[DISPLAY] || strcmp(value[DISPLAY], "WindowServer") || !value[PERSIST])
+        !value[DISPLAY] || strcmp(value[DISPLAY], consumers) || !value[PERSIST])
         return false;
     if (!strcmp(value[DPU], "3")) {
         if (!value[VSYNC] || strcmp(value[VSYNC], "60") || !value[SCANOUT] || strcmp(value[SCANOUT], "0") ||
@@ -444,6 +453,99 @@ static void prepare_scanout(const fsid_t *data)
     close(dir);
 }
 
+// Run the existing signed WMT loader during the RAM boot, before the
+// system can claim interface zero. Mount completion must stay bounded
+// even if the USB hub or a user-space framework is unavailable.
+static void load_radio_firmware(const fsid_t *data, bool relay)
+{
+    static const char helper[] = DATA_VOLUME "/Library/PrivilegedHelperTools/q8b-radio";
+    int fd = open(helper, O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    bool valid = !check_filesystem(fd, data) && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+                 st.st_uid == 0 && st.st_nlink == 1 && (st.st_mode & 07777) == 0755;
+    close(fd);
+    if (!valid) return;
+    pid_t child;
+    char *const args[] = {"q8b-radio", relay ? "--relay" : "--preload", NULL};
+    char *const env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
+    int ready[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return;
+    int error = 0;
+    if (relay) {
+        // The relay must keep its exclusive USB handle during system
+        // discovery. Release the mount step on its one-byte HCI ready ACK.
+        if (pipe(ready) || fcntl(ready[0], F_SETFL, O_NONBLOCK) < 0 ||
+            posix_spawn_file_actions_addclose(&actions, ready[0]) ||
+            posix_spawn_file_actions_adddup2(&actions, ready[1], STDOUT_FILENO) ||
+            (ready[1] != STDOUT_FILENO && posix_spawn_file_actions_addclose(&actions, ready[1])))
+            error = EIO;
+    }
+    if (!error) error = posix_spawn(&child, helper, &actions, NULL, args, env);
+    posix_spawn_file_actions_destroy(&actions);
+    if (ready[1] >= 0) close(ready[1]);
+    if (error) {
+        if (ready[0] >= 0) close(ready[0]);
+        return;
+    }
+    const uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (;;) {
+        pid_t result = waitpid(child, NULL, WNOHANG);
+        if (result == child || (result < 0 && errno != EINTR)) {
+            if (ready[0] >= 0) close(ready[0]);
+            return;
+        }
+        if (relay) {
+            char byte = 0;
+            ssize_t n = read(ready[0], &byte, 1);
+            if (n == 1 && byte == 'R') {
+                close(ready[0]);
+                return;
+            }
+            if (n >= 0 || (errno != EINTR && errno != EAGAIN)) break;
+        }
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started >= UINT64_C(14000000000)) break;
+        usleep(50000);
+    }
+    if (ready[0] >= 0) close(ready[0]);
+    kill(child, SIGKILL);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static void mark_bluetool_option(int dir, const char *name)
+{
+    int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd >= 0) close(fd);
+}
+
+// Q8B loads the card's MediaTek WMT image. The H4 endpoint also owns
+// firmware boot and only admits data after a real Reset and version read.
+static void prepare_radio(const fsid_t *data)
+{
+    char args[2048];
+    enum q8b_login_volume volume;
+    struct q8b_radio_options options;
+    if (!q8b_login_trial_options(&volume) || volume == Q8B_RESUME_UFS ||
+        !read_boot_string("kern.bootargs", args, sizeof args) ||
+        !q8b_radio_args(args, &options) || !options.system_bt) return;
+
+    int etc = open(DATA_VOLUME "/private/etc", O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (etc < 0) return;
+    if (!check_filesystem(etc, data) && (!mkdirat(etc, "bluetool", 0755) || errno == EEXIST)) {
+        int dir = openat(etc, "bluetool", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir >= 0) {
+            if (!check_filesystem(dir, data)) {
+                mark_bluetool_option(dir, "SkipBluetoothAutomaticFirmwareUpdate");
+                if (options.h4) mark_bluetool_option(dir, "SkipBluetoothFirmwareBoot");
+            }
+            close(dir);
+        }
+    }
+    close(etc);
+    if (options.wmt_only || options.h4) load_radio_firmware(data, options.h4);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 || (strcmp(argv[1], "1") && strcmp(argv[1], "2")))
@@ -454,8 +556,10 @@ int main(int argc, char **argv)
     check_volume(DATA_VOLUME, 0, &data);
     if (!memcmp(&system.f_fsid, &data.f_fsid, sizeof(data.f_fsid)))
         errx(EX_CONFIG, "System and Data must be separate volumes");
-    if (!strcmp(argv[1], "1"))
+    if (!strcmp(argv[1], "1")) {
         prepare_scanout(&data.f_fsid);
+        prepare_radio(&data.f_fsid);
+    }
     // mount -P is a required boot task. Keep template repair best-effort.
     prepare_template(argv[1], &system, &data, TEMPLATE_SOURCE, DATA_VOLUME USER_TEMPLATE);
     snapshot_marker(argv[1], &data.f_fsid);

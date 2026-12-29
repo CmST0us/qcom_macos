@@ -181,10 +181,10 @@ extern "C" int armcpu_spi_mask(uint32_t id, bool mask) {
 }
 
 namespace {
-void signalVblank() {
+void signalVblank(uint32_t extra = 0) {
     assert(!masked && (mdss.reg(Irq::intrEn) & Irq::vsync));
     mdss.reg(Irq::summary) = Irq::mdp;
-    mdss.reg(Irq::intrStatus) = Irq::vsync;
+    mdss.reg(Irq::intrStatus) = Irq::vsync | extra;
     isr(contextArg);
     assert(!mdss.reg(Irq::intrStatus));
 }
@@ -475,10 +475,109 @@ void ambiguousTrigger() {
     checkRestored();
 }
 
+enum class Worker { Idle, Waiting, Publishing, Rejecting, Retired };
+Worker worker;
+
+// Round 156 had one outstanding request when IOMFB tore down the queue.
+void postLastSwap() {
+    while (produced < 616) {
+        advance(frameTicks);
+        completeFlip();
+        queueFlip();
+    }
+    assert(submitted == 616 && latched == 615 && completions == 615);
+    checkBothHeld();
+}
+
+void checkClosedOffers(int expected) {
+    auto &next = buffers[produced % 2];
+    const auto writes = mdss.writes;
+    assert(q8b_dpu_present(&next.surface, &next.memory, 7680, 0x42475241, 0, true) == expected);
+    assert(q8b_dpu_present(nullptr, nullptr, 0, 0, 0, false) == expected);
+    assert(mdss.writes == writes && !fallbacks);
+}
+
+void revokedHead() {
+    postLastSwap();
+    advance(frameTicks); // Even a clean IRQ cannot stand in for the family's work loop.
+    assert(q8b_dpu_cancel(false) && failure == 57 && cancels == 1);
+    q8b_dpu_quiesce();
+    checkClosedOffers(-1);
+    assert(!q8b_dpu_shutdown() && stopped == 2 && timeouts == 1);
+    assert(submitted == 616 && latched == 615 && completions == 615);
+    checkRestored();
+}
+
+void timedReboot() {
+    postLastSwap();
+    worker = Worker::Waiting;
+    q8b_dpu_quiesce();
+    assert(worker == Worker::Retired && closing && !pending && !publishing);
+    assert(!masked && !stopped && attached && front && front->iova == scanning);
+    checkClosedOffers(kQ8BDpuQuiesced);
+    assert(submitted == 616 && latched == 616 && completions == 616);
+    assert(pins == 616 && releases == 615);
+    buffers[1].check(true);
+    buffers[0].check(false);
+    assert(q8b_dpu_shutdown() && stopped == 1 && !failure && !timeouts && !cancels);
+    checkClosedOffers(-1);
+    assert(submitted == 616 && pins == 616);
+    checkRestored();
+}
+
+void faultAfterDrain() {
+    advance(frameTicks);
+    completeFlip();
+    q8b_dpu_quiesce();
+    checkClosedOffers(kQ8BDpuQuiesced);
+    peer.reg(cb + 0x58) |= 8; // CB4 fault after retirement.
+    checkClosedOffers(-1);
+    assert(dma.faults() == 8);
+    assert(q8b_dpu_shutdown() && faults == 8);
+    checkRestored();
+}
+
+void underrunAfterDrain() {
+    advance(frameTicks);
+    completeFlip();
+    q8b_dpu_quiesce();
+    signalVblank(Irq::underrun);
+    assert(snapshot().underruns == 1 && !q8b_dpu_vblank_active());
+    checkClosedOffers(-1);
+    assert(q8b_dpu_shutdown() && snapshot().underruns == 1);
+    checkRestored();
+}
+
+void lateWorker() {
+    const auto first = now - now % frameTicks + frameTicks;
+    q8b_dpu_quiesce();
+    assert(timeouts == 1 && pending && !masked && !stopped);
+    checkBothHeld();
+    confirmFlip(first);
+    q8b_dpu_retired();
+    q8b_dpu_quiesce();
+    checkClosedOffers(-1);
+    assert(!q8b_dpu_shutdown() && stopped == 2 && failure == 41 && timeouts == 1);
+    checkRestored();
+}
+
+void rejectedDuringQuiesce() {
+    advance(frameTicks);
+    confirmFlip();
+    worker = Worker::Rejecting;
+    q8b_dpu_quiesce();
+    assert(!publishing && failure == 58 && cancels == 1 && !timeouts);
+    checkClosedOffers(-1);
+    assert(!q8b_dpu_shutdown() && stopped == 2);
+    checkRestored();
+}
+
 // Fork the same posted flip for terminal outcomes. The driver owns boot-lifetime globals.
 void terminalCases() {
     for (auto scenario : {watchdogTimeout, shutdownTimeout, retryGopTrigger, retryGopDrain, retirementFailure,
-                          delayedRetirement, coalescedTiming, monitorFailure, ambiguousTrigger}) {
+                          delayedRetirement, coalescedTiming, monitorFailure, ambiguousTrigger,
+                          revokedHead, timedReboot, faultAfterDrain, underrunAfterDrain,
+                          lateWorker, rejectedDuringQuiesce}) {
         const auto child = fork();
         assert(child >= 0);
         if (!child) {
@@ -489,20 +588,24 @@ void terminalCases() {
         assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
     }
 }
-
-enum class Worker { Idle, Waiting, Publishing, Retired };
-Worker worker;
-}
+} // namespace
 
 void IOSleep(unsigned ms) {
     const auto before = wakes;
     advance(ms * msTicks);
     if (ms != 1 || masked) return;
     if (worker == Worker::Waiting && wakes != before) {
+        assert(closing && pending && !publishing);
+        checkClosedOffers(-1);
+        checkBothHeld();
         confirmFlip();
         worker = Worker::Publishing;
-    } else if (worker == Worker::Publishing) {
-        q8b_dpu_retired(); // Require shutdown to wait through publication as well.
+    } else if (worker == Worker::Publishing || worker == Worker::Rejecting) {
+        assert(closing && publishing && !pending);
+        checkClosedOffers(-1);
+        q8b_dpu_retired(worker == Worker::Publishing);
+        // Round 183: finishQ8B kicks the next head before the drain thread wakes.
+        checkClosedOffers(worker == Worker::Publishing ? kQ8BDpuQuiesced : -1);
         worker = Worker::Retired;
     }
 }
@@ -527,5 +630,5 @@ int main() {
     assert(!failure && !timeouts && !cancels);
     assert(q8b_dpu_shutdown() && !q8b_dpu_vblank_active());
     checkRestored();
-    puts("PASS Q8B async: 60 simulated frames, duplicate, late/coalesced IRQ, timeout, retirement failure and shutdown");
+    puts("PASS Q8B async: 60 simulated frames, duplicate, late/coalesced IRQ, timeout, retirement failure and timed reboot");
 }

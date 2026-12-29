@@ -445,6 +445,19 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "冲突"):
             timeline.summarize_window(TRIAL, window(rows, messages))
 
+    def test_filecache_join_needs_a_complete_record_and_matching_callback(self):
+        start = b"filecache_entry_invalidate: invalidating 0x0123456789abcdef"
+        messages = MESSAGES.replace(b"exec: pid 42", start + b"exec: pid 42")
+        with self.assertRaisesRegex(ValueError, "事件名称"):
+            timeline.summarize_window(TRIAL, window(messages=messages))
+        rows = samples()
+        rows[-1] = rows[-1].replace("[q8b-ui]", "[q8b-ui] acctdone=1 acctstatus=4608")
+        self.assertEqual(timeline.summarize_window(TRIAL, window(rows, messages))["account_exit_code"], 18)
+        for bad in (messages.replace(start, start[:-1]), messages.replace(start, start + b"a"),
+                    messages.replace(b"0x1200", b"0x1100")):
+            with self.assertRaises(ValueError):
+                timeline.summarize_window(TRIAL, window(rows, bad))
+
     def test_two_joined_observer_events_need_independent_corroboration(self):
         start = b"service: started identity: example.app"
         messages = MESSAGES.replace(b"exec: pid 42", start + b"exec: pid 42")

@@ -4,6 +4,9 @@
 M4_NET ?= 0
 
 .PHONY: m4-preflight m4-cycle
+ifeq ($(M6_PEER),1)
+m4-preflight m4-cycle: m6-peer
+endif
 m4-preflight m4-cycle:
 	@Q8B_MAKE="$(M3B_SUBMAKE)" Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u -B \
 		./scripts/40-deploy/m4-cycle.py $(if $(filter m4-preflight,$@),--preflight,)

@@ -18,6 +18,12 @@ from q8b_usb import build_usb
 BUILD = "26C5035r"
 adreno = os.getenv("Q8B_BUILD_ADRENO") == "1"
 graphics_flags = ["-DQ8B_BUILD_ADRENO=1"] if adreno else []
+radio = adreno and os.getenv("Q8B_BUILD_RADIO") == "1"
+video = adreno and os.getenv("Q8B_BUILD_VIDEO") == "1"
+if video:
+    graphics_flags.append("-DQ8B_BUILD_VIDEO=1")
+if radio:
+    graphics_flags.append("-DQ8B_BUILD_RADIO=1")
 require(ARCH == "arm64e" and os.environ["UNIXNU_IPSW_BUILD"] == BUILD
         and os.environ["UNIXNU_XNU_TARGET"] == "macosx", "Q8B display requires macOS 26C5035r arm64e")
 OUT = ROOT / "build/native-legacy-display"
@@ -226,6 +232,12 @@ sources.append(KITS / "Q8BUsb.cpp")
 if adreno:
     from q8b_adreno import build_adreno
     objects.extend(build_adreno())
+if radio:
+    from q8b_radio import build_radio
+    objects.extend(build_radio())
+if video:
+    from q8b_video import build_video
+    objects.extend(build_video())
 for obj in objects:
     member = obj.read_bytes()
     check_object(member, obj.name)
@@ -250,6 +262,10 @@ if adreno:
     inputs += [OUT / "NativeLegacyDisplay.cpp", ROOT / "kits/q8b/Q8BScanout.h"]
     inputs += sorted((ROOT / "kits/q8b").glob("Q8BDpu*.h"))
     inputs.append(ROOT / "build/q8b-adreno/build-report.json")
+if radio:
+    inputs.append(ROOT / "build/q8b-radio/build-report.json")
+if video:
+    inputs.append(ROOT / "build/q8b-video/build-report.json")
 report = {
     "archive_sha256": digest(archive),
     "source_sha256": {str(path.relative_to(ROOT)): digest(path) for path in inputs},

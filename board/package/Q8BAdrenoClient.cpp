@@ -32,7 +32,8 @@ extern "C" void q8b_client_static_init() __asm__("__GLOBAL__sub_I_Q8BAdrenoClien
 #endif
 
 static_assert(NativeAdrenoAbiVersion == 2);
-extern "C" void q8b_gpu_clients_stopped();
+// Returns the terminal checkpoint already sent by the GMU path, or zero.
+extern "C" unsigned q8b_gpu_clients_stopped();
 extern "C" bool q8b_dpu_shutdown();
 extern "C" boolean_t PE_parse_boot_argn(const char *, void *, int);
 
@@ -480,6 +481,8 @@ struct Device {
         IOLockUnlock(gate);
     }
 
+    // PM sets stopping before taking the gate. Check admission under the gate,
+    // then let mount and collect finish while shutdownDrain waits for it.
     bool shuttingDown() const { return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0; }
 
     void snapshot() {
@@ -519,7 +522,7 @@ struct Device {
     }
 
     IOReturn mount(Connection *c, ClientTrace &trace) {
-        if (shuttingDown() || !healthy() || !nextClient) return kIOReturnNotReady;
+        if (!healthy() || !nextClient) return kIOReturnNotReady;
         trace.mark("vm", context->inputBits(), context->outputBits());
         IOReturn result = context->createVm(&c->space);
         if (result) return result;
@@ -581,7 +584,7 @@ struct Device {
     }
 
     IOReturn collect(Connection *closing = nullptr) {
-        if (shuttingDown() || !healthy()) return kIOReturnNotReady;
+        if (!healthy()) return kIOReturnNotReady;
         IOReturn result = submit.retireCompleted();
         if (result) return result;
         for (auto **p = &connections; *p;) {
@@ -731,7 +734,8 @@ IOReturn importMemory(Connection *c, task_t task, const void *input, void *outpu
     return result;
 }
 
-IOReturn dispatch(Connection *c, uint32_t method, IOExternalMethodArguments *args, ClientTrace &trace) {
+IOReturn dispatch(Connection *c, uint32_t method, IOExternalMethodArguments *args, ClientTrace &trace,
+                  bool &cancelled) {
     const void *in = args->structureInput;
     void *out = args->structureOutput;
     const size_t size = args->structureInputSize;
@@ -840,6 +844,7 @@ IOReturn dispatch(Connection *c, uint32_t method, IOExternalMethodArguments *arg
     trace.mark("submit", previous, c->frontend.pid);
     if (device->shuttingDown()) {
         delete run;
+        cancelled = true;
         return kIOReturnNotReady;
     }
     const unsigned rejected = native_adreno_submit_rejection_count;
@@ -1118,6 +1123,27 @@ extern "C" void q8b_gpu_scan_release(const Q8BScanTicket *ticket) {
     IOLockUnlock(device->gate);
 }
 
+static const char *shutdownFailure;
+
+extern "C" const char *q8b_gpu_shutdown_failure() {
+    return __atomic_load_n(&shutdownFailure, __ATOMIC_ACQUIRE);
+}
+
+// The single PM owner freezes the last published sample even on gate timeout.
+// Point 59 reads this row synchronously and also requests the real DPU status.
+static void reportShutdownFailure(const ClientTrace &trace, IOReturn result) {
+    static char row[256];
+    Q8BGpuClients clients{};
+    q8b_gpu_clients(clients);
+    snprintf(row, sizeof row, "[q8b-gpu] mode=%u stage=59 stop=client phase=%s rc=%x retain=1"
+             " drained=%u/%u errors=%u last=%u/%x detail=%llu/%llu",
+             device->mode, trace.stage, uint32_t(result), clients.submit, clients.done,
+             clients.failed, clients.method, clients.result,
+             (unsigned long long)trace.detail, (unsigned long long)trace.count);
+    __atomic_store_n(&shutdownFailure, row, __ATOMIC_RELEASE);
+    q8b_gpu_point(59);
+}
+
 void NativeAdrenoGpuPublished::systemWillShutdown(IOOptionBits specifier) {
     const bool halt = specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart;
     if (halt && this == __atomic_load_n(&published, __ATOMIC_ACQUIRE) &&
@@ -1136,7 +1162,10 @@ void NativeAdrenoGpuPublished::systemWillShutdown(IOOptionBits specifier) {
             }
             if (!budget.pause()) break;
         }
-        if (!result && !q8b_gpu_healthy()) result = kIOReturnNotReady;
+        if (!result && !q8b_gpu_healthy()) {
+            trace.stage = "health";
+            result = kIOReturnNotReady;
+        }
         if (!result && device->scan.mode == 2) {
             // Restore the firmware buffer outside the GPU gate. A successful
             // restore releases the display's leases back through this gate.
@@ -1147,14 +1176,23 @@ void NativeAdrenoGpuPublished::systemWillShutdown(IOOptionBits specifier) {
             IOLog("[Q8B] gpu-scan stop frames=%u slow=%u max-us=%llu miss=%u pending=%u blocked=%u\n",
                   scan.frames, scan.slow, (unsigned long long)scan.maxWait, scan.misses,
                   scan.pending, scan.conflicts);
-            for (auto &entry : device->scan.writers)
-                if (!entry.serial) entry.clear();
-            if (!restored || device->scan.leased() || !device->healthy())
+            const bool leased = scan.leased();
+            if (!restored || leased || !device->healthy()) {
+                if (restored) trace.stage = leased ? "lease" : "health";
                 result = device->record(0, kIOReturnIOError);
+            } else {
+                for (auto &entry : device->scan.writers) entry.clear();
+            }
             IOLockUnlock(device->gate);
         }
+        unsigned terminal = 0;
+        if (!result) {
+            trace.stage = "gmu";
+            terminal = q8b_gpu_clients_stopped();
+            if (terminal != 55) result = kIOReturnIOError;
+        }
+        if (result && !terminal) reportShutdownFailure(trace, result);
         trace.finish(result, result ? trace.stage : "safe", trace.detail, trace.count);
-        if (!result) q8b_gpu_clients_stopped();
     }
     IOService::systemWillShutdown(specifier);
 }
@@ -1211,7 +1249,8 @@ IOReturn q8b_gpu_open(IOService *provider, task_t task, void *security, UInt32 t
         trace.mark("lock");
         device->lock(trace);
         trace.mark("held");
-        result = provider->isInactive() || client->isInactive() || client->getProvider() != provider
+        result = provider->isInactive() || client->isInactive() || client->getProvider() != provider ||
+                 device->shuttingDown()
             ? kIOReturnNotReady : device->record(0, device->mount(c, trace));
         if (!result) client->connection = c;
         device->unlock();
@@ -1366,6 +1405,7 @@ IOReturn Q8BAdrenoClient::externalMethod(uint32_t method, IOExternalMethodArgume
         trace.stage = "shutdown";
     } else if (active() && role == connection->role && connection->pid == proc_selfpid()) {
         const bool refresh = submission(method) || method == NativeAdrenoMethodWaitFence;
+        bool cancelled = false;
         result = device->healthy() || method == NativeAdrenoMethodGetStatus ? kIOReturnSuccess : kIOReturnNotReady;
         if (!result && refresh) {
             trace.mark("collect", device->stats.submit, device->stats.done);
@@ -1376,7 +1416,7 @@ IOReturn Q8BAdrenoClient::externalMethod(uint32_t method, IOExternalMethodArgume
             uint64_t start = 0;
             for (unsigned retry = 0; ; ++retry) {
                 device->scan.blocked = false;
-                result = dispatch(connection, method, args, trace);
+                result = dispatch(connection, method, args, trace, cancelled);
                 if (result != kIOReturnBusy || !device->scan.blocked) break;
                 // No WPTR write was made. Drop the lock and the tentative
                 // FenceRun before waiting. Another VM can submit in between.
@@ -1388,7 +1428,8 @@ IOReturn Q8BAdrenoClient::externalMethod(uint32_t method, IOExternalMethodArgume
                 device->unlock();
                 IOSleep(1);
                 device->lock(trace);
-                if (device->shuttingDown() || !device->healthy() || !active() ||
+                cancelled = device->shuttingDown();
+                if (cancelled || !device->healthy() || !active() ||
                     connection->base != base || connection->role != role ||
                     connection->pid != proc_selfpid()) {
                     result = kIOReturnNotReady;
@@ -1417,7 +1458,14 @@ IOReturn Q8BAdrenoClient::externalMethod(uint32_t method, IOExternalMethodArgume
             trace.count = 0;
             if (!trace.detail) trace.count = dropViews(request.token);
         }
-        device->record(method, result);
+        // A real device failure can also return NotReady. Only an explicit
+        // shutdown cancellation skips error accounting, even if PM raced us.
+        if (cancelled) {
+            trace.stage = "shutdown";
+            device->snapshot();
+        } else {
+            device->record(method, result);
+        }
     }
     device->unlock();
     return trace.finish(result, nullptr, trace.detail, trace.count);
@@ -1430,7 +1478,7 @@ IOReturn Q8BAdrenoClient::disconnect() {
     device->lock(trace);
     trace.mark("held");
     IOReturn result = kIOReturnSuccess;
-    if (connection) {
+    if (connection && !device->shuttingDown()) {
         trace.detail = dropViews(0);
         auto *c = connection;
         trace.count = c->core.liveObjects();

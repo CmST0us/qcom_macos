@@ -56,7 +56,8 @@ def require(ok, message):
 
 
 def shell(command, timeout=20):
-    return subprocess.check_output(ADB + ["shell", "-T", command], timeout=timeout, text=True).strip()
+    return subprocess.check_output(ADB + ["shell", "-T", command], stdin=subprocess.DEVNULL,
+                                   timeout=timeout, text=True).strip()
 
 
 def read_blocks(first, count):
@@ -397,6 +398,15 @@ def capture(armed, boot, header, *, progress=None):
         capture_display(out, armed, window)
         capture_gpu_stop(armed, TRIAL / armed["tag"] / "boot.log", out)
         capture_dpu_stop(armed, TRIAL / armed["tag"] / "boot.log", out)
+        if armed.get("radio_test"):
+            markers = {"radio-stop.log": "[q8b-radio] stage=8 "}
+            if armed.get("radio_lan"):
+                markers["lan-stop.log"] = "[q8b-lan] stop="
+            for name, marker in markers.items():
+                prefix = f"Q8B {armed['tag']} {marker}".encode()
+                with (TRIAL / armed["tag"] / "boot.log").open("rb") as stream:
+                    reports = {line.strip() for line in stream if line.startswith(prefix)}
+                (out / name).write_bytes(b"\n".join(sorted(reports)) + b"\n")
     if mode:
         # Keep the raw logs on failure. Only a fully recovered save can
         # authorize a later restore, so publish its manifest last.

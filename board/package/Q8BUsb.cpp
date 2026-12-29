@@ -6,6 +6,7 @@
 #include "Q8BUsbHardware.h"
 #include "Q8BUsbDma.h"
 #include "Q8BUsbTree.h"
+#include "Q8BUsbControl.h"
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <IOKit/IOLocks.h>
@@ -27,7 +28,9 @@ IOReturn armcpu_spi_mask(uint32_t, bool);
 namespace {
 Q8BUsbHardware hw;
 Q8BUsbDma dma;
+Q8BUsbControl control;
 unsigned requested, stopping, irqCount, transfers, lineAttached, registered, storms;
+unsigned polls, slowestPollUs;
 unsigned retire, workerDone;
 uint64_t stormWindow;
 bool shuttingDown() { return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE); }
@@ -38,6 +41,7 @@ struct Sample {
     Q8BUsbTree tree;
     int stage, dmaResult;
     unsigned kext, power, cmd, sts, port[6], fsr, irq, progress, sources, stormCount;
+    unsigned polls, maxGap, frame, iman[3], dequeue[3];
     unsigned domain, master, cfg, axi, id, global, cap, params;
     unsigned slot, bank, previousBank, sctlr, cba2r;
     unsigned mismatch, expected, actual, mask;
@@ -214,12 +218,27 @@ OSDefineMetaClassAndStructors(Q8BUsbNub, IOService)
 class Q8BUsbXhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(Q8BUsbXhci)
     IOTimerEventSource *timer = nullptr;
+    IOWorkLoop *irqLoop = nullptr;
     Q8BUsbNub *nub = nullptr;
+    uint64_t lastPoll = 0;
 
     static void poll(OSObject *owner, IOTimerEventSource *source) {
         auto *host = static_cast<Q8BUsbXhci *>(owner);
         if (shuttingDown() || host->isInactive() || !source->isEnabled()) return;
-        if (host->getPowerState() == 3 && (hw.read(hw.command) & hw.run)) host->nub->servicePending();
+        const uint64_t now = mach_absolute_time();
+        if (host->lastPoll) {
+            uint64_t elapsed;
+            absolutetime_to_nanoseconds(now - host->lastPoll, &elapsed);
+            const unsigned gap = unsigned(elapsed / 1000);
+            if (gap > __atomic_load_n(&slowestPollUs, __ATOMIC_RELAXED))
+                __atomic_store_n(&slowestPollUs, gap, __ATOMIC_RELAXED);
+        }
+        host->lastPoll = now;
+        __atomic_add_fetch(&polls, 1u, __ATOMIC_RELAXED);
+        if (host->getPowerState() == 3 && (hw.read(hw.command) & hw.run)) {
+            control.sample(hw);
+            host->nub->servicePending();
+        }
         if (!shuttingDown() && source->isEnabled()) source->setTimeoutMS(1);
     }
 
@@ -230,6 +249,7 @@ class Q8BUsbXhci : public AppleUSBXHCI {
             if (auto *loop = timer->getWorkLoop()) loop->removeEventSource(timer);
             OSSafeReleaseNULL(timer);
         }
+        OSSafeReleaseNULL(irqLoop);
     }
 
 public:
@@ -237,9 +257,12 @@ public:
         nub = OSDynamicCast(Q8BUsbNub, provider);
         if (!nub || !AppleUSBXHCI::start(provider)) return false;
         q8b_usb_point(13);
-        auto *loop = getWorkLoop();
+        // A synchronous alternate-interface change may wait on the host
+        // work loop for a transfer on interrupter 1 or 2. Their event
+        // sources need an independent producer, just like the wired SPI.
+        irqLoop = IOWorkLoop::workLoop();
         timer = IOTimerEventSource::timerEventSource(this, poll);
-        if (!loop || !timer || loop->addEventSource(timer) != kIOReturnSuccess ||
+        if (!irqLoop || !timer || irqLoop->addEventSource(timer) != kIOReturnSuccess ||
             timer->setTimeoutMS(1) != kIOReturnSuccess) {
             detachSources();
             AppleUSBXHCI::stop(provider);
@@ -377,6 +400,7 @@ int observe(Sample &sample) {
     while (!shuttingDown() && !host->isInactive() && !__atomic_load_n(&retire, __ATOMIC_ACQUIRE)) {
         sample.tree = q8bUsbScan(host);
         if (shuttingDown()) break;
+        control.observe(sample.tree.bluetooth == 1);
         sample.power = host->getPowerState();
         sample.cmd = hw.read(hw.command);
         sample.sts = hw.read(hw.status);
@@ -385,6 +409,15 @@ int observe(Sample &sample) {
         sample.sources = __atomic_load_n(&registered, __ATOMIC_RELAXED);
         sample.stormCount = __atomic_load_n(&storms, __ATOMIC_RELAXED);
         sample.progress = __atomic_load_n(&transfers, __ATOMIC_RELAXED);
+        sample.polls = __atomic_load_n(&polls, __ATOMIC_RELAXED);
+        sample.maxGap = __atomic_load_n(&slowestPollUs, __ATOMIC_RELAXED);
+        sample.frame = hw.read(hw.runtime) & 0x3fff;
+        for (unsigned i = 0; i < 3; ++i) {
+            const unsigned base = hw.runtime + 0x20 * (i + 1);
+            sample.iman[i] = hw.read(base) & 3;
+            // Report only the event slot within a page, never a DMA address.
+            sample.dequeue[i] = (hw.read(base + 0x18) >> 4) & 0xff;
+        }
         sample.fsr = dma.faults();
         publish(sample);
         for (unsigned i = 0; i < 20 && !__atomic_load_n(&retire, __ATOMIC_ACQUIRE); ++i)
@@ -415,7 +448,15 @@ void worker(void *, wait_result_t) {
     Sample sample = {};
     sample.stage = 1;
     publish(sample);
-    IOSleep(9000);
+    // bluetoothd enumerates the physical USB transport early during boot.
+    // Finish hub enumeration before that pass on the MT7925 system profile.
+    unsigned radio = 0, transport = ~0u, wmt = 0;
+    const bool bluetooth = PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1 &&
+        ((PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport) && transport <= 1) ||
+         (PE_parse_boot_argn("q8b-wmt", &wmt, sizeof wmt) && wmt == 1));
+    control.enabled = bluetooth && transport == 0 &&
+        PE_parse_boot_argn("q8b-wmt", &wmt, sizeof wmt) && wmt == 1;
+    IOSleep(bluetooth ? 1000 : 9000);
     sample.stage = observe(sample);
     publish(sample);
     __atomic_store_n(&workerDone, 1u, __ATOMIC_RELEASE);
@@ -471,13 +512,15 @@ extern "C" unsigned q8b_usb_status(char *row, unsigned cap) {
         "[q8b-usb] stage=%d dma=%d load=%x gdsc=%x clk=%x/%x/%x id=%x gctl=%x cap=%x hcs=%x"
         " slot=%u cb=%u prev=%u/%x/%x fsr=%x pm=%u cmd=%x sts=%x port=%x/%x/%x/%x/%x/%x"
         " irq=%u progress=%u ports=%u dev=%u hubs=%u ifs=%u hid=%u kbd=%u mouse=%u open=%u rx=%u"
-        " pair=%u clients=%u ke=%u pe=%u drop=%u src=%x storms=%u check=%x/%x/%x/%x",
+        " pair=%u clients=%u ke=%u pe=%u drop=%u src=%x storms=%u check=%x/%x/%x/%x"
+        " polls=%u gap_us=%u mf=%x iman=%x/%x/%x erdp=%x/%x/%x",
         s.stage, s.dmaResult, s.kext, s.domain, s.master, s.axi, s.cfg, s.id, s.global, s.cap, s.params,
         s.slot, s.bank, s.previousBank, s.sctlr, s.cba2r, s.fsr, s.power, s.cmd, s.sts,
         s.port[0], s.port[1], s.port[2], s.port[3], s.port[4], s.port[5], s.irq, s.progress,
         t.ports, t.devices, t.hubs, t.interfaces, t.hid, t.keyboards, t.pointers, t.opened, t.receivers,
         t.receiverRoles, t.clients, t.keyEvents, t.pointerEvents, t.drops, s.sources, s.stormCount,
-        s.mismatch, s.expected, s.actual, s.mask));
+        s.mismatch, s.expected, s.actual, s.mask, s.polls, s.maxGap, s.frame,
+        s.iman[0], s.iman[1], s.iman[2], s.dequeue[0], s.dequeue[1], s.dequeue[2]));
 }
 
 extern "C" void q8b_usb_live(char *row, unsigned cap) {

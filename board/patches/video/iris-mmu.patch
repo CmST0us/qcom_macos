@@ -1,0 +1,149 @@
+diff --git a/include/QcomIrisIova.h b/include/QcomIrisIova.h
+index c2ffa5f..85e01d7 100644
+--- a/include/QcomIrisIova.h
++++ b/include/QcomIrisIova.h
+@@ -16,6 +16,7 @@ struct qcom_iris_iova {
+     struct {uint32_t start, end;} free[QcomIrisIovaFreeMax];   /* sorted, disjoint, never adjacent */
+     unsigned count;
+     uint64_t allocated;
++    uint32_t base, end;    /* The aligned aperture survives an empty free list. */
+ };
+ void qcom_iris_iova_init(struct qcom_iris_iova *, uint32_t base, uint32_t end);
+ /* bytes rounded up to 4 KiB; align a power of two of at least 4 KiB. Returns 0 when nothing fits. */
+diff --git a/include/QcomIrisMmu.h b/include/QcomIrisMmu.h
+index 0f0139a..44fb217 100644
+--- a/include/QcomIrisMmu.h
++++ b/include/QcomIrisMmu.h
+@@ -35,8 +35,9 @@ struct qcom_iris_mmu {
+     size_t change_capacity;
+     ArmSmmu4KStatus last_status;
+     struct qcom_iris_iova iova;
++    ArmSmmu4KIo bus;    /* Raw callbacks behind the SC8280XP readback adapter. */
+ };
+-/* Takes the root table from pages, prepares and audits the empty arena over [0, QCOM_IRIS_IOVA_END) and publishes the root.
++/* Takes the root table from pages, audits [QCOM_IRIS_IOVA_BASE, QCOM_IRIS_IOVA_END) and publishes the root.
+  * output_bits: the SMMU's output address size (ID2.OAS). Errno-style results. */
+ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *, const struct qcom_iris_mmu_memory *, const ArmSmmu4KTablePages *,
+                           const ArmSmmu4KLiveVisibility *, unsigned output_bits);
+diff --git a/src/IrisIova.c b/src/IrisIova.c
+index d8d2bfd..0289a14 100644
+--- a/src/IrisIova.c
++++ b/src/IrisIova.c
+@@ -7,9 +7,11 @@ void qcom_iris_iova_init(struct qcom_iris_iova *a, uint32_t base, uint32_t end)
+ {
+     a->count = 0;
+     a->allocated = 0;
+-    base = (uint32_t)round_page(base);
+     end &= ~4095u;
+-    if (base < end) {a->free[0].start = base; a->free[0].end = end; a->count = 1;}
++    const uint64_t first = round_page(base);
++    a->end = end;
++    a->base = first < end ? (uint32_t)first : end;
++    if (a->base < end) {a->free[0].start = a->base; a->free[0].end = end; a->count = 1;}
+ }
+ 
+ uint32_t qcom_iris_iova_alloc(struct qcom_iris_iova *a, uint64_t bytes, uint32_t align)
+@@ -45,7 +47,8 @@ uint32_t qcom_iris_iova_alloc(struct qcom_iris_iova *a, uint64_t bytes, uint32_t
+ bool qcom_iris_iova_free(struct qcom_iris_iova *a, uint32_t start, uint64_t bytes)
+ {
+     bytes = round_page(bytes);
+-    if (!bytes || (start & 4095) || (uint64_t)start + bytes > 0x100000000ull) return false;
++    if (!bytes || bytes > a->allocated || (start & 4095) || start < a->base ||
++        start >= a->end || bytes > a->end - start) return false;
+     const uint32_t end = (uint32_t)(start + bytes);
+     unsigned i = 0;
+     while (i < a->count && a->free[i].end <= start) ++i;   /* the first free range ending after start */
+diff --git a/src/IrisMmu.c b/src/IrisMmu.c
+index c32e095..b3b7757 100644
+--- a/src/IrisMmu.c
++++ b/src/IrisMmu.c
+@@ -46,7 +46,8 @@ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *m, const struct qcom_iris_mmu_me
+     uint64_t root = 0;
+     volatile uint64_t *mapping = NULL;
+     if (pages->allocate(pages->cookie, &root, &mapping)) return -ENOMEM;
+-    m->arena = (ArmSmmu4KLiveArena){{32, output_bits, root, QCOM_IRIS_IOVA_END / 4096}, 0, QCOM_IRIS_IOVA_END, 0, pages, NULL, 0};
++    const uint32_t span = QCOM_IRIS_IOVA_END - QCOM_IRIS_IOVA_BASE;
++    m->arena = (ArmSmmu4KLiveArena){{32, output_bits, root, span / 4096}, QCOM_IRIS_IOVA_BASE, span, 0, pages, NULL, 0};
+     ArmSmmu4KStatus s = ArmSmmu4KLivePrepare(&m->arena, &m->state);
+     ArmSmmu4KLiveResult audit;
+     if (s == ArmSmmu4KSuccess) s = ArmSmmu4KLiveAudit(&m->arena, &m->state, NULL, 0, &audit);
+@@ -60,16 +61,76 @@ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *m, const struct qcom_iris_mmu_me
+     return 0;
+ }
+ 
++/* The same ArmSmmu4K image is checked during program, live updates and disable.
++ * Restrict the Q8B USB/DPU read-only field conventions to this Apps MMU-500
++ * bank. Preserve errors, VA64, type, M, fault policy, attributes and roots. */
++static int q8b_read32(void *cookie, size_t at, uint32_t *value)
++{
++    const struct qcom_iris_mmu *m = cookie;
++    const int rc = m->bus.read32(m->bus.cookie, at, value);
++    if (rc) return rc;
++    const size_t cb = (128u + m->bank) * 4096u;
++    if (at == 0x1000u + 4 * m->bank) {
++        /* No stage 2. BPSHCFG may be RAZ/WI. Keep TYPE and MEMATTR exact. */
++        if (*value == 0x1f000) *value |= 0x300;
++    } else if (at == cb) {
++        /* VA64 makes AFE/TRE implicit. The kit already handles ASIDPNE. */
++        const uint32_t high = *value & 0xffff0000u;
++        if (high == 0x0a5f0000 || high == 0x0a9f0000) *value &= 0xffff;
++        if (*value & 1) *value |= 6;
++    }
++    return 0;
++}
++
++static int q8b_read64(void *cookie, size_t at, uint64_t *value)
++{
++    const ArmSmmu4KIo *bus = &((struct qcom_iris_mmu *)cookie)->bus;
++    return bus->read64(bus->cookie, at, value);
++}
++
++static int q8b_write32(void *cookie, size_t at, uint32_t value)
++{
++    const ArmSmmu4KIo *bus = &((struct qcom_iris_mmu *)cookie)->bus;
++    return bus->write32(bus->cookie, at, value);
++}
++
++static int q8b_write64(void *cookie, size_t at, uint64_t value)
++{
++    const ArmSmmu4KIo *bus = &((struct qcom_iris_mmu *)cookie)->bus;
++    return bus->write64(bus->cookie, at, value);
++}
++
++static int q8b_barrier(void *cookie)
++{
++    const ArmSmmu4KIo *bus = &((struct qcom_iris_mmu *)cookie)->bus;
++    return bus->barrier(bus->cookie);
++}
++
++static ArmSmmu4KStatus bind_io(struct qcom_iris_mmu *m, const ArmSmmu4KIo *io)
++{
++    if (!io->read32 || !io->read64 || !io->write32 || !io->write64 || !io->barrier) return ArmSmmu4KArgument;
++    m->io = *io;
++    if (io->register_bytes != 0x100000) return ArmSmmu4KSuccess;
++    uint32_t id0, id1, id2;
++    if (io->read32(io->cookie, 0x20, &id0) || io->read32(io->cookie, 0x24, &id1) ||
++        io->read32(io->cookie, 0x28, &id2)) return ArmSmmu4KIoError;
++    if (id0 != 0x4c017ea2 || id1 != 0x6000006e || id2 != 0x5111) return ArmSmmu4KSuccess;
++    if (!m->context.asid || m->context.asid > 255) return ArmSmmu4KArgument;
++    m->bus = *io;
++    m->io = (ArmSmmu4KIo){m, io->register_bytes, q8b_read32, q8b_read64, q8b_write32, q8b_write64, q8b_barrier};
++    return ArmSmmu4KSuccess;
++}
++
+ int qcom_iris_mmu_program(struct qcom_iris_mmu *m, const ArmSmmu4KIo *io, unsigned bank, unsigned asid, unsigned poll_budget)
+ {
+     if (!io || m->programmed || m->poisoned || !m->state.prepared || asid > 0xffff || !poll_budget) return -EINVAL;
+     m->context.asid = asid;
+     ArmSmmu4KProgramResult r;
+-    const ArmSmmu4KStatus s = ArmSmmu4KProgramDisabledContext(io, bank, &m->context, poll_budget, &r);
++    m->bank = bank;
++    ArmSmmu4KStatus s = bind_io(m, io);
++    if (s == ArmSmmu4KSuccess) s = ArmSmmu4KProgramDisabledContext(&m->io, bank, &m->context, poll_budget, &r);
+     m->last_status = s;
+     if (s != ArmSmmu4KSuccess) {m->poisoned = true; return status_errno(s);}
+-    m->io = *io;
+-    m->bank = bank;
+     m->poll_budget = poll_budget;
+     m->programmed = true;
+     return 0;

@@ -56,9 +56,11 @@ def build_and_test(work):
     run("clang++", *FLAGS, *objects, "-o", work / "clients")
     for mode in ("3", "4"):
         run(work / "clients", mode)
-    for scenario in ("idle", "pending", "gate", "fence", "busy", "fault", "offline", "pointer", "gx", "vm"):
+    for scenario in ("idle", "pending", "gate", "fence", "busy", "fault", "offline", "pointer", "gx", "vm",
+                     "gmu-failed", "gmu-skipped"):
         run(work / "clients", "3" if scenario == "pending" else "4", scenario)
-    for scenario in ("scan-probe", "scan", "scan-vblank", "scan-failed"):
+    for scenario in ("stop-open", "stop-close", "stop-submit", "stop-issued", "stop-collect",
+                     "scan-probe", "scan", "scan-vblank", "scan-failed", "scan-leased", "scan-stop"):
         run(work / "clients", "4", scenario)
 
 

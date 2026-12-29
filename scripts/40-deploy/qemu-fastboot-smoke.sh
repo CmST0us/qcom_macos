@@ -32,7 +32,13 @@ VARS_FD="$QEMU_DIR/vars.fd"
 LOG_FILE="$QEMU_DIR/qemu.log"
 TMP_ARGS="$QEMU_DIR/test-bootargs.txt"
 TMP_PART="$QEMU_DIR/testpart-16k.bin"
-printf '%s\n' "-v serial=3 window-auto=0 native-ufs-coherent=0 fb-e2e=ok" > "$TMP_ARGS"
+if [[ "${1:-}" = m5-init* ]]; then
+  [ -f "$DARWIN_BOOT" ] || die "缺少 DarwinBoot.efi，请先运行 build-darwinboot"
+  verify_qemu_m5_stage "$STAGE"
+  cp "$STAGE/BOOT_ARGS.TXT" "$TMP_ARGS"
+else
+  printf '%s\n' "-v serial=3 window-auto=0 native-ufs-coherent=0 fb-e2e=ok" > "$TMP_ARGS"
+fi
 python3 - "$TMP_PART" <<'PY'
 import sys
 from pathlib import Path

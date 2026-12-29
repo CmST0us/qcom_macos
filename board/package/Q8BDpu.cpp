@@ -124,7 +124,7 @@ uint64_t verifiedPages[kPageCount];
 unsigned pins, releases, submitted, latched, repeated, fallbacks, latchErrors, producerErrors, stopped;
 int failure;
 uint32_t faults, finalBase, drainFrame;
-bool attached, uncertain, draining, diagnostic, closing, publishing;
+bool attached, uncertain, draining, diagnostic, closing, publishing, quiesceFailed;
 
 // The ArmCpu route lives until reset. Only irqLock is taken by the ISR.
 // Process-context code can take it under displayLock, never in reverse.
@@ -470,7 +470,10 @@ void sampleOutput(bool captured) {
         uint32_t discarded, finalFrame, finalControl, phase;
         bool retried, ok;
     } results[2];
-    const auto boundary = captured ? Q8BDpuMisr::Boundary::ReadNext : Q8BDpuMisr::Boundary::Reject;
+    // Both promote() and the export path hold displayLock and the front
+    // producer lease. Discard a read straddling VBlank and revalidate the
+    // same pixels on the immediately following frame, once per arm.
+    const auto boundary = Q8BDpuMisr::Boundary::ReadNext;
     unsigned count = 0;
     for (auto &record : results) {
         const bool armed = monitor.begin(mdss, pipe);
@@ -574,6 +577,22 @@ void recover() {
     reportFailure();
     uncertain = !restore() || !quiet;
 }
+
+bool flipsDrained() {
+    return !pending && !publishing && submitted == latched;
+}
+
+// Called with displayLock held and the GPU gate free. Leave the IRQ and
+// work loop live until IOMFB has published the last confirmed swap.
+bool drainFlips() {
+    closing = true;
+    for (unsigned i = 0; i < 120 && !stopped && !failure && (pending || publishing); ++i) {
+        IOLockUnlock(displayLock);
+        IOSleep(1);
+        IOLockLock(displayLock);
+    }
+    return flipsDrained();
+}
 } // namespace
 
 // Preserve the original console while the display bank is reconfigured. The
@@ -674,6 +693,11 @@ extern "C" int q8b_dpu_present(OSObject *surface, IOMemoryDescriptor *memory, ui
         }
     } else if (closing || stopped) {
         result = -1;
+        // finishQ8B can kick the next head before drainFlips reacquires
+        // displayLock. Check publication here and keep a prior timeout fatal.
+        if (mode == 3 && closing && !stopped && !failure && !uncertain && !quiesceFailed &&
+            flipsDrained() && !faults && q8b_dpu_vblank_active() && !dma.faults())
+            result = kQ8BDpuQuiesced;
     } else {
         if (!failure) {
             failure = flip(surface, memory, stride, format, planes, fullscreen);
@@ -854,22 +878,29 @@ extern "C" void q8b_dpu_end_read(bool captured) {
     IOLockUnlock(displayLock);
 }
 
+// Timed reboot can revoke the IOMFB queue head before GPU PM runs.
+// Keep the front buffer and its producer lease until the final GOP handoff.
+extern "C" void q8b_dpu_quiesce() {
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) != 3) return;
+    IOLockLock(displayLock);
+    if (!closing) {
+        const bool drained = drainFlips();
+        // Late retirement or a successful GOP restore cannot undo a timeout
+        // or a failed publication after the hardware latch.
+        quiesceFailed = !drained || failure;
+        if (!drained && !stopped && !failure) ++timeouts;
+    }
+    IOLockUnlock(displayLock);
+}
+
 extern "C" bool q8b_dpu_shutdown() {
     if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) < 2) return true;
     IOLockLock(displayLock);
-    // The GPU coordinator has dropped its gate. Give the display work loop
-    // time to latch and retire the last real swap with interrupts still live.
-    closing = true;
-    for (unsigned i = 0; i < 120 && !stopped && !failure && (pending || publishing); ++i) {
-        IOLockUnlock(displayLock);
-        IOSleep(1);
-        IOLockLock(displayLock);
-    }
+    const bool drained = drainFlips();
     if (!stopped) {
-        const bool drained = !pending && !publishing && submitted == latched;
         if (!drained) ++timeouts;
         const bool quiet = stopInterrupts();
-        if (!restore() || !quiet || !drained) {
+        if (!restore() || !quiet || !drained || quiesceFailed) {
             if (!failure) failure = 41;
             reportFailure();
             stopped = 2;

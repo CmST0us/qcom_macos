@@ -18,6 +18,8 @@ extern volatile uint32_t native_adreno_kernel_alloc_fail[6];
 IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 IOReturn armcpu_spi_mask(uint32_t, bool);
 bool q8b_metal_init();
+const char *q8b_gpu_shutdown_failure();
+void q8b_dpu_quiesce();
 }
 
 namespace {
@@ -292,22 +294,27 @@ extern "C" void q8b_gpu_test_process(int pid, int activated, unsigned status) {
 }
 
 extern "C" unsigned q8b_gpu_status(char *row, unsigned cap) {
+    if (!row || cap < 2) return 0;
+    if (const char *failed = q8b_gpu_shutdown_failure())
+        return unsigned(snprintf(row, cap, "%s", failed));
     const unsigned last = __atomic_load_n(&stage, __ATOMIC_ACQUIRE);
-    if (!last || !row || cap < 2) return 0;
+    if (!last) return 0;
     if (!__atomic_load_n(&finished, __ATOMIC_ACQUIRE))
         return unsigned(snprintf(row, cap, "[q8b-gpu] mode=%u stage=%u", mode, last));
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
-        if (!__atomic_load_n(&stopped, __ATOMIC_ACQUIRE))
+        const unsigned terminal = __atomic_load_n(&stopped, __ATOMIC_ACQUIRE);
+        if (!terminal)
             return unsigned(snprintf(row, cap, "[q8b-gpu] mode=%u stage=%u stopping=1", mode, last));
         Q8BGpuClients clients{};
         if (mode >= 3) q8b_gpu_clients(clients);
         return unsigned(snprintf(row, cap,
             "[q8b-gpu] mode=%u stage=%u stop=%u/%u/%u/%u ack=%u irq=%x reply=%x/%x"
-            " power=%x/%x/%x rsc=%x/%x/%x reset=%u gxstop=%x retain=%u drained=%u/%u errors=%u",
-            mode, last, gmu.stopError, gmu.errorStage, gmu.slumberError, gmu.coreError,
+            " power=%x/%x/%x rsc=%x/%x/%x reset=%u gxstop=%x retain=%u drained=%u/%u errors=%u last=%u/%x",
+            mode, terminal, gmu.stopError, gmu.errorStage, gmu.slumberError, gmu.coreError,
             gmu.slumberAck, gmu.slumberIrq, gmu.slumberReply, gmu.slumberEcho, gmu.stopPower,
             gmu.stopBusy, gmu.stopBusy2, gmu.rscStopReq, gmu.rscStopBusy, gmu.rscStop,
-            gmu.resetVerified, gmu.gxStop, gmu.retain, clients.submit, clients.done, clients.failed));
+            gmu.resetVerified, gmu.gxStop, gmu.retain, clients.submit, clients.done, clients.failed,
+            clients.method, clients.result));
     }
     const int n = snprintf(row, cap, "[q8b-gpu] mode=%u stage=%u rc=%d irq=%u fsr=%x/%x/%x spi=%u/%u/%x/%x ",
                            mode, last, failure, __atomic_load_n(&faultIrq, __ATOMIC_ACQUIRE), gfsr, cb0, cb1,
@@ -349,19 +356,20 @@ extern "C" void q8b_gpu_init() {
     }
 }
 
-extern "C" void q8b_gpu_clients_stopped() {
+extern "C" unsigned q8b_gpu_clients_stopped() {
     if (!__atomic_load_n(&finished, __ATOMIC_ACQUIRE) ||
-        __atomic_exchange_n(&stopping, 1u, __ATOMIC_ACQ_REL)) return;
+        __atomic_exchange_n(&stopping, 1u, __ATOMIC_ACQ_REL)) return 0;
     for (unsigned i = 0; i < attached; ++i) armcpu_spi_mask(interrupts[i], true);
     // Mode 2 has already drained its final fence. In hardware Metal modes
     // only the owning service can establish quiescence during shutdown.
-    if (mode >= 2 && !failure && !__atomic_load_n(&faultIrq, __ATOMIC_ACQUIRE)) {
-        int rc = q8b_gmu_stop(&gmu);
-        IOLog("[Q8B] A690 slumber rc=%d\n", rc);
-    }
-    __atomic_store_n(&stopped, 1u, __ATOMIC_RELEASE);
+    if (mode < 2 || failure || __atomic_load_n(&faultIrq, __ATOMIC_ACQUIRE)) return 0;
+    const int rc = q8b_gmu_stop(&gmu);
+    IOLog("[Q8B] A690 slumber rc=%d\n", rc);
     const unsigned last = __atomic_load_n(&stage, __ATOMIC_ACQUIRE);
-    if (last == 55 || last == 59) q8b_gpu_point(last);
+    if (last != 59 && (last != 55 || rc)) return 0;
+    __atomic_store_n(&stopped, last, __ATOMIC_RELEASE);
+    q8b_gpu_point(last);
+    return last;
 }
 
 extern "C" void q8b_gpu_shutdown() {
@@ -372,4 +380,7 @@ extern "C" void q8b_gpu_shutdown() {
     // Timed reboot has retired USB. Let the console finish its current
     // packet before systemWillShutdown needs the final GPU/DPU receipts.
     q8b_gpu_request_uart();
+    // reboot_kernel can tear down WindowServer before systemWillShutdown.
+    // Drain the async queue while its validated head still belongs to IOMFB.
+    if (mode == 4) q8b_dpu_quiesce();
 }

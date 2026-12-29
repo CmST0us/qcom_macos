@@ -19,23 +19,23 @@ usb-smoke:
 usb-boot-smoke:
 	@python3 ./scripts/50-verify/usb-smoke.py "$(USB_TEST_FILE)" --boot "$(ADB_SERIAL)"
 
-Q8B_QEMU_DPU = $(Q8B_STANDALONE_DPU) $(if $(and $(Q8B_STANDALONE_DPU),$(filter 1,$(M4_USB))),--usb-host,)
+Q8B_QEMU_GRAPHICS = $(Q8B_STANDALONE_DPU) $(Q8B_STANDALONE_VIDEO) $(if $(filter m5-init-1,$(Q8B_BOOT_PROFILE)-$(M4_USB)),--usb-host,)
 qemu-smoke:
 	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
 		--profile "$(Q8B_BOOT_PROFILE)" \
-		$(Q8B_QEMU_DPU) \
+		$(Q8B_QEMU_GRAPHICS) \
 		--esp-image "build/images/$(Q8B_TARGET_NAME)/esp.img" \
 		--boot-mode "$(Q8B_BOOT_MODE)")
 
 qemu-fastboot:
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-fastboot-smoke.sh "$(if $(Q8B_STANDALONE_DPU),$(Q8B_STAGE_NAME),$(Q8B_BOOT_PROFILE))")
+	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-fastboot-smoke.sh "$(Q8B_STAGE_NAME)")
 
 qemu-usb-boot: build-uefi
 	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
-		--profile "$(Q8B_BOOT_PROFILE)" $(Q8B_QEMU_DPU) \
+		--profile "$(Q8B_BOOT_PROFILE)" $(Q8B_QEMU_GRAPHICS) \
 		--boot-mode usb-boot --timeout 60)
 	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
-		--profile "$(Q8B_BOOT_PROFILE)" $(Q8B_QEMU_DPU) \
+		--profile "$(Q8B_BOOT_PROFILE)" $(Q8B_QEMU_GRAPHICS) \
 		--boot-mode usb-bad-crc --timeout 60)
 
 verify-tla:
@@ -47,6 +47,19 @@ verify-repo:
 .PHONY: m4-display-verify m4-verify
 m4-display-verify m4-verify:
 	@"$(Q8B_PYTHON)" ./scripts/50-verify/m3b-logs.py --graphics $(if $(filter m4-verify,$@),desktop,display) $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
+
+.PHONY: m6-verify m6-lan-verify m7-verify
+m7-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m7-video.py --tag "$(M3B_TAG)"
+
+M6_PORT ?= 1
+m6-lan-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m6-lan.py --tag "$(M3B_TAG)" --port "$(M6_PORT)"
+
+M6_GOAL ?= scan
+m6-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m6-radio.py --tag "$(M3B_TAG)" --goal "$(M6_GOAL)" \
+		$(if $(filter 1,$(M6_PEER)),--require-host,)
 
 .PHONY: m4-usb-verify
 m4-usb-verify:

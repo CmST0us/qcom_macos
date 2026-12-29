@@ -55,7 +55,7 @@ def image_config(path, dpu_mode):
     return cfg
 
 
-def m5_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0):
+def m5_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0, video=False):
     """Validate the actual stage or FAT bytes before publishing their digests."""
     from stage_payload import memory_map_keys, seed_volume_uuid, validate_install_seed
 
@@ -68,8 +68,8 @@ def m5_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0):
     vroot = payload["kernel.macho.vroot"]
     if payload["AUTO_BOOT.FLAG"] != b"1" or not vroot:
         raise SystemExit("Invalid M5 auto boot flag or root policies")
-    m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode)
-    m4_standalone.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode)
+    m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video)
+    m4_standalone.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video)
     validate_install_seed(seed)
     if seed_volume_uuid(seed) != data_uuid or data_uuid.encode("ascii") not in kernel:
         raise SystemExit("M5 Data volume UUID differs from the kernel or manifest")
@@ -87,12 +87,16 @@ def m5_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0):
     }
     if dpu_mode:
         graphics["dpu_mode"] = dpu_mode
+    if video:
+        graphics["video"] = True
     return graphics
 
 
-def m5_stage_metadata(staged, manifest, *, usb_host, dpu_mode):
+def m5_stage_metadata(staged, manifest, *, usb_host, dpu_mode, video=False):
+    if manifest.get("video", False) is not video:
+        raise SystemExit("Inconsistent M5 stage video configuration")
     graphics = m5_metadata(staged, manifest["original_trustcache"], manifest["data_volume_uuid"],
-                           usb_host=usb_host, dpu_mode=dpu_mode)
+                           usb_host=usb_host, dpu_mode=dpu_mode, video=video)
     if (manifest["profile"] != "m5-init" or manifest["boot_mode"] != "auto"
             or manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != graphics["boot_args"]
             or sorted(manifest["adt_memory_map"]) != sorted(m4_standalone.GRAPHICS_MEMORY_MAP)):
@@ -159,6 +163,8 @@ def build_esp(args, work):
     profile = cfg["Q8B_BOOT_PROFILE"]
     resident = profile in m4_standalone.RESIDENT_PROFILES
     native = profile == "m5-init"
+    if args.video and not native:
+        raise SystemExit("--video requires m5-init")
     esp_mib = int(cfg["Q8B_ESP_SIZE_MIB"])
     boot_mode = cfg["Q8B_BOOT_MODE"]
     sector_size = int(cfg.get("Q8B_SECTOR_SIZE", "4096"))
@@ -213,7 +219,7 @@ def build_esp(args, work):
                 or any(s.startswith("data-reset=") for s in params)):
             raise SystemExit("Restage with blank-only Data initialization")
         if native:
-            graphics = m5_stage_metadata(staged, manifest, usb_host=args.usb_host, dpu_mode=args.dpu)
+            graphics = m5_stage_metadata(staged, manifest, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
         elif resident:
             if (manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != boot_args
                     or sorted(manifest["adt_memory_map"]) != sorted(m4_standalone.GRAPHICS_MEMORY_MAP)):

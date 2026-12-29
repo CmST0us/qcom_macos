@@ -2,6 +2,15 @@
 
 M3B_PROFILE ?= m3b-resume
 M3B_SECONDS ?= 100
+# Direct radio and video packs use the same RAM diagnostics as m4-cycle.
+ifneq ($(filter m4-pack _m4-pack m4-cycle m4-preflight,$(MAKECMDGOALS)),)
+ifneq ($(filter 1,$(M6_RADIO) $(M7_VIDEO)),)
+M4_SESSION ?= setup
+M4_UART ?= 1
+M4_TRACE ?= auth
+M4_MEMORY_MIB ?= 12256
+endif
+endif
 M4_SESSION ?= persistent
 M4_UART ?= 0
 M4_TRACE ?= 0
@@ -108,6 +117,10 @@ $(error M5_GPU conflicts with M4_SNAPSHOT)
 endif
 ifeq ($(M5_GPU),3)
 override M4_RUNTIME := build/m5/turnip-runtime/auth
+else ifeq ($(M7_VIDEO),1)
+override M4_RUNTIME := build/m5/native-runtime/video$(if $(filter 1,$(M6_RADIO)),$(if $(filter h4,$(M6_BT)),-radio-h4,-radio),)
+else ifeq ($(M6_RADIO),1)
+override M4_RUNTIME := build/m5/native-runtime/$(if $(filter h4,$(M6_BT)),radio-h4,radio)
 else ifeq ($(M5_GPU),4)
 override M4_RUNTIME := build/m5/native-runtime/$(if $(filter 1,$(M5_MOTION)),motion,auth)
 else
@@ -141,6 +154,8 @@ _m4-pack:
 	@$(call RUN_IN_ENV,$(M3B_BUNDLE) build/m3b/m3b-resume \
 		--display --session "$(M4_SESSION)" $(if $(filter 1,$(M4_UART)),--uart,) \
 		$(if $(filter 1,$(M4_USB)),--usb,) \
+		$(if $(filter 1,$(M6_RADIO)),--bt "$(M6_BT)" $(if $(filter 1,$(M6_WLAN)),--wlan,)) \
+		$(if $(filter 1,$(M6_LAN)),--lan,) \
 		$(if $(filter-out 0,$(M5_GPU)),--gpu "$(M5_GPU)",) \
 		$(if $(filter-out 0,$(M5_DPU)),--dpu "$(M5_DPU)",) \
 		$(if $(M4_RAM_SEED),--ram-seed "$(M4_RAM_SEED)",) \
@@ -166,6 +181,6 @@ stage:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(Q8B_BOOT_PROFILE)" \
 		--boot-mode "$(Q8B_BOOT_MODE)" --out-dir "build/stage/$(Q8B_STAGE_NAME)" \
 		$(if $(filter m5-init,$(Q8B_BOOT_PROFILE)),--memory-mib 12256,) \
-		$(Q8B_STANDALONE_DPU) \
+		$(Q8B_STANDALONE_DPU) $(Q8B_STANDALONE_VIDEO) \
 		$(if $(filter 1,$(M4_USB)),--usb-host,) \
 		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))

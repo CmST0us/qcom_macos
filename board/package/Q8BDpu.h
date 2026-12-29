@@ -6,6 +6,10 @@ class IOService;
 class IOMemoryDescriptor;
 class OSObject;
 
+// The closed queue declined a new request after the last flip retired.
+// IOMFB still owns the request. Neither present nor retire it.
+constexpr int kQ8BDpuQuiesced = -2;
+
 extern "C" {
 void q8b_dpu_init(IOService *);
 unsigned q8b_dpu_status(char *, unsigned, char *vblank = nullptr, unsigned capacity = 0);
@@ -15,9 +19,11 @@ bool q8b_dpu_shutdown();
 
 // Called under the display work loop for a validated full-screen swap.
 // 1 confirmed, 2 queued on INTF6, 0 permits the firmware presenter.
-// A negative return keeps both buffers held while DMA ownership is uncertain.
+// kQ8BDpuQuiesced declines the request. Other negatives are errors and
+// keep both buffers held while DMA ownership is uncertain.
 int q8b_dpu_present(OSObject *, IOMemoryDescriptor *, uint64_t stride, uint32_t format,
                     uint32_t planes, bool fullscreen);
+void q8b_display_shutdown_refused(bool prepared);
 // Work-loop only. A successful return reports the confirmed release edge
 // and, separately, the first unambiguous presentation of the same request.
 int q8b_dpu_complete(uint64_t *confirmed, uint64_t *presented = nullptr);

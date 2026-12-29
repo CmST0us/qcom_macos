@@ -430,6 +430,7 @@ extern volatile int32_t vt_host_error_value __attribute__((weak_import));
 extern char vt_host_trace[64][112] __attribute__((weak_import));
 extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
 extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
+extern volatile uint32_t q8b_iris_frames[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recover_trace[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_vm_fail[4] __attribute__((weak_import));
@@ -541,11 +542,19 @@ extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int reboot_kernel(int howto, char *message);
 extern void q8b_usb_shutdown(void);
+extern void q8b_radio_shutdown(void) __attribute__((weak_import));
+extern void q8b_console_radio_stop(void) __attribute__((weak_import));
 extern void q8b_gpu_shutdown(void) __attribute__((weak_import));
+extern void q8b_video_shutdown(void) __attribute__((weak_import));
 // The orderly reboot of autoreset-clean (below): RB_AUTOBOOT, not RB_QUICK, so every process gets SIGTERM before the restart.
 static void clean_reboot(void *arg, wait_result_t result) {
   (void)arg; (void)result;
+  if (&q8b_radio_shutdown) {
+    q8b_radio_shutdown();
+    if (&q8b_console_radio_stop) q8b_console_radio_stop();
+  }
   q8b_usb_shutdown();
+  if (&q8b_video_shutdown) q8b_video_shutdown();
   if (&q8b_gpu_shutdown) q8b_gpu_shutdown();
   reboot_kernel(0 /* RB_AUTOBOOT */, (char *)"autoreset");
 }
@@ -979,6 +988,7 @@ extern unsigned q8b_dpu_pixels(char *, unsigned, unsigned *) __attribute__((weak
 extern void q8b_dpu_pixels_commit(unsigned) __attribute__((weak_import));
 extern unsigned q8b_input_status(char *, unsigned);
 extern unsigned q8b_usb_status(char *, unsigned);
+extern unsigned q8b_radio_status(char *, unsigned) __attribute__((weak_import));
 extern unsigned q8b_gpu_status(char *, unsigned) __attribute__((weak_import));
 extern void q8b_gpu_test_process(int, int, unsigned) __attribute__((weak_import));
 extern void q8b_input_tick(unsigned, int);
@@ -1059,6 +1069,12 @@ void q8b_live_memory(char *row, unsigned cap) {
 
 void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
   if (!log_display_on || pid <= 1) return;
+  if (!strcmp(name, "q8b-radio") || !strcmp(name, "bluetoothd") || !strcmp(name, "q8b-video")) {
+    // A multi-line network printk can leave a partial unclocked line.
+    // Start the kernel's following exec/exit record on a fresh clock.
+    printf("\n");
+    return;
+  }
   if (q8b_volume_trace && &q8b_dpu_motion && !strcmp(name, "q8b-motion")) {
     q8b_dpu_motion((unsigned)pid, activated);
     return;
@@ -1142,6 +1158,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
     if (has_dpu && vblank[0]) at = put(out, at, cap, vblank, sizeof vblank);
     if (q8b_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_usb_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (&q8b_radio_status && q8b_radio_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (&q8b_gpu_status && q8b_gpu_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (q8b_uart_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     q8b_ui_status(row, sizeof row);
@@ -1905,8 +1922,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
     }
     // [video fw error]: the firmware's error messages, whole: how many, then the first two and the newest four.
     if (&native_video_fw_errors && native_video_fw_errors) {
-      for (uint32_t i = 0; i < 6 && i < native_video_fw_errors; ++i) {
-        snprintf(row, sizeof row, "[video fw error] %u %.199s", native_video_fw_errors, native_video_fw_error[i]);
+      const uint32_t n = native_video_fw_errors;
+      for (uint32_t i = 0; i < 6 && i < n; ++i) {
+        const uint32_t index = i < 2 || n <= 6 ? i : 2 + ((n - 6 + i - 2) & 3);
+        snprintf(row, sizeof row, "[video fw error] %u %.199s", n, native_video_fw_error[index]);
         at = put(out, at, cap, row, sizeof row);
       }
     }
@@ -1926,6 +1945,11 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
       }
     }
     // [video media]: the decoder device's counts in iris_media_stats order (IrisMedia.cpp).
+    if (&q8b_iris_frames) {
+      snprintf(row, sizeof row, "[video hfi] enc=%u/%u dec=%u/%u",
+               q8b_iris_frames[0], q8b_iris_frames[1], q8b_iris_frames[2], q8b_iris_frames[3]);
+      at = put(out, at, cap, row, sizeof row);
+    }
     if (&iris_media_stats) {
       const volatile uint32_t *m = iris_media_stats;
       snprintf(row, sizeof row, "[video media] %u %u %u %u %u %x %u %x %x %u %u %u %u %x", m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8],
@@ -3361,6 +3385,8 @@ static unsigned log_tag_group(const char *tag) {
 static void log_groups_read(void) {
   log_group_on = 0;
   for (unsigned g = 0; g < LogGroups; ++g) {uint32_t v = 0; if (PE_parse_boot_argn(log_group_arg[g], &v, sizeof v) && v == 1) log_group_on |= 1u << g;}
+  uint32_t video = 0;
+  if (PE_parse_boot_argn("q8v", &video, sizeof video) && video == 1) log_group_on |= 1u << LogVideo;
   log_gpu_on = !!(log_group_on & (1u << LogGpu));
   log_display_on = !!(log_group_on & (1u << LogDisplay));
 }
@@ -3547,6 +3573,8 @@ static void writer(void *arg, wait_result_t result) {
     PE_parse_boot_argn("autoreset", &autoreset, sizeof autoreset);
   }
   uint32_t ram_trial = 0;
+  uint32_t radio = 0;
+  const bool network_trial = PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1;
   const bool persistent_login = q8b_persistent_login();
   const bool extended_trial = autoreset > 840 && log_display_on &&
       (persistent_login || (PE_parse_boot_argn("q8b-ram", &ram_trial, sizeof ram_trial) && ram_trial == 1));
@@ -3653,7 +3681,10 @@ static void writer(void *arg, wait_result_t result) {
       h.msg_mode = 0;
     } else {
       LOG_AT("ufs message write");
-      msg_stream_round(&h.msg_resyncs);
+      // Network replay bounds its observations by the slot clock. The
+      // snapshot before compose() belongs to this slot. Events arriving
+      // during the slot write belong to the next one.
+      if (!network_trial) msg_stream_round(&h.msg_resyncs);
       ok &= msg_stream_write();
       // The header names only what is on the medium.
       const uint64_t cap = (uint64_t)LogMsgBlocks * LogBlock, head = msg_stream.written;

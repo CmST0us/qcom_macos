@@ -685,6 +685,107 @@ static int unixnu_require_root(const struct sysctl_req *req) {
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
 
+static int q8b_trial_client(const char *selector, const char *program) {
+  unsigned enabled = 0, ram = 0, persist = 1;
+  if (!PE_parse_boot_argn(selector, &enabled, sizeof enabled) || enabled != 1 ||
+      !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
+      !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist)
+    return ENOTSUP;
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  char name[32] = {0};
+  proc_name(proc_selfpid(), name, sizeof name);
+  return strcmp(name, program) ? EPERM : 0;
+}
+
+// Keep video reports out of the radio helper's PID-bound event stream.
+static int q8b_trial_note(struct sysctl_req *req, bool video) {
+  if (!req->newptr) return EPERM;
+  int result = video ? q8b_trial_client("q8v", "q8b-video") : q8b_trial_client("q8b-radio", "q8b-radio");
+  if (result) return result;
+  char row[320];
+  if (req->newlen < 11 || req->newlen >= (video ? sizeof row : 256)) return EINVAL;
+  result = SYSCTL_IN(req, row, req->newlen);
+  if (result) return result;
+  for (unsigned i = 0; i < req->newlen; i++)
+    if (row[i] < ' ' || row[i] > '~') return EINVAL;
+  row[req->newlen] = 0;
+  if (video) {
+    if (strncmp(row, "[q8b-video] ", 12)) return EINVAL;
+  } else if (strncmp(row, "[q8b-btusb] ", 12) && strncmp(row, "[q8b-net] ", 10) &&
+      strncmp(row, "[q8b-lan] port=", 15) &&
+      strncmp(row, "[q8b-bt] ", 9)) return EINVAL;
+  // A preceding driver can leave an unterminated or multi-line printk.
+  // Record the same uptime clock on a fresh physical line in one call.
+  extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
+  uint64_t now;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+  printf("\n[%5llu.%06u]: [%s] pid=%d %s\n",
+         (unsigned long long)(now / 1000000000), (unsigned)((now / 1000) % 1000000),
+         video ? "q8b-vt" : "q8b-helper", proc_selfpid(), row);
+  return 0;
+}
+static int q8b_video_note SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return q8b_trial_note(req, true);
+}
+static const char d_q8b_video_note[] BDE_DC = "Q8B VideoToolbox trial progress";
+SYSCTL_PROC(_kern, OID_AUTO, q8b_video_note, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
+            NULL, 0, q8b_video_note, "S", d_q8b_video_note);
+static int q8b_radio_note SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return q8b_trial_note(req, false);
+}
+static const char d_q8b_radio_note[] BDE_DC = "Q8B radio trial progress";
+SYSCTL_PROC(_kern, OID_AUTO, q8b_radio_note, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
+            NULL, 0, q8b_radio_note, "S", d_q8b_radio_note);
+
+extern int q8b_publish_bt_controller(uint64_t) __attribute__((weak_import));
+static uint64_t q8b_bt_ready_ms;
+
+void q8b_bt_mark_ready(void) {
+  extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
+  uint64_t ns;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  __atomic_store_n(&q8b_bt_ready_ms, ns / 1000000, __ATOMIC_RELEASE);
+}
+
+static int q8b_bt_handoff SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int result = q8b_trial_client("q8b-radio", "q8b-radio");
+  if (result) return result;
+  uint64_t ready = __atomic_load_n(&q8b_bt_ready_ms, __ATOMIC_ACQUIRE);
+  if (!req->newptr) return SYSCTL_OUT(req, &ready, sizeof ready);
+  if (ready) return EALREADY;
+  if (!&q8b_publish_bt_controller) return ENOTSUP;
+  uint64_t interface = 0;
+  if (req->newlen != sizeof interface) return EINVAL;
+  result = SYSCTL_IN(req, &interface, sizeof interface);
+  if (result) return result;
+  result = q8b_publish_bt_controller(interface);
+  if (!result) q8b_bt_mark_ready();
+  return result;
+}
+static const char d_q8b_bt_handoff[] BDE_DC = "Publish the initialized MT7925 USB HCI";
+SYSCTL_PROC(_kern, OID_AUTO, q8b_bt_handoff, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, q8b_bt_handoff, "S", d_q8b_bt_handoff);
+
+static int q8b_bt_h4_ready SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  unsigned radio = 0, ram = 0, persist = 1, transport = 0;
+  if (!PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) || radio != 1 ||
+      !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
+      !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist ||
+      !PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport) || transport != 1)
+    return ENOTSUP;
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  int value = __atomic_load_n(&q8b_bt_ready_ms, __ATOMIC_ACQUIRE) ? 0 : EAGAIN;
+  return SYSCTL_OUT(req, &value, sizeof value);
+}
+static const char d_q8b_bt_h4_ready[] BDE_DC = "MT7925 H4 bridge readiness for BlueTool";
+SYSCTL_PROC(_kern, OID_AUTO, q8b_bt_h4_ready, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, q8b_bt_h4_ready, "I", d_q8b_bt_h4_ready);
+
 static int unixnu_power_mode SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_power_mode) return ENOTSUP;

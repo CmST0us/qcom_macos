@@ -28,6 +28,9 @@ PROBE_MARKERS = (b"q8b_m5_compute", b"q8b_m5_vertex", b"q8b_m5_fragment",
                  b"_MTLCopyAllDevices", b"registryID", b"Adreno 690")
 SCANOUT_HELPER = b"<key>CAEnableIOSurfaceCompression</key><false/>"
 VBLANK_HELPER = SCANOUT_HELPER + b"\0gop-hw-vblank\0"
+VIDEO_MARKERS = (b" [q8b-vpu] stage= AppleVideoToolboxParavirtualizationDriver q8b_video_note"
+                 b" com.unixnu.videodecoder.iris.avc com.unixnu.videodecoder.iris.hevc"
+                 b" com.unixnu.videoencoder.iris.avc com.unixnu.videoencoder.iris.hevc")
 
 
 def trust_fixture(counts):
@@ -76,6 +79,8 @@ def diagnostic_fixture(label, program, *, login, symbol=None, kind=1, entitlemen
     trust = trust_fixture([1, 1, 1, 1, 7])[:-24] + item
     job = dict(Label=label, ProgramArguments=["/" + program], RunAtLoad=True,
                ProcessType="Background", LaunchOnlyOnce=True)
+    if label == m4_standalone.VIDEO_JOB:
+        job["ProgramArguments"].extend(("--1080p", "--resume"))
     if login:
         job["UserName"] = "nobody"
     return {program: (0o755, binary), f"Library/LaunchDaemons/{label}.plist": (0o644, plistlib.dumps(job))}, trust
@@ -180,7 +185,7 @@ def m5_adt(**overrides):
 
 
 @contextmanager
-def m5_stage_fixture(*, usb_host=False, dpu_mode=0):
+def m5_stage_fixture(*, usb_host=False, dpu_mode=0, video=False):
     import stage_payload
 
     with tempfile.TemporaryDirectory() as folder:
@@ -195,6 +200,8 @@ def m5_stage_fixture(*, usb_host=False, dpu_mode=0):
             markers += b" [q8b-dpu] mode=2 rc=%d vmm-hide"
         if dpu_mode == 3:
             markers += b" [q8b-vb]"
+        if video:
+            markers += VIDEO_MARKERS + b" q8v\0[q8b-vpu] resident"
         kernel = str(volume).encode() + markers + b"\0"
         original = trust_fixture([1, 1, 1])
         mount = {0: b"", 2: SCANOUT_HELPER, 3: VBLANK_HELPER}[dpu_mode]
@@ -228,6 +235,8 @@ def m5_stage_fixture(*, usb_host=False, dpu_mode=0):
             command.append("--usb-host")
         if dpu_mode:
             command.extend(("--dpu", str(dpu_mode)))
+        if video:
+            command.append("--video")
         adt_config = {"owned_memory_excluded_ranges": 64, "packed_data_ramdisk": True}
         board = {"payload": {"adt": adt_config}}
         tree = m5_adt()
@@ -904,11 +913,11 @@ class StandaloneM4(unittest.TestCase):
                 self.assertIn(f'--out-dir "build/stage/{stage}"', output)
                 self.assertIn(f'--stage-dir "build/stage/{stage}"', output)
                 self.assertIn("--memory-mib 12256", output)
-                self.assertEqual(output.count("--usb-host"), (6 if dpu else 3) * host)
+                self.assertEqual(output.count("--usb-host"), 6 * host)
+                self.assertIn(f'qemu-fastboot-smoke.sh "{stage}"', output)
                 self.assertEqual(output.count("--dpu "), 6 if dpu else 0)
                 if dpu:
                     self.assertEqual(output.count(f"--dpu {dpu}"), 6)
-                    self.assertIn(f'qemu-fastboot-smoke.sh "{stage}"', output)
                 self.assertEqual(output.count(f'--esp-image "build/images/{target}/esp.img"'), 2)
                 self.assertIn(f'--out "build/images/{target}/esp.img"', output)
                 self.assertIn(f'--out-dir "out/release/{target}"', output)
@@ -1082,6 +1091,54 @@ class StandaloneM4(unittest.TestCase):
                 for marker in (b".AppleSetupDone", b"ShadowHashData", b"autoLoginUser"):
                     with self.subTest(marker=marker), self.assertRaisesRegex(SystemExit, "first-install"):
                         stage_payload.validate_install_seed(payload["scratch-data.img"] + marker)
+
+    def test_m5_resident_video_requires_matching_kernel_and_boot_args(self):
+        from mk_esp_image import M5_PAYLOAD, m5_stage_metadata
+
+        for host, dpu in product((False, True), (0, 3)):
+            with self.subTest(host=host, dpu=dpu), m5_stage_fixture(usb_host=host, dpu_mode=dpu, video=True) as fixture:
+                stage, _, _ = fixture
+                manifest = json.loads((stage / "manifest.json").read_bytes())
+                payload = {name: (stage / name).read_bytes() for name in M5_PAYLOAD}
+                options = dict(usb_host=host, dpu_mode=dpu)
+                info = m5_stage_metadata(payload, manifest, video=True, **options)
+                self.assertIs(info["video"], True)
+                self.assertEqual(info["addon_files"], 6)
+                self.assertNotIn("video_test", manifest)
+                self.assertEqual(info["boot_args"].split().count("q8v=1"), 1)
+                self.assertNotIn(b"q8b-video", payload["kernel.macho.gpuaddon"])
+                with self.assertRaises(SystemExit):
+                    m5_stage_metadata(payload, manifest, **options)
+                for marker in (VIDEO_MARKERS, b"q8v\0", b"[q8b-vpu] resident"):
+                    with self.assertRaisesRegex(SystemExit, "m7-kernel"):
+                        wrong = payload["kernel.macho"].replace(marker, b"")
+                        m5_stage_metadata({**payload, "kernel.macho": wrong}, manifest, video=True, **options)
+                for bad in (b"", b"q8v=0", b"q8v=1 q8v=1"):
+                    args = payload["BOOT_ARGS.TXT"].replace(b"q8v=1", bad)
+                    with self.assertRaises(SystemExit):
+                        m5_stage_metadata({**payload, "BOOT_ARGS.TXT": args}, manifest, video=True, **options)
+
+    def test_m5_video_make_targets_and_trial_isolation(self):
+        make = ["make", "-n", "--no-print-directory", "Q8B_BACKEND=docker", "M7_VIDEO=1", "M4_USB=1",
+                "Q8B_CONFIG=q8b_macos27_edl_m5_defconfig", "Q8B_USB_FASTBOOT=1", "stage"]
+        for mode, suffix in ((0, "-vpu"), (3, "-dpu3-vpu")):
+            output = subprocess.check_output([*make, "esp-image", "edl-bundle", "qemu-smoke", "qemu-usb-boot",
+                                              "qemu-fastboot", f"M5_DPU={mode}"], cwd=ROOT, env={"PATH": os.defpath},
+                                             text=True)
+            self.assertEqual(output.count("--video"), 6)
+            self.assertEqual(output.count("--usb-host"), 6)
+            self.assertIn(f'--out-dir "build/stage/m5-init-host{suffix}"', output)
+            self.assertIn(f'--out-dir "out/release/q8b-macos27-edl-m5-host-usb{suffix}"', output)
+            self.assertIn(f'qemu-fastboot-smoke.sh "m5-init-host{suffix}"', output)
+        for wrong in ("M5_GPU=3", "M4_RAM_SEED=trial", "M4_TRACE=auth", "m4-cycle",
+                      "Q8B_CONFIG=q8b_macos27_edl_m4_defconfig"):
+            result = subprocess.run([*make, wrong], cwd=ROOT, env={"PATH": os.defpath}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"M7_VIDEO", result.stderr)
+        for target in ("m3b-pack", "m4-gop-pack", "m3b-stage"):
+            result = subprocess.run([*make[:-1], target], cwd=ROOT, env={"PATH": os.defpath}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"M7_VIDEO", result.stderr)
 
     def test_m5_dpu_stage_and_revalidation(self):
         import stage_payload
@@ -1287,6 +1344,7 @@ class StandaloneM4(unittest.TestCase):
             self.assertIn(required, args.split())
         self.assertFalse({"autoreset", "q8b-shot", "build-tag", "data-reset"} & {s.split("=")[0] for s in args.split()})
         for extra in ("autoreset=120", "q8b-shot=90", "data-reset=1", "passcode-reset=1", "vc-text=1",
+                      "q8b-lan=0", "q8b-lan=1",
                       "q8b-ram=1", "exc-name=mobileactivationd", "q8b-rtc=1", "q8b-login-trace=1", "x" * 991):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 m4_standalone.validate_boot_args(args + " " + extra)

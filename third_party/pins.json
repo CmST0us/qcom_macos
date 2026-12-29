@@ -10,6 +10,27 @@
       "submodules": false
     },
     {
+      "name": "QcaBluetooth",
+      "path": "third_party/QcaBluetooth",
+      "url": "https://github.com/UniXNU/QcaBluetooth.git",
+      "commit": "2e10ce0cb3282d24ba511dc3ac11b9d108ec2073",
+      "submodules": false
+    },
+    {
+      "name": "QcomIris",
+      "path": "third_party/QcomIris",
+      "url": "https://github.com/UniXNU/QcomIris.git",
+      "commit": "3944d594347d39c4723e6fb41ac37018483e13e5",
+      "submodules": false
+    },
+    {
+      "name": "UniXNU-sm8550-common",
+      "path": "third_party/UniXNU-sm8550-common",
+      "url": "https://github.com/UniXNU/UniXNU-sm8550-common.git",
+      "commit": "507be685956d29a7e0f256f44547b732618c5375",
+      "submodules": false
+    },
+    {
       "name": "UniXNU",
       "path": "third_party/UniXNU",
       "url": "https://github.com/UniXNU/UniXNU.git",
@@ -21,6 +42,13 @@
       "path": "third_party/UniXNU-sheng",
       "url": "https://github.com/UniXNU/UniXNU-sheng.git",
       "commit": "2840883f7901d4f23364deb09225954b1392f8d1",
+      "submodules": false
+    },
+    {
+      "name": "WTLWireless",
+      "path": "third_party/WTLWireless",
+      "url": "https://github.com/watchthelight-labs/WTLWireless.git",
+      "commit": "eea81087c7f4ca829e90b413031e3d18dcf9c9ee",
       "submodules": false
     },
     {

@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Run the console worker with a virtual clock and a short-writing UART.
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <zlib.h>
+
+using thread_t = void *;
+using wait_result_t = int;
+constexpr int KERN_SUCCESS = 0;
+constexpr unsigned NSEC_PER_MSEC = 1000000, NSEC_PER_SEC = 1000000000;
+static uint64_t now;
+static uint64_t mach_absolute_time() { return now; }
+static void clock_interval_to_deadline(unsigned n, unsigned scale, uint64_t *out) {
+    *out = now + uint64_t(n) * scale;
+}
+static void IOSleep(unsigned ms);
+static void *IOMallocZero(size_t n) { return calloc(1, n); }
+static void *IOMallocData(size_t n) { return malloc(n); }
+static void IOFree(void *p, size_t) { free(p); }
+static void IOFreeData(void *p, size_t) { free(p); }
+static bool PE_parse_boot_argn(const char *, void *, int) { return false; }
+static int kernel_thread_start(void (*)(void *, int), void *, thread_t *) { return -1; }
+static void thread_deallocate(thread_t) {}
+static thread_t current_thread() { return nullptr; }
+static void thread_terminate(thread_t) {}
+
+#define Q8B_CONSOLE_TEST
+#define Q8B_BUILD_RADIO
+#define Q8B_BUILD_ADRENO
+#include "../package/Q8BConsole.cpp"
+
+namespace {
+const std::string prefix = "Q8B m3b-1234abcd ";
+const char *radio = "[q8b-radio] stage=7 rc=0";
+const char *lan = "[q8b-lan] stop=1 ready=3 idle=3 master=0";
+const char *graphics = "[q8b-gpu] mode=4 stage=92";
+const char *display = "[q8b-dpu] mode=3 rc=0";
+std::string wire, scenario;
+unsigned stalls, turns;
+bool requested, slow;
+
+std::string row(const char *body) { return prefix + body + "\r\n"; }
+
+void stopRadio() {
+    radio = scenario == "failed" ? "[q8b-radio] stage=8 rc=-1" : "[q8b-radio] stage=8 rc=0";
+    q8b_console_radio_stop();
+}
+
+void stopGpu() {
+    graphics = scenario == "failed" ? "[q8b-gpu] mode=4 stage=59 stop=1/52/1/0"
+                                    : "[q8b-gpu] mode=4 stage=55 stop=0/0/0/0";
+    display = "[q8b-dpu] mode=3 rc=0 stop=1";
+    q8b_gpu_point(scenario == "failed" ? 59 : 55);
+}
+}
+
+extern "C" unsigned q8b_radio_status(char *out, unsigned cap) { return snprintf(out, cap, "%s", radio); }
+extern "C" unsigned q8b_lan_stop_status(char *out, unsigned cap) {
+    return scenario == "lan" ? snprintf(out, cap, "%s", lan) : 0;
+}
+extern "C" unsigned q8b_lan_status(char *, unsigned) { return 0; }
+extern "C" unsigned q8b_gpu_status(char *out, unsigned cap) { return snprintf(out, cap, "%s", graphics); }
+extern "C" unsigned q8b_dpu_status(char *out, unsigned cap, char *vb, unsigned) {
+    if (vb) vb[0] = 0;
+    return snprintf(out, cap, "%s", display);
+}
+extern "C" unsigned q8b_ui_status(char *out, unsigned cap) { return snprintf(out, cap, "[q8b-ui] ws=1"); }
+extern "C" void q8b_live_memory(char *out, unsigned) { out[0] = 0; }
+extern "C" void q8b_usb_live(char *out, unsigned) { out[0] = 0; }
+extern "C" bool q8b_radio_join(const uint8_t *, unsigned) { return false; }
+extern "C" bool q8b_ethernet_link(bool) { return false; }
+extern "C" bool q8b_ethernet_receive(const uint8_t *, unsigned) { return false; }
+extern "C" unsigned q8b_ethernet_take(uint8_t *, unsigned) { return 0; }
+extern "C" int q8b_input_report(bool, const uint8_t *) { return 0; }
+extern "C" unsigned q8b_display_generation() { return 42; }
+extern "C" unsigned q8b_display_preview(uint16_t *out, unsigned scale) {
+    assert(scale == 6);
+    memset(out, 0x51, 320 * 180 * 2);
+    return 42;
+}
+
+extern "C" bool q8b_uart_init() { return scenario != "offline"; }
+extern "C" unsigned q8b_uart_read(uint8_t *out, unsigned cap) {
+    assert(!uartIdle);
+    if (scenario != "frame" || sequence) return 0;
+    Command request = {{'Q','8','I','1'}, {}, 1, {3, 6}, 0};
+    memcpy(request.tag, tag + 4, 8);
+    assert(cap >= sizeof request);
+    request.checksum = crc32(0, reinterpret_cast<const Bytef *>(&request), sizeof request - 4);
+    memcpy(out, &request, sizeof request);
+    return sizeof request;
+}
+
+extern "C" unsigned q8b_uart_write(const uint8_t *bytes, unsigned n) {
+    assert(!uartIdle && n);
+    if (stalls) {
+        --stalls;
+        return 0;
+    }
+    if (scenario == "frame" && !requested && wire.find("FRAME 1 ") != std::string::npos) {
+        // Preempt a real FRAME mid-header. All synchronous callers expire
+        // before the worker resumes. None may insert bytes into the frame.
+        requested = true;
+        const size_t before = wire.size();
+        const uint64_t start = now;
+        stopRadio();
+        q8b_gpu_request_uart();
+        stopGpu();
+        assert(wire.size() == before && !gpu.sent && now - start <= 500ull * NSEC_PER_MSEC);
+    }
+    if (n > 9) n = 9;
+    if (slow) n = 1;
+    now += slow ? 4 * NSEC_PER_MSEC : n * 87000;
+    wire.append(reinterpret_cast<const char *>(bytes), n);
+    return n;
+}
+
+static void IOSleep(unsigned ms) {
+    now += uint64_t(ms) * NSEC_PER_MSEC;
+    if (scenario == "retired" && ms == 10) {
+        assert(++turns <= 3);
+        now += 3ull * NSEC_PER_SEC;
+        return;
+    }
+    if (scenario == "retired") return;
+    assert(now < 2ull * NSEC_PER_SEC);
+    if (ms != 10) return;
+    assert(scenario != "frame");
+    assert(uartIdle && ++turns <= 2);
+    if (turns == 1) {
+        wire.clear();
+        if (scenario == "late") {
+            q8b_console_radio_stop();
+            assert(wire.empty());
+        } else {
+            stalls = 6;
+            stopRadio();
+            assert(wire == row(radio) + (scenario == "lan" ? row(lan) : ""));
+        }
+        q8b_usb_point(20);
+        return;
+    }
+    assert(wire.find(row("USB point=20")) != std::string::npos);
+    q8b_gpu_request_uart();
+    if (scenario == "absent") return;
+    if (scenario == "late") radio = "[q8b-radio] stage=8 rc=0";
+    q8b_gpu_point(48);
+    stopGpu();
+    assert(gpu.sent == (scenario == "failed" ? 59u : 55u));
+    stopGpu();
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    scenario = argv[1];
+    strcpy(tag, "m3b-1234abcd");
+    if (scenario == "partial" || scenario == "stalled") {
+        releaseUart();
+        q8b_gpu_request_uart();
+        slow = scenario == "partial";
+        if (!slow) stalls = 50;
+        stopGpu();
+        assert(!gpu.sent && now <= 208ull * NSEC_PER_MSEC);
+        if (!slow) assert(wire == "\r\n" + row(display));
+        slow = false;
+        stopGpu();
+        const auto recovered = "\r\n" + row(graphics) + row(display) + row("GPU point=55");
+        assert(gpu.sent == 55 && wire.find(recovered) != std::string::npos);
+        return 0;
+    }
+    if (scenario == "retired") stalls = 15; // Three failed LIVE transmissions.
+    console(nullptr, 0);
+    if (scenario == "retired") {
+        assert(turns == 3 && wire.empty());
+        stopRadio();
+        q8b_gpu_request_uart();
+        stopGpu();
+        assert(wire == "\r\n" + row(radio) + row(graphics) + row(display) + row("GPU point=55"));
+        return 0;
+    }
+    if (scenario == "offline") {
+        stopRadio();
+        q8b_gpu_request_uart();
+        stopGpu();
+        assert(wire.empty() && !gpu.sent && now <= 500ull * NSEC_PER_MSEC);
+        return 0;
+    }
+    if (scenario == "absent") {
+        assert(wire == row(radio) + row("USB point=20"));
+        return 0;
+    }
+    const auto terminal = row(graphics) + row(display) + row(scenario == "failed" ? "GPU point=59" : "GPU point=55");
+    if (scenario == "frame") {
+        const auto header = wire.find("FRAME 1 ");
+        assert(requested && header != std::string::npos);
+        unsigned length, checksum;
+        assert(sscanf(wire.c_str() + header, "FRAME 1 42 320 180 %u %x", &length, &checksum) == 2);
+        const auto payload = wire.find("\r\n", header) + 2;
+        assert(payload + length < wire.size());
+        assert(crc32(0, reinterpret_cast<const Bytef *>(wire.data() + payload), length) == checksum);
+        assert(wire.substr(payload + length) == "\r\n" + row("ACK 1 OK") + row(radio) + terminal);
+    } else if (scenario == "late") {
+        assert(wire == row("USB point=20") + row("GPU point=48") + row(radio) + terminal);
+    } else if (scenario == "lan") {
+        assert(wire == row(radio) + row(lan) + row("USB point=20") + row("GPU point=48") + terminal);
+    } else {
+        assert(wire == row(radio) + row("USB point=20") + row("GPU point=48") + terminal);
+    }
+    return 0;
+}

@@ -30,6 +30,7 @@ _SERVICES = re.compile(rb"\[Q8B\] storage-services at_us=([1-9]\d{0,15}) events=
                        rb"container=(-1|0|1) volume=(-1|0|1) bsd=(-1|0|1) "
                        rb"acm=(-1|0|1) aks=(-1|0|1) fde=(-1|0|1) sep=(-1|0|1)\n")
 _ACCOUNT = re.compile(rb"(exec|exit): pid ([0-9]+) q8b-account\b")
+_FILECACHE = re.compile(rb"\[ *\d+\.\d+\]: filecache_entry_invalidate: invalidating 0x[0-9a-f]{16}")
 # XNU sometimes appends the next event directly to the last TCP statistic.
 # Match the complete record, including the exact end of its hex flow ID.
 _TCP_SUMMARY = re.compile(
@@ -383,6 +384,9 @@ def _account(messages, expected, last_sample_s, reported_status):
         prefix = messages[messages.rfind(b"\n", 0, event.start()) + 1:event.start()]
         if re.search(rb"\w\Z", prefix):
             if event[1] == b"exec" and _TCP_SUMMARY.fullmatch(prefix):
+                continue
+            # Round 196 joined exec directly to the last hex digit of a cache invalidation.
+            if event[1] == b"exec" and reported_status is not None and _FILECACHE.fullmatch(prefix):
                 continue
             # Rounds 86 and 112 joined a complete Sandbox record to exec
             # or exit. An exit joined to a path also needs a matching UI slot.

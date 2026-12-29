@@ -114,6 +114,24 @@ detect_qemu_edk2() {
   return 1
 }
 
+verify_qemu_m5_stage() {
+  "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$1" <<'PY'
+import json, re, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from mk_esp_image import M5_PAYLOAD, m5_stage_metadata, validate_staged_files
+
+stage = Path(sys.argv[2])
+options = re.fullmatch(r"m5-init(-host)?(?:-dpu([23]))?(-vpu)?", stage.name)
+if not options:
+    raise SystemExit("Invalid M5 QEMU stage name")
+manifest = json.loads((stage / "manifest.json").read_bytes())
+payload = {name: (stage / name).read_bytes() for name in M5_PAYLOAD}
+validate_staged_files(payload, manifest["files"], native=True)
+m5_stage_metadata(payload, manifest, usb_host=bool(options[1]), dpu_mode=int(options[2] or 0), video=bool(options[3]))
+PY
+}
+
 copy_qemu_sidecars() {
   python3 - "$1" "$2" "$3" <<'PY'
 import hashlib, json, os, subprocess, sys

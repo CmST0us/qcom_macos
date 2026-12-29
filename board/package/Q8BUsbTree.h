@@ -9,6 +9,7 @@
 struct Q8BUsbTree {
     unsigned ports, devices, hubs, interfaces, hid, keyboards, pointers, opened, receivers;
     unsigned receiverRoles, clients, keyEvents, pointerEvents, drops;
+    unsigned bluetooth;
 };
 
 namespace Q8BUsbTreeDetail {
@@ -105,6 +106,8 @@ inline void observe(Level &level, Q8BUsbTree &tree) {
         level.interface = nullptr;
         level.receiver = nullptr;
         if (property(service, "bDeviceClass") == 9) ++tree.hubs;
+        if (property(service, "idVendor") == 0x0e8d && property(service, "idProduct") == 0x7925 &&
+            (property(service, "locationID") & 0xffffff) == 0x320000) ++tree.bluetooth;
         if (property(service, "idVendor") == 0x1915 && property(service, "idProduct") == 0x1025) {
             ++tree.receivers;
             level.receiver = &level;

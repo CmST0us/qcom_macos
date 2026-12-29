@@ -37,6 +37,11 @@ def trial_gpu_runtime(args, kernel):
     adreno = args.unixnu_out.resolve() == (m5 / "unixnu").resolve()
     mode = {(m5 / "turnip-runtime/auth").resolve(): 3,
             (m5 / "native-runtime/motion").resolve(): 4,
+            (m5 / "native-runtime/video").resolve(): 4,
+            (m5 / "native-runtime/video-radio").resolve(): 4,
+            (m5 / "native-runtime/video-radio-h4").resolve(): 4,
+            (m5 / "native-runtime/radio").resolve(): 4,
+            (m5 / "native-runtime/radio-h4").resolve(): 4,
             (m5 / "native-runtime/auth").resolve(): 4}.get(args.mount_runtime.resolve(), 0)
     if adreno != (b"[q8b-gpu]" in kernel) or (mode and not adreno):
         raise SystemExit("M5_GPU runtime, UniXNU tree and kernel marker [q8b-gpu] must match")
@@ -158,10 +163,16 @@ def main() -> int:
 
     resident = args.profile in m4_standalone.RESIDENT_PROFILES
     native = args.profile == "m5-init"
+    if args.video and not native:
+        raise SystemExit("--video requires the resident m5-init profile")
     m4_standalone.validate_dpu_mode(args.dpu, native=native)
     stage_name = args.profile
+    if args.usb_host and (args.dpu or args.video):
+        stage_name += "-host"
     if args.dpu:
-        stage_name += ("-host" if args.usb_host else "") + f"-dpu{args.dpu}"
+        stage_name += f"-dpu{args.dpu}"
+    if args.video:
+        stage_name += "-vpu"
     out_dir = args.out_dir or (REPO_ROOT / "build" / "stage" / stage_name)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Invalidate a prior stage even if a replacement input fails preflight.
@@ -174,9 +185,9 @@ def main() -> int:
         raise SystemExit("REFUSED: armcpu-spi-ipi=1 is invalid on SC8280XP (max_intid=992)")
     if "native-ufs-coherent=0" not in args.boot_args.split():
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
-    selectors = m4_standalone.SCANOUT_SELECTORS | {"q8b-gpu", "q8b-metal", "q8b-usb"}
+    selectors = m4_standalone.SCANOUT_SELECTORS | m4_standalone.RADIO_SELECTORS | {"q8b-gpu", "q8b-metal", "q8b-usb", "q8v"}
     if any(word.partition("=")[0] in selectors for word in args.boot_args.split()):
-        raise SystemExit("Display and USB selectors must come from the graphics profile or one-shot packer")
+        raise SystemExit("Display, USB and radio selectors must come from the graphics profile or one-shot packer")
 
     if args.usb_host and not resident:
         raise SystemExit("M4_USB=1 requires a resident graphics profile")
@@ -199,6 +210,18 @@ def main() -> int:
         data_uuid = seed_volume_uuid(seed)
         kernel = args.kernel.read_bytes()
         gpu_mode = m4_standalone.RESIDENT_PROFILES[args.profile] if resident else trial_gpu_runtime(args, kernel)
+        native_trial = gpu_mode == 4 and not resident
+        variants = REPO_ROOT / "build/m5/native-runtime"
+        motion = native_trial and args.mount_runtime.resolve() == (variants / "motion").resolve()
+        video = native_trial and args.mount_runtime.resolve() in {
+            (variants / name).resolve() for name in ("video", "video-radio", "video-radio-h4")}
+        if video:
+            m4_standalone.validate_video_kernel(kernel)
+        prefix = "video-" if video else ""
+        radio_h4 = native_trial and args.mount_runtime.resolve() == (variants / (prefix + "radio-h4")).resolve()
+        radio = radio_h4 or (native_trial and args.mount_runtime.resolve() == (variants / (prefix + "radio")).resolve())
+        if radio:
+            m4_standalone.validate_radio_kernel(kernel, h4=radio_h4)
         if native:
             validate_install_seed(seed)
         if data_uuid.encode() not in kernel:
@@ -211,7 +234,8 @@ def main() -> int:
             raise SystemExit("M3b must preserve existing overlays")
         args.boot_args += " log-reserve=1024 apfs-boot-shim=1"
         if resident:
-            m4_standalone.validate_kernel(kernel, usb_host=args.usb_host, gpu_mode=gpu_mode, dpu_mode=args.dpu)
+            m4_standalone.validate_kernel(kernel, usb_host=args.usb_host, gpu_mode=gpu_mode,
+                                          dpu_mode=args.dpu, video=args.video)
             # Leave the GOP exclusively to the compositor.
             args.boot_args = args.boot_args.replace("vc-text=1", "vc-text=0")
             if native:
@@ -219,8 +243,10 @@ def main() -> int:
             args.boot_args += " " + m4_standalone.graphics_args(gpu_mode, args.dpu)
             if args.usb_host:
                 args.boot_args += " q8b-usb=1"
+            if args.video:
+                args.boot_args += " q8v=1"
             m4_standalone.validate_boot_args(args.boot_args, usb_host=args.usb_host, gpu_mode=gpu_mode,
-                                             dpu_mode=args.dpu)
+                                             dpu_mode=args.dpu, video=args.video)
     elif args.mount_runtime:
         raise SystemExit("The APFS runtime requires a persistent Data profile")
 
@@ -249,8 +275,9 @@ def main() -> int:
         elif runtime:
             original_trust = sha256_file(runtime / "original.trustcache")
             trust = trust_out.read_bytes()
-            motion = gpu_mode == 4 and runtime.resolve() == (REPO_ROOT / "build/m5/native-runtime/motion").resolve()
-            m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(), trust, motion=motion,
+            m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(), trust,
+                                            motion=motion, radio=radio, video=video,
+                                            bt="h4" if radio_h4 else "probe",
                                             activation=args.trial_bootlog, login=args.trial_account,
                                             auth=args.trial_auth, gpu_mode=gpu_mode)
             if gpu_mode:
@@ -353,8 +380,14 @@ def main() -> int:
     if runtime:
         manifest["original_trustcache"] = original_trust
         manifest["data_volume_uuid"] = data_uuid
-        if not resident and motion:
+        if motion:
             manifest["motion_test"] = True
+        if video:
+            manifest["video_test"] = True
+        if radio:
+            manifest["radio_test"] = True
+        if radio_h4:
+            manifest["radio_h4_userland"] = True
     if args.memory_mib:
         manifest["memory_mib"] = args.memory_mib
     if native:
@@ -362,6 +395,8 @@ def main() -> int:
         manifest.update(gpu_mode=gpu_mode, addon_files=len(m4_standalone.NATIVE_FILES))
         if args.dpu:
             manifest["dpu_mode"] = args.dpu
+        if args.video:
+            manifest["video"] = True
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"[stage] PASS: {out_dir} (memory-map={sorted(mm_keys)})")
     return 0

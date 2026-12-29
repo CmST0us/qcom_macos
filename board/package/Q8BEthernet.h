@@ -11,6 +11,7 @@ extern "C" {
 // Call from the transport worker after handshake, and with false on disconnect.
 // Retry if the controller is not ready. Carrier takes effect only while enabled.
 bool q8b_ethernet_link(bool up);
+bool q8b_wireless_name(char *name, unsigned capacity);
 
 // One Ethernet frame without FCS (14..1514 bytes). Zero leaves the FIFO intact
 // when empty, busy or short of space. Discard any partial write on disconnect.

@@ -5,6 +5,7 @@ import re
 from typing import Optional
 
 import m4_graphics
+from m4_standalone import hardware_selectors
 from m4_login import _STAMP
 from m5_gpu import READY, _hardware, _row as gpu_row
 from m5_motion import check_motion, read_pixels
@@ -50,8 +51,9 @@ def _mode(trial):
     if (type(mode) is not int or mode not in (1, 2, 3) or type(trial.get("gpu_mode")) is not int
             or trial["gpu_mode"] != 4 or not isinstance(tag, str) or not re.fullmatch(r"m3b-[0-9a-f]{8}", tag)):
         raise ValueError("DPU 需要同轮 M5_GPU=4 试验清单及模式 1、2 或 3")
-    required = {f"q8b-dpu={mode}", "q8b-gpu=4", "q8b-metal=2", f"build-tag={tag}",
-                "dpu-scanout=0", f"gop-hw-vblank={int(mode == 3)}", "vmm-hide=WindowServer"}
+    physical = trial.get("radio_test") is True and trial.get("radio_hardware") is True
+    required = {*hardware_selectors(mode, physical), "q8b-gpu=4", "q8b-metal=2", f"build-tag={tag}",
+                "dpu-scanout=0", f"gop-hw-vblank={int(mode == 3)}"}
     if mode == 3 and ("vsync=60" not in words or "offline-legacy-transfer" in keys):
         raise ValueError("DPU 硬件 VBlank 需要 60 Hz 直扫启动参数")
     if len(keys) != len(set(keys)) or not required.issubset(words) or ("fb-gpu" in keys and "fb-gpu=0" not in words):

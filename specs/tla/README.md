@@ -1,6 +1,6 @@
 # TLA+ 完备性校验规约说明
 
-TLA+ 用于**设计期完备性校验**。TLC 穷举下列 15 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
+TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
@@ -19,6 +19,9 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 15 个有限模型的
 | [M5Adreno.tla](./M5Adreno.tla) · [TLC 配置](./M5Adreno.cfg) | GPU 上电、认证、按任务切换页表、完成回读和关机排空 | `Authentication`、`Isolation`、`Lifetime`、`HardwareProof`、`DrainBeforeSleep`、`PowerSequence`、`Recover` |
 | [M5Dpu.tla](./M5Dpu.tla) · [TLC 配置](./M5Dpu.cfg) | WindowServer 写完成、CB4 映射、重复呈现、翻页与停机归还 | `ProbeSafety`、`ProducerSafety`、`ScanLifetime`、`SwapOwnership`、`Confirmation`、`Admission`、`RaceCoverage`、`RepeatHold`、`ReturnOrder`、`CB4Order`、`FaultRetention`、`Resolves` |
 | [M5VBlank.tla](./M5VBlank.tla) · [TLC 配置](./M5VBlank.cfg) | INTF6 中断采样、单笔异步翻页、IOMFB 队首完成与停机竞态 | `ScanLifetime`、`Confirmation`、`QueueOwnership`、`RetirementOrder`、`WorkerCoverage`、`RaceCoverage`、`RecoveryCoverage`、`Resolves` |
+| [M6Radio.tla](./M6Radio.tla) · [TLC 配置](./M6Radio.cfg) | MT7925 固件、DMA 所有权、关联与网络验收、USB 接管和 H4 双向传输 | `Ownership`、`H4Safety`、`FailClosed`、`Acceptance`、`USBOrder`、`H4Order`、`Cleanup` |
+| [M6Lan.tla](./M6Lan.tla) · [TLC 配置](./M6Lan.cfg) | TC9563 共享地址转换、双口独立运行与有线验收 | `DMAOwnership`、`Retention`、`Acceptance`、`DMAOrder`、`EvidenceOrder`、`Resolves` |
+| [M7Video.tla](./M7Video.tla) · [TLC 配置](./M7Video.cfg) | Iris 硬件编解码乱序回调、逐帧内容验收、异常停机与 DMA 持有 | `Ownership`、`Order`、`Acceptance`、`Resolves` |
 
 ## Q8B 一次性 USB Fastboot
 
@@ -259,3 +262,15 @@ make Q8B_BACKEND=docker verify-tla
 `Fast` 每笔前进一帧，`Skipped` 每笔前进两帧但只收到一次中断，两者的呈现与释放序号均为 1、2、3。`Coalesced` 每笔在同一次唤醒前依次处理两个干净边沿，呈现序号须为 1、3、5，释放序号须为 2、4、6。三条路径都必须完成三笔翻页。模型检查事件顺序，实际中断时钟、硬件刷新率与独立新帧率需分别实测。
 
 `Race` 允许中断、工作循环、看门狗、取消与停机交错。`WorkerCoverage` 检查确认与队首完成的允许条件，并注入工作循环回读跨帧、刷新位仍忙和地址不符三种情况。`RaceCoverage` 要求提交期间的提前中断、同帧或逆序计数、跨帧采样、地址不符、欠载、其他中断源、丢失中断、地址复用时重放旧 IRQ 和迟到唤醒均可执行。`RecoveryCoverage` 检查恢复成功、保留租约及故障后硬件继续取数的路径。三组测试用 `ENABLED` 检查可达动作，移除必要分支会触发违例。
+
+## M6 网络与蓝牙
+
+[M6Radio](./M6Radio.tla) 检查 Wi-Fi 启动、蓝牙固件装载与所有者交接。USB 和 H4 共用同一控制器，交接依赖旧所有者完成清理。H4 重开需要同一物理接口，并在向系统发布之前收到硬件初始化应答。应用的联网与 BLE 双端确认分别取证。
+
+[M6Lan](./M6Lan.tla) 检查 TC9563 的两个物理功能。主机先核验 DMA 页和地址转换，再允许就绪端口成为总线主控。只有全部就绪端口均排空、主控已关闭，驱动才回收缓冲区。断链、停止失败、部分端口初始化失败和并发退出均纳入状态空间。
+
+两次有线联网探测必须绑定同一个端口，分别取得该口发送和接收的物理增量。拔线、采样中断或联网失败会清空连续成功记录。模型将寄存器应答和有限等待抽象为事件，假设试验最终请求退出。实际协商、网络应答和日志时序按 [M6 回放](../../docs/m6.md#回放)核实。
+
+## M7 视频
+
+[M7Video](./M7Video.tla) 用两种格式、每种两个帧号模拟乱序完成。提交后仍有在途帧时，失败退出必须保留 DMA 映射。只有全部帧均完成编码、解码和像素核对，并释放映射后才能通过。实际电源恢复、固件响应、帧内容和回收状态见[视频验收](../../docs/m7.md#真机验收)。

@@ -9,6 +9,8 @@
 #include <IOKit/IOLocks.h>
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
+#include <net/if.h>
+#include <net/kpi_interface.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
@@ -16,21 +18,31 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"
 #include <IOKit/network/IOEthernetController.h>
+#include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkMedium.h>
 #pragma clang diagnostic pop
 
 static_assert(sizeof(IOEthernetController) == Q8B_ETHERNET_CONTROLLER_SIZE,
               "IOEthernetController layout differs from 26C5035r");
+static_assert(sizeof(IOEthernetInterface) == Q8B_ETHERNET_INTERFACE_SIZE,
+              "IOEthernetInterface layout differs from 26C5035r");
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void q8b_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_Q8BEthernet.cpp");
+extern "C" int q8b_wireless_request(unsigned long command, void *data) __attribute__((weak_import));
+extern "C" int q8b_wireless_unavailable(unsigned long command, void *data);
 
 class Q8BEthernet;
 
 namespace {
 
 constexpr unsigned minFrame = 14, maxFrame = 1514, queueDepth = 32;
-constexpr UInt64 lineRate = 115200; // GENI serial0, before framing overhead
+UInt64 lineRate = 115200; // GENI serial0 unless the radio owns this port.
+bool wireless;     // MT7925 owns the transport, including in Ethernet mode.
+bool wifiFrontend; // Expose the station to the BSD Wi-Fi stack.
+constexpr unsigned long setApple80211 = 0x802869c8UL; // _IOW('i', 200, struct apple80211req)
+constexpr unsigned long getApple80211 = 0xc02869c9UL; // _IOWR('i', 201, struct apple80211req)
+
 struct Frame {
     unsigned length;
     uint8_t bytes[maxFrame];
@@ -72,9 +84,48 @@ bool boardAddress(IOEthernetAddress &address)
 
 } // namespace
 
+class Q8BWifiInterface : public IOEthernetInterface {
+    OSDeclareDefaultStructors(Q8BWifiInterface)
+
+protected:
+    SInt32 performCommand(IONetworkController *controller, unsigned long command,
+                          void *ifnet, void *data) override
+    {
+        if (command != setApple80211 && command != getApple80211)
+            return IOEthernetInterface::performCommand(controller, command, ifnet, data);
+        if (!wifiFrontend) return ENXIO;
+        if (!data) return EINVAL;
+        return q8b_wireless_request(command, data);
+    }
+
+public:
+    IOReturn attachToDataLinkLayer(IOOptionBits options, void *parameter) override
+    {
+        // IONetworkStack has assigned the unit. The family consumes the subtype
+        // while creating the ifnet, which may immediately trigger discovery.
+        // airportd samples the administrative flag on the first BSD attach.
+        // Only the station's authorized link may drive RUNNING and carrier.
+        if (!setInterfaceSubType(IFNET_SUBFAMILY_WIFI) || !setFlags(IFF_UP)) return kIOReturnError;
+        char name[IFNAMSIZ];
+        snprintf(name, sizeof(name), "%s%u", getNamePrefix(), unsigned(getUnitNumber()));
+        if (!setProperty("IOInterfaceName", name)) return kIOReturnNoMemory;
+        const IOReturn result = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
+        if (result == kIOReturnSuccess) {
+            const auto flags = getFlags();
+            IOLog("[q8b-wlan] attach up=%u running=%u\n",
+                  unsigned(!!(flags & IFF_UP)), unsigned(!!(flags & IFF_RUNNING)));
+        }
+        if (result != kIOReturnSuccess) removeProperty("IOInterfaceName");
+        return result;
+    }
+};
+
+OSDefineMetaClassAndStructors(Q8BWifiInterface, IOEthernetInterface)
+
 class Q8BEthernet : public IOEthernetController {
     OSDeclareDefaultStructors(Q8BEthernet)
     friend bool q8b_ethernet_link(bool);
+    friend bool q8b_wireless_name(char *, unsigned);
     friend unsigned q8b_ethernet_take(uint8_t *, unsigned);
     friend bool q8b_ethernet_receive(const uint8_t *, unsigned);
 
@@ -90,10 +141,12 @@ class Q8BEthernet : public IOEthernetController {
     bool updateLink();
     IOReturn setEnabled(bool on);
     UInt32 enqueueFrame(mbuf_t packet);
+    IONetworkInterface *createInterface() override;
 
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void inputWireless(mbuf_t packet);
 
     // Waiting for IOBSD while attaching to IOResources can deadlock matching.
     UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
@@ -256,6 +309,16 @@ extern "C" bool q8b_ethernet_receive(const uint8_t *frame, unsigned length)
     return delivered;
 }
 
+IONetworkInterface *Q8BEthernet::createInterface()
+{
+    if (!wifiFrontend) return IOEthernetController::createInterface();
+    auto *wifi = OSTypeAlloc(Q8BWifiInterface);
+    if (wifi && (!wifi->init(this) || !wifi->setProperty("IO80211InterfaceRole", "Infrastructure"))) {
+        OSSafeReleaseNULL(wifi);
+    }
+    return wifi;
+}
+
 bool Q8BEthernet::start(IOService *provider)
 {
     if (!boardAddress(address)) {
@@ -263,18 +326,27 @@ bool Q8BEthernet::start(IOService *provider)
         return false;
     }
     if (!IOEthernetController::start(provider)) return false;
+    if (wifiFrontend) {
+        IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane);
+        const bool published = wlan && wlan->setProperty("local-mac-address", address.bytes, sizeof address.bytes);
+        IOLog("[q8b-wlan] dt=%u\n", unsigned(published));
+        OSSafeReleaseNULL(wlan);
+    }
 
     OSDictionary *media = OSDictionary::withCapacity(1);
-    IONetworkMedium *medium = IONetworkMedium::medium(kIOMediumEthernetAuto, lineRate);
+    const IOMediumType type = wifiFrontend ? IOMediumType(kIOMediumIEEE80211Auto)
+                                          : IOMediumType(kIOMediumEthernetAuto);
+    IONetworkMedium *medium = IONetworkMedium::medium(type, lineRate);
     const bool ready = media && medium && IONetworkMedium::addMedium(media, medium) &&
                        publishMediumDictionary(media) && setSelectedMedium(medium);
     OSSafeReleaseNULL(medium);
     OSSafeReleaseNULL(media);
 
-    // The family creates its standard IOEthernetInterface. Publish only once
-    // the address and inactive link are available for matching and BSD naming.
-    if (!ready || !setProperty("IOBuiltin", true) || !attachInterface(&interface, false) ||
-        !setLinkStatus(kIONetworkLinkValid, nullptr, 0)) {
+    // SystemConfiguration reads the controller's network class at matching.
+    // Publish the single port with its board address and an inactive link.
+    if (!ready || !setProperty("IOBuiltin", true) ||
+        (wifiFrontend && !setProperty("IOClassNameOverride", "IO80211Controller")) ||
+        !attachInterface(&interface, false) || !setLinkStatus(kIONetworkLinkValid, nullptr, 0)) {
         stop(provider);
         return false;
     }
@@ -283,6 +355,22 @@ bool Q8BEthernet::start(IOService *provider)
     IOLockUnlock(&portLock);
     interface->registerService();
     return true;
+}
+
+void Q8BEthernet::inputWireless(mbuf_t packet)
+{
+    // The WFDMA callback owns the received mbuf, including packets that
+    // spent several ticks in a Block Ack reorder window.
+    IOLockLock(&portLock);
+    IONetworkInterface *target = active && port == this ? interface : nullptr;
+    if (target) target->retain();
+    IOLockUnlock(&portLock);
+    if (target) {
+        target->inputPacket(packet, static_cast<UInt32>(mbuf_pkthdr_len(packet)));
+        target->release();
+    } else {
+        freePacket(packet);
+    }
 }
 
 void Q8BEthernet::stop(IOService *provider)
@@ -301,6 +389,14 @@ void Q8BEthernet::stop(IOService *provider)
 
 namespace {
 
+bool familyClassAvailable(const char *className)
+{
+    const OSSymbol *name = OSSymbol::withCString(className);
+    const bool available = name && OSMetaClass::getMetaClassWithName(name);
+    OSSafeReleaseNULL(name);
+    return available;
+}
+
 void publishController()
 {
     const OSReturn result = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
@@ -309,13 +405,9 @@ void publishController()
         return;
     }
 
-    // The family has no matching hardware on this board. Its constructors
-    // must run before the subclass metaclass can refer to its superclass.
-    const OSSymbol *name = OSSymbol::withCString(kIOEthernetControllerClass);
-    const bool available = name && OSMetaClass::getMetaClassWithName(name);
-    OSSafeReleaseNULL(name);
-    if (!available) {
-        IOLog("Q8BEthernet: IOEthernetController unavailable (%#x)\n", result);
+    // The late initializer registers both subclasses, even on a UART boot.
+    if (!familyClassAvailable(kIOEthernetControllerClass) || !familyClassAvailable(kIOEthernetInterfaceClass)) {
+        IOLog("Q8BEthernet: Ethernet family classes unavailable (%#x)\n", result);
         return;
     }
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -353,6 +445,57 @@ void worker(void *, wait_result_t)
 
 } // namespace
 
+extern "C" bool q8b_wireless_address(uint8_t mac[6])
+{
+    IOEthernetAddress address;
+    if (!wireless || !boardAddress(address)) return false;
+    memcpy(mac, address.bytes, sizeof(address.bytes));
+    return true;
+}
+
+extern "C" bool q8b_wireless_name(char *name, unsigned capacity)
+{
+    if (!wifiFrontend || !name || !capacity || !__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) return false;
+    IOLockLock(&portLock);
+    auto *interface = port ? port->interface : nullptr;
+    if (interface) interface->retain();
+    IOLockUnlock(&portLock);
+    if (!interface) return false;
+    auto *property = interface->copyProperty("IOInterfaceName");
+    auto *bsd = OSDynamicCast(OSString, property);
+    bool ok = bsd && !interface->isInactive() && bsd->getLength() < capacity;
+    if (ok) strlcpy(name, bsd->getCStringNoCopy(), capacity);
+    OSSafeReleaseNULL(property);
+    interface->release();
+    return ok;
+}
+
+extern "C" void *q8b_wireless_port()
+{
+    if (!wireless || !__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) return nullptr;
+    IOLockLock(&portLock);
+    Q8BEthernet *device = port;
+    if (device) device->retain();
+    IOLockUnlock(&portLock);
+    if (device) device->setProperty("Q8BTransport", "MT7925-PCIe");
+    return device;
+}
+
+extern "C" mbuf_t q8b_wireless_allocate(void *context, uint32_t length)
+{
+    return static_cast<Q8BEthernet *>(context)->allocatePacketNoWait(length);
+}
+
+extern "C" void q8b_wireless_receive(void *context, mbuf_t packet)
+{
+    static_cast<Q8BEthernet *>(context)->inputWireless(packet);
+}
+
+extern "C" void q8b_wireless_release(void *context)
+{
+    static_cast<Q8BEthernet *>(context)->release();
+}
+
 extern "C" void q8b_ethernet_init(void)
 {
     unsigned enabled = 0;
@@ -361,6 +504,12 @@ extern "C" void q8b_ethernet_init(void)
     // The late C++ constructors may run only once, even across concurrent calls.
     static bool scheduled = false;
     if (__atomic_exchange_n(&scheduled, true, __ATOMIC_RELAXED)) return;
+    unsigned radio = 0;
+    wireless = PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1;
+    if (wireless) lineRate = 54000000;
+    unsigned wlan = 0;
+    wifiFrontend = wireless && PE_parse_boot_argn("q8b-wlan", &wlan, sizeof wlan) && wlan == 1 &&
+                   q8b_wireless_request && q8b_wireless_request != q8b_wireless_unavailable;
     thread_t thread = nullptr;
     if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);

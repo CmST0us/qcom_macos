@@ -18,9 +18,10 @@ from m3b_trial import TRIAL, pending_trial
 from m4_graphics import LARGE_TRIAL_ARGS
 from m4_ram import configured_seed, snapshot_mode
 from m4_signin import persistent_login
-from m4_standalone import (METAL_CONTENTS, SCANOUT_SELECTORS, scanout_args, validate_auth_kernel,
-                           validate_dpu_kernel, validate_dpu_mode, validate_gpu_addon as validate_gpu_addon,
-                           validate_original_trust, validate_renderer, validate_sidecars)
+from m4_standalone import (METAL_CONTENTS, RADIO_BT, RADIO_PRELOAD, RADIO_SELECTORS, SCANOUT_SELECTORS, radio_trial, scanout_args,
+                           validate_auth_kernel, validate_dpu_kernel, validate_dpu_mode,
+                           validate_gpu_addon as validate_gpu_addon, validate_original_trust,
+                           validate_radio_kernel, validate_renderer, validate_sidecars, validate_video_kernel, video_trial)
 
 TOP = Path(__file__).resolve().parents[2]
 UNIXNU = TOP / "third_party/UniXNU"
@@ -28,6 +29,7 @@ LZ4 = TOP / "third_party/lz4/lib"
 sys.path.insert(0, str(UNIXNU / "drivers/DarwinBoot/Test"))
 sys.path.insert(0, str(UNIXNU / "scripts"))
 import packed_ramdisk  # noqa: E402
+from unixnu import devicetree  # noqa: E402
 from unixnu.runtime import seed_uuid  # noqa: E402
 
 
@@ -72,14 +74,74 @@ def compress(data, directory):
 
 
 def pack(stage, out, seconds, display=False, delta_base=None, session="persistent", uart=False, trace=False,
-         ram_seed=None, *, first_install=False, snapshot=None, usb=False, gpu=0, dpu=0):
+         ram_seed=None, *, first_install=False, snapshot=None, usb=False, gpu=0, dpu=0, bt="probe", wlan=False,
+         lan=False):
     with pending_trial(out) as work:
         build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed,
-                      first_install, snapshot, usb=usb, gpu=gpu, dpu=dpu)
+                      first_install, snapshot, usb=usb, gpu=gpu, dpu=dpu, bt=bt, wlan=wlan, lan=lan)
+
+
+def bluetooth_options(tree):
+    """Configure external HCI discovery in the disposable DarwinBoot CHRP bank."""
+    chosen = [props for props, _ in tree[1] if props.get("name") == b"chosen\0"]
+    proxy = dict(devicetree.empty_nvram_proxy())
+    if len(chosen) != 1 or any(chosen[0].get(key) != value for key, value in proxy.items()):
+        raise SystemExit("M6_BT=auto requires an empty volatile NVRAM proxy")
+    bank = bytearray(proxy["nvram-proxy-data"])
+    # The pinned UniXNU image starts its common partition at byte 32.
+    # XNU's CHRP v1 encodes a run of n zero bytes as 0xff n.
+    # There is no built-in Bluetooth part or previous selection in this RAM boot.
+    entries = (b"bluetoothHostControllerSwitchBehavior=always\0"
+               b"bluetoothInternalControllerInfo=\xff\x0e\0"
+               b"bluetoothExternalDongleFailed=\xff\x01\0")
+    if (len(bank) != 8192 or bank[36:48].rstrip(b"\0") != b"common" or
+            struct.unpack_from("<H", bank, 34)[0] != 129 or any(bank[48:2096])):
+        raise SystemExit("Unexpected CHRP common partition layout")
+    bank[48:48 + len(entries)] = entries
+    struct.pack_into("<I", bank, 16, zlib.adler32(bank[20:]))
+    chosen[0]["nvram-proxy-data"] = bytes(bank)
+
+
+def radio_adt(adt, *, wlan, h4, auto_usb=False):
+    """Describe only the MT7925 services exported by this one-shot kernel."""
+    if not (wlan or h4 or auto_usb):
+        return adt
+    if auto_usb and h4:
+        raise SystemExit("M6 automatic USB selection conflicts with H4")
+    from stage_payload import parse_adt_node
+
+    tree, end = parse_adt_node(adt)
+    buses = [node for node in tree[1] if node[0].get("name") == b"arm-io\0"]
+    if end != len(adt) or len(buses) != 1:
+        raise SystemExit("M6 radio requires a single arm-io bus in the staged device tree")
+    children = buses[0][1]
+    if any(props.get("name") in (b"wlan\0", b"bluetooth\0") for props, _ in children):
+        raise SystemExit("M6 radio found a conflicting arm-io radio node")
+
+    def encode(node):
+        props, nested = node
+        name = props["name"].removesuffix(b"\0").decode()
+        fields = [(key, value) for key, value in props.items() if key != "name"]
+        return devicetree.node(name, fields, [encode(child) for child in nested])
+
+    if encode(tree) != adt:
+        raise SystemExit("Cannot reproduce the staged device tree before adding radio nodes")
+    if auto_usb:
+        bluetooth_options(tree)
+    if wlan:
+        children.append(({"name": b"wlan\0", "compatible": b"mediatek,mt7925\0"}, []))
+    if h4:
+        # The host-facing serial endpoint defaults to 115200. The physical
+        # transport behind the existing USB hub still operates at USB speed.
+        children.append(({"name": b"bluetooth\0", "device_type": b"bluetooth\0",
+                          "compatible": b"mediatek,mt7925-bt\0",
+                          "transport-encoding": struct.pack("<I", 1),
+                          "transport-speed": struct.pack("<I", 115200)}, []))
+    return encode(tree)
 
 
 def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install=False,
-                  snapshot=None, *, usb=False, gpu=0, dpu=0):
+                  snapshot=None, *, usb=False, gpu=0, dpu=0, bt="probe", wlan=False, lan=False):
     if type(gpu) is not int or gpu not in range(5):
         raise SystemExit("M5_GPU must be 0, 1, 2, 3 or 4")
     validate_dpu_mode(dpu, native=gpu == 4, trial=True)
@@ -88,6 +150,24 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if type(motion) is not bool or (motion and (gpu != 4 or dpu not in (2, 3) or not ram_seed
                                                 or first_install or snapshot or session != "setup")):
         raise SystemExit("Motion requires direct scanout and a configured, transient RAM desktop")
+    radio = meta.get("radio_test", False)
+    video = meta.get("video_test", False)
+    if type(video) is not bool or (video and (gpu != 4 or motion or snapshot or session != "setup")):
+        raise SystemExit("M7_VIDEO requires native Metal and an independent RAM trial")
+    radio_h4 = meta.get("radio_h4_userland", False)
+    if type(radio) is not bool or (radio and (gpu != 4 or not usb or motion)):
+        raise SystemExit("M6_RADIO requires M5_GPU=4 and M4_USB=1 without motion")
+    if type(radio_h4) is not bool or (radio_h4 and not radio):
+        raise SystemExit("radio-h4 runtime requires a staged M6_RADIO trial")
+    if bt not in RADIO_BT or type(wlan) is not bool:
+        raise SystemExit("M6_BT must be probe, usb, load, auto or h4 and M6_WLAN must be a boolean")
+    if radio and radio_h4 != (bt == "h4"):
+        raise SystemExit("M6_BT=h4 requires the radio-h4 runtime and cannot be used with other M6_BT modes")
+    if type(lan) is not bool:
+        raise SystemExit("M6_LAN must be a boolean")
+    usb_bt = RADIO_BT[bt] is not None
+    if (usb_bt or wlan or lan) and not radio:
+        raise SystemExit("M6_BT hardware modes, M6_WLAN=1 and M6_LAN=1 require a staged M6_RADIO trial")
     if meta["profile"] not in ("m3b-init", "m3b-resume") or "PackedRAMDisk" not in meta["adt_memory_map"]:
         raise SystemExit("Stage an M3b profile with a packed Data seed")
     # Another invocation can restage the same directory while a pack is running.
@@ -106,11 +186,17 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         raise SystemExit("M4_USB and M5_GPU require one-shot RAM graphics with UART and no snapshot")
     if usb and b"[q8b-usb]" not in kernel:
         raise SystemExit(f"Rebuild {kernel_target} with USB host support (missing [q8b-usb])")
+    if radio:
+        validate_radio_kernel(kernel, wlan=wlan, h4=bt == "h4", lan=lan)
+        if bt == "auto" and b"[q8b-bt] match=external" not in kernel:
+            raise SystemExit("Rebuild m6-kernel for automatic MT7925 discovery")
     if gpu and (trace != "auth" or meta.get("memory_mib") != 12256 or meta["profile"] != "m3b-resume"):
         raise SystemExit("M5_GPU requires an m3b-resume auth trial with 12256 MiB")
     if (b"[q8b-gpu]" in kernel) != bool(gpu):
         raise SystemExit(f"Kernel marker [q8b-gpu] does not match M5_GPU={gpu}, restage with {kernel_target}")
     adt = staged["kernel.macho.adt"]
+    if radio:
+        adt = radio_adt(adt, wlan=wlan, h4=bt == "h4", auto_usb=bt == "auto")
     seed = staged["scratch-data.img"]
     logical, regions = packed_ramdisk.regions(seed)
     identity = packed_ramdisk.seed_identity(logical, regions)
@@ -204,9 +290,11 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     staged_keys = {word.partition("=")[0] for word in staged_words}
     if "q8b-usb" in staged_keys:
         raise SystemExit("Restage M3b without a q8b-usb selector")
-    if staged_keys & {"q8b-gpu", "q8b-metal"}:
-        raise SystemExit("Restage M3b without q8b-gpu or q8b-metal selectors")
-    if staged_keys & SCANOUT_SELECTORS:
+    if staged_keys & RADIO_SELECTORS:
+        raise SystemExit("Restage M3b without wireless selectors")
+    if staged_keys & {"q8b-gpu", "q8b-metal", "q8v"}:
+        raise SystemExit("Restage M3b without q8b-gpu or q8b-metal selectors or q8v")
+    if staged_keys & SCANOUT_SELECTORS or (radio and "offline-legacy-validate" in staged_keys):
         raise SystemExit("Restage M3b without display selectors")
     if "q8b-login-trace" in staged_keys or service_traces["activation"] in staged_words:
         raise SystemExit("Restage M3b without login or activation trace arguments")
@@ -240,7 +328,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         shot_lead = 30 if kernel_trace == "login" else 18
         base += (" offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4"
                  " offline-legacy-gop=1 offline-legacy-cpu-present=1 offline-legacy-pm=1"
-                 f" offline-legacy-validate=1 {scanout_args(dpu)} fb-gpu=0 fb-half=2"
+                 f" offline-legacy-validate=1 {scanout_args(dpu, bluetooth=usb_bt)} fb-gpu=0 fb-half=2"
                  f" ethernet=1 log-display=1 q8b-shot={seconds - shot_lead}")
         base += " boot-ui-trace=1" if trace else " backlight-control=0"
     if uart and (not delta_base or b"[q8b-uart]" not in kernel):
@@ -271,6 +359,31 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         base += " q8b-usb=1"
     if gpu:
         base += f" q8b-gpu={gpu}"
+    if video:
+        validate_video_kernel(kernel)
+        base = base.replace(" offline-legacy-validate=1 ", " ")
+        base += " q8v=1"
+    if radio:
+        # NativeLegacyDisplay defaults to validation and retirement.
+        base = base.replace(" offline-legacy-validate=1 ", " ")
+        base = base.replace(" offline-legacy-cpu-present=1 ", " ")
+        base += " q8b-radio=1"
+        if lan:
+            base += " q8b-lan=1"
+        if usb_bt and bt != "auto":
+            base += f" bt-transport-override={int(bt == 'h4')}"
+        if wlan or bt in RADIO_PRELOAD or bt == "h4":
+            # NativeLegacyDisplay::startHardware defaults to GOP enabled.
+            base = base.replace(" offline-legacy-gop=1 ", " ")
+        if bt in RADIO_PRELOAD:
+            base += " q8b-wmt=1"
+        if bt == "h4":
+            base += " no-lc=1"
+        if wlan:
+            # airportd queries the system P2P monitor synchronously during
+            # discovery, including when only en0 is present. UniXNU's awdl
+            # switch lets launchd start the real service to answer that RPC.
+            base += " q8b-wlan=1 awdl=1"
     if snapshot:
         if (snapshot not in ("save", "restore") or session != "setup" or trace != "auth" or
                 first_install or meta.get("boot_mode") != "oneshot" or
@@ -285,6 +398,10 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
         keys = [word.partition(b"=")[0] for word in args.split()]
         if len(set(keys)) != len(keys):
             raise SystemExit("Duplicate M4 trial boot arguments")
+    if lan:
+        # UniXNU's macos-verbose-text-console.patch defaults vc_text to 0.
+        # Reclaim its ten bytes after checking for duplicate selectors.
+        args = args.replace(b" vc-text=0 ", b" ", 1)
     parts = (kernel, adt, seed, args)
     if len(args) > 990 or len(adt) > 16 * 1024**2 or any(not part for part in parts):
         raise SystemExit("Invalid M3b payload lengths")
@@ -306,7 +423,8 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             raise SystemExit("Invalid Q8B mount runtime")
         if signin or gpu in (3, 4):
             trial_flags["addon_files"] = validate_renderer(addon, trust, auth=True, trial_flags=trial_flags,
-                                                           gpu_mode=gpu, dpu_mode=dpu, motion=motion)
+                                                           gpu_mode=gpu, dpu_mode=dpu, motion=motion, radio=radio,
+                                                           usb_bt=usb_bt, bt=bt, lan=lan, video=video)
             if gpu:
                 validate_original_trust(trust, meta.get("original_trustcache"))
         else:
@@ -360,7 +478,27 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
             info["ram_io_report"] = True
     if signin:
         info["persistent_login"] = True
-    if session in ("setup", "signin") and uart and b" net=%u ntx=%u nrx=%u nerr=%u" in kernel:
+    if radio:
+        info["uart_ethernet"] = False
+        info["radio_stop_report"] = True
+        if lan:
+            info["radio_lan"] = True
+        if usb_bt:
+            info["radio_hardware"] = True
+            info["radio_bt_transport"] = RADIO_BT[bt]
+        if bt in RADIO_PRELOAD:
+            info["radio_wmt_only"] = True
+            info["radio_preload"] = True
+        if bt == "auto":
+            info["radio_bt_auto"] = True
+        if bt == "h4":
+            info["radio_h4_reopen"] = True
+            info["radio_h4_relay"] = True
+            info["radio_h4_userland"] = True
+        if wlan:
+            info["radio_wlan"] = True
+            info["radio_p2p"] = True
+    elif session in ("setup", "signin") and uart and b" net=%u ntx=%u nrx=%u nerr=%u" in kernel:
         info["uart_ethernet"] = True
     if trace == "activation":
         info["activation_reports"] = True
@@ -393,12 +531,16 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if snapshot:
         info["snapshot"] = snapshot
         snapshot_mode(info)
+    if radio:
+        radio_trial(info)
+    if video_trial(info) != video:
+        raise SystemExit("M7_VIDEO stage and packed runtime disagree")
     (work / "BOOT_XNU.FLAG").write_bytes(blob)
     (work / "trial.json").write_text(json.dumps(info, indent=2) + "\n")
     print(f"[m3b] {tag} {len(data)} -> {len(blob)} bytes, CRC32 {crc:08x}, Data {identity}")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path)
     parser.add_argument("--out", type=Path, default=TRIAL)
@@ -411,13 +553,22 @@ if __name__ == "__main__":
     parser.add_argument("--first-install", action="store_true", help="Expect an empty alternate Data image")
     parser.add_argument("--uart", action="store_true", help="Use the debug UART for live GOP previews and HID")
     parser.add_argument("--usb", action="store_true", help="Enable the native USB host for one-shot UART RAM graphics")
+    parser.add_argument("--bt", choices=tuple(RADIO_BT), default="probe",
+                        help="M6 BLE probe or USB HCI handoff to bluetoothd")
+    parser.add_argument("--wlan", action="store_true", help="Enable the M6 Q8BWifiInterface")
+    parser.add_argument("--lan", action="store_true", help="Enable TC9563 Ethernet in an M6 radio RAM trial")
     parser.add_argument("--gpu", choices=("0", "1", "2", "3", "4"), default="0",
                         help="Adreno trial: 0 off, 1 power/SMMU, 2 CP, 3 Turnip, 4 NativeMetal")
     parser.add_argument("--dpu", choices=("0", "1", "2", "3"), default="0",
                         help="MDSS0 display: 0 firmware GOP, 1 read-only survey, 2 direct scanout, 3 VBlank flips")
     parser.add_argument("--trace", nargs="?", const="ui", choices=("ui", "network", "activation", "login", "auth"),
                         help="Trace setup, registration, activation or first-user login with optional public logs")
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
     pack(options.stage, options.out, options.seconds, options.display, options.delta_base, options.session,
          options.uart, options.trace, options.ram_seed, first_install=options.first_install, snapshot=options.snapshot,
-         usb=options.usb, gpu=int(options.gpu), dpu=int(options.dpu))
+         usb=options.usb, gpu=int(options.gpu), dpu=int(options.dpu), bt=options.bt, wlan=options.wlan,
+         lan=options.lan)
+
+
+if __name__ == "__main__":
+    main()

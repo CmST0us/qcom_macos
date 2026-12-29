@@ -272,7 +272,7 @@ echo "[flash-fastboot] DONE"
 '''
 
 
-def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0):
+def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
     size = image.stat().st_size
     with image.open("rb") as stream:
         bpb = stream.read(512)
@@ -284,14 +284,14 @@ def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0):
     data = meta["m3b"]
     graphics = meta["m5"]
     actual = m5_metadata(staged, graphics["original_trustcache_sha256"], data["data_volume_uuid"],
-                         usb_host=usb_host, dpu_mode=dpu_mode)
+                         usb_host=usb_host, dpu_mode=dpu_mode, video=video)
     if (actual != graphics or any(type(graphics[k]) is not type(v) for k, v in actual.items())
             or data["data_sha256"] != hashlib.sha256(staged["scratch-data.img"]).hexdigest()
             or data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"]).hexdigest()):
         raise SystemExit("M5 ESP contents do not match the graphics or Data metadata")
 
 
-def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode):
+def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode, video=False):
     target = cfg["Q8B_TARGET_NAME"]
     if usb_host:
         target += "-host"
@@ -299,6 +299,8 @@ def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode):
         target += "-usb"
     if dpu_mode:
         target += f"-dpu{dpu_mode}"
+    if video:
+        target += "-vpu"
     return target
 
 
@@ -318,6 +320,8 @@ def main() -> int:
     profile = cfg["Q8B_BOOT_PROFILE"]
     resident = profile in m4_standalone.RESIDENT_PROFILES
     native = profile == "m5-init"
+    if args.video and not native:
+        raise SystemExit("--video requires m5-init")
     if layout != "standalone":
         raise SystemExit(f"edl-bundle requires Q8B_FLASH_LAYOUT=standalone (got {layout}); dualboot preserves Ubuntu on sda2")
 
@@ -366,7 +370,7 @@ def main() -> int:
                     or meta.get("fat_bps") != 512 or not meta.get("has_data_ramdisk")):
                 raise SystemExit("Resident graphics require a standalone 512-byte FAT ESP with Data")
             if native:
-                validate_m5_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu)
+                validate_m5_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
             else:
                 m4_standalone.validate_boot_args(meta["m4"]["boot_args"], usb_host=args.usb_host)
         data = meta.get("m3b", {})
@@ -425,7 +429,8 @@ def main() -> int:
     (args.out_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
     info = {
-        "target": release_target(cfg, usb_host=args.usb_host, usb_fastboot=args.usb_fastboot, dpu_mode=args.dpu),
+        "target": release_target(cfg, usb_host=args.usb_host, usb_fastboot=args.usb_fastboot,
+                                 dpu_mode=args.dpu, video=args.video),
         "usb_fastboot": args.usb_fastboot,
         "layout": layout,
         "boot_mode": cfg["Q8B_BOOT_MODE"],

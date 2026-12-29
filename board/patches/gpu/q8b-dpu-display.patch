@@ -135,24 +135,33 @@
          unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
          const uint64_t interval=(1ull<<32)/hz;
          uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
-@@ -2978,6 +3040,10 @@
+@@ -2978,6 +3040,15 @@
                  native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
              }
              if(snapshotPin.deferFallbackKickIfActive())return;
-+            if(q8b_dpu_present(nullptr,nullptr,0,0,0,false)<0) {
++            const int direct=q8b_dpu_present(nullptr,nullptr,0,0,0,false);
++            if(direct==kQ8BDpuQuiesced) {
++                q8b_display_shutdown_refused(false);
++                return;
++            }
++            if(direct<0) {
 +                native_legacy_transfer_observed(kIOReturnIOError,request,0);
 +                return;
 +            }
              if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              directToBoot();
              noteScanTaken(request,&scanBlank);
-@@ -3028,6 +3094,28 @@
+@@ -3028,6 +3099,32 @@
              if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
          }
          noteSurface(surface,memory);
 +        // Only the board driver can identify the physical Q8B output.
 +        const int direct=q8b_dpu_present(surface,memory,sourceStride,format,planes,
 +            nativeFull && surfW==1920 && surfH==1080 && width==1920 && height==1080);
++        if(direct==kQ8BDpuQuiesced) {
++            q8b_display_shutdown_refused(!gpuBypass);
++            return;
++        }
 +        if(direct<0) {
 +            native_legacy_transfer_observed(kIOReturnIOError,request,0);
 +            return;
@@ -175,7 +184,7 @@
          if(half) {
              // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
              // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
-@@ -3217,7 +3305,8 @@
+@@ -3217,7 +3314,8 @@
          PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
          return retire==1 || cpuPresent==1;
      }
@@ -185,7 +194,7 @@
          if(!retirementEnabled(force))return false;
          if(!activateOnlyPendingSwap(request))return false;
          scanReturnRetired(request);
-@@ -3232,7 +3321,10 @@
+@@ -3232,7 +3330,10 @@
          pendingSwapAbsTime=confirmedTime?confirmedTime:nowAbs;
          if(confirmedTime) {
              const uint64_t nowCont=mach_continuous_time();
@@ -197,7 +206,7 @@
          } else {
              pendingSwapTime=0;
          }
-@@ -3303,6 +3395,7 @@
+@@ -3303,6 +3404,7 @@
          return false;
      }
      void clear_up_swap_queue_gated() override {

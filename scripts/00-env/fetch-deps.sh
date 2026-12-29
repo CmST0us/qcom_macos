@@ -28,3 +28,6 @@ for repo in pins["repositories"]:
             raise SystemExit(f"[fetch] commit mismatch for {repo['name']}: got {head}, expected {want}")
         print(f"[fetch] OK {repo['name']} @ {head[:12]}")
 PY
+
+# The four Linux sources used by Iris have their own pinned digest list.
+python3 -B "$THIRD_PARTY_DIR/QcomIris/tools/fetch-sources.py"

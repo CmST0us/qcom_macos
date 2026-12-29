@@ -34,7 +34,22 @@ METAL_TEST_FILES = {
 MOTION_JOB = "org.unixnu.q8b.motion"
 MOTION_PROGRAM = "Library/PrivilegedHelperTools/q8b-motion"
 MOTION_FILES = {MOTION_PROGRAM.encode(), f"Library/LaunchAgents/{MOTION_JOB}.plist".encode()}
-DIAGNOSTIC_FILES = BOOTLOG_FILES | ACCOUNT_FILES | LOGINLOG_FILES | METAL_TEST_FILES | MOTION_FILES
+RADIO_JOB = "org.unixnu.q8b.radio"
+VIDEO_JOB = "org.unixnu.q8b.video"
+VIDEO_PROGRAM = "Library/PrivilegedHelperTools/q8b-video"
+VIDEO_FILES = {VIDEO_PROGRAM.encode(), f"Library/LaunchDaemons/{VIDEO_JOB}.plist".encode()}
+RADIO_PROGRAM = "Library/PrivilegedHelperTools/q8b-radio"
+RADIO_FILES = {RADIO_PROGRAM.encode(), f"Library/LaunchDaemons/{RADIO_JOB}.plist".encode()}
+RADIO_H4_TYPE0 = b"lib/QcaBTType0.dylib"
+RADIO_H4_BLUETOOL = b"sbin/BlueTool"
+RADIO_H4_DAEMON = b"sbin/bluetoothd"
+RADIO_H4_DYLIB = b"/usr/lib/QcaBTType0.dylib"
+RADIO_H4_FILES = {
+    RADIO_H4_TYPE0: 0o755,
+    RADIO_H4_BLUETOOL: 0o755,
+    RADIO_H4_DAEMON: 0o755,
+}
+DIAGNOSTIC_FILES = BOOTLOG_FILES | ACCOUNT_FILES | LOGINLOG_FILES | METAL_TEST_FILES | MOTION_FILES | RADIO_FILES | VIDEO_FILES
 
 MOUNT_PROGRAM = b"bootshim/apfs_boot_util"
 RENDER_JOB = "org.unixnu.q8b.renderd"
@@ -81,9 +96,13 @@ RESIDENT_PROFILES = {"m4-init": 0, "m5-init": 4}
 M5_MEMORY_MIB = 12256
 GRAPHICS_MEMORY_MAP = {"PackedRAMDisk", "TrustCache", "RootPolicies", "GpuAddon"}
 SCANOUT_SELECTORS = {"q8b-dpu", "vmm-hide", "vsync", "dpu-scanout", "gop-hw-vblank", "fb-gpu", "offline-legacy-transfer"}
+RADIO_SELECTORS = {"q8b-radio", "q8b-wlan", "q8b-lan", "bt-transport-override", "q8b-wmt", "awdl", "no-lc"}
+RADIO_BT = {"probe": None, "usb": "usb", "load": "usb", "auto": "usb", "h4": "h4"}
+RADIO_PRELOAD = ("load", "auto")
 
 
 def parse_standalone_args(parser):
+    parser.add_argument("--video", action="store_true", help="Include Iris on the resident M5 profile")
     parser.add_argument("--dpu", choices=("0", "2", "3"), action="append", help="M5 resident display mode")
     args = parser.parse_args()
     if args.dpu and len(args.dpu) != 1:
@@ -98,10 +117,21 @@ def validate_dpu_mode(dpu_mode, *, native, trial=False):
         raise SystemExit("M5_DPU requires native M5_GPU=4 and mode 1 is one-shot only")
 
 
-def scanout_args(dpu_mode):
-    # NativeLegacyDisplay defaults to transfer=1. Spend those bytes on the
-    # board selector and WindowServer's linear BGRA policy in both profiles.
-    transfer = f"q8b-dpu={dpu_mode} vmm-hide=WindowServer" if dpu_mode else "offline-legacy-transfer=1"
+def hardware_selectors(dpu_mode, bluetooth=False):
+    # The macOS VM profile skips controller initialization. Both consumers
+    # here run on physical hardware, including the USB HCI behind the hub.
+    clients = ["WindowServer"] if dpu_mode else []
+    if bluetooth:
+        clients.append("bluetoothd")
+    selectors = [f"q8b-dpu={dpu_mode}"] if dpu_mode else []
+    if clients:
+        selectors.append("vmm-hide=" + ",".join(clients))
+    return selectors
+
+
+def scanout_args(dpu_mode, *, bluetooth=False):
+    # NativeLegacyDisplay defaults to transfer=1.
+    transfer = " ".join(hardware_selectors(dpu_mode, bluetooth)) or "offline-legacy-transfer=1"
     return f"{transfer} vsync=60 dpu-scanout=0 gop-hw-vblank={int(dpu_mode == 3)}"
 
 
@@ -117,7 +147,7 @@ def graphics_args(gpu_mode, dpu_mode):
     )
 
 
-def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0):
+def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, video=False):
     # Q8BStart reads at most 990 ASCII bytes from BOOT_ARGS.TXT.
     if not args.isascii() or not args.isprintable() or len(args) > 990:
         raise SystemExit("Resident boot arguments would be truncated or changed by Q8BStart")
@@ -127,7 +157,7 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0):
         raise SystemExit("Unsupported resident graphics mode")
     graphics = graphics_args(gpu_mode, dpu_mode)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
-                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-login-trace", "lab"}
+                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-login-trace", "lab"} | RADIO_SELECTORS
     if dpu_mode:
         forbidden.add("offline-legacy-transfer")
     else:
@@ -141,6 +171,9 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0):
         forbidden.add("q8b-gpu")
     if len(keys) != len(words) or keys & forbidden:
         raise SystemExit("Duplicate, trial or unsafe resident boot arguments")
+    if (type(video) is not bool or (video and gpu_mode != 4)
+            or [w for w in words if w.partition("=")[0] == "q8v"] != (["q8v=1"] if video else [])):
+        raise SystemExit("Resident VPU selector requires a matching M7_VIDEO profile")
     if "q8b-usb" in keys and "q8b-usb=1" not in words:
         raise SystemExit("Invalid resident USB host selector")
     if usb_host is not None and ("q8b-usb=1" in words) != usb_host:
@@ -166,8 +199,14 @@ def validate_dpu_kernel(kernel: bytes, dpu_mode):
             raise SystemExit(f"Missing M5_DPU={dpu_mode} kernel marker {marker.decode()}")
 
 
-def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0):
+def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0, video=False):
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
+    if video:
+        if gpu_mode != 4:
+            raise SystemExit("Resident VPU requires the native Metal profile")
+        validate_video_kernel(kernel)
+        if b"q8v\0" not in kernel or b"[q8b-vpu] resident" not in kernel:
+            raise SystemExit("Rebuild m7-kernel for resident VPU startup")
     if (type(gpu_mode) is not int or gpu_mode not in RESIDENT_PROFILES.values()
             or (b"[q8b-gpu]" in kernel) != (gpu_mode == 4)):
         raise SystemExit("Resident profile and Adreno kernel marker [q8b-gpu] do not match")
@@ -200,9 +239,115 @@ def validate_auth_kernel(kernel: bytes):
         raise SystemExit("Rebuild m3b-kernel with loginlog diagnostics")
 
 
-def validate_gpu_addon(files, gpu, *, resident=False, motion=False):
+def validate_radio_kernel(kernel: bytes, *, wlan=False, h4=False, lan=False):
+    required = (b"[q8b-radio] stage=", b"[q8b-mtmcu]", b"MT7925-PCIe", b"q8b_radio_note", b"q8b_bt_handoff",
+                b"WIFI_MT7925_PATCH_MCU_1_1_hdr.bin", b"WIFI_RAM_CODE_MT7925_1_1.bin")
+    if any(marker not in kernel for marker in required):
+        raise SystemExit("Rebuild m6-kernel with [q8b-radio] support, PCIe, WFDMA and both firmware images")
+    if wlan and b"Q8BWifiInterface" not in kernel:
+        raise SystemExit("M6_WLAN=1 requires an m6-kernel with Q8BWifiInterface")
+    if lan and b"[q8b-lan] bridge=" not in kernel:
+        raise SystemExit("M6_LAN=1 requires an m6-kernel with [q8b-lan] bridge= support")
+    if h4 and any(marker not in kernel for marker in (b"cu.BLTH\0", b"q8b-bth4\0", b"[q8b-blth] register=", b"q8b_bt_h4_ready", b"no-lc\0")):
+        raise SystemExit("M6_BT=h4 requires an m6-kernel with the cu.BLTH transport, H4 readiness sysctl and no-lc")
+
+
+def radio_trial(trial):
+    """Bind the radio selector and the owner of Q8BEthernet before launch or replay."""
+    words = trial["boot_args"].split()
+    keys = {word.partition("=")[0] for word in words}
+    enabled = trial.get("radio_test", False)
+    stop_report = trial.get("radio_stop_report", False)
+    if "radio_stop_report" in trial and (stop_report is not True or enabled is not True):
+        raise ValueError("无线停机回执标记与 M6_RADIO 选择不一致")
+    if "q8b-lan" in keys or "radio_lan" in trial:
+        if not stop_report or trial.get("radio_lan") is not True or "q8b-lan=1" not in words:
+            raise ValueError("有线试验与 M6_LAN 选择不一致")
+    if "q8b-wlan" in keys or "radio_wlan" in trial:
+        if not stop_report or trial.get("radio_wlan") is not True or "q8b-wlan=1" not in words:
+            raise ValueError("无线试验与 M6_WLAN 选择不一致")
+    if "awdl" in keys or "radio_p2p" in trial:
+        if trial.get("radio_p2p") is not True or trial.get("radio_wlan") is not True or "awdl=1" not in words:
+            raise ValueError("系统 Wi-Fi 状态服务与无线启动参数不一致")
+    physical = trial.get("radio_hardware", False)
+    if type(physical) is not bool or (physical and enabled is not True):
+        raise ValueError("硬件蓝牙选择需要无线试验")
+    # An automatic launch still has to prove that the physical USB card
+    # was chosen. The on-board H4 endpoint is absent in this mode.
+    if "radio_bt_auto" in trial:
+        if (trial["radio_bt_auto"] is not True or not physical or "bt-transport-override" in keys
+                or trial.get("radio_bt_transport") != "usb" or trial.get("radio_preload") is not True):
+            raise ValueError("自动选择蓝牙传输需要预载 USB 固件并由系统自主枚举")
+    # Early hardware trials predate the explicit transport and stop-report fields.
+    elif ("bt-transport-override" in keys or "radio_bt_transport" in trial
+            or (stop_report and "radio_hardware" in trial)):
+        transport = trial.get("radio_bt_transport")
+        if (not physical or transport not in ("usb", "h4") or
+                f"bt-transport-override={int(transport == 'h4')}" not in words or
+                (transport == "h4" and not stop_report)):
+            raise ValueError("无线试验与蓝牙 HCI 传输选择不一致")
+    if "q8b-wmt" in keys or "radio_wmt_only" in trial:
+        if (not stop_report or trial.get("radio_bt_transport") != "usb" or
+                trial.get("radio_wmt_only") is not True or "q8b-wmt=1" not in words):
+            raise ValueError("WMT 交接标志与 USB 蓝牙选择不一致")
+    if "radio_preload" in trial and (trial["radio_preload"] is not True or trial.get("radio_wmt_only") is not True):
+        raise ValueError("提前装载蓝牙固件需要 WMT 专用启动")
+    if "radio_h4_reopen" in trial and (trial["radio_h4_reopen"] is not True or trial.get("radio_bt_transport") != "h4"):
+        raise ValueError("重新打开蓝牙接口需要 H4 传输")
+    if "radio_h4_relay" in trial and (trial["radio_h4_relay"] is not True or trial.get("radio_h4_reopen") is not True):
+        raise ValueError("提前启动 H4 转发需要同接口重开")
+    if "no-lc" in keys or "radio_h4_userland" in trial:
+        if (trial.get("radio_h4_userland") is not True or trial.get("radio_h4_relay") is not True
+                or "no-lc=1" not in words):
+            raise ValueError("H4 系统蓝牙运行组件需要提前启动 H4 转发和 no-lc=1")
+    if enabled is False and "q8b-radio" not in keys:
+        if any("bluetoothd" in w.partition("=")[2].split(",") for w in words if w.startswith("vmm-hide=")):
+            raise ValueError("bluetoothd 硬件选择需要无线试验")
+        return False
+    required = {"q8b-radio=1", "ethernet=1", "q8b-uart=1", "q8b-hid=1", "q8b-usb=1", "q8b-gpu=4",
+                "q8b-metal=2", "q8b-ram=1", "data-persist=0", "q8b-login-trace=1"}
+    dpu = trial.get("dpu_mode", 0)
+    selected = [w for w in words if w.partition("=")[0] in ("q8b-dpu", "vmm-hide")]
+    if type(dpu) is not int or dpu not in range(4) or selected != hardware_selectors(dpu, physical):
+        raise ValueError("无线试验与显示、蓝牙硬件参数不一致")
+    if (enabled is not True or trial.get("uart_ethernet") is not False or trial.get("gpu_mode") != 4
+            or trial.get("ram_trial") != "setup" or "snapshot" in trial or "persistent_login" in trial
+            or trial.get("motion_test", False) is not False or len(keys) != len(words)
+            or not required.issubset(words) or keys & {"q8s", "data-reset", "data-init-empty", "data-fua"}):
+        raise ValueError("M6_RADIO 需要独立 RAM、原生 Metal、USB 和仅供诊断的串口")
+    return True
+
+
+def validate_video_kernel(kernel):
+    markers = (b"[q8b-vpu] stage=", b"AppleVideoToolboxParavirtualizationDriver", b"q8b_video_note",
+               b"com.unixnu.videodecoder.iris.avc", b"com.unixnu.videodecoder.iris.hevc",
+               b"com.unixnu.videoencoder.iris.avc", b"com.unixnu.videoencoder.iris.hevc")
+    if any(marker not in kernel for marker in markers):
+        raise SystemExit("Rebuild m7-kernel with Q8B Iris and VideoToolbox support")
+
+
+def video_trial(trial):
+    words = trial["boot_args"].split()
+    enabled = trial.get("video_test", False)
+    selectors = [word for word in words if word.partition("=")[0] == "q8v"]
+    if type(enabled) is not bool or selectors != (["q8v=1"] if enabled else []):
+        raise ValueError("VPU 启动参数与试验清单不一致")
+    if enabled and (trial.get("gpu_mode") != 4 or trial.get("ram_trial") != "setup"
+                    or trial.get("motion_test") or "snapshot" in trial or "persistent_login" in trial
+                    or not {"q8b-ram=1", "data-persist=0", "q8b-gpu=4", "q8b-uart=1"}.issubset(words)):
+        raise ValueError("VPU 硬件自测需要原生 Metal 和独立 RAM 启动")
+    return enabled
+
+
+def validate_gpu_addon(files, gpu, *, resident=False, motion=False, radio=False, h4=False, video=False):
+    if type(video) is not bool or (video and (gpu != 4 or resident or motion)):
+        raise SystemExit("M7_VIDEO requires a native Metal RAM trial without motion")
     if motion and (gpu != 4 or resident):
         raise SystemExit("Motion requires a native Metal RAM trial")
+    if type(radio) is not bool or (radio and (gpu != 4 or resident or motion)):
+        raise SystemExit("M6_RADIO requires a native Metal RAM trial without motion")
+    if type(h4) is not bool or (h4 and not radio):
+        raise SystemExit("M6_BT=h4 userland addon requires M6_RADIO")
     if gpu not in M5_FILES:
         if (files & METAL_TEST_FILES or TURNIP_DRIVER in files or NATIVE_PUBLISH in files
                 or any(path.startswith(b"GPUBundles/NativeAdrenoMetal.bundle/") for path in files)):
@@ -211,6 +356,12 @@ def validate_gpu_addon(files, gpu, *, resident=False, motion=False):
     expected = NATIVE_FILES.keys() if resident else M5_AUTH_FILES[gpu]
     if motion:
         expected = expected | MOTION_FILES
+    if video:
+        expected = expected | VIDEO_FILES
+    if radio:
+        expected = expected | RADIO_FILES
+    if h4:
+        expected = expected | RADIO_H4_FILES.keys()
     if files != expected:
         raise SystemExit(f"M5_GPU={gpu} addon entries mismatch: {sorted(files ^ expected)}")
 
@@ -223,7 +374,7 @@ def addon_files(addon, *, diagnostics=None, renderer=False, gpu_mode=0) -> set[b
         raise SystemExit("M4 addon exceeds DarwinBoot bounds or lacks its header")
     names = set()
     components = M5_FILES.get(gpu_mode, RENDER_FILES if renderer else {})
-    selected = DIAGNOSTIC_FILES.copy()
+    selected = DIAGNOSTIC_FILES | RADIO_H4_FILES.keys()
     if gpu_mode in M5_FILES:
         selected.update(components)
     elif renderer:
@@ -246,6 +397,8 @@ def addon_files(addon, *, diagnostics=None, renderer=False, gpu_mode=0) -> set[b
             names.add(path)
             stream.seek(-length % 8, 1)
             expected_mode = components.get(path)
+            if expected_mode is None and path in RADIO_H4_FILES:
+                expected_mode = RADIO_H4_FILES[path]
             if expected_mode is not None and mode != expected_mode:
                 raise SystemExit(f"Invalid M4 file permissions: {path.decode()}")
             if (expected_mode is not None or path in DIAGNOSTIC_FILES) and not 0 < length_raw <= 64 * 1024**2:
@@ -267,7 +420,7 @@ def addon_files(addon, *, diagnostics=None, renderer=False, gpu_mode=0) -> set[b
     return names
 
 
-def _probe_commands(binary, *, renderer=False, filetype=2):
+def _probe_commands(binary, *, renderer=False, filetype=2, required_dylib=None):
     if len(binary) < 32 or struct.unpack_from("<II", binary) != (0xFEEDFACF, 0x100000C):
         raise SystemExit("Expected a thin arm64 helper")
     subtype, actual_type = struct.unpack_from("<II", binary, 8)
@@ -278,21 +431,24 @@ def _probe_commands(binary, *, renderer=False, filetype=2):
     signature = None
     symtab = None
     backend = False
+    found_dylib = False
     for _ in range(count):
         if end > len(binary) or cursor + 8 > end:
             raise SystemExit("Truncated helper load commands")
         command, length = struct.unpack_from("<II", binary, cursor)
         if length < 8 or cursor + length > end:
             raise SystemExit("Invalid helper load command")
-        if renderer and command == 0xC:  # LC_LOAD_DYLIB
+        if (renderer or required_dylib) and command == 0xC:  # LC_LOAD_DYLIB
             if length < 24:
-                raise SystemExit("Truncated renderd library command")
+                raise SystemExit("Truncated library load command")
             name = struct.unpack_from("<I", binary, cursor + 8)[0]
             path, terminator, _ = binary[cursor + name:cursor + length].partition(b"\0")
-            if name < 24 or not terminator or not path.startswith(b"/"):
+            if renderer and (name < 24 or not terminator or not path.startswith(b"/")):
                 raise SystemExit("Expected fixed renderd library paths")
-            if path == b"/Library/" + RENDER_BACKEND:
+            if renderer and path == b"/Library/" + RENDER_BACKEND:
                 backend = True
+            if required_dylib and name >= 24 and terminator and path == required_dylib:
+                found_dylib = True
         if command == 0x2:  # LC_SYMTAB
             if length != 24 or symtab is not None:
                 raise SystemExit("Ambiguous helper symbol table")
@@ -309,6 +465,8 @@ def _probe_commands(binary, *, renderer=False, filetype=2):
         raise SystemExit("Missing helper signature")
     if renderer and not backend:
         raise SystemExit("Missing renderd backend dependency")
+    if required_dylib and not found_dylib:
+        raise SystemExit(f"Missing required library dependency: {required_dylib.decode()}")
     return end, offset, signature, symtab
 
 
@@ -336,33 +494,37 @@ def _load_plist(data, label):
         raise SystemExit(f"Invalid {label} plist") from exc
 
 
-def _check_renderer_entitlements(signature, index, directory, hashes, special):
+def _check_entitlements(signature, index, directory, hashes, special, expected, name):
     # codesign embeds XML and DER blobs. Both must match the signed special slots.
     for slot, magic in ((5, 0xFADE7171), (7, 0xFADE7172)):
         positions = [start for kind, start in index if kind == slot]
         if special < slot or len(positions) != 1 or positions[0] + 8 > len(signature):
-            raise SystemExit("Missing or ambiguous renderd entitlements")
+            raise SystemExit(f"Missing or ambiguous {name} entitlements")
         start = positions[0]
         tag, size = struct.unpack_from(">II", signature, start)
         if tag != magic or size <= 8 or start + size > len(signature):
-            raise SystemExit("Invalid renderd entitlements")
+            raise SystemExit(f"Invalid {name} entitlements")
         blob = signature[start:start + size]
         if not directory.startswith(hashlib.sha256(blob).digest(), hashes - 32 * slot):
-            raise SystemExit("Unsigned or damaged renderd entitlements")
+            raise SystemExit(f"Unsigned or damaged {name} entitlements")
         if slot == 5:
-            policy = _load_plist(blob[8:], "renderd entitlements")
-            jit = "com.apple.security.cs.allow-jit"
-            if policy != {jit: True} or policy[jit] is not True:
-                raise SystemExit("Unexpected renderd entitlements")
+            policy = _load_plist(blob[8:], f"{name} entitlements")
+            if expected == "preserve":
+                if not isinstance(policy, dict) or not policy:
+                    raise SystemExit(f"Unexpected {name} entitlements")
+            elif policy != expected or any(policy.get(k) is not v for k, v in expected.items()):
+                raise SystemExit(f"Unexpected {name} entitlements")
 
 
-def _probe_cdhash(binary, label, signature, offset, *, bundle=None, library=False):
+def _probe_cdhash(binary, label, signature, offset, *, bundle=None, library=False, entitlements=None):
     """Bind the signed arm64e executable and its launchd identity to the same CDHash."""
+    if entitlements is None and label == RENDER_JOB:
+        entitlements = {"com.apple.security.cs.allow-jit": True}
     magic, length, slots = struct.unpack_from(">III", signature)
     if magic != 0xFADE0CC0 or not 12 + 8 * slots <= length <= len(signature):
         raise SystemExit("Invalid helper signature container")
     index = list(struct.iter_unpack(">II", signature[12:12 + 8 * slots]))
-    if label != RENDER_JOB and any(kind in (5, 7) for kind, _ in index):
+    if entitlements is None and any(kind in (5, 7) for kind, _ in index):
         raise SystemExit("Unexpected diagnostic helper entitlements")
     primary = [start for kind, start in index if kind == 0]
     if len(primary) != 1 or not 12 + 8 * slots <= primary[0] <= length - 44:
@@ -386,8 +548,9 @@ def _probe_cdhash(binary, label, signature, offset, *, bundle=None, library=Fals
         for slot, data in ((1, bundle[0]), (3, bundle[1])):
             if special < slot or not directory.startswith(hashlib.sha256(data).digest(), hashes - 32 * slot):
                 raise SystemExit("Metal bundle metadata does not match its CodeDirectory")
-    if label == RENDER_JOB:
-        _check_renderer_entitlements(signature[:length], index, directory, hashes, special)
+    if entitlements is not None:
+        _check_entitlements(signature[:length], index, directory, hashes, special, entitlements,
+                            "renderd" if label == RENDER_JOB else label)
     # Q8B signs 16 KiB pages up to the embedded signature blob.
     page_size = 16384
     if (directory[39] != 14 or limit != offset or pages != (limit + page_size - 1) // page_size
@@ -399,6 +562,27 @@ def _probe_cdhash(binary, label, signature, offset, *, bundle=None, library=Fals
         if not directory.startswith(digest, hashes + page * 32):
             raise SystemExit("Helper executable page hash mismatch")
     return hashlib.sha256(directory).digest()[:20]
+
+
+def _check_radio_h4(entries):
+    try:
+        type0_mode, type0 = entries.pop(RADIO_H4_TYPE0)
+        tool_mode, bluetool = entries.pop(RADIO_H4_BLUETOOL)
+        daemon_mode, daemon = entries.pop(RADIO_H4_DAEMON)
+    except KeyError as exc:
+        raise SystemExit("Missing M6_BT=h4 Bluetooth userland runtime files") from exc
+    if (type0_mode, tool_mode, daemon_mode) != (0o755, 0o755, 0o755):
+        raise SystemExit("Unexpected M6_BT=h4 userland file permissions")
+    _, limit, signature, _ = _probe_commands(type0, filetype=6)
+    type0_hash = _probe_cdhash(type0, "org.unixnu.bluetooth.Type0", signature, limit)
+    start, limit, signature, _ = _probe_commands(bluetool, filetype=2)
+    if b"kern.q8b_bt_h4_ready\0" not in bluetool[start:limit]:
+        raise SystemExit("Rebuild m6-runtime: BlueTool is missing kern.q8b_bt_h4_ready")
+    tool_hash = _probe_cdhash(bluetool, "org.unixnu.q8b.BlueTool", signature, limit,
+                              entitlements={"com.apple.private.security.no-container": True})
+    _, limit, signature, _ = _probe_commands(daemon, filetype=2, required_dylib=RADIO_H4_DYLIB)
+    daemon_hash = _probe_cdhash(daemon, "com.apple.bluetoothd", signature, limit, entitlements="preserve")
+    return [type0_hash, tool_hash, daemon_hash]
 
 
 def _check_diagnostic(entries, label, program, *, user=None):
@@ -418,10 +602,18 @@ def _check_diagnostic(entries, label, program, *, user=None):
     if agent:
         expected["ProgramArguments"].append("--ram-motion")
         expected.update(ProcessType="Interactive", LimitLoadToSessionType="Aqua")
+    if label == VIDEO_JOB:
+        expected["ProgramArguments"].extend(("--1080p", "--resume"))
     job = _load_plist(plist, "diagnostic launchd")
+    if label == RADIO_JOB and job.get("ProcessType") == "Interactive":
+        expected["ProcessType"] = "Interactive"
     if job != expected or job["RunAtLoad"] is not True or job["LaunchOnlyOnce"] is not True:
         raise SystemExit("Unexpected diagnostic launchd job")
     end, limit, signature, symtab = _probe_commands(binary)
+    if label == VIDEO_JOB and any(key not in binary[:limit] for key in (
+            b"kern.q8b_video_note\0", b"--resume\0", b"_VTCompressionSessionCreate", b"_VTDecompressionSessionCreate",
+            b"RequireHardwareAcceleratedVideoEncoder", b"RequireHardwareAcceleratedVideoDecoder")):
+        raise SystemExit("Missing hardware VideoToolbox probe in the signed helper")
     if agent and any(key not in binary[:limit] for key in
                      (b"--ram-motion", b"q8b-ram", b"lab", b"q8s", b"/private/tmp/q8b-motion-v2\0")):
         raise SystemExit("Invalid diagnostic motion program")
@@ -455,7 +647,7 @@ def _check_renderer(files, entries, *, activation, turnip=False):
     return _probe_cdhash(binary, RENDER_JOB, signature, limit)
 
 
-def _check_mount_helper(entries, trust, *, dpu_mode):
+def _check_mount_helper(entries, trust, *, dpu_mode, usb_bt=False, preload=False, relay=False):
     # The mount helper belongs exclusively to module four, before the Metal module.
     _, mount = entries.pop(MOUNT_PROGRAM)
     body_start, limit, signature, _ = _probe_commands(mount)
@@ -473,6 +665,12 @@ def _check_mount_helper(entries, trust, *, dpu_mode):
     # Earlier helpers also set the compression preference, but only for modes 1 and 2.
     if dpu_mode == 3 and b"\0gop-hw-vblank\0" not in body:
         raise SystemExit("Rebuild m5-runtime for M5_DPU=3 (missing gop-hw-vblank in the signed APFS mount helper)")
+    if usb_bt and dpu_mode and b"WindowServer,bluetoothd\0" not in body:
+        raise SystemExit("Rebuild m6-runtime for wireless scanout (missing WindowServer,bluetoothd)")
+    if preload and b"--preload\0" not in body:
+        raise SystemExit("Rebuild m6-runtime for WMT preload in the signed APFS mount helper")
+    if relay and b"--relay\0" not in body:
+        raise SystemExit("Rebuild m6-runtime for early H4 relay in the signed APFS mount helper")
 
 
 def _check_m5_binaries(files, entries, gpu_mode):
@@ -524,9 +722,14 @@ def _check_m5_binaries(files, entries, gpu_mode):
 
 
 def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False, motion=False,
-                      trial_flags=None, require_renderer=False, gpu_mode=0, resident=False, dpu_mode=0) -> set[bytes]:
+                      radio=False, usb_bt=False, trial_flags=None, require_renderer=False, gpu_mode=0, resident=False,
+                      dpu_mode=0, bt="probe", lan=False, video=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
+    if type(usb_bt) is not bool or (usb_bt and not radio):
+        raise SystemExit("M6_BT=usb requires an M6_RADIO trial")
+    if type(lan) is not bool or (lan and not radio):
+        raise SystemExit("M6_LAN=1 requires an M6_RADIO trial")
     if sum((activation, login, auth)) > 1:
         raise SystemExit("Choose one RAM diagnostic mode")
     if resident and (gpu_mode not in RESIDENT_PROFILES.values() or activation or login or auth):
@@ -534,12 +737,14 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if type(gpu_mode) is not int or gpu_mode not in range(5) or (gpu_mode and not (auth or resident)):
         raise SystemExit("M5_GPU requires a valid mode and the auth diagnostic runtime")
     require_renderer = require_renderer or resident
+    h4_userland = radio and bt == "h4"
     entries = {}
     files = addon_files(addon, diagnostics=entries, renderer=require_renderer, gpu_mode=gpu_mode)
-    validate_gpu_addon(files, gpu_mode, resident=resident, motion=motion)
+    validate_gpu_addon(files, gpu_mode, resident=resident, motion=motion, radio=radio, h4=h4_userland, video=video)
     probes = []
     if gpu_mode in M5_FILES:
-        _check_mount_helper(entries, trust, dpu_mode=dpu_mode)
+        _check_mount_helper(entries, trust, dpu_mode=dpu_mode, usb_bt=usb_bt,
+                            preload=bt in RADIO_PRELOAD, relay=bt == "h4")
         probes.extend(_check_m5_binaries(files, entries, gpu_mode))
     elif require_renderer:
         probes.append(_check_renderer(files, entries, activation=activation))
@@ -561,6 +766,21 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         helpers.append(_check_diagnostic(entries, METAL_TEST_JOB, METAL_TEST_PROGRAM))
     if motion:
         helpers.append(_check_diagnostic(entries, MOTION_JOB, MOTION_PROGRAM))
+    if video:
+        helpers.append(_check_diagnostic(entries, VIDEO_JOB, VIDEO_PROGRAM))
+    if radio:
+        marker = {"load": b"--preload\0", "auto": b"system=auto", "h4": b"--relay\0"}.get(bt)
+        if marker or lan:
+            _, binary = entries[RADIO_PROGRAM.encode()]
+            start, limit, _, _ = _probe_commands(binary)
+            signed = binary[start:limit]
+            if marker and marker not in signed:
+                raise SystemExit(f"Rebuild m6-runtime for M6_BT={bt} in the signed radio helper")
+            if lan and b"[q8b-lan] port=" not in signed:
+                raise SystemExit("M6_LAN=1 requires [q8b-lan] port= in the signed m6-runtime radio helper")
+        helpers.append(_check_diagnostic(entries, RADIO_JOB, RADIO_PROGRAM))
+    if h4_userland:
+        probes.extend(_check_radio_h4(entries))
     if entries:
         raise SystemExit("RAM diagnostic helper and job do not match the selected trial")
     probes.extend(digest for digest, _ in helpers)
@@ -571,7 +791,8 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if probes and not metal:
         raise SystemExit("RAM diagnostics require the Metal runtime")
     graphics_hashes = 1 if gpu_mode == 4 else 6
-    modules, expected = (5, graphics_hashes + len(helpers)) if metal else (4, 1)
+    extra_hashes = len(RADIO_H4_FILES) if h4_userland else 0
+    modules, expected = (5, graphics_hashes + len(helpers) + extra_hashes) if metal else (4, 1)
     if len(set(probes)) != len(probes):
         raise SystemExit("M4 helpers must have distinct CDHashes")
     directory_size = 4 * (1 + modules)
@@ -597,15 +818,21 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         trial_flags["metal_device_check"] = True
         if motion:
             trial_flags["motion_test"] = True
+        if video:
+            trial_flags["video_test"] = True
+            trial_flags["video_height"] = 1080
+            trial_flags["video_resume"] = True
+        if radio:
+            trial_flags["radio_test"] = True
     return files
 
 
 def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None, gpu_mode=0, resident=False,
-                      dpu_mode=0, motion=False) -> int:
+                      dpu_mode=0, motion=False, radio=False, usb_bt=False, bt="probe", lan=False, video=False) -> int:
     """Check the selected graphics runtime and return the expected BootLog A files count."""
     files = validate_sidecars(addon, trust, auth=auth, trial_flags=trial_flags,
                               require_renderer=True, gpu_mode=gpu_mode, resident=resident, dpu_mode=dpu_mode,
-                              motion=motion)
+                              motion=motion, radio=radio, usb_bt=usb_bt, bt=bt, lan=lan, video=video)
     return len(files)
 
 

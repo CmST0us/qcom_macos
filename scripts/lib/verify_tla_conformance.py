@@ -2,6 +2,7 @@
 """Run TLC exhaustive checks on specs/tla/*.tla and verify static conformance with code/scripts/configs."""
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shutil
@@ -28,6 +29,9 @@ SPECS = (
     "M5Adreno",
     "M5Dpu",
     "M5VBlank",
+    "M6Radio",
+    "M6Lan",
+    "M7Video",
 )
 
 
@@ -45,8 +49,10 @@ def find_tla2tools() -> Path | None:
     return None
 
 
-def run_tlc_specs() -> list[str]:
+def run_tlc_specs(specs: tuple[str, ...] | None = None) -> list[str]:
     errors = []
+    if specs is None:
+        specs = SPECS
     jar = find_tla2tools()
     if jar:
         tlc = ["java", "-XX:+UseParallelGC", "-cp", str(jar.resolve()), "tlc2.TLC"]
@@ -55,7 +61,7 @@ def run_tlc_specs() -> list[str]:
     else:
         return ["未找到 tla2tools.jar 或 tlc；可设置 TLA2TOOLS_JAR 或放到 ~/.local/share/tla/tla2tools.jar"]
 
-    for spec in SPECS:
+    for spec in specs:
         tla = SPECS_DIR / f"{spec}.tla"
         cfg = SPECS_DIR / f"{spec}.cfg"
         if not tla.is_file() or not cfg.is_file():
@@ -76,6 +82,133 @@ def run_tlc_specs() -> list[str]:
             m = re.search(r"(\d+ states generated, \d+ distinct states found.*)", out)
             summary = m.group(1) if m else "PASS"
             print(f"[tla] PASS {spec}: {summary}")
+    return errors
+
+
+def source_order_checker(model: str, root: Path, errors: list[str]):
+    """Check source order only. Device responses and successful shutdown need trial evidence."""
+    def ordered(path: str, *markers: str):
+        try:
+            source = (root / path).read_text(encoding="utf-8")
+        except OSError as error:
+            errors.append(f"CONFORMANCE FAIL: {model} {path}: {error.strerror}")
+            return
+        if path.endswith(".patch"):
+            # Removed lines cannot witness a check in the patched driver.
+            source = "\n".join(line[1:] for line in source.splitlines() if line.startswith(("+", " ")))
+        for marker in markers:
+            _, found, source = source.partition(marker)
+            if not found:
+                errors.append(f"CONFORMANCE FAIL: {model} {path} missing or out of order: {marker}")
+                return
+
+    return ordered
+
+
+def check_radio_conformance() -> list[str]:
+    errors = []
+    ordered = source_order_checker("M6Radio", REPO_ROOT / "board", errors)
+    ordered("patches/xnu-12377/q8b-radio-dma.patch", "base <= (1ULL << 32) - Q8B_RADIO_POOL_SIZE",
+            "held == Q8B_RADIO_POOL_SIZE / PAGE_SIZE", "q8b_radio_pool_va = phystokv(base)")
+    ordered("package/Q8BMtDma.cpp", "pa < 0x80000000u", "uint64_t(pa) + bytes > (1ULL << 32)",
+            "ml_vtophys(va + off) != pa + off", "__atomic_store_n(&state, Ready")
+    ordered("package/Q8BRadio.cpp", "if (!q8b_mt_dma_pool_init(", "return false;", "q8b_pcie_wifi_start()")
+    ordered("patches/radio/q8b-firmware.patch", "ringReset(rxData)", "if (!q8b_pcie_wifi_master(true))",
+            "GLO_TX_DMA_EN | GLO_RX_DMA_EN);")
+    ordered("patches/radio/q8b-firmware.patch", "q8b_pcie_wifi_master(false)", "if (!idle || !masterOff) return;",
+            "ringFree(txData)", "quiesced = true")
+    ordered("package/Q8BConsole.cpp", 'PE_parse_boot_argn("q8b-radio"', "&& radio) networkAllowed = false")
+    ordered("package/Q8BEthernet.cpp", "q8b_wireless_port()", "if (!wireless ||", '"Q8BTransport", "MT7925-PCIe"')
+    ordered("runtime/q8b_btusb_host.m", "[reader stop]", "[interface destroy]")
+    ordered("runtime/q8b_btusb_host.m", "bt->open_cleanup_error = [host close]",
+            "int q8b_btusb_close(", "return [host close]")
+    ordered("runtime/q8b_btusb_host.m", "rc = q8b_btusb_load_wmt(", "rc = q8b_btusb_probe(",
+            "@finally", "closed = q8b_btusb_close(&bt)", "if (closed ||", "result->interface_id = interface_id")
+    ordered("runtime/q8b_radio.m", "static int h4_bluetooth(", "rc = q8b_btusb_open(", "bt.open_cleanup_error",
+            "rc = q8b_btusb_load_wmt(", "rc = q8b_btusb_reopen(", "rc = q8b_btusb_resume_hci(",
+            'open("/dev/q8b-bth4"', "q8b_btusb_complete(&bt, 0x1009", "ioctl(port, Q8B_BT_H4_READY",
+            'write(STDOUT_FILENO, "R", 1)', "q8b_bt_h4_run(&bt, port,", "close(port)",
+            "closed = q8b_btusb_close(&bt)", "if (!rc) rc = closed")
+    ordered("runtime/q8b_btusb_host.m", "int q8b_btusb_reopen(", "rc = q8b_btusb_close(bt)",
+            "if (rc)", "open_session(bt, true, interface_id)")
+    ordered("runtime/q8b_btusb_host.m", "IORegistryEntryGetRegistryEntryID(service, &interfaceID)",
+            "expectedID && interfaceID != expectedID", "initWithIOService:service",
+            "openedID != expectedID", "desc->bInterfaceNumber != 0")
+    ordered("runtime/q8b_btusb_hci.c", "int q8b_btusb_resume_hci(", "int rc = identify(bt)",
+            "if (rc) return rc", "return reset_and_identify(")
+    ordered("runtime/q8b_bt_h4.c", "q8b_btusb_send(", "++h->commands", "q8b_btusb_event(", "++h->events")
+    ordered("runtime/apfs_boot_util.c", "static void load_radio_firmware(", '"--preload"', "posix_spawn(",
+            "waitpid(", "if (options.wmt_only || options.h4) load_radio_firmware(")
+    ordered("runtime/q8b_radio.m", "static int preload(", "rc = q8b_btusb_load(", "auto_usb && !result.bluetooth_only",
+            "q8b_bt_compat(result.interface_id", "if (probe.cleanup_rc || stop_requested) return 3",
+            "if (!rc && result.interface_id && !stop_requested)", "rc = q8b_bt_publish(")
+    ordered("runtime/q8b_radio.m", "if (options.wmt_only || options.h4) {", 'sysctlbyname("kern.q8b_bt_handoff"',
+            "if (!rc) q8b_bt_observe(seconds, &stop_requested, ready_ms)", "return rc;")
+    ordered("runtime/q8b_radio.m", "rc = q8b_btusb_run_cancelable(", "result.nonce_reads && result.write_acks",
+            "rc == 0 || rc == -ENOENT", "result.scan.stopped", "q8b_bt_publish(", "q8b_bt_observe(")
+    ordered("runtime/q8b_bt_system.m", "int q8b_bt_publish(", "q8b_btusb_system_owner()", "system=handoff owner=")
+    ordered("runtime/q8b_btusb_peer.c", "++out->nonce_reads", "send_att(bt, handle, response + 1",
+            "read_att(bt, handle, 0x13", "if (!rc) ++out->write_acks")
+    ordered("runtime/q8b_radio_net.c", "state = probe(", "after = inspect(", "!same_path(&path, &current)",
+            "[q8b-net] stage=online dhcp=1")
+    ordered("package/Q8BRadio.cpp", 'self->quiesce("shutdown")', "self->quiesced", "record(8, result ? -1 : 0)")
+    ordered("package/Q8BRadio.cpp", "q8b_radio_shutdown()", "__atomic_store_n(&stopping", "__atomic_load_n(&finished",
+            "[q8b-radio] stop timeout")
+    ordered("package/Q8BUsb.cpp", "q8b_usb_shutdown()", "__atomic_store_n(&retire", "__atomic_load_n(&workerDone",
+            "USB MP removal pending at reboot")
+    ordered("package/BootLog.c", "static void clean_reboot(", "q8b_radio_shutdown();", "q8b_usb_shutdown();",
+            "q8b_gpu_shutdown();", "reboot_kernel(")
+    if not errors:
+        print("[tla-check] PASS M6Radio source order (DMA, port, USB handoff, network, ATT, shutdown)")
+    return errors
+
+
+def check_lan_conformance() -> list[str]:
+    errors = []
+    ordered = source_order_checker("M6Lan", REPO_ROOT, errors)
+    lan = "board/package/Q8BLan.cpp"
+    pcie = "board/package/Q8BLanPcie.cpp"
+    mac = "board/package/Q8BLanMac.cpp"
+    replay = "scripts/lib/m6_lan.py"
+
+    ordered(pcie, "bool closeMaster()", "for (auto &window : pf)", "!command(window, busMaster, 0)",
+            "for (auto &window : pf)", "!drainTransactions(window, false)",
+            "!command(downstream, busMaster, 0)", "!command(upstream, busMaster, 0)",
+            "return command(root, busMaster, 0) && ok")
+    ordered(pcie, "bool Q8BLanBridge::prepare()", "!assignBars(0) || !assignBars(1)", "!validMapping()",
+            "!translate()", "prepared = true", "bool Q8BLanBridge::master(", "if (!portMask) return closeMaster()",
+            "validMapping() && translationValid()", "command(root, busMaster, busMaster)",
+            "command(pf[i], busMaster, (portMask & (1u << i)) ? busMaster : 0)", "closeMaster();")
+    ordered(lan, "memory->prepare() == kIOReturnSuccess", "bool start(unsigned port)", "!allocate()",
+            "phy.start(", "length >= Q8BLanMac::kDmaBytes", "mac.start(", "release();")
+    ordered(lan, "bool update()", "q8b_lan_publish(", "phy.link()", "q8b_lan_link(index, unsigned(speed), &active)",
+            "mac.setLink(active)", "void report()", "failed ? 0 : mac.speed()", "void pollPorts()",
+            "if (port.failed)", "q8b_lan_link(i, 0)", "port.mac.stop()", "port.report()")
+    ordered(mac, "kPage = 16384", "bool Q8BLanMac::start(", "PAGE_SIZE != kPage",
+            "dmaPA > (1ull << 36) - kDmaBytes", "ml_vtophys(dmaVA + offset) != dmaPA + offset",
+            "if (reset() && configure()) return true")
+    ordered(mac, "bool Q8BLanMac::disable()", "gate(kDmaTx, kTxStopped)", "gate(kDmaRx, kRxStopped)",
+            "waitFor(kStatus, pendingStop_", "pendingStop_ = 0", "bool Q8BLanMac::stop()",
+            "if (!needsReset_ && !disable()) return false", "if (!reset()) return false", "dma_ = nullptr")
+    ordered(lan, "void worker(", "bridge.prepare()", "ports[1].start(1)) ready |= 2",
+            "ports[0].start(0)) ready |= 1", "ready && running() && bridge.master(ready)", "pollPorts();",
+            'if (running()) failure = "link-lost"', "shutdownPorts();", "__atomic_store_n(&phase, Finished")
+    ordered(lan, "void shutdownPorts()", "q8b_lan_link_up() && (port.mac.stop()",
+            "idle |= 1u << i", "masterOff = bridge.master(0)", "if (!masterOff || idle != ready) return;",
+            "ports[i].release()", "q8b_lan_stop_status(", "!= Finished) return 0",
+            "!failure && ready && ready == idle && masterOff")
+    ordered(replay, "def _stop(", "stop=1 ready={mask} idle={mask} master=0", "for mask in (1 << port, 3)",
+            "def _carrier(", "if int(mac) != port:", "if not bridge or ready:", "active.clear()",
+            "def _check_report(", "flags != _STAGES.get(stage)", 'row["bound"] != row["dns"]',
+            'row["online"] != 1', 'row["http"] != 200', 'row["content"] != 1')
+    ordered(replay, "def _probes(", 'if row["port"] != port:', "continue", "_check_report(row)",
+            'errors + delta - row["online"]', "successes.append(at)", "successes.clear()",
+            "len(successes) < 2", "exit_at - successes[-1] > _FRESH", "1 <= successes[-1] - successes[-2] <= _FRESH",
+            "def _traffic(", "after.tx <= before.tx or after.rx <= before.rx", "start = after.at",
+            "def verify(", "_carrier(events, port,", "_probes(notes, port,", "_traffic(active, successes)",
+            "_stop(directory, tag, port)")
+    if not errors:
+        print("[tla-check] PASS M6Lan source order (shared bridge, DMA, stop, per-port probes and traffic)")
     return errors
 
 
@@ -180,13 +313,23 @@ def check_static_conformance() -> list[str]:
 
 
 def main() -> int:
-    errs = run_tlc_specs()
-    errs.extend(check_static_conformance())
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--model", choices=SPECS, help="仅运行指定的 TLC 模型和该模型专属的源码检查")
+    model = parser.parse_args().model
+    specs = (model,) if model else SPECS
+    errs = run_tlc_specs(specs)
+    if "M6Radio" in specs:
+        errs.extend(check_radio_conformance())
+    if "M6Lan" in specs:
+        errs.extend(check_lan_conformance())
+    if not model:
+        errs.extend(check_static_conformance())
     if errs:
         for e in errs:
             print(e, file=sys.stderr)
         return 1
-    print("[tla] ALL TLA+ MODELS AND STATIC CONFORMANCE CHECKS PASSED")
+    if not model:
+        print("[tla] ALL TLA+ MODELS AND STATIC CONFORMANCE CHECKS PASSED")
     return 0
 
 

@@ -1,19 +1,31 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The diagnostic worker owns the UART until the timed reboot handoff.
+// The diagnostic worker lends the UART to shutdown only between complete packets.
 // All reports are taps or moves, so link loss cannot leave held buttons.
 #include "Q8BUart.h"
 #include "Q8BEthernet.h"
+#ifndef Q8B_CONSOLE_TEST
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/zlib.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#endif
 #include "Q8BSignIn.h"
 
 extern "C" unsigned q8b_ui_status(char *, unsigned);
 extern "C" void q8b_live_memory(char *, unsigned);
 extern "C" void q8b_usb_live(char *, unsigned);
+#ifdef Q8B_BUILD_VIDEO
+extern "C" volatile int32_t native_video_stats[24];
+extern "C" volatile uint32_t q8b_iris_frames[4], vt_paravirt_stage, vt_paravirt_messages, vt_host_errors;
+#endif
+#ifdef Q8B_BUILD_RADIO
+extern "C" unsigned q8b_radio_status(char *, unsigned);
+extern "C" unsigned q8b_lan_status(char *, unsigned);
+extern "C" unsigned q8b_lan_stop_status(char *, unsigned);
+extern "C" bool q8b_radio_join(const uint8_t *, unsigned);
+#endif
 #ifdef Q8B_BUILD_ADRENO
 #include "Q8BDpu.h"
 extern "C" unsigned q8b_gpu_status(char *, unsigned);
@@ -41,7 +53,30 @@ struct Checkpoint {
 Checkpoint usbProgress;
 #ifdef Q8B_BUILD_ADRENO
 Checkpoint gpu;
-bool gpuRequestedUart, gpuOwnsUart;
+bool gpuRequestedUart;
+#endif
+
+#if defined(Q8B_BUILD_ADRENO) || defined(Q8B_BUILD_RADIO)
+// Unavailable until init succeeds. A turn includes RX, FRAME header and
+// payload, NET trailers and ACKs. A timeout never revokes an active turn.
+bool uartIdle;
+
+bool takeUart() {
+    return __atomic_exchange_n(&uartIdle, false, __ATOMIC_ACQUIRE);
+}
+
+void releaseUart() {
+    __atomic_store_n(&uartIdle, true, __ATOMIC_RELEASE);
+}
+
+bool waitForUart() {
+    if (!tag[0]) return false;
+    for (unsigned i = 0; i < 100; ++i) {
+        if (takeUart()) return true;
+        IOSleep(2);
+    }
+    return takeUart();
+}
 #endif
 
 void Checkpoint::update(unsigned point) {
@@ -52,8 +87,9 @@ void Checkpoint::update(unsigned point) {
 #ifdef Q8B_BUILD_ADRENO
         // The handoff can also complete while this point is pending. Emit
         // synchronously before PSCI can preempt the next console heartbeat.
-        if (this == &gpu && __atomic_load_n(&gpuOwnsUart, __ATOMIC_ACQUIRE)) {
+        if (this == &gpu && __atomic_load_n(&gpuRequestedUart, __ATOMIC_ACQUIRE) && takeUart()) {
             transmit("GPU");
+            releaseUart();
             return;
         }
 #endif
@@ -61,43 +97,90 @@ void Checkpoint::update(unsigned point) {
     }
 }
 
-bool sendBytes(const uint8_t *bytes, unsigned count) {
+bool sendBytes(const uint8_t *bytes, unsigned count, bool shutdown = false) {
+    // A 512-byte status takes about 45 ms at 115200 8N1. Bound the whole
+    // shutdown line even when GENI makes intermittent one-byte progress.
+    uint64_t deadline = 0;
+    if (shutdown) clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
     unsigned stalled = 0;
     while (count) {
+        if (shutdown && mach_absolute_time() >= deadline) return false;
         unsigned sent = q8b_uart_write(bytes, count);
         if (!sent) {
-            if (++stalled > 4) return false;
+            if (++stalled > (shutdown ? 50u : 4u)) return false;
             IOSleep(2);
             continue;
         }
-        stalled = 0;
+        if (!shutdown) stalled = 0;
         bytes += sent;
         count -= sent;
     }
     return true;
 }
 
-bool line(const char *message) {
+bool line(const char *message, bool shutdown = false) {
+    // Re-establish framing after a partial write before the next record.
+    static bool interrupted;
     char text[1024];
-    int n = snprintf(text, sizeof text, "Q8B %s %s\r\n", tag, message);
-    return n > 0 && (unsigned)n < sizeof text && sendBytes((const uint8_t *)text, (unsigned)n);
+    int n = snprintf(text, sizeof text, "%sQ8B %s %s\r\n", interrupted ? "\r\n" : "", tag, message);
+    if (n <= 0 || (unsigned)n >= sizeof text) return false;
+    interrupted = !sendBytes((const uint8_t *)text, (unsigned)n, shutdown);
+    return !interrupted;
 }
+
+#ifdef Q8B_BUILD_RADIO
+bool sendRadioStatus(bool stopOnly) {
+    static bool radioStopSent;
+    if (radioStopSent) return true;
+    char result[512];
+    constexpr char terminal[] = "[q8b-radio] stage=8 ";
+    // radio_shutdown can time out. Only the driver's own terminal row
+    // qualifies, including a failed stop with a nonzero rc.
+    if (!q8b_radio_status(result, sizeof result)) return true;
+    if (strncmp(result, terminal, sizeof terminal - 1)) return stopOnly || line(result);
+    radioStopSent = line(result, true);
+    return radioStopSent;
+}
+#endif
 
 void Checkpoint::transmit(const char *source) {
     const unsigned point = __atomic_load_n(&current, __ATOMIC_ACQUIRE);
     if (!point || point == __atomic_load_n(&sent, __ATOMIC_RELAXED)) return;
+    bool terminal = false;
 #ifdef Q8B_BUILD_ADRENO
-    if (this == &gpu && (point == 55 || point == 59)) {
+    terminal = this == &gpu && (point == 55 || point == 59);
+    if (terminal) {
         // Platform reset may preempt the next periodic heartbeat.
         char result[512];
-        if (q8b_gpu_status(result, sizeof result) && !line(result)) return;
-        if (q8b_dpu_status(result, sizeof result) && !line(result)) return;
+        bool complete = true;
+#ifdef Q8B_BUILD_RADIO
+        complete = sendRadioStatus(true);
+#endif
+        // A stalled row must not suppress the other driver's evidence.
+        if (!q8b_gpu_status(result, sizeof result) || !line(result, true)) complete = false;
+        if (q8b_dpu_status(result, sizeof result) && !line(result, true)) complete = false;
+        if (!complete) return;
     }
 #endif
     char checkpoint[48];
     snprintf(checkpoint, sizeof checkpoint, "%s point=%u", source, point);
-    if (line(checkpoint)) __atomic_store_n(&sent, point, __ATOMIC_RELEASE);
+    if (line(checkpoint, terminal)) __atomic_store_n(&sent, point, __ATOMIC_RELEASE);
 }
+
+#ifdef Q8B_BUILD_ADRENO
+bool handoffUart() {
+    if (!__atomic_load_n(&gpuRequestedUart, __ATOMIC_ACQUIRE)) return false;
+    // A FRAME can outlive both bounded callers. Drain pending reports at
+    // the packet boundary, before another sleep or the worker's last exit.
+    usbProgress.transmit("USB");
+#ifdef Q8B_BUILD_RADIO
+    sendRadioStatus(true);
+#endif
+    gpu.transmit("GPU");
+    releaseUart();
+    return true;
+}
+#endif
 
 // Serial Ethernet is an optional peer on the same diagnostic UART. The
 // console thread owns the FIFOs while online. Hex keeps a truncated frame from
@@ -112,8 +195,7 @@ void networkDown() {
     networkUntil = 0;
 }
 
-bool receivePacket(unsigned size, uint32_t checksum) {
-    if (size < 14 || size > sizeof packet) return false;
+bool readHex(uint8_t *out, unsigned size, uint32_t checksum) {
     char ready[48];
     snprintf(ready, sizeof ready, "READY %u", sequence);
     if (!line(ready)) return false;
@@ -139,13 +221,12 @@ bool receivePacket(unsigned size, uint32_t checksum) {
             if ('0' <= c && c <= '9') digit = c - '0';
             else if ('a' <= c && c <= 'f') digit = c - 'a' + 10;
             else return false;
-            if (used & 1) packet[used / 2] |= digit;
-            else packet[used / 2] = static_cast<uint8_t>(digit << 4);
+            if (used & 1) out[used / 2] |= digit;
+            else out[used / 2] = static_cast<uint8_t>(digit << 4);
             ++used;
         }
     }
-    return used == size * 2 && crc32(0, packet, size) == checksum &&
-           q8b_ethernet_receive(packet, size);
+    return used == size * 2 && crc32(0, out, size) == checksum;
 }
 
 bool networkCommand(const uint8_t *data) {
@@ -155,7 +236,8 @@ bool networkCommand(const uint8_t *data) {
     memcpy(&size, data + 2, sizeof size);
     memcpy(&checksum, data + 4, sizeof checksum);
     if (data[1] == 2) {
-        if (!networkUntil || !receivePacket(size, checksum)) {
+        if (!networkUntil || size < 14 || size > sizeof packet ||
+            !readHex(packet, size, checksum) || !q8b_ethernet_receive(packet, size)) {
             ++netErrors;
             return false;
         }
@@ -259,6 +341,19 @@ bool preview(unsigned scale) {
 }
 
 bool dispatch(const uint8_t *data) {
+#ifdef Q8B_BUILD_RADIO
+    if (data[0] == 5 && !networkAllowed) {
+        uint16_t size;
+        uint32_t checksum;
+        memcpy(&size, data + 2, sizeof size);
+        memcpy(&checksum, data + 4, sizeof checksum);
+        uint8_t params[64] = {};
+        if (data[1] != 1 || size <= 32 || size > sizeof params) return false;
+        const bool joined = readHex(params, size, checksum) && q8b_radio_join(params, size);
+        for (volatile uint8_t &byte : params) byte = 0;
+        return joined;
+    }
+#endif
     if (data[0] == 4) return networkCommand(data);
     if (data[0] == 3) return preview(data[1]);
     uint8_t report[8] = {};
@@ -310,14 +405,18 @@ void console(void *, wait_result_t) {
         uint8_t bytes[64];
         unsigned failures = 0;
         uint64_t heartbeat = 0;
+#if defined(Q8B_BUILD_ADRENO) || defined(Q8B_BUILD_RADIO)
+        releaseUart();
+#endif
         while (failures < 3) {
-#ifdef Q8B_BUILD_ADRENO
-            if (__atomic_load_n(&gpuRequestedUart, __ATOMIC_ACQUIRE)) {
-                // Between packets only. No UART access by this worker after
-                // release, including while the network link is going down.
-                __atomic_store_n(&gpuOwnsUart, true, __ATOMIC_RELEASE);
-                break;
+#if defined(Q8B_BUILD_ADRENO) || defined(Q8B_BUILD_RADIO)
+            if (!takeUart()) {
+                IOSleep(2);
+                continue;
             }
+#endif
+#ifdef Q8B_BUILD_ADRENO
+            if (handoffUart()) break;
 #endif
             uint64_t now = mach_absolute_time();
             usbProgress.transmit("USB");
@@ -336,6 +435,22 @@ void console(void *, wait_result_t) {
                 snprintf(message, sizeof message, "LIVE %u %s%s frame=%u %s%s",
                          sequence, ui, usb, q8b_display_generation(), memory, net);
                 failures = line(message) ? 0 : failures + 1;
+#ifdef Q8B_BUILD_VIDEO
+                if (!failures && native_video_stats[0]) {
+                    const volatile int32_t *s = native_video_stats;
+                    snprintf(message, sizeof message,
+                             "[q8b-vpu] stage=%d rc=%d iommu=%x/%d irq=%d power=%x/%x pas=%d "
+                             "core=%d/%x pm=%d/%d vt=%u/%u/%u enc=%u/%u dec=%u/%u buffers=%d",
+                             s[0], s[1], s[2], s[15], s[3], s[14], s[11], s[10], s[5], s[6], s[8], s[9],
+                             vt_paravirt_stage, vt_paravirt_messages, vt_host_errors,
+                             q8b_iris_frames[0], q8b_iris_frames[1], q8b_iris_frames[2], q8b_iris_frames[3], s[17]);
+                    line(message);
+                }
+#endif
+#ifdef Q8B_BUILD_RADIO
+                if (!failures) sendRadioStatus(false);
+                if (!failures && q8b_lan_status(message, sizeof message)) line(message);
+#endif
 #ifdef Q8B_BUILD_ADRENO
                 if (!failures && q8b_gpu_status(message, sizeof message)) line(message);
                 char vblank[384];
@@ -349,6 +464,12 @@ void console(void *, wait_result_t) {
             unsigned n = q8b_uart_read(bytes, sizeof bytes);
             if (n) receive(bytes, n);
             if (networkUntil) sendPacket();
+#ifdef Q8B_BUILD_ADRENO
+            if (handoffUart()) break;
+#endif
+#if defined(Q8B_BUILD_ADRENO) || defined(Q8B_BUILD_RADIO)
+            releaseUart();
+#endif
             IOSleep(10);
         }
         networkDown();
@@ -361,9 +482,25 @@ void console(void *, wait_result_t) {
 extern "C" void q8b_usb_point(unsigned point) {
     usbProgress.update(point);
 }
+#ifdef Q8B_BUILD_RADIO
+extern "C" void q8b_console_radio_stop() {
+    if (!waitForUart()) return;
+    sendRadioStatus(true);
+    char wired[128];
+    if (q8b_lan_stop_status(wired, sizeof wired)) line(wired, true);
+    releaseUart();
+}
+#endif
 #ifdef Q8B_BUILD_ADRENO
 extern "C" void q8b_gpu_request_uart() {
     __atomic_store_n(&gpuRequestedUart, true, __ATOMIC_RELEASE);
+    // Synchronize with the last console turn before reboot_kernel. Later
+    // points can still acquire the UART if this wait expires during a FRAME.
+    if (!waitForUart()) return;
+#ifdef Q8B_BUILD_RADIO
+    sendRadioStatus(true);
+#endif
+    releaseUart();
 }
 
 extern "C" void q8b_gpu_point(unsigned point) { gpu.update(point); }
@@ -380,6 +517,8 @@ extern "C" void q8b_console_init() {
     networkAllowed = q8b_persistent_login() ||
                      (PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) && ram == 1 &&
                       PE_parse_boot_argn("data-persist", &persistent, sizeof persistent) && persistent == 0);
+    unsigned radio = 0;
+    if (PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio) networkAllowed = false;
     thread_t thread = nullptr;
     if (kernel_thread_start(console, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
