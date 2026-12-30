@@ -30,9 +30,9 @@ VARS_FD="$QEMU_DIR/vars.fd"
 LOG_FILE="$QEMU_DIR/qemu.log"
 TMP_ARGS="$QEMU_DIR/test-bootargs.txt"
 TMP_PART="$QEMU_DIR/system-16k.bin"
-if [[ "${1:-}" = m5-init* ]]; then
+if [[ "${1:-}" = adreno-metal* ]]; then
   [ -f "$DARWIN_BOOT" ] || die "缺少 DarwinBoot.efi，请先运行 build-darwinboot"
-  verify_qemu_m5_stage "$STAGE"
+  verify_qemu_adreno_stage "$STAGE"
   cp "$STAGE/BOOT_ARGS.TXT" "$TMP_ARGS"
 else
   printf '%s\n' "-v serial=3 window-auto=0 native-ufs-coherent=0 fb-e2e=ok" > "$TMP_ARGS"

@@ -8,7 +8,7 @@ volume=""
 user_name="${Q8B_LAB_USER:-}"
 gib="${Q8B_DATA_GIB:-10}"
 python="${Q8B_PYTHON:-python3.13}"
-dest="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-m3b/data.dbr}"
+dest="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-data-seed/data.dbr}"
 original="$dest"
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -21,7 +21,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$gib" = 10 ] || die "Q8B M3b 使用固定 10 GiB Data 窗口"
 if [ "$lab" = 1 ]; then
-  [ -n "$dest" ] && [ -s "$original" ] || die "需要原始 Data 种子和独立的 M4_RAM_SEED 路径"
+  [ -n "$dest" ] && [ -s "$original" ] || die "需要原始 Data 种子和独立的 RAM_DATA_SEED 路径"
   [ ! -e "$dest" ] && [ ! -L "$dest" ] || die "预配置试验卷的输出路径必须为空"
   umask 077
 fi

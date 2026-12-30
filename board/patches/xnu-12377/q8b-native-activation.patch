@@ -1,28 +1,18 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7756,18 +7756,11 @@
- /*
-- * deny-exec=PATH[,PATH...] (default /usr/libexec/mobileactivationd,/usr/libexec/cryptexd; macOS-DroidVM 0035): daemons that cannot
-- * run on this board. mobileactivationd validates the device identity from the Secure Enclave ("Failed to validate OIC: SEP
-- * communication") and crashed every 10 to 15 s, each time with a crash report; cryptexd wants grafted cryptex volumes that this board's
-- * plain cryptex directories are not.
-- *
-- * exec-stand-in=PATH (default /private/var/ngpu/bin/unixnu-absentd): when that program exists, a denied daemon's exec runs it instead
-- * (exec_activate_image), as the daemon's launchd job; it takes the job's Mach services and closes every connection, so a client gets
-- * "connection invalid" at once. Plain EPERM from the exec left launchd retrying the spawn every 10 s with the clients' requests
-- * queued for a daemon that never came: mdmclient waited for mobileactivationd's reply forever
-- * (-[MobileActivationMacOS getUCRTDEPEnrollmentState:]) and the login stopped in MCXMechanism:login (macOS run41/run42). Without
-- * the stand-in the exec fails with EPERM as before.
-- */
--static const char native_deny_exec_default[] = "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd";
--static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd");
-+ * Launch the system mobileactivationd on Q8B. Setup Assistant and mdmclient
-+ * need a reply from the native service when querying enrollment status.
-+ */
-+#define Q8B_UNAVAILABLE_DAEMONS "/usr/libexec/cryptexd,/usr/libexec/wifip2pd"
-+static const char native_deny_exec_default[] = Q8B_UNAVAILABLE_DAEMONS;
-+static TUNABLE_STR(native_deny_exec, 256, "deny-exec", Q8B_UNAVAILABLE_DAEMONS);
-+#undef Q8B_UNAVAILABLE_DAEMONS
- static TUNABLE(uint32_t, native_awdl_enable, "awdl", 0);
- static bool
- native_exec_denied(struct vnode *vp)
+@@ -7790,6 +7790,15 @@
+ 		    strcmp(native_deny_exec, native_deny_exec_default) == 0 &&
+ 		    strcmp(path, "/usr/libexec/wifip2pd") == 0) {
+ 			denied = false;
+ 		}
++		if (denied &&
++		    strcmp(native_deny_exec, native_deny_exec_default) == 0 &&
++		    strcmp(path, "/usr/libexec/mobileactivationd") == 0) {
++			char exc_target[32] = {};
++			if (PE_parse_boot_arg_str("exc-name", exc_target, sizeof(exc_target)) &&
++			    strcmp(exc_target, "mobileactivationd") == 0) {
++				denied = false;
++			}
++		}
+ 	}
+ 	zfree(ZV_NAMEI, path);

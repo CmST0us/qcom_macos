@@ -952,6 +952,13 @@ static int q8b_read_clock(uint64_t *seconds) {
 static void q8b_clock_start(void) {
   char name[32];
   unsigned ram = 0, login = 0;
+#ifdef Q8B_BOOT_BENCH
+  unsigned commission = 0;
+  uint64_t attempt = 0;
+  if (PE_parse_boot_argn("q8b-commission", &commission, sizeof commission) && commission == 1 &&
+      PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt) && attempt)
+    q8b_volume_trace = 1;
+#endif
   const bool persistent = q8b_persistent_login();
   if (!persistent && (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1)) return;
   const bool login_trial = persistent ||
@@ -3259,7 +3266,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
              ml_outside_memory_pages >> 8, ml_outside_memory_refused);
     at = put(out, at, cap, row, sizeof row);
   }
-  // System physical RAM and VM page counters (M6.0 RAM verification + M6.2-M6.4 wired memory tracking).
+  // System physical RAM and VM page counters (physical RAM verification and wired memory tracking).
   if (&max_mem && &sane_size && &vm_page_wire_count && &vm_page_free_count) {
     char row[200];
     static const char mem_fmt[] __attribute__((section("__DATA_CONST,__const"))) =

@@ -121,7 +121,7 @@ static enum result checkFilter(id<MTLCommandQueue> queue, unsigned *matched)
 // compiler and both pipeline types independently of Apple's MPS library.
 static enum result checkCompute(id<MTLCommandQueue> queue, id<MTLLibrary> lib)
 {
-    id<MTLFunction> function = [lib newFunctionWithName:@"q8b_m5_compute"];
+    id<MTLFunction> function = [lib newFunctionWithName:@"q8b_adreno_compute"];
     if (!function) return ComputeSetup;
     id<MTLComputePipelineState> kernel = [queue.device newComputePipelineStateWithFunction:function error:nil];
     id<MTLBuffer> input = [queue.device newBufferWithLength:Bytes options:MTLResourceStorageModeShared];
@@ -152,8 +152,8 @@ static enum result checkCompute(id<MTLCommandQueue> queue, id<MTLLibrary> lib)
 static enum result checkDraw(id<MTLCommandQueue> queue, id<MTLLibrary> lib)
 {
     MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
-    descriptor.vertexFunction = [lib newFunctionWithName:@"q8b_m5_vertex"];
-    descriptor.fragmentFunction = [lib newFunctionWithName:@"q8b_m5_fragment"];
+    descriptor.vertexFunction = [lib newFunctionWithName:@"q8b_adreno_vertex"];
+    descriptor.fragmentFunction = [lib newFunctionWithName:@"q8b_adreno_fragment"];
     descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     if (!descriptor.vertexFunction || !descriptor.fragmentFunction) return DrawSetup;
     id<MTLRenderPipelineState> pipeline = [queue.device newRenderPipelineStateWithDescriptor:descriptor error:nil];
@@ -192,12 +192,12 @@ static enum result checkShaders(id<MTLCommandQueue> queue)
 {
     NSString *source =
         @"#include <metal_stdlib>\nusing namespace metal;\n"
-        @"kernel void q8b_m5_compute(device const uint *inData [[buffer(0)]], "
+        @"kernel void q8b_adreno_compute(device const uint *inData [[buffer(0)]], "
         @"device uint *outData [[buffer(1)]], uint i [[thread_position_in_grid]]) {"
         @"  uint x = inData[i]; outData[i] = (x * 17u + i) ^ (x >> 3); }\n"
-        @"vertex float4 q8b_m5_vertex(uint id [[vertex_id]]) {"
+        @"vertex float4 q8b_adreno_vertex(uint id [[vertex_id]]) {"
         @"  return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0, 1); }\n"
-        @"fragment float4 q8b_m5_fragment(float4 p [[position]]) {"
+        @"fragment float4 q8b_adreno_fragment(float4 p [[position]]) {"
         @"  uint2 xy = uint2(p.xy);"
         @"  return float4((xy.x >> 4) & 1u, (xy.y >> 4) & 1u, ((xy.x ^ xy.y) >> 5) & 1u, 1); }";
     id<MTLLibrary> lib = [queue.device newLibraryWithSource:source options:nil error:nil];

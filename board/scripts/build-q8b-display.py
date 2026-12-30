@@ -148,7 +148,7 @@ header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance
 obj = OUT / "NativeLegacyDisplay.o"
 driver = ROOT / "drivers/GopFramebuffer"
 if adreno:
-    # Compile a local copy. The component checkout is shared by the M4 and M5 builds.
+    # Compile a local copy. The component checkout is shared by CPU-Metal and Adreno builds.
     original = driver / "NativeLegacyDisplay.cpp"
     hook = DEVICE / "patches/gpu/q8b-dpu-display.patch"
     source = OUT / original.name

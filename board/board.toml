@@ -43,7 +43,6 @@ archives = [
   "build-libpthread-kernel.py",
   "component:ShengUfs",
   "component:RamBlock",
-  "component:AppleKeyStoreState",
   "device:scripts/build-q8b-macos-services.py",
   "device:scripts/build-q8b-display.py",
   "device:scripts/build-q8b-ethernet.py",
@@ -51,6 +50,7 @@ archives = [
 ]
 
 [kernel.embedded_components]
+AppleKeyStoreState = "device:scripts/build-q8b-macos-services.py"
 GopFramebuffer = "device:scripts/build-q8b-display.py"
 SoftwareAES = "device:scripts/build-q8b-macos-services.py"
 
@@ -107,6 +107,7 @@ product-soc-name = "Snapdragon 8cx Gen 3"
 artwork-display-gamut = "sRGB"
 
 [adt.defaults.u32]
+no-effaceable-storage = 1
 sleep-disabled = 1
 vmm-present = 1
 "kern.maxvnodes" = 32768

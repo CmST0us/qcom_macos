@@ -19,7 +19,7 @@ _Static_assert(sizeof(struct q8b_snapshot_marker) == 18, "Q8B snapshot marker AB
 static inline bool q8b_snapshot_marker_valid(const struct q8b_snapshot_marker *marker)
 {
     if (memcmp(marker->magic, Q8B_SNAPSHOT_MARKER_MAGIC, sizeof(marker->magic)) ||
-        memcmp(marker->tag, "m3b-", 4) || marker->newline != '\n')
+        memcmp(marker->tag, "q8b-", 4) || marker->newline != '\n')
         return false;
     for (unsigned i = 4; i < sizeof(marker->tag); ++i) {
         char digit = marker->tag[i];

@@ -1,56 +1,55 @@
 .PHONY: qemu-smoke qemu-fastboot qemu-usb-boot usb-smoke usb-boot-smoke verify-tla verify-repo
 
 # When building and verifying together, always check the newly built bundle.
-.PHONY: os1-verify os1-rehearsal os2-qemu os3-rehearsal
+.PHONY: verify-release rehearse-install qemu-boot-health rehearse-esp-upgrade
 ifneq ($(filter release edl-bundle,$(MAKECMDGOALS)),)
-override OS1_RELEASE := $(Q8B_ENV_OUT_DIR)/release/$(Q8B_TARGET_NAME)
-os1-verify os3-rehearsal: edl-bundle
-os-package: os1-verify
+override RESIDENT_RELEASE := $(Q8B_ENV_OUT_DIR)/release/$(Q8B_TARGET_NAME)
+verify-release rehearse-esp-upgrade: edl-bundle
 else
-OS1_RELEASE ?= $(if $(filter os-package,$(MAKECMDGOALS)),$(Q8B_OUT_DIR),$(Q8B_ENV_OUT_DIR))/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu
+RESIDENT_RELEASE ?= $(Q8B_ENV_OUT_DIR)/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu
 endif
-os1-verify:
-	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" -B ./scripts/50-verify/os1-release.py --release "$(OS1_RELEASE)")
+verify-release:
+	@$(call RUN_IN_ENV,"$(ENV_PYTHON)" -B ./scripts/50-verify/verify-resident-release.py --release "$(RESIDENT_RELEASE)")
 
-os1-rehearsal: os1-verify
-	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" -B ./scripts/50-verify/os1-rehearsal.py --release "$(OS1_RELEASE)")
+rehearse-install: verify-release
+	@$(call RUN_IN_ENV,"$(ENV_PYTHON)" -B ./scripts/50-verify/rehearse-ufs-install.py --release "$(RESIDENT_RELEASE)")
 
-.PHONY: os1-rollback os2-bench os2-console os2-capture
-os1-rollback:
-	@test -n "$(OS1_BACKUP)" || { echo "请指定 OS1_BACKUP=原盘备份目录" >&2; exit 1; }
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/os1-rollback.py --backup "$(OS1_BACKUP)"
+.PHONY: verify-dualboot-backup commissioning-esp resident-console verify-resident-capture
+verify-dualboot-backup:
+	@test -n "$(DUALBOOT_BACKUP)" || { echo "请指定 DUALBOOT_BACKUP=原盘备份目录" >&2; exit 1; }
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-dualboot-backup.py --backup "$(DUALBOOT_BACKUP)"
 
-os2-bench: os2-bench-kernel
-	@"$(Q8B_PYTHON)" -B ./scripts/30-storage/os2-bench.py --release "$(OS1_RELEASE)"
+commissioning-esp: commissioning-kernel
+	@"$(Q8B_PYTHON)" -B ./scripts/30-storage/build-commissioning-esp.py --release "$(RESIDENT_RELEASE)"
 
-os2-console:
-	@test -n "$(Q8B_UART)" && test -n "$(OS2_OUTPUT)" || { echo "请指定 Q8B_UART 和 OS2_OUTPUT" >&2; exit 1; }
-	@"$(Q8B_PYTHON)" -u -B ./scripts/40-deploy/os2-console.py --port "$(Q8B_UART)" --output "$(OS2_OUTPUT)"
+resident-console:
+	@test -n "$(Q8B_UART)" && test -n "$(CONSOLE_OUTPUT)" || { echo "请指定 Q8B_UART 和 CONSOLE_OUTPUT" >&2; exit 1; }
+	@"$(Q8B_PYTHON)" -u -B ./scripts/40-deploy/resident-uart-console.py --port "$(Q8B_UART)" --output "$(CONSOLE_OUTPUT)"
 
-os2-capture:
-	@test -n "$(OS2_CAPTURE)" || { echo "请指定 OS2_CAPTURE=回读目录" >&2; exit 1; }
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/os2-capture.py --capture "$(OS2_CAPTURE)" \
-		$(if $(OS2_PREVIOUS),--previous "$(OS2_PREVIOUS)",) $(if $(OS2_EXPECT),--expect "$(OS2_EXPECT)",)
+verify-resident-capture:
+	@test -n "$(READBACK_CAPTURE)" || { echo "请指定 READBACK_CAPTURE=回读目录" >&2; exit 1; }
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-resident-capture.py --capture "$(READBACK_CAPTURE)" \
+		$(if $(PREVIOUS_CAPTURE),--previous "$(PREVIOUS_CAPTURE)",) $(if $(CAPTURE_EXPECT),--expect "$(CAPTURE_EXPECT)",)
 
-os2-qemu: os1-verify
-	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" -B ./scripts/50-verify/os2-qemu.py --release "$(OS1_RELEASE)")
+qemu-boot-health: verify-release
+	@$(call RUN_IN_ENV,"$(ENV_PYTHON)" -B ./scripts/50-verify/verify-qemu-boot-health.py --release "$(RESIDENT_RELEASE)")
 
-os3-rehearsal:
-	@test -n "$(OS1_BASELINE)" || { echo "请指定 OS1_BASELINE=回退包目录" >&2; exit 1; }
-	@$(call RUN_IN_ENV,"$(M3B_PYTHON)" -B ./scripts/50-verify/os1-rehearsal.py \
-		--release "$(OS1_RELEASE)" --baseline "$(OS1_BASELINE)")
+rehearse-esp-upgrade:
+	@test -n "$(UPGRADE_BASELINE)" || { echo "请指定 UPGRADE_BASELINE=回退包目录" >&2; exit 1; }
+	@$(call RUN_IN_ENV,"$(ENV_PYTHON)" -B ./scripts/50-verify/rehearse-ufs-install.py \
+		--release "$(RESIDENT_RELEASE)" --baseline "$(UPGRADE_BASELINE)")
 
 # Each QEMU mode owns its disk, NVRAM and log directory. A parallel make
 # can validate the same immutable trial against independent failure modes.
-M3B_QEMU_CASES := qemu-case-m3b qemu-case-m3b-bad-crc qemu-case-m3b-truncated
-.PHONY: qemu-m3b m3b-verify $(M3B_QEMU_CASES) qemu-case-m3b-bad-base
-qemu-m3b: $(M3B_QEMU_CASES)
-$(M3B_QEMU_CASES) qemu-case-m3b-bad-base:
-	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(M3B_PROFILE)" \
-		--boot-mode $(patsubst qemu-case-%,%,$@) --timeout $(if $(filter qemu-case-m3b,$@),60,30))
+ONESHOT_QEMU_CASES := qemu-case-oneshot qemu-case-oneshot-bad-crc qemu-case-oneshot-truncated
+.PHONY: qemu-oneshot boot-log-verify $(ONESHOT_QEMU_CASES) qemu-case-oneshot-bad-base
+qemu-oneshot: $(ONESHOT_QEMU_CASES)
+$(ONESHOT_QEMU_CASES) qemu-case-oneshot-bad-base:
+	@$(call RUN_IN_ENV,bash ./scripts/40-deploy/qemu-smoke.sh --profile "$(DATA_BOOT_PROFILE)" \
+		--boot-mode $(patsubst qemu-case-%,%,$@) --timeout $(if $(filter qemu-case-oneshot,$@),60,30))
 
-m3b-verify:
-	@"$(Q8B_PYTHON)" ./scripts/50-verify/m3b-logs.py $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
+boot-log-verify:
+	@"$(Q8B_PYTHON)" ./scripts/50-verify/verify-boot-logs.py $(if $(CAPTURE_TAG),--tag "$(CAPTURE_TAG)",)
 
 USB_TEST_FILE ?= build/stage/$(Q8B_STAGE_NAME)/kernel.macho
 usb-smoke:
@@ -59,7 +58,7 @@ usb-smoke:
 usb-boot-smoke:
 	@python3 ./scripts/50-verify/usb-smoke.py "$(USB_TEST_FILE)" --boot "$(ADB_SERIAL)"
 
-Q8B_QEMU_GRAPHICS = $(Q8B_STANDALONE_DPU) $(Q8B_STANDALONE_VIDEO) $(if $(filter m5-init-1,$(Q8B_BOOT_PROFILE)-$(M4_USB)),--usb-host,)
+Q8B_QEMU_GRAPHICS = $(Q8B_STANDALONE_DPU) $(Q8B_STANDALONE_VIDEO) $(if $(filter adreno-metal-1,$(Q8B_BOOT_PROFILE)-$(USB_HOST)),--usb-host,)
 qemu-smoke:
 	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
 		--profile "$(Q8B_BOOT_PROFILE)" \
@@ -82,46 +81,46 @@ verify-tla:
 	@$(call RUN_IN_ENV,bash ./scripts/50-verify/verify-tla.sh)
 
 verify-repo:
-	@$(call RUN_IN_ENV,Q8B_PYTHON="$(M3B_PYTHON)" bash ./scripts/50-verify/verify-repo.sh)
+	@$(call RUN_IN_ENV,Q8B_PYTHON="$(ENV_PYTHON)" bash ./scripts/50-verify/verify-repo.sh)
 
-.PHONY: m4-display-verify m4-verify
-m4-display-verify m4-verify:
-	@"$(Q8B_PYTHON)" ./scripts/50-verify/m3b-logs.py --graphics $(if $(filter m4-verify,$@),desktop,display) $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
+.PHONY: display-verify desktop-verify
+display-verify desktop-verify:
+	@"$(Q8B_PYTHON)" ./scripts/50-verify/verify-boot-logs.py --graphics $(if $(filter desktop-verify,$@),desktop,display) $(if $(CAPTURE_TAG),--tag "$(CAPTURE_TAG)",)
 
-.PHONY: m6-verify m6-lan-verify m7-verify
-m7-verify:
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m7-video.py --tag "$(M3B_TAG)"
+.PHONY: radio-verify lan-verify video-verify
+video-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-iris-video.py --tag "$(CAPTURE_TAG)"
 
-M6_PORT ?= 1
-m6-lan-verify:
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m6-lan.py --tag "$(M3B_TAG)" --port "$(M6_PORT)"
+LAN_PORT ?= 1
+lan-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-tc9563-lan.py --tag "$(CAPTURE_TAG)" --port "$(LAN_PORT)"
 
-M6_GOAL ?= scan
-m6-verify:
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m6-radio.py --tag "$(M3B_TAG)" --goal "$(M6_GOAL)" \
-		$(if $(filter 1,$(M6_PEER)),--require-host,)
+RADIO_GOAL ?= scan
+radio-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-mt7925-radio.py --tag "$(CAPTURE_TAG)" --goal "$(RADIO_GOAL)" \
+		$(if $(filter 1,$(BLE_PEER)),--require-host,)
 
-.PHONY: m4-usb-verify
-m4-usb-verify:
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m3b-logs.py --graphics usb $(if $(M3B_TAG),--tag "$(M3B_TAG)",)
+.PHONY: usb-input-verify
+usb-input-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-boot-logs.py --graphics usb $(if $(CAPTURE_TAG),--tag "$(CAPTURE_TAG)",)
 
-.PHONY: qemu-m4
-qemu-m4: override M3B_PROFILE = m3b-resume
-qemu-m4: qemu-m3b qemu-case-m3b-bad-base
+.PHONY: qemu-delta
+qemu-delta: override DATA_BOOT_PROFILE = data-resume
+qemu-delta: qemu-oneshot qemu-case-oneshot-bad-base
 
-.PHONY: m4-volume-state m4-signin-verify m4-snapshot-verify m4-replay
-m4-replay:
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-replay.py $(if $(filter json,$(M4_FORMAT)),--json,)
+.PHONY: data-volume-state signin-pair-verify ram-snapshot-verify capture-replay
+capture-replay:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/replay-boot-captures.py $(if $(filter json,$(REPLAY_FORMAT)),--json,)
 
-m4-volume-state:
-	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" "$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-volume-state.py --tag "$(M3B_TAG)"
+data-volume-state:
+	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" "$(Q8B_PYTHON)" -B ./scripts/50-verify/inspect-data-volume.py --tag "$(CAPTURE_TAG)"
 
-m4-signin-verify:
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-signin.py --first "$(M4_FIRST)" --second "$(M4_SECOND)" \
-		$(if $(M4_OBSERVED_SETUP),--observed-setup "$(M4_OBSERVED_SETUP)",) \
-		$(if $(M4_OBSERVED_LOGIN),--observed-login "$(M4_OBSERVED_LOGIN)",)
+signin-pair-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-two-boot-signin.py --first "$(SIGNIN_FIRST)" --second "$(SIGNIN_SECOND)" \
+		$(if $(OBSERVED_SETUP),--observed-setup "$(OBSERVED_SETUP)",) \
+		$(if $(OBSERVED_LOGIN),--observed-login "$(OBSERVED_LOGIN)",)
 
-m4-snapshot-verify:
-	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/m4-signin.py --snapshot --first "$(M4_FIRST)" --second "$(M4_SECOND)" \
-		$(if $(M4_OBSERVED_FIRST),--observed-first "$(M4_OBSERVED_FIRST)",) \
-		$(if $(M4_OBSERVED_SECOND),--observed-second "$(M4_OBSERVED_SECOND)",)
+ram-snapshot-verify:
+	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-two-boot-signin.py --snapshot --first "$(SIGNIN_FIRST)" --second "$(SIGNIN_SECOND)" \
+		$(if $(OBSERVED_FIRST),--observed-first "$(OBSERVED_FIRST)",) \
+		$(if $(OBSERVED_SECOND),--observed-second "$(OBSERVED_SECOND)",)

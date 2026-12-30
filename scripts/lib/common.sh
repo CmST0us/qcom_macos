@@ -114,21 +114,21 @@ detect_qemu_edk2() {
   return 1
 }
 
-verify_qemu_m5_stage() {
+verify_qemu_adreno_stage() {
   "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$1" <<'PY'
 import json, re, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from mk_esp_image import M5_PAYLOAD, m5_stage_metadata, validate_staged_files
+from mk_esp_image import ADRENO_PAYLOAD, adreno_stage_metadata, validate_staged_files
 
 stage = Path(sys.argv[2])
-options = re.fullmatch(r"m5-init(-host)?(?:-dpu([23]))?(-vpu)?", stage.name)
+options = re.fullmatch(r"adreno-metal(-host)?(?:-dpu([23]))?(-vpu)?", stage.name)
 if not options:
     raise SystemExit("Invalid M5 QEMU stage name")
 manifest = json.loads((stage / "manifest.json").read_bytes())
-payload = {name: (stage / name).read_bytes() for name in M5_PAYLOAD}
+payload = {name: (stage / name).read_bytes() for name in ADRENO_PAYLOAD}
 validate_staged_files(payload, manifest["files"], native=True)
-m5_stage_metadata(payload, manifest, usb_host=bool(options[1]), dpu_mode=int(options[2] or 0), video=bool(options[3]))
+adreno_stage_metadata(payload, manifest, usb_host=bool(options[1]), dpu_mode=int(options[2] or 0), video=bool(options[3]))
 PY
 }
 
@@ -162,16 +162,16 @@ boot_args_for_profile() {
     smp)
       printf '%s smp=1 armcpu-self-ipi=1 armcpu-edge=1\n' "$base"
       ;;
-    m3b-init)
+    data-init)
       printf '%s smp=1 armcpu-self-ipi=1 armcpu-edge=1 data-init-empty=1 aks-data-identity=2 data-persist=2\n' "$base"
       ;;
-    m3b-resume)
+    data-resume)
       # The overlay header may precede the first successful Data mount.
       # Load the existing identity or finish an interrupted exclusive creation.
       printf '%s smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks-data-identity=2 data-persist=2\n' "$base"
       ;;
     *)
-      die "未知 profile: $profile（可选: single | smp | m3b-init | m3b-resume）"
+      die "未知 profile: $profile（可选: single | smp | data-init | data-resume）"
       ;;
   esac
 }

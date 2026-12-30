@@ -15,7 +15,7 @@ IpiModes == {"SingleCore", "NativeSGI"}
 FixedWindowArgs == {"vm_compressor=2", "vm_compression_limit=294912",
                     "vm_max_num_swap_files=1", "kern.compressor_pool_multiplier=3"}
 OtherWindow == [profile |-> "Other", matched |-> {}]
-LargeWindows == [profile : {"M5-12256"}, matched : SUBSET FixedWindowArgs]
+LargeWindows == [profile : {"Adreno-12256"}, matched : SUBSET FixedWindowArgs]
 
 \* Three names suffice to distinguish a fresh attempt from both BOOT_FAIL.CNT
 \* and the retained SHLOG001. Zero denotes an absent counter or a manual boot.

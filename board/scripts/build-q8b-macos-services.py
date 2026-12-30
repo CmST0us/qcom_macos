@@ -10,18 +10,47 @@ from q8b_kernel_abi import (
 OUT = ROOT / "build/q8b-macos-services"
 OUT.mkdir(parents=True, exist_ok=True)
 
-# 1. AppleKeyStoreState + KeyStoreProbe
+# 1. AppleKeyStoreState (Q8BKeyStoreEvents + AKSFileVaultServices PAC ABI) + KeyStoreProbe
+import struct as _struct
+
+aks_inc = ("-I", str(ROOT / "drivers/AppleKeyStoreState"), "-I", str(KITS))
 aks_probe_obj = OUT / "KeyStoreProbe.o"
-compile_cpp(KITS / "KeyStoreProbe.cpp", aks_probe_obj, ("-I", str(ROOT / "drivers/AppleKeyStoreState"), "-I", str(KITS)))
-keyevents_dir = ROOT / "build/apple-key-store-state"
-keyevents_obj = keyevents_dir / "NativeKeyStoreEvents.o"
-if not keyevents_obj.is_file():
-    print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeKeyStoreEvents"], text=True), end="")
-keyevents_late = OUT / "NativeKeyStoreEvents.late.o"
+compile_cpp(KITS / "KeyStoreProbe.cpp", aks_probe_obj, aks_inc)
+keyevents_obj = OUT / "Q8BKeyStoreEvents.o"
+compile_cpp(KITS / "Q8BKeyStoreEvents.cpp", keyevents_obj, aks_inc)
+
+fv_raw = keyevents_obj.read_bytes()
+fv_syms = object_symbols(fv_raw)
+fv_va = next((v for n, v, _ in fv_syms if n == "_gQ8BFVServices"), None)
+require(fv_va is not None, "Missing _gQ8BFVServices symbol in Q8BKeyStoreEvents.o")
+fv_expected = (
+    0x1fb5, 0xbd41, 0x0569, 0x1fb5, 0x392e, 0xbcad, 0xbcad,
+    0xbcad, 0xda2f, 0x29cd, 0xbd41, 0xa0a9, 0x51af,
+)
+fv_relocs = {}
+for segment in __import__("q8b_kernel_abi").macho(fv_raw)["segments"]:
+    for sec in segment["sections"]:
+        if sec["va"] <= fv_va < sec["va"] + sec["size"]:
+            ro, rc = _struct.unpack_from("<2I", fv_raw, sec["command_offset"] + 56)
+            for i in range(rc):
+                off, bits = _struct.unpack_from("<2I", fv_raw, ro + i * 8)
+                if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                    fv_relocs[sec["va"] + off] = (
+                        fv_syms[bits & 0xffffff][0],
+                        _struct.unpack_from("<Q", fv_raw, sec["fileoff"] + off)[0],
+                    )
+for idx, disc in enumerate(fv_expected):
+    entry = fv_relocs.get(fv_va + idx * 8)
+    require(entry is not None, f"_gQ8BFVServices slot {idx} missing authenticated relocation")
+    name, word = entry
+    require(word >> 63 and ((word >> 48) & 7) == 0 and ((word >> 32) & 0xffff) == disc,
+            f"_gQ8BFVServices slot {idx} ({name}) PAC mismatch: word={word:#x} expected disc={disc:#x}")
+
+keyevents_late = OUT / "Q8BKeyStoreEvents.late.o"
 run([
     llvm / "llvm-objcopy",
     "--remove-section=__DATA,__mod_init_func",
-    "--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
+    "--globalize-symbol=__GLOBAL__sub_I_Q8BKeyStoreEvents.cpp",
     keyevents_obj, keyevents_late,
 ])
 

@@ -284,7 +284,7 @@ private:
     }
 
     // Q8B DT low DRAM starts at 2 GiB. The 6 GiB and 12256 MiB DarwinBoot
-    // windows end below 16 GiB (../../docs/m4.md). XNU's pmap_valid_page()
+    // windows end below 16 GiB (../../docs/desktop-graphics-session.md). XNU's pmap_valid_page()
     // also covers adopted low pages and rejects EFI holes and refused pages.
     static constexpr uint64_t kFirst = 0x80000000ULL, kLimit = 0x400000000ULL;
     static constexpr unsigned kPage = 4096, kCpuPage = 16384, kBlock = 1u << 21, kGiB = 1u << 30;

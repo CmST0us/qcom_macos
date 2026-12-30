@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the SC8280XP GPU in the selected XNU tree, away from the M4 baseline."""
+"""Build the SC8280XP Adreno 690 GPU in the selected XNU tree, isolated from the CPU-Metal baseline."""
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
@@ -13,7 +13,7 @@ from q8b_kernel_abi import DEVICE, KITS, ROOT, compile_kernel, llvm, run, sdk
 from kernel_target import TRIPLE
 
 sys.path.insert(0, str(DEVICE.parent / "scripts/20-kernel"))
-import m5_firmware  # noqa: E402
+import adreno_firmware  # noqa: E402
 
 UNIXNU = DEVICE.parent / "third_party/UniXNU"
 PATCHES = DEVICE / "patches/gpu"
@@ -26,11 +26,11 @@ COMPONENTS = (
 def firmware_object(output):
     firmware = Path(os.environ["Q8B_ADRENO_FIRMWARE"])
     assembly = [".section __DATA_CONST,__const"]
-    for name, symbol in zip(m5_firmware.FIRMWARE, ("gmu", "sqe", "zap"), strict=True):
+    for name, symbol in zip(adreno_firmware.FIRMWARE, ("gmu", "sqe", "zap"), strict=True):
         path = firmware / name
         if not path.is_file():
-            raise SystemExit("Run make m5-firmware or supply the pinned GPU firmware in dl/q8b-m5")
-        m5_firmware.check(path)
+            raise SystemExit("Run make adreno-firmware or supply the pinned GPU firmware in dl/q8b-adreno")
+        adreno_firmware.check(path)
         label = "_q8b_a690_" + symbol
         assembly.extend([".p2align 4", ".globl " + label, label + ":",
                          ".incbin " + json.dumps(str(path)), label + "_end:",
@@ -95,7 +95,7 @@ def build_adreno():
         inputs += sorted(KITS.glob("Q8BAdreno*.h")) + sorted(KITS.glob("Q8BGmu*.h"))
         inputs.append(KITS / "Q8BScanout.h")
         report = {path.name: sha256(path.read_bytes()).hexdigest() for path in inputs}
-        report.update({name: pair[1] for name, pair in m5_firmware.FIRMWARE.items()})
+        report.update({name: pair[1] for name, pair in adreno_firmware.FIRMWARE.items()})
         (output / "build-report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     print(f"PASS: SC8280XP Adreno 690 ({len(objects)} objects, signed board firmware, 4 KiB GPU pages)")
     return objects

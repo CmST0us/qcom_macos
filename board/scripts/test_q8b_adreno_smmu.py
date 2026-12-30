@@ -70,7 +70,7 @@ def build_and_test(work):
     package = ROOT / "board/package"
     tests = ROOT / "board/scripts"
     firmware = UPSTREAM / "kits/AdrenoFirmware"
-    cache = Path(os.environ.get("Q8B_DL_DIR") or ROOT / "dl").resolve() / "q8b-m5"
+    cache = Path(os.environ.get("Q8B_DL_DIR") or ROOT / "dl").resolve() / "q8b-adreno"
     run("clang", "-std=c11", *FLAGS, tests / "test_q8b_gmu.c", package / "Q8BGmu.c",
         package / "Q8BGmuVotes.c", *sorted(firmware.glob("Adreno*.c")), "-o", "gmu")
     run(work / "gmu")

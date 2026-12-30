@@ -1,35 +1,36 @@
 .PHONY: flash-edl flash-fastboot flash-adb-dev boot-once harvest os-install os-update
 
+OS_HOST_INSTALL_DIR = $(if $(filter /%,$(OS_INSTALL_DIR)),$(OS_INSTALL_DIR),$(if $(filter out/%,$(OS_INSTALL_DIR)),$(Q8B_OUT_DIR)/$(patsubst out/%,%,$(OS_INSTALL_DIR)),$(Q8B_TOP)/$(OS_INSTALL_DIR)))
 os-install os-update:
-	@"$(Q8B_PYTHON)" -I -B "$(OS_INSTALL_DIR)/Q8B-Install.zip" \
+	@"$(Q8B_PYTHON)" -I -B "$(OS_HOST_INSTALL_DIR)/Q8B-Install.zip" \
 		$(if $(filter os-install,$@),--install,--update) $(FLASH_ARGS)
 
-.PHONY: m4-console m4-slirp
-M4_NET ?= 0
+.PHONY: trial-console uart-slirp
+UART_NET ?= 0
 
-.PHONY: m4-preflight m4-cycle
-ifeq ($(M6_PEER),1)
-m4-preflight m4-cycle: m6-peer
+.PHONY: bench-preflight bench-trial
+ifeq ($(BLE_PEER),1)
+bench-preflight bench-trial: ble-host-peer
 endif
-m4-preflight m4-cycle:
-	@Q8B_MAKE="$(M3B_SUBMAKE)" Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u -B \
-		./scripts/40-deploy/m4-cycle.py $(if $(filter m4-preflight,$@),--preflight,)
+bench-preflight bench-trial:
+	@Q8B_MAKE="$(TRIAL_SUBMAKE)" Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u -B \
+		./scripts/40-deploy/run-bench-trial.py $(if $(filter bench-preflight,$@),--preflight,)
 
-m4-slirp:
+uart-slirp:
 	@pkg-config --atleast-version=4.9 slirp || { echo "需要 libslirp 4.9 或更高版本和 pkg-config" >&2; exit 1; }
-	@mkdir -p build/m4
+	@mkdir -p build/cpu-metal
 	@$(CC) -std=c11 -O2 -Wall -Wextra -Werror ./scripts/40-deploy/q8b-slirp.c \
-		-o build/m4/q8b-slirp $$(pkg-config --cflags --libs slirp)
+		-o build/cpu-metal/q8b-slirp $$(pkg-config --cflags --libs slirp)
 
-ifeq ($(M4_NET),1)
-m4-console: m4-slirp
+ifeq ($(UART_NET),1)
+trial-console: uart-slirp
 endif
-m4-console:
-	@"$(Q8B_PYTHON)" -u ./scripts/40-deploy/m4-console.py $(if $(filter 1,$(M4_NET)),--network,)
+trial-console:
+	@"$(Q8B_PYTHON)" -u ./scripts/40-deploy/trial-uart-console.py $(if $(filter 1,$(UART_NET)),--network,)
 
-.PHONY: m3b-backup m3b-check m3b-arm m3b-capture m3b-run
-m3b-backup m3b-check m3b-arm m3b-capture m3b-run:
-	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/m3b-device.py $(patsubst m3b-%,%,$@)
+.PHONY: dualboot-backup dualboot-check dualboot-arm dualboot-capture dualboot-run
+dualboot-backup dualboot-check dualboot-arm dualboot-capture dualboot-run:
+	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/dualboot-trial-device.py $(patsubst dualboot-%,%,$@)
 
 .PHONY: usb-arm
 usb-arm:
@@ -52,6 +53,6 @@ boot-once:
 harvest:
 	@bash "$(Q8B_TOP)/scripts/40-deploy/harvest-logs.sh" $(FLASH_ARGS)
 
-.PHONY: m4-diagnose
-m4-diagnose:
-	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/m3b-device.py diagnose
+.PHONY: data-diagnose
+data-diagnose:
+	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/dualboot-trial-device.py diagnose

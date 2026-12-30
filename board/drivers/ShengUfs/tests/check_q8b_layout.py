@@ -31,7 +31,7 @@ def sections_of(path, sections):
 def prepare_ramblock(work):
     # common.sh resolves build/ from its own location. Run the real patch chain
     # in an isolated tree, including the existing overlay and RAM trial tests.
-    prepare = Path("scripts/20-kernel/prepare-m3b-ramblock.sh")
+    prepare = Path("scripts/20-kernel/prepare-ramblock.sh")
     trial = Path("board/scripts/test_q8b_ram_trial.cpp")
     for pattern in (str(prepare), str(trial), "scripts/lib/common.sh", "board/patches/ramblock/*.patch",
                     "board/patches/ramblock/*.h", "third_party/lz4/lib/lz4.[ch]",
@@ -42,7 +42,7 @@ def prepare_ramblock(work):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, target)
     subprocess.run(["bash", work / prepare], cwd=work, check=True, timeout=60)
-    driver = work / "build/m3b/RamBlock"
+    driver = work / "build/data-boot/RamBlock"
     native = driver / "NativeRamBlock.cpp"
     (work / "TrialHost.inc").write_text(sections_of(work / trial, [
         ("#include <algorithm>", "static constexpr uint32_t blocks"),
@@ -153,7 +153,7 @@ def main():
         crypto = [] if sys.platform == "darwin" else ["-lcrypto"]
         mount = work / "RamBlockMount"
         subprocess.run([*compiler, "-I", work / "third_party/lz4/lib", TESTS / "RamBlockMount.cpp",
-                        work / "build/m3b/test-lz4.o", *crypto, "-o", mount], check=True, timeout=60)
+                        work / "build/data-boot/test-lz4.o", *crypto, "-o", mount], check=True, timeout=60)
         subprocess.run([mount], check=True, timeout=30)
         subprocess.run([*compiler, TESTS / "Q8BLayout.cpp", *crypto, "-o", binary], check=True, timeout=60)
 

@@ -13,9 +13,9 @@ import uuid
 import zlib
 from pathlib import Path
 
-import m4_standalone
+import resident_package_policy
 from ufs_layout import ARCHIVE, BLOCK, FULL, INIT_DATA, LOADER, NO_PATCH, TOOL_PINS
-from mk_esp_image import image_config, m5_metadata, read_m5_esp, sha256_file
+from mk_esp_image import image_config, adreno_metadata, read_adreno_esp, sha256_file
 
 EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 LINUX_DATA_GUID = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
@@ -369,7 +369,7 @@ def stage_esp(destination):
     info = json.loads(Path("build-info.json").read_bytes())
     if (info["layout_version"] != 2 or info["layout"] != "standalone" or info["sector_size"] != 4096
             or type(info["lun"]) is not int or info["lun"] != 0
-            or info["boot_mode"] != "auto" or info["boot_profile"] != "m5-init"):
+            or info["boot_mode"] != "auto" or info["boot_profile"] != "adreno-metal"):
         raise SystemExit("Expected a standalone Q8B GPT v2 release")
     metadata = image.lstat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != SIZES["efi"]:
@@ -441,7 +441,7 @@ def write_install_files(directory):
     return [*files, *TOOL_PINS]
 
 
-def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
+def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
     size = image.stat().st_size
     with image.open("rb") as stream:
         bpb = stream.read(512)
@@ -449,14 +449,14 @@ def validate_m5_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
             or meta.get("bytes") != size or meta.get("sectors_4k") != size // 4096
             or meta.get("mib") != size // (1 << 20)):
         raise SystemExit("M5 ESP size or FAT sector size mismatch")
-    staged = read_m5_esp(image, usb_fastboot=meta["usb_fastboot"])
-    data = meta["m3b"]
-    graphics = meta["m5"]
+    staged = read_adreno_esp(image, usb_fastboot=meta["usb_fastboot"])
+    data = meta["storage"]
+    graphics = meta["native_graphics"]
     legacy = data.get("log_reserve_mib") == 1024
-    actual = m5_metadata(staged, graphics["original_trustcache_sha256"], data["data_volume_uuid"],
+    actual = adreno_metadata(staged, graphics["original_trustcache_sha256"], data["data_volume_uuid"],
                          usb_host=usb_host, dpu_mode=dpu_mode, video=video, legacy=legacy)
     if not legacy and "data_pages" in data:
-        from m4_seed_layout import packed_ramdisk
+        from apfs_seed_layout import packed_ramdisk
         identity = packed_ramdisk.seed_identity(*packed_ramdisk.regions(staged["scratch-data.img"]))
         if (data.get("seed_identity") != identity or data["data_pages"] != FULL.data_pages
                 or data.get("log_reserve_mib") != FULL.log_reserve_mib):
@@ -490,15 +490,15 @@ def main() -> int:
     ap.add_argument("--usb-fastboot", action="store_true")
     ap.add_argument("--usb-host", action="store_true")
     ap.add_argument("--copy-userdata", action="store_true", help="Copy userdata-root.img instead of creating a portable relative symlink")
-    args = m4_standalone.parse_standalone_args(ap)
+    args = resident_package_policy.parse_standalone_args(ap)
 
     cfg = image_config(args.config, args.dpu)
     layout = cfg["Q8B_FLASH_LAYOUT"]
     profile = cfg["Q8B_BOOT_PROFILE"]
-    resident = profile in m4_standalone.RESIDENT_PROFILES
-    native = profile == "m5-init"
+    resident = profile in resident_package_policy.RESIDENT_PROFILES
+    native = profile == "adreno-metal"
     if args.video and not native:
-        raise SystemExit("--video requires m5-init")
+        raise SystemExit("--video requires adreno-metal")
     if layout != "standalone":
         raise SystemExit(f"edl-bundle requires Q8B_FLASH_LAYOUT=standalone (got {layout}); dualboot preserves Ubuntu on sda2")
 
@@ -542,17 +542,17 @@ def main() -> int:
         if meta.get("usb_fastboot") is not args.usb_fastboot or meta.get("sha256") != esp_sha:
             raise SystemExit("Rebuild the matching ESP before bundling")
     if persistent:
-        if (profile == "m4-init") != ("m4" in meta) or native != ("m5" in meta):
+        if (profile == "cpu-metal") != ("cpu_graphics" in meta) or native != ("native_graphics" in meta):
             raise SystemExit("Rebuild the ESP for the selected M3b, M4 or M5 profile")
         if resident:
             if (meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
                     or meta.get("fat_bps") != 512 or not meta.get("has_data_ramdisk")):
                 raise SystemExit("Resident graphics require a standalone 512-byte FAT ESP with Data")
             if native:
-                validate_m5_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
+                validate_adreno_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
             else:
-                m4_standalone.validate_boot_args(meta["m4"]["boot_args"], usb_host=args.usb_host)
-        data = meta.get("m3b", {})
+                resident_package_policy.validate_boot_args(meta["cpu_graphics"]["boot_args"], usb_host=args.usb_host)
+        data = meta.get("storage", {})
         if native:
             if data.get("data_pages") != FULL.data_pages or data.get("log_reserve_mib") != FULL.log_reserve_mib:
                 raise SystemExit("Rebuild the M5 ESP for the full UFS layout")
@@ -639,11 +639,11 @@ def main() -> int:
         "sha256": hashes,
     }
     if persistent:
-        info["m3b"] = data
+        info["storage"] = data
     if native:
-        info.update(layout_version=2, partitions=FULL.partitions(), m5=meta["m5"])
+        info.update(layout_version=2, partitions=FULL.partitions(), native_graphics=meta["native_graphics"])
     elif resident:
-        info["m4"] = meta["m4"]
+        info["cpu_graphics"] = meta["cpu_graphics"]
     (args.out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     print(f"[edl-bundle] PASS: {args.out_dir} (lun=0, sector=4096, efi={efi_first}..{efi_last}, userdata={ud_first}..{ud_last})")
     return 0

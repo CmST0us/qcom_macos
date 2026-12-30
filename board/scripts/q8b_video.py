@@ -13,15 +13,15 @@ from q8b_iris import DEFINES, IRIS, LINUX, MEDIA_CXX_FLAGS, SHENG, THIRD, prepar
 from q8b_kernel_abi import DEVICE, KITS, ROOT, compile_kernel, llvm, run, sdk
 
 sys.path.insert(0, str(DEVICE.parent / "scripts/20-kernel"))
-import m7_firmware  # noqa: E402
+import iris_firmware  # noqa: E402
 
 IPC = THIRD / "UniXNU-sm8550-common/kits/Sm8550Platform/ipc"
 SMMU = THIRD / "UniXNU/kits/ArmSmmu4K"
 
 
 def firmware_object(output):
-    image = Path(os.environ["Q8B_VIDEO_FIRMWARE"]) / m7_firmware.NAME
-    m7_firmware.check(image)
+    image = Path(os.environ["Q8B_VIDEO_FIRMWARE"]) / iris_firmware.NAME
+    iris_firmware.check(image)
     source = output / "q8b-vpu.S"
     # The collection has < 512 KiB left in __DATA_CONST. Native prelink
     # places the read-only __TEXT constants in its expandable __NATIVE_RODATA.
@@ -29,7 +29,7 @@ def firmware_object(output):
         ".section __TEXT,__const\n.p2align 4\n.globl _q8b_iris_firmware\n"
         "_q8b_iris_firmware:\n.incbin " + json.dumps(str(image)) + "\n"
         ".globl _q8b_iris_firmware_size\n.p2align 3\n_q8b_iris_firmware_size:\n"
-        f".quad {m7_firmware.SIZE}\n")
+        f".quad {iris_firmware.SIZE}\n")
     obj = source.with_suffix(".o")
     run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-mkernel", "-c", source, "-o", obj])
     return obj
@@ -75,7 +75,7 @@ def build_video():
                    IRIS / "tools/source-lock.json", *LINUX.glob("*.h"), *SMMU.glob("ArmSmmu4K*.h")]
         report = {str(path.relative_to(work if path.is_relative_to(work) else DEVICE.parent)):
                   sha256(path.read_bytes()).hexdigest() for path in inputs}
-        report[m7_firmware.NAME] = m7_firmware.SHA256
+        report[iris_firmware.NAME] = iris_firmware.SHA256
         (output / "build-report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     print(f"PASS: SC8280XP Iris Gen2 ({len(objects)} objects, PAS 9 firmware, VideoToolbox)")
     return objects

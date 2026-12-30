@@ -60,20 +60,19 @@ LegacySafety ==
 
 \* Use exercises the existing host, raw Fastboot and runtime paths.
 \* A deployment models one invocation, including the final readback.
-Installs == {"Install", "Personal"}
-Operations == Installs \cup {"Update", "Use"}
+\* First install writes only the blank Q8BINIT2 Data marker; accounts are
+\* created on-device via Apple Setup Assistant on first boot.
+Operations == {"Install", "Update", "Use"}
 MixedTables == {"OldPrimary", "OldBackup", "Hybrid"}
 BadPair == MixedTables \cup {"LegacyPair"}
 GptCuts == {"TornBackup", "AfterBackup", "ReinstallCut", "TornPrimary", "AfterPrimary"}
-PrivateCuts == {"AfterPending", "AfterPages", "AfterBitmap", "TornHeader"}
 BadInitReadback == {"ZeroInit", "DirtyInit"}
 Cases(op) ==
   CASE op = "Use" -> {"OK"} \cup MixedTables
     [] op = "Update" -> {"OK", "WrongLun", "BadMedia", "BadStore", "SystemMismatch",
-                          "ChangedStore", "ChangedGPT", "PersonalRequested"} \cup BadPair
+                          "ChangedStore", "ChangedGPT"} \cup BadPair
     [] OTHER -> {"OK", "WrongLun", "BadMedia", "MissingMedia", "SameSystem", "Readback", "ChangedGPT",
-                 "Reinstall", "BlankDisk"} \cup GptCuts \cup
-                (IF op = "Personal" THEN PrivateCuts ELSE BadInitReadback)
+                 "Reinstall", "BlankDisk"} \cup GptCuts \cup BadInitReadback
 
 VARIABLES layout, operation, fault, phase, writtenRegions, backupsPresent,
           loopSectorSize, earlyLba, runtimeRegion, tx
@@ -145,7 +144,7 @@ RuntimeStep ==
 Preflight ==
   /\ phase = "Preflight" /\ UNCHANGED <<tx, writtenRegions>>
   /\ phase' = CASE fault \in {"WrongLun", "BadMedia"} -> "Rejected"
-                [] Updating /\ (tx.gpt # NewPair \/ fault \in {"BadStore", "PersonalRequested"}) -> "Rejected"
+                [] Updating /\ (tx.gpt # NewPair \/ fault = "BadStore") -> "Rejected"
                 [] OTHER -> "System"
 
 \* Compare each 1 GiB segment and the short tail before extracting it.
@@ -176,26 +175,15 @@ SystemPiece ==
 \* Q8BINIT2 denotes the complete init-data-v2.bin block (8 bytes of magic
 \* and 4088 zero bytes). DirtyInit has the magic but nonzero padding.
 DataInitReadback ==
-  CASE operation = "Personal" -> "Q8BPEND1"
-    [] fault \in BadInitReadback -> fault
-    [] OTHER -> "Q8BINIT2"
+  IF fault \in BadInitReadback THEN fault ELSE "Q8BINIT2"
 
 InstallData ==
   \/ /\ phase = "ClearLogs" /\ phase' = "DataInit" /\ UNCHANGED tx
      /\ writtenRegions' = writtenRegions \cup {"EarlyLog", "BootLog"}
   \/ /\ phase = "DataInit"
-     /\ phase' = CASE DataInitReadback \in BadInitReadback \/ fault = "AfterPending" -> "Rejected"
-                   [] operation = "Install" -> "ESP"
-                   [] OTHER -> "Pages"
+     /\ phase' = IF DataInitReadback \in BadInitReadback THEN "Rejected" ELSE "ESP"
      /\ writtenRegions' = writtenRegions \cup {"DataHeader"}
      /\ tx' = [tx EXCEPT !.header = DataInitReadback]
-  \/ /\ phase = "Pages" /\ phase' = IF fault = "AfterPages" THEN "Rejected" ELSE "Bitmap"
-     /\ writtenRegions' = writtenRegions \cup {"DataPages"} /\ UNCHANGED tx
-  \/ /\ phase = "Bitmap" /\ phase' = IF fault = "AfterBitmap" THEN "Rejected" ELSE "Commit"
-     /\ writtenRegions' = writtenRegions \cup {"DataBitmap"} /\ UNCHANGED tx
-  \/ /\ phase = "Commit" /\ phase' = IF fault = "TornHeader" THEN "Rejected" ELSE "ESP"
-     /\ tx' = [tx EXCEPT !.header = IF fault = "TornHeader" THEN "Torn" ELSE "SHNGDATA"]
-     /\ UNCHANGED writtenRegions
 
 Publish ==
   \/ /\ phase = "ESP" /\ phase' = IF Updating THEN "Verify" ELSE "BackupGPT"
@@ -208,7 +196,7 @@ Publish ==
      /\ phase' = IF fault \in {"TornPrimary", "AfterPrimary"} THEN "Probe" ELSE "Verify"
   \/ /\ phase = "Verify" /\ UNCHANGED <<tx, writtenRegions>>
      /\ phase' = IF tx.gpt = NewPair /\ fault \notin {"ChangedStore", "ChangedGPT"} /\
-                    tx.header = (CASE Updating -> "Original" [] operation = "Personal" -> "SHNGDATA" [] OTHER -> "Q8BINIT2")
+                    tx.header = (IF Updating THEN "Original" ELSE "Q8BINIT2")
                  THEN "Done" ELSE "Rejected"
 
 Next ==
@@ -224,11 +212,11 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 TypeOK ==
   /\ layout \in Layouts /\ operation \in Operations /\ fault \in Cases(operation)
   /\ phase \in Terminals \cup {"Host", "Runtime", "Preflight", "System", "ClearLogs", "DataInit",
-                             "Pages", "Bitmap", "Commit", "ESP", "BackupGPT", "PrimaryGPT", "Probe", "Verify"}
+                             "ESP", "BackupGPT", "PrimaryGPT", "Probe", "Verify"}
   /\ writtenRegions \subseteq Regions /\ backupsPresent \in BOOLEAN /\ loopSectorSize \in {0, 512}
   /\ runtimeRegion \in {"None", "EarlyLog", "BootLog", "DataStore", "Export"}
   /\ tx.gpt \in [1..2 -> Layouts \cup {"Hybrid", "Invalid", "Empty"}]
-  /\ tx.header \in {"Original", "Q8BINIT2", "Q8BPEND1", "Torn", "SHNGDATA"} \cup BadInitReadback
+  /\ tx.header \in {"Original", "Q8BINIT2"} \cup BadInitReadback
   /\ 0 <= tx.skipped /\ tx.skipped <= tx.verified /\ tx.verified <= ShngRootBlocks
 
 SpiNorBootloaderImmutable == writtenRegions \cap {"SpiNorXblUefi", "GuardGap"} = {}
@@ -254,7 +242,7 @@ AccessCoverage ==
         /\ ENABLED (Next /\ phase' = "Runtime" /\ runtimeRegion' = "BootLog")
         /\ ENABLED (Next /\ phase' = "Runtime" /\ runtimeRegion' = "DataStore")
         /\ (ENABLED (Next /\ phase' = "Runtime" /\ runtimeRegion' = "Export")) = (layout \in Legacy))
-  /\ (phase = "System" /\ operation \in Installs /\ fault = "OK" =>
+  /\ (phase = "System" /\ operation = "Install" /\ fault = "OK" =>
         /\ ENABLED (Next /\ tx'.skipped = tx.skipped + PieceSize)
         /\ ENABLED (Next /\ tx'.skipped = tx.skipped /\ "ShngRoot" \in writtenRegions'))
 
@@ -267,33 +255,22 @@ DeploymentSafety ==
   /\ (phase = "Done" => ("ShngRoot" \in writtenRegions) = (tx.skipped < ShngRootBlocks))
   /\ (fault \in {"SameSystem", "MissingMedia"} => "ShngRoot" \notin writtenRegions)
   /\ (fault = "BlankDisk" => tx.skipped = 0)
-  /\ (fault \in BadPair \cup {"WrongLun", "BadMedia", "BadStore", "PersonalRequested", "SystemMismatch"} =>
+  /\ (fault \in BadPair \cup {"WrongLun", "BadMedia", "BadStore", "SystemMismatch"} =>
         writtenRegions = {})
   /\ (phase = "Recognized" => tx.gpt = NewPair)
 
 DataInitSafety ==
-  /\ (operation = "Install" => writtenRegions \cap {"DataPages", "DataBitmap"} = {})
+  /\ writtenRegions \cap {"DataPages", "DataBitmap"} = {}
   /\ (tx.header = "Q8BINIT2" => operation = "Install" /\ "DataHeader" \in writtenRegions)
-  /\ (tx.header = "Q8BPEND1" => operation = "Personal" /\ "DataHeader" \in writtenRegions)
-  /\ (tx.header = "SHNGDATA" => operation = "Personal" /\
-        {"DataHeader", "DataPages", "DataBitmap"} \subseteq writtenRegions)
-  /\ (phase \in {"Pages", "Bitmap", "Commit"} => tx.header = "Q8BPEND1")
-  /\ (operation \in Installs /\ (phase = "ESP" \/ "ESP" \in writtenRegions) =>
-        tx.header = (IF operation = "Personal" THEN "SHNGDATA" ELSE "Q8BINIT2"))
-  /\ (phase = "Rejected" /\ fault \in PrivateCuts => tx.header \in {"Q8BPEND1", "Torn"} /\ "ESP" \notin writtenRegions)
+  /\ (operation = "Install" /\ (phase = "ESP" \/ "ESP" \in writtenRegions) =>
+        tx.header = "Q8BINIT2")
   /\ (fault \in BadInitReadback => writtenRegions \cap {"ESP", "BackupGPT", "GPT"} = {})
 
 PublicationOrder ==
-  [][ /\ ("DataHeader" \in writtenRegions' \ writtenRegions => phase = "DataInit" /\ operation \in Installs)
-      /\ ("DataPages" \in writtenRegions' \ writtenRegions => phase = "Pages" /\ tx.header = "Q8BPEND1")
-      /\ ("DataBitmap" \in writtenRegions' \ writtenRegions => phase = "Bitmap" /\ "DataPages" \in writtenRegions)
-      /\ (phase' = "Pages" => phase = "DataInit" /\ operation = "Personal" /\ tx'.header = "Q8BPEND1")
-      /\ (phase' = "Bitmap" => phase = "Pages" /\ "DataPages" \in writtenRegions')
-      /\ (phase' = "Commit" => phase = "Bitmap" /\ "DataBitmap" \in writtenRegions')
-      /\ (tx'.header # tx.header => phase = "DataInit" \/ (phase = "Commit" /\ tx.header = "Q8BPEND1"))
-      /\ (phase' = "ESP" => phase = (CASE Updating -> "System" [] operation = "Personal" -> "Commit"
-                                       [] OTHER -> "DataInit"))
-      /\ (phase' = "BackupGPT" => phase = "ESP" /\ operation \in Installs)
+  [][ /\ ("DataHeader" \in writtenRegions' \ writtenRegions => phase = "DataInit" /\ operation = "Install")
+      /\ (tx'.header # tx.header => phase = "DataInit")
+      /\ (phase' = "ESP" => phase = (IF Updating THEN "System" ELSE "DataInit"))
+      /\ (phase' = "BackupGPT" => phase = "ESP" /\ operation = "Install")
       /\ (phase' = "PrimaryGPT" => phase = "BackupGPT" /\ tx'.gpt[2] = "StandaloneV2")
       /\ (tx'.gpt[1] # tx.gpt[1] => phase = "PrimaryGPT" /\ "BackupGPT" \in writtenRegions)
       /\ (tx'.gpt[2] # tx.gpt[2] => phase = "BackupGPT")
@@ -313,8 +290,5 @@ InterruptionCoverage ==
   /\ (phase = "Preflight" /\ fault = "AfterBackup") ~> (phase = "Probe" /\ tx.gpt[1] # tx.gpt[2])
   /\ (phase = "Preflight" /\ fault = "ReinstallCut") ~> (phase = "Probe" /\ tx.gpt = NewPair /\ "GPT" \notin writtenRegions)
   /\ (phase = "Preflight" /\ fault \in BadInitReadback) ~> (phase = "Rejected" /\ tx.header = fault)
-  /\ (phase = "Preflight" /\ fault \in PrivateCuts) ~> (tx.header = "Q8BPEND1")
-  /\ (phase = "Preflight" /\ fault = "AfterPages") ~> ("DataPages" \in writtenRegions /\ tx.header = "Q8BPEND1")
-  /\ (phase = "Preflight" /\ fault = "AfterBitmap") ~> ("DataBitmap" \in writtenRegions /\ tx.header = "Q8BPEND1")
 
 =============================================================================

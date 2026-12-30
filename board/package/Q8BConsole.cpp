@@ -573,7 +573,7 @@ static bool configureConsole() {
     if (PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt)) {
 #ifdef Q8B_BOOT_BENCH
         if (!benchBoot(attempt)) return false;
-        snprintf(tag, sizeof tag, "m3b-%08x", (unsigned)attempt);
+        snprintf(tag, sizeof tag, "q8b-%08x", (unsigned)attempt);
         commissioning = true;
         return true;
 #else
@@ -581,7 +581,7 @@ static bool configureConsole() {
 #endif
     }
     if (!PE_parse_boot_argn("q8b-uart", &enabled, sizeof enabled) || enabled != 1 ||
-        !PE_parse_boot_argn("build-tag", tag, sizeof tag) || strlen(tag) != 12 || strncmp(tag, "m3b-", 4))
+        !PE_parse_boot_argn("build-tag", tag, sizeof tag) || strlen(tag) != 12 || strncmp(tag, "q8b-", 4))
         return false;
     unsigned ram = 0, persistent = 1;
     networkAllowed = q8b_persistent_login() ||

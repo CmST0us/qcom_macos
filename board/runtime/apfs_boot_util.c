@@ -23,6 +23,11 @@
 #include <sysexits.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <xpc/xpc.h>
+#endif
 
 #define DATA_VOLUME "/System/Volumes/Data"
 #define USER_TEMPLATE "/Library/User Template"
@@ -546,8 +551,85 @@ static void prepare_radio(const fsid_t *data)
     if (options.wmt_only || options.h4) load_radio_firmware(data, options.h4);
 }
 
+#if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)
+static void refuse_mach_service(const char *name)
+{
+    xpc_connection_t listener = xpc_connection_create_mach_service(
+        name, dispatch_get_main_queue(), XPC_CONNECTION_MACH_SERVICE_LISTENER);
+    if (!listener) return;
+    xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
+        if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
+        xpc_connection_set_event_handler((xpc_connection_t)peer, ^(xpc_object_t event) { (void)event; });
+        xpc_connection_activate((xpc_connection_t)peer);
+        xpc_connection_cancel((xpc_connection_t)peer);
+    });
+    xpc_connection_activate(listener);
+}
+
+static void refuse_each_mach_service(const void *key, const void *value, void *context)
+{
+    (void)value;
+    (void)context;
+    char name[256];
+    if (CFGetTypeID(key) == CFStringGetTypeID() &&
+        CFStringGetCString(key, name, sizeof name, kCFStringEncodingUTF8)) {
+        refuse_mach_service(name);
+    }
+}
+
+static int run_absent_daemon_standin(const char *label)
+{
+    char path[512];
+    if (!label || snprintf(path, sizeof path, "/System/Library/LaunchDaemons/%s.plist", label) >= (int)sizeof path)
+        return EX_CONFIG;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    CFReadStreamRef stream = url ? CFReadStreamCreateWithFile(NULL, url) : NULL;
+    CFPropertyListRef job = NULL;
+    if (stream && CFReadStreamOpen(stream)) {
+        job = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+        CFReadStreamClose(stream);
+    }
+    if (stream) CFRelease(stream);
+    if (url) CFRelease(url);
+    if (job) {
+        if (CFGetTypeID(job) == CFDictionaryGetTypeID()) {
+            CFTypeRef services = CFDictionaryGetValue(job, CFSTR("MachServices"));
+            if (services && CFGetTypeID(services) == CFDictionaryGetTypeID())
+                CFDictionaryApplyFunction(services, refuse_each_mach_service, NULL);
+        }
+        CFRelease(job);
+    }
+    dispatch_main();
+}
+
+static void prepare_absent_standin(const fsid_t *data)
+{
+    int ngpu = open(DATA_VOLUME "/private/var/ngpu", O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (ngpu < 0) return;
+    if (!check_filesystem(ngpu, data) && (!mkdirat(ngpu, "bin", 0755) || errno == EEXIST)) {
+        int bindir = openat(ngpu, "bin", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int shimdir = openat(ngpu, "bootshim", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (bindir >= 0 && shimdir >= 0 &&
+            !check_filesystem(bindir, data) && !check_filesystem(shimdir, data)) {
+            (void)unlinkat(bindir, "unixnu-absentd", 0);
+            (void)linkat(shimdir, "apfs_boot_util", bindir, "unixnu-absentd", 0);
+        }
+        if (shimdir >= 0) close(shimdir);
+        if (bindir >= 0) close(bindir);
+    }
+    close(ngpu);
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)
+    if (argc == 1) {
+        const char *service_label = getenv("XPC_SERVICE_NAME");
+        if (service_label && service_label[0] != '\0')
+            return run_absent_daemon_standin(service_label);
+    }
+#endif
     if (argc != 2 || (strcmp(argv[1], "1") && strcmp(argv[1], "2")))
         return EX_USAGE;
 
@@ -559,6 +641,9 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "1")) {
         dprintf(STDERR_FILENO, "q8b-data: bsize=%u blocks=%llu available=%llu writable=1\n",
                 data.f_bsize, (unsigned long long)data.f_blocks, (unsigned long long)data.f_bavail);
+#if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)
+        prepare_absent_standin(&data.f_fsid);
+#endif
         prepare_scanout(&data.f_fsid);
         prepare_radio(&data.f_fsid);
     }

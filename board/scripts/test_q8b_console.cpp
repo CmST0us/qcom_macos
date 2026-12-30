@@ -42,7 +42,7 @@ static void thread_terminate(thread_t) {}
 #include "../package/Q8BConsole.cpp"
 
 namespace {
-const std::string prefix = "Q8B m3b-1234abcd ";
+const std::string prefix = "Q8B q8b-1234abcd ";
 const char *radio = "[q8b-radio] stage=7 rc=0";
 const char *lan = "[q8b-lan] stop=1 ready=3 idle=3 master=0";
 const char *graphics = "[q8b-gpu] mode=4 stage=92";
@@ -185,7 +185,7 @@ static void residentBoot() {
         assert(!configureConsole() && !tag[0]);
         args.erase(key);
     }
-    assert(configureConsole() && commissioning && !networkAllowed && !strcmp(tag, "m3b-1234abcd"));
+    assert(configureConsole() && commissioning && !networkAllowed && !strcmp(tag, "q8b-1234abcd"));
     assert(q8b_console_receipt("QBH1 test") == -1);
     releaseUart();
     assert(q8b_console_receipt("QBH1 test") && wire == row("QBH1 test"));
@@ -235,7 +235,7 @@ int main(int argc, char **argv) {
         residentBoot();
         return 0;
     }
-    strcpy(tag, "m3b-1234abcd");
+    strcpy(tag, "q8b-1234abcd");
     if (scenario == "partial" || scenario == "stalled") {
         releaseUart();
         q8b_gpu_request_uart();

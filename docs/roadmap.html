@@ -434,77 +434,79 @@ const previousBaselines = ["d6b4afd", "d2beeab"];
 const priorNotes = {
   "OS-1":"已核验 119 GiB 原盘备份。独占冷启进入初始设置。连续三次驱动缺失后，第四次自动进入 USB Fastboot。回刷后约 33 秒收到健康回执，Data 代次和已提交页保留。",
   "FS-1":"三次冷启动验证了同一目录的新建、改名与删除，APFS 标识 51141。普通文件的内容和权限仍需复核。",
-  "ID-1":"预置管理员已通过原生登录。空白持久卷的个人建账仍待验证。"
+  "ID-1":"早期预置管理员已通过原生登录；现已在 GPT v2 空白持久卷打通板端设置助理离线建账、首次设密、Secure Token 与系统设置改密。"
 };
 const evidence = {
   boot: {
     title: "独占 UFS 首装与 USB 救援",
     kind: "真机通过",
-    fact: "空盘首装使用约 12.54 GB 的 ZIP 和 XZ，在 127.98 GB UFS 上写入并回读 17 段系统内容，含账户和引导共写入 18.15 GB。同版重装可单用约 120 MB 的 ZIP，实测复用全部 17 段，写入约 542 MB。",
+    fact: "空盘首装使用约 12.53 GB 的 ZIP 和 XZ，在 127.98 GB UFS 上写入并回读 17 段系统内容。构建与安装系统现已收敛为跨平台单一板端建账路径：约 106.83 MB 的 Q8B-Install.zip --install 复用板上匹配段并写入空白 Q8BINIT2 表头、EFI 与 GPT（同版重装写入约 537 MB）。",
     gap: "五次密码登录已在装机内核通过。正式版实体键鼠登录和十次独立冷启见 OS-2。",
-    command: "make os1-verify\nmake os-install",
+    command: "make verify-release\nmake os-install",
     result: "空盘安装耗时 31 分 56 秒。主备 GPT、正式 EFI、整镜像摘要和 109.80 GB APFS 复核通过。第一代个人卷提交 67 页，首次上电 50.65 秒收到回执 0f9503dd。",
-    refs: ["空盘首装实测|./milestones.md#空盘首次安装", "发布与救援操作|../README.md", "发布包核验|../scripts/50-verify/os1-release.py"]
+    refs: ["空盘首装实测|./milestones.md#空盘首次安装", "发布与救援操作|../README.md", "发布包核验|../scripts/50-verify/verify-resident-release.py"]
   },
   counter: {
     title: "回执已配对，第 4 次自动救援",
     kind: "部分验证",
     fact: "真机冷启时 EFI 接受前一轮代号，计数归零并复用原 Data。将 DarwinBoot 临时移出加载路径，连续 3 次冷启失败，第 4 次自动进入 USB Fastboot。从宿主回刷驱动并复核 SHA-256 通过。",
     gap: "装机时使用串口观察和输入。还需断开调试连接，连续 10 次冷启，在同一账户下用实体键鼠登录。",
-    command: "make os2-capture OS2_CAPTURE=backups/os1/install-1229/resume OS2_PREVIOUS=backups/os1/install-1229/setup OS2_EXPECT=resume",
+    command: "make verify-resident-capture READBACK_CAPTURE=backups/os1/install-1229/resume PREVIOUS_CAPTURE=backups/os1/install-1229/setup CAPTURE_EXPECT=resume",
     result: "0f78c607 → 0f78c608，Data 从首次初始化变为续用，两轮均无写入错误。救援回读为 FASTBOOT_FAILSAFE，计数 3。",
-    refs: ["引导计数|../firmware/loader/q8b_start.c", "内核回执|../board/package/Q8BBootHealth.h", "连续启动|../scripts/50-verify/os2-capture.py", "启动模型|../specs/tla/BootPipelineLifecycle.tla"]
+    refs: ["引导计数|../firmware/loader/q8b_start.c", "内核回执|../board/package/Q8BBootHealth.h", "连续启动|../scripts/50-verify/verify-resident-capture.py", "启动模型|../specs/tla/BootPipelineLifecycle.tla"]
   },
   rollback: {
     title: "升级中断与版本回退已在虚拟盘复现", kind: "部分验证",
     fact: "两版的 GPT、根镜像和 Data 身份一致。在首个不同的 4 KiB 块中断写入后恢复 A，再切换到 B 并回退到 A。四次回读含合成标记的 Data 窗口，摘要完全一致。",
     gap: "专盘上还需逐版登录同一账户，核对实际文件、权限及设置，并记录中断后的恢复耗时。",
-    command: "make Q8B_BACKEND=host os3-rehearsal OS1_BASELINE=backups/os1/d11350a-fixed",
+    command: "make Q8B_BACKEND=host rehearse-esp-upgrade UPGRADE_BASELINE=backups/os1/d11350a-fixed",
     result: "A 为补齐内存参数的 d11350a，B 为 d6b4afd。覆盖同一根镜像上的 ESP 切换。",
-    refs: ["回退记录|./milestones.md","演练脚本|../scripts/50-verify/os1-rehearsal.py"]
+    refs: ["回退记录|./milestones.md","演练脚本|../scripts/50-verify/rehearse-ufs-install.py"]
   },
   data: {
     title: "个人账户、权限和大文件跨冷启动保留",
     kind: "真机通过",
     fact: "Data 逻辑容量 109,801,422,848 字节。首次登录时 df -H 显示 107 GB 可用。普通文件从 9 字节追加到 18 字节，修改前后 SHA-256 分别匹配宿主计算值，编号 50413，属主与组 501/20，权限 0640。",
     gap: "继续验证真实项目工作集、容量压力和写入中断。100 GiB 偏移测试只写了 9 字节。",
-    command: "make ufs-layout\npython3 -B scripts/50-verify/test_m4_ufs_install.py",
+    command: "make ufs-layout\npython3 -B scripts/50-verify/test_ufs_sparse_installer.py",
     result: "三次冷启验证小文件和高位偏移。两次追加冷启验证 132 MiB 随机文件，SHA-256 复核通过。五轮 GPT 自检 0/0，写入错误为零。",
-    refs: ["常驻回读|../scripts/50-verify/os2-capture.py", "持久布局|../scripts/lib/ufs_layout.py", "登录实测|./milestones.md"]
+    refs: ["常驻回读|../scripts/50-verify/verify-resident-capture.py", "持久布局|../scripts/lib/ufs_layout.py", "登录实测|./milestones.md"]
   },
   account: {
-    title: "安装时建账，板端原生密码登录", kind: "部分验证",
-    fact: "安装者在 Mac 选择管理员和密码。安装器从同版模板生成个人差分页。Q8B 通过 macOS 登录窗口手动登录同一账户，五轮均进入 Finder。",
-    gap: "板端设置助理仍在首次设密时遇到 APFS 错误 6、OD 5103。Secure Token、改密、钥匙串及静态数据保护需独立验证。",
-    refs: ["首装账户|../scripts/40-deploy/os-install.py","首次设密|./milestones.md","账户 102–134、171|./m4.md","登录验收|../scripts/50-verify/m4-signin.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
+    title: "板端原生建账设密、Secure Token 与改密通过", kind: "真机通过",
+    fact: "构建与安装器已移除宿主预建账与 User Template 打包，--install 统一写入空白 Q8BINIT2。Q8B 离线进入 Apple 设置助理创建管理员并设密进 Finder 桌面，宿主 listCryptoUsers 识别 APFS 解锁记录且用户含 ;SecureToken;；次轮冷启登录并在系统设置原生改密；三轮冷启验证旧密码拒绝、新密码登录成功。",
+    gap: "锁屏解锁 10 次、注销重登 3 次、登录钥匙串项目跨重启读取及 FileVault 全盘静态加密仍需在 ID-2、ID-3 独立验证。",
+    command: "python3 -I -B Q8B-Install.zip --install --dry-run\npython3 -B scripts/50-verify/test_q8b_keystore_fv.py",
+    result: "0f81ac9f（fresh，868,548 页）→ 0f81aca0（resume，改密重写容器 keybag）→ 0f81aca1（resume，旧密拒绝、新密进桌面，fsck_apfs -n 通过）→ 常驻版 0f94e370（33.86 秒 QBH1）。",
+    refs: ["空白卷首装|../scripts/40-deploy/os-install.py","KeyStore FV 服务|../board/package/Q8BKeyStoreEvents.cpp","真机三轮实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_q8b_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
   },
   lan: {
     title: "网线能通，常驻配置还缺入口", kind: "代码限制",
     fact: "第 205 轮 TC9563 端口 1 协商 1000 Mbps，完成两次绑定接口的 DHCP、DNS、HTTP 正文验证，丢弃 0。端口 0 在历史联合测试时无载波。",
     gap: "常驻检查拒绝无线与 LAN 试验开关。当前有线启动依赖 Q8BRadio 的限时 RAM 路径，ethernet=1 本身不能证明真实网口工作。应给有线独立生命周期。",
-    refs: ["常驻参数 109、169–183|../scripts/lib/m4_standalone.py","驱动启动 198、261、414–441|../board/package/Q8BRadio.cpp","LAN 217–230|../board/package/Q8BLan.cpp","硬件记录 737、753、832|./milestones.md"],
-    command: "make m6-lan-verify M3B_TAG=m3b-397edd77 M6_PORT=1", result: "PASS · RAM 环境，端口 1，1000 Mbps，2 次探测。"
+    refs: ["常驻参数 109、169–183|../scripts/lib/resident_package_policy.py","驱动启动 198、261、414–441|../board/package/Q8BRadio.cpp","LAN 217–230|../board/package/Q8BLan.cpp","硬件记录 737、753、832|./milestones.md"],
+    command: "make lan-verify CAPTURE_TAG=m3b-397edd77 LAN_PORT=1", result: "PASS · RAM 环境，端口 1，1000 Mbps，2 次探测。"
   },
   wifi: {
     title: "Wi-Fi 数据与系统选网有差距", kind: "已复现问题",
     fact: "第 174 轮宿主授权关联后完成 5 GHz WPA2、DHCP、DNS、HTTP 和 BLE 双向读写。相同记录里 CoreWLAN 两次主动扫描均返回 0 个网络，第 205 轮亦如此。",
     gap: "需要验证系统设置展示网络、自主加入、记忆、切换和断线回连。历史 full 目标通过与 corewlan 目标失败可以同时成立。",
-    refs: ["联网和回放 35、73–96|./m6.md","Wi-Fi 观测|../board/runtime/q8b_radio_cw.m","第 174 轮 737|./milestones.md"],
-    command: "make m6-verify M3B_TAG=m3b-84894d7e M6_GOAL=full M6_PEER=1\nmake m6-verify M3B_TAG=m3b-84894d7e M6_GOAL=corewlan", result: "full 通过 · corewlan 失败，主动扫描无结果。"
+    refs: ["联网和回放 35、73–96|./ethernet-wifi-bluetooth.md","Wi-Fi 观测|../board/runtime/q8b_radio_cw.m","第 174 轮 737|./milestones.md"],
+    command: "make radio-verify CAPTURE_TAG=m3b-84894d7e RADIO_GOAL=full BLE_PEER=1\nmake radio-verify CAPTURE_TAG=m3b-84894d7e RADIO_GOAL=corewlan", result: "full 通过 · corewlan 失败，主动扫描无结果。"
   },
   bt: {
     title: "蓝牙控制器上电，外设待配对", kind: "部分验证",
     fact: "第 186、188 轮系统 bluetoothd 经 H4 上电通过。第 187 轮 BLE 助手与宿主完成 GATT 读写，这两种启动模式各有独立证据。",
     gap: "日常配对、重连、音频需分别验证。当前 H4 转发器仅接收 Command 和 ACL，通话还需补齐相应语音传输路径。",
-    refs: ["系统蓝牙 749–755|./milestones.md","传输类型 201–210|../board/runtime/q8b_bt_h4.c","验收定义 91–98|./m6.md"],
-    command: "make m6-verify M3B_TAG=m3b-c3c1d3c6 M6_GOAL=system", result: "PASS · 系统控制器上电与 H4 通信。"
+    refs: ["系统蓝牙 749–755|./milestones.md","传输类型 201–210|../board/runtime/q8b_bt_h4.c","验收定义 91–98|./ethernet-wifi-bluetooth.md"],
+    command: "make radio-verify CAPTURE_TAG=m3b-c3c1d3c6 RADIO_GOAL=system", result: "PASS · 系统控制器上电与 H4 通信。"
   },
   display: {
     title: "固定单屏和实体输入已验证", kind: "真机通过",
     fact: "第 80 轮实体键鼠完成预置账户登录。第 132、133 轮 1080p60 的 24 秒动画窗口各显示 1,440 帧，最终合成面到 DPU 零拷贝。像素签名采样点在 HDMI 桥之前。",
     gap: "各项历史记录来自不同场次。需要在同一常驻桌面验证真实中文输入、热插拔、锁屏与唤醒。4K 显示需单独测试。",
-    refs: ["USB 152|./m4.md","图形边界 5–11、42|./m5.md","逐帧实测 639–640|./milestones.md"],
-    command: "make m4-usb-verify M3B_TAG=m3b-f44846f6\nmake m4-verify M3B_TAG=m3b-72765e2d", result: "PASS · 实体键鼠事件与持续桌面分别通过。"
+    refs: ["USB 152|./desktop-graphics-session.md","图形边界 5–11、42|./adreno-metal-display.md","逐帧实测 639–640|./milestones.md"],
+    command: "make usb-input-verify CAPTURE_TAG=m3b-f44846f6\nmake desktop-verify CAPTURE_TAG=m3b-72765e2d", result: "PASS · 实体键鼠事件与持续桌面分别通过。"
   },
   apps: {
     title: "系统应用和第三方应用需分测", kind: "代码限制",
@@ -516,8 +518,8 @@ const evidence = {
     title: "硬件视频回环已通过", kind: "真机通过",
     fact: "第 205、206 轮 HEVC Main10 3840×2160 各 600 帧。应用编码 211.053 / 210.268 FPS，解码 153.915 / 153.806 FPS。核对 P010 有效位、SPS 和两项 HDR10 静态元数据。第 207、208 轮回归 8 位和 1080p。",
     gap: "每段媒体 10 秒，编码和解码依次进行。桥接层封装静态元数据，批量设置尚有缺口。播放器长播、会议并发、HDMI HDR 输出需要独立实测。",
-    refs: ["编解码边界 13、77–83|./m7.md","第 205–208 轮 817–836|./milestones.md","回放逻辑|../scripts/50-verify/m7-video.py"],
-    command: "make m7-verify M3B_TAG=m3b-397edd77\nmake m7-verify M3B_TAG=m3b-62d46a81", result: "PASS · 应用、固件双计时，逐帧像素通过，零丢帧。"
+    refs: ["编解码边界 13、77–83|./iris-video-codec.md","第 205–208 轮 817–836|./milestones.md","回放逻辑|../scripts/50-verify/verify-iris-video.py"],
+    command: "make video-verify CAPTURE_TAG=m3b-397edd77\nmake video-verify CAPTURE_TAG=m3b-62d46a81", result: "PASS · 应用、固件双计时，逐帧像素通过，零丢帧。"
   },
   pm: {
     title: "资源、时钟与电源需整机验证", kind: "待验证",
@@ -529,7 +531,7 @@ const evidence = {
     title: "音频、摄像头和外部盘缺少日用证据", kind: "待验证",
     fact: "本板具备 USB-A、USB-C、麦克风、耳机接口及 M.2 存储扩展。项目的实体输入记录能证明键鼠工作，不能直接外推 USB 音频、摄像头或移动存储。",
     gap: "先从已知可用的 USB 口验证标准耳麦和移动盘，再按会议需求接入摄像头。USB-C 救援与普通外设模式分开验收。",
-    refs: ["硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info","USB 主机 136–154|./m4.md","USB 初始化|../board/package/Q8BUsb.cpp"]
+    refs: ["硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info","USB 主机 136–154|./desktop-graphics-session.md","USB 初始化|../board/package/Q8BUsb.cpp"]
   }
 };
 
@@ -574,7 +576,7 @@ task("FS-2", "容量与数据迁移", "FS-1 APP-1", "data pm",
   "空间不足时给出可见错误，清出空间后可继续保存并重启。"]);
 task("FS-3", "写入中断与恢复", "FS-2 ID-2", "data account",
   "在隔离副本上模拟安装中断、位图提交失败与升级时掉电。验证损坏状态可识别，恢复后能继续使用同一工作集。", [
-  "在个人卷提交前中断，重启拒绝挂载半成品，重新安装可完成。",
+  "在 Data 首装初始化或表头提交前中断，重启拒绝挂载半成品，重新安装可完成。",
   "写入或同步失败时返回明确错误，已提交数据的摘要和权限可复核。",
   "在测试副本执行 3 次不同写入时点的中断恢复，已确认同步的数据零丢失。"]);
 task("FS-4", "NVMe 工作盘", "OS-1 FS-1", "pm data",
@@ -583,10 +585,10 @@ task("FS-4", "NVMe 工作盘", "OS-1 FS-1", "pm data",
   "混合读写 1 小时，重启后校验文件集零差错，并记录吞吐与温度。"]);
 
 task("ID-1", "首次建账设密", "", "account data",
-  "安装器已支持个人建账和首次设密。板端设置助理路径继续对照卷组与存储服务，定位目录服务首次写入 APFS 记录时的失败条件。", [
+  "统一采用跨平台空白卷首装（--install 写入 Q8BINIT2）与板端 Apple 设置助理离线建账、首次设密，写入 APFS 容器解锁记录与 Secure Token。", [
   "记录控制组和实验组的卷身份、平台服务状态及首个失败位置，结论可复现。",
   "用户在板端设置助理设定独有密码，首次设置正常结束，目录服务完成认证。",
-  "使用安装时新建的账户，在原卷上冷启并手动输入密码登录 Finder。"]);
+  "使用新建的账户，在原卷上冷启并手动输入密码登录 Finder。"]);
 task("ID-2", "改密与钥匙串", "ID-1 FS-1", "account",
   "用专用测试身份覆盖锁屏、解锁、注销、管理员授权、改密与登录钥匙串。对照 UID、主目录标识及权限。", [
   "锁屏解锁 10 次、注销再登录 3 次均成功，管理员授权弹窗行为正确。",

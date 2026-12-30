@@ -152,12 +152,12 @@ def check_report(output):
 
 def check_kernel(work):
     profile = tomllib.loads((BOARD / "board.toml").read_text())["board"]["os_profile"]
-    tree = BOARD.parent / "build/m5/unixnu/q8b" / profile / "q8b_macos/tree"
+    tree = BOARD.parent / "build/adreno/unixnu/q8b" / profile / "q8b_macos/tree"
     recipes = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
     if not all((recipes / name).is_file() for name in (
         "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json", "bsd/DEVELOPMENT/bsd_init.o.json"
     )):
-        print("SKIP arm64e kernel objects require the M5 XNU C and C++ compile records", flush=True)
+        print("SKIP arm64e kernel objects require the Adreno XNU C and C++ compile records", flush=True)
         return
 
     # q8b_kernel_abi reads the XNU recipes at import time. Keep their include

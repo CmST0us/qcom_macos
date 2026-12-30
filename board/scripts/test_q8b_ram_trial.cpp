@@ -100,7 +100,7 @@ struct Buffer {
 static void snapshotTest(const SeedDisk &seed) {
     Q8BSnapshot snapshot;
     Q8BRamTrial writer;
-    const char tag[16] = "m3b-1234abcd";
+    const char tag[16] = "q8b-1234abcd";
     const uint64_t budget = 16 << 20;
     uint8_t digest[32] = {1};
     bool oom;

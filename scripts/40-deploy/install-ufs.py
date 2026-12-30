@@ -56,9 +56,9 @@ def verify(package, media=None):
         names += ("system-index.json", "system-header.bin")
     before = {name: check_regular(package / name) for name in names}
     info = json.loads((package / "build-info.json").read_bytes(), object_pairs_hook=unique_fields)
-    data = info["m3b"]
+    data = info["storage"]
     if (info["layout_version"] != 2 or info["layout"] != "standalone" or info["boot_mode"] != "auto"
-            or info["boot_profile"] != "m5-init" or info["userdata_linked"] is not False
+            or info["boot_profile"] != "adreno-metal" or info["userdata_linked"] is not False
             or type(info["lun"]) is not int or info["lun"] != 0
             or info["sector_size"] != BLOCK or info["total_sectors"] != FULL.total
             or info["partitions"] != FULL.partitions()
@@ -203,17 +203,6 @@ class Installer:
         self.verified += blocks
         print(f"[UFS] {label}  {result}", flush=True)
 
-    def put(self, label, lba, content):
-        # Used for the device-local installation transaction, never included in the release.
-        if not content or len(content) % BLOCK or not FULL.store_first <= lba < FULL.log_first:
-            raise ValueError("Invalid Data payload")
-        if lba + len(content) // BLOCK > FULL.log_first:
-            raise ValueError("Data payload overlaps the log")
-        with tempfile.TemporaryDirectory(dir=self.work) as folder:
-            path = Path(folder) / "data.bin"
-            path.write_bytes(content)
-            self.program(label, lba, path, hashlib.sha256(content).hexdigest())
-
     def image(self, package, pieces, op, *, verify_only=False):
         label, name, start, count = op
         if name == "userdata-root.img" and self.media:
@@ -261,14 +250,14 @@ class Installer:
                     self.program(label, start + offset // BLOCK, path, pieces[name, offset],
                                  verify_only=verify_only, compare=label == "macos-system")
 
-    def deploy(self, package, info, pieces, *, install, personalize=None):
+    def deploy(self, package, info, pieces, *, install):
         # The first two read-only transfers establish physical identity and exact LUN geometry.
         primary = self.read(0, 6)
         secondary = self.read(FULL.total - 5, 5)
         expected = FULL.gpt()
-        identity = info["m3b"]["seed_identity"]
+        identity = info["storage"]["seed_identity"]
         if not install:
-            if personalize or (primary, secondary) != expected:
+            if (primary, secondary) != expected:
                 raise ValueError("ESP update requires the installed GPT v2 pair")
             metadata = self.read(FULL.store_first, FULL.metadata_blocks)
             check_store(metadata, identity)
@@ -276,24 +265,19 @@ class Installer:
             label = op[0]
             if not install and label not in ("macos-system", "efi"):
                 continue
-            if label == "DataInit" and personalize:
-                personalize(self, identity)
-            else:
-                self.image(package, pieces, op, verify_only=not install and label == "macos-system")
+            self.image(package, pieces, op, verify_only=not install and label == "macos-system")
         if (self.read(0, 6), self.read(FULL.total - 5, 5)) != expected:
             raise ValueError("Installed GPT readback failed")
         if not install:
             if self.read(FULL.store_first, FULL.metadata_blocks) != metadata:
                 raise ValueError("Data metadata changed during ESP update")
-        elif personalize:
-            check_store(self.read(FULL.store_first, FULL.metadata_blocks), identity)
         elif self.read(FULL.store_first, 1) != INIT_DATA:
             raise ValueError("Missing first-boot Data initialization request")
         print(f"[UFS] PASS  {self.verified} blocks verified, {self.written} written, GPT v2, "
               f"Data {FULL.data_bytes} bytes", flush=True)
 
 
-def run(package, *, install, write, location=None, personalize=None, media=None):
+def run(package, *, install, write, location=None, media=None):
     info, pieces = verify(package, media)
     if media and media.path.exists() and install:
         check_regular(media.path, media.index["compressed_bytes"])
@@ -314,7 +298,7 @@ def run(package, *, install, write, location=None, personalize=None, media=None)
             raise OSError("Insufficient temporary space for readback")
         edl, loader = tools(package, work)
         with Firehose(edl, loader, location=location) as session:
-            Installer(session, work, media).deploy(package, info, pieces, install=install, personalize=personalize)
+            Installer(session, work, media).deploy(package, info, pieces, install=install)
     print("[UFS] EDL completed. Cold-start Q8B to boot macOS.")
 
 

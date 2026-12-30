@@ -41,9 +41,9 @@
 
 - `make qemu-fastboot` 还验证了 UEFI TCP4 路径。64 MiB 虚拟 ESP 保存 DarwinBoot 和配套文件。客户端先尝试无效输入并收到 `expected arm64 Mach-O`，随后通过 TCP 传入同一份 142,950,400 字节的 XNU，客户端耗时 46.823 秒。串口输出 `DARWINBOOT: hand-off to the kernel`，分区与参数文件回读一致。
 
-## M3b 真机验收（2026-12-26）
+## 持久化 Data 与 launchd 真机验收（2026-12-26）
 
-Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BStart 使用一次性 QFB2 接收 M3b 载荷。每次经 `BootNext=000A` 冷启动，在 Ubuntu 恢复后比对主备 GPT、SHNGROOT 头、ESP 文件、BootOrder 和 Data 表头。各轮原始采集位于本地 `./out/hardware-captures/<标签>/`。步骤见 [M3b 构建与验收](./m3b.md)。
+Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BStart 使用一次性 QFB2 接收 M3b 载荷。每次经 `BootNext=000A` 冷启动，在 Ubuntu 恢复后比对主备 GPT、SHNGROOT 头、ESP 文件、BootOrder 和 Data 表头。各轮原始采集位于本地 `./out/hardware-captures/<标签>/`。步骤见 [持久化 Data 构建与验收](./persistent-data-boot.md)。
 
 | 标签 | 启动结果 | 关机后有效页数 |
 | --- | --- | ---: |
@@ -51,7 +51,7 @@ Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BSt
 | `m3b-b9676411` | 8 核续启。板级挂载工具投入使用，PID 1 握手、服务执行和 76 秒日志均在。128 KiB 环覆盖了最早的 exec 行。 | 131,173 |
 | `m3b-3a1857de` | 512 KiB 消息环、独立检查点、50 份连续 PID 1 快照，100 秒验收通过。 | 133,744 |
 | `m3b-20874735` | 加入 EL0 DIT 读取支持，50 份连续 PID 1 快照，100 秒验收通过。 | 139,780 |
-| `m3b-587c5636` | Docker 编译的 Q8BStart 与续启包走 `make m3b-run`。60 份连续 PID 1 快照，120 秒验收通过。 | 146,349 |
+| `m3b-587c5636` | Docker 编译的 Q8BStart 与续启包走 `make dualboot-run`。60 份连续 PID 1 快照，120 秒验收通过。 | 146,349 |
 
 末轮请求 CRC32 为 `739831c0`。Data 挂载检查点序号 10，返回 0。第 14.009 秒开始执行 `/sbin/launchd`，第 14.412 秒 PID 1 写入 `kern.initproc_spawned=1`（序号 30）。PID 4 和 7 的两次挂载检查均返回 0。可见 `notifyd`、`opendirectoryd`、`logd`、`securityd`、`WindowServer` 等进程执行。第 2 到第 120 秒的快照持续记录 `[initproc] pid=1 name=launchd`。
 
@@ -59,9 +59,9 @@ Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BSt
 
 最后两轮内核 SHA-256 为 `cff5347ff7324fe46a0a9f2463eb9818c8dc2615d21078303bed0b1578b975f4`。最终发布包包含独立根镜像，EDL 和整分区 Fastboot 入口完成预演，QEMU 通过独立交权、USB QFB1、TCP4 内存启动和双系统 QFB2 正反例。
 
-## M4 真机图形启动（2026-12-26）
+## 桌面图形会话真机启动（2026-12-26）
 
-[重现命令和图形链路](./m4.md)使用与 M3b 相同的启动分区和 Data 身份。双系统试验使用 QFD2 或 QFD3 压缩包，UEFI 从常驻内核还原本轮内核，整包 CRC32 一致后交给 DarwinBoot。
+[重现命令和图形链路](./desktop-graphics-session.md)使用与 M3b 相同的启动分区和 Data 身份。双系统试验使用 QFD2 或 QFD3 压缩包，UEFI 从常驻内核还原本轮内核，整包 CRC32 一致后交给 DarwinBoot。
 
 | 标签 | 真机结果 |
 | --- | --- |
@@ -107,7 +107,7 @@ Q8B 的 256 MiB 开发 ESP 保留 GRUB、常驻 XNU 与 USB 救援文件。Q8BSt
 
 本轮 `msgbuf.txt` 按 PID 配对的 18 次 `mobileactivation` 执行和退出均为 `status 0x5 reason 2:5`。首次存活约 289 ms，其余为 50–75 ms。Hardware 卷映射成功。等待栈的下游端口显示 `p-1()`，无法将每个请求关联到一次具体的进程退出。同版上游曾记录 OIC 校验时的 SEP 通信错误，本轮缺少异常地址和对应断言，具体触发原因待核实。板级 `en0` 仍为离线接口。
 
-在 1,424–1,440 秒的 9 份连续快照中，抓帧标识均为 `1/12510/dd13345a`，WindowServer 106 和 loginwindow 110 持续运行。1,442 秒的额外一槽含有序关机标记，launchd 已确认关机。整轮 Finder 与 Dock 有效 PID 数均为零。复核方法见 [M4 诊断](./m4.md)。
+在 1,424–1,440 秒的 9 份连续快照中，抓帧标识均为 `1/12510/dd13345a`，WindowServer 106 和 loginwindow 110 持续运行。1,442 秒的额外一槽含有序关机标记，launchd 已确认关机。整轮 Finder 与 Dock 有效 PID 数均为零。复核方法见 [图形会话诊断](./desktop-graphics-session.md)。
 
 ### 第 22 轮的原生服务异常
 
@@ -137,7 +137,7 @@ Q8B 桥接库现在随管线创建回复返回工作组上限与执行宽度。�
 
 ### 第 24 轮图形内存回归与原生日志（2026-12-27，上海时间）
 
-`m3b-ef0ba252` 的 [720 秒联合采样](./m4.md)使用 55,369,721 字节试验包，CRC32 为 `183919cb`。本轮保留原版激活服务。串口第 758 帧显示欢迎页，第 1,075 帧显示语言列表。确认语言后，主线程长时间等待渲染，随后发生内存压力。RAM 启动通过，显示和桌面均未通过。
+`m3b-ef0ba252` 的 [720 秒联合采样](./desktop-graphics-session.md)使用 55,369,721 字节试验包，CRC32 为 `183919cb`。本轮保留原版激活服务。串口第 758 帧显示欢迎页，第 1,075 帧显示语言列表。确认语言后，主线程长时间等待渲染，随后发生内存压力。RAM 启动通过，显示和桌面均未通过。
 
 - **原生服务**　16 次激活服务 SIGTRAP 均与 OIC 失败调用点配对。第 63.21 秒读到本轮汇总，系统日志查询成功，共 138 条事件。PID 189、244、314、378 均有明确 OIC 失败消息。按当时的 `Failed to validate OIC` 匹配规则，同一条消息明示 SEP 通信原因的数量为 0。采集进程可以访问 Hardware 与 MobileActivation 目录，FactoryData 返回 ENOENT。IPS 扫描 12 次，累计读取 79 次，错误为 0。
 - **渲染队列**　语言选择器 328 配对渲染进程 347。第 88–230 秒，72 个快照均记录了后台向 `mdmclient` 185 发起的注册查询及同槽服务端调用栈。其中第 96–230 秒的 68 个快照中，主线程处于 RenderBox 的 `render_updates` 同步队列等待。第 154、158、232 秒，进程 347 的内存占用分别为 3,753、6,765、9,783 MiB。该值来自 XNU 的 `phys_footprint`，包括压缩内存计费。
@@ -157,18 +157,18 @@ Q8B 桥接库现在随管线创建回复返回工作组上限与执行宽度。�
 
 ### 第 26 轮首次到达创建账户页（2026-12-27，上海时间）
 
-`m3b-87cba020` 使用 720 秒内存试验，55,564,445 字节，CRC32 为 `bdf43799`。[串口网络](./m4.md#串口网络与初装复现)启用后，板端 en0 先挂接并报告链路有效。主机与 Q8B 交换 DHCP DISCOVER、OFFER、REQUEST、ACK，随后出现双向 DNS 和 TCP 流量。网络和调试输入共用串口。首段控制台在连续收包时拒绝键盘请求，修正输入调度后在同一启动中重连一次。两段分别记录 26、208 个主机待发队列丢包。
+`m3b-87cba020` 使用 720 秒内存试验，55,564,445 字节，CRC32 为 `bdf43799`。[串口网络](./desktop-graphics-session.md#串口网络与初装复现)启用后，板端 en0 先挂接并报告链路有效。主机与 Q8B 交换 DHCP DISCOVER、OFFER、REQUEST、ACK，随后出现双向 DNS 和 TCP 流量。网络和调试输入共用串口。首段控制台在连续收包时拒绝键盘请求，修正输入调度后在同一启动中重连一次。两段分别记录 26、208 个主机待发队列丢包。
 
 - **画面**　WindowServer 106、loginwindow 109、设置助理 747。串口第 2,773 帧为辅助功能，点击 Not Now 后第 2,798 帧为数据与隐私说明，第 2,900 帧显示 Create a Mac Account。BootLog 导出第 2,907 帧完整的 1920×1080 空白账户表单，Adler-32 为 `1e2c2cb3`。第 720 秒仍运行设置助理。Finder 和 Dock 尚未启动，显示通过，桌面验收失败。
 - **前台与后台**　234 份有效主线程快照中，进入网络页前等待 `mdmclient` 的计数为 0。另有 228 份快照采到设置助理工作线程与同槽 `mdmclient` 192 的注册查询栈，语言选择器后台有 113 份。初装前台可以推进，服务端仍在等待。
 - **原生异常**　16 次原版激活服务 SIGTRAP 仍命中 OIC 失败调用点。采集器在第 120 秒查询统一日志，351 个事件覆盖 10 个 PID。每个 PID 的 OIC 失败前 250 ms 内都出现过独立 SEP 通信消息，后置计数 0。同条直接原因计数为 0。Hardware、MobileActivation 检查成功，FactoryData 返回 ENOENT。
 - **稳定性**　压缩池峰值 1,036 MiB，因压缩空间不足终止的进程为 0。内核另记一次 IntelligencePlatformComputeService 的单进程限额终止。关机阶段有一条串口网络请求返回 ERR。361 槽均提交，连续采到 launchd 360 次，RAM 写入 48,808 次，失败为 0。ADB 在 757.9 秒后恢复，启动顺序、当前启动项与 SHNGDATA 全区摘要一致，ESP 仅更新预引导日志。
 
-回放 `out/hardware-captures/m3b-87cba020/decoded/m3b-87cba020-efc1c69/` 下 `msgbuf.txt` 第 1730–1731、3182–3192、9307 行及 `slots.txt` 第 34213、34223、34247 行。两段主机观测记录在 `build/m3b/trial/m3b-87cba020/boot.log`，第二段从第 908 行开始，网络计数重新起算。
+回放 `out/hardware-captures/m3b-87cba020/decoded/m3b-87cba020-efc1c69/` 下 `msgbuf.txt` 第 1730–1731、3182–3192、9307 行及 `slots.txt` 第 34213、34223、34247 行。两段主机观测记录在 `build/data-boot/trial/m3b-87cba020/boot.log`，第二段从第 908 行开始，网络计数重新起算。
 
 ### 第 27 轮连续复现创建账户页（2026-12-27，上海时间）
 
-`m3b-b84e3612` 使用与第 26 轮相同的内核和运行组件，观察时长 600 秒，试验包 55,564,445 字节，CRC32 为 `ab29a663`。主机从启动起运行 `make m4-console M4_NET=1`，单次连接覆盖全部交互。主机待发队列满时暂停从适配器取帧，键盘或指针请求可等候正在发送的网络帧，等候上限 1 秒。
+`m3b-b84e3612` 使用与第 26 轮相同的内核和运行组件，观察时长 600 秒，试验包 55,564,445 字节，CRC32 为 `ab29a663`。主机从启动起运行 `make trial-console UART_NET=1`，单次连接覆盖全部交互。主机待发队列满时暂停从适配器取帧，键盘或指针请求可等候正在发送的网络帧，等候上限 1 秒。
 
 | 判据 | 实测 |
 | --- | --- |
@@ -180,7 +180,7 @@ Q8B 桥接库现在随管线创建回复返回工作组上限与执行宽度。�
 | 画面与验收 | 1920×1080 原始 GOP 抓帧为第 1,266 帧，Adler-32 为 `568a1b80`，画面为本地账户空白表单。RAM 和显示通过。Finder 与 Dock 均未出现，桌面未通过。 |
 | 恢复 | 301 槽全部提交，连续 300 次 launchd，54,318 次 RAM 写入，失败为 0。637.0 秒后恢复 Ubuntu，BootNext 已消费，BootOrder、BootCurrent 和 10 GiB SHNGDATA 全区摘要一致，ESP 仅更新预引导日志。 |
 
-核对 `out/hardware-captures/m3b-b84e3612/display.png`、`decoded/m3b-b84e3612-efd8059/msgbuf.txt` 第 1705、3215–3225、5205 行及 `build/m3b/trial/m3b-b84e3612/boot.log`。连续两次联网启动均进入创建账户页。与第 25 轮离线基线相比，内核和运行组件也有更新，实测结论限于当前整套配置。后续仍需确认账户创建、注册回复、桌面会话与冷启动持久化。
+核对 `out/hardware-captures/m3b-b84e3612/display.png`、`decoded/m3b-b84e3612-efd8059/msgbuf.txt` 第 1705、3215–3225、5205 行及 `build/data-boot/trial/m3b-b84e3612/boot.log`。连续两次联网启动均进入创建账户页。与第 25 轮离线基线相比，内核和运行组件也有更新，实测结论限于当前整套配置。后续仍需确认账户创建、注册回复、桌面会话与冷启动持久化。
 
 ### 第 28 轮首次提交本地账户（2026-12-27，上海时间）
 
@@ -232,7 +232,7 @@ APFS 添加解锁记录仍返回 `ENXIO`。主目录初始化已通过，自动�
 - **验收**　1920×1080 回读第 5,389 帧，Adler-32 为 `136d8b44`。325 个快照槽均未观察到 Finder 和 Dock。324 次连续 launchd、67,449 次 RAM 写入、写入失败 0 次。RAM 和显示通过，桌面验收失败。串口 4,717 次连续 ACK，网络错误 0，主机丢弃 57 帧。
 - **恢复**　1,117.7 秒后 Ubuntu 恢复，单次启动项已消费。ESP 仅预引导日志变化，BootCurrent、BootOrder 和 10 GiB SHNGDATA 摘要均与启动前一致。临时账户随 RAM 盘释放。
 
-离线复核使用 `make m3b-verify M3B_TAG=m3b-9bbd7a80`、`make m4-display-verify M3B_TAG=m3b-9bbd7a80` 和 `make m4-verify M3B_TAG=m3b-9bbd7a80`。原始采集由台架本地保管。常驻镜像另经 Docker 重新暂存和构建，512 MiB ESP 回读 13 个文件逐字节一致。QEMU 自动启动、EDL 与 Fastboot 预演、独立包 10 个文件的 SHA-256 校验均通过。
+离线复核使用 `make boot-log-verify CAPTURE_TAG=m3b-9bbd7a80`、`make display-verify CAPTURE_TAG=m3b-9bbd7a80` 和 `make desktop-verify CAPTURE_TAG=m3b-9bbd7a80`。原始采集由台架本地保管。常驻镜像另经 Docker 重新暂存和构建，512 MiB ESP 回读 13 个文件逐字节一致。QEMU 自动启动、EDL 与 Fastboot 预演、独立包 10 个文件的 SHA-256 校验均通过。
 
 ### 第 32 轮许可确认与首次原生登录页（2026-12-27，上海时间）
 
@@ -243,11 +243,11 @@ APFS 添加解锁记录仍返回 `ENXIO`。主目录初始化已通过，自动�
 - **普通登录**　第 1,066–1,440 秒，103 槽命中 loginwindow 的授权调用，目标 authd 124。内核消息时钟 1,073.98 秒观察到 SecurityAgent 2433，1,156.25 秒观察到 authorizationhost 2468。输入前已能观察到授权调用。提交登录后仍显示登录页，等待样本数不能推算认证尝试次数或返回状态。
 - **验收与恢复**　第 1,412 秒首次发布 1,920×1,080 抓帧，帧号 7,967，Adler-32 为 `eab91762`。415 槽、414 次连续 launchd、70,535 次 RAM 写入，写入错误为 0。5,094 条 ACK 连续成功，110 次 HID 报告零错误，主机网络丢弃 57 帧。RAM 和显示通过，Finder 与 Dock 均为零，桌面验收失败。1,476.9 秒后恢复 Ubuntu，启动顺序和持久化 Data 全区摘要一致，ESP 仅预引导日志变化。
 
-复核本轮 `out/hardware-captures/m3b-80dfbce0/decoded/m3b-80dfbce0-efef196/msgbuf.txt` 第 9021、9188、17360、17529、17765、17891、18157 行，以及 `slots.txt` 第 40169 行。主机用 `make m4-display-verify M3B_TAG=m3b-80dfbce0` 和 `make m4-verify M3B_TAG=m3b-80dfbce0` 分别回放。
+复核本轮 `out/hardware-captures/m3b-80dfbce0/decoded/m3b-80dfbce0-efef196/msgbuf.txt` 第 9021、9188、17360、17529、17765、17891、18157 行，以及 `slots.txt` 第 40169 行。主机用 `make display-verify CAPTURE_TAG=m3b-80dfbce0` 和 `make desktop-verify CAPTURE_TAG=m3b-80dfbce0` 分别回放。
 
 ### 第 33 轮认证目录与账户策略（2026-12-27，上海时间）
 
-`m3b-f9ea3683` 首次运行 `M4_TRACE=auth`，观察 1,440 秒。试验包 55,318,001 字节，CRC32 为 `62c9927c`。
+`m3b-f9ea3683` 首次运行 `TRIAL_TRACE=auth`，观察 1,440 秒。试验包 55,318,001 字节，CRC32 为 `62c9927c`。
 
 - **目录**　账户观察进程 248 返回 0。两个目录节点均能唯一匹配首个普通 UID，用户 GUID 相同，主目录属主与管理员组检查通过，账户策略在查询时允许认证。APFS 添加卷解锁记录依然返回 `ENXIO`。
 - **会话**　第 418 秒命中建账等待。第 422–722 秒切换等待共 76 槽，其中 75 槽匹配三方调用链。此后又有 8 槽持续等待同一 authd，末次为第 754 秒。许可和完成页确认后，第 974 秒 loginwindow 2326 已启动，WindowServer 1803 仍在。第 978 秒 WindowServer 2332 接替。第 990–1,440 秒共 122 槽匹配授权等待。
@@ -256,33 +256,33 @@ APFS 添加解锁记录仍返回 `ENXIO`。主目录初始化已通过，自动�
 
 ### 第 34 轮快速切换与普通登录的 PAM 认证失败（2026-12-27，上海时间）
 
-`m3b-d88749b8` 沿用 [`M4_TRACE=auth`](./m4.md#普通登录取证)，观察 1,320 秒。试验包 55,164,328 字节，CRC32 为 `7a28b116`。按静态日志格式预筛后，系统启动第 1,278 秒的登录摘要返回 `status=0`，扫描 46 条记录，匹配 5 组事件。
+`m3b-d88749b8` 沿用 [`TRIAL_TRACE=auth`](./desktop-graphics-session.md#普通登录取证)，观察 1,320 秒。试验包 55,164,328 字节，CRC32 为 `7a28b116`。按静态日志格式预筛后，系统启动第 1,278 秒的登录摘要返回 `status=0`，扫描 46 条记录，匹配 5 组事件。
 
 - **建账与目录**　BootLog 第 466 秒命中建账等待，同槽 `[timebase]` 对应系统启动后 479.42 秒。内核消息时钟 479.643 秒，APFS 添加卷解锁记录返回 `ENXIO`。OpenDirectory（OD）在系统启动第 479 秒记录一次密码更改错误 `5103`。摘要只保留整秒时间，无法确定两者的先后和因果关系。第 480–1,060 秒有 34 条 OD 日志命中改密限制相关模板，具体策略结果未知。第 828–848 秒另有 4 次卷解锁记录缺失。
 - **认证结果**　`q8b-account` PID 251 退出码为 0，首个本地管理员、主目录属主和认证节点身份核验通过，目录策略在查询时允许认证。系统启动后第 486 秒（快速用户切换）和第 1,130 秒（普通登录），authorizationhost 1352 和 2486 各记录一次 PAM 认证失败，`pam_authenticate` 均返回 9。
 - **会话**　BootLog 第 470–770 秒有 76 槽等待快速切换，其中 75 槽匹配三方调用链。此后连续 9 槽观察到 loginwindow 仍在等待同一 authd，直至第 806 秒。第 1,022 秒设置助理已退出，WindowServer 2433 和 loginwindow 2427 接替。第 1,034–1,320 秒有 81 槽等待 authd 121。
 - **验收与恢复**　BootLog 第 1,292 秒首次发布 1,920×1,080 的第 7,598 帧，Adler-32 为 `52b3554c`，画面仍为原生登录页。385 槽均未观察到 Finder 和 Dock。384 次连续 launchd、56,529 次 RAM 写入，写入错误为 0。RAM 和显示通过，桌面未通过。106 次 HID 报告零错误，UART 累计 2 次超时。串口前 5,636 个 ACK 连续成功，末两条返回 `ERR`。Ubuntu 恢复后，持久化 Data 全区摘要和引导顺序一致，ESP 仅预引导日志变化。
 
-复核 `./out/hardware-captures/m3b-d88749b8/decoded/m3b-d88749b8-f1b5aa2/msgbuf.txt` 第 9768、9890、9930、18876、19195–19200 行，同目录 `slots.txt` 第 19560、38957–38966、46575–46577、48157–48181 行，以及 `./build/m3b/trial/m3b-d88749b8/boot.log` 第 6475–6481 行。
+复核 `./out/hardware-captures/m3b-d88749b8/decoded/m3b-d88749b8-f1b5aa2/msgbuf.txt` 第 9768、9890、9930、18876、19195–19200 行，同目录 `slots.txt` 第 19560、38957–38966、46575–46577、48157–48181 行，以及 `./build/data-boot/trial/m3b-d88749b8/boot.log` 第 6475–6481 行。
 
 ### 第 35 轮原生密码登录与 Finder 桌面交互（2026-12-27，上海时间）
 
-`m3b-efc4bda1` 在 16 GiB Q8B 上以 12,256 MiB 窗口、8 核、串口键鼠和网络、`M4_TRACE=auth` 观察 840 秒。试验包 55,399,594 字节，CRC32 为 `3410c59d`，内核 SHA-256 为 `9c5370ea1f7df0246e8c8b84399a0cd1f5a6fa35ceb60143e0bd6631219722b6`。本轮同时采用预置测试账户和提前声明的 RAM 介质属性，两项改动对初装建账的影响需另做对照。
+`m3b-efc4bda1` 在 16 GiB Q8B 上以 12,256 MiB 窗口、8 核、串口键鼠和网络、`TRIAL_TRACE=auth` 观察 840 秒。试验包 55,399,594 字节，CRC32 为 `3410c59d`，内核 SHA-256 为 `9c5370ea1f7df0246e8c8b84399a0cd1f5a6fa35ceb60143e0bd6631219722b6`。本轮同时采用预置测试账户和提前声明的 RAM 介质属性，两项改动对初装建账的影响需另做对照。
 
 - **账户与登录**　使用同一 APFS 卷 UUID 的独立种子，手动在原生登录窗口提交一次密码。账户观察进程 280 的退出消息与前一条日志拼接，记录的等待状态为 `0x1100`，即预置管理员检查退出码 17。第 158.876 秒启动 authorizationhost 488。第 186.325–186.382 秒依次启动 Dock 753、SystemUIServer 754、Finder 755。第 798 秒的统一日志查询完成，过滤后匹配 0 条。登录结果由随后同一会话的进程、画面和操作共同确认。
 - **桌面交互**　BootLog 第 174–840 秒的 334 个连续快照中，WindowServer 106、loginwindow 109、Finder 755、Dock 753 持续运行，设置助理和语言选择器 PID 均为 0。第 802 帧可见 Dock。第 1,180 帧前台为 Finder 的“最近使用”，第 1,311 帧切到“应用程序”。第 1,430 帧后退，第 1,438 帧关闭 Finder，第 1,445 帧回到桌面，第 1,450 帧从 Dock 重开窗口，第 1,466 帧再次进入“应用程序”并显示应用图标。
 - **抓帧与验收**　第 812 秒首次发布 1920×1080 的第 1,467 帧，Adler-32 为 `fb39080e`，覆盖发布起的 15 槽、28 秒。导出 PNG 的 SHA-256 为 `ee1e17154fa0322db924875199a3e93d9f82366fa97d2e069062a931afcdbe30`。连续 3,603 条 ACK 成功，59 次 HID 报告零错误。第 814 秒 UART 底层记录一次发送超时，见 `slots.txt` 第 44746 行。主机网络适配器丢弃 255 帧，错误 0 次。原版 mobileactivationd 有 17 次退出，最后一次状态为 5。
 - **存储与恢复**　421 槽回读的 RAM 种子身份前缀均为 `c2ca813d342c`，持久化种子身份前缀为 `812899f90855`。420 次连续 launchd，145,101 次 RAM 写入、4,187 次同步，写入失败、无效请求和离线请求均为 0。冷启动后 878.9 秒恢复 Ubuntu，GPT、SHNGROOT、引导顺序和持久化 Data 全区摘要核对通过，ESP 仅预引导日志变化。RAM、显示、桌面三项均通过。
 
-本地证据位于 `./out/hardware-captures/m3b-efc4bda1/`。核对 `display.png`、`decoded/m3b-efc4bda1-f07a208/msgbuf.txt` 第 357、2770、3371、4936–4943、12449 行及同目录 `slots.txt` 第 9629–9634、44632–44634、46134–46160 行。串口交互对应 `./build/m3b/trial/m3b-efc4bda1/boot.log` 第 3102–3741 行。用以下命令回放。
+本地证据位于 `./out/hardware-captures/m3b-efc4bda1/`。核对 `display.png`、`decoded/m3b-efc4bda1-f07a208/msgbuf.txt` 第 357、2770、3371、4936–4943、12449 行及同目录 `slots.txt` 第 9629–9634、44632–44634、46134–46160 行。串口交互对应 `./build/data-boot/trial/m3b-efc4bda1/boot.log` 第 3102–3741 行。用以下命令回放。
 
 ```sh
-make m3b-verify M3B_TAG=m3b-efc4bda1
-make m4-display-verify M3B_TAG=m3b-efc4bda1
-make m4-verify M3B_TAG=m3b-efc4bda1
+make boot-log-verify CAPTURE_TAG=m3b-efc4bda1
+make display-verify CAPTURE_TAG=m3b-efc4bda1
+make desktop-verify CAPTURE_TAG=m3b-efc4bda1
 ```
 
-独立包 `q8b-macos27-edl-m4-usb-efc4bda1` 使用同版内核、原始空白种子、常驻组件和 `AUTO_BOOT.FLAG`。10 份文件摘要通过，21 项 XML 操作均限定 LUN 0 和 4,096 字节扇区。QEMU 自动启动时交接的 816 字节参数与暂存清单一致。已完成 EDL 和 Fastboot 刷写预演。真机桌面证据来自双系统单次启动。
+独立包 `q8b-macos27-edl-cpu-metal-usb-efc4bda1` 使用同版内核、原始空白种子、常驻组件和 `AUTO_BOOT.FLAG`。10 份文件摘要通过，21 项 XML 操作均限定 LUN 0 和 4,096 字节扇区。QEMU 自动启动时交接的 816 字节参数与暂存清单一致。已完成 EDL 和 Fastboot 刷写预演。真机桌面证据来自双系统单次启动。
 
 ### 第 36 轮同内核空白卷初装对照（2026-12-27，上海时间）
 
@@ -295,7 +295,7 @@ make m4-verify M3B_TAG=m3b-efc4bda1
 
 第 34、36 轮都在初装设置密码时观察到 APFS 卷解锁记录和 OD 错误。提前声明 RAM 介质属性仍会复现该问题。第 35 轮预置账户使用独立的本地登录配置。两条路径的对照支持继续定位首次写入卷解锁记录的失败点。系统事件按整秒聚合，APFS 和 OD 的错误转换关系仍待确认。
 
-复核 `./out/hardware-captures/m3b-8c5a14e3/decoded/m3b-8c5a14e3-f09397e/msgbuf.txt` 第 357、9604–9605、9837、19734、20073–20078 行，同目录 `slots.txt` 第 20379、31444、33712、42799、51007–51009、52487–52513 行。串口画面序号见 `./build/m3b/trial/m3b-8c5a14e3/boot.log` 第 4947、5074、5447、6184、6355 行。运行 `python3.13 -B -m unittest discover -s scripts/50-verify -p test_m4_setup_trace.py -k test_round_3` 回放两轮正反例。
+复核 `./out/hardware-captures/m3b-8c5a14e3/decoded/m3b-8c5a14e3-f09397e/msgbuf.txt` 第 357、9604–9605、9837、19734、20073–20078 行，同目录 `slots.txt` 第 20379、31444、33712、42799、51007–51009、52487–52513 行。串口画面序号见 `./build/data-boot/trial/m3b-8c5a14e3/boot.log` 第 4947、5074、5447、6184、6355 行。运行 `python3.13 -B -m unittest discover -s scripts/50-verify -p test_setup_assistant_frames.py -k test_round_3` 回放两轮正反例。
 
 ### 第 37、38 轮 UFS 建账和断电复用（2026-12-27，上海时间）
 
@@ -320,11 +320,11 @@ make m4-verify M3B_TAG=m3b-efc4bda1
 
 第 37 轮曾同时保留新旧两个 loginwindow。部分 `STKT` 采样跟随旧 PID 152，同槽界面记录为 1045，因此只统计到 75 次会话切换等待。后续探针已把 UFS 和 RAM 的目标选择统一为当前界面 PID，主机测试覆盖两种进程遍历顺序。
 
-两轮采集各自的 `volume-state.json` 和 `decoded/` 均由台架本地保存。第 37 轮 `msgbuf.txt` 第 643、7201–7202、7237、18575–18579 行与第 38 轮第 642、723、2347、2871–2873 行记录组件、账户及登录结果。用 `python3.13 -B -m unittest discover -s scripts/50-verify -p test_m4_signin_pair.py -k test_round_37` 回放。两轮存储和显示通过，双轮登录验收返回未证实。复现方法见 [UFS 建账和冷启动](./m4.md#ufs-首次建账与下一次冷启动)。
+两轮采集各自的 `volume-state.json` 和 `decoded/` 均由台架本地保存。第 37 轮 `msgbuf.txt` 第 643、7201–7202、7237、18575–18579 行与第 38 轮第 642、723、2347、2871–2873 行记录组件、账户及登录结果。用 `python3.13 -B -m unittest discover -s scripts/50-verify -p test_two_boot_signin_verify.py -k test_round_37` 回放。两轮存储和显示通过，双轮登录验收返回未证实。复现方法见 [UFS 建账和冷启动](./desktop-graphics-session.md#ufs-首次建账与下一次冷启动)。
 
 ### 第 39–41 轮 APFS 角色与首次设密（2026-12-27，上海时间）
 
-三轮都使用 12,256 MiB 内存、UART 键鼠和网络，从一次性 RAM 卷启动。Ubuntu 恢复后，三轮 UFS Data 全区摘要与第 38 轮结束时一致，代次为 1，已提交 819,163 页。复现方法见 [独立初装卷对照](./m4.md#原生-apfs-data-角色对照)。
+三轮都使用 12,256 MiB 内存、UART 键鼠和网络，从一次性 RAM 卷启动。Ubuntu 恢复后，三轮 UFS Data 全区摘要与第 38 轮结束时一致，代次为 1，已提交 819,163 页。复现方法见 [独立初装卷对照](./desktop-graphics-session.md#原生-apfs-data-角色对照)。
 
 | 轮次及标签 | 初装种子和观察模式 | 载荷字节及 CRC32 | 结果 |
 | --- | --- | --- | --- |
@@ -340,7 +340,7 @@ make m4-verify M3B_TAG=m3b-efc4bda1
 
 ### 第 42 轮 APFS 容器初始化与首次设密（2026-12-27，上海时间）
 
-`m3b-a8e438df` 使用[初始化过容器的独立 RAM 种子](./m4.md#apfs-容器初始化对照)。空白 Data 保留原卷 UUID 和无角色配置，容器带有 `NX_CRYPTO_SW`。观察 1,200 秒，载荷 55,735,268 字节，CRC32 为 `d525d2c9`。初始化容器后，首次设密仍在添加卷解锁记录范围时失败。
+`m3b-a8e438df` 使用[初始化过容器的独立 RAM 种子](./desktop-graphics-session.md#apfs-容器初始化对照)。空白 Data 保留原卷 UUID 和无角色配置，容器带有 `NX_CRYPTO_SW`。观察 1,200 秒，载荷 55,735,268 字节，CRC32 为 `d525d2c9`。初始化容器后，首次设密仍在添加卷解锁记录范围时失败。
 
 - **账户与认证**　按系统启动时间，语言选择器在第 49.222847 秒出现，设置助理在第 157.288763 秒出现，第 161.291972 秒达到同一 PID 连续三槽。第 404.542670 秒 APFS 向容器密钥包添加卷解锁记录范围返回 `ENXIO`，11 微秒后卷密钥包初始化也返回 6。同一整秒，OD 报告写入卷解锁记录失败和改密错误 5103。第 411 秒和第 1,036 秒各有一次 PAM 9。账户观察器退出码为 0，管理员记录、主目录、认证节点和策略检查通过，退出记录缺少时间戳。
 - **卷监测点**　355 槽均有计数。末槽的 `ioctl`、`bio`、`mapping` 分别累计 55,315、310,271、625,822 次，依次覆盖 `VNOP_IOCTL`、缓冲区 I/O 完成和 `IOMedia` 或 `IOBlockStorageDriver` 的 `IOService::errnoFromReturn` 映射。三处计数在报错前后均有增长，`ENXIO` 计数始终为 0。设备控制和文件系统控制也未记录该错误。采样只覆盖上述路径，APFS 内部返回 6 的来源待定位。
@@ -365,11 +365,11 @@ make m4-verify M3B_TAG=m3b-efc4bda1
 
 除去 150 秒观察窗口，主机还用了 221.329 秒，其中耗时最长的是等待 Ubuntu 关机后 USB 断开。
 
-两轮均使用 12,256 MiB 内存，UFS Data 代次为 1，两轮启动前后全区摘要一致。用 `python3.13 -B scripts/50-verify/m4-replay.py --json m3b-a8e438df m3b-df101488` 回放两轮系统事件，采集目录见[证据与故障诊断](./m4.md#证据与故障诊断)。
+两轮均使用 12,256 MiB 内存，UFS Data 代次为 1，两轮启动前后全区摘要一致。用 `python3.13 -B scripts/50-verify/replay-boot-captures.py --json m3b-a8e438df m3b-df101488` 回放两轮系统事件，采集目录见[证据与故障诊断](./desktop-graphics-session.md#证据与故障诊断)。
 
 ### 第 44–54 轮初装引导、并发校验与关机等待（2026-12-27，上海时间）
 
-同台 Q8B，内核 SHA-256 前缀 `5be222370c41`，12,256 MiB RAM、原始种子、串口网络。下表单位为秒，发布从宿主命令开始计时，关机取请求到 USB 离线，回收取 ADB 恢复到采集保存。总耗时包含观察窗口。完整时间线可用 [m4-replay](./m4.md#单轮回归与离线回放) 复核。
+同台 Q8B，内核 SHA-256 前缀 `5be222370c41`，12,256 MiB RAM、原始种子、串口网络。下表单位为秒，发布从宿主命令开始计时，关机取请求到 USB 离线，回收取 ADB 恢复到采集保存。总耗时包含观察窗口。完整时间线可用 [capture-replay](./desktop-graphics-session.md#单轮回归与离线回放) 复核。
 
 | 轮次与标签 | 观察窗口 | 发布 | 关机 | 回收 | 总耗时 | 实测结果 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -386,7 +386,7 @@ make m4-verify M3B_TAG=m3b-efc4bda1
 | 53 `m3b-4aafba9d` | 480 | 24.249 | 3.367 | 13.604 | 558.323 | 地区列表失焦后手动接管，APFS 6、OD 5103，汇总未采到 PAM 9 |
 | 54 `m3b-9dedcbeb` | 480 | 24.415 | 3.368 | 13.343 | 558.681 | 自动到达建账页，手动提交后完整复现 APFS 6、OD 5103 和 PAM 9，建账验收失败 |
 
-**宿主与板端并行**　同一份 QFD3 载荷的四项 QEMU 检查，`make -j1 Q8B_BACKEND=docker qemu-m4` 用时 36.45 秒，`-j4` 用时 12.33 秒。第 35–42 轮共 8,280 秒的原始采集，`make m4-replay M4_FORMAT=json` 指定八个标签连续五次用时 1.065、1.033、1.024、1.021、1.021 秒，输出一致。
+**宿主与板端并行**　同一份 QFD3 载荷的四项 QEMU 检查，`make -j1 Q8B_BACKEND=docker qemu-delta` 用时 36.45 秒，`-j4` 用时 12.33 秒。第 35–42 轮共 8,280 秒的原始采集，`make capture-replay REPLAY_FORMAT=json` 指定八个标签连续五次用时 1.065、1.033、1.024、1.021、1.021 秒，输出一致。
 
 **存储**　板端同一 10,737,750,016 B 区间，顺序读与更新 SHA-256 用时 19.033、19.301 秒，提前读下一块并按原顺序更新摘要为 9.233、9.110 秒。四次摘要相同。第 44 轮起并行回读 ESP 和 Data，第 46 轮起将发布前的 Data 全区读取与 QEMU 重叠。各轮原始 UFS Data 全区摘要前后一致。
 
@@ -404,7 +404,7 @@ make m4-verify M3B_TAG=m3b-efc4bda1
 
 ### 第 55 轮保留锁定辅助卷的首次设密（2026-12-27，上海时间）
 
-**首次设密仍失败。** `m3b-7a0823ff` 与第 54 轮使用相同的内核、信任缓存、图形组件、根镜像策略及 Data UUID。除标签和定时参数外，启动参数一致。[独立初装种子](./m4.md#保留锁定辅助卷的初装对照)的有效 Data 超级块与原版逐字节一致。主机上用磁盘工具创建空加密辅助卷，容器分配范围的块数从 0 变为 1。若像第 42 轮一样移除辅助卷，该计数回到 0，容器的 `NX_CRYPTO_SW` 位仍置位。
+**首次设密仍失败。** `m3b-7a0823ff` 与第 54 轮使用相同的内核、信任缓存、图形组件、根镜像策略及 Data UUID。除标签和定时参数外，启动参数一致。[独立初装种子](./desktop-graphics-session.md#保留锁定辅助卷的初装对照)的有效 Data 超级块与原版逐字节一致。主机上用磁盘工具创建空加密辅助卷，容器分配范围的块数从 0 变为 1。若像第 42 轮一样移除辅助卷，该计数回到 0，容器的 `NX_CRYPTO_SW` 位仍置位。
 
 | 板端系统秒 | 观测 |
 | --- | --- |
@@ -418,7 +418,7 @@ make m4-verify M3B_TAG=m3b-efc4bda1
 
 429 槽中 `createerr` 均为 0，原始消息有 17 次读取错误 6 和 17 次对应的初始化错误 6。错误行缺少设备标识，尚不能判定每次读取的目标卷。对比第 54 轮，保留容器分配改变了报错阶段，仍未完成首次设密。OD 写入错误的事件类别为 24，`code=0` 表示缺少可用的公开整数。
 
-**回收**　720 秒定时试验触发关机，系统第 746.732892 秒开始卸载 Data，至末槽未见完成。Q8B 的 `boot_reset_bootloader` 返回不支持，自动回收超时。确认本轮仅使用 RAM、同标签串口已退出全部图形进程且 USB 离线后，经 C2 冷启动，用 `make m3b-capture` 补回收。原始 BootLog 保留 856 秒，写入错误 0，种子身份前缀 `b93cb13e4d30`。第 5,376 帧已导出，WindowServer 退出状态 11，显示验收失败。宿主计时 871.767 秒止于自动回收超时。
+**回收**　720 秒定时试验触发关机，系统第 746.732892 秒开始卸载 Data，至末槽未见完成。Q8B 的 `boot_reset_bootloader` 返回不支持，自动回收超时。确认本轮仅使用 RAM、同标签串口已退出全部图形进程且 USB 离线后，经 C2 冷启动，用 `make dualboot-capture` 补回收。原始 BootLog 保留 856 秒，写入错误 0，种子身份前缀 `b93cb13e4d30`。第 5,376 帧已导出，WindowServer 退出状态 11，显示验收失败。宿主计时 871.767 秒止于自动回收超时。
 
 **宿主卷组对照**　在两份独立副本上分别增加空的 System 和 Data 角色组合。只设角色时 `diskutil apfs listVolumeGroups` 返回 0 组。创建 System 时加 `-groupWith` 指向 Data，回读得到 1 组，组 UUID 等于原 Data UUID。两份均通过 `fsck_apfs -n`。此处的空 System 仅用于卷组枚举。板端实际启动根卷和 Data 分处独立容器。
 
@@ -442,7 +442,7 @@ make m4-verify M3B_TAG=m3b-efc4bda1
 第 55–59 轮试验前后 UFS Data 的全区摘要均为 `455e15d492c275406de01719642d50a0a45fcacd3e0895ee07c99bf9290023a2`。试验前已回读并校验完整备份。原始卷代次 1，已提交 819,163 页。用下列命令复核每轮的独立证据。
 
 ```sh
-make m4-replay M4_TAGS=m3b-a8e438df,m3b-9dedcbeb,m3b-7a0823ff,m3b-9e783539,m3b-0aa54b19,m3b-7d744fd6,m3b-749ebc70 M4_FORMAT=json
+make capture-replay REPLAY_TAGS=m3b-a8e438df,m3b-9dedcbeb,m3b-7a0823ff,m3b-9e783539,m3b-0aa54b19,m3b-7d744fd6,m3b-749ebc70 REPLAY_FORMAT=json
 ```
 
 ### 第 60–62 轮首次设密的调用进程与容器（2026-12-27，上海时间）
@@ -463,7 +463,7 @@ make m4-replay M4_TAGS=m3b-a8e438df,m3b-9dedcbeb,m3b-7a0823ff,m3b-9e783539,m3b-0
 - 第 60 轮仅取得提供者类型和调用进程。完整消息结束于 22.140929 秒、47.626019–47.675555 秒。容器未提供 BSD 设备名。
 - 第 62 轮使用第 61 轮相同内核 `8fba675fbba1` 及加载器 `e081d1ee523f`，采集长度和抓帧时间不同。全部 5 次读取错误的直接提供者编号均为 4294967704，与本轮 Data 原始容器一致。完整消息结束于 22.527826 秒、47.910289–47.954551 秒。该编号无法区分同容器的 Data 和辅助卷。
 
-三轮的 UFS Data 全区校验值均为 `455e15d492c275406de01719642d50a0a45fcacd3e0895ee07c99bf9290023a2`。使用[回放命令](./m4.md#apfs-错误的调用进程和原始容器)核对每个事件。对原始种子、初始化过容器的副本、保留辅助卷的副本及按位图重组的 819163 页 UFS 备份分别只读挂接，四份 Data 的 `Encryption` 与 `Locked` 均为假。Data 的 `fsck_apfs -n -W` 和容器的 `fsck_apfs -n -M -W` 共八项均返回 0。双卷副本跳过锁定卷文件树。宿主 APFS 3288.41.1 提示 UFS 副本曾由更高版本 3288.60.7 挂载，默认停用超量分配修复。
+三轮的 UFS Data 全区校验值均为 `455e15d492c275406de01719642d50a0a45fcacd3e0895ee07c99bf9290023a2`。使用[回放命令](./desktop-graphics-session.md#apfs-错误的调用进程和原始容器)核对每个事件。对原始种子、初始化过容器的副本、保留辅助卷的副本及按位图重组的 819163 页 UFS 备份分别只读挂接，四份 Data 的 `Encryption` 与 `Locked` 均为假。Data 的 `fsck_apfs -n -W` 和容器的 `fsck_apfs -n -M -W` 共八项均返回 0。双卷副本跳过锁定卷文件树。宿主 APFS 3288.41.1 提示 UFS 副本曾由更高版本 3288.60.7 挂载，默认停用超量分配修复。
 
 ### 第 63 轮首次设密与服务注册（2026-12-27，上海时间）
 
@@ -475,7 +475,7 @@ make m4-replay M4_TAGS=m3b-a8e438df,m3b-9dedcbeb,m3b-7a0823ff,m3b-9e783539,m3b-0
 
 ### 第 64 轮空 System 卷与 Data 显式配对（2026-12-27，上海时间）
 
-`m3b-7e2905bf` 与第 63 轮的内核、加载器、图形组件、信任缓存、根镜像策略、初始 UFS 摘要、内存和观察窗口一致。启动参数仅标签不同。主机使用[卷组元数据对照](./m4.md#apfs-卷组元数据对照)生成独立的双卷初装镜像，逻辑身份前缀 `4b703e0323e4`。只读回挂列出一组，Data 和空 System 分别为角色 64 和 1，组 UUID 等于原始 Data UUID。实际引导的 SystemOS 仍在另一容器。
+`m3b-7e2905bf` 与第 63 轮的内核、加载器、图形组件、信任缓存、根镜像策略、初始 UFS 摘要、内存和观察窗口一致。启动参数仅标签不同。主机使用[卷组元数据对照](./desktop-graphics-session.md#apfs-卷组元数据对照)生成独立的双卷初装镜像，逻辑身份前缀 `4b703e0323e4`。只读回挂列出一组，Data 和空 System 分别为角色 64 和 1，组 UUID 等于原始 Data UUID。实际引导的 SystemOS 仍在另一容器。
 
 - 第 13.988946 秒 APFS 在 `disk2s1` 上报告 `Set volume (role 0x40)`。第 13.999014 秒原始 Data 与 SystemOS 的父节点编号分别为 4294967704、4294967718。9 次服务采样的匹配状态与第 63 轮一致。
 - 第 130.981587 秒启动 `otherbsd` PID 516，采集内缺少同名退出。第 63 轮该进程运行 52.311 毫秒后正常退出，随后第 151.760608 秒启动设置助理。第 64 轮记录了 117 次 `file-read-data /System/Library/dyld` 前缀，第 63 轮为 0。重复摘要和拼接行均可能影响计数，尚未证实这些拒绝与等待的因果关系。
@@ -500,11 +500,11 @@ make m4-replay M4_TAGS=m3b-a8e438df,m3b-9dedcbeb,m3b-7a0823ff,m3b-9e783539,m3b-0
 
 事件与调用来源两条日志由后台线程延后输出，表中时间取事件字段。成功位只反映该次调用是否成功，APFS 6 取自独立内核消息。本轮 11 次服务采样均与第 63 轮一致，错误后的首次查询在 391.401393 秒。磁盘打开 43 次、ioctl 39081 次、bio 232643 次、mapping 468299 次、fsync 173561 次、blockmap 179397 次，六项 `ENXIO` 均为 0。没有观察到改密成功、PAM 账户检查、会话认证成功或 Finder 与 Dock。
 
-第 60–66 轮启动标识相接，均自动恢复 Ubuntu。UFS Data 全区摘要与第 59 轮结束时一致，ESP 仅预引导日志变化。三轮实际提交表单均在 Data 容器创建记录时失败。平台服务注册状态、原生卷组布局与特定错误的因果关系仍需独立证据。参见[诊断字段与回放](./m4.md#apfs-错误的调用进程和原始容器)。
+第 60–66 轮启动标识相接，均自动恢复 Ubuntu。UFS Data 全区摘要与第 59 轮结束时一致，ESP 仅预引导日志变化。三轮实际提交表单均在 Data 容器创建记录时失败。平台服务注册状态、原生卷组布局与特定错误的因果关系仍需独立证据。参见[诊断字段与回放](./desktop-graphics-session.md#apfs-错误的调用进程和原始容器)。
 
 ### 第 67–76 轮独立 RAM Data 跨冷启动快照与持久化手动登录（2026-12-27，上海时间）
 
-**第 75–76 轮（`m3b-5aaca4db` → `m3b-9eaf741c`）在 Q8B 真机跑通连续两轮跨冷启动手动密码登录、原生桌面与 Finder 窗口状态持久化，官方双轮验收 `make m4-snapshot-verify` 输出 `[M4 snapshot] PASS`。** 方案对照 UniXNU 上游实践（预置本地管理员在软件密钥库路径关闭 SecureToken），在不改动既有 10 GiB `SHNGDATA` 的前提下，利用 `/dev/sda3` 内 3 段已核验全零区（合计 427,008 块 / 1,668 MiB）在有序关机阶段执行 LZ4 快照保存、全量回读 SHA-256 校验与 FUA 块 0 提交，并在下一次冷启动由内核恢复 RAM Data 及 `.q8b-snapshot-v1` 跨启动文件标记。
+**第 75–76 轮（`m3b-5aaca4db` → `m3b-9eaf741c`）在 Q8B 真机跑通连续两轮跨冷启动手动密码登录、原生桌面与 Finder 窗口状态持久化，官方双轮验收 `make ram-snapshot-verify` 输出 `[RAM snapshot] PASS`。** 方案对照 UniXNU 上游实践（预置本地管理员在软件密钥库路径关闭 SecureToken），在不改动既有 10 GiB `SHNGDATA` 的前提下，利用 `/dev/sda3` 内 3 段已核验全零区（合计 427,008 块 / 1,668 MiB）在有序关机阶段执行 LZ4 快照保存、全量回读 SHA-256 校验与 FUA 块 0 提交，并在下一次冷启动由内核恢复 RAM Data 及 `.q8b-snapshot-v1` 跨启动文件标记。
 
 | 轮次 | 标签 | 模式与窗口 | 快照记录 / 字节 | 单轮验收 | 关键结果与根因闭环 |
 | ---: | --- | --- | ---: | --- | --- |
@@ -516,16 +516,16 @@ make m4-replay M4_TAGS=m3b-a8e438df,m3b-9dedcbeb,m3b-7a0823ff,m3b-9e783539,m3b-0
 | **75** | **`m3b-5aaca4db`** | **`desktop save` 400 s** | **54,693 组 / 1,496,814,006 B** | **`PASS`** | 修复 `board/runtime/q8b_renderd.c` 关机保活后：`q8b-renderd` 18 路退出 `status 0`，`WindowServer` 退出 `status 0`；手输密码进桌面并打开 Applications 窗口；快照回读校验通过并自动重启 |
 | **76** | **`m3b-9eaf741c`** | **`desktop restore` 400 s** | **54,693 组 / 1,496,814,006 B** | **`PASS`** | 同一 Ubuntu 启动标识相接冷启动恢复全部 3 区间快照与标记；手输密码后桌面自动重开首轮 Applications 窗口，随后新开 Recents 窗口同屏可见；`q8b-renderd` 16 路与 `WindowServer` 均 `status 0` 退出并自动重启 |
 
-- **渲染守护关机修复**：在 `board/runtime/q8b_renderd.c` 中，worker 进程忽略 `SIGTERM` 并在客户端通道 EOF 时正常返回 `0`，主监督进程收到 `SIGTERM` 后停止拉起新 worker 并等待全部活跃 worker 排空退出。实测将第 73–74 轮的 `WindowServer status 0xb` / `Dock status 0xffffff00` 彻底消除为第 75–76 轮的 `WindowServer status 0` 与 `q8b-renderd status 0`，未放宽 `scripts/lib/m4_graphics.py` 的关机验收门禁。
+- **渲染守护关机修复**：在 `board/runtime/q8b_renderd.c` 中，worker 进程忽略 `SIGTERM` 并在客户端通道 EOF 时正常返回 `0`，主监督进程收到 `SIGTERM` 后停止拉起新 worker 并等待全部活跃 worker 排空退出。实测将第 73–74 轮的 `WindowServer status 0xb` / `Dock status 0xffffff00` 彻底消除为第 75–76 轮的 `WindowServer status 0` 与 `q8b-renderd status 0`，未放宽 `scripts/lib/display_log_decoder.py` 的关机验收门禁。
 - **数据完整性与跨启动证据**：第 75–76 轮共享逻辑种子身份 `2193a576bbf2a133f0638efcae1d8286445d78b0d14961f05d8501280ab97c8a`，快照载荷 SHA-256 均为 `7939bb260748e659bbc29a92dc91fc6c191a84b9e80e75ec4b17325683219f99`，预置管理员检查退出码均为 `17`，APFS/OD/PAM 错误均为 `0`，原始 `SHNGDATA` 全区摘要四次校验均为 `455e15d492c275406de01719642d50a0a45fcacd3e0895ee07c99bf9290023a2`。内核前缀 `08661330aa7f`，加载器前缀 `e081d1ee523f`，两轮 GOP 导出帧分别为第 553 帧与第 908 帧。收工后已将板端快照区 365,435 块清零回收并回收本地临时测试种子。复核命令如下：
 
 ```sh
-make m4-snapshot-verify M4_FIRST=m3b-5aaca4db M4_SECOND=m3b-9eaf741c \
-    M4_OBSERVED_FIRST=m3b-5aaca4db M4_OBSERVED_SECOND=m3b-9eaf741c
-make m4-replay M4_TAGS=m3b-5aaca4db,m3b-9eaf741c M4_FORMAT=json
+make ram-snapshot-verify SIGNIN_FIRST=m3b-5aaca4db SIGNIN_SECOND=m3b-9eaf741c \
+    OBSERVED_FIRST=m3b-5aaca4db OBSERVED_SECOND=m3b-9eaf741c
+make capture-replay REPLAY_TAGS=m3b-5aaca4db,m3b-9eaf741c REPLAY_FORMAT=json
 ```
 
-## M4 原生 USB 主机和实体键鼠（2026-12-27 至 28 日）
+## 原生 USB 主机和实体键鼠（2026-12-27 至 28 日）
 
 同一台 16 GiB Q8B，`26C5035r`，原生 `AppleUSBXHCI` 和 `IOUSBHostFamily`。Linux 上第 3 个 USB2 根端口接板载 `1a86:8091` Hub，下游第 2 口接 `0e8d:7925`。第 4 个根端口接 `1915:1025` 无线接收器，接口 2 和 3 分别为 Boot 键盘、鼠标。实现参考 [UniXNU 的 USB 移植说明](https://unixnu.com/porting/usb)、[QcomDwc3](https://github.com/UniXNU/QcomDwc3/tree/61dec8a73bf578217fca406339cb4948a5466fa8)、[gts8wifi 的单 SPI 主控](https://github.com/Jakjjeong/UniXNU-gts8wifi/blob/main/package/Gts8UsbHost.cpp)和 [SC8280XP 时钟驱动](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/gcc-sc8280xp.c)。构建锁定的 sheng ABI 包含 427 个虚表槽，实际绑定 176 个符号。
 
@@ -538,11 +538,11 @@ make m4-replay M4_TAGS=m3b-5aaca4db,m3b-9eaf741c M4_FORMAT=json
 | 81 | `m3b-25f033a1` | 330 秒同一种子。移除主控后将独立上下文和页表保留至 PSCI 复位。内核记录 `halted=1`、`exit=11` 和 WindowServer 正常退出，421.973 秒完成自动回收及桌面验收。串口辅助登录共 36 份报告，实体键鼠专项验收正确拒绝。 |
 | 82 | `m3b-c4949e35` | 360 秒独立包同内核，串口辅助登录 12 份报告。3 台 USB 设备、2 个 HID 接口持续在线，200 次主中断，DMA 故障和中断风暴计数均为零。主控停止与自动恢复完成，453.095 秒通过整轮桌面回归。 |
 
-数据来自每次引导的有效日志和已提交快照。USB 设备计数按 IOService 子树实时扫描，两个接口同属一个接收器。事件读取 HID 队列的计数器，热插拔或用户客户端退出后可能归零。第 80 轮的原生登录使用临时管理员，复现和验收见[操作手册](./m4.md#usb-a-主机和实体键鼠)。
+数据来自每次引导的有效日志和已提交快照。USB 设备计数按 IOService 子树实时扫描，两个接口同属一个接收器。事件读取 HID 队列的计数器，热插拔或用户客户端退出后可能归零。第 80 轮的原生登录使用临时管理员，复现和验收见[操作手册](./desktop-graphics-session.md#usb-a-主机和实体键鼠)。
 
-第 77–82 轮均核对 GPT、BootOrder 与 SHNGDATA 全区摘要，原始数据摘要一致。第 82 轮内核 SHA-256 为 `12933a6c261e761d42d246a1bd3d92c2db14ff35d4a1f4c809785cc375cee555`。独立 `m4-init` 包使用同一内核及原始初装种子。Docker 制作 512 MiB ESP，QEMU 验证 `AUTO_BOOT.FLAG` 及 DarwinBoot 交权，10 项 SHA-256 和两种刷写脚本的预演通过。独立包的实机安装需要专用目标。
+第 77–82 轮均核对 GPT、BootOrder 与 SHNGDATA 全区摘要，原始数据摘要一致。第 82 轮内核 SHA-256 为 `12933a6c261e761d42d246a1bd3d92c2db14ff35d4a1f4c809785cc375cee555`。独立 `cpu-metal` 包使用同一内核及原始初装种子。Docker 制作 512 MiB ESP，QEMU 验证 `AUTO_BOOT.FLAG` 及 DarwinBoot 交权，10 项 SHA-256 和两种刷写脚本的预演通过。独立包的实机安装需要专用目标。
 
-## M5 Adreno 690 真机交接
+## Adreno 690 原生 Metal 真机交接
 
 板主已确认 Q8B 的 HDMI 显示器能看到 macOS 画面。M5 继续使用固件 GOP 和 `1920×1080` BGRA 帧缓冲，单独验证 GPU 生成像素及 WindowServer 的实际提交。每轮使用独立 RAM Data，以同标签的串口进度和已提交的 SHLOG001 快照判定结果。
 
@@ -575,15 +575,15 @@ make m4-replay M4_TAGS=m3b-5aaca4db,m3b-9eaf741c M4_FORMAT=json
 
 第 97–98 轮的内核 SHA-256 为 `b840769eb23b08208c9f5c13b1cbc55703111ee543fda0e8846582f8a8be1b59`。两轮的应用、WindowServer 和自测计数均取自 GPU fence 完成回调。关机回执来自相同试验标签的串口，`stage=55 stop=0/0/0/0 reset=1 gxstop=222801 retain=0`。两轮 USB 键盘、鼠标同时绑定并打开，交互经串口，实体键鼠事件为零。Ubuntu 已自动恢复，BootOrder 和持久化 Data 全区摘要分别与启动前一致。
 
-第 99 轮内核关机后，先收到 launchd 的关机承诺，继而是 WindowServer 主动关闭服务的调用栈和退出状态 0，再出现 Dock 主循环调用 `exit(1)` 的原始返回地址。相对程序基址的三帧为 `0x2cef8`、`0x2b6f8`、`0x6230`，对应 `26C5035r` 的 Dock 2571.2.4。第 100 轮最后一个落盘槽位于关机前，终态由带标签的串口回执确认。两轮 [M5 验收](./m5.md#实机验收与回放)均可离线复核。
+第 99 轮内核关机后，先收到 launchd 的关机承诺，继而是 WindowServer 主动关闭服务的调用栈和退出状态 0，再出现 Dock 主循环调用 `exit(1)` 的原始返回地址。相对程序基址的三帧为 `0x2cef8`、`0x2b6f8`、`0x6230`，对应 `26C5035r` 的 Dock 2571.2.4。第 100 轮最后一个落盘槽位于关机前，终态由带标签的串口回执确认。两轮 [Adreno 图形验收](./adreno-metal-display.md#实机验收与回放)均可离线复核。
 
 第 99、100 轮内核 SHA-256 为 `41e18cdd51c4d2ee41bb2f90d88447846cf3bcbe6f2c37e2778e696104252fe1`，运行时的原生插件 CDHash 为 `a17c2974fa94320c1f8a2017dc0622d18d86b5ba`。同版常驻包使用 6 文件 addon，SHA-256 为 `2ba48374e756870a266fcab2bdffb7076981c069fcb2071a75b5051e7c8755ab`。常驻包验证范围为构建、镜像回读、QEMU 引导及刷写预演。实机使用独立 RAM 试验和预置测试账户。
 
-同机复编第 100 轮版本时，143,261,696 字节的内核有 176 个字节不同，全部落在临时补丁目录的调试路径。增加编译路径映射和对象检查后，`m5-kernel` 与 `m5-init` 配置的 `kernel` 两次构建 SHA-256 均为 `533cc2e5f00a1d3a37f65dd4e2e5809ac22303b805e1d3e4999ebcb06c49bb9a`。第 101 轮使用此内核和第 100 轮相同的签名组件。两轮的 USB-A 实体键鼠均已绑定，桌面交互由串口完成，启动前后 SHNGDATA 的 SHA-256 一致。
+同机复编第 100 轮版本时，143,261,696 字节的内核有 176 个字节不同，全部落在临时补丁目录的调试路径。增加编译路径映射和对象检查后，`adreno-kernel` 与 `adreno-metal` 配置的 `kernel` 两次构建 SHA-256 均为 `533cc2e5f00a1d3a37f65dd4e2e5809ac22303b805e1d3e4999ebcb06c49bb9a`。第 101 轮使用此内核和第 100 轮相同的签名组件。两轮的 USB-A 实体键鼠均已绑定，桌面交互由串口完成，启动前后 SHNGDATA 的 SHA-256 一致。
 
-最终 `q8b-macos27-edl-m5-host-usb` 包经 Docker `release` 构建，从 FAT 镜像回读的内核与第 101 轮一致。正式组件的 6 个文件与真机试验包中对应的文件逐字节匹配，初装种子与原始输入相同。QEMU 保留 `AUTO_BOOT.FLAG` 并交权至 XNU。全包 10 项 SHA-256 校验、EDL 和 Fastboot 预演均通过。
+最终 `q8b-macos27-edl-adreno-host-usb` 包经 Docker `release` 构建，从 FAT 镜像回读的内核与第 101 轮一致。正式组件的 6 个文件与真机试验包中对应的文件逐字节匹配，初装种子与原始输入相同。QEMU 保留 `AUTO_BOOT.FLAG` 并交权至 XNU。全包 10 项 SHA-256 校验、EDL 和 Fastboot 预演均通过。
 
-## M5 直接扫描输出
+## DPU 直接扫描输出
 
 第 101 轮的 `cpu=0/1728` 表示 1,728 次 RGhA 半浮点转换。第 102–105 轮使用原始初装种子、独立 RAM Data、原生 Metal 及 USB 主机，每轮观察 150 秒。显示物理模式为 1920×1080，实机硬件帧计数来自 INTF6。
 
@@ -611,11 +611,11 @@ make m4-replay M4_TAGS=m3b-5aaca4db,m3b-9eaf741c M4_FORMAT=json
 
 第 112 轮还记录到 Dock 在系统关机时退出码为 1。按第 99 轮的同版本判据核对关机顺序、WindowServer 正常退出与 Dock 主循环栈，回放保留该告警。第 114 轮的 115 个连续桌面槽覆盖 102–330 秒。账户观察器的文本事件仍须同 PID 配对，快照中的独立退出状态须与文本记录相符，拼接日志无法给出事件的精确时刻时保留为空。
 
-实测内核和正式配置复编内核 SHA-256 均为 `4f221e0a89c453c942695e413aeb31db75e51007b36d3fc2e3918681b475eff1`。Docker 构建 `q8b-macos27-edl-m5-host-usb-dpu2` 时使用原始初装卷。FAT 回读内核与真机一致，正式 addon 的 6 个文件与试验包同名文件权限和内容均相同。ESP SHA-256 为 `cab913852e45d4ae192e451489250e6b4c6dfe2c673b925d113b5442aaae6a8f`。全包 10 项校验、QEMU 常驻启动、USB 临时启动及错误 CRC 回退、TCP Fastboot 内核交接、EDL 和 Fastboot 预演通过。双系统开发板仅进行一次性 RAM 启动。
+实测内核和正式配置复编内核 SHA-256 均为 `4f221e0a89c453c942695e413aeb31db75e51007b36d3fc2e3918681b475eff1`。Docker 构建 `q8b-macos27-edl-adreno-host-usb-dpu2` 时使用原始初装卷。FAT 回读内核与真机一致，正式 addon 的 6 个文件与试验包同名文件权限和内容均相同。ESP SHA-256 为 `cab913852e45d4ae192e451489250e6b4c6dfe2c673b925d113b5442aaae6a8f`。全包 10 项校验、QEMU 常驻启动、USB 临时启动及错误 CRC 回退、TCP Fastboot 内核交接、EDL 和 Fastboot 预演通过。双系统开发板仅进行一次性 RAM 启动。
 
-## M5 硬件 VBlank 和异步翻页
+## DPU 硬件 VBlank 和异步翻页
 
-Q8B，16 GiB，macOS 27.3 `26C5035r`，XNU `12377.121.6`，Adreno 690。沿用已点亮的 1920×1080 链路，`M5_GPU=4 M4_USB=1`。第 115 轮使用原始种子，其余桌面试验在独立 RAM 种子上手动登录。下表的“锁存”列为停止时累计值，含登录及退出过程。每轮回收相同数量的生产者租约。测量口径见[动画试验](./m5.md#1080p60-动画试验)。
+Q8B，16 GiB，macOS 27.3 `26C5035r`，XNU `12377.121.6`，Adreno 690。沿用已点亮的 1920×1080 链路，`GPU_MODE=4 USB_HOST=1`。第 115 轮使用原始种子，其余桌面试验在独立 RAM 种子上手动登录。下表的“锁存”列为停止时累计值，含登录及退出过程。每轮回收相同数量的生产者租约。测量口径见[动画试验](./adreno-metal-display.md#1080p60-动画试验)。
 
 | 轮次 | 标签 | 模式 | 锁存 | GPU 排空 | 结果 |
 | --- | --- | --- | ---: | ---: | --- |
@@ -645,7 +645,7 @@ Q8B，16 GiB，macOS 27.3 `26C5035r`，XNU `12377.121.6`，Adreno 690。沿用�
 
 第 123、124 轮使用相同的内核、动画组件及预置 RAM 种子。第 123 轮固定窗口的两次重复分别错过硬件边沿 12110 和 12112。硬件帧 12113–13588，锁存代次 1875–3350，生产者 fence 1899–3374，连续 24.583326 秒每个刷新都有新签名，60.000 FPS。第 124 轮 WindowServer 在 334.920834 秒正常退出，Dock 在 335.038373 秒退出 1。日志只到 `UNPEND_REQUESTS → DOMAIN_DEACTIVATE`，缺少 `DOMAIN_DEACTIVATE → WRITE_DISABLED`，保留原验收结果。
 
-第 125 轮起把首个无歧义的呈现时间交给 IOMFB，释放通知仍使用工作循环复核通过的中断时间。只有同一请求连续收到的可靠中断才能沿用首戳。中断缺口、地址或刷新位矛盾会改用最终确认的时间。详见[交错模型](../specs/tla/README.md#m5-硬件-vblank-与异步翻页)。
+第 125 轮起把首个无歧义的呈现时间交给 IOMFB，释放通知仍使用工作循环复核通过的中断时间。只有同一请求连续收到的可靠中断才能沿用首戳。中断缺口、地址或刷新位矛盾会改用最终确认的时间。详见[交错模型](../specs/tla/README.md#dpu-硬件-vblank-与异步翻页)。
 
 第 128 轮的独立复算从已提交的 211 个 SHLOG001 槽和同次启动的消息环提取 11,863 条连续 INTF6 签名，漏样 0。动画在 324.677002 秒开始，计时起点为 325.677002 秒后的首个硬件边沿。帧 19368 在 325.675929 秒，帧 19369 在 325.692596 秒，帧 20809 在 349.692596 秒。1,440 个间隔对应代次 1910–3349、生产者 fence 1937–3376，每一张新画面在本轮连续采样中的签名均唯一。12 份窗内硬件快照与逐帧记录一致。
 
@@ -659,13 +659,13 @@ Q8B，16 GiB，macOS 27.3 `26C5035r`，XNU `12377.121.6`，Adreno 690。沿用�
 
 发布内核的两轮异步试验分别有 11,556 和 12,406 个连续样本，漏样 0。两轮都在动画起步时沿用一次旧画面，整个动画 1,558/1,559，59.962 FPS。固定窗口各自的 1,440 个新签名在本轮采集内均唯一，两轮按序逐项相等。取 1,441 个边沿中的后 1,440 条签名，各按大端 32 位排列后串接计算 SHA-256，结果为 `7f6304783508d864591299bac1afabffe256ab6cd8120c9126ba5eea431cc7ae`。两轮合计回收 6,963/6,963 个显示面，排空 7,394/7,394 个 GPU 作业，硬件 IRQ 50,587 次。第 115–133 轮均核实正式 Data 全区摘要和 BootOrder 与各轮启动前一致。
 
-[`-dpu3` 常驻包](./m5.md#独立-edl-和-fastboot-包)的 FAT 回读内核 SHA-256 为 `ff8576ca28322ae309b48e12559ee1ae40fc94ab6776b447b230e08b9741543f`，与第 131–133 轮一致。正式图形组件包含的 6 项文件与试验组件中对应文件的内容和权限逐一匹配。原始初装 Data 与 `-dpu2` 一致。ESP SHA-256 为 `5c67038051c31127d31dcc7bb9badf58a20ddceb109f7139fc1af27257df5adc`。全包 10 项摘要、QEMU 常驻启动、USB 临时启动、错误 CRC 回退、TCP Fastboot 及两种刷写预演通过。双系统开发板使用一次性启动和独立 RAM Data。
+[`-dpu3` 常驻包](./adreno-metal-display.md#独立-edl-和-fastboot-包)的 FAT 回读内核 SHA-256 为 `ff8576ca28322ae309b48e12559ee1ae40fc94ab6776b447b230e08b9741543f`，与第 131–133 轮一致。正式图形组件包含的 6 项文件与试验组件中对应文件的内容和权限逐一匹配。原始初装 Data 与 `-dpu2` 一致。ESP SHA-256 为 `5c67038051c31127d31dcc7bb9badf58a20ddceb109f7139fc1af27257df5adc`。全包 10 项摘要、QEMU 常驻启动、USB 临时启动、错误 CRC 回退、TCP Fastboot 及两种刷写预演通过。双系统开发板使用一次性启动和独立 RAM Data。
 
-## M6 MT7925 无线适配
+## MT7925 无线与蓝牙适配
 
 ### 第 134–145 轮无线启动和双向通信（2026-12-28，上海时间）
 
-第 144 轮 `m3b-09754c61` 在板载 MT7925 上同时完成 WPA2 联网、BLE 双端回执、USB、Metal 和 DPU 验收。串口运行诊断和一次性授权关联，实际网络数据走 PCIe4。蓝牙使用板端 HCI 和宿主 CoreBluetooth。构建、命令和验收范围见 [M6 操作手册](./m6.md)。
+第 144 轮 `m3b-09754c61` 在板载 MT7925 上同时完成 WPA2 联网、BLE 双端回执、USB、Metal 和 DPU 验收。串口运行诊断和一次性授权关联，实际网络数据走 PCIe4。蓝牙使用板端 HCI 和宿主 CoreBluetooth。构建、命令和验收范围见 [无线与有线手册](./ethernet-wifi-bluetooth.md)。
 
 | 轮次与标签 | 真机观测 |
 | --- | --- |
@@ -682,11 +682,11 @@ Q8B，16 GiB，macOS 27.3 `26C5035r`，XNU `12377.121.6`，Adreno 690。沿用�
 | 144 · `m3b-09754c61` | Ethernet 前端承载 MT7925，单次 WPA2 关联，三次联网检测通过，BLE 1,216 条广播、17 次命中，GPU 排空 2,132/2,132，DPU 660/660，60.000 Hz，联合验收通过。 |
 | 145 · `m3b-8a5fe6a7` | Wi-Fi 前端单次关联，三次联网检测和 BLE 双端回执通过。CoreWLAN 已上电并读到 38 个信道，主动扫描约 80 秒后返回空结果且无框架错误码，助手记录 `-5`。显示仅锁存 6 帧，抓帧纯黑。 |
 
-第 144 轮第 23.380 秒开始 5 GHz 关联，第 23.866 秒完成四次握手，第 24.051 秒开始双向数据传输。第 38.266、98.595、158.773 秒经同一实际接口和租约完成 DNS、HTTP 200 及应答正文校验。末槽 TX 1,943、RX 2,491、回收 1,951。单轮验证使用 `make m6-verify M3B_TAG=m3b-09754c61 M6_GOAL=full M6_PEER=1` 和 `make m4-display-verify M3B_TAG=m3b-09754c61`。
+第 144 轮第 23.380 秒开始 5 GHz 关联，第 23.866 秒完成四次握手，第 24.051 秒开始双向数据传输。第 38.266、98.595、158.773 秒经同一实际接口和租约完成 DNS、HTTP 200 及应答正文校验。末槽 TX 1,943、RX 2,491、回收 1,951。单轮验证使用 `make radio-verify CAPTURE_TAG=m3b-09754c61 RADIO_GOAL=full BLE_PEER=1` 和 `make display-verify CAPTURE_TAG=m3b-09754c61`。
 
 ### 第 146–157 轮系统网络服务与蓝牙交接（2026-12-28，上海时间）
 
-第 155、157 轮使用 `M6_WLAN=1`，SystemConfiguration 启用了绑定 MT7925 的 IEEE80211 服务，CoreWLAN 枚举到上电的接口和 38 个信道。两轮均从该接口完成 5 GHz 联网，宿主收到 BLE 读写回执，显示和关机通过。系统主动扫描仍在约 80 秒后返回空值。此时可用的关联入口为 `M6_WIFI=prompt`。
+第 155、157 轮使用 `WLAN_PROBE=1`，SystemConfiguration 启用了绑定 MT7925 的 IEEE80211 服务，CoreWLAN 枚举到上电的接口和 38 个信道。两轮均从该接口完成 5 GHz 联网，宿主收到 BLE 读写回执，显示和关机通过。系统主动扫描仍在约 80 秒后返回空值。此时可用的关联入口为 `WIFI_JOIN=prompt`。
 
 | 轮次与标签 | 真机观测 |
 | --- | --- |
@@ -720,7 +720,7 @@ Q8B，16 GiB，macOS 27.3 `26C5035r`，XNU `12377.121.6`，Adreno 690。沿用�
 | 166 · `m3b-764e7c48` | airportd 读取 24 批、852 条扫描记录，按同一 PID、非缓存请求、完成事件和非空回读配对得到 10 批、361 条。CoreWLAN 第一次超时，第二次返回空集。Wi-Fi 联网及 BLE 读写双端回放通过。 |
 | 167 · `m3b-b2e54029` | 22.330 秒完成 MT7925 HCI 初始化，24.075 秒 bluetoothd 启动。BlueTool 缺少平台与芯片组合，启动脚本返回 10。系统报告 UART 控制器关闭，H4 期间系统命令数为 0。airportd 合计 23 批、791 条，主动扫描匹配 10 批、346 条。 |
 
-### M6 有线与无线同机运行
+### 有线与无线同机运行
 
 2026-12-28，上海时间。
 
@@ -746,18 +746,18 @@ Ubuntu 7.0.11+ 的第二个 RJ45 口在本台架协商为 1 Gbps 全双工。两
 | 183 · `m3b-e5e0d972` | 测试已装载 WMT 的 USB 设备采用 `SkipBluetoothFirmwareBoot`，两遍系统 SCO 切换后仍超时，恢复原设置。独立有线验收通过，TX 149,219、RX 572,031、驱动丢帧 0，接收缓冲不足状态累计 20,267 次。达到定时关机后又写入一槽，GPU 4,601/4,601，翻页 4,033/4,033，GOP 在停止接收提交后多记一次 I/O 错误，图形验收失败。 |
 | 184 · `m3b-5a437256` | 冷启动恢复基线通过联合验收。端口 1 全双工 1000 Mbps，TX 292,716、RX 1,076,835、丢帧 0，三次绑定联网通过；Wi-Fi 信道 161 三次 WPA2 联网（TX 1,914、RX 2,572）；BLE 收到 1,147 条广播、12 次命中并完成宿主读写回执。 |
 | 185 · `m3b-32449836` | 首次部署 17 项 `radio-h4` 组件。`/private/var/ngpu/{lib,sbin}` 联合挂载至 `/usr/{lib,sbin}` 均返回 0，H4 桥在第 22.301 秒就绪，千兆有线三次联网与显示验收通过；`/usr/sbin/bluetoothd` 在启动阶段触发 `AMFI: Launch Constraint Violation`（缺少 `no-lc=1`）。 |
-| 186 · `m3b-4df323c1` | **首次通过原生 `bluetoothd` 系统蓝牙上电验收（`M6_BT=h4` + `no-lc=1`）。** 单一 `bluetoothd`（PID 98）全程无重启，`BlueTool`（PID 218）完成 `boot`/`init` 两组脚本，11 项 HCI 初始化命令全部返回 `status=0x00`；`system_profiler` 报告 `controller=1 on=1 off=0 usb=0 uart=1 owner=0`，OSLog `count=2684 h4=3 serial=1 ready=3 failed=0`，`bm3_usb` 全零；H4 共转发 48 条命令、2,890 条事件（串口 `rx=801 tx=145056`）并在第 186 秒以 `Q8B_BT_H4_QUIESCE` 干净收尾。同轮 `manager`（`airportd=136`、27 批 706 条）、千兆有线（TX 1,399、RX 2,874、丢帧 0、3 次联网）、Metal（2,137/2,137）与 DPU（669 帧、60.004 Hz）全部通过。 |
-| 187 · `m3b-7e33eac4` | `M6_BT=probe M6_PEER=1` 异步 ACL IN（EP `0x82`）回归验收通过。14 项 `radio` 组件写入正常，BLE 收到 1,168 条广播、21 次命中并完成宿主 GATT 读写回执（`BLE host=valid`），千兆有线（TX 1,247、RX 2,414、丢帧 0、2 次联网）与显示（GPU 1,726/1,726、DPU 517 帧、59.997 Hz）全部通过。 |
-| 188 · `m3b-c3c1d3c6` | **第二轮冷启动 `M6_BT=h4` 复现验收全部通过。** 单一 `bluetoothd`（PID 98）与 `BlueTool`（PID 232）无重启完成上电，`system_profiler` 报告 `controller=1 on=1 off=0 usb=0 uart=1 owner=0`，OSLog `count=2820 h4=3 serial=1 ready=3 failed=0`，H4 转发 49 条命令、2,876 条事件（串口 `rx=808 tx=144132`）干净收尾；同轮 `manager`（`airportd=138`、24 批 594 条）、千兆有线（TX 1,305、RX 2,927、丢帧 0、3 次联网）、Metal（2,128/2,128）与 DPU（666 帧、60.002 Hz）全绿。 |
+| 186 · `m3b-4df323c1` | **首次通过原生 `bluetoothd` 系统蓝牙上电验收（`BT_MODE=h4` + `no-lc=1`）。** 单一 `bluetoothd`（PID 98）全程无重启，`BlueTool`（PID 218）完成 `boot`/`init` 两组脚本，11 项 HCI 初始化命令全部返回 `status=0x00`；`system_profiler` 报告 `controller=1 on=1 off=0 usb=0 uart=1 owner=0`，OSLog `count=2684 h4=3 serial=1 ready=3 failed=0`，`bm3_usb` 全零；H4 共转发 48 条命令、2,890 条事件（串口 `rx=801 tx=145056`）并在第 186 秒以 `Q8B_BT_H4_QUIESCE` 干净收尾。同轮 `manager`（`airportd=136`、27 批 706 条）、千兆有线（TX 1,399、RX 2,874、丢帧 0、3 次联网）、Metal（2,137/2,137）与 DPU（669 帧、60.004 Hz）全部通过。 |
+| 187 · `m3b-7e33eac4` | `BT_MODE=probe BLE_PEER=1` 异步 ACL IN（EP `0x82`）回归验收通过。14 项 `radio` 组件写入正常，BLE 收到 1,168 条广播、21 次命中并完成宿主 GATT 读写回执（`BLE host=valid`），千兆有线（TX 1,247、RX 2,414、丢帧 0、2 次联网）与显示（GPU 1,726/1,726、DPU 517 帧、59.997 Hz）全部通过。 |
+| 188 · `m3b-c3c1d3c6` | **第二轮冷启动 `BT_MODE=h4` 复现验收全部通过。** 单一 `bluetoothd`（PID 98）与 `BlueTool`（PID 232）无重启完成上电，`system_profiler` 报告 `controller=1 on=1 off=0 usb=0 uart=1 owner=0`，OSLog `count=2820 h4=3 serial=1 ready=3 failed=0`，H4 转发 49 条命令、2,876 条事件（串口 `rx=808 tx=144132`）干净收尾；同轮 `manager`（`airportd=138`、24 批 594 条）、千兆有线（TX 1,305、RX 2,927、丢帧 0、3 次联网）、Metal（2,128/2,128）与 DPU（666 帧、60.002 Hz）全绿。 |
 
 端口 1 启动时从 PF0 读到 `NCLKCTRL0=0x80007281`、`NRSTCTRL0=0x00050011`。驱动原先从对端 MAC 已启用推断共享时钟就绪，跳过了 MSIGEN 配置。补齐两处 bit 18 的使能和解复位后，端口 0 初始化前的读数分别为 `0x80047281` 和 `0x00010011`。第 171、173–177 轮的双口排空回执均为 `stop=1 ready=3 idle=3 master=0`。网线连接端口 1，端口 0 已注册且无载波。
 
-使用第 174 轮或第 184 轮标签执行 [M6 回放](./m6.md#回放)中的 `full`、`manager` 和 `m6-lan-verify`；使用第 186 轮（`m3b-4df323c1`）与第 188 轮（`m3b-c3c1d3c6`）标签执行 `M6_GOAL=system`、`M6_GOAL=manager`、`m6-lan-verify` 与 `m4-display-verify` 联合回放，验证原生 `bluetoothd` 经 H4 接管真机 MT7925 上电、千兆有线、Wi-Fi 扫描管理与 60 Hz 图形输出同机成立。CoreWLAN 非空扫描缓存仍留作后续独立目标。
+使用第 174 轮或第 184 轮标签执行 [无线与有线回放](./ethernet-wifi-bluetooth.md#回放)中的 `full`、`manager` 和 `lan-verify`；使用第 186 轮（`m3b-4df323c1`）与第 188 轮（`m3b-c3c1d3c6`）标签执行 `RADIO_GOAL=system`、`RADIO_GOAL=manager`、`lan-verify` 与 `display-verify` 联合回放，验证原生 `bluetoothd` 经 H4 接管真机 MT7925 上电、千兆有线、Wi-Fi 扫描管理与 60 Hz 图形输出同机成立。CoreWLAN 非空扫描缓存仍留作后续独立目标。
 
 
-## M7 硬件视频编解码
+## Iris 硬件视频编解码
 
-2026-12-29，上海时间。实机 DT、固件和命令见[视频构建及验收](./m7.md)。以下均为同一 Q8B 上的独立 RAM 启动，硬件测试程序要求两种格式都能编码、解码并逐帧核对像素。
+2026-12-29，上海时间。实机 DT、固件和命令见[视频构建及验收](./iris-video-codec.md)。以下均为同一 Q8B 上的独立 RAM 启动，硬件测试程序要求两种格式都能编码、解码并逐帧核对像素。
 
 | 轮次与标签 | 观测 |
 | --- | --- |
@@ -774,15 +774,15 @@ Ubuntu 7.0.11+ 的第二个 RJ45 口在本台架协商为 1 Gbps 全双工。两
 
 第 197 轮同机 DPU 刷新率为 59.997 Hz，USB 键鼠接口已绑定。TC9563 端口 1 千兆，收发计数分别为 2,756 和 1,250，丢弃 0，两次 DHCP、DNS 和 HTTP 正文验证通过。端口 0 未检测到载波。Wi-Fi、BLE 通过扫描验收。第 194 至 198 轮均已回到 Ubuntu，BootOrder 及原始 Data 全区摘要一致，ESP 差异仅为预引导日志。
 
-独立包 `q8b-macos27-edl-m5-host-usb-dpu3-vpu` 从 FAT 回读的内核与第 198 轮真机一致，SHA-256 为 `24f34eb3e2ebd9b5d905550efd3dfcb32a90bf248235b0e8b1a5ce0d9db7ec86`。正式组件 6 项与实测包中同名文件的权限和内容逐一匹配，回环程序和测试任务仅在试验包中。常驻 ESP 的 SHA-256 为 `4e02ed9941f8ca7388b29cfec28c4ff5142994eac92e67bfa2e4a81230accc4a`。
+独立包 `q8b-macos27-edl-adreno-host-usb-dpu3-vpu` 从 FAT 回读的内核与第 198 轮真机一致，SHA-256 为 `24f34eb3e2ebd9b5d905550efd3dfcb32a90bf248235b0e8b1a5ce0d9db7ec86`。正式组件 6 项与实测包中同名文件的权限和内容逐一匹配，回环程序和测试任务仅在试验包中。常驻 ESP 的 SHA-256 为 `4e02ed9941f8ca7388b29cfec28c4ff5142994eac92e67bfa2e4a81230accc4a`。
 
 Docker `release` 已复制完整的 userdata 镜像，10 项 SHA-256 校验通过。QEMU 验证了常驻自动引导、USB 临时启动、CRC 损坏时回退常驻内核及 TCP Fastboot 交权。TCP 写入并回读的 840 字节 `BOOT_ARGS.TXT` 与发布暂存内容一致。EDL 和 Fastboot 整盘刷写命令已在预演模式核对。真机采用一次性启动，常驻分区布局的整盘安装仍需专用目标验证。
 
-宿主 `verify-repo` 通过 613 项脚本测试和 17 项固件测试。Docker 完成同一套验证，其中 47 项依赖宿主环境的脚本测试跳过。两个后端均通过 18 个 TLA+ 模型。`M7Video` 生成 3,882 个状态，其中 1,879 个不同状态，待遍历队列为零。
+宿主 `verify-repo` 通过 613 项脚本测试和 17 项固件测试。Docker 完成同一套验证，其中 47 项依赖宿主环境的脚本测试跳过。两个后端均通过 18 个 TLA+ 模型。`IrisVideoCodec` 生成 3,882 个状态，其中 1,879 个不同状态，待遍历队列为零。
 
 ### 4K60 硬件编解码
 
-每轮以 3840×2160、8 位 NV12 和 60 Hz 时间戳产生动态色条。每种格式独立编码 600 帧、解码 600 帧。应用用单调时钟测量首帧提交至队列排空，固件侧按 HFI 首尾完成事件测量 599 个间隔。两种计时都通过才接受该方向的吞吐。复现入口见[真机验收](./m7.md#真机验收)。
+每轮以 3840×2160、8 位 NV12 和 60 Hz 时间戳产生动态色条。每种格式独立编码 600 帧、解码 600 帧。应用用单调时钟测量首帧提交至队列排空，固件侧按 HFI 首尾完成事件测量 599 个间隔。两种计时都通过才接受该方向的吞吐。复现入口见[真机验收](./iris-video-codec.md#真机验收)。
 
 | 轮次与采集 | 真机记录 |
 | --- | --- |
@@ -808,15 +808,15 @@ Docker `release` 已复制完整的 userdata 镜像，10 项 SHA-256 校验通�
 
 第 199 至 204 轮均通过一次性 RAM 引导并回到 Ubuntu。每轮 BootOrder 和原始 Data 全区摘要一致，ESP 差异仅为预引导日志。第 202 至 204 轮 TC9563 端口 1 均为千兆，均通过两次 DHCP、DNS、HTTP 内容检查，丢弃 0。USB 键鼠绑定、BLE 和 Wi-Fi 扫描、1080p DPU 直扫均通过。
 
-宿主与 Docker 均完成 `verify-repo`。宿主 619 项脚本测试和 17 项固件测试通过，Docker 跳过 47 项宿主限定测试。两个后端都通过 18 个 TLA+ 模型。`M7Video` 增加布局协商后设帧率、输入归还和编码完成乱序，生成 16,816 个状态，其中 7,208 个不同状态，待遍历队列为零。
+宿主与 Docker 均完成 `verify-repo`。宿主 619 项脚本测试和 17 项固件测试通过，Docker 跳过 47 项宿主限定测试。两个后端都通过 18 个 TLA+ 模型。`IrisVideoCodec` 增加布局协商后设帧率、输入归还和编码完成乱序，生成 16,816 个状态，其中 7,208 个不同状态，待遍历队列为零。
 
-独立刷机包 `q8b-macos27-edl-m5-host-usb-dpu3-vpu` 的 10 项 SHA-256 校验通过。回读常驻 ESP 得到的内核与第 202 至 204 轮一致，SHA-256 为 `dd4757d5d1f29b73344bd3b34b1bdd19d3dcf14b135480bea476825db6a1f4ed`。6 个常驻组件与试验包中对应文件的权限和内容逐项一致。ESP 的 SHA-256 为 `2756ab1562719bd777eb498a23fe98a7fc51182286dfc9dbb729190c9c80f4ac`。
+独立刷机包 `q8b-macos27-edl-adreno-host-usb-dpu3-vpu` 的 10 项 SHA-256 校验通过。回读常驻 ESP 得到的内核与第 202 至 204 轮一致，SHA-256 为 `dd4757d5d1f29b73344bd3b34b1bdd19d3dcf14b135480bea476825db6a1f4ed`。6 个常驻组件与试验包中对应文件的权限和内容逐项一致。ESP 的 SHA-256 为 `2756ab1562719bd777eb498a23fe98a7fc51182286dfc9dbb729190c9c80f4ac`。
 
 QEMU 常驻自动引导通过。首次 USB 临时启动在 60 秒超时，同一内核复跑耗时 9.2 秒，读取内存中的完整内核并消费临时请求。损坏 CRC 回退耗时 8.8 秒。TCP Fastboot 完成 148,865,024 字节内核交接，840 字节的启动参数及测试分区回读一致。EDL 和 Fastboot 整盘脚本均通过预演，开发板实测采用独立 RAM 启动。
 
 ### HEVC Main10 HDR10
 
-在 Q8B 的 macOS 27.3 上，VideoToolbox 以 `x420` 创建 3840×2160 编码会话。两次独立冷启动均按 60 Hz 时间戳提交 600 帧，排空后空闲 3 秒，再由硬件解码本轮的 600 个压缩样本。每段媒体时长 10 秒，表中为各方向的不限速吞吐，单位为 FPS。复现命令见[真机验收](./m7.md#真机验收)。
+在 Q8B 的 macOS 27.3 上，VideoToolbox 以 `x420` 创建 3840×2160 编码会话。两次独立冷启动均按 60 Hz 时间戳提交 600 帧，排空后空闲 3 秒，再由硬件解码本轮的 600 个压缩样本。每段媒体时长 10 秒，表中为各方向的不限速吞吐，单位为 FPS。复现命令见[真机验收](./iris-video-codec.md#真机验收)。
 
 | 轮次与采集 | 编码应用 | 编码 HFI | 解码应用 | 解码 HFI | 硬件中断 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -831,15 +831,15 @@ QEMU 常驻自动引导通过。首次 USB 临时启动在 60 秒超时，同一
 
 第 205 至 208 轮均为独立 RAM 试验。USB 主机与键鼠绑定、DPU 直扫、Wi-Fi 和 BLE 扫描均通过。TC9563 端口 1 每轮均为千兆，完成两次 DHCP、DNS 与 HTTP 内容核对，丢弃 0。每轮均自动回到 Ubuntu，BootOrder 与 Data 全区摘要一致，ESP 差异仅为预引导日志。
 
-宿主通过 17 项固件测试和 626 项脚本测试。Docker 通过 17 项固件测试和 579 项脚本测试，按平台跳过 47 项。两个后端均通过 18 个 TLA+ 模型。`M7Video` 增加 HDR10 码流证据和解码顺序检查，共生成 17,696 个状态，7,648 个不同状态，剩余队列为零。第 194 至 208 轮视频历史回放中，第 199 轮按预期在 `enc_fps` 失败，其余 14 轮通过。
+宿主通过 17 项固件测试和 626 项脚本测试。Docker 通过 17 项固件测试和 579 项脚本测试，按平台跳过 47 项。两个后端均通过 18 个 TLA+ 模型。`IrisVideoCodec` 增加 HDR10 码流证据和解码顺序检查，共生成 17,696 个状态，7,648 个不同状态，剩余队列为零。第 194 至 208 轮视频历史回放中，第 199 轮按预期在 `enc_fps` 失败，其余 14 轮通过。
 
-独立包 `q8b-macos27-edl-m5-host-usb-dpu3-vpu` 的 10 项 SHA-256 均通过。从 ESP 回读的内核与第 205 至 208 轮相同，SHA-256 为 `12cc07a7ebca3c84ced0d2de6608960fcc2a4c7896dc017eacdbd3c5bc16406b`。6 个常驻组件与实测组件逐项一致。ESP 的 SHA-256 为 `5bf4b0cbaca2e707700e4929109efb283044614957d3d0995e42c08e13d09efb`。QEMU 常驻启动、USB 单次启动和 CRC 错误回退、TCP Fastboot 分区回读与下载内核交接均通过。EDL 与 Fastboot 整盘脚本通过预演。
+独立包 `q8b-macos27-edl-adreno-host-usb-dpu3-vpu` 的 10 项 SHA-256 均通过。从 ESP 回读的内核与第 205 至 208 轮相同，SHA-256 为 `12cc07a7ebca3c84ced0d2de6608960fcc2a4c7896dc017eacdbd3c5bc16406b`。6 个常驻组件与实测组件逐项一致。ESP 的 SHA-256 为 `5bf4b0cbaca2e707700e4929109efb283044614957d3d0995e42c08e13d09efb`。QEMU 常驻启动、USB 单次启动和 CRC 错误回退、TCP Fastboot 分区回读与下载内核交接均通过。EDL 与 Fastboot 整盘脚本通过预演。
 
 ## 启动与发布
 
-### OS-1 独立包与救援
+### 独占 UFS 独立包与救援演练
 
-候选配置为 `q8b_macos27_edl_m5_defconfig`，启用 USB 主机、USB Fastboot、DPU 模式 3 和 VPU，随包复制根镜像。两版均通过 `os1-verify` 的 10 项 SHA-256 及结构核验。回退基线保存在本机 `./backups/os1/d2beeab/`（相对仓库根）。[构建、验收及救援步骤](../README.md#启动与发布)
+候选配置为 `q8b_macos27_edl_adreno_defconfig`，启用 USB 主机、USB Fastboot、DPU 模式 3 和 VPU，随包复制根镜像。两版均通过 `verify-release` 的 10 项 SHA-256 及结构核验。回退基线保存在本机 `./backups/os1/d2beeab/`（相对仓库根）。[构建、验收及救援步骤](../README.md#启动与发布)
 
 | SHA-256 | 回退基线 d2beeab | QBH1 候选 |
 | --- | --- | --- |
@@ -848,14 +848,14 @@ QEMU 常驻自动引导通过。首次 USB 临时启动在 60 秒超时，同一
 
 两版 SHNGROOT 均为 `35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199`。开发板原 Data 备份解压回读 10,737,750,016 字节，SHA-256 为 `455e15d492c275406de01719642d50a0a45fcacd3e0895ee07c99bf9290023a2`。
 
-`os1-rehearsal` 在独立稀疏文件复现 31,246,336 × 4096 字节 LUN 0，依序执行 6 条 program 和 15 条 patch，回读主备 GPT、LBA 16 和 31,237,888 两处日志头、ESP、SHNGROOT。翻转虚拟盘偏移 2,136,064 处 `BOOTAA64.EFI` 的一位后，检测到载荷与 ESP 摘要变化。从独立 ESP 备份恢复并完成磁盘复核用时 11.603 秒。EDL 和 Fastboot 刷写脚本均已预演。
+`rehearse-install` 在独立稀疏文件复现 31,246,336 × 4096 字节 LUN 0，依序执行 6 条 program 和 15 条 patch，回读主备 GPT、LBA 16 和 31,237,888 两处日志头、ESP、SHNGROOT。翻转虚拟盘偏移 2,136,064 处 `BOOTAA64.EFI` 的一位后，检测到载荷与 ESP 摘要变化。从独立 ESP 备份恢复并完成磁盘复核用时 11.603 秒。EDL 和 Fastboot 刷写脚本均已预演。
 
-### OS-2 启动计数与冷启回归
+### 常驻启动计数与冷启救援回归
 
 原版仅在常驻启动前递增计数，缺少成功后的自动确认。现由 Q8BStart 在加载 DarwinBoot 前持久化本次代号及计数，XNU 通过已有 SHLOG001 头写入回执。窗口进程观察独立于详细 exec 日志开关。只有同盘、同代号、同健康条件的回执能在下次启动时抵消失败。进入救援仍保留计数，可显式清除。
 
 - QEMU 自动引导、USB 临启及错误 CRC 回退均通过。TCP Fastboot 实测救援计数从 3 经 `oem clear-bootfail` 降到 0，随后完成内存启动。
-- `os2-qemu` 使用同一虚拟盘和 16 个独立 QEMU 进程。连续 3 次交权后未写回执，第 4 次进入 USB 救援。恢复 ESP 后注入 10 份配对回执，真实加载器逐次接受，第 4 次正常交权。复用第 10 份时计数从 1 增至 2。每次交权均核对内存窗口、代号、参数和计数 CRC。
+- `qemu-boot-health` 使用同一虚拟盘和 16 个独立 QEMU 进程。连续 3 次交权后未写回执，第 4 次进入 USB 救援。恢复 ESP 后注入 10 份配对回执，真实加载器逐次接受，第 4 次正常交权。复用第 10 份时计数从 1 增至 2。每次交权均核对内存窗口、代号、参数和计数 CRC。
 - 第 209 轮 `m3b-a72d9a2f` 为独立 RAM 初装，87 个采样。第 20 轮满足 PID 1、窗口出帧和 USB 主机条件。回执代号 0、观测掩码 13、持久层状态 0。DPU 601 次翻页完成，H.264 和 HEVC 各编解码并核对 12 帧。
 - 第 210 轮 `m3b-718ba428` 仅在临启诊断副本中将读盘目标绑定到开发板实际 userdata 分区 GUID。交权前用同一读盘函数读取上轮 4096 字节头块。实际 LBA 31,237,888，整块 CRC32 为 `8d25cbf0`，回执 CRC32 为 `16d988a1`，与第 209 轮回收文件一致。临启回执的常驻确认结果为 0。
 - 第 211 轮 `m3b-c08648a6` 使用与候选 ESP 默认入口逐字节一致的加载器 `ec91c471a27e30b50b72696648d34efdcdc1860a84f403526c160fed3a41b50f`。内核与第 209、210 轮相同。DPU 432 次翻页完成，H.264 和 HEVC 各核对 12 帧。
@@ -864,13 +864,13 @@ QEMU 常驻自动引导通过。首次 USB 临时启动在 60 秒超时，同一
 
 截至第 211 轮，开发板保留双系统布局。后续独占安装、冷启动和故障恢复见本节下方实机记录。
 
-### OS-3 同一根镜像上的 ESP 回退
+### 同一根镜像上的 ESP 升级与回退
 
-`os3-rehearsal` 以 d2beeab 为 A，以 QBH1 候选为 B。在虚拟盘上把 ESP 写到第一个有差异的 4 KiB 块即停止，复核混合镜像的摘要与 A、B 均不同。从独立备份恢复 A，再完整写入 B 并回退到 A。三次完整写入都通过 GPT、ESP、SHNGROOT 回读。
+`rehearse-esp-upgrade` 以 d2beeab 为 A，以 QBH1 候选为 B。在虚拟盘上把 ESP 写到第一个有差异的 4 KiB 块即停止，复核混合镜像的摘要与 A、B 均不同。从独立备份恢复 A，再完整写入 B 并回退到 A。三次完整写入都通过 GPT、ESP、SHNGROOT 回读。
 
 在 Data 窗口头部、中部和尾部放入合成标记，升级中断、恢复 A、切换至 B、回退至 A 四次复核 10,737,750,016 字节，摘要均为 `e29dab298cee16517b62ec7f4ae054141cc488ea04bde0b1de8097b66bade626`。真实用户文件、权限、设置和登录仍需逐版在专用盘核对。
 
-### OS-1 原盘备份与独占安装（2026-12-29，上海时间）
+### 原盘备份与独占安装（2026-12-29，上海时间）
 
 原双系统 Q8B 正常关机后，经串口等到 UEFI 倒计时再发送 F2，在设置中选择 EDL/9008。以板型、唯一 USB 端口、主备 GPT、ESP 和 Data 元数据交叉核对目标。此板使用 DDR Firehose，SHA-256 为 `d2397217420d13fc400252e4158726447b2ce75ae87d2a506dd272003b19e8d5`。原盘与新盘均为 LUN 0、31,246,336 个 4096 字节块。原双系统整盘副本在独占安装验收后按板主要求删除。下表记录当时的离线核验结果。
 
@@ -896,13 +896,13 @@ QEMU 常驻自动引导通过。首次 USB 临时启动在 60 秒超时，同一
 
 QEMU 验证常驻引导、临时内核、坏 CRC 回退及 TCP Fastboot。16 次冷启模型中第 4 次进入救援，模拟成功回执连续 10 次通过，旧回执被拒绝。在装机 ESP 副本中临时改名 DarwinBoot 后，3 次真实 EFI 交权前错误均为 `EFI_NOT_FOUND`，第 4 次写入 `FASTBOOT_FAILSAFE`。独立稀疏盘的 ESP 恢复及复核耗时 11.096 秒，升级中断与 A → B → A 的四次完整合成 Data 回读一致。
 
-### OS-1 真机冷启和 USB 救援
+### 独占盘真机冷启和 USB 救援
 
-原盘镜像由 [os1-rollback](../scripts/50-verify/os1-rollback.py) 独立复核分块、整段、整盘和 Data 摘要。物理安装使用 `edl-ng` v1.6.0。按 1 GiB 拆分根镜像，最后一段 404 MiB，共 17 段。逐段收取 Firehose 终态并回读后比对 SHA-256。连同 ESP、两个日志头、空白初始化头和主备 GPT 共 23 个范围，备 GPT 先于主 GPT 提交。起止核验记录在本机 `./backups/os1/install-1229/installation.json`，下表目录相对该记录所在位置。操作限定在 UFS LUN 0。
+原盘镜像由 [verify-dualboot-backup](../scripts/50-verify/verify-dualboot-backup.py) 独立复核分块、整段、整盘和 Data 摘要。物理安装使用 `edl-ng` v1.6.0。按 1 GiB 拆分根镜像，最后一段 404 MiB，共 17 段。逐段收取 Firehose 终态并回读后比对 SHA-256。连同 ESP、两个日志头、空白初始化头和主备 GPT 共 23 个范围，备 GPT 先于主 GPT 提交。起止核验记录在本机 `./backups/os1/install-1229/installation.json`，下表目录相对该记录所在位置。操作限定在 UFS LUN 0。
 
 首次冷启动交权后串口静默。装机版尚未进入键鼠服务，等待超过 3 分钟后在空白初始化阶段冷断电一次。回读显示 Data 和 SHLOG001 头均保持全零。LBA 17 当前扇区的已提交长度为 365 字节，偏移 419 处另有本次 panic。XNU 在 `kmem_range_init` 为 `kmem_data_private_range` 分配空间时失败。回放仅在本轮 SHLOG001 头为空时用当前扇区未计入的内容辅助判断，防止误读前轮残留。
 
-对照第 211 轮后发现常驻参数漏掉了 12,256 MiB 固定窗口的压缩器预算。保持首次内核、ADT、Data 种子、根镜像和图形组件相同，只增加 `vm_compressor=2 vm_compression_limit=294912 vm_max_num_swap_files=1 kern.compressor_pool_multiplier=3`。修改后的诊断 ESP 为 `ae504fc1439bb312b462465f6ee03e20095a7202d0f6306dc78c386fa06d86d6`。上电后 52.20 秒收到健康回执，看到金门大桥欢迎页，经语言选择进入地区页。[独占配置](../scripts/lib/m4_standalone.py)与[试启动打包](../scripts/lib/m3b_bundle.py)现共用一组参数。常驻参数 941 字节，装机参数 979 字节，均在 EFI 追加启动代号前计量。
+对照第 211 轮后发现常驻参数漏掉了 12,256 MiB 固定窗口的压缩器预算。保持首次内核、ADT、Data 种子、根镜像和图形组件相同，只增加 `vm_compressor=2 vm_compression_limit=294912 vm_max_num_swap_files=1 kern.compressor_pool_multiplier=3`。修改后的诊断 ESP 为 `ae504fc1439bb312b462465f6ee03e20095a7202d0f6306dc78c386fa06d86d6`。上电后 52.20 秒收到健康回执，看到金门大桥欢迎页，经语言选择进入地区页。[独占配置](../scripts/lib/resident_package_policy.py)与[试启动打包](../scripts/lib/oneshot_bundle.py)现共用一组参数。常驻参数 941 字节，装机参数 979 字节，均在 EFI 追加启动代号前计量。
 
 | 目录 | 本轮代号低 32 位 | 健康轮次 / 总轮次 | Data 状态 | 已提交页 | 实测结果 |
 | --- | --- | ---: | --- | ---: | --- |
@@ -913,9 +913,9 @@ QEMU 验证常驻引导、临时内核、坏 CRC 回退及 TCP Fastboot。16 次
 
 故障演练在独立 ESP 副本上临时改名 `DarwinBoot.efi`，3 次断电上电均返回 UEFI，第 4 次自动进入 USB Fastboot。回读 `LOADER.LOG` 的计数为 2，加载状态为 `EFI_NOT_FOUND`。`USB_BOOT.LOG` 记录计数 3 和 `FASTBOOT_FAILSAFE`。主机通过 `oem status` 核对 `transport=usb`、`esp=ok`、`boot=standalone`，用 `flash darwinboot` 写入独立备份中的 48,640 字节驱动，清除失败计数并重启。恢复文件的 SHA-256 为 `cda19addbc57aa2a357648b6c596eb462793d2a708380292d37eefb085a2f40e`。从主机发起修复到健康回执约 33 秒，从自动启动救援到回执共 68.05 秒，含主机操作间隔。
 
-### OS-2 预置账户跨冷启动密码登录
+### 预置账户跨冷启动密码登录
 
-独占空白卷在辅助功能页选择稍后，超过两分钟仍未进入建账界面。保留该阶段完整的 565,295 个已提交页，离线重建 APFS 并通过 `fsck_apfs -n`，核对首个用户主目录数量为零。经授权使用 `m4-lab-seed` 在隔离卷预置本地测试管理员，逐页比较两份 10 GiB 逻辑卷。用板端同一份 `PersistOverlay.h` 在本机生成第二代写入，5,248 个差异页含 5 个归零页。重放后核对所有逻辑页、APFS 卷 UUID、文件系统与属主。备份所有涉及的原区段后按页、位图、提交头的顺序写入和回读。基础种子保持原身份，测试用户只在此板的可写 Data 内。正式发布包仍包含空白种子。
+独占空白卷在辅助功能页选择稍后，超过两分钟仍未进入建账界面。保留该阶段完整的 565,295 个已提交页，离线重建 APFS 并通过 `fsck_apfs -n`，核对首个用户主目录数量为零。经授权使用 `lab-data-seed` 在隔离卷预置本地测试管理员，逐页比较两份 10 GiB 逻辑卷。用板端同一份 `PersistOverlay.h` 在本机生成第二代写入，5,248 个差异页含 5 个归零页。重放后核对所有逻辑页、APFS 卷 UUID、文件系统与属主。备份所有涉及的原区段后按页、位图、提交头的顺序写入和回读。基础种子保持原身份，测试用户只在此板的可写 Data 内。正式发布包仍包含空白种子。
 
 三次冷启动均观察到原生密码框，手动提交测试密码后确认桌面及 Finder 窗口交互。使用装机串口输入，未启用自动登录。每次有序重启都观察到 USB 排空、GPU 终态 55、DPU 归还全部引用，并在固件阶段进入 EDL。每轮重建卷均通过只读 `fsck_apfs -n`，UID 501 主目录标识为 9929。冷启动时间取 C2 上电到收到 QBH1 的单调时钟间隔，登录发生在回执之后。
 
@@ -925,11 +925,11 @@ QEMU 验证常驻引导、临时内核、坏 CRC 回退及 TCP Fastboot。16 次
 | `login2` | `0f47f61c` | 34.05 秒 | 914,475 | 419 / 411 | 恢复 Finder 窗口，文件夹改名，标识仍为 51141 |
 | `login3` | `0f47f61d` | 34.00 秒 | 1,014,034 | 418 / 413 | 确认新名字后删除测试目录，回挂确认已清理 |
 
-用 `make os2-capture OS2_CAPTURE=backups/os1/install-1229/login3 OS2_PREVIOUS=backups/os1/install-1229/login2 OS2_EXPECT=resume` 重放连续代号和位图。将目录序号各减一可重放第一对。两个配对均通过，3 轮 GPT 自检为 0/0，写入错误为 0。回放的 `desktop_observed` 只反映图形进程存在，`login_verified` 留给独立认证证据。测试账户缺少 Secure Token，个人首次设密、普通文件内容摘要与脱离串口的 10 次冷启动登录仍待验收。
+用 `make verify-resident-capture READBACK_CAPTURE=backups/os1/install-1229/login3 PREVIOUS_CAPTURE=backups/os1/install-1229/login2 CAPTURE_EXPECT=resume` 重放连续代号和位图。将目录序号各减一可重放第一对。两个配对均通过，3 轮 GPT 自检为 0/0，写入错误为 0。回放的 `desktop_observed` 只反映图形进程存在，`login_verified` 留给独立认证证据。测试账户缺少 Secure Token，个人首次设密、普通文件内容摘要与脱离串口的 10 次冷启动登录仍待验收。
 
 ### 常驻发布版交付
 
-代码版本 `d6b4afd`。本地发布目录为 `./out/release/q8b-macos27-edl-m5-host-usb-dpu3-vpu/`，已在 `./backups/os1/d6b4afd/` 留存。实际刷入的正式 ESP 摘要为 `a01c589aaa5adbd2029869df018d3c741a3adcd2edfacf263b1db3d353605f9d`，内核为 `64d431635c3d59a7410bce0557842721496ac8dfb05571e15d8559ab44504c23`。装机版与正式版的默认 EFI、根镜像、Data 种子、ADT、图形组件、信任缓存和根策略相同。部署正式 ESP 前后，Data 头和位图的 SHA-256 均为 `880e2b62b058e99cfcb6e0296f917f6884ea6fd1e3b934cd327fba3abb13c5b9`。
+代码版本 `d6b4afd`。本地发布目录为 `./out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu/`，已在 `./backups/os1/d6b4afd/` 留存。实际刷入的正式 ESP 摘要为 `a01c589aaa5adbd2029869df018d3c741a3adcd2edfacf263b1db3d353605f9d`，内核为 `64d431635c3d59a7410bce0557842721496ac8dfb05571e15d8559ab44504c23`。装机版与正式版的默认 EFI、根镜像、Data 种子、ADT、图形组件、信任缓存和根策略相同。部署正式 ESP 前后，Data 头和位图的 SHA-256 均为 `880e2b62b058e99cfcb6e0296f917f6884ea6fd1e3b934cd327fba3abb13c5b9`。
 
 正式版冷启动无需串口输入。2026 年 12 月 29 日 19:50:13（上海时间）接通 C2，36.16 秒后收到 `QBH1 attempt=0x000000000f652879 ready=9 rounds=10 observed=15 data=2 hdr=0 uptime=18`。正式版仅回传健康状态，三次交互登录在装机内核完成。原始回执见本机 `./backups/os1/install-1229/official/boot.log`。本次未操作 SPI-NOR、XBL、UEFI 固件或其他 LUN。
 
@@ -965,7 +965,7 @@ QEMU 验证常驻引导、临时内核、坏 CRC 回退及 TCP Fastboot。16 次
 
 9 字节和 18 字节普通文件分别为 `ufs-v2-a` 一行、再追加 `ufs-v2-b` 一行，均以换行结束。两次 SHA-256 分别为 `2ba43eeb26e6693acf989c6b0c6166a61f934b7626fd9fd826242cbd142bd973` 和 `7e8ca64f9d91f916dafb57cbd6c55811fc12f275554eb14fa48cf18b47803168`。100 GiB 偏移用例验证文件的逻辑寻址。物理末页和日志边界另由 [ShengUfs 用例](../board/drivers/ShengUfs/tests/Q8BLayout.cpp)验证。
 
-五轮 `os2-capture` 均为 GPT 自检 0/0、Data `resume`、代次 1、写入错误 0，三对相邻启动的上轮回执均已被 EFI 接受。原生认证通过交互登录和实际文件操作核实。个人建账在 Mac 端完成，板端设置助理的首次设密和 Secure Token 仍需单独适配。
+五轮 `verify-resident-capture` 均为 GPT 自检 0/0、Data `resume`、代次 1、写入错误 0，三对相邻启动的上轮回执均已被 EFI 接受。原生认证通过交互登录和实际文件操作核实。个人建账在 Mac 端完成，板端设置助理的首次设密和 Secure Token 仍需单独适配。
 
 工程首装专用的 `Q8BINIT2` 初始块与全零头分开处理。个人首装使用待提交标记、差分页、位图、提交头。损坏的提交头、空位图和越界位阻止挂载或更新。FUA 模式完成位图写入后才向读者公布新页，写入失败后的读、写与同步均返回错误。两套后端的故障注入覆盖位图写失败、边界页、初始化中断与 56 种异常 GPT。
 
@@ -1007,15 +1007,43 @@ Q8B QBH1 attempt=0x000000000f9503dd ready=16 rounds=17 observed=15 data=2 hdr=0 
 
 本轮首次启动挂载安装器已提交的个人卷，符合 `resume` 语义。[健康回执](../board/package/BootLog.c)确认系统进程、持久 Data、图形出帧和 USB 控制器均已就绪。正式版首启的实体键鼠和密码登录仍待现场验证。上节的五次密码登录来自装机内核。
 
+### 板端原生设置助理首次建账、Secure Token 与改密（2026-12-30，上海时间）
+
+针对此前空白 Data 在 Apple 设置助理首次设密时触发的 `apfs_keybag_create:3781 ENXIO (6)`、`ODErrorCredentialsOperationFailed (5103)`、`PAM 9` 以及无网装机卡在辅助功能页后的两个阻塞点，完成三项无尘室闭环：
+
+1. **无 SEP 平台卷密钥袋与 Secure Token 生命周期**：在 [board.toml](../board/board.toml) 启用 `/defaults/no-effaceable-storage = 1`（内核确认 `effaceable_is_disabled:12411: no-effaceable-storage is ON`）；新增 [Q8BFileVaultServices.h](../board/package/Q8BFileVaultServices.h) 与 [Q8BKeyStoreEvents.cpp](../board/package/Q8BKeyStoreEvents.cpp)，注册 `com.apple.driver.AKSFileVaultServices` 13 槽位 `paciza` 函数表（由 [build-q8b-macos-services.py](../board/scripts/build-q8b-macos-services.py) 在编译期校验 arm64e Mach-O PAC 重定位与多样化修饰值），并在 `AppleKeyStoreUserClient` 实现 `selector = 84`（`subOp = 20..26`，其中 `op = 26` `_aks_fv_sidp_status` 返回 `libaks` 要求的 9 字节嵌套 DER `{30 07 04 05 30 03 04 01 00}`，密码校验子使用 PBKDF2-HMAC-SHA256 与 AES-256-GCM 绑定封装并支持改密重封装）。
+2. **离线设置助理激活查询替身**：在 [apfs_boot_util.c](../board/runtime/apfs_boot_util.c) 内置 `unixnu-absentd` Mach XPC 服务替身，首阶段挂载时在 `/System/Volumes/Data/private/var/ngpu/bin/unixnu-absentd` 硬链接至同一二进制（复用 TrustCache 第 4 模块既有 CDHash `d704370e6fe4b583635098bb88902fc7099927f5`），并在 [q8b-native-activation.patch](../board/patches/xnu-12377/q8b-native-activation.patch) 保持默认通过替身快速关闭 `mobileactivationd` XPC 连接（仅在显式指定 `exc-name=mobileactivationd` 时放行原版进程），消除无网装机 `mdmclient` 同步等待挂起。
+3. **收敛构建与安装系统为板端建账单一路径**：移除宿主端 APFS 预建账脚本、`Q8BPEND1` 个人差分页提交、`User Template` DMG 挂载/提取以及 `Q8B-Install.zip` 内冗余的 `data.dbr` 副本；`make os-package` 现可在 `Q8B_BACKEND=docker` 或 `host` 下无差别打包（`Q8B-Install.zip` 体积由 119.80 MB 降至 **106.83 MB**），[os-install.py](../scripts/40-deploy/os-install.py) 的 `--install` 固定写入 `Q8BINIT2` 空白 Data 表头，ARM64 Linux 容器 `qcom-macos-builder:sdk-lite` 与 macOS 宿主实测 `python3 -I -B Q8B-Install.zip --install --dry-run` / `--update --dry-run` 全部通过。
+
+在独占 128 GB UFS（GPT v2）写入空白 `Q8BINIT2` 与装机诊断 ESP 后，全程离线完成连续三轮冷启动建账、登录改密、旧密拒绝与新密登录验收，最后用 `make os-update` 原位切回正式常驻版并完成冷启动健康回执核验：
+
+| 启动代号 | 模式与就绪轮 | 已提交页 | 真机操作与离线取证结果 |
+| --- | --- | ---: | --- |
+| `0f81ac9f` | `fresh` · 17 / 504 | 868,548 | 从空白 `Q8BINIT2` 冷启动，全程无网通过语言选择器与设置助理新建管理员 `q8badmin` 并设定初始密码，`createerr=0 geterr=0`，正常退场进入 Finder（PID 1588）与 Dock（PID 1585）桌面。有序重启至 `GPU point=55` 后 EDL 回读，`verify-resident-capture --expect fresh` 返回 `PASS`；重建 109.80 GB APFS `fsck_apfs -n` 返回 `0`（事务 2254），宿主 `diskutil apfs listCryptoUsers` 识别出 1 个加密用户 `5B1D2B5D-CFDB-4A14-9560-71EA7A54486D`，`.AppleSetupDone` 与个人主目录（`501:20`、`0750`、inode `26103`）落盘 |
+| `0f81aca0` | `resume` · 8 / 310 | 874,716 | 冷启动进入原生 `loginwindow`，输入首轮初始密码一次登录进 Finder（PID 420）与 Dock（PID 411）桌面。打开“系统设置 → 用户与群组 → 更改密码”，输入旧密码与新密码提交成功，内核记录 `keybag_operation:530: wrote APFS/container keybag (v2, 1 keys, 176 bytes / 64 bytes)`。有序停机回读，`verify-resident-capture --previous trial1 --expect resume` 返回 `PASS`（`paired: true`、`previous_accepted: true`） |
+| `0f81aca1` | `resume` · 8 / 43 | 884,624 | 冷启动在 `loginwindow` 先提交旧密码被拒绝并全选回退（`finder=0 dock=0`），改输新密码后立即登录进 Finder（PID 437）与 Dock（PID 397）桌面。有序停机回读，`verify-resident-capture --previous trial2 --expect resume` 返回 `PASS`；重建 109.80 GB APFS `fsck_apfs -n` 返回 `0`（事务 2936），`listCryptoUsers` 保持 `5B1D2B5D-CFDB-4A14-9560-71EA7A54486D`，本地目录用户记录同时含 `;ShadowHash;` 与 `;SecureToken;` |
+| `0f94e370` | 常驻 `resume` · 9 / 10 | 884,624（原位保留） | 执行 `make os-update FLASH_ARGS="--yes --location 0x20120000"` 原位核验全部 17 段系统镜像并仅更新 512 MiB 正式常驻 EFI，Data 表头与位图逐字节保留。2026-12-30 04:31:17 上电，**33.86 秒**收到正式版单向回执 `QBH1 attempt=0x000000000f94e370 ready=9 rounds=10 observed=15 data=2 hdr=0 uptime=18` |
+
+| 物料 | SHA-256 |
+| --- | --- |
+| 纯板端建账发布版 ZIP（`Q8B-Install.zip`，106,829,968 B） | `595af92a81ac6686369f349666686d7141148858a7404448eb18f1e770fd76a9` |
+| 稀疏系统介质（`macos-system-*.simg.xz`） | `e82ffb8e0d2773fdf4548d59312d50cd28f7227db1c40a1a4fcac47b9f412fe8` |
+| 重构后常驻发布包 EFI（`esp.img`） | `0423539b68028bf32ef3b80cc2880ecdcdd987608636002c76dc66ea6661c0df` |
+| 真机已刷常驻 EFI（`0f94e370` 冷启时板上 `esp.img`） | `32496facacd60c1e5743517791974469f09047a1ba64cd487a5715b162166b15` |
+| 正式常驻内核（`kernel.macho`） | `041a53d9c282e8037fc6a491254517ba2604139d6d36d2a60ee00c7f0ae1a01b` |
+| 装机诊断 EFI（`bench-esp.img`） | `969f1d141211c33b3a26cf5ed9d5fb4857dde047cac0d3cf42f553054f3e8c42` |
+| 装机诊断内核 | `ef107ac2a49563ce7a09eb310581ddbc86f0f5b34e175bb676e197739f54ffbd` |
+| 三轮后保留的 Data 表头和位图（`store.bin`） | `95e1d36d3fb53c79ad97b94847db8dc3cc2e1f2fba45d8b2ec61d441a38fee5d` |
+
 ## 后续适配顺序
 
 第 208 轮之后的工作以 [Q8B 主力机路线图](./roadmap.html) 编排。表中保留早期阶段的实测边界，路线图将跨阶段工作按交付域归属，并给出同版常驻验收条件。
 
 | 阶段 | 工作内容 | 真机验收 |
 | --- | --- | --- |
-| M4 跨冷启动持久化桌面（已完成快照路线） | 独立 RAM Data 3-extent LZ4 快照保存/回读校验/恢复与预置管理员手动密码登录已闭环（第 75–76 轮）。 | 已达成：`make m4-snapshot-verify` `[M4 snapshot] PASS`，两轮手动密码登录、Finder Applications 窗口自动恢复与有序关机全绿。 |
-| M4 空白卷原生首次设密（平台安全兼容性） | 对照实际启动 System 与 Data 的原生卷组容器关系及无 SEP 场景下 APFS 卷解锁记录（`ENXIO` / `EILSEQ`）兼容路径。 | 从空白未初始化卷经设置助理新建用户并首次设密后，在原 UFS 卷冷启动完成原生密码登录。 |
-| M4 日常外设与整包 | 独占 EDL 安装和 USB Fastboot 救援均已实测。HDMI 已有板主观察，常驻回执确认显示和 USB 就绪。 | 复测实体键鼠热插拔、密码输入与无串口冷启。 |
-| M5 原生驱动 | [Adreno 690 原生 Metal 与 DPU 零拷贝直扫](./m5.md) 已在真机上运行。后续扩展显示模式、频率管理与睡眠恢复。 | 对照 GPU 着色结果和屏幕输出，分别实测显示模式切换、热插拔及睡眠后的再次提交。 |
+| 跨冷启动持久化桌面（已完成快照路线） | 独立 RAM Data 3-extent LZ4 快照保存/回读校验/恢复与预置管理员手动密码登录已闭环（第 75–76 轮）。 | 已达成：`make ram-snapshot-verify` `[RAM snapshot] PASS`，两轮手动密码登录、Finder Applications 窗口自动恢复与有序关机全绿。 |
+| 空白卷原生首次设密（平台安全兼容性） | 启用 `/defaults/no-effaceable-storage`，在 `AppleKeyStore` 实现 `AKSFileVaultServices` 13 槽位 PAC 表与 `sel=84` 密码绑定校验子，配合 `unixnu-absentd` 离线激活替身，并将构建与安装系统收敛为单一板端建账路径（`Q8B-Install.zip --install` 固定写入 `Q8BINIT2`）。 | 已达成：连续三轮冷启动（`0f81ac9f` → `0f81aca0` → `0f81aca1`）从空白 `Q8BINIT2` 经设置助理离线新建用户并设密进桌面、生成 APFS 解锁记录与 `;SecureToken;`、冷启动登录并在系统设置改密、再次冷启动拒绝旧密码并以新密码登录，`fsck_apfs -n` 全部为 0。 |
+| 日常外设与整包 | 独占 EDL 安装和 USB Fastboot 救援均已实测。HDMI 已有板主观察，常驻回执确认显示和 USB 就绪。 | 复测实体键鼠热插拔、密码输入与无串口冷启。 |
+| Adreno 原生驱动 | [Adreno 690 原生 Metal 与 DPU 零拷贝直扫](./adreno-metal-display.md) 已在真机上运行。后续扩展显示模式、频率管理与睡眠恢复。 | 对照 GPU 着色结果和屏幕输出，分别实测显示模式切换、热插拔及睡眠后的再次提交。 |
 
 串口与 UFS 诊断通道保留到原生驱动能独立排障。硬件加速用同一组 Core Animation 场景同软件输出比对。TLA+ 用于设计期复核所有权、错误恢复和发布顺序。

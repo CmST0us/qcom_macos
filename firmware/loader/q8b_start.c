@@ -651,7 +651,7 @@ static enum usb_request consume_boot_request(EFI_FILE_PROTOCOL *root, struct ker
     if (packed) volume->bs->FreePool(packed);
     if (st == EFI_SUCCESS && volume->kernel.data) {
         st = kernel_volume_install(volume);
-        log_status(lb, trial ? "Install M3b kernel volume" : "Install USB kernel volume", st);
+        log_status(lb, trial ? "Install one-shot kernel volume" : "Install USB kernel volume", st);
     }
     if (st != EFI_SUCCESS || !volume->handle) {
         kernel_volume_close(volume);
@@ -975,7 +975,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         }
         if (request == USB_CONSUMED) {
             boot_xnu = 1;
-            boot_mode = trial.seed ? "M3B_ONESHOT" : "USB_FASTBOOT_BOOT";
+            boot_mode = trial.seed ? "ONESHOT_BUNDLE" : "USB_FASTBOOT_BOOT";
         }
     }
 

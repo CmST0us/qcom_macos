@@ -13,7 +13,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$PROFILE" in
-  m3b-*) die "M3b 双系统请使用 make m3b-pack 和 make m3b-arm，固件从一次性 QFB2 读取配套文件" ;;
+  data-*) die "持久化 Data 双系统请使用 make oneshot-pack 和 make dualboot-arm，固件从一次性 QFB2 读取配套文件" ;;
 esac
 
 [ -f "$BACKUPS_DIR/sda-gpt-orig.bin" ] || die "缺少 GPT 备份: $BACKUPS_DIR/sda-gpt-orig.bin"

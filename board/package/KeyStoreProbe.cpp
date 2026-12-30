@@ -27,7 +27,7 @@ extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
 extern "C" volatile int native_owner_data_status __attribute__((weak_import));
 #endif
 extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
-extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
+extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_Q8BKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" {
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
@@ -232,18 +232,24 @@ static void native_aks_keybag_try_load(void) {
 }
 #endif
 static void aks_publish(void) {
-    // Slot 0: counters; slot 1: selector:count tokens ('e' = the last answer was an error). Slots 2-3 belong to the Data store.
-    char row[48];
-    unsigned used = 0;
-    row[0] = 0;
-    for (unsigned sel = 0; sel < SHENG_AKS_DIAG_SELECTORS; ++sel) {
+    // Slot 0: counters; slots 1 and 4..7: selector:count tokens ('e' = the last answer was an error).
+    // Slots 2-3 belong to the Data store.
+    static constexpr unsigned kRows[5] = {1, 4, 5, 6, 7};
+    char rows[5][48] = {};
+    unsigned rowIdx = 0, used = 0;
+    for (unsigned sel = 0; sel < SHENG_AKS_DIAG_SELECTORS && rowIdx < 5; ++sel) {
         uint32_t count = __atomic_load_n(&native_aks_sel_count[sel], __ATOMIC_RELAXED);
         if (!count) continue;
         int32_t last_rc = __atomic_load_n(&native_aks_sel_rc[sel], __ATOMIC_RELAXED);
         char token[20];
         int n = snprintf(token, sizeof token, "%u:%u%s ", sel, count, last_rc ? "e" : "");
-        if (n <= 0 || used + (unsigned)n > 46) break;
-        memcpy(row + used, token, (size_t)n + 1);
+        if (n <= 0 || (unsigned)n > 46) continue;
+        if (used + (unsigned)n > 46) {
+            ++rowIdx;
+            used = 0;
+            if (rowIdx >= 5) break;
+        }
+        memcpy(rows[rowIdx] + used, token, (size_t)n + 1);
         used += (unsigned)n;
     }
     char head[48];
@@ -252,10 +258,13 @@ static void aks_publish(void) {
              __atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED));
     for (unsigned i = 0; i < 47; ++i) boot_progress_ext[0][i] = head[i] ? head[i] : ' ';
     boot_progress_ext[0][47] = 0;
-    unsigned i = 0;
-    for (; i < 47 && row[i]; ++i) boot_progress_ext[1][i] = row[i];
-    for (; i < 47; ++i) boot_progress_ext[1][i] = ' ';
-    boot_progress_ext[1][47] = 0;
+    for (unsigned r = 0; r < 5; ++r) {
+        unsigned dst = kRows[r];
+        unsigned i = 0;
+        for (; i < 47 && rows[r][i]; ++i) boot_progress_ext[dst][i] = rows[r][i];
+        for (; i < 47; ++i) boot_progress_ext[dst][i] = ' ';
+        boot_progress_ext[dst][47] = 0;
+    }
 }
 // The identity that keys software wrapping. Optional persistent /private/var/.unixnu-aks-identity-v1 safeguard
 // (aks-data-identity=1 load read-only, =2 load-or-create on the verified Data device); otherwise /chosen/unique-chip-id.

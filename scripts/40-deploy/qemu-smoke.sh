@@ -26,9 +26,9 @@ done
 
 DPU_MODE="${DPU_MODE:-0}"
 STAGE_NAME="$PROFILE"
-if [[ "$PROFILE" = m5-init && "$USB_HOST" = 1 ]]; then STAGE_NAME="$STAGE_NAME-host"; fi
+if [[ "$PROFILE" = adreno-metal && "$USB_HOST" = 1 ]]; then STAGE_NAME="$STAGE_NAME-host"; fi
 if [[ "$DPU_MODE" != 0 || "$VIDEO" = 1 ]]; then
-  [ "$PROFILE" = m5-init ] || die "DPU 和 VPU 需要 m5-init 常驻配置"
+  [ "$PROFILE" = adreno-metal ] || die "DPU 和 VPU 需要 adreno-metal 常驻配置"
   if [[ "$BOOT_MODE" = auto && -z "$ESP_INPUT" ]]; then die "原生图形常驻测试需要 --esp-image"; fi
   if [ "$DPU_MODE" != 0 ]; then STAGE_NAME="$STAGE_NAME-dpu$DPU_MODE"; fi
   if [ "$VIDEO" = 1 ]; then STAGE_NAME="$STAGE_NAME-vpu"; fi
@@ -41,22 +41,22 @@ require_cmd python3
 
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
 case "$PROFILE" in
-  single|smp|m3b-init|m3b-resume|m4-init|m5-init) ;;
+  single|smp|data-init|data-resume|cpu-metal|adreno-metal) ;;
   *) die "未知 QEMU profile $PROFILE" ;;
 esac
 QEMU_DIR="$BUILD_DIR/qemu/$STAGE_NAME"
-M3B=0
+ONESHOT_MODE=0
 case "$BOOT_MODE" in
   usb-boot|usb-bad-crc) QEMU_DIR="$BUILD_DIR/qemu/$STAGE_NAME-$BOOT_MODE" ;;
-  m3b|m3b-bad-crc|m3b-truncated|m3b-bad-base) M3B=1; QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
+  oneshot|oneshot-bad-crc|oneshot-truncated|oneshot-bad-base) ONESHOT_MODE=1; QEMU_DIR="$BUILD_DIR/qemu/$PROFILE-$BOOT_MODE" ;;
 esac
-if [ "$PROFILE" = m5-init ]; then
+if [ "$PROFILE" = adreno-metal ]; then
   case "$BOOT_MODE" in
     auto|usb-boot|usb-bad-crc) ;;
-    *) die "m5-init 需要常驻引导或 USB 救援测试" ;;
+    *) die "adreno-metal 需要常驻引导或 USB 救援测试" ;;
   esac
 fi
-if [ "$M3B" = 1 ]; then
+if [ "$ONESHOT_MODE" = 1 ]; then
   umask 077
   # Disposable Data can be present even in rejected or consumed FAT requests.
   trap 'rm -f "$QEMU_DIR/BOOT_XNU.FLAG" "$QEMU_DIR/esp.img" "$QEMU_DIR/esp-after.img" "$QEMU_DIR/disk.img"' EXIT
@@ -76,26 +76,26 @@ if [ -n "$ESP_INPUT" ]; then
   cp "$ESP_INPUT" "$ESP_IMG"
   ESP_BYTES=$(wc -c < "$ESP_IMG" | tr -d ' ')
   ESP_MIB=$((ESP_BYTES / 1048576))
-  if [ "$PROFILE" = m5-init ]; then
+  if [ "$PROFILE" = adreno-metal ]; then
     "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$ESP_INPUT" "$ESP_IMG" "$DPU_MODE" "$USB_HOST" "$VIDEO" <<'PY'
 import json
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-from mk_edl_bundle import validate_m5_esp
+from mk_edl_bundle import validate_adreno_esp
 from mk_esp_image import sha256_file
 
 meta = json.loads(Path(sys.argv[2]).with_suffix(".json").read_text())
 image = Path(sys.argv[3])
 dpu = int(sys.argv[4])
 video = sys.argv[6] == "1"
-host = meta.get("m5", {}).get("usb_host")
-if ("m4" in meta or type(host) is not bool or type(meta.get("usb_fastboot")) is not bool
+host = meta.get("native_graphics", {}).get("usb_host")
+if ("cpu_graphics" in meta or type(host) is not bool or type(meta.get("usb_fastboot")) is not bool
         or host != (sys.argv[5] == "1")
         or meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
         or meta.get("fat_bps") != 512 or meta.get("sha256") != sha256_file(image)):
     raise SystemExit("M5 QEMU input does not match the resident ESP metadata")
-validate_m5_esp(image, meta, usb_host=host, dpu_mode=dpu, video=video)
+validate_adreno_esp(image, meta, usb_host=host, dpu_mode=dpu, video=video)
 PY
   fi
 else
@@ -104,21 +104,21 @@ else
   Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
   DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
   STAGE_DIR="$BUILD_DIR/stage/$STAGE_NAME"
-  if [ "$M3B" = 1 ]; then STAGE_DIR="$BUILD_DIR/m3b/$PROFILE"; fi
+  if [ "$ONESHOT_MODE" = 1 ]; then STAGE_DIR="$BUILD_DIR/data-boot/$PROFILE"; fi
   [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
   [ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
   [ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
-  if [ "$PROFILE" = m5-init ]; then verify_qemu_m5_stage "$STAGE_DIR"; fi
+  if [ "$PROFILE" = adreno-metal ]; then verify_qemu_adreno_stage "$STAGE_DIR"; fi
 
   FLAG_NAME="BOOT_XNU.FLAG"
-  if [ "$M3B" = 1 ]; then
+  if [ "$ONESHOT_MODE" = 1 ]; then
     CONTENT_MIB=$(python3 - "$BUILD_DIR" "$QEMU_DIR" "$PROFILE" "$BOOT_MODE" <<'PY'
 import hashlib, json, shutil, sys
 from pathlib import Path
 
 build, dest = map(Path, sys.argv[1:3])
 profile, mode = sys.argv[3:]
-src = build / "m3b/trial"
+src = build / "data-boot/trial"
 info = json.loads((src / "trial.json").read_text())
 payload = bytearray((src / "BOOT_XNU.FLAG").read_bytes())
 if info["profile"] != profile or hashlib.sha256(payload).hexdigest() != info["sha256"]:
@@ -129,13 +129,13 @@ if info.get("base_sha256"):
     (dest / "delta-format").write_bytes(payload[:4])
 elif payload[:4] != b"QFB2":
     raise SystemExit("Expected a complete QFB2 payload without a baseline")
-files = [build / "m3b/runtime/original.trustcache", build / "m3b" / profile / "kernel.macho.vroot"]
+files = [build / "data-boot/runtime/original.trustcache", build / "data-boot" / profile / "kernel.macho.vroot"]
 if info.get("base_sha256"):
     base = dest / "kernel.macho"
-    shutil.copyfile(build / "m4/firmware-base.macho", base)
+    shutil.copyfile(build / "cpu-metal/firmware-base.macho", base)
     if base.stat().st_size != 142950400 or hashlib.sha256(base.read_bytes()).hexdigest() != info["base_sha256"]:
         raise SystemExit("Delta baseline size or SHA256 mismatch")
-    if mode == "m3b-bad-base":
+    if mode == "oneshot-bad-base":
         # Change a reserved Mach-O header byte only in the private QEMU copy.
         with base.open("r+b") as f:
             f.seek(28)
@@ -143,11 +143,11 @@ if info.get("base_sha256"):
             f.seek(28)
             f.write(bytes([changed]))
     files.append(base)
-elif mode == "m3b-bad-base":
-    raise SystemExit("m3b-bad-base requires a delta trial")
-if mode == "m3b-bad-crc":
+elif mode == "oneshot-bad-base":
+    raise SystemExit("oneshot-bad-base requires a delta trial")
+if mode == "oneshot-bad-crc":
     payload[12] ^= 1
-if mode == "m3b-truncated":
+if mode == "oneshot-truncated":
     payload = payload[:1]
 (dest / "BOOT_XNU.FLAG").write_bytes(payload)
 content = len(payload) + sum(path.stat().st_size for path in files)
@@ -164,8 +164,8 @@ PY
   MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Drivers ::/EFI/Q8B
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/DarwinBoot.efi
-  if [ "$M3B" = 1 ]; then
-    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$BUILD_DIR/m3b/runtime/original.trustcache" ::/EFI/Q8B/kernel.macho.trustcache
+  if [ "$ONESHOT_MODE" = 1 ]; then
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$BUILD_DIR/data-boot/runtime/original.trustcache" ::/EFI/Q8B/kernel.macho.trustcache
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/kernel.macho.vroot" ::/EFI/Q8B/
     if [ -f "$QEMU_DIR/kernel.macho" ]; then
       MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/kernel.macho" ::/EFI/Q8B/
@@ -185,13 +185,13 @@ PY
     (cd "$QEMU_DIR" && ./test_usb_boot "$STAGE_DIR/kernel.macho")
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/esp/EFI/Q8B/FBBOOT.LZ4" ::/EFI/Q8B/
     FLAG_NAME="AUTO_BOOT.FLAG"
-  elif [ "$M3B" = 0 ]; then
+  elif [ "$ONESHOT_MODE" = 0 ]; then
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$STAGE_DIR/kernel.macho" ::/EFI/Q8B/
     if [ "$BOOT_MODE" = "auto" ] || [ "$BOOT_MODE" = usb-bad-crc ]; then
       FLAG_NAME="AUTO_BOOT.FLAG"
     fi
   fi
-  if [ "$M3B" = 0 ]; then printf '1' > "$QEMU_DIR/$FLAG_NAME"; fi
+  if [ "$ONESHOT_MODE" = 0 ]; then printf '1' > "$QEMU_DIR/$FLAG_NAME"; fi
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/$FLAG_NAME" "::/EFI/Q8B/$FLAG_NAME"
 fi
 
@@ -270,15 +270,15 @@ import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 edk2, vars_fd, disk, log_path, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]), float(sys.argv[5])
-expect_rejection = sys.argv[6] in ("m3b-bad-crc", "m3b-truncated", "m3b-bad-base")
-native = sys.argv[8] == "m5-init"
+expect_rejection = sys.argv[6] in ("oneshot-bad-crc", "oneshot-truncated", "oneshot-bad-base")
+native = sys.argv[8] == "adreno-metal"
 span_mib = None
 if native:
     sys.path.insert(0, sys.argv[9])
-    from m4_standalone import M5_MEMORY_MIB, validate_m5_handoff
-    span_mib = M5_MEMORY_MIB
-elif sys.argv[6].startswith("m3b"):
-    trial = json.loads((Path(sys.argv[7]) / "m3b/trial/trial.json").read_text())
+    from resident_package_policy import ADRENO_MEMORY_MIB, validate_adreno_handoff
+    span_mib = ADRENO_MEMORY_MIB
+elif sys.argv[6].startswith("oneshot"):
+    trial = json.loads((Path(sys.argv[7]) / "data-boot/trial/trial.json").read_text())
     span_mib = trial.get("memory_mib")
     if span_mib not in (None, 6144, 12256):
         raise SystemExit("Unknown Q8B physical memory span")
@@ -334,7 +334,7 @@ if span_mib:
         print(txt[-1900:], file=sys.stderr)
         raise SystemExit("DarwinBoot did not hand off the requested memory span")
 if native:
-    validate_m5_handoff(txt)
+    validate_adreno_handoff(txt)
 for needle in ("DARWINBOOT: inputs validated; exiting boot services", "DARWINBOOT: hand-off to the kernel"):
     if needle not in txt:
         print(txt[-2500:], file=sys.stderr)
@@ -347,7 +347,7 @@ dd if="$DISK_IMG" of="$QEMU_DIR/esp-after.img" bs=1048576 skip=1 count="$ESP_MIB
 MTOOLS_SKIP_CHECK=1 mcopy -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/XNU_PREBOOT.LOG "$PREBOOT_LOG"
 cat "$PREBOOT_LOG"
 
-if [[ "$PROFILE" = m5-init || ( "$PROFILE" = m4-init && "$BOOT_MODE" = auto ) ]]; then
+if [[ "$PROFILE" = adreno-metal || ( "$PROFILE" = cpu-metal && "$BOOT_MODE" = auto ) ]]; then
   grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "$PROFILE 未读取常驻引导参数"
   grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "$PROFILE 缺少 Data"
   "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" "$PROFILE" "$ESP_IMG" "$DPU_MODE" "$VIDEO" <<'PY'
@@ -355,7 +355,7 @@ import re
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from m4_standalone import RESIDENT_PROFILES, validate_boot_args
+from resident_package_policy import RESIDENT_PROFILES, validate_boot_args
 
 lines = Path(sys.argv[2]).read_text().splitlines()
 args = [line.removeprefix("BootArgs: ") for line in lines if line.startswith("BootArgs: ")]
@@ -378,36 +378,36 @@ if mode == 4:
 PY
 fi
 
-if [ "$M3B" = 1 ]; then
+if [ "$ONESHOT_MODE" = 1 ]; then
   list=$(MTOOLS_SKIP_CHECK=1 mdir -b -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/)
   if grep -qi 'BOOT_XNU.FLAG' <<< "$list"; then die "一次性 M3b 请求未消费"; fi
   if [ -f "$QEMU_DIR/kernel.macho" ]; then
     MTOOLS_SKIP_CHECK=1 mtype -i "$QEMU_DIR/esp-after.img" ::/EFI/Q8B/kernel.macho | cmp - "$QEMU_DIR/kernel.macho"
-    if [ "$BOOT_MODE" != m3b-truncated ]; then
+    if [ "$BOOT_MODE" != oneshot-truncated ]; then
       delta_format="$(cat "$QEMU_DIR/delta-format")"
       grep -q "$delta_format restored kernel " "$PREBOOT_LOG" || die "缺少 $delta_format 基线还原记录"
     fi
   fi
-  if [ "$BOOT_MODE" != m3b ]; then
+  if [ "$BOOT_MODE" != oneshot ]; then
     grep -q 'Discarded boot request' "$PREBOOT_LOG" || die "缺少拒绝记录"
-    if grep -Eq 'Verified QFB2|BootMode:|Install M3b|Loader->Boot' "$PREBOOT_LOG"; then die "损坏请求进入启动路径"; fi
-    if [ "$BOOT_MODE" != m3b-truncated ]; then grep -q 'Rejected corrupt or invalid QFB2' "$PREBOOT_LOG"; fi
+    if grep -Eq 'Verified QFB2|BootMode:|Install one-shot|Loader->Boot' "$PREBOOT_LOG"; then die "损坏请求进入启动路径"; fi
+    if [ "$BOOT_MODE" != oneshot-truncated ]; then grep -q 'Rejected corrupt or invalid QFB2' "$PREBOOT_LOG"; fi
     log "PASS: $BOOT_MODE consumed and rejected before DarwinBoot"
     exit 0
   fi
-  grep -q 'BootMode: M3B_ONESHOT' "$PREBOOT_LOG" || die "未使用 M3b 临时内核"
+  grep -q 'BootMode: ONESHOT_BUNDLE' "$PREBOOT_LOG" || die "未使用 M3b 临时内核"
   grep -q 'QFB2 id=' "$PREBOOT_LOG" || die "缺少 QFB2 请求 ID"
   grep -q 'Verified QFB2 crc32=' "$PREBOOT_LOG" || die "缺少 QFB2 校验记录"
   grep -q 'ArgsSource: QFB2' "$PREBOOT_LOG" || die "未读取 QFB2 引导参数"
   grep -q 'DarwinBoot read entire QFB2 kernel from memory' "$PREBOOT_LOG" || die "未完整读取 QFB2 内核"
   grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "缺少 Data"
   grep -Eq 'QFB2 trust=[1-9][0-9]* addon=[1-9][0-9]*' "$PREBOOT_LOG" || die "缺少 M3b 挂载工具"
-  python3 -B - "$SCRIPTS_DIR/lib" "$BUILD_DIR/m3b/trial/trial.json" "$PREBOOT_LOG" <<'PY'
+  python3 -B - "$SCRIPTS_DIR/lib" "$BUILD_DIR/data-boot/trial/trial.json" "$PREBOOT_LOG" <<'PY'
 import json
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-from m4_activation import handoff_arguments
+from activation_diagnostics import handoff_arguments
 
 trial = json.loads(Path(sys.argv[2]).read_text())
 lines = Path(sys.argv[3]).read_text().splitlines()

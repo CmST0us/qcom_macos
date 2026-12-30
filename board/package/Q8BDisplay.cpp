@@ -423,7 +423,7 @@ extern "C" void q8b_display_export(unsigned now, const char *tag) {
     unsigned when = 0;
     if (shotStatus || __atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 10 || !scanout ||
         !PE_parse_boot_argn("q8b-shot", &when, sizeof when) || !when || now < when ||
-        strlen(tag) != 12 || strncmp(tag, "m3b-", 4)) return;
+        strlen(tag) != 12 || strncmp(tag, "q8b-", 4)) return;
 
     uint64_t deadline;
     clock_interval_to_deadline(120, NSEC_PER_MSEC, &deadline);

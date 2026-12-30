@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import m4_standalone
+import resident_package_policy
 from ufs_layout import BLOCK, FULL
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +21,7 @@ IPSW_DIR = UNIXNU_DIR / "out" / "ipsw" / "26C5035r"
 VIDEO_VARIANTS = {
     name + suffix: (name, suffix)
     for name in ("video", "video-radio", "video-radio-h4")
-    for suffix in m4_standalone.VIDEO_ARGUMENTS
+    for suffix in resident_package_policy.VIDEO_ARGUMENTS
 }
 NATIVE_VARIANTS = {"auth", "motion", "radio", "radio-h4"} | VIDEO_VARIANTS.keys()
 
@@ -40,23 +40,23 @@ def sha256_file(path: Path) -> str:
 def trial_gpu_runtime(args, kernel):
     # stage-payload.sh selects the M5 UniXNU tree for all four trials. Only
     # modes 3 and 4 move off the normal M4 auth runtime.
-    m5 = REPO_ROOT / "build/m5"
-    adreno = args.unixnu_out.resolve() == (m5 / "unixnu").resolve()
+    adreno_build = REPO_ROOT / "build/adreno"
+    adreno = args.unixnu_out.resolve() == (adreno_build / "unixnu").resolve()
     runtime = args.mount_runtime.resolve()
     mode = 0
-    if runtime == (m5 / "turnip-runtime/auth").resolve():
+    if runtime == (adreno_build / "turnip-runtime/auth").resolve():
         mode = 3
-    elif runtime.parent == (m5 / "native-runtime").resolve() and runtime.name in NATIVE_VARIANTS:
+    elif runtime.parent == (adreno_build / "native-runtime").resolve() and runtime.name in NATIVE_VARIANTS:
         mode = 4
     if adreno != (b"[q8b-gpu]" in kernel) or (mode and not adreno):
-        raise SystemExit("M5_GPU runtime, UniXNU tree and kernel marker [q8b-gpu] must match")
-    if adreno and (args.profile != "m3b-resume" or args.boot_mode != "oneshot"
+        raise SystemExit("GPU_MODE runtime, UniXNU tree and kernel marker [q8b-gpu] must match")
+    if adreno and (args.profile != "data-resume" or args.boot_mode != "oneshot"
                    or not args.trial_auth or args.memory_mib != 12256):
-        raise SystemExit("M5_GPU requires one-shot m3b-resume auth with 12256 MiB")
+        raise SystemExit("GPU_MODE requires one-shot data-resume auth with 12256 MiB")
     return mode
 
 
-def validate_m5_inputs(unixnu_out, files, data_uuid, original_trust):
+def validate_adreno_inputs(unixnu_out, files, data_uuid, original_trust):
     # A configured lab seed deliberately shares the factory volume UUID.
     # Bind the bytes as well, using the same build receipts as the M5 kernel.
     work = unixnu_out / UNIXNU_WORK.relative_to(UNIXNU_DIR / "out")
@@ -88,7 +88,7 @@ def seed_volume_uuid(seed, *, full=False):
     if seed[:24] != struct.pack("<8sIIQ", b"DBRDISK1", 1, BLOCK, size):
         raise SystemExit(f"Data seed must be a {size}-byte DBRDISK1 with 4 KiB pages")
     if full:
-        from m4_seed_layout import fletcher64, packed_ramdisk
+        from apfs_seed_layout import fletcher64, packed_ramdisk
         _, extents = packed_ramdisk.regions(seed)
         if not extents or extents[0][0] != 0:
             raise SystemExit("Data seed has no APFS container at block zero")
@@ -143,7 +143,7 @@ def memory_map_keys(adt_bytes: bytes, memory_mib=None, *, native=False) -> set[s
     if native:
         # The board DTS describes the low 2 GiB bank. EFI selects the actual
         # contiguous kernel window and fills these empty tables at handoff.
-        if (memory_mib != m4_standalone.M5_MEMORY_MIB or keys != m4_standalone.GRAPHICS_MEMORY_MAP
+        if (memory_mib != resident_package_policy.ADRENO_MEMORY_MIB or keys != resident_package_policy.GRAPHICS_MEMORY_MAP
                 or props.get("dram-base") != struct.pack("<Q", 0x80000000)
                 or props.get("dram-size") != struct.pack("<Q", 0x80000000)
                 or props.get("darwinboot-memory-outside") != bytes(64 * 16)
@@ -157,7 +157,7 @@ def memory_map_keys(adt_bytes: bytes, memory_mib=None, *, native=False) -> set[s
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--profile", required=True,
-                    choices=("single", "smp", "m3b-init", "m3b-resume", *m4_standalone.RESIDENT_PROFILES))
+                    choices=("single", "smp", "data-init", "data-resume", *resident_package_policy.RESIDENT_PROFILES))
     ap.add_argument("--boot-args", required=True)
     ap.add_argument("--boot-mode", default="oneshot", choices=("auto", "oneshot"))
     ap.add_argument("--kernel", type=Path, default=UNIXNU_WORK / "kernel" / "kernel.macho")
@@ -174,13 +174,13 @@ def main() -> int:
     ap.add_argument("--unique-chip-id", default="00000001")
     ap.add_argument("--memory-mib", choices=(6144, 12256), type=int, help="Fixed Q8B memory span")
     ap.add_argument("--out-dir", type=Path, default=None)
-    args = m4_standalone.parse_standalone_args(ap)
+    args = resident_package_policy.parse_standalone_args(ap)
 
-    resident = args.profile in m4_standalone.RESIDENT_PROFILES
-    native = args.profile == "m5-init"
+    resident = args.profile in resident_package_policy.RESIDENT_PROFILES
+    native = args.profile == "adreno-metal"
     if args.video and not native:
-        raise SystemExit("--video requires the resident m5-init profile")
-    m4_standalone.validate_dpu_mode(args.dpu, native=native)
+        raise SystemExit("--video requires the resident adreno-metal profile")
+    resident_package_policy.validate_dpu_mode(args.dpu, native=native)
     stage_name = args.profile
     if args.usb_host and (args.dpu or args.video):
         stage_name += "-host"
@@ -200,22 +200,22 @@ def main() -> int:
         raise SystemExit("REFUSED: armcpu-spi-ipi=1 is invalid on SC8280XP (max_intid=992)")
     if "native-ufs-coherent=0" not in args.boot_args.split():
         raise SystemExit("REFUSED: native-ufs-coherent=0 is required to keep CB[0] bypass read-only")
-    selectors = m4_standalone.SCANOUT_SELECTORS | m4_standalone.RADIO_SELECTORS | {"q8b-gpu", "q8b-metal", "q8b-usb", "q8v"}
+    selectors = resident_package_policy.SCANOUT_SELECTORS | resident_package_policy.RADIO_SELECTORS | {"q8b-gpu", "q8b-metal", "q8b-usb", "q8v"}
     if any(word.partition("=")[0] in selectors for word in args.boot_args.split()):
         raise SystemExit("Display, USB and radio selectors must come from the graphics profile or one-shot packer")
 
     if args.usb_host and not resident:
-        raise SystemExit("M4_USB=1 requires a resident graphics profile")
+        raise SystemExit("USB_HOST=1 requires a resident graphics profile")
     if (args.trial_bootlog or args.trial_account or args.trial_auth) and (
-            args.profile != "m3b-resume" or args.boot_mode != "oneshot"):
+            args.profile != "data-resume" or args.boot_mode != "oneshot"):
         raise SystemExit("Diagnostic jobs require a one-shot M3b resume trial")
-    persistent = args.profile.startswith("m3b-") or resident
+    persistent = args.profile in ("data-init", "data-resume") or resident
     if resident and args.boot_mode != "auto":
         raise SystemExit("Standalone graphics profiles require auto boot")
     if native:
-        if args.memory_mib not in (None, m4_standalone.M5_MEMORY_MIB):
+        if args.memory_mib not in (None, resident_package_policy.ADRENO_MEMORY_MIB):
             raise SystemExit("M5 requires a fixed 12256 MiB window")
-        args.memory_mib = m4_standalone.M5_MEMORY_MIB
+        args.memory_mib = resident_package_policy.ADRENO_MEMORY_MIB
     if persistent:
         if not args.data_ramdisk or not args.mount_runtime or args.trust_cache:
             raise SystemExit("Persistent Data requires a packed seed and the mount runtime's own trust cache")
@@ -224,44 +224,44 @@ def main() -> int:
         seed = args.data_ramdisk.read_bytes()
         data_uuid = seed_volume_uuid(seed, full=native)
         kernel = args.kernel.read_bytes()
-        gpu_mode = m4_standalone.RESIDENT_PROFILES[args.profile] if resident else trial_gpu_runtime(args, kernel)
+        gpu_mode = resident_package_policy.RESIDENT_PROFILES[args.profile] if resident else trial_gpu_runtime(args, kernel)
         variant = args.mount_runtime.resolve().name if gpu_mode == 4 and not resident else ""
         video = variant in VIDEO_VARIANTS
         variant, suffix = VIDEO_VARIANTS.get(variant, (variant, ""))
-        video_4k60 = suffix.startswith(m4_standalone.VIDEO_4K60_SUFFIX)
-        video_hdr10 = suffix == m4_standalone.VIDEO_HDR10_SUFFIX
+        video_4k60 = suffix.startswith(resident_package_policy.VIDEO_4K60_SUFFIX)
+        video_hdr10 = suffix == resident_package_policy.VIDEO_HDR10_SUFFIX
         motion = variant == "motion"
         if video:
-            m4_standalone.validate_video_kernel(kernel, video_4k60=video_4k60, video_hdr10=video_hdr10)
+            resident_package_policy.validate_video_kernel(kernel, video_4k60=video_4k60, video_hdr10=video_hdr10)
         radio_h4 = variant in ("radio-h4", "video-radio-h4")
         radio = radio_h4 or variant in ("radio", "video-radio")
         if radio:
-            m4_standalone.validate_radio_kernel(kernel, h4=radio_h4)
+            resident_package_policy.validate_radio_kernel(kernel, h4=radio_h4)
         if native:
             validate_install_seed(seed)
         if data_uuid.encode() not in kernel:
             raise SystemExit("M3b kernel was built for a different Data volume")
         if args.trial_auth:
-            m4_standalone.validate_auth_kernel(kernel)
-        if (args.profile == "m3b-init" or resident) and b"data-init-empty" not in kernel:
-            raise SystemExit("Run make m3b-kernel to build the blank-only Data initializer")
+            resident_package_policy.validate_auth_kernel(kernel)
+        if (args.profile == "data-init" or resident) and b"data-init-empty" not in kernel:
+            raise SystemExit("Run make data-kernel to build the blank-only Data initializer")
         if any(a.startswith(("data-reset=", "log-reserve=")) for a in args.boot_args.split()):
             raise SystemExit("M3b must preserve existing overlays")
         reserve = FULL.log_reserve_mib if native else 1024
         args.boot_args += f" log-reserve={reserve} apfs-boot-shim=1"
         if resident:
-            m4_standalone.validate_kernel(kernel, usb_host=args.usb_host, gpu_mode=gpu_mode,
+            resident_package_policy.validate_kernel(kernel, usb_host=args.usb_host, gpu_mode=gpu_mode,
                                           dpu_mode=args.dpu, video=args.video)
             # Leave the GOP exclusively to the compositor.
             args.boot_args = args.boot_args.replace("vc-text=1", "vc-text=0")
             if native:
                 args.boot_args = " ".join(word for word in args.boot_args.split() if word != "serial=3")
-            args.boot_args += " " + m4_standalone.graphics_args(gpu_mode, args.dpu)
+            args.boot_args += " " + resident_package_policy.graphics_args(gpu_mode, args.dpu)
             if args.usb_host:
                 args.boot_args += " q8b-usb=1"
             if args.video:
                 args.boot_args += " q8v=1"
-            m4_standalone.validate_boot_args(args.boot_args, usb_host=args.usb_host, gpu_mode=gpu_mode,
+            resident_package_policy.validate_boot_args(args.boot_args, usb_host=args.usb_host, gpu_mode=gpu_mode,
                                              dpu_mode=args.dpu, video=args.video)
     elif args.mount_runtime:
         raise SystemExit("The APFS runtime requires a persistent Data profile")
@@ -286,18 +286,18 @@ def main() -> int:
             raise SystemExit(f"missing trust cache: {args.trust_cache}")
         shutil.copyfile(args.trust_cache, trust_out)
         if resident:
-            original_trust = m4_standalone.validate_runtime(out_dir, runtime / "original.trustcache",
+            original_trust = resident_package_policy.validate_runtime(out_dir, runtime / "original.trustcache",
                                                             gpu_mode=gpu_mode, dpu_mode=args.dpu)
         elif runtime:
             original_trust = sha256_file(runtime / "original.trustcache")
             trust = trust_out.read_bytes()
-            m4_standalone.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(), trust,
+            resident_package_policy.validate_sidecars((out_dir / "kernel.macho.gpuaddon").read_bytes(), trust,
                                             motion=motion, radio=radio, video=video, video_4k60=video_4k60,
                                             video_hdr10=video_hdr10, bt="h4" if radio_h4 else "probe",
                                             activation=args.trial_bootlog, login=args.trial_account,
                                             auth=args.trial_auth, gpu_mode=gpu_mode)
             if gpu_mode:
-                m4_standalone.validate_original_trust(trust, original_trust)
+                resident_package_policy.validate_original_trust(trust, original_trust)
     else:
         ipsw_tcs = [
             IPSW_DIR / "141-22106-021.dmg.trustcache",
@@ -335,7 +335,7 @@ def main() -> int:
         # Use only the lower contiguous window. DarwinBoot constructs the
         # exclusion list from the final EFI map after allocating the image.
         adt_config = ctx.board["payload"]["adt"]
-        if ((not native and (args.profile != "m3b-resume" or args.boot_mode != "oneshot")) or
+        if ((not native and (args.profile != "data-resume" or args.boot_mode != "oneshot")) or
                 "window-auto=0" not in args.boot_args.split() or
                 adt_config.get("owned_memory_excluded_ranges") != 64):
             raise SystemExit("Fixed memory requires M5 auto or one-shot resume with EFI range exclusions")
@@ -399,9 +399,9 @@ def main() -> int:
         if motion:
             manifest["motion_test"] = True
         if video_hdr10:
-            manifest.update(m4_standalone.VIDEO_HDR10)
+            manifest.update(resident_package_policy.VIDEO_HDR10)
         elif video_4k60:
-            manifest.update(m4_standalone.VIDEO_4K60)
+            manifest.update(resident_package_policy.VIDEO_4K60)
         elif video:
             manifest["video_test"] = True
         if radio:
@@ -411,8 +411,8 @@ def main() -> int:
     if args.memory_mib:
         manifest["memory_mib"] = args.memory_mib
     if native:
-        validate_m5_inputs(args.unixnu_out, files, data_uuid, original_trust)
-        manifest.update(gpu_mode=gpu_mode, addon_files=len(m4_standalone.NATIVE_FILES))
+        validate_adreno_inputs(args.unixnu_out, files, data_uuid, original_trust)
+        manifest.update(gpu_mode=gpu_mode, addon_files=len(resident_package_policy.NATIVE_FILES))
         if args.dpu:
             manifest["dpu_mode"] = args.dpu
         if args.video:

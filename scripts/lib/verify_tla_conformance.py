@@ -27,18 +27,18 @@ SPECS = (
     "FastbootProtocol",
     "UsbFastbootLifecycle",
     "FastbootBootLifecycle",
-    "M3bDataBoot",
-    "M4Display",
-    "M4RamTrial",
-    "M4Console",
-    "M4BenchCycle",
-    "M4Snapshot",
-    "M5Adreno",
-    "M5Dpu",
-    "M5VBlank",
-    "M6Radio",
-    "M6Lan",
-    "M7Video",
+    "PersistentDataBoot",
+    "RenderChannelLifecycle",
+    "RamDataTrial",
+    "UartDebugConsole",
+    "BenchTrialCycle",
+    "RamDataSnapshot",
+    "AdrenoGpuLifecycle",
+    "DpuDirectScanout",
+    "DpuAsyncVBlank",
+    "WirelessRadioHandoff",
+    "DualPortEthernet",
+    "IrisVideoCodec",
 )
 
 
@@ -129,10 +129,10 @@ V2_SLOTS = (
 def check_ufs_plan() -> None:
     """Compare the packaged bytes and write extents with the fixed LUN 0 contract."""
     from mk_edl_bundle import install_files
-    from mk_esp_image import parse_kv_config, validate_m5_layout
+    from mk_esp_image import parse_kv_config, validate_adreno_layout
     from ufs_layout import BLOCK, FULL, PACKAGE_FILES
 
-    validate_m5_layout(parse_kv_config(REPO_ROOT / "configs/q8b_macos27_edl_m5_defconfig"))
+    validate_adreno_layout(parse_kv_config(REPO_ROOT / "configs/q8b_macos27_edl_adreno_defconfig"))
     files = install_files()
     primary, backup = files["gpt_main0.bin"], files["gpt_backup0.bin"]
     entries = b"".join(struct.pack("<16s16sQQQ72s", UUID(kind).bytes_le, UUID(ident).bytes_le,
@@ -175,13 +175,24 @@ def check_ufs_plan() -> None:
 
     errors = []
     ordered = source_order_checker("UfsPartitionSafety", REPO_ROOT, errors)
-    ordered("scripts/40-deploy/os-install.py", "class FirstAccount:", "def __call__(",
-            'installer.put("Data pending", FULL.store_first, b"Q8BPEND1"',
-            'installer.put("Data pages", FULL.page_first + first,', 'installer.put("Data bitmap", FULL.store_first + 1,',
-            'b"SHNGDATA"', 'installer.put("Data commit", FULL.store_first, header)',
-            "installer.read(FULL.store_first, FULL.metadata_blocks)")
+    ordered("scripts/40-deploy/os-install.py",
+            'mode.add_argument("--install"', 'mode.add_argument("--update"',
+            "install.run(package, install=args.install, write=write, location=port, media=media)")
+    ordered("scripts/40-deploy/install-ufs.py",
+            "def deploy(self, package, info, pieces, *, install):",
+            "for op in FULL.programs(first_install=install):",
+            "elif self.read(FULL.store_first, 1) != INIT_DATA:")
     if errors:
         raise ValueError(errors[0])
+    for rel in ("scripts/30-storage/build-install-kit.py",
+                "scripts/40-deploy/os-install.py",
+                "scripts/40-deploy/install-ufs.py"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        for forbidden in ("install-account", "FirstAccount", "Q8BPEND1", "personalize", "User Template", "blank-data"):
+            if forbidden in text:
+                raise ValueError(f"{rel} still contains host-account logic: {forbidden}")
+    if (REPO_ROOT / "scripts/30-storage/install-account.py").exists():
+        raise ValueError("scripts/30-storage/install-account.py must not exist")
 
 
 def check_data_boot() -> None:
@@ -193,8 +204,8 @@ def check_data_boot() -> None:
         raise ValueError("SHNGDATA v1 geometry or log reserve changed")
 
     errors = []
-    ordered = source_order_checker("M3bDataBoot", REPO_ROOT, errors)
-    ordered("scripts/20-kernel/prepare-m3b-ramblock.sh", "init-empty.patch", "direct-store.patch")
+    ordered = source_order_checker("PersistentDataBoot", REPO_ROOT, errors)
+    ordered("scripts/20-kernel/prepare-ramblock.sh", "init-empty.patch", "direct-store.patch")
     ordered("board/patches/ramblock/init-empty.patch",
             'bool initEmpty = PE_parse_boot_argn("data-init-empty", &init, sizeof init) && init == 1;')
     ordered("board/patches/ramblock/direct-store.patch",
@@ -230,7 +241,7 @@ def check_data_boot() -> None:
             actions.append((op, verify_only))
 
     device = MemoryInstaller(None, None)
-    info = {"m3b": {"seed_identity": seed.hex()}}
+    info = {"storage": {"seed_identity": seed.hex()}}
     device.deploy(None, info, {}, install=False)
     if actions != [(("macos-system", "userdata-root.img", 131328, 4297728), True),
                    (("efi", "esp.img", 256, 131072), False)]:
@@ -251,7 +262,7 @@ def check_data_boot() -> None:
     invalid_headers = {
         "zero header": bytes(BLOCK),
         "unconsumed marker": V2_INIT_BLOCK,
-        "pending account": b"Q8BPEND1".ljust(BLOCK, b"\0"),
+        "unrecognized header": b"FOREIGN1".ljust(BLOCK, b"\0"),
         "zero generation": committed_header(0),
         "nonzero reserved byte": header[:-1] + b"\x01",
     }
@@ -276,20 +287,6 @@ def check_data_boot() -> None:
             continue
         raise ValueError("engineering install accepted an invalid initialization marker on readback")
 
-    # FirstAccount replaces DataInit at its exact position, before any ESP or GPT writes.
-    init_index = plan.index((("DataInit", "init-data-v2.bin", FULL.store_first, 1), False))
-
-    def personalize(installer, identity):
-        if installer is not device or identity != seed.hex() or actions != plan[:init_index]:
-            raise ValueError("personal install must commit Data at DataInit")
-        disk[FULL.store_first] = header + bitmap
-
-    actions.clear()
-    disk[FULL.store_first] = V2_INIT_BLOCK
-    device.deploy(None, info, {}, install=True, personalize=personalize)
-    if actions != plan[:init_index] + plan[init_index + 1:]:
-        raise ValueError("personal install must replace the engineering marker with the account transaction")
-
 
 def check_boot_pipeline_conformance() -> list[str]:
     errors = []
@@ -297,23 +294,23 @@ def check_boot_pipeline_conformance() -> list[str]:
     # Check the shared budget at generation and again on the staged ESP inputs.
     limits = ('"vm_compression_limit=294912"', '"vm_max_num_swap_files=1"', '"kern.compressor_pool_multiplier=3"')
     ordered("specs/tla/BootPipelineLifecycle.tla", "FixedWindowArgs ==", '"vm_compressor=2"', *limits)
-    ordered("scripts/lib/m4_graphics.py", "LARGE_TRIAL_ARGS =", *limits,
+    ordered("scripts/lib/display_log_decoder.py", "LARGE_TRIAL_ARGS =", *limits,
             'FIXED_WINDOW_ARGS = ("vm_compressor=2", *LARGE_TRIAL_ARGS)')
-    budget_import = "from m4_graphics import FIXED_WINDOW_ARGS"
-    ordered("scripts/lib/m3b_bundle.py", budget_import, 'large = meta.get("memory_mib") == 12256',
+    budget_import = "from display_log_decoder import FIXED_WINDOW_ARGS"
+    ordered("scripts/lib/oneshot_bundle.py", budget_import, 'large = meta.get("memory_mib") == 12256',
             'if session in ("setup", "signin"):', '" ".join(FIXED_WINDOW_ARGS) if large else "vm_compressor=2"')
-    ordered("scripts/lib/m4_standalone.py", budget_import, '"m5-init": 4', "M5_MEMORY_MIB = 12256", "def graphics_args(",
+    ordered("scripts/lib/resident_package_policy.py", budget_import, '"adreno-metal": 4', "ADRENO_MEMORY_MIB = 12256", "def graphics_args(",
             '" ".join(FIXED_WINDOW_ARGS) + " " if gpu_mode == 4 else ""', "return memory +",
             "def validate_boot_args(", "graphics = graphics_args(gpu_mode, dpu_mode)",
             "if len(keys) != len(words)", "raise SystemExit(", "window-auto=0", ") + graphics",
             "missing = set(required.split()).difference(words)", "if missing:", "raise SystemExit(")
-    ordered("scripts/lib/stage_payload.py", 'native = args.profile == "m5-init"',
-            "args.memory_mib = m4_standalone.M5_MEMORY_MIB", "m4_standalone.graphics_args(gpu_mode,",
-            "m4_standalone.validate_boot_args(args.boot_args,", 'out_dir / "BOOT_ARGS.TXT"')
-    ordered("scripts/lib/mk_esp_image.py", "def m5_metadata(", 'args = payload["BOOT_ARGS.TXT"]',
-            "m4_standalone.validate_boot_args(args, usb_host=usb_host, gpu_mode=4,",
-            "memory_map_keys(adt, m4_standalone.M5_MEMORY_MIB, native=True)",
-            "def m5_stage_metadata(", "m5_metadata(staged,", "m5_stage_metadata(staged, manifest, usb_host=",
+    ordered("scripts/lib/stage_payload.py", 'native = args.profile == "adreno-metal"',
+            "args.memory_mib = resident_package_policy.ADRENO_MEMORY_MIB", "resident_package_policy.graphics_args(gpu_mode,",
+            "resident_package_policy.validate_boot_args(args.boot_args,", 'out_dir / "BOOT_ARGS.TXT"')
+    ordered("scripts/lib/mk_esp_image.py", "def adreno_metadata(", 'args = payload["BOOT_ARGS.TXT"]',
+            "resident_package_policy.validate_boot_args(args, usb_host=usb_host, gpu_mode=4,",
+            "memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True)",
+            "def adreno_stage_metadata(", "adreno_metadata(staged,", "adreno_stage_metadata(staged, manifest, usb_host=",
             'tmp_img = work / "esp.img"')
 
     start = "firmware/loader/q8b_start.c"
@@ -359,7 +356,7 @@ def check_boot_pipeline_conformance() -> list[str]:
 
 def check_console_conformance() -> list[str]:
     errors = []
-    ordered = source_order_checker("M4Console", REPO_ROOT, errors)
+    ordered = source_order_checker("UartDebugConsole", REPO_ROOT, errors)
     console = "board/package/Q8BConsole.cpp"
     ordered(console, "bool benchBoot(", "!attempt", 'matches("q8b-commission", 1)', 'matches("data-persist", 2)',
             'matches("data-init-empty", 1)', 'matches("data-fua", 1)', "return true")
@@ -374,13 +371,13 @@ def check_console_conformance() -> list[str]:
             "if (!line(ack)) continue", "commissioning && ok && request.data[0] == 6", "q8b_schedule_reboot()")
     ordered("board/package/BootLog.c", "int q8b_schedule_reboot(", "kernel_thread_start(clean_reboot,")
     if not errors:
-        print("[tla-check] PASS M4Console source order (resident gate, dispatch, ACK and orderly reboot)")
+        print("[tla-check] PASS UartDebugConsole source order (resident gate, dispatch, ACK and orderly reboot)")
     return errors
 
 
 def check_radio_conformance() -> list[str]:
     errors = []
-    ordered = source_order_checker("M6Radio", REPO_ROOT / "board", errors)
+    ordered = source_order_checker("WirelessRadioHandoff", REPO_ROOT / "board", errors)
     ordered("patches/xnu-12377/q8b-radio-dma.patch", "base <= (1ULL << 32) - Q8B_RADIO_POOL_SIZE",
             "held == Q8B_RADIO_POOL_SIZE / PAGE_SIZE", "q8b_radio_pool_va = phystokv(base)")
     ordered("package/Q8BMtDma.cpp", "pa < 0x80000000u", "uint64_t(pa) + bytes > (1ULL << 32)",
@@ -432,17 +429,17 @@ def check_radio_conformance() -> list[str]:
     ordered("package/BootLog.c", "static void clean_reboot(", "q8b_radio_shutdown();", "q8b_usb_shutdown();",
             "q8b_gpu_shutdown();", "reboot_kernel(")
     if not errors:
-        print("[tla-check] PASS M6Radio source order (DMA, port, USB handoff, network, ATT, shutdown)")
+        print("[tla-check] PASS WirelessRadioHandoff source order (DMA, port, USB handoff, network, ATT, shutdown)")
     return errors
 
 
 def check_lan_conformance() -> list[str]:
     errors = []
-    ordered = source_order_checker("M6Lan", REPO_ROOT, errors)
+    ordered = source_order_checker("DualPortEthernet", REPO_ROOT, errors)
     lan = "board/package/Q8BLan.cpp"
     pcie = "board/package/Q8BLanPcie.cpp"
     mac = "board/package/Q8BLanMac.cpp"
-    replay = "scripts/lib/m6_lan.py"
+    replay = "scripts/lib/tc9563_lan_verify.py"
 
     ordered(pcie, "bool closeMaster()", "for (auto &window : pf)", "!command(window, busMaster, 0)",
             "for (auto &window : pf)", "!drainTransactions(window, false)",
@@ -481,7 +478,7 @@ def check_lan_conformance() -> list[str]:
             "def verify(", "_carrier(events, port,", "_probes(notes, port,", "_traffic(active, successes)",
             "_stop(directory, tag, port)")
     if not errors:
-        print("[tla-check] PASS M6Lan source order (shared bridge, DMA, stop, per-port probes and traffic)")
+        print("[tla-check] PASS DualPortEthernet source order (shared bridge, DMA, stop, per-port probes and traffic)")
     return errors
 
 
@@ -592,7 +589,7 @@ def main() -> int:
     specs = (model,) if model else SPECS
     errs = run_tlc_specs(specs)
     paths = [str(REPO_ROOT / "scripts" / folder) for folder in ("lib", "40-deploy")]
-    for name, check in (("UfsPartitionSafety", check_ufs_plan), ("M3bDataBoot", check_data_boot)):
+    for name, check in (("UfsPartitionSafety", check_ufs_plan), ("PersistentDataBoot", check_data_boot)):
         if name not in specs:
             continue
         try:
@@ -604,11 +601,11 @@ def main() -> int:
             print(f"[tla-check] PASS {name} installation contract")
     if "BootPipelineLifecycle" in specs:
         errs.extend(check_boot_pipeline_conformance())
-    if "M4Console" in specs:
+    if "UartDebugConsole" in specs:
         errs.extend(check_console_conformance())
-    if "M6Radio" in specs:
+    if "WirelessRadioHandoff" in specs:
         errs.extend(check_radio_conformance())
-    if "M6Lan" in specs:
+    if "DualPortEthernet" in specs:
         errs.extend(check_lan_conformance())
     if not model:
         errs.extend(check_static_conformance())

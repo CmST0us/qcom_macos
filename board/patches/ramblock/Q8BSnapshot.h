@@ -157,7 +157,7 @@ public:
     static constexpr uint32_t windowBlocks = 427008;
 
     static bool validTag(const char *tag) {
-        if (memcmp(tag, "m3b-", 4) || memcmp(tag + 12, "\0\0\0", 4)) return false;
+        if (memcmp(tag, "q8b-", 4) || memcmp(tag + 12, "\0\0\0", 4)) return false;
         for (unsigned i = 4; i < 12; ++i) {
             char c = tag[i];
             if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
