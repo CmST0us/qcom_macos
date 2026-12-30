@@ -1,6 +1,5 @@
-"""OS-1 file-only replay with a 2 MiB FAT32 ESP and a three-block root image."""
+"""File-only installation and recovery with a 2 MiB FAT32 ESP."""
 from contextlib import redirect_stderr, redirect_stdout
-import hashlib
 import importlib
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -14,7 +13,9 @@ from unittest.mock import patch
 rehearsal = importlib.import_module("rehearse-ufs-install")
 from mk_edl_bundle import build_gpt_4k, write_rawprogram_and_patch  # noqa: E402
 from mk_esp_image import run_mtools, sha256_file  # noqa: E402
-from ufs_layout import Layout, INIT_DATA, NO_PATCH  # noqa: E402
+from test_apfs_partition import template_digest  # noqa: E402
+from test_ufs_sparse_installer import apfs_image, superblock, system_image  # noqa: E402
+from ufs_layout import DATA_IMAGE, Layout, NO_PATCH  # noqa: E402
 
 BLOCK = 4096
 TOTAL = 12_288
@@ -31,13 +32,7 @@ def make_release(directory):
     (directory / "gpt_backup0.bin").write_bytes(backup)
     (directory / "zero_4k.bin").write_bytes(bytes(BLOCK))
 
-    root = bytearray(ROOT_BLOCKS * BLOCK)
-    struct.pack_into("<8sIIQ", root, 0, b"SHNGROOT", 2, 1, len(root))
-    root[-1] = 0xAB
-    struct.pack_into("<32sQQII32s", root, 24, b"OS", BLOCK, 2 * BLOCK, 512, 1,
-                     hashlib.sha256(root[BLOCK:]).digest())
-    root[BLOCK - 32:BLOCK] = hashlib.sha256(root[:BLOCK - 32]).digest()
-    (directory / "userdata-root.img").write_bytes(root)
+    (directory / "userdata-root.img").write_bytes(system_image(ROOT_BLOCKS))
 
     image = directory / "esp.img"
     image.write_bytes(bytes((USER - EFI) * BLOCK))
@@ -51,9 +46,7 @@ def make_release(directory):
 
 class RehearsalTests(unittest.TestCase):
     def setUp(self):
-        self.assertFalse(rehearsal.BUILD.is_symlink())
-        rehearsal.BUILD.mkdir(exist_ok=True)
-        temp = tempfile.TemporaryDirectory(prefix="rehearse-install-test-", dir=rehearsal.BUILD)
+        temp = tempfile.TemporaryDirectory(prefix="rehearse-install-test-")
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
         self.release = self.work / "release"
@@ -114,27 +107,81 @@ class RehearsalTests(unittest.TestCase):
         self.assertNotIn("PASS", output.getvalue())
         self.assertEqual(list(self.build.iterdir()), [])
 
-    def test_interrupted_upgrade_restores_baseline_and_preserves_data(self):
-        self.check_upgrade(1500, 12)
-
-    def test_v2_efi_recovery_preserves_the_committed_data_header(self):
+    def native_release(self):
+        template = patch("apfs_partition.TEMPLATE_DIGEST", template_digest())
+        template.start()
+        self.addCleanup(template.stop)
         layout = Layout(total=TOTAL, efi_blocks=USER - EFI, root_blocks=256, log_blocks=8192)
-        root = bytearray(layout.root_blocks * BLOCK)
-        struct.pack_into("<8sIIQ", root, 0, b"SHNGROOT", 2, 1, len(root))
-        root[BLOCK - 32:BLOCK] = hashlib.sha256(root[:BLOCK - 32]).digest()
         main, backup = layout.gpt()
-        for name, content in (("userdata-root.img", root), ("gpt_main0.bin", main), ("gpt_backup0.bin", backup),
-                              ("init-data-v2.bin", INIT_DATA), ("patch0.xml", NO_PATCH),
+        for name, content in (("userdata-root.img", system_image(layout.root_blocks)),
+                              ("gpt_main0.bin", main), ("gpt_backup0.bin", backup),
+                              (DATA_IMAGE, apfs_image(layout.data_pages)), ("patch0.xml", NO_PATCH),
                               ("rawprogram-install.xml", layout.xml(first_install=True)),
                               ("rawprogram0.xml", layout.xml(first_install=False))):
             (self.release / name).write_bytes(content)
         (self.release / "SHA256SUMS").write_text("".join(
             f"{sha256_file(path)}  {path.name}\n" for path in sorted(self.release.iterdir())
             if path.name != "SHA256SUMS"))
-        with patch.multiple(rehearsal, FULL=layout, ROOT_BLOCKS=layout.root_blocks):
-            self.check_upgrade(layout.store_first, layout.data_pages)
+        dims = patch.multiple(rehearsal, FULL=layout, ROOT_BLOCKS=layout.root_blocks)
+        dims.start()
+        self.addCleanup(dims.stop)
+        return layout
 
-    def check_upgrade(self, start, pages):
+    def test_native_install_only_charges_raw_data_and_keeps_holes(self):
+        layout = self.native_release()
+        recover = rehearsal.recover
+
+        def inspect_data(disk, backup, hashes):
+            disk.seek(layout.store_first * BLOCK)
+            self.assertEqual(disk.read(BLOCK), superblock(layout.data_pages))
+            self.assertEqual(disk.read(BLOCK), b"\x01" * BLOCK)
+            disk.seek((layout.store_first + layout.data_pages // 2) * BLOCK)
+            self.assertNotEqual(disk.read(BLOCK), bytes(BLOCK))
+            disk.seek((layout.log_first - 1) * BLOCK)
+            self.assertEqual(disk.read(BLOCK), b"T" * BLOCK)
+            self.assertEqual(disk.read(BLOCK), bytes(BLOCK))
+            return recover(disk, backup, hashes)
+
+        # 64 MiB headroom + 5 MiB of images and backup + RAW blocks fits.
+        # Charging the full 7 MiB of logical Data would reject this filesystem.
+        with patch.object(rehearsal.shutil, "disk_usage", return_value=SimpleNamespace(free=70 << 20)), \
+                patch.object(rehearsal, "recover", side_effect=inspect_data) as restore, redirect_stdout(StringIO()):
+            rehearsal.rehearse(self.release)
+        restore.assert_called_once()
+        self.assertEqual(list(self.build.iterdir()), [])
+
+    def test_native_rejects_corrupt_data_before_writes(self):
+        self.native_release()
+        image = self.release / DATA_IMAGE
+        original = image.read_bytes()
+        for damaged in (original[:-1], original[:-1] + b"!"):
+            image.write_bytes(damaged)
+            with patch.object(rehearsal, "install", side_effect=AssertionError), self.assertRaises(ValueError):
+                rehearsal.rehearse(self.release)
+            self.assertEqual(list(self.build.iterdir()), [])
+
+    def test_recovery_rechecks_live_nxsb_and_system_before_efi(self):
+        layout = self.native_release()
+        recover = rehearsal.recover
+
+        def damage_disk(disk, backup, hashes):
+            for block in (layout.store_first, layout.system_first + layout.root_blocks - 1, layout.total - 1):
+                disk.seek(block * BLOCK)
+                saved = disk.read(BLOCK)
+                disk.seek(block * BLOCK)
+                disk.write(bytes(BLOCK))
+                with patch.object(rehearsal, "copy_region", side_effect=AssertionError), self.assertRaises(ValueError):
+                    recover(disk, backup, hashes)
+                disk.seek(block * BLOCK)
+                disk.write(saved)
+            return recover(disk, backup, hashes)
+
+        with patch.object(rehearsal, "recover", side_effect=damage_disk), redirect_stdout(StringIO()):
+            rehearsal.rehearse(self.release)
+        self.assertEqual(list(self.build.iterdir()), [])
+
+    def test_interrupted_upgrade_restores_baseline_and_preserves_native_data(self):
+        layout = self.native_release()
         candidate = self.work / "candidate"
         shutil.copytree(self.release, candidate)
         image = candidate / "esp.img"
@@ -143,10 +190,11 @@ class RehearsalTests(unittest.TestCase):
         with image.open("r+b") as stream:
             stream.seek(67)
             stream.write(b"test")
-        data = dict(data_pages=pages, store_first_lba=start, data_sha256="seed",
-                    data_volume_uuid="uuid", log_reserve_mib=1)
-        old = dict(sha256=rehearsal.image_hashes(self.release), partitions=[], storage=data)
-        new = dict(old, sha256={**old["sha256"], "esp.img": sha256_file(image)})
+        data = layout.store()
+        old = dict(layout_version=3, sha256=rehearsal.image_hashes(self.release),
+                   partitions=layout.partitions(), storage=data)
+        new = dict(old, sha256={**old["sha256"], "esp.img": sha256_file(image), DATA_IMAGE: "ab" * 32})
+        self.assertEqual(rehearsal.upgrade_window(old, new), (layout.store_first * BLOCK, layout.data_bytes))
         verify = importlib.import_module("verify-resident-release")
         output = StringIO()
         with patch.object(verify, "verify_release", side_effect=[(old, False), (new, True)]), \
@@ -160,10 +208,13 @@ class RehearsalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different ESP"):
             rehearsal.upgrade_window(old, old)
         for key in data:
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Data identity"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Data geometry"):
                 rehearsal.upgrade_window(old, dict(new, storage={**data, key: "other"}))
-        with self.assertRaisesRegex(ValueError, "Data identity"):
+        with self.assertRaisesRegex(ValueError, "same system"):
             rehearsal.upgrade_window(old, dict(new, sha256={**new["sha256"], "userdata-root.img": "other"}))
+        for invalid in (dict(old, layout_version=2), dict(old, partitions=[])):
+            with self.assertRaisesRegex(ValueError, "GPT v3"):
+                rehearsal.upgrade_window(invalid, new)
 
     def test_applies_file_and_disk_patches_to_their_own_ranges(self):
         # The production values are already correct. Make each fix observable.

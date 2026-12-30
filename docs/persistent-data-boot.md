@@ -2,6 +2,8 @@
 
 实机使用 Radxa Dragon Q8B、SC8280XP、XNU 12377.121.6 和 macOS 27.3（26C5035r）。持久化 Data 启动的完成条件是可写 Data 续启，PID 1 到达 `launchd` 的 main、完成两次挂载任务、派生服务并持续运行至定时重启。结果见[里程碑](./milestones.md)。
 
+正式独占系统使用 [GPT v3 原生 APFS](../README.md#独占-ufs-的-gpt-v3)。以下命令用于旧版独立开发包、RAM 试验和 Ubuntu 双系统台架，10 GiB 种子只属于这些开发路径。
+
 ## 共用输入
 
 在仓库根目录执行。复用 [锁定的依赖](../third_party/pins.json)、`./third_party/UniXNU/out/feeds/`、`./third_party/UniXNU/out/ipsw/26C5035r/` 下的系统镜像、解压内核集合与三份 IPSW TrustCache。独立包还需要已准备的 SHNGROOT v2 `userdata-root.img`、DarwinBoot.efi 和[USB 救援输入](../README.md#q8b-usb-fastboot)。宿主机使用 Python 3.13、Xcode SDK、Homebrew LLVM、dtc、mtools 和 adb。构建后端使用已有的 `sdk-lite` 镜像。
@@ -45,7 +47,7 @@ make dualboot-run ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3
 
 ## 独立 EDL 与 Fastboot 包
 
-独立包使用 512 MiB ESP 和独立 GPT，整盘刷写会覆盖双系统布局。当前真机采用上面的双系统试启动。以下命令生成含实体根镜像的发布目录并预演刷写。
+独立包使用 512 MiB ESP 和独立 GPT，整盘刷写会覆盖双系统布局。以下命令生成含实体根镜像的发布目录并预演刷写。
 
 ```sh
 export Q8B_CONFIG=q8b_macos27_edl_persistent_data_defconfig

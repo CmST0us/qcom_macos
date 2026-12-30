@@ -106,7 +106,7 @@ class PublicationTests(unittest.TestCase):
         self.image.write_bytes(b"SHNGROOT".ljust(24, b"\0") + b"OS".ljust(BLOCK - 24, b"\0"))
         storage = dict(data_pages=edl.FULL.data_pages, log_reserve_mib=edl.FULL.log_reserve_mib)
         meta = dict(sha256=edl.sha256_file(self.esp), usb_fastboot=True, boot_mode="auto", fat_bps=512,
-                    flag_file="AUTO_BOOT.FLAG", has_data_ramdisk=True, native_graphics={}, storage=storage)
+                    flag_file="AUTO_BOOT.FLAG", has_data_ramdisk=False, native_graphics={}, storage=storage)
         self.esp.with_suffix(".json").write_text(json.dumps(meta))
 
         def reject(staged):
@@ -125,7 +125,7 @@ class PublicationTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "invalid staged release"):
             layout.store.return_value = {}
             layout.partitions.return_value = []
-            self.bundle("--usb-host", "--usb-fastboot", "--dpu", "3", "--video")
+            self.bundle("--usb-host", "--usb-fastboot", "--dpu", "3", "--video", "--data-image", str(self.image))
         self.assertEqual(snapshot(self.release), old)
 
     def test_media_index_failure_keeps_previous_pair(self):
@@ -171,9 +171,9 @@ class PublicationTests(unittest.TestCase):
         (self.release / "userdata-root.img").write_bytes(self.image.read_bytes())
         (self.release / "esp.img").write_bytes(self.esp.read_bytes())
         (self.release / "SHA256SUMS").write_text("fixture")
-        seed = b"seed"
-        info = dict(layout_version=2, sha256={"userdata-root.img": self.sha},
-                    storage={"data_sha256": hashlib.sha256(seed).hexdigest()})
+        data_image = self.release / kit.DATA_IMAGE
+        data_image.write_bytes(b"test sparse image")
+        info = dict(layout_version=3, sha256={"userdata-root.img": self.sha, kit.DATA_IMAGE: edl.sha256_file(data_image)})
         old = snapshot(self.out) if self.out.exists() else None
 
         def dry_run(command, *, check):
@@ -184,6 +184,7 @@ class PublicationTests(unittest.TestCase):
             with zipfile.ZipFile(command[3]) as archive:
                 self.assertIsNone(archive.testzip())
                 self.assertEqual(archive.read("package/esp.img"), self.esp.read_bytes())
+                self.assertEqual(archive.read("package/" + kit.DATA_IMAGE), data_image.read_bytes())
                 index = json.loads(archive.read("package/system-index.json"))
             self.assertEqual(index["header_sha256"], self.sha)
             Media(path, index, BLOCK, self.sha).verify()
@@ -192,8 +193,7 @@ class PublicationTests(unittest.TestCase):
                 raise failure
 
         with patch.object(verifier, "verify_release", return_value=(info, True)), \
-                patch.object(kit, "run_mtools", return_value=seed), \
-                patch.object(kit, "PACKAGE_FILES", ("esp.img", "userdata-root.img")), \
+                patch.object(kit, "PACKAGE_FILES", ("esp.img", "userdata-root.img", kit.DATA_IMAGE)), \
                 patch.object(kit, "KIT_FILES", ()), patch.object(kit, "FULL", root_blocks=1), \
                 patch.object(packer, "FULL", root_blocks=1), patch.object(kit.subprocess, "run", dry_run), \
                 redirect_stdout(io.StringIO()):

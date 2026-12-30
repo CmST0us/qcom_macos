@@ -6,8 +6,8 @@
 /* The release GPT and the native UFS reader both allow 128 entries. */
 enum { BOOT_LOG_GPT_ENTRIES = 128, Q8B_LUN_BLOCKS = 31246336, Q8B_ROOT_BLOCKS = 4297728 };
 
-/* GPT slots in disk order. HD() carries the unique GUID, not the type.
- * Fastboot also checks the type, name and attributes in the actual GPT. */
+/* GPT slots in disk order. v3 and v2 share every extent and unique GUID.
+ * HD() only carries the unique GUID. Fastboot checks the type in the GPT. */
 enum { Q8B_EFI, Q8B_SYSTEM, Q8B_DATA, Q8B_LOG, Q8B_PARTITIONS };
 struct q8b_partition {
     const char *name;
@@ -15,7 +15,7 @@ struct q8b_partition {
     EFI_GUID type, unique;
 };
 
-static const struct q8b_partition q8b_v2[Q8B_PARTITIONS] = {
+static const struct q8b_partition q8b_full[Q8B_PARTITIONS] = {
     [Q8B_EFI] = {
         "efi", 256, 131072,
         {0xc12a7328, 0xf81f, 0x11d2, {0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b}},
@@ -28,7 +28,7 @@ static const struct q8b_partition q8b_v2[Q8B_PARTITIONS] = {
     },
     [Q8B_DATA] = {
         "macos-data", 4430080, 26807808,
-        {0xe4499e69, 0xc08a, 0x5323, {0x8a, 0xf9, 0x97, 0x13, 0xdc, 0x7f, 0xcc, 0x57}},
+        {0x7c3457ef, 0x0000, 0x11aa, {0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac}},
         {0x5f5ca125, 0xa768, 0x5251, {0x8f, 0x14, 0x8f, 0x43, 0x1f, 0x07, 0xcd, 0x73}}
     },
     [Q8B_LOG] = {
@@ -133,7 +133,7 @@ static EFI_STATUS boot_log_find_userdata(EFI_BOOT_SERVICES *bs, const struct boo
     const HARDDRIVE_DEVICE_PATH *seen[BOOT_LOG_GPT_ENTRIES];
     const UINT64 scale = 4096 / block_size;
     UINTN used = 0;
-    int v2 = 0;
+    int full = 0;
     seen[used++] = esp->hd;
     for (UINTN i = 0; i < count; i++) {
         struct boot_log_partition part;
@@ -154,7 +154,7 @@ static EFI_STATUS boot_log_find_userdata(EFI_BOOT_SERVICES *bs, const struct boo
         }
         seen[used++] = hd;
         for (UINTN slot = Q8B_SYSTEM; slot < Q8B_PARTITIONS; slot++) {
-            if (boot_log_equal(hd->Signature, &q8b_v2[slot].unique, sizeof(EFI_GUID))) v2 = 1;
+            if (boot_log_equal(hd->Signature, &q8b_full[slot].unique, sizeof(EFI_GUID))) full = 1;
         }
         int dual = boot_log_equal(hd->Signature, &q8b_dual_userdata_guid, sizeof(EFI_GUID));
         if (dual && (hd->PartitionNumber != 3 || hd->PartitionStart != 23658752 * scale ||
@@ -162,18 +162,18 @@ static EFI_STATUS boot_log_find_userdata(EFI_BOOT_SERVICES *bs, const struct boo
                      esp->hd->PartitionStart != 256 * scale || esp->hd->PartitionSize != 65536 * scale))
             return EFI_UNSUPPORTED;
         if (dual || boot_log_equal(hd->Signature, &q8b_userdata_guid, sizeof(EFI_GUID)) ||
-            boot_log_equal(hd->Signature, &q8b_v2[Q8B_LOG].unique, sizeof(EFI_GUID))) {
+            boot_log_equal(hd->Signature, &q8b_full[Q8B_LOG].unique, sizeof(EFI_GUID))) {
             if (userdata->handle) return EFI_UNSUPPORTED;
             *userdata = part;
         }
     }
-    /* A partially enumerated v2 disk must never fall back to a legacy
-     * userdata handle. Every visible HD() must agree with its v2 slot. */
-    if (v2) {
+    /* A partially enumerated four-partition disk must never fall back to
+     * legacy userdata. Every visible HD() must agree with its slot. */
+    if (full) {
         for (UINTN i = 0; i < used; i++) {
             const HARDDRIVE_DEVICE_PATH *hd = seen[i];
             if (hd->PartitionNumber > Q8B_PARTITIONS) return EFI_UNSUPPORTED;
-            const struct q8b_partition *expected = &q8b_v2[hd->PartitionNumber - 1];
+            const struct q8b_partition *expected = &q8b_full[hd->PartitionNumber - 1];
             if (!boot_log_equal(hd->Signature, &expected->unique, sizeof(EFI_GUID)) ||
                 hd->PartitionStart != expected->first_4k * scale ||
                 hd->PartitionSize != expected->blocks_4k * scale) return EFI_UNSUPPORTED;
@@ -191,7 +191,7 @@ static inline EFI_STATUS read_boot_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, vo
 
     struct boot_log_partition source, userdata = {0};
     if (!boot_log_path(bs, esp, &source) ||
-        !boot_log_equal(source.hd->Signature, &q8b_v2[Q8B_EFI].unique, sizeof(EFI_GUID))) return EFI_UNSUPPORTED;
+        !boot_log_equal(source.hd->Signature, &q8b_full[Q8B_EFI].unique, sizeof(EFI_GUID))) return EFI_UNSUPPORTED;
     EFI_BLOCK_IO_PROTOCOL *esp_io = boot_log_io(bs, &source);
     if (!esp_io) return EFI_UNSUPPORTED;
     UINT32 block_size = esp_io->Media->BlockSize;
@@ -211,7 +211,7 @@ static inline EFI_STATUS read_boot_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, vo
     EFI_BLOCK_IO_PROTOCOL *io = boot_log_io(bs, &userdata);
     if (!io || !io->ReadBlocks || io->Media->BlockSize != block_size) return EFI_UNSUPPORTED;
     const UINT64 sectors_per_4k = log_block_bytes / block_size;
-    const UINT64 window = q8b_v2[Q8B_LOG].blocks_4k * sectors_per_4k;
+    const UINT64 window = q8b_full[Q8B_LOG].blocks_4k * sectors_per_4k;
     if (userdata.hd->PartitionSize < window) return EFI_UNSUPPORTED;
     UINT64 relative = userdata.hd->PartitionSize - window;
     UINT64 absolute = userdata.hd->PartitionStart + relative;

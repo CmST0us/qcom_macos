@@ -483,14 +483,15 @@ extern "C" void q8b_usb_shutdown() {
 }
 
 extern "C" void q8b_usb_init() {
-    unsigned enabled = 0, ram = 0, persistent = 0, initialize = 0;
+    unsigned enabled = 0, ram = 0, persistent = 0, native = 0, initialize = 0;
     if (!PE_parse_boot_argn("q8b-usb", &enabled, sizeof enabled) || enabled != 1 ||
         !PE_parse_boot_argn("data-persist", &persistent, sizeof persistent)) return;
     bool trial = PE_parse_boot_argn("q8b-ram", &ram, sizeof ram);
     if (trial) {
         if (ram != 1 || persistent) return;
     } else if (persistent != 2 ||
-               !PE_parse_boot_argn("data-init-empty", &initialize, sizeof initialize) || initialize != 1) {
+               !((PE_parse_boot_argn("q8b-apfs", &native, sizeof native) && native == 1) ||
+                 (PE_parse_boot_argn("data-init-empty", &initialize, sizeof initialize) && initialize == 1))) {
         return;
     }
     if (__atomic_exchange_n(&requested, 1u, __ATOMIC_ACQ_REL)) return;

@@ -11,10 +11,10 @@ from pathlib import Path
 
 import resident_package_policy
 from artifact_publish import media_writer, publication, write_receipt
-from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL
+from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, EARLY_LOG, FULL, LAYOUT_VERSION, OVERLAY_FIELDS
 
-ADRENO_PAYLOAD = ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot",
-              "kernel.macho.gpuaddon", "scratch-data.img", "BOOT_ARGS.TXT", "AUTO_BOOT.FLAG")
+KERNEL_FILES = ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot")
+ADRENO_PAYLOAD = (*KERNEL_FILES, "kernel.macho.gpuaddon", "BOOT_ARGS.TXT", "AUTO_BOOT.FLAG")
 
 
 def parse_kv_config(path: Path) -> dict[str, str]:
@@ -34,7 +34,7 @@ def sha256_file(path: Path) -> str:
 def validate_adreno_layout(cfg):
     expected = dict(Q8B_BOOT_PROFILE="adreno-metal", Q8B_TARGET_NAME="q8b-macos27-edl-adreno",
                     Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto", Q8B_FLASH_METHOD="edl",
-                    Q8B_UFS_LAYOUT="2", Q8B_WANT_DATA_RAMDISK="1", Q8B_SECTOR_SIZE=str(BLOCK),
+                    Q8B_UFS_LAYOUT=str(LAYOUT_VERSION), Q8B_WANT_DATA_RAMDISK="0", Q8B_SECTOR_SIZE=str(BLOCK),
                     Q8B_LUN0_TOTAL_SECTORS=str(FULL.total), Q8B_BOOTLOG_BLOCKS=str(FULL.log_blocks),
                     Q8B_EARLYLOG_START_LBA=str(EARLY_LOG), Q8B_EARLYLOG_COUNT=str(ALIGN - EARLY_LOG),
                     Q8B_EFI_FIRST_LBA=str(ALIGN), Q8B_EFI_LAST_LBA=str(FULL.system_first - 1),
@@ -42,7 +42,7 @@ def validate_adreno_layout(cfg):
                     Q8B_USERDATA_FIRST_LBA=str(FULL.system_first), Q8B_USERDATA_LAST_LBA=str(FULL.total - ALIGN - 1),
                     Q8B_USERDATA_BLOCKS=str(FULL.total - ALIGN - FULL.system_first))
     if any(cfg.get(key) != value for key, value in expected.items()):
-        raise SystemExit("M5 requires the standalone Q8B LUN 0 layout and auto boot")
+        raise SystemExit("adreno-metal requires the standalone Q8B LUN 0 APFS layout and auto boot")
 
 
 def image_config(path, dpu_mode):
@@ -58,23 +58,32 @@ def image_config(path, dpu_mode):
 
 def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0, video=False, legacy=False):
     """Validate the actual stage or FAT bytes before publishing their digests."""
-    from stage_payload import memory_map_keys, seed_volume_uuid, validate_install_seed
+    from stage_payload import memory_map_keys
 
     args = payload["BOOT_ARGS.TXT"].decode("ascii").removesuffix("\n")
     kernel = payload["kernel.macho"]
-    seed = payload["scratch-data.img"]
     trust = payload["kernel.macho.trustcache"]
     addon = payload["kernel.macho.gpuaddon"]
     adt = payload["kernel.macho.adt"]
     vroot = payload["kernel.macho.vroot"]
     if payload["AUTO_BOOT.FLAG"] != b"1" or not vroot:
-        raise SystemExit("Invalid M5 auto boot flag or root policies")
+        raise SystemExit("Invalid Adreno auto boot flag or root policies")
     resident_package_policy.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video, legacy=legacy)
     resident_package_policy.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video, legacy=legacy)
-    validate_install_seed(seed)
-    if seed_volume_uuid(seed, full=not legacy) != data_uuid or data_uuid.encode("ascii") not in kernel:
-        raise SystemExit("M5 Data volume UUID differs from the kernel or manifest")
-    memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True)
+    if legacy:
+        from stage_payload import seed_volume_uuid, validate_install_seed
+
+        seed = payload.get("scratch-data.img")
+        if not seed or not data_uuid:
+            raise SystemExit("Legacy ESP requires a packed Data seed and its volume UUID")
+        validate_install_seed(seed)
+        if seed_volume_uuid(seed) != data_uuid or data_uuid.encode("ascii") not in kernel:
+            raise SystemExit("Legacy Data volume UUID differs from the kernel or manifest")
+        memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True, legacy=True)
+    else:
+        if data_uuid is not None or "scratch-data.img" in payload:
+            raise SystemExit("Native APFS Data rejects a volume UUID or ramdisk")
+        memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True)
     count = resident_package_policy.validate_renderer(addon, trust, resident=True, gpu_mode=4, dpu_mode=dpu_mode)
     resident_package_policy.validate_original_trust(trust, original_trust)
     graphics = {
@@ -95,17 +104,19 @@ def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0,
 
 def adreno_stage_metadata(staged, manifest, *, usb_host, dpu_mode, video=False):
     if manifest.get("video", False) is not video:
-        raise SystemExit("Inconsistent M5 stage video configuration")
-    graphics = adreno_metadata(staged, manifest["original_trustcache"], manifest["data_volume_uuid"],
-                           usb_host=usb_host, dpu_mode=dpu_mode, video=video)
+        raise SystemExit("Inconsistent Adreno stage video configuration")
+    if OVERLAY_FIELDS.intersection(manifest):
+        raise SystemExit("Native APFS stage contains legacy Data metadata")
+    graphics = adreno_metadata(staged, manifest["original_trustcache"], data_uuid=None,
+                               usb_host=usb_host, dpu_mode=dpu_mode, video=video)
     if (manifest["profile"] != "adreno-metal" or manifest["boot_mode"] != "auto"
             or manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != graphics["boot_args"]
             or sorted(manifest["adt_memory_map"]) != sorted(resident_package_policy.GRAPHICS_MEMORY_MAP)):
-        raise SystemExit("Inconsistent standalone M5 manifest")
+        raise SystemExit("Inconsistent standalone Adreno manifest")
     for key in ("gpu_mode", "memory_mib", "addon_files", "dpu_mode"):
         if key in graphics or key in manifest:
             if type(manifest.get(key)) is not int or manifest[key] != graphics.get(key):
-                raise SystemExit(f"Inconsistent M5 stage {key}")
+                raise SystemExit(f"Inconsistent Adreno stage {key}")
     return graphics
 
 
@@ -119,21 +130,38 @@ def run_mtools(cmd: list[str], contents=None, *, binary=False):
 
 
 def read_adreno_esp(image, *, usb_fastboot=False):
-    listing = run_mtools(["mdir", "-b", "-i", str(image), "::/EFI/Q8B/"])
+    """Read native APFS and historical RAM payloads using the ESP's own Data selector."""
+    listing = run_mtools(["mdir", "-a", "-b", "-i", str(image), "::/EFI/Q8B/"])
     names = {line.rsplit("/", 1)[-1].upper() for line in listing.splitlines()}
     flags = {name for name in names if name.endswith(".FLAG")}
     if flags != {"AUTO_BOOT.FLAG"} or "FBBOOT.LZ4" in names:
-        raise SystemExit("M5 ESP requires the exclusive resident auto boot flag")
+        raise SystemExit("Adreno ESP requires the exclusive resident auto boot flag")
     usb = {"USB.EFI", "USB.DTB", "USB.CPIO.GZ"}
     if names & usb != (usb if usb_fastboot else set()):
-        raise SystemExit("M5 ESP and USB Fastboot selection differ")
-    return {name: run_mtools(["mcopy", "-i", str(image), f"::/EFI/Q8B/{name}", "-"], binary=True)
-            for name in ADRENO_PAYLOAD}
+        raise SystemExit("Adreno ESP and USB Fastboot selection differ")
+    if DATA_IMAGE.upper() in names:
+        raise SystemExit(f"{DATA_IMAGE} belongs only in the first-install package")
+
+    def read(name):
+        return run_mtools(["mcopy", "-i", str(image), f"::/EFI/Q8B/{name}", "-"], binary=True)
+
+    payload = {name: read(name) for name in ADRENO_PAYLOAD}
+    selectors = [word for word in payload["BOOT_ARGS.TXT"].split()
+                 if word.partition(b"=")[0] in (b"q8b-apfs", b"data-init-empty")]
+    has_ramdisk = "SCRATCH-DATA.IMG" in names
+    if selectors == [b"q8b-apfs=1"] and not has_ramdisk:
+        return payload
+    if selectors == [b"data-init-empty=1"] and has_ramdisk:
+        payload["scratch-data.img"] = read("scratch-data.img")
+        return payload
+    raise SystemExit("ESP Data selector and scratch-data.img disagree")
 
 
 def validate_staged_files(staged, files, *, native=False):
     if not isinstance(files, dict) or (native and files.keys() != staged.keys()):
         raise SystemExit("Unexpected stage manifest entries")
+    if native and staged.keys() != set(ADRENO_PAYLOAD):
+        raise SystemExit("Unexpected native APFS stage files")
     for name, contents in staged.items():
         entry = files.get(name)
         if (not isinstance(entry, dict) or hashlib.sha256(contents).hexdigest() != entry.get("sha256")
@@ -146,17 +174,21 @@ def read_stage(directory, profile, boot_mode, *, persistent, native):
     flag_name = "AUTO_BOOT.FLAG" if boot_mode == "auto" else "BOOT_XNU.FLAG"
     other_flag = "BOOT_XNU.FLAG" if boot_mode == "auto" else "AUTO_BOOT.FLAG"
     receipt = directory / "manifest.json"
-    required = ["kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT"]
-    for name in ("kernel.macho.gpuaddon", "scratch-data.img"):
-        if persistent or os.path.lexists(directory / name):
-            required.append(name)
+    required = [*KERNEL_FILES, "BOOT_ARGS.TXT"]
+    if native or persistent or os.path.lexists(directory / "kernel.macho.gpuaddon"):
+        required.append("kernel.macho.gpuaddon")
+    has_ramdisk = os.path.lexists(directory / "scratch-data.img")
+    if native and has_ramdisk:
+        raise SystemExit("Unexpected scratch-data.img in native APFS stage")
+    if has_ramdisk or (persistent and not native):
+        required.append("scratch-data.img")
 
     # A legacy loose payload has neither a receipt nor a managed stage flag.
     # A missing receipt during a multi-file replacement must fail closed.
     manifest = None
     if os.path.lexists(directory / other_flag):
         raise SystemExit(f"Unexpected staged boot flag: {other_flag}")
-    if persistent or os.path.lexists(receipt) or os.path.lexists(directory / flag_name):
+    if native or persistent or os.path.lexists(receipt) or os.path.lexists(directory / flag_name):
         if receipt.is_symlink() or not receipt.is_file():
             raise SystemExit("Expected a regular stage manifest")
         try:
@@ -240,11 +272,11 @@ def assemble_esp(args, work):
         raise SystemExit(f"missing {q8b_start}")
     if not darwin_boot.is_file():
         raise SystemExit(f"missing {darwin_boot}")
-    persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    persistent = native or cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
     staged, manifest, flag_name = read_stage(args.stage_dir, profile, boot_mode, persistent=persistent, native=native)
-    if not native and any(word.partition(b"=")[0] in (b"q8b-dpu", b"vmm-hide")
+    if not native and any(word.partition(b"=")[0] in (b"q8b-dpu", b"vmm-hide", b"q8b-apfs")
                           for word in staged["BOOT_ARGS.TXT"].split()):
-        raise SystemExit("DPU boot arguments require the adreno-metal standalone profile")
+        raise SystemExit("DPU and native APFS boot arguments require the adreno-metal standalone profile")
     if not native and b"[q8b-gpu]" in staged["kernel.macho"]:
         raise SystemExit("The Adreno kernel requires the adreno-metal standalone profile")
     if not native and "kernel.macho.gpuaddon" in staged:
@@ -253,19 +285,19 @@ def assemble_esp(args, work):
         raise SystemExit("USB host requires a standalone graphics image")
     if resident and (not persistent or boot_mode != "auto" or cfg["Q8B_FLASH_LAYOUT"] != "standalone"):
         raise SystemExit("Resident graphics require standalone auto boot with persistent Data")
-    if persistent:
+    if native:
+        graphics = adreno_stage_metadata(staged, manifest, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
+    elif persistent:
         files = manifest["files"]
         boot_args = staged["BOOT_ARGS.TXT"].decode().removesuffix("\n")
         params = boot_args.split()
-        reserve = FULL.log_reserve_mib if native else 1024
+        reserve = 1024
         if ("data-init-empty=1" not in params or f"log-reserve={reserve}" not in params
                 or any(s.startswith("data-reset=") for s in params)):
             raise SystemExit("Restage with blank-only Data initialization")
-        if native:
-            graphics = adreno_stage_metadata(staged, manifest, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
-        elif resident:
+        if resident:
             if (manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != boot_args
-                    or sorted(manifest["adt_memory_map"]) != sorted(resident_package_policy.GRAPHICS_MEMORY_MAP)):
+                    or sorted(manifest["adt_memory_map"]) != sorted(resident_package_policy.RAM_GRAPHICS_MEMORY_MAP)):
                 raise SystemExit("Inconsistent standalone graphics manifest")
             resident_package_policy.validate_boot_args(boot_args, usb_host=args.usb_host)
             if args.usb_host:
@@ -313,7 +345,7 @@ def assemble_esp(args, work):
     if flag_name not in listing or "kernel.macho" not in listing:
         raise SystemExit("ESP verification failed: missing expected files in mdir")
     if native and read_adreno_esp(tmp_img, usb_fastboot=args.usb_dir is not None) != staged:
-        raise SystemExit("M5 FAT payload differs from the verified stage")
+        raise SystemExit("Adreno FAT payload differs from the verified stage")
 
     meta = {
         "image": str(args.out.name),
@@ -327,7 +359,11 @@ def assemble_esp(args, work):
         "usb_fastboot": args.usb_dir is not None,
         "sha256": sha256_file(tmp_img),
     }
-    if persistent:
+    if native:
+        meta["layout_version"] = LAYOUT_VERSION
+        meta["storage"] = {**FULL.store(), "kernel_sha256": manifest["files"]["kernel.macho"]["sha256"]}
+        meta["native_graphics"] = graphics
+    elif persistent:
         meta["storage"] = {
             "data_volume_uuid": manifest["data_volume_uuid"],
             "data_sha256": files["scratch-data.img"]["sha256"],
@@ -335,11 +371,7 @@ def assemble_esp(args, work):
             "data_pages": struct.unpack_from("<Q", staged["scratch-data.img"], 16)[0] // BLOCK,
             "log_reserve_mib": reserve,
         }
-    if native:
-        from apfs_seed_layout import packed_ramdisk
-        meta["storage"]["seed_identity"] = packed_ramdisk.seed_identity(*packed_ramdisk.regions(staged["scratch-data.img"]))
-        meta["native_graphics"] = graphics
-    elif resident:
+    if profile == "cpu-metal":
         meta["cpu_graphics"] = {
             "boot_args": boot_args,
             "addon_sha256": files["kernel.macho.gpuaddon"]["sha256"],

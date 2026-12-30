@@ -20,7 +20,7 @@ RECORD = b"Q8B1 q8b-1a2b3c4d\n"
 SCANOUT = "q8b-dpu=2 q8b-gpu=4 q8b-metal=2 vmm-hide=WindowServer"
 VBLANK = "q8b-dpu=3 q8b-gpu=4 q8b-metal=2 vmm-hide=WindowServer vsync=60 dpu-scanout=0 gop-hw-vblank=1"
 RAM = "q8b-ram=1 data-persist=0 q8b-login-trace=1 autoreset=100"
-RESIDENT = "data-persist=2 data-init-empty=1"
+RESIDENT = "data-persist=2 q8b-apfs=1"
 COMPRESSION = "CAEnableIOSurfaceCompression"
 
 # Run the actual guest entry point. Map only its known directories, model

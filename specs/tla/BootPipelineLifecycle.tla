@@ -14,8 +14,17 @@ IpiModes == {"SingleCore", "NativeSGI"}
 \* profiles, including one-shot trials, keep their own packing rules.
 FixedWindowArgs == {"vm_compressor=2", "vm_compression_limit=294912",
                     "vm_max_num_swap_files=1", "kern.compressor_pool_multiplier=3"}
-OtherWindow == [profile |-> "Other", matched |-> {}]
-LargeWindows == [profile : {"Adreno-12256"}, matched : SUBSET FixedWindowArgs]
+NativeArgs == {"q8b-apfs=1", "data-persist=2", "log-reserve=32", "data-fua=1"}
+UnsafeInputs == {"scratch-data.img", "RAMDisk", "PackedRAMDisk", "SeedAndMap",
+                 "seed_identity", "data_uuid", "data_volume_uuid", "data_sha256",
+                 "data-init-empty", "data-reset", "q8b-ram", "q8s", "Duplicate"}
+OtherWindow == [profile |-> "Other", matched |-> {}, storage |-> {}, extra |-> "None"]
+\* Vary the fixed memory budget, storage selectors and forbidden inputs
+\* independently. SeedAndMap has correct ADT/sidecar parity but is unsafe.
+LargeWindows ==
+  [profile : {"Adreno-12256"}, matched : SUBSET FixedWindowArgs, storage : {NativeArgs}, extra : {"None"}]
+  \cup [profile : {"Adreno-12256"}, matched : {FixedWindowArgs}, storage : SUBSET NativeArgs, extra : {"None"}]
+  \cup [profile : {"Adreno-12256"}, matched : {FixedWindowArgs}, storage : {NativeArgs}, extra : UnsafeInputs]
 
 \* Three names suffice to distinguish a fresh attempt from both BOOT_FAIL.CNT
 \* and the retained SHLOG001. Zero denotes an absent counter or a manual boot.
@@ -120,16 +129,17 @@ Init ==
 StagePayload ==
   /\ osState \in {"EDL9008", "Ubuntu"}
   /\ \E wantData \in BOOLEAN, mode \in IpiModes :
-       /\ window' \in IF layout = "StandaloneEDL" /\ wantData /\ mode = "NativeSGI"
+       /\ window' \in IF layout = "StandaloneEDL" /\ ~wantData /\ mode = "NativeSGI"
                       THEN {OtherWindow} \cup LargeWindows ELSE {OtherWindow}
-       /\ staged' = (window' = OtherWindow \/ window'.matched = FixedWindowArgs)
+       /\ staged' = (window' = OtherWindow \/ (window'.matched = FixedWindowArgs /\
+                      window'.storage = NativeArgs /\ window'.extra = "None"))
        /\ edlBundleReady' = (layout = "StandaloneEDL" /\ staged')
        /\ adtTrust' = TRUE
        /\ hasTrust' = TRUE
        /\ adtVroot' = TRUE
        /\ hasVroot' = TRUE
-       /\ adtData' = wantData
-       /\ hasData' = wantData
+       /\ adtData' = (wantData \/ window'.extra \in {"RAMDisk", "PackedRAMDisk", "SeedAndMap"})
+       /\ hasData' = (wantData \/ window'.extra \in {"scratch-data.img", "SeedAndMap"})
        /\ adtAddon' = (window' # OtherWindow)
        /\ hasAddon' = adtAddon'
        /\ ipiMode' = mode
@@ -366,9 +376,16 @@ DualBootOrderPreserved == layout = "DualBootDev" => bootOrder = "UbuntuDefault"
 \* Reject the candidate before flash, including a failed restage over a good build.
 FixedWindowBudget ==
   /\ (window # OtherWindow =>
-        IF window.matched = FixedWindowArgs THEN staged /\ edlBundleReady
+        IF window.matched = FixedWindowArgs /\ window.storage = NativeArgs /\ window.extra = "None"
+        THEN staged /\ edlBundleReady
         ELSE osState = "EDL9008" /\ ~staged /\ ~edlBundleReady)
   /\ (osState = "AutoRecorded" \/ runningAttempt # 0 => staged /\ edlBundleReady)
+
+NativeBootPolicy ==
+  window # OtherWindow /\ (staged \/ edlBundleReady \/ osState # "EDL9008") =>
+    /\ ~adtData /\ ~hasData /\ adtAddon /\ hasAddon
+    /\ window.storage = {"q8b-apfs=1", "data-persist=2", "log-reserve=32", "data-fua=1"}
+    /\ window.extra \notin UnsafeInputs
 
 AdtSidecarConsistency ==
   staged => (

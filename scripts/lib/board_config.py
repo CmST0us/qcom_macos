@@ -5,7 +5,7 @@ import stat
 import sys
 from pathlib import Path
 
-from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL
+from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL, LAYOUT_VERSION
 
 
 DEFAULT = "q8b_macos27_edl_standalone_defconfig"
@@ -43,7 +43,7 @@ def _board_fields(layout: str, profile: str) -> dict[str, str]:
     fields = {
         "Q8B_BOOT_MODE": "oneshot" if dual else "auto",
         "Q8B_FLASH_METHOD": "adb-dev" if dual else "edl",
-        "Q8B_WANT_DATA_RAMDISK": "0" if profile in ("single", "smp") else "1",
+        "Q8B_WANT_DATA_RAMDISK": "1" if profile in ("data-init", "cpu-metal") else "0",
         "Q8B_LUN0_TOTAL_SECTORS": str(FULL.total),
         "Q8B_SECTOR_SIZE": str(BLOCK),
         "Q8B_EFI_FIRST_LBA": str(ALIGN),
@@ -57,7 +57,7 @@ def _board_fields(layout: str, profile: str) -> dict[str, str]:
         "Q8B_EARLYLOG_COUNT": str(ALIGN - EARLY_LOG),
     }
     if profile == "adreno-metal":
-        fields["Q8B_UFS_LAYOUT"] = "2"
+        fields["Q8B_UFS_LAYOUT"] = str(LAYOUT_VERSION)
     return fields
 
 

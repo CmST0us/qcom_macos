@@ -1,6 +1,7 @@
 #include "../fastboot/fb_uefi_ext.h"
 #include "../fastboot/boot_image.h"
 #include "../fastboot/boot_payload.h"
+#include "boot_args.h"
 #include "kernel_volume.h"
 #include "lz4.h"
 
@@ -385,8 +386,6 @@ struct trial_inputs {
     UINTN args_size;
 };
 
-enum { STATIC_ARGS_LIMIT = 990, BOOT_ARGS_CAP = 1024 };
-
 static EFI_STATUS copy_trial_file(EFI_BOOT_SERVICES *bs, struct kernel_file *file,
                                   const UINT8 *source, UINTN length) {
     void *buffer = NULL;
@@ -692,15 +691,6 @@ static struct physical_counter read_physical_counter(void) {
     return counter;
 }
 
-/* The QFB2 argument bytes have no terminator. Match whole fields in the copy. */
-static int arg_equals(const CHAR16 *start, const CHAR16 *end, const char *value) {
-    while (start < end && *value && *start == (UINT8)*value) {
-        start++;
-        value++;
-    }
-    return start == end && !*value;
-}
-
 /* The 990-byte cap keeps a scan of earlier keys bounded without extra storage. */
 static int earlier_key(const CHAR16 *args, const CHAR16 *key, UINTN size) {
     for (const CHAR16 *prior = args; prior < key; prior++) {
@@ -778,21 +768,7 @@ static UINTN load_boot_args(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
     UINTN length = trial->args_size;
     if (!buffer && EFI_ERROR(read_file_all(bs, root, u"\\EFI\\Q8B\\BOOT_ARGS.TXT", &buffer, &length)))
         length = 0;
-    if (length > STATIC_ARGS_LIMIT) length = STATIC_ARGS_LIMIT;
-    const char *src = buffer;
-    while (length && (src[length - 1] == '\r' || src[length - 1] == '\n' ||
-                      src[length - 1] == ' ' || src[length - 1] == '\t' || !src[length - 1])) {
-        length--;
-    }
-    if (length) {
-        for (UINTN i = 0; i < length; i++) {
-            UINT8 c = (UINT8)src[i];
-            args[i] = (c >= 0x20 && c <= 0x7e) ? c : ' ';
-        }
-        args[length] = 0;
-    } else {
-        memcpy(args, default_args, sizeof(default_args));
-    }
+    length = copy_boot_args(args, buffer, length, default_args);
     if (buffer && !trial->args) bs->FreePool(buffer);
     return length;
 }
@@ -853,6 +829,7 @@ static int store_attempt(EFI_FILE_PROTOCOL *root, struct boot_attempt *attempt) 
 
 static UINT8 required_health(const CHAR16 *args) {
     UINT8 mask = Q8BHealthInit;
+    if (native_apfs(args)) mask |= Q8BHealthData;
     while (*args) {
         while (*args == ' ') ++args;
         const CHAR16 *key = args;
@@ -885,8 +862,14 @@ static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FI
         if (st == EFI_SUCCESS) {
             const struct q8b_health_block *record = block;
             if (q8b_health_matches(record, first, previous.id, previous.required)) {
-                count = 0;
-                lb_str(lb, "BootHealth: accepted\r\n");
+                /* State 3 acknowledges initialization of the legacy store.
+                 * Native Data must already be mounted and ready (state 2). */
+                const int apfs_ready = (previous.required & Q8BHealthData) &&
+                                       first == q8b_full[Q8B_LOG].first_4k && record->data_state == 2;
+                if (apfs_ready || !native_apfs(args)) {
+                    count = 0;
+                    lb_str(lb, "BootHealth: accepted\r\n");
+                }
             }
             if (record->attempt == id) id = id == UINT64_MAX ? 1 : id + 1;
         } else {
@@ -1067,12 +1050,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         const CHAR16 *kpath = Q8B_KERNEL_PATH;
         void *rd_buf = trial.seed;
         UINTN rd_sz = trial.seed_size;
-        EFI_STATUS rd_st = rd_buf ? EFI_SUCCESS :
-            read_file_all(BS, root, u"\\EFI\\Q8B\\scratch-data.img", &rd_buf, &rd_sz);
-        if (EFI_ERROR(rd_st) || !rd_buf || rd_sz == 0) {
-            rd_buf = NULL;
-            rd_sz = 0;
-        }
+        if (!rd_buf && !native_apfs(boot_args))
+            (void)read_file_all(BS, root, u"\\EFI\\Q8B\\scratch-data.img", &rd_buf, &rd_sz);
         lb_str(&lb, "Volume: "); lb_hex(&lb, (UINT64)volume, 16); lb_str(&lb, "\r\n");
         lb_str(&lb, "KernelPath: "); lb_wstr(&lb, kpath); lb_str(&lb, "\r\n");
         lb_str(&lb, "Ramdisk: ");

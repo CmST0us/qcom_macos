@@ -937,7 +937,7 @@ QEMU 验证常驻引导、临时内核、坏 CRC 回退及 TCP Fastboot。16 次
 
 ### GPT v2 全容量个人首装与稀疏介质（2026-12-29，上海时间）
 
-本板 LUN 0 共 127,984,992,256 字节。为 EFI、固定系统镜像、4 MiB 隔离区、32 MiB 启动日志以及 GPT 索引分配空间后，其余连续空间全部交给 Data。提交头位于 LBA 4,430,080，其后为 819 块位图，可写页从 4,430,900 连续排到 31,237,887。最后一页紧邻日志区。[布局算法与主备 GPT](../scripts/lib/ufs_layout.py)和[分区表](../README.md#独占-ufs-的-gpt-v2)以 4096 字节为一个块。
+本板 LUN 0 共 127,984,992,256 字节。为 EFI、固定系统镜像、4 MiB 隔离区、32 MiB 启动日志以及 GPT 索引分配空间后，其余连续空间全部交给 Data。提交头位于 LBA 4,430,080，其后为 819 块位图，可写页从 4,430,900 连续排到 31,237,887。最后一页紧邻日志区。GPT v2 与[现行分区表](../README.md#独占-ufs-的-gpt-v3)均以 4096 字节为一个块。
 
 | 物料 | 字节 | 用途 |
 | --- | ---: | --- |
@@ -1035,6 +1035,32 @@ Q8B QBH1 attempt=0x000000000f9503dd ready=16 rounds=17 observed=15 data=2 hdr=0 
 | 装机诊断内核 | `ef107ac2a49563ce7a09eb310581ddbc86f0f5b34e175bb676e197739f54ffbd` |
 | 三轮后保留的 Data 表头和位图（`store.bin`） | `95e1d36d3fb53c79ad97b94847db8dc3cc2e1f2fba45d8b2ec61d441a38fee5d` |
 
+### GPT v3 原生 APFS Data（2026-12-30，上海时间）
+
+Q8B SC8280XP，macOS 27.3（26C5035r），XNU 12377.121.6，UniXNU `ccd2dc1`。本轮验证范围为原生内核编译、主机真实 APFS、文件模拟 LUN 0 和 QEMU 交权。上一节的真机首次建账与改密记录对应 GPT v2。新版仍需在 Q8B 验证挂载、首次建账、关机和冷启动登录。
+
+- [分区布局](../scripts/lib/ufs_layout.py)保留各分区边界，`macos-data` 改为 Apple APFS 类型。LBA 4430080 至 31237887 的 26,807,808 个块全部归 APFS，共 109,804,781,568 字节。移除旧提交头和位图后增加 3,358,720 字节。
+- [首装介质](../scripts/30-storage/build-apfs-data.py)用 `mkbom` 和 `ditto` 从只读 OS 盘直接填充最终 APFS 卷。隔离构建只提供项目脚本、板级配置与系统原盘及配置文件。两次独立制卷都通过同一文件树摘要、`fsck_apfs -n` 和只读挂载，容器和卷 UUID 各自不同。核对两组 UUID 的文本与二进制值，内核、设备树、根卷策略均无匹配。
+- 最终首装文件 21,307,564 字节。6 个 RAW 区间共 5,202 块。第一个区间覆盖相对块 0 至 310，包含完整的 280 块检查点描述区。曾将空槽编码成稀疏空洞，重装可能保留旧事务。新校验器会拒绝该介质，重装回归覆盖残留的高事务号检查点。
+- [驱动](../board/drivers/ShengUfs/NativeUfsData.h)以分区首块为设备相对块 0。原生内核和装机内核均通过预链接，EFI 都没有 Data 镜像，ADT 仅有 `GpuAddon`、`RootPolicies` 和 `TrustCache`。正式构建图 14 个组件全部命中第二轮缓存。
+- 将交付 ZIP 的安装器接至等容量文件后端，使用实际 XZ 解码全部 17 段。首装执行 34 次写入，写入并回读 4,434,016 块，共 18,161,729,536 字节。完整系统摘要与下表一致。Data 首块最后提交，旧描述槽清零。Mac 上 `fsck_apfs -n` 检查容器和卷通过。
+- 在该卷上创建模式为 `0640` 的稀疏文件，写入首部和 100 GiB 偏移处，调用 `fsync` 后卸载。更新时复核系统 17 段，仅写 EFI 的 131,072 块。前后全 Data SHA-256 均为 `793a9610d606a02ced4a2f74fcbf0eb1195f4c04ee04acddee27e74bf2bf5778`。再次执行 `fsck_apfs -n` 并只读挂载，文件长度、权限和两处内容一致。
+- 把文件后端的 Data 换成隔离构建的另一份卷，写入并同步测试文件，使用同一个安装 ZIP 更新。第二次更新仍只写一次 EFI。对比更新前后所有已分配区间的起止位置和字节内容，摘要一致。`fsck_apfs -n` 通过，只读重挂后文件内容正确。
+- `./unixnu build rehearse-install --backend host` 另用单个 127,984,992,256 字节稀疏文件验证主备 GPT、日志头、APFS、EFI、根镜像和引导器单比特损坏恢复。旧 GPT、错误容量、损坏 NXSB 的更新拒写及中断重试由 [安装器测试](../scripts/50-verify/test_ufs_sparse_installer.py)复核。
+- `./unixnu build os-release qemu-smoke qemu-fastboot qemu-usb-boot qemu-boot-health --backend docker` 通过。正式版交权日志为 `Ramdisk: none`，16 次冷启动使用模拟健康回执，另验证 TCP4 下载、USB 临启、坏 CRC 回退及 Data 和日志分区写保护。
+- 宿主和 Docker 的 `verify-repo` 均通过，共 863 项 Python 用例，分别跳过 53 和 100 项。补入历史采集副本后，相关 164 项回放测试全部通过。另通过 17 项固件用例、57 组异常 GPT、14 组异常 NXSB、并发刷盘以及 19 个 TLA+ 模型与源码一致性核验。[原生 I/O 模型](../specs/tla/NativeApfsIO.tla)共生成 2,356 个状态，其中 2,097 个互异。
+
+| 物料 | SHA-256 |
+| --- | --- |
+| `Q8B-Install.zip`，106,537,369 B | `b2f245385fbced66305a0e2008c447486dca30a61abe19429b708561035582f3` |
+| 系统 XZ，12,418,360,244 B | `e82ffb8e0d2773fdf4548d59312d50cd28f7227db1c40a1a4fcac47b9f412fe8` |
+| SHNGROOT v2 | `35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199` |
+| `macos-data.simg` | `f081e09c550615cdb22d5fa00c5d16d453b4d714a4a78bc15d4694105f2972dd` |
+| 常驻 EFI | `98362622ac6f239e63dd63dfb0814c575157cedeff932b233474db796fa88ab6` |
+| 常驻内核 | `519dd437804881b438e32692f03980e3c5c057bd3ec3eb0cb7437a316ecdd44f` |
+| 装机诊断 EFI | `a9ab47e17d2c51c6379a54dc1221ed73365234c14d139057332efd48519383f5` |
+| 装机诊断内核 | `d47c9c2492da8c8fa25d904017dc4f991f806c745e4cea798def235e4e845eab` |
+
 ## 后续适配顺序
 
 第 208 轮之后的工作以 [Q8B 主力机路线图](./roadmap.html) 编排。表中保留早期阶段的实测边界，路线图将跨阶段工作按交付域归属，并给出同版常驻验收条件。
@@ -1042,7 +1068,7 @@ Q8B QBH1 attempt=0x000000000f9503dd ready=16 rounds=17 observed=15 data=2 hdr=0 
 | 阶段 | 工作内容 | 真机验收 |
 | --- | --- | --- |
 | 跨冷启动持久化桌面（已完成快照路线） | 独立 RAM Data 3-extent LZ4 快照保存/回读校验/恢复与预置管理员手动密码登录已闭环（第 75–76 轮）。 | 已达成：`make ram-snapshot-verify` `[RAM snapshot] PASS`，两轮手动密码登录、Finder Applications 窗口自动恢复与有序关机全绿。 |
-| 空白卷原生首次设密（平台安全兼容性） | 启用 `/defaults/no-effaceable-storage`，在 `AppleKeyStore` 实现 `AKSFileVaultServices` 13 槽位 PAC 表与 `sel=84` 密码绑定校验子，配合 `unixnu-absentd` 离线激活替身，并将构建与安装系统收敛为单一板端建账路径（`Q8B-Install.zip --install` 固定写入 `Q8BINIT2`）。 | 已达成：连续三轮冷启动（`0f81ac9f` → `0f81aca0` → `0f81aca1`）从空白 `Q8BINIT2` 经设置助理离线新建用户并设密进桌面、生成 APFS 解锁记录与 `;SecureToken;`、冷启动登录并在系统设置改密、再次冷启动拒绝旧密码并以新密码登录，`fsck_apfs -n` 全部为 0。 |
+| 空白卷原生首次设密（GPT v2） | [板端首次建账实测](#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间)使用 `Q8BINIT2` 初始化。GPT v3 首装直接写入原生 APFS，需要复验板端建账和冷启动登录。 | GPT v2 连续三轮冷启动（`0f81ac9f` → `0f81aca0` → `0f81aca1`）通过设置助理离线建账和设密，生成 APFS 解锁记录与 `;SecureToken;`，在系统设置中改密。再次冷启动拒绝旧密码并允许新密码登录，`fsck_apfs -n` 全部为 0。 |
 | 日常外设与整包 | 独占 EDL 安装和 USB Fastboot 救援均已实测。HDMI 已有板主观察，常驻回执确认显示和 USB 就绪。 | 复测实体键鼠热插拔、密码输入与无串口冷启。 |
 | Adreno 原生驱动 | [Adreno 690 原生 Metal 与 DPU 零拷贝直扫](./adreno-metal-display.md) 已在真机上运行。后续扩展显示模式、频率管理与睡眠恢复。 | 对照 GPU 着色结果和屏幕输出，分别实测显示模式切换、热插拔及睡眠后的再次提交。 |
 

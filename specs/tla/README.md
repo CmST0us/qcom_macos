@@ -1,16 +1,17 @@
 # TLA+ 完备性校验规约说明
 
-TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
+TLA+ 用于**设计期完备性校验**。TLC 穷举下列 19 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
-| [UfsPartitionSafety.tla](./UfsPartitionSafety.tla) · [TLC 配置](./UfsPartitionSafety.cfg) | `StandaloneV2` 独占 LUN 0、Data 最大容量、系统分段复用、空白 Data 首装标记、仅更新 ESP、旧版独立和双系统写保护 | `PartitionSafety`、`MaximalData`、`LegacySafety`、`SpiNorBootloaderImmutable`、`DualBootUbuntuImmutable`、`EarlyLoggerBounded`、`RootImageImmutableAtRuntime`、`EspMountSectorSize512`、`LoopDetachedOnPowerCycle`、`BackupBeforeMutate`、`LogIsolation`、`AccessCoverage`、`DeploymentSafety`、`DataInitSafety`、`PublicationOrder` 及下表两项活性 |
+| [UfsPartitionSafety.tla](./UfsPartitionSafety.tla) · [TLC 配置](./UfsPartitionSafety.cfg) | 独占 LUN 0、稀疏首装与重试、仅更新 ESP、旧版独立和双系统写保护 | `PartitionSafety`、`MaximalData`、`LegacySafety`、`SpiNorBootloaderImmutable`、`DualBootUbuntuImmutable`、`EarlyLoggerBounded`、`RootImageImmutableAtRuntime`、`EspMountSectorSize512`、`LoopDetachedOnPowerCycle`、`BackupBeforeMutate`、`LogIsolation`、`AccessCoverage`、`DeploymentSafety`、`SparseSafety`、`UpdateIdentity`、`PublicationOrder` 及下表两项活性 |
 | [UfsOwnershipHandoff.tla](./UfsOwnershipHandoff.tla) | UFSHC `0x01d84000` 权属交接、`apps_smmu` 1 MiB `CB[0]` 旁路、`BootLog` 与 panic 导出时序 | `MutualExclusionOwner`、`QuiesceBeforeRebind`、`SmmuBypassPreserved`、`PanicFlushOrder`、`NoCrashdumpWarmReset`、`EventuallyPersistsOnPanic` |
-| [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) | Docker/Host 构建、EDL 发布、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`FixedWindowBudget`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
+| [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) | Docker/Host 构建、EDL 发布、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`FixedWindowBudget`、`NativeBootPolicy`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
 | [FastbootProtocol.tla](./FastbootProtocol.tla) | UEFI Fastboot 传输与状态机（`Idle`→`HandshakeOK`→`Downloading`→`ReadyToFlash`→`Flashing`→`ActionPending`）、任意断连恢复、`boot` 不覆写 `kernel.macho`、仅用 `ColdReset` | `NoPartialFlashCommit`、`NoStaleDownloadAfterDisconnect`、`KernelGoodPreservedOnRamBoot`、`ColdResetOnly`、`AlwaysReturnsToIdleOrAction` |
 | [UsbFastbootLifecycle.tla](./UsbFastbootLifecycle.tla) · [TLC 配置](./UsbFastbootLifecycle.cfg) | Q8B 一次性 Linux EFI stub、FunctionFS 断开与重连、ESP 单文件替换、超时及重启 | `BootSelection`、`EntryOrder`、`OneShot`、`NoStaleDownload`、`CompleteFilesOnly`、`OnlyRenamePublishes` 及下表五项活性 |
 | [FastbootBootLifecycle.tla](./FastbootBootLifecycle.tla) · [TLC 配置](./FastbootBootLifecycle.cfg) | 独立 Linux initramfs 中的 USB `fastboot boot`、一次性发布、Q8BStart 消费、DarwinBoot 读取和运行失败恢复 | `DefaultsPreserved`、`CompleteDownload`、`OneShot`、`PublishOrder`、`LoaderOrder`、`VerifiedHandoff`、`FaultDisposition` 及下表五项活性 |
-| [PersistentDataBoot.tla](./PersistentDataBoot.tla) · [TLC 配置](./PersistentDataBoot.cfg) | GPT v2 全容量 Data 初始化、中断重装与续启、独立 ESP 重复启动、旧版 10 GiB Data、双系统 QFB2、QFD2 和 QFD3 临时启动、launchd 激活 | `WindowSafety`、`OneShot`、`DeltaSafety`、`DataSafety`、`DirectStoreSafety`、`V2InitSafety`、`WriteOrder`、`Checkpoints` 及下表六项活性 |
+| [PersistentDataBoot.tla](./PersistentDataBoot.tla) · [TLC 配置](./PersistentDataBoot.cfg) | 原生 APFS 挂载、板端建账与续启、旧版开发启动及 launchd 激活 | `WindowSafety`、`OneShot`、`DeltaSafety`、`DataSafety`、`NativeSafety`、`WriteOrder`、`Checkpoints` 及下表五项活性 |
+| [NativeApfsIO.tla](./NativeApfsIO.tla) · [TLC 配置](./NativeApfsIO.cfg) | LUN 0 分区相对地址、分段传输、持久化与有界重试 | `DirectRange`、`Completion`、`FlushGate`、`RetryOrder`、`Resolves` |
 | [RenderChannelLifecycle.tla](./RenderChannelLifecycle.tla) · [TLC 配置](./RenderChannelLifecycle.cfg) | 两组图形客户端、渲染进程、命令和帧回读 | 单次配对、先读后发布、断开和映射回收 |
 | [RamDataTrial.tla](./RamDataTrial.tla) · [TLC 配置](./RamDataTrial.cfg) | 双系统 10 GiB RAM 试验、独立预配置卷、UFS 续启与两轮登录 | `Exclusive`、`RuntimeIsolation`、`SigninSafety`、`SigninContinuity`、`FreshManifest`、`SeedBinding`、`Isolation`、`WriteEvidence`、`Acceptance`、`Resolves` |
 | [UartDebugConsole.tla](./UartDebugConsole.tla) · [TLC 配置](./UartDebugConsole.cfg) | 试验串口交互、装机诊断、ACK 与有序重启 | `ConsoleGate`、`CommissionGate`、`ConsoleProgress`、`SequenceOrder`、`AckOrder`、`NetworkGate`、`NetworkProgress`、`FrameOrder`、`Resolved`、`LinkExpires` |
@@ -25,7 +26,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的
 
 ## 常驻启动计数
 
-原生 GPU 常驻自动启动的 12,256 MiB 窗口要求 `window-auto=0`，并与同容量试启动共用 [FIXED_WINDOW_ARGS](../../scripts/lib/display_log_decoder.py) 中的四项预算。每个键仅出现一次且值正确才算匹配。`RetryCoverage` 覆盖 16 种匹配组合。`FixedWindowBudget` 要求四项齐全才能自动交权，其余 15 种均在打包阶段拒绝。小窗口与双系统沿用各自的打包规则。见[常驻参数校验](../../scripts/lib/resident_package_policy.py)和 [ESP 打包校验](../../scripts/lib/mk_esp_image.py)。
+原生 GPU 常驻自动启动的 12,256 MiB 窗口要求 `window-auto=0`，并与同容量试启动共用 [FIXED_WINDOW_ARGS](../../scripts/lib/display_log_decoder.py) 中的四项预算。每个键仅出现一次且值正确才算匹配。`RetryCoverage` 分别枚举内存预算与存储参数的 16 种匹配组合，再逐项注入不兼容的输入。`FixedWindowBudget` 要求内存和存储条件全部满足才能自动交权。小窗口与双系统沿用各自的打包规则。见[常驻参数校验](../../scripts/lib/resident_package_policy.py)和 [ESP 打包校验](../../scripts/lib/mk_esp_image.py)。
 
 `BootPipelineLifecycle` 用三个非零代号区分当前尝试、残留回执和新尝试。代号 0 表示临时启动或缺少有效绑定。健康条件由 [QBH1](../../board/package/Q8BBootHealth.h) 收敛为匹配、过期和无效等结果。向持久盘写入新尝试后才能加载已安装内核。临启交权前失败的回退路径也执行这一步。
 
@@ -56,46 +57,52 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的
 
 ## UFS 分区与安装
 
-[UfsPartitionSafety](./UfsPartitionSafety.tla) 的 `StandaloneV2` 对应 [Q8B 正式首装](../../README.md#安装与更新)。macOS 独占 LUN 0，首装重建 GPT 并初始化 Data，无需当前板的 Ubuntu 备份。旧版 10 GiB 布局迁到 GPT v2 也走首装。
+[UfsPartitionSafety](./UfsPartitionSafety.tla) 的 `NativeAPFS` 对应 [adreno-metal 正式安装](../../README.md#安装与更新)。布局版本为 3，SHNGROOT 镜像格式为 2。首装独占 LUN 0，重建 GPT 并写入空白 APFS 容器。旧布局迁移走首装。
 
 ### LUN 0 写入边界
 
 `PartitionSafety` 和 [PersistentDataBoot](./PersistentDataBoot.tla) 的 `WindowSafety` 按 4096 B 块计算。下表 LBA 含首尾。全盘 31,246,336 块，首尾各留 1 MiB。保护 MBR 和主 GPT 占 0..5，早期日志占 16..255，备 GPT 占 31246331..31246335。
 
-| GPT v2 分区 | LBA | 内容 |
+| GPT v3 分区 | LBA | 内容 |
 | --- | --- | --- |
 | `efi` | 256..131327 | 512 MiB ESP，FAT32 逻辑扇区 512 B |
-| `macos-system` | 131328..4430079 | 4,297,728 块 SHNGROOT，末尾留 1,024 块隔离带 |
-| `macos-data` | 4430080..31237887 | SHNGDATA 表头占 1 块，位图占 819 块，26,806,988 个数据页从 4430900 开始 |
+| `macos-system` | 131328..4430079 | 4,297,728 块 SHNGROOT v2，末尾留 1,024 块隔离带 |
+| `macos-data` | 4430080..31237887 | Apple APFS，首块为 NXSB，26,807,808 块共 109,804,781,568 B |
 | `q8b-log` | 31237888..31246079 | `log-reserve=32`，8,192 块（32 MiB）供 BootLog 和启动健康回执使用 |
 
-`MaximalData` 检查 `1 + ceil(页数 / 32768) + 页数` 恰好占满 26,807,808 块，再加一页就会进入日志分区。APFS 容器容量为 109,801,422,848 B（109.80 GB）。旧版画面导出和快照区已归 Data，`LogIsolation` 仅允许旧布局访问 export。见[容量计算](../../scripts/lib/ufs_layout.py)、[GPT 校验](../../board/drivers/ShengUfs/RootLayout.h)、[窗口计算](../../board/drivers/ShengUfs/NativeUfs.cpp)和 [LUN 与写范围检查](../../board/drivers/ShengUfs/RootCommands.h)。
+`MaximalData` 检查 `4430080 + 26807808 = 31237888`。APFS 的相对块 0 映射到分区首块，额外的前置元数据占 0 块。静态检查独立核对四个槽位的边界、类型、唯一 GUID 和主备表校验值。`macos-data` 的类型为 `7C3457EF-0000-11AA-AA11-00306543ECAC`。`LogIsolation` 将画面导出限制在旧布局。见[分区定义](../../scripts/lib/ufs_layout.py)和[内核 GPT 校验](../../board/drivers/ShengUfs/RootLayout.h)。
 
 `LegacySafety` 保留两套 `userdata` 布局。旧版独立 `StandaloneEDL` 沿用 512 MiB ESP，`userdata` 占 131328..31246079。双系统 `DualBootDev` 的 ESP 占 256..65791，Ubuntu 占 65792..23658751，`userdata` 占 23658752..31246079。两者都在 SHNGROOT 后留至少 1,024 块，按 `log-reserve=1024` 在末端预留 262,144 块。10 GiB Data 的表头位于 28362415，位图占 80 块，2,621,440 页占 28362496..30983935。export 占 31172352..31237887，BootLog 占 31237888..31246079。
 
 ### 首装与更新顺序
 
-- [安装器](../../scripts/40-deploy/install-ufs.py)按 1 GiB 分段核对 SHNGROOT 的 SHA-256，尾段按实际长度核对。全部匹配时仅需 `Q8B-Install.zip`。首装原位复用匹配段，仅从配套的[压缩稀疏镜像](../../scripts/lib/ufs_sparse.py) `macos-system-<SHA256>.simg.xz` 解码差异段并写入、回读。缺少所需镜像或回读失败就停止。
-- 首装通过全部系统段校验后，用 `zero_4k.bin` 清两处日志头。统一首装 `Install`（对应 [安装器入口](../../scripts/40-deploy/os-install.py) 的 `--install`）在 `DataInit` 将独立文件 `init-data-v2.bin` 写到 LBA 4430080，首启由板端 Apple 设置助理完成离线建账与首次设密。该文件固定 4096 字节，前 8 字节为 ASCII `Q8BINIT2`，其余 4088 字节全零。`DataInitSafety` 保证主机安装与更新从不写入 `DataPages` 或 `DataBitmap`，回读全零或填充区非零时，在写 ESP 和 GPT 前停止。`PublicationOrder` 要求首装路径在 `DataInit` 完成后依次写 ESP、备 GPT、主 GPT，再做最终回读。
-- 同版更新 `Update` 对应 `--update`。安装器先核对主备 GPT v2、Data 种子、表头和位图，再核验全部系统段。校验通过后只写 ESP，最后复核主备 GPT 并逐字节比对原 Data 表头和整个位图。
+- `Install` 通过 [apfs-data 构建脚本](../../scripts/30-storage/build-apfs-data.py)生成独立的 `macos-data.simg`。打包器复制并[验证完整介质](../../scripts/lib/apfs_partition.py)，安装器在写入前核对文件身份、稀疏格式、覆盖范围、CRC、NXSB、空白模板和文件摘要。仅 `rawprogram-install.xml` 含 Data，属性为 `sparse="true"`。两份 rawprogram 均限定 LUN 0 和 4096 B，`patch0.xml` 为空。
+- [安装器](../../scripts/40-deploy/install-ufs.py)以 1 GiB 为单位核对 SHNGROOT 的 SHA-256，尾段按实际长度核对。首装复用匹配段，从配套[压缩介质](../../scripts/lib/ufs_sparse.py)解码差异段并写入、回读。缺少所需镜像或回读失败时停止。
+- 系统校验通过后清理两处日志头，再将 Data 首块清零并回读。模型取 `RAW [0,2)`、中间 `DONT_CARE` 和末块 `RAW` 三段。首装介质把完整的检查点描述区放入 RAW，包括空槽，重装时覆盖上次的检查点。其余空洞跳过。逐段比较首块之外的 RAW，写入变更块并回读。全部成功后写入并回读 NXSB，依次发布 ESP、备 GPT、主 GPT，再复核双表和首块。中断后显式重试从预检开始，重新比较盘上内容。首块无效时启动和更新均拒绝使用 Data。
+- `Update` 从盘上读取主备 GPT v3 和完整的 4096 B NXSB，校验容器头、块大小与容量。系统全部匹配后只写 ESP，最后复核双表并逐字节比对操作前读到的 NXSB。允许已安装卷拥有自己的容器身份和事务号，同次操作中的任一变化均使更新验收失败。更新路径无需打开首装 Data 镜像。
 
-`Use` 覆盖三种布局的主机与运行时访问。仅双系统开发路径要求操作前备份（`BackupBeforeMutate`），按 `bps=512` 挂载 ESP，进入运行阶段前卸载并解除 loop 绑定。双系统保护 Ubuntu 和主备 GPT，三种布局都保护 SPI-NOR、XBL 和 UEFI。
+`Use` 覆盖三种布局的主机与运行时访问。双系统开发路径要求操作前备份，按 `bps=512` 挂载 ESP，进入运行阶段前卸载并解除 loop 绑定。双系统保护 Ubuntu 和主备 GPT，三种布局都保护 SPI-NOR、XBL 和 UEFI。
 
 ## 持久化 Data 与 launchd
 
-`StandaloneV2` 和 `StandaloneEDL` 均由 ESP 上常驻的 `AUTO_BOOT.FLAG` 引导，第三轮循环代表任意多次后续启动。GPT v2 按 Data 来源区分两种正常首启。`Blank` 表示带完整 `Q8BINIT2` 标记的空白首装卷，首启初始化一次并进入板端设置助理建账。`Preserved` 表示仅更新 ESP 后保留的已初始化卷，首启直接续用原有 Data。
+### 正式启动与直接读写
+
+- `NativeBootPolicy` 在固定窗口预算之外要求 `q8b-apfs=1 data-persist=2 log-reserve=32 data-fua=1` 各出现一次。正式 EFI 排除 `scratch-data.img`、首装介质、ADT 的 `RAMDisk` 和 `PackedRAMDisk`、旧初始化与快照选择器、`seed_identity`、`data_uuid`、`data_volume_uuid` 和 `data_sha256`。内核须包含 `Q8B UFS layout v3` 与 `Q8B native APFS Data`。见[常驻参数校验](../../scripts/lib/resident_package_policy.py)与 [EFI 打包](../../scripts/lib/mk_esp_image.py)。
+- `NativeSafety` 检查 GPT 与参数匹配、LUN 0 容量、SHNGROOT v2、隔离带与日志预留。[驱动](../../board/drivers/ShengUfs/NativeUfs.cpp)在读取 NXSB 前后复核 GPT，检查超级块的对象类型、校验和及几何，再开放写窗口。全零、旧标记、差分层表头或校验错误均终止该次挂载。[设备发布与卷查找](../../board/drivers/ShengUfs/NativeUfsData.h)按物理设备筛选唯一的可写 APFS 卷。卷缺失、候选冲突或设备切换时拒绝挂载。
+- `Blank` 表示已格式化、待建账的 APFS 卷。`Preserved` 表示更新保留的已有账户卷。达到同轮挂载和 launchd 判据后，空卷由板端 Apple 设置助理创建账户。模型分别在账户提交前后中断，前者重新进入设置助理，后者续用已建账户。第三轮循环代表后续常驻启动。
+- [NativeApfsIO](./NativeApfsIO.tla) 分别检查读、FUA 写和缓存写后显式同步。用首块、末块、正好一个 32 块缓冲区和跨缓冲区的短尾请求检查映射。先验证整个请求，零长度、越界、方向或缓冲区错误均在发命令前拒绝。仅成功完成的块段推进完成长度。FUA 成功或缓存同步成功才计入持久化保证，失败时只报告已完成前缀。
+- `FlushGate` 以另一个请求占用独立缓冲区模拟并发。刷盘请求开始等待后暂停接收新请求，已借出的缓冲区全部归还后才能同步。失败或超时会保留错误状态。
+- [UFS 命令层](../../board/drivers/ShengUfs/RootCommands.h)仅对 `kIOReturnNotReady` 且 SCSI 状态为 BUSY 或 TASK SET FULL 的命令重试，最多 50 次。重试保持地址、长度与进度。模型分别覆盖一次重试成功、次数用尽、传输失败、短复制、panic 和同步失败。
+
+### 旧版独立与双系统开发启动
 
 双系统正常路径从空表头检查和备份开始。第一次请求初始化 Data，回到 Ubuntu 后用新请求、同一种子续启，再回到 Ubuntu。每条路径选择一个场景，部分故障再枚举多种落盘结果。启动证据只在下一轮开始时清空。
-
-### 请求与持久化
 
 - 双系统先发布并回读 `EFI/Q8B/BOOT_XNU.FLAG`，再设置 `BootNext=000A`。模型假设单写者、同目录改名、固件消费 BootNext、成功删除跨重启生效，且 USB 入口空闲。发布中断时可能留下已提交的请求。重试只复用哈希相符的同一份文件。见[发布顺序](../../scripts/40-deploy/publish-oneshot-flag.sh)。
 - Q8BStart 完整读取、删除并确认 `EFI_NOT_FOUND` 后解包。内核、ADT、DBRDISK1、参数、TrustCache 及挂载工具必须属于同一请求。四段基础长度表前的扩展区携带本轮信任模块和挂载工具。VerifiedRoot 仍从 ESP 读取。模型按结果抽象 LZ4、CRC32 和各段校验。见 [QFB2 格式](../../firmware/fastboot/boot_payload.h)和[固件入口](../../firmware/loader/q8b_start.c)。
 - `ticket` 表示本轮可初始化的条件。双系统在主机核对专用窗口、备份长度和 SHA-256 后发布一次性初始化请求。模型假设从核对到使用期间独占存储。独立布局使用预先划定的专用窗口。见[设备脚本](../../scripts/40-deploy/dualboot-trial-device.py)。
-- `load.reset=1` 表示本轮获得初始化许可。GPT v2 仅在整块表头精确匹配 `Q8BINIT2` 标记且[常驻参数](../../scripts/lib/resident_package_policy.py)含 `data-init-empty=1` 时发放许可。全零头、仅前缀匹配和损坏表头均保留原内容并拒绝挂载。旧版 `StandaloneEDL` 和双系统 `DualBootDev` 沿用 [RamBlock 初始化补丁](../../board/patches/ramblock/init-empty.patch)的全零表头判据。
-- 初始化先清位图并同步，再写 `SHNGDATA` 表头并同步。`Synced` 表示已同步的空位图，GPT v2 仅允许本轮新建的卷以此状态首次挂载。模型将正常挂载与首个持久页写入合并，`Live` 表示至少一个有效页。`AfterCommit` 覆盖表头提交后、首个持久页写入前的中断。
-- 续启要求 APFS Data UUID、页数、表头校验和逻辑种子 SHA-256 均匹配，位图可读且末页以外的位均为零。GPT v2 还要求代次大于零、表头保留区全零、位图非空。`V2InitSafety` 分别注入全零头、零代次、非零保留字和空位图，检查更新保留卷与续启卷均在挂载前拒绝，表头和位图保持原值。旧版 10 GiB 的 `SHNGSEED2` 摘要输入包含逻辑大小、非零页索引及内容。
-- `WindowSafety` 要求可写路径使用 `data-persist=2`。GPT v2 的大卷直接读写 UFS，打开前检查 GPT，挂载前再次核对。错误 LUN、混合 GPT、容量或预留量不符、root 越界、旧版种子、快照模式、只读模式 1 和异常表头均阻止挂载。`DirectStoreSafety` 保护已有卷的表头和位图，检查拒绝路径的启动证据为空。驱动拒绝窗口或返回 `Kept` 时大卷保持离线。见[直接读写补丁](../../board/patches/ramblock/direct-store.patch)。
+- `load.reset=1` 表示本轮获得初始化许可。`StandaloneEDL` 与 `DualBootDev` 沿用 [RamBlock 初始化补丁](../../board/patches/ramblock/init-empty.patch)的全零表头判据。初始化先清位图并同步，再写 `SHNGDATA` 表头并同步。`Synced` 表示已同步的空位图，`Live` 表示已有持久页。`AfterCommit` 覆盖表头提交后、首个持久页写入前的中断。
+- 续启核对 APFS Data UUID、页数、表头校验和逻辑种子 SHA-256，位图可读且末页以外的位均为零。旧版 10 GiB 的 `SHNGSEED2` 摘要输入包含逻辑大小、非零页索引及内容。
 
 ### QFD2 和 QFD3 差量启动
 
@@ -105,7 +112,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的
 
 | 观察 | 模型判据 |
 | --- | --- |
-| Data 挂载 | `Mounted` 要求可写持久化路径和预期 APFS 设备挂载成功。对应 `Data mount returned result=0`，空卷初始化核对 `Fresh`（st=3），更新后启动和后续启动核对 `Resumed`（st=2）。 |
+| Data 挂载 | `Mounted` 要求可写持久化路径和预期 APFS 设备挂载成功。对应 `Data mount returned result=0`，正式路径先打开原生 APFS 窗口。旧版初始化与续启分别核对 `Fresh` 和 `Resumed`。 |
 | launchd 执行 | `Exec` 记录 `exec: pid 1 launchd`。exec 失败时只保留挂载证据。 |
 | launchd 激活 | `PID1` 要求 PID 1 成功写入非零 `kern.initproc_spawned`。读取、其他 PID、写入报错或写零均无法满足。 |
 | 服务派生 | `Service` 单独记录 launchd 之后 PID 大于 1 的服务 exec。模型同时覆盖握手成功但无服务、出现服务但缺少成功握手。 |
@@ -116,7 +123,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 18 个有限模型的
 
 模型把受锁保护的连接操作视为原子步骤。两名前端、两名渲染端分别最多打开一次，队列长度上限为 2。每个流最多提交 3 个有序记录，环可同时容纳 2 个记录。客户端可在排队、配对、提交或回读后断开。`QueueDiscipline` 检查待配对项和重复入队，`Exclusive` 检查双方归属，`MappingLifetime` 检查最后一个映射的释放，`Bounded` 和 `Published` 检查消费进度和已发布画面。模型只描述记录顺序。真实字节流跨越 4 MiB 环边界的行为由 `make test-cpu-metal-render` 覆盖。
 
-## 独立 RAM 与持久化 Data 试验
+## 开发模式的独立 RAM 与持久化 Data 试验
 
 `RamDataTrial` 独立枚举 `TRIAL_SESSION`（`setup`、`persistent`、`signin`）、种子来源、6144 或 12256 MiB 窗口、`q8b-ram` 开关和 `data-persist` 的 0、1、2 三个值。模式冲突直接检查拒绝路径。合法组合分别检查正常运行和每个适用的单一故障。QFD2 / QFD3 还原、持久化表头提交和 PID 1 的详细流程见上方 `PersistentDataBoot`。
 
@@ -165,7 +172,7 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 
 [控制台](../../board/package/Q8BConsole.cpp)先检查 `q8b-hid=1`。缺少 `q8b-boot` 的试验沿用[打包入口](../../mk/30-storage.mk)和[打包脚本](../../scripts/lib/oneshot_bundle.py)的 `TRIAL_UART=1` 路径，要求 `q8b-uart=1` 和有效的 `q8b-`（兼容历史回放 `m3b-`）标签。串口网络覆盖 RAM 试验及通过 [q8b_persistent_login](../../board/package/Q8BSignIn.h) 校验的 UFS 登录试验。两种试验都拒绝装机重启命令。
 
-标准常驻允许单向发送已同步的 QBH1 回执，默认关闭命令 RX。`CommissionGate` 检查装机诊断收发须同时满足[编译开关](../../board/scripts/build-q8b-display.py) `Q8B_BOOT_BENCH=1`、`q8b-commission=1`、非零 `q8b-boot`、`data-persist=2 data-init-empty=1 data-fua=1` 和 `q8b-usb=1 log-display=1`。模型交叉枚举开关、启动代号、HID、RAM 和持久化模式，逐项注入其余配置错误，覆盖 `autoreset`、`data-reset`、`q8b-login-trace`、`q8b-radio`、`q8b-uart`、`build-tag` 冲突。即使带齐试验串口参数，零代号也会拒绝。装机期间无线和串口网络请求均返回 `ERR`。
+标准常驻允许单向发送已同步的 QBH1 回执，默认关闭命令 RX。`CommissionGate` 检查装机诊断收发须同时满足[编译开关](../../board/scripts/build-q8b-display.py) `Q8B_BOOT_BENCH=1`、`q8b-commission=1`、非零 `q8b-boot`、`data-persist=2 q8b-apfs=1 data-fua=1` 和 `q8b-usb=1 log-display=1`。模型交叉枚举开关、启动代号、HID、RAM 和持久化模式，逐项注入其余配置错误，覆盖 `data-init-empty`、`autoreset`、`data-reset`、`q8b-login-trace`、`q8b-radio`、`q8b-uart`、`build-tag` 冲突。即使带齐试验串口参数，零代号也会拒绝。装机期间无线和串口网络请求均返回 `ERR`。
 
 每个 28 字节请求都检查 `Q8I1`、标签、CRC32 和递增序号。装机标签取启动代号低 32 位的八位十六进制文本，模型假定 A、B 两轮后缀不同。序号 0 至 3 覆盖初始零、跳号、重复和回退。分发前即消费新序号，返回 `ERR` 或 ACK 写失败后重放也会被忽略。
 
@@ -199,8 +206,8 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 | USB boot · `RestartReturns` | 成功运行和正常引导均可无限驻留。交接后若发生后续重启，固件最终回到原布局的默认入口。 |
 | UfsPartitionSafety · `DeploymentResolves`、`InterruptionCoverage` | `Next` 弱公平。安装和更新最终到达各场景指定的结果。GPT 写入中断后重新探测，撕裂或主备不一致时拒绝。重装时只写完备表就断电，或写完主表后断电，若双表已匹配则到达 `Recognized`。只有最终回读通过才到达 `Done`。主备 GPT 写入中断场景须实际到达对应写入阶段。 |
 | PersistentDataBoot · `BootResolves`、`FreshAndResume`、`AutoReboots` | 对进行中的验收步骤施加弱公平。假设 I/O 最终返回，冷重启或固件回退能够完成，安排的下一轮确实发起。各轮到达默认入口，正常首启和续启都取得完整证据，故障续启保留 Data。独立布局在常驻文件可用、单次故障消失且满足续启条件时最终恢复。最后一次返回 Ubuntu 后可无限驻留。 |
-| PersistentDataBoot · `V2Boot`、`V2Refusal` | 两种来源的正常首轮都取得 `Complete`，仅带标记的空白首装卷清一次位图。混合 GPT、容量不符、旧版种子、快照请求、标记填充错误或已有卷元数据异常时返回 `AutoBoot`，清位图次数为零。打开后 GPT 复核失败须经过 `CheckGPT` 再返回。两类拒绝路径的本轮证据均为空。 |
-| PersistentDataBoot · `V2Reinstall` | 工程卷在位图写入、位图同步、表头写入、表头同步或提交后中断，均可普通重启或显式重做首装。普通重启仅在完整标记仍在且初始化参数有效时可再次清位图。选择重装时，安装器重写标记，下一轮重新初始化并取得 `Complete`。 |
+| PersistentDataBoot · `NativeBoot`、`NativeRefusal` | 假设设置助理在无故障时完成建账，单次读盘故障或建账中断后发起下一轮。正常首装与更新后启动均可进入登录，持久性参数或介质错误阻止挂载。 |
+| NativeApfsIO · `Resolves` | 假设每次 I/O 最终返回。所有请求到达预定的完成、错误或拒绝状态，重试场景必须经过指定的重试次数。 |
 | RamDataTrial · `Resolves` | 假设有限的准备、写入、重启与核对步骤最终推进，所有路径到达通过或拒绝的终态。 |
 | UartDebugConsole · `Resolved`、`LinkExpires` | 对待处理请求和失联链路施加弱公平。每个请求最终被忽略或得到分发结果，装机请求还会完成 ACK 处理及适用的重启调度尝试。失联链路最终断开。允许串口一直空闲。 |
 | BenchTrialCycle · `Round47`、`Resolves`、`Success` | `Next` 弱公平，等待最终得到结果或超时。稳定期自启直接回收。每轮最终结束，正常运行通过，仅预检停在 `Checked`，恢复或验收异常到达 `Failed`。 |
@@ -219,8 +226,8 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 # 相对项目根目录，使用本地 TLC
 python3.13 ./scripts/lib/verify_tla_conformance.py
 
-# 宿主机 Make 入口
-make Q8B_BACKEND=host verify-tla
+# 宿主机入口
+./unixnu verify-tla --backend host
 
 # 或在 Docker 容器内
 make Q8B_BACKEND=docker verify-tla
@@ -232,14 +239,15 @@ make Q8B_BACKEND=docker verify-tla
 
 | 模型 | generated | distinct | 静态检查 |
 | --- | ---: | ---: | --- |
-| `UfsPartitionSafety` | 3122 | 1234 | `check_ufs_plan` 核对常驻原生 GPU 配置、主备 GPT 与 CRC、空补丁、两份 rawprogram、初始化文件完整字节、统一板端建账安装序列及宿主预建账禁用门禁。 |
-| `PersistentDataBoot` | 5475 | 5224 | `check_data_boot` 核对容量、日志预留、[RamBlock 补丁顺序](../../scripts/20-kernel/prepare-ramblock.sh)和 GPT v2 初始化与续启条件。内存盘验证空白首装标记回读、有效卷仅更新 ESP，以及主备 GPT 失配或 Data 元数据异常时在传输镜像前拒绝更新。 |
+| `UfsPartitionSafety` | 3790 | 1875 | `check_ufs_plan` 核对正式配置、主备 GPT 与 CRC、两份 rawprogram、空补丁、Data 独立打包、SHNGROOT v2、LUN 0 与板端建账。 |
+| `PersistentDataBoot` | 6131 | 5859 | `check_data_boot` 核对原生挂载与旧版初始化的准入条件。三块 RAW 夹具使用真实稀疏解析和读回逻辑，模拟系统与 ESP 传输及模板目录检查，覆盖写入中断、重试和更新前后身份变化。 |
+| `NativeApfsIO` | 2356 | 2097 | `check_native_io` 比对驱动 GPT 表、分块边界、LUN、重试、FUA 和同步顺序。 |
 
 `tla2tools.jar` 默认按 `$TLA2TOOLS_JAR` → `~/.local/share/tla/tla2tools.jar` → `/opt/homebrew/share/tla/tla2tools.jar` → `/opt/tla/tla2tools.jar` → `./tools/tla2tools.jar` 顺序探测。
 
 ## 独立 RAM Data 关机快照
 
-[验证脚本](../../scripts/lib/verify_tla_conformance.py)调用 [RamDataSnapshot](./RamDataSnapshot.tla) 检查两次独立启动之间的 RAM 卷复用。正式 UFS `signin` 继续按 [RamDataTrial](./RamDataTrial.tla) 的建账、持久化变更和续启条件验收。空卷首次设密另需[初装证据](../../docs/desktop-graphics-session.md#apfs-错误的调用进程和原始容器)。
+[验证脚本](../../scripts/lib/verify_tla_conformance.py)调用 [RamDataSnapshot](./RamDataSnapshot.tla) 检查两次独立启动之间的 RAM 卷复用。开发模式的 UFS `signin` 继续按 [RamDataTrial](./RamDataTrial.tla) 的建账、持久化变更和续启条件验收。空卷首次设密另需[初装证据](../../docs/desktop-graphics-session.md#apfs-错误的调用进程和原始容器)。
 
 试验固定 `TRIAL_SESSION=setup`、`TRIAL_TRACE=auth`、12,256 MiB 和 `q8b-ram=1 data-persist=0 vm_compressor=2 q8b-login-trace=1 log-reserve=1024`。首轮 `RAM_SNAPSHOT=save` 对应 `trial.json` 的 `snapshot="save"` 和唯一的 `q8s=1`，次轮 `restore` 对应 `snapshot="restore"` 和 `q8s=2`。默认省略该字段和选择器，模型在 `Off` 结束。缺一项、重复选择器、两者冲突或固定参数偏离时拒绝快照请求。
 

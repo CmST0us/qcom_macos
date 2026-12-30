@@ -29,7 +29,7 @@ OPTIONAL_SIDECARS = ("scratch-data.img", "kernel.macho.gpuaddon", "kernel.macho.
                      "AUTO_BOOT.FLAG", "BOOT_XNU.FLAG")
 
 sys.path.insert(0, str(UNIXNU_DIR / "scripts"))
-from unixnu import config, devicetree, runtime as unixnu_runtime  # noqa: E402
+from unixnu import config, devicetree  # noqa: E402
 
 
 def sha256_file(path: Path) -> str:
@@ -41,8 +41,7 @@ def sha256_file(path: Path) -> str:
 
 
 def trial_gpu_runtime(args, kernel):
-    # stage-payload.sh selects the M5 UniXNU tree for all four trials. Only
-    # modes 3 and 4 move off the normal M4 auth runtime.
+    # All four trials use the Adreno kernel. Modes 3 and 4 also switch renderers.
     adreno_build = REPO_ROOT / "build/adreno"
     adreno = args.unixnu_out.resolve() == (adreno_build / "unixnu").resolve()
     runtime = args.mount_runtime.resolve()
@@ -59,23 +58,19 @@ def trial_gpu_runtime(args, kernel):
     return mode
 
 
-def validate_adreno_inputs(unixnu_out, files, data_uuid, original_trust):
-    # A configured lab seed deliberately shares the factory volume UUID.
-    # Bind the bytes as well, using the same build receipts as the M5 kernel.
+def validate_adreno_inputs(unixnu_out, files):
+    # The kernel and root policy have independent build receipts. The graphics
+    # runtime is checked against the signed addon and original IPSW modules.
     work = unixnu_out / UNIXNU_WORK.relative_to(UNIXNU_DIR / "out")
     kernel = json.loads((work / "kernel/kernel.json").read_bytes())
     policies = json.loads((work / "tree/build/sheng-source-storage/report.json").read_bytes())
-    runtime = json.loads((work / "runtime/inputs.json").read_bytes())
     expected = {
         "kernel.macho": kernel["candidate_sha256"],
         "kernel.macho.vroot": policies["policy_bundle_sha256"],
-        "scratch-data.img": runtime["inputs"]["data_ramdisk"]["sha256"],
     }
     for name, digest in expected.items():
         if files[name]["sha256"] != digest:
-            raise SystemExit(f"M5 UniXNU build SHA-256 mismatch for {name}")
-    if runtime["data_volume_uuid"] != data_uuid or runtime["inputs"]["trust_cache"]["sha256"] != original_trust:
-        raise SystemExit("M5 Data UUID or original trust cache differs from the kernel build")
+            raise SystemExit(f"Adreno UniXNU build SHA-256 mismatch for {name}")
 
 
 def validate_install_seed(seed):
@@ -83,23 +78,31 @@ def validate_install_seed(seed):
     # configured account, automatic login, or a skipped Setup Assistant.
     if any(marker in seed for marker in (b".AppleSetupDone", b".skipbuddy", b"ShadowHashData",
                                          b"SkipSetupItems", b"kcpassword", b"autoLoginUser")):
-        raise SystemExit("M5 requires an unconfigured first-install Data seed")
+        raise SystemExit("Legacy first-install Data seed must be unconfigured")
 
 
-def seed_volume_uuid(seed, *, full=False):
-    size = FULL.data_bytes if full else 10 << 30
+def seed_volume_uuid(seed):
+    from unixnu.runtime import seed_uuid
+
+    size = 10 << 30
     if seed[:24] != struct.pack("<8sIIQ", b"DBRDISK1", 1, BLOCK, size):
         raise SystemExit(f"Data seed must be a {size}-byte DBRDISK1 with 4 KiB pages")
-    if full:
-        from apfs_seed_layout import fletcher64, packed_ramdisk
-        _, extents = packed_ramdisk.regions(seed)
-        if not extents or extents[0][0] != 0:
-            raise SystemExit("Data seed has no APFS container at block zero")
-        nx = extents[0][1][:BLOCK]
-        if (struct.unpack_from("<4sIQ", nx, 32) != (b"NXSB", BLOCK, FULL.data_pages)
-                or nx[:8] != fletcher64(nx[8:])):
-            raise SystemExit("APFS container capacity or checksum differs from the production Data slot")
-    return unixnu_runtime.seed_uuid(UNIXNU_DIR, SimpleNamespace(read_bytes=lambda: seed))
+    return seed_uuid(UNIXNU_DIR, SimpleNamespace(read_bytes=lambda: seed))
+
+
+def stage_packed_data(args, out_dir, kernel):
+    if not args.data_ramdisk:
+        raise SystemExit(f"{args.profile} requires a packed Data seed")
+    if args.data_ramdisk.stat().st_size > 256 * 1024**2:
+        raise SystemExit("Packed Data exceeds the DarwinBoot input limit")
+    seed = args.data_ramdisk.read_bytes()
+    volume = seed_volume_uuid(seed)
+    if volume.encode() not in kernel:
+        raise SystemExit("Kernel was built for a different Data volume")
+    if args.profile != "data-resume" and b"data-init-empty" not in kernel:
+        raise SystemExit("Run make data-kernel to build the blank-only Data initializer")
+    (out_dir / "scratch-data.img").write_bytes(seed)
+    return volume
 
 
 def parse_adt_node(buf: bytes, off: int = 0, depth=0):
@@ -128,7 +131,7 @@ def parse_adt_node(buf: bytes, off: int = 0, depth=0):
     return (props, children), off
 
 
-def memory_map_keys(adt_bytes: bytes, memory_mib=None, *, native=False) -> set[str]:
+def memory_map_keys(adt_bytes: bytes, memory_mib=None, *, native=False, legacy=False) -> set[str]:
     tree, end = parse_adt_node(adt_bytes)
     if end != len(adt_bytes):
         raise RuntimeError(f"ADT trailing bytes: parsed {end}, total {len(adt_bytes)}")
@@ -146,14 +149,15 @@ def memory_map_keys(adt_bytes: bytes, memory_mib=None, *, native=False) -> set[s
     if native:
         # The board DTS describes the low 2 GiB bank. EFI selects the actual
         # contiguous kernel window and fills these empty tables at handoff.
-        if (memory_mib != resident_package_policy.ADRENO_MEMORY_MIB or keys != resident_package_policy.GRAPHICS_MEMORY_MAP
+        expected = resident_package_policy.RAM_GRAPHICS_MEMORY_MAP if legacy else resident_package_policy.GRAPHICS_MEMORY_MAP
+        if (memory_mib != resident_package_policy.ADRENO_MEMORY_MIB or keys != expected
                 or props.get("dram-base") != struct.pack("<Q", 0x80000000)
                 or props.get("dram-size") != struct.pack("<Q", 0x80000000)
                 or props.get("darwinboot-memory-outside") != bytes(64 * 16)
                 or props.get("darwinboot-loader-inputs") != bytes(64)
                 or {"darwinboot-memory-floor", "darwinboot-memory-outside-kept", "ephemeral-storage"} & props.keys()
                 or any(maps[0][key] != bytes(16) for key in keys)):
-            raise RuntimeError("Invalid M5 ADT DRAM range or loader memory map")
+            raise RuntimeError("Invalid Adreno ADT DRAM range or loader memory map")
     return keys
 
 
@@ -166,7 +170,7 @@ def main() -> int:
     ap.add_argument("--kernel", type=Path, default=UNIXNU_WORK / "kernel" / "kernel.macho")
     ap.add_argument("--vroot", type=Path, default=UNIXNU_WORK / "tree" / "build" / "sheng-source-storage" / "root-policies.bin")
     ap.add_argument("--trust-cache", type=Path, default=None, help="Pre-built trustcache bundle; omit to bundle IPSW trust caches")
-    ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional scratch-data.img / data.dbr")
+    ap.add_argument("--data-ramdisk", type=Path, default=None, help="Data ramdisk for development profiles")
     ap.add_argument("--mount-runtime", type=Path, help="Q8B APFS helper and its matching trust bundle")
     ap.add_argument("--usb-host", action="store_true", help="Enable USB-A on the standalone graphics desktop")
     diagnostic = ap.add_mutually_exclusive_group()
@@ -181,6 +185,10 @@ def main() -> int:
 
     resident = args.profile in resident_package_policy.RESIDENT_PROFILES
     native = args.profile == "adreno-metal"
+    if native and args.data_ramdisk is not None:
+        raise SystemExit("adreno-metal uses native APFS Data and rejects --data-ramdisk")
+    if not native and any(word.partition("=")[0] == "q8b-apfs" for word in args.boot_args.split()):
+        raise SystemExit("q8b-apfs requires the resident adreno-metal profile")
     if args.video and not native:
         raise SystemExit("--video requires the resident adreno-metal profile")
     resident_package_policy.validate_dpu_mode(args.dpu, native=native)
@@ -218,22 +226,20 @@ def build_stage(args, out_dir, *, resident, native):
         raise SystemExit("USB_HOST=1 requires a resident graphics profile")
     if (args.trial_bootlog or args.trial_account or args.trial_auth) and (
             args.profile != "data-resume" or args.boot_mode != "oneshot"):
-        raise SystemExit("Diagnostic jobs require a one-shot M3b resume trial")
+        raise SystemExit("Diagnostic jobs require a one-shot data-resume trial")
     persistent = args.profile in ("data-init", "data-resume") or resident
     if resident and args.boot_mode != "auto":
         raise SystemExit("Standalone graphics profiles require auto boot")
     if native:
         if args.memory_mib not in (None, resident_package_policy.ADRENO_MEMORY_MIB):
-            raise SystemExit("M5 requires a fixed 12256 MiB window")
+            raise SystemExit("adreno-metal requires a fixed 12256 MiB window")
         args.memory_mib = resident_package_policy.ADRENO_MEMORY_MIB
     if persistent:
-        if not args.data_ramdisk or not args.mount_runtime or args.trust_cache:
-            raise SystemExit("Persistent Data requires a packed seed and the mount runtime's own trust cache")
-        if args.data_ramdisk.stat().st_size > 256 * 1024**2:
-            raise SystemExit("Packed Data exceeds the DarwinBoot input limit")
-        seed = args.data_ramdisk.read_bytes()
-        data_uuid = seed_volume_uuid(seed, full=native)
+        if not args.mount_runtime or args.trust_cache:
+            raise SystemExit("Persistent Data requires the mount runtime and its own trust cache")
         kernel = args.kernel.read_bytes()
+        if not native:
+            data_uuid = stage_packed_data(args, out_dir, kernel)
         gpu_mode = resident_package_policy.RESIDENT_PROFILES[args.profile] if resident else trial_gpu_runtime(args, kernel)
         variant = args.mount_runtime.resolve().name if gpu_mode == 4 and not resident else ""
         video = variant in VIDEO_VARIANTS
@@ -247,16 +253,10 @@ def build_stage(args, out_dir, *, resident, native):
         radio = radio_h4 or variant in ("radio", "video-radio")
         if radio:
             resident_package_policy.validate_radio_kernel(kernel, h4=radio_h4)
-        if native:
-            validate_install_seed(seed)
-        if data_uuid.encode() not in kernel:
-            raise SystemExit("M3b kernel was built for a different Data volume")
         if args.trial_auth:
             resident_package_policy.validate_auth_kernel(kernel)
-        if (args.profile == "data-init" or resident) and b"data-init-empty" not in kernel:
-            raise SystemExit("Run make data-kernel to build the blank-only Data initializer")
         if any(a.startswith(("data-reset=", "log-reserve=")) for a in args.boot_args.split()):
-            raise SystemExit("M3b must preserve existing overlays")
+            raise SystemExit("Data reset and log reserve overrides are forbidden")
         reserve = FULL.log_reserve_mib if native else 1024
         args.boot_args += f" log-reserve={reserve} apfs-boot-shim=1"
         if resident:
@@ -278,8 +278,7 @@ def build_stage(args, out_dir, *, resident, native):
 
     if persistent:
         (out_dir / "kernel.macho").write_bytes(kernel)
-        (out_dir / "scratch-data.img").write_bytes(seed)
-        del kernel, seed
+        del kernel
     else:
         shutil.copyfile(args.kernel, out_dir / "kernel.macho")
     shutil.copyfile(args.vroot, out_dir / "kernel.macho.vroot")
@@ -320,8 +319,8 @@ def build_stage(args, out_dir, *, resident, native):
             check=True,
         )
 
-    has_data = args.data_ramdisk is not None
-    if has_data and not persistent:
+    has_ramdisk = args.data_ramdisk is not None
+    if has_ramdisk and not persistent:
         if not args.data_ramdisk.is_file():
             raise SystemExit(f"missing data ramdisk: {args.data_ramdisk}")
         shutil.copyfile(args.data_ramdisk, out_dir / "scratch-data.img")
@@ -346,14 +345,14 @@ def build_stage(args, out_dir, *, resident, native):
         if ((not native and (args.profile != "data-resume" or args.boot_mode != "oneshot")) or
                 "window-auto=0" not in args.boot_args.split() or
                 adt_config.get("owned_memory_excluded_ranges") != 64):
-            raise SystemExit("Fixed memory requires M5 auto or one-shot resume with EFI range exclusions")
+            raise SystemExit("Fixed memory requires Adreno auto or one-shot resume with EFI range exclusions")
         adt_config["owned_memory_size"] = hex(args.memory_mib << 20)
     dtb = devicetree.compile_hardware(ctx)
     adt = devicetree.generate(
         dtb,
         ctx.board,
         unique_chip_id=args.unique_chip_id,
-        data=has_data,
+        data=has_ramdisk,
         trust=True,
         addon=bool(runtime),
         root_policies=True,
@@ -366,13 +365,13 @@ def build_stage(args, out_dir, *, resident, native):
     expected_keys = {"TrustCache", "RootPolicies"}
     if runtime:
         expected_keys.add("GpuAddon")
-    if has_data:
+    if has_ramdisk:
         expected_keys.add("PackedRAMDisk" if ctx.board["payload"]["adt"].get("packed_data_ramdisk") else "RAMDisk")
     if mm_keys != expected_keys:
         raise SystemExit(f"ADT memory-map mismatch: got {sorted(mm_keys)}, expected {sorted(expected_keys)}")
     if (out_dir / "kernel.macho.gpuaddon").exists() != ("GpuAddon" in mm_keys):
         raise SystemExit("ADT GpuAddon sidecar parity violated")
-    if (out_dir / "scratch-data.img").exists() != has_data:
+    if (out_dir / "scratch-data.img").exists() != has_ramdisk:
         raise SystemExit("ADT Data sidecar parity violated")
 
     (out_dir / "BOOT_ARGS.TXT").write_text(args.boot_args.strip() + "\n", encoding="utf-8")
@@ -383,7 +382,7 @@ def build_stage(args, out_dir, *, resident, native):
     for name in ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT", flag_name):
         p = out_dir / name
         files[name] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
-    if has_data:
+    if has_ramdisk:
         p = out_dir / "scratch-data.img"
         files["scratch-data.img"] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
     if runtime:
@@ -401,7 +400,8 @@ def build_stage(args, out_dir, *, resident, native):
     }
     if runtime:
         manifest["original_trustcache"] = original_trust
-        manifest["data_volume_uuid"] = data_uuid
+        if not native:
+            manifest["data_volume_uuid"] = data_uuid
         if motion:
             manifest["motion_test"] = True
         if video_hdr10:
@@ -417,7 +417,7 @@ def build_stage(args, out_dir, *, resident, native):
     if args.memory_mib:
         manifest["memory_mib"] = args.memory_mib
     if native:
-        validate_adreno_inputs(args.unixnu_out, files, data_uuid, original_trust)
+        validate_adreno_inputs(args.unixnu_out, files)
         manifest.update(gpu_mode=gpu_mode, addon_files=len(resident_package_policy.NATIVE_FILES))
         if args.dpu:
             manifest["dpu_mode"] = args.dpu

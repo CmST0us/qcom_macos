@@ -216,8 +216,8 @@ def parse_args(argv):
             command.add_argument("-n", "--dry-run", action="store_true", help="只打印构建命令")
     for name, (_, help_text) in WORKSPACE_SCRIPTS.items():
         commands.add_parser(name, help=help_text)
-    prepare = commands.add_parser("prepare", help="在 macOS 准备正式构建的源码、固件和空白模板",
-                                  description="在 macOS 获取锁定依赖，按摘要导入缺少的原件，编译 DarwinBoot 并准备空白 Data。")
+    prepare = commands.add_parser("prepare", help="在 macOS 准备正式构建的源码、固件和系统原件",
+                                  description="在 macOS 获取锁定依赖，按摘要导入缺少的原件并编译 DarwinBoot。")
     prepare.add_argument("--firmware-dir", metavar="DIR", help="板级原件所在的目录，默认使用下载目录")
     prepare.add_argument("--system-dir", metavar="DIR", help="三份系统 DMG 所在的目录，默认使用项目 IPSW 缓存")
     commands.add_parser("ufs-layout", help="查看 UFS 分区布局")

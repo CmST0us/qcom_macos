@@ -385,16 +385,16 @@ static bool linear_display(void)
     char args[2048];
     if (!read_boot_string("kern.bootargs", args, sizeof(args)))
         return false;
-    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, INIT, TIMER, VSYNC, SCANOUT, VBLANK, RADIO, BT, WMT, COUNT };
+    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, APFS, TIMER, VSYNC, SCANOUT, VBLANK, RADIO, BT, WMT, COUNT };
     static const char *const keys[COUNT] = {
-        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "data-init-empty", "autoreset",
+        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "q8b-apfs", "autoreset",
         "vsync", "dpu-scanout", "gop-hw-vblank", "q8b-radio", "bt-transport-override", "q8b-wmt"
     };
     const char *value[COUNT] = {0};
     char *cursor = args, *word;
     while ((word = strsep(&cursor, " \t\r\n")) != NULL) {
         const char *key = strsep(&word, "=");
-        if (!strcmp(key, "q8s") || !strcmp(key, "data-reset"))
+        if (!strcmp(key, "q8s") || !strcmp(key, "data-reset") || !strcmp(key, "data-init-empty"))
             return false;
         for (unsigned i = 0; i < COUNT; ++i) {
             if (strcmp(key, keys[i]))
@@ -423,9 +423,9 @@ static bool linear_display(void)
     }
     if (value[RAM]) {
         enum q8b_login_volume volume;
-        return q8b_login_trial_options(&volume) && volume != Q8B_RESUME_UFS;
+        return !value[APFS] && q8b_login_trial_options(&volume) && volume != Q8B_RESUME_UFS;
     }
-    return !value[TIMER] && !strcmp(value[PERSIST], "2") && value[INIT] && !strcmp(value[INIT], "1");
+    return !value[TIMER] && !strcmp(value[PERSIST], "2") && value[APFS] && !strcmp(value[APFS], "1");
 }
 
 static void prepare_scanout(const fsid_t *data)

@@ -96,13 +96,14 @@ static void boot(const char *expected, int count) {
     EFI_BOOT_SERVICES bs = {.AllocatePool = allocate, .FreePool = release};
     char log[512];
     LOGBUF lb = {log, sizeof log, 0};
-    CHAR16 args[BOOT_ARGS_CAP] = u"log=1 log-display=1 data-persist=2 q8b-usb=1";
+    CHAR16 args[BOOT_ARGS_CAP] = u"log=1 log-display=1 q8b-apfs=1 data-persist=2 log-reserve=32 q8b-usb=1";
     const char *reason = begin_auto_boot(&bs, NULL, &root, args, 42, &lb);
     if (expected) {
         assert(reason && !strcmp(reason, expected));
         return;
     }
     assert(!reason && saved.count == '0' + count && saved.required == Q8BHealthAll);
+    assert(native_apfs(args));
     char actual[BOOT_ARGS_CAP], suffix[64];
     unsigned i = 0;
     do { actual[i] = (char)args[i]; } while (args[i++]);
@@ -146,6 +147,15 @@ static void check_limits(void) {
     assert(saved.count == '3');
     receipt(saved.id, Q8BHealthAll);
     boot(NULL, 1); // healthy third attempt beats the threshold
+    receipt(saved.id, Q8BHealthAll);
+    struct q8b_health_block fresh;
+    memcpy(&fresh, log_block, sizeof fresh);
+    fresh.data_state = 3; // A legacy initialization receipt cannot acknowledge native APFS.
+    fresh.crc = q8b_health_crc(&fresh, sizeof fresh - sizeof fresh.crc);
+    memcpy(log_block, &fresh, sizeof fresh);
+    boot(NULL, 2);
+    receipt(saved.id, Q8BHealthAll);
+    boot(NULL, 1);
     receipt(0, Q8BHealthAll);
     boot(NULL, 2); // RAM or USB boot
     receipt(saved.id, Q8BHealthInit);
@@ -158,6 +168,21 @@ static void check_limits(void) {
     boot("FASTBOOT_FAILSAFE", 0);
     length = 0; // explicit recovery
     boot(NULL, 1);
+}
+
+static void check_data_args(void) {
+    CHAR16 args[BOOT_ARGS_CAP];
+    static const UINT8 native[] = "data-persist=2\tq8b-apfs=1 log-reserve=32\r\n";
+    static const CHAR16 expected[] = u"data-persist=2 q8b-apfs=1 log-reserve=32";
+    assert(copy_boot_args(args, native, sizeof native, u"") == sizeof native - 3);
+    assert(!memcmp(args, expected, sizeof expected) && native_apfs(args));
+    assert(required_health(args) == (Q8BHealthInit | Q8BHealthData));
+    assert(required_health(u"q8b-apfs=1") == (Q8BHealthInit | Q8BHealthData));
+    assert(required_health(u"q8b-apfs=10 other=q8b-apfs=1") == Q8BHealthInit);
+    assert(!native_apfs(u"q8b-ram=1 data-persist=0"));
+    assert(!native_apfs(u"data-init-empty=1 data-persist=2"));
+    assert(!copy_boot_args(args, NULL, 0, u"-v"));
+    assert(!memcmp(args, u"-v", sizeof(u"-v")) && !native_apfs(args));
 }
 
 static void check_failures(void) {
@@ -177,7 +202,7 @@ static void check_failures(void) {
     assert(required_health(u"log=1") == Q8BHealthInit);
     assert(required_health(u"data-persist=2") == (Q8BHealthInit | Q8BHealthData));
     assert(!required_health(u"q8b-boot=0x1 log=1"));
-    assert(q8b_store_ready(2, 0, 0, 0, 0, 1, 1, 0));
+    assert(q8b_store_ready(2, 0, 0, 0, 0, 4430080, 26807808, 0));
     assert(q8b_store_ready(3, 1, 1, 0, 0, 1, 1, 0));
     assert(!q8b_store_ready(3, 1, 0, 0, 0, 1, 1, 0));
     assert(!q8b_store_ready(2, 0, 0, 0, 1, 1, 1, 0));
@@ -196,8 +221,9 @@ static void check_failures(void) {
 }
 
 int main(void) {
+    check_data_args();
     check_limits();
     check_failures();
-    puts("PASS: installed boot acknowledgements, stale/failed trials and persistent rescue");
+    puts("PASS: native APFS boot acknowledgements, stale/failed trials and persistent rescue");
     return 0;
 }

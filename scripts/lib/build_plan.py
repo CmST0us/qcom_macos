@@ -9,7 +9,7 @@ from board_config import config_path, parse_kv_config, selected_config
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
 from shngroot import IMAGE_SHA256
-from ufs_layout import ARCHIVE, FULL, LOADER, PACKAGE_FILES
+from ufs_layout import ARCHIVE, DATA_IMAGE, LOADER, PACKAGE_FILES
 
 
 RESIDENT = "q8b_macos27_edl_adreno_defconfig"
@@ -106,8 +106,8 @@ class Target:
                 raise ValueError("USB_HOST=1 requires a graphics profile")
             if ((dpu or video) and name != RESIDENT) or (native and gpu != "4"):
                 raise ValueError("Standalone DPU_MODE/VIDEO_CODEC requires the native Adreno profile and GPU_MODE=4")
-        if product and env.get("Q8B_DATA_RAMDISK"):
-            raise ValueError("os-release uses the full-capacity installation seed")
+        if native and env.get("Q8B_DATA_RAMDISK") and (standalone or preset):
+            raise ValueError("Native APFS uses the UFS Data partition. Remove Q8B_DATA_RAMDISK")
         if "adreno-runtime" in goals and gpu not in ("3", "4"):
             raise ValueError("adreno-runtime requires GPU_MODE=3 or 4")
         if goals & BUNDLES and cfg["Q8B_FLASH_LAYOUT"] != "standalone":
@@ -203,12 +203,12 @@ class Plan(Workspace):
         self.add("policies", ["bash", "scripts/30-storage/build-policies.sh"],
                  files(Path("build/root-policies") / PROFILE, ("OS/hashes.bin", "SystemOS/hashes.bin", "App/hashes.bin")),
                  sources=ROOT_POLICY, backend=self.backend)
-        base = self.dl / "q8b-data-seed/data.dbr"
-        seed = self.dl / "q8b-install/data.dbr"
-        self.add("install-seed", [self.python, "-B", "scripts/30-storage/grow-data-seed.py",
-                                  "--base", base, "--bytes", str(FULL.data_bytes), "--output", seed],
-                 [seed, seed.with_suffix(".dbr.json")], sources=(base, "scripts/lib/ufs_layout.py",
-                  UNIXNU / "scripts/seed-data-grow.py", UNIXNU / "drivers/DarwinBoot/Test/packed_ramdisk.py"))
+        self.data_image = Path("build/images") / DATA_IMAGE
+        self.add("apfs-data", [self.python, "-I", "-B", "scripts/30-storage/build-apfs-data.py",
+                               "--output", self.data_image], [self.data_image],
+                 sources=("scripts/lib/ufs_layout.py", "scripts/lib/apfs_partition.py",
+                          IPSW / "141-22233-021.dmg"),
+                 tools=("hdiutil", "diskutil", "fsck_apfs", "newfs_apfs", "mkbom", "ditto"))
         self.add("mount-runtime", ["bash", "scripts/30-storage/build-mount-runtime.sh"], files(MOUNT, SIDECARS),
                  sources=("board/runtime/apfs_boot_util.c", UNIXNU / "scripts", *files(IPSW, TRUST)),
                  tools=("xcrun", "codesign", "python3"))
@@ -236,13 +236,8 @@ class Plan(Workspace):
             radio = kind in ("radio", "video", "commissioning")
             video = kind in ("video", "commissioning")
             full = kind == "commissioning" or (gpu and self.target.profile == "adreno-metal")
-            seed = self.seed or self.dl / ("q8b-install" if full else "q8b-data-seed") / "data.dbr"
             inputs = list(source)
-            needs = ["mount-runtime", "test-ramblock-store", "xnu-headers"]
-            if full and not self.seed:
-                needs.append("install-seed")
-            else:
-                inputs.append(seed)
+            needs = ["xnu-headers"]
             if gpu:
                 inputs.extend(files(self.dl / "q8b-adreno", ("a660_gmu.bin", "a660_sqe.fw", "qcdxkmsuc8280.mbn")))
             if radio:
@@ -253,9 +248,16 @@ class Plan(Workspace):
             directory = Path("build") / family / "unixnu" / WORK
             flags = dict(Q8B_BUILD_ADRENO=str(int(gpu)), Q8B_BUILD_RADIO=str(int(radio)),
                          Q8B_BUILD_VIDEO=str(int(video)), Q8B_BOOT_BENCH=str(int(kind == "commissioning")),
-                         Q8B_DATA_RAMDISK=str(seed))
+                         Q8B_NATIVE_APFS=str(int(full)))
+            artifacts = [*outputs, ".config", "tree/build/xnu/owner-data-volume.h"]
+            if not full:
+                seed = self.seed or self.dl / "q8b-data-seed/data.dbr"
+                needs.extend(("mount-runtime", "test-ramblock-store"))
+                inputs.append(seed)
+                flags["Q8B_DATA_RAMDISK"] = str(seed)
+                artifacts.append("runtime/inputs.json")
             self.add(kind + "-kernel", ["bash", "scripts/20-kernel/build-data-kernel.sh"],
-                     files(directory, (*outputs, "runtime/inputs.json", ".config", "tree/build/xnu/owner-data-volume.h")),
+                     files(directory, artifacts),
                      needs=needs, sources=inputs, environment=flags, tools=("clang", "xcrun", "dtc", "make"))
 
     def graphics(self):
@@ -321,8 +323,10 @@ class Plan(Workspace):
             flags.append("--usb-host")
         self.graphics_flags = flags
         config = ["--config", t.config]
-        common = ("scripts/lib/ufs_layout.py", "scripts/lib/artifact_publish.py", "scripts/lib/resident_package_policy.py",
-                  "scripts/lib/apfs_seed_layout.py", UNIXNU / "drivers/DarwinBoot/Test/packed_ramdisk.py")
+        native = t.profile == "adreno-metal"
+        common = ("scripts/lib/ufs_layout.py", "scripts/lib/artifact_publish.py", "scripts/lib/resident_package_policy.py")
+        if not native:
+            common += ("scripts/lib/apfs_seed_layout.py", UNIXNU / "drivers/DarwinBoot/Test/packed_ramdisk.py")
         payload = [*common, "scripts/lib/stage_payload.py", UNIXNU / "scripts", "board/dts", "board/board.toml",
                    "board/configs", "board/soc-sc8280xp", *files(IPSW, TRUST)]
         deps = [self.kernel()]
@@ -338,7 +342,9 @@ class Plan(Workspace):
             payload.append(self.seed)
         sidecars = ["kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot",
                     "BOOT_ARGS.TXT", "AUTO_BOOT.FLAG" if t.boot_mode == "auto" else "BOOT_XNU.FLAG", "manifest.json"]
-        if self.kernel() != "base-kernel":
+        if native:
+            sidecars.append("kernel.macho.gpuaddon")
+        elif self.kernel() != "base-kernel":
             sidecars.extend(("scratch-data.img", "kernel.macho.gpuaddon"))
         elif self.seed:
             sidecars.append("scratch-data.img")
@@ -363,12 +369,16 @@ class Plan(Workspace):
                            "scripts/lib/ufs_sparse.py", "scripts/lib/q8b_edl.py",
                            "scripts/40-deploy/install-ufs.py", "scripts/50-verify/verify-resident-release.py",
                            "scripts/10-firmware/usb-fastboot.py")
-        native = t.profile == "adreno-metal"
         inputs = [*self.validation, "third_party/lz4/lib/LICENSE"]
+        bundle_deps = ["esp-image", "userdata"]
         if native:
+            args.extend(("--data-image", self.data_image))
+            bundle_deps.append("apfs-data")
+            self.validation += ("scripts/lib/apfs_partition.py",)
+            inputs.append("scripts/lib/apfs_partition.py")
             inputs.extend([Path("docker/vendor") / ARCHIVE, self.dl / "q8b-261015" / LOADER])
         self.bundle = files(self.release, (*RECEIPTS, *(PACKAGE_FILES if native else PACKAGE_FILES[:10])))
-        self.add("edl-bundle", args, self.bundle, needs=("esp-image", "userdata"), sources=inputs,
+        self.add("edl-bundle", args, self.bundle, needs=bundle_deps, sources=inputs,
                  backend=self.backend, tools=("mcopy",), publish=(self.release, "--out-dir", RECEIPTS[::-1]))
 
     def consumers(self, device_args):

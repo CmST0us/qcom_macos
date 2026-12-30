@@ -15,7 +15,11 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void source_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 extern "C" void source_storage_ufs_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");
+#if __has_include(<Q8BNativeData.h>)
+#include <Q8BNativeData.h>
+#else
 extern "C" void source_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
+#endif
 extern "C" IOService *native_ufs_source_create(void);
 extern "C" bool native_source_root_policies_load(void);
 extern "C" void sheng_software_aes_probe(void) __attribute__((weak_import));
@@ -297,19 +301,26 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     return storageParent;
 }
 
-// The Data seed the loader placed in /chosen/memory-map. Its disk starts after UFS, whose store window
-// keeps the changed pages of the seed when the board enables persistence.
 static void start_data_disk(IOService *provider)
 {
+#if __has_include(<Q8BNativeData.h>)
+    const char *name = "NativeUfsData";
+#else
     IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
     const bool seed = map && (map->getProperty("PackedRAMDisk") || map->getProperty("RAMDisk"));
     OSSafeReleaseNULL(map);
     if (!seed) return;
-    IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
-    if (!disk) panic("SourceStorage: cannot allocate the Data disk");
-    const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
-    if (step) panic("SourceStorage: Data disk %s failed", step);
-    printf("SourceStorage: Data disk started\n");
+    const char *name = "NativeRamBlock";
+#endif
+    IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName(name));
+    if (!disk) panic("SourceStorage: cannot allocate %s", name);
+    const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" :
+                       !disk->start(provider) ? "start" : nullptr;
+    if (step) panic("SourceStorage: %s %s failed", name, step);
+#if __has_include(<Q8BNativeData.h>)
+    if (!native_q8b_apfs_active()) panic("SourceStorage: native APFS device unavailable");
+#endif
+    printf("SourceStorage: %s Data disk started\n", name);
 }
 
 extern "C" void native_source_storage_start(void)
@@ -318,6 +329,10 @@ extern "C" void native_source_storage_start(void)
     if (!PE_parse_boot_argn("native-source-storage", &enabled, sizeof(enabled)) || enabled != 1 || attempted)
         return;
     attempted = true;
+    uint64_t apfs = 0;
+    PE_parse_boot_argn("q8b-apfs", &apfs, sizeof(apfs));
+    if (apfs > 1) panic("SourceStorage: invalid q8b-apfs");
+    const bool nativeApfs = apfs == 1;
     startup_probe_start();
     startup_mark("storage-family");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -346,8 +361,14 @@ extern "C" void native_source_storage_start(void)
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) panic("SourceStorage: cannot begin class registration");
     source_storage_base_init();
+    // NativeUfs.cpp owns both the verified windows and NativeUfsData.
     source_storage_ufs_init();
+#if __has_include(<Q8BNativeData.h>)
+    if (!nativeApfs) panic("SourceStorage: native APFS argument required");
+#else
+    if (nativeApfs) panic("SourceStorage: wrong Data provider");
     source_storage_ram_init();
+#endif
     status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess)
         panic("SourceStorage: class registration failed %x", status);
@@ -366,7 +387,7 @@ extern "C" void native_source_storage_start(void)
               native_ufs_root_failure ? native_ufs_root_failure : "no reason recorded");
     printf("SourceStorage: UFS started through public IOStorageFamily interface\n");
     startup_mark("data-start");
-    start_data_disk(provider);
+    start_data_disk(nativeApfs ? storageDriver : provider);
     if (&sheng_software_aes_probe) sheng_software_aes_probe();
     if (&native_keystore_probe) native_keystore_probe();
     // The UFS log area exists from here on; the writer only runs with log=1.

@@ -14,41 +14,37 @@ BackupGptStart  == TotalBlocks - 5
 UserdataEnd     == TotalBlocks - Margin - 1
 BootLogStart    == UserdataEnd + 1 - BootLogBlocks
 LegacyExport    == 65536
-ExportBlocks(l) == IF l = "StandaloneV2" THEN 0 ELSE LegacyExport
+ExportBlocks(l) == IF l = "NativeAPFS" THEN 0 ELSE LegacyExport
 
 \* GPT slots 1..4. The byte-level check binds each slot to both GUIDs.
 Slot(label, first, last) == [name |-> label, first |-> first, last |-> last, attrs |-> 0]
-V2 == <<Slot("efi", 256, 131327),
+Slots == <<Slot("efi", 256, 131327),
         Slot("macos-system", 131328, 4430079),
         Slot("macos-data", 4430080, 31237887),
         Slot("q8b-log", 31237888, 31246079)>>
-DataPages == 26806988  \* 109801422848 bytes. Keep TLC arithmetic in 4 KiB blocks.
-Bitmap(p) == (p + 32767) \div 32768
-Store(p) == 1 + Bitmap(p) + p
-DataBlocks == V2[3].last - V2[3].first + 1
+DataPages == 26807808  \* 109804781568 bytes, including APFS's own metadata.
+DataBlocks == Slots[3].last - Slots[3].first + 1
 
 PartitionSafety ==
   /\ 5 < EarlyLogStart /\ EarlyLogStart + 239 = EarlyLogEnd
-  /\ EarlyLogEnd + 1 = Margin /\ V2[1].first = Margin
-  /\ V2[1].first + 131072 = V2[2].first
-  /\ V2[2].first + ShngRootBlocks + MinGuardBlocks = V2[3].first
-  /\ V2[4].first = BootLogStart /\ V2[4].last = UserdataEnd
-  /\ V2[4].last + Margin + 1 = TotalBlocks /\ UserdataEnd < BackupGptStart
+  /\ EarlyLogEnd + 1 = Margin /\ Slots[1].first = Margin
+  /\ Slots[1].first + 131072 = Slots[2].first
+  /\ Slots[2].first + ShngRootBlocks + MinGuardBlocks = Slots[3].first
+  /\ Slots[4].first = BootLogStart /\ Slots[4].last = UserdataEnd
+  /\ Slots[4].last + Margin + 1 = TotalBlocks /\ UserdataEnd < BackupGptStart
   /\ \A i \in 1..4 :
-       /\ V2[i].attrs = 0 /\ V2[i].first <= V2[i].last
-       /\ V2[i].first % Margin = 0
-       /\ \A j \in (i+1)..4 : V2[i].last < V2[j].first
-  /\ \A i \in 1..3 : V2[i].last + 1 = V2[i+1].first
+       /\ Slots[i].attrs = 0 /\ Slots[i].first <= Slots[i].last
+       /\ Slots[i].first % Margin = 0
+       /\ \A j \in (i+1)..4 : Slots[i].last < Slots[j].first
+  /\ \A i \in 1..3 : Slots[i].last + 1 = Slots[i+1].first
 
-\* Store is strictly increasing, including at each extra bitmap block.
 MaximalData ==
-  /\ DataBlocks = 26807808 /\ Bitmap(DataPages) = 819
-  /\ Store(DataPages) = DataBlocks /\ Store(DataPages + 1) > DataBlocks
-  /\ V2[3].first + 1 + Bitmap(DataPages) = 4430900
-  /\ V2[3].first + Store(DataPages) = BootLogStart
+  /\ Slots[3].first = 4430080 /\ DataBlocks = DataPages
+  /\ Slots[3].first + DataPages = BootLogStart
+  /\ Slots[3].first + DataPages - 1 = 31237887
 
 Legacy == {"StandaloneEDL", "DualBootDev"}
-Layouts == Legacy \cup {"StandaloneV2"}
+Layouts == Legacy \cup {"NativeAPFS"}
 LegacyStart(l) == IF l = "DualBootDev" THEN 23658752 ELSE 131328
 LegacySafety ==
   /\ Margin + 65536 = 65792 /\ 65792 + 23592960 = LegacyStart("DualBootDev")
@@ -59,20 +55,24 @@ LegacySafety ==
        LegacyStart(l) + ShngRootBlocks + MinGuardBlocks <= BootLogStart - ExportBlocks(l)
 
 \* Use exercises the existing host, raw Fastboot and runtime paths.
-\* A deployment models one invocation, including the final readback.
-\* First install writes only the blank Q8BINIT2 Data marker; accounts are
-\* created on-device via Apple Setup Assistant on first boot.
+\* The installer never provisions a user. The blank APFS image is separate
+\* from the ESP. An update takes its identity from the installed container.
 Operations == {"Install", "Update", "Use"}
-MixedTables == {"OldPrimary", "OldBackup", "Hybrid"}
+MixedTables == {"OldPrimary", "OldBackup", "Hybrid", "OldDataType"}
 BadPair == MixedTables \cup {"LegacyPair"}
+BadTarget == {"WrongLun", "WrongBlockSize", "SpiNor", "BadCapacity", "BadMedia"}
+BadContainer == {"Zero", "OldOverlay", "BadChecksum", "WrongSize", "ZeroTransaction"}
+BadSparse == {"MissingImage", "BadSparseHeader", "WrongChunkType", "NoFirstRaw",
+              "ShortImage", "PastEnd", "BadNXSB"}
 GptCuts == {"TornBackup", "AfterBackup", "ReinstallCut", "TornPrimary", "AfterPrimary"}
-BadInitReadback == {"ZeroInit", "DirtyInit"}
+Retries == {"RetryData", "RetryBackup", "RetryESP"}
 Cases(op) ==
   CASE op = "Use" -> {"OK"} \cup MixedTables
-    [] op = "Update" -> {"OK", "WrongLun", "BadMedia", "BadStore", "SystemMismatch",
-                          "ChangedStore", "ChangedGPT"} \cup BadPair
-    [] OTHER -> {"OK", "WrongLun", "BadMedia", "MissingMedia", "SameSystem", "Readback", "ChangedGPT",
-                 "Reinstall", "BlankDisk"} \cup GptCuts \cup BadInitReadback
+    [] op = "Update" -> BadTarget \cup BadPair \cup BadContainer \cup
+         {"OK", "DifferentContainer", "SystemMismatch", "ChangedStore", "ChangedGPT", "RetryESP"}
+    [] OTHER -> BadTarget \cup BadSparse \cup GptCuts \cup
+         {"OK", "MissingMedia", "SameSystem", "Readback", "ChangedGPT", "Reinstall", "BlankDisk",
+          "InvalidateReadback", "DataReadback", "NXReadback", "ChangedStore", "RetryData", "RetryBackup"}
 
 VARIABLES layout, operation, fault, phase, writtenRegions, backupsPresent,
           loopSectorSize, earlyLba, runtimeRegion, tx
@@ -82,29 +82,44 @@ vars == <<fixed, phase, writtenRegions, host, tx>>
 Dual == layout = "DualBootDev"
 Updating == operation = "Update"
 Pair(l) == <<l, l>>
-NewPair == Pair("StandaloneV2")
+NewPair == Pair("NativeAPFS")
 InitialPair ==
-  CASE fault = "OldPrimary" -> <<"StandaloneEDL", "StandaloneV2">>
-    [] fault = "OldBackup" -> <<"StandaloneV2", "StandaloneEDL">>
+  CASE fault = "OldPrimary" -> <<"StandaloneEDL", "NativeAPFS">>
+    [] fault = "OldBackup" -> <<"NativeAPFS", "StandaloneEDL">>
     [] fault = "Hybrid" -> Pair("Hybrid")
+    [] fault = "OldDataType" -> Pair("OldDataType")
     [] operation = "Use" -> Pair(layout)
     [] fault = "LegacyPair" -> Pair("StandaloneEDL")
     [] Updating \/ fault \in {"Reinstall", "ReinstallCut"} -> NewPair
     [] fault = "BlankDisk" -> Pair("Empty")
     [] OTHER -> Pair("StandaloneEDL")
-\* Hybrid denotes a table with legacy userdata and even a single v2 role.
 Recognized(pair) == pair[1] = pair[2] /\ pair[1] \in Layouts
 Regions == {"SpiNorXblUefi", "GPT", "BackupGPT", "ESP", "UbuntuRootfs", "ShngRoot",
-            "GuardGap", "EarlyLog", "BootLog", "DataHeader", "DataPages", "DataBitmap"}
+            "GuardGap", "EarlyLog", "BootLog", "Data"}
 Terminals == {"Done", "Rejected", "Recognized"}
+Device == [memory |-> IF fault = "SpiNor" THEN "SPI" ELSE "UFS",
+           lun |-> IF fault = "WrongLun" THEN 1 ELSE 0,
+           sector |-> IF fault = "WrongBlockSize" THEN 512 ELSE 4096,
+           blocks |-> IF fault = "BadCapacity" THEN TotalBlocks - 1 ELSE TotalBlocks]
+OnTarget == Device.memory = "UFS" /\ Device.lun = 0 /\ Device.sector = 4096 /\ Device.blocks = TotalBlocks
+ValidNX == {"InstalledA", "InstalledB", "Fresh"}
+Original == CASE fault \in BadContainer -> fault
+              [] fault = "DifferentContainer" -> "InstalledB"
+              [] Updating -> "InstalledA"
+              [] OTHER -> "Unprepared"
+\* Compare the live first block again after programming. A valid but different
+\* container at the same address is a failure, even if both GPTs still match.
+ObservedNX == IF fault = "ChangedStore" THEN "InstalledB" ELSE tx.nx
+ObservedGPT == IF fault = "ChangedGPT" THEN Pair("Invalid") ELSE tx.gpt
 Init ==
   /\ layout \in Layouts
-  /\ operation \in IF layout = "StandaloneV2" THEN Operations ELSE {"Use"}
+  /\ operation \in IF layout = "NativeAPFS" THEN Operations ELSE {"Use"}
   /\ fault \in Cases(operation)
   /\ phase = IF operation = "Use" THEN "Probe" ELSE "Preflight"
   /\ writtenRegions = {} /\ backupsPresent = FALSE /\ loopSectorSize = 0
   /\ earlyLba = 0 /\ runtimeRegion = "None"
-  /\ tx = [gpt |-> InitialPair, header |-> "Original", verified |-> 0, skipped |-> 0]
+  /\ tx = [gpt |-> InitialPair, nx |-> Original, saved |-> "None", retried |-> FALSE,
+           verified |-> 0, skipped |-> 0, cursor |-> 0, raw |-> {}, matching |-> {}, copied |-> {}]
 
 \* Both cold discovery and a power cut between GPT writes go through
 \* the same check. Recognition alone cannot report an install success.
@@ -136,16 +151,18 @@ RuntimeStep ==
   /\ phase = "Runtime" /\ UNCHANGED <<backupsPresent, loopSectorSize, writtenRegions>>
   /\ \/ /\ phase' = "Host" /\ UNCHANGED <<runtimeRegion, earlyLba>>
      \/ /\ UNCHANGED phase
-        /\ runtimeRegion' \in {"EarlyLog", "BootLog", "DataStore"} \cup
+        /\ runtimeRegion' \in {"EarlyLog", "BootLog", IF layout \in Legacy THEN "DataStore" ELSE "APFS"} \cup
                                (IF ExportBlocks(layout) > 0 THEN {"Export"} ELSE {})
         /\ earlyLba' \in IF runtimeRegion' = "EarlyLog" THEN {EarlyLogStart, 21, EarlyLogEnd}
                          ELSE {earlyLba}
 
 Preflight ==
-  /\ phase = "Preflight" /\ UNCHANGED <<tx, writtenRegions>>
-  /\ phase' = CASE fault \in {"WrongLun", "BadMedia"} -> "Rejected"
-                [] Updating /\ (tx.gpt # NewPair \/ fault = "BadStore") -> "Rejected"
+  /\ phase = "Preflight" /\ UNCHANGED writtenRegions
+  /\ phase' = CASE ~OnTarget \/ fault = "BadMedia" -> "Rejected"
+                [] Updating /\ (tx.gpt # NewPair \/ tx.nx \notin ValidNX) -> "Rejected"
+                [] ~Updating /\ fault \in BadSparse -> "Rejected"
                 [] OTHER -> "System"
+  /\ tx' = IF Updating /\ phase' = "System" THEN [tx EXCEPT !.saved = tx.nx] ELSE tx
 
 \* Compare each 1 GiB segment and the short tail before extracting it.
 \* For a full kit each segment can independently match. Merge histories
@@ -153,7 +170,8 @@ Preflight ==
 ChunkBlocks == 262144
 PieceSize == IF tx.verified + ChunkBlocks <= ShngRootBlocks THEN ChunkBlocks
              ELSE ShngRootBlocks - tx.verified
-Comparisons == CASE Updating -> {fault # "SystemMismatch" \/ PieceSize = ChunkBlocks}
+Comparisons == CASE tx.retried -> {TRUE}
+                 [] Updating -> {fault # "SystemMismatch" \/ PieceSize = ChunkBlocks}
                  [] fault = "OK" -> BOOLEAN
                  [] fault = "SameSystem" -> {TRUE}
                  [] fault = "BlankDisk" -> {FALSE}
@@ -172,54 +190,91 @@ SystemPiece ==
                         [] Updating -> "ESP"
                         [] OTHER -> "ClearLogs"
 
-\* Q8BINIT2 denotes the complete init-data-v2.bin block (8 bytes of magic
-\* and 4088 zero bytes). DirtyInit has the magic but nonzero padding.
-DataInitReadback ==
-  IF fault \in BadInitReadback THEN fault ELSE "Q8BINIT2"
-
+\* macos-data.simg has RAW at [0,2) and the last page, with DONT_CARE
+\* between them. Block zero is invalidated first and published last.
+LastPage == DataPages - 1
+Body == {1, LastPage}
+DataPhases == {"Invalidate", "ReadBlank", "Sparse", "ReadRaw", "CommitNX", "ReadNX"}
+DataFailures == {"InvalidateReadback", "DataReadback", "NXReadback"}
 InstallData ==
-  \/ /\ phase = "ClearLogs" /\ phase' = "DataInit" /\ UNCHANGED tx
+  \/ /\ phase = "ClearLogs" /\ phase' = "Invalidate" /\ UNCHANGED tx
      /\ writtenRegions' = writtenRegions \cup {"EarlyLog", "BootLog"}
-  \/ /\ phase = "DataInit"
-     /\ phase' = IF DataInitReadback \in BadInitReadback THEN "Rejected" ELSE "ESP"
-     /\ writtenRegions' = writtenRegions \cup {"DataHeader"}
-     /\ tx' = [tx EXCEPT !.header = DataInitReadback]
+  \/ /\ phase = "Invalidate" /\ phase' = "ReadBlank"
+     /\ writtenRegions' = writtenRegions \cup {"Data"}
+     /\ tx' = [tx EXCEPT !.nx = "Zero"]
+  \/ /\ phase = "ReadBlank" /\ UNCHANGED writtenRegions
+     /\ phase' = IF fault = "InvalidateReadback" THEN "Rejected" ELSE "Sparse"
+     /\ tx' = [tx EXCEPT !.cursor = 1]
+  \/ /\ phase = "Sparse" /\ tx.cursor = 2
+     /\ UNCHANGED <<phase, writtenRegions>>
+     /\ tx' = [tx EXCEPT !.cursor = LastPage]
+  \/ /\ phase = "Sparse" /\ tx.cursor \in Body /\ UNCHANGED writtenRegions
+     /\ phase' = "ReadRaw"
+     \* On retry compare every RAW extent again, including matching bytes.
+     /\ tx' = IF tx.cursor \in tx.matching THEN tx
+              ELSE [tx EXCEPT !.copied = @ \cup {tx.cursor}, !.matching = @ \cup {tx.cursor}]
+  \/ /\ phase = "ReadRaw" /\ UNCHANGED writtenRegions
+     /\ phase' = CASE tx.cursor = 1 -> "Sparse"
+                   [] fault = "DataReadback" -> "Rejected"
+                   [] fault = "RetryData" /\ ~tx.retried -> "Stopped"
+                   [] OTHER -> "CommitNX"
+     /\ tx' = IF phase' \in {"Stopped", "Rejected"} THEN [tx EXCEPT !.matching = @ \ {tx.cursor}]
+              ELSE [tx EXCEPT !.raw = @ \cup {tx.cursor}, !.cursor = @ + 1]
+  \/ /\ phase = "CommitNX" /\ phase' = "ReadNX" /\ UNCHANGED writtenRegions
+     /\ tx' = [tx EXCEPT !.nx = IF fault = "NXReadback" THEN "Invalid" ELSE "Fresh"]
+  \/ /\ phase = "ReadNX" /\ UNCHANGED <<tx, writtenRegions>>
+     /\ phase' = IF tx.nx = "Fresh" THEN "ESP" ELSE "Rejected"
 
 Publish ==
-  \/ /\ phase = "ESP" /\ phase' = IF Updating THEN "Verify" ELSE "BackupGPT"
-     /\ writtenRegions' = writtenRegions \cup {"ESP"} /\ UNCHANGED tx
+  \/ /\ phase = "ESP" /\ writtenRegions' = writtenRegions \cup {"ESP"} /\ UNCHANGED tx
+     /\ phase' = CASE ~Updating -> "BackupGPT"
+                   [] fault = "RetryESP" /\ ~tx.retried -> "Stopped"
+                   [] OTHER -> "Verify"
   \/ /\ phase = "BackupGPT" /\ writtenRegions' = writtenRegions \cup {"BackupGPT"}
-     /\ tx' = [tx EXCEPT !.gpt[2] = IF fault = "TornBackup" THEN "Invalid" ELSE "StandaloneV2"]
-     /\ phase' = IF fault \in {"TornBackup", "AfterBackup", "ReinstallCut"} THEN "Probe" ELSE "PrimaryGPT"
+     /\ tx' = [tx EXCEPT !.gpt[2] = IF fault = "TornBackup" THEN "Invalid" ELSE "NativeAPFS"]
+     /\ phase' = CASE fault = "RetryBackup" /\ ~tx.retried -> "Stopped"
+                   [] fault \in {"TornBackup", "AfterBackup", "ReinstallCut"} -> "Probe"
+                   [] OTHER -> "PrimaryGPT"
   \/ /\ phase = "PrimaryGPT" /\ writtenRegions' = writtenRegions \cup {"GPT"}
-     /\ tx' = [tx EXCEPT !.gpt[1] = IF fault = "TornPrimary" THEN "Invalid" ELSE "StandaloneV2"]
+     /\ tx' = [tx EXCEPT !.gpt[1] = IF fault = "TornPrimary" THEN "Invalid" ELSE "NativeAPFS"]
      /\ phase' = IF fault \in {"TornPrimary", "AfterPrimary"} THEN "Probe" ELSE "Verify"
   \/ /\ phase = "Verify" /\ UNCHANGED <<tx, writtenRegions>>
-     /\ phase' = IF tx.gpt = NewPair /\ fault \notin {"ChangedStore", "ChangedGPT"} /\
-                    tx.header = (IF Updating THEN "Original" ELSE "Q8BINIT2")
+     /\ phase' = IF ObservedGPT = NewPair /\ ObservedNX = (IF Updating THEN tx.saved ELSE "Fresh")
                  THEN "Done" ELSE "Rejected"
+
+\* A new, explicit invocation after a single interruption. Disk contents
+\* survive. All per-invocation checks, including system comparison, restart.
+Retry ==
+  /\ phase = "Stopped" /\ phase' = "Preflight" /\ writtenRegions' = {}
+  /\ tx' = [tx EXCEPT !.retried = TRUE, !.saved = "None", !.verified = 0,
+                       !.skipped = 0, !.cursor = 0, !.raw = {}, !.copied = {}]
 
 Next ==
   /\ UNCHANGED fixed
   /\ \/ Probe
      \/ /\ operation = "Use" /\ UNCHANGED tx /\ (HostStep \/ RuntimeStep)
      \/ /\ operation # "Use" /\ UNCHANGED host
-        /\ (Preflight \/ SystemPiece \/ InstallData \/ Publish)
+        /\ (Preflight \/ SystemPiece \/ InstallData \/ Publish \/ Retry)
      \/ /\ phase \in Terminals /\ UNCHANGED <<phase, writtenRegions, host, tx>>
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 TypeOK ==
   /\ layout \in Layouts /\ operation \in Operations /\ fault \in Cases(operation)
-  /\ phase \in Terminals \cup {"Host", "Runtime", "Preflight", "System", "ClearLogs", "DataInit",
-                             "ESP", "BackupGPT", "PrimaryGPT", "Probe", "Verify"}
+  /\ phase \in Terminals \cup {"Host", "Runtime", "Preflight", "System", "ClearLogs", "Stopped",
+                             "ESP", "BackupGPT", "PrimaryGPT", "Probe", "Verify"} \cup DataPhases
   /\ writtenRegions \subseteq Regions /\ backupsPresent \in BOOLEAN /\ loopSectorSize \in {0, 512}
-  /\ runtimeRegion \in {"None", "EarlyLog", "BootLog", "DataStore", "Export"}
-  /\ tx.gpt \in [1..2 -> Layouts \cup {"Hybrid", "Invalid", "Empty"}]
-  /\ tx.header \in {"Original", "Q8BINIT2"} \cup BadInitReadback
+  /\ runtimeRegion \in {"None", "EarlyLog", "BootLog", "DataStore", "APFS", "Export"}
+  /\ tx.gpt \in [1..2 -> Layouts \cup {"Hybrid", "OldDataType", "Invalid", "Empty"}]
+  /\ tx.nx \in ValidNX \cup BadContainer \cup {"Unprepared", "Invalid"}
+  /\ tx.saved \in ValidNX \cup {"None"} /\ tx.retried \in BOOLEAN
+  /\ tx.cursor \in {0, 1, 2, LastPage, DataPages} /\ tx.raw \subseteq tx.matching /\ tx.matching \subseteq Body
+  /\ tx.copied \subseteq Body
   /\ 0 <= tx.skipped /\ tx.skipped <= tx.verified /\ tx.verified <= ShngRootBlocks
 
-SpiNorBootloaderImmutable == writtenRegions \cap {"SpiNorXblUefi", "GuardGap"} = {}
+SpiNorBootloaderImmutable ==
+  /\ writtenRegions \cap {"SpiNorXblUefi", "GuardGap"} = {}
+  /\ (writtenRegions # {} \/ runtimeRegion # "None" => OnTarget)
 DualBootUbuntuImmutable == Dual => writtenRegions \cap {"UbuntuRootfs", "GPT", "BackupGPT"} = {}
 EarlyLoggerBounded == earlyLba = 0 \/ (EarlyLogStart <= earlyLba /\ earlyLba <= EarlyLogEnd)
 RootImageImmutableAtRuntime == runtimeRegion \notin {"ShngRoot", "GuardGap", "ESP", "GPT", "BackupGPT"}
@@ -231,7 +286,8 @@ BackupBeforeMutate ==
 
 LogIsolation ==
   /\ BootLogStart = 31237888 /\ BootLogBlocks = 32 * Margin
-  /\ (layout = "StandaloneV2" => ExportBlocks(layout) = 0 /\ runtimeRegion # "Export")
+  /\ (layout = "NativeAPFS" => ExportBlocks(layout) = 0 /\ runtimeRegion \notin {"Export", "DataStore"})
+  /\ (runtimeRegion = "APFS" => layout = "NativeAPFS")
   /\ (runtimeRegion = "Export" => layout \in Legacy /\ ExportBlocks(layout) = 65536)
 
 AccessCoverage ==
@@ -240,46 +296,62 @@ AccessCoverage ==
         ENABLED (Next /\ phase' = "Runtime"))
   /\ (phase = "Runtime" =>
         /\ ENABLED (Next /\ phase' = "Runtime" /\ runtimeRegion' = "BootLog")
-        /\ ENABLED (Next /\ phase' = "Runtime" /\ runtimeRegion' = "DataStore")
+        /\ ENABLED (Next /\ phase' = "Runtime" /\
+                     runtimeRegion' = (IF layout \in Legacy THEN "DataStore" ELSE "APFS"))
         /\ (ENABLED (Next /\ phase' = "Runtime" /\ runtimeRegion' = "Export")) = (layout \in Legacy))
   /\ (phase = "System" /\ operation = "Install" /\ fault = "OK" =>
         /\ ENABLED (Next /\ tx'.skipped = tx.skipped + PieceSize)
         /\ ENABLED (Next /\ tx'.skipped = tx.skipped /\ "ShngRoot" \in writtenRegions'))
 
 DeploymentSafety ==
-  /\ (Updating => writtenRegions \subseteq {"ESP"} /\ tx.header = "Original" /\
-                  tx.gpt = InitialPair /\ tx.verified = tx.skipped)
   /\ (operation # "Use" /\ writtenRegions \ {"ShngRoot"} # {} => tx.verified = ShngRootBlocks)
   /\ (phase = "Done" => "ESP" \in writtenRegions /\ tx.gpt = NewPair /\
-        (Updating \/ {"DataHeader", "EarlyLog", "BootLog", "BackupGPT", "GPT"} \subseteq writtenRegions))
+        (Updating \/ {"Data", "EarlyLog", "BootLog", "BackupGPT", "GPT"} \subseteq writtenRegions))
   /\ (phase = "Done" => ("ShngRoot" \in writtenRegions) = (tx.skipped < ShngRootBlocks))
   /\ (fault \in {"SameSystem", "MissingMedia"} => "ShngRoot" \notin writtenRegions)
   /\ (fault = "BlankDisk" => tx.skipped = 0)
-  /\ (fault \in BadPair \cup {"WrongLun", "BadMedia", "BadStore", "SystemMismatch"} =>
+  /\ (fault \in BadPair \cup BadTarget \cup BadContainer \cup BadSparse \cup {"SystemMismatch"} =>
         writtenRegions = {})
   /\ (phase = "Recognized" => tx.gpt = NewPair)
 
-DataInitSafety ==
-  /\ writtenRegions \cap {"DataPages", "DataBitmap"} = {}
-  /\ (tx.header = "Q8BINIT2" => operation = "Install" /\ "DataHeader" \in writtenRegions)
+SparseSafety ==
+  /\ (phase \in DataPhases => operation = "Install" /\ tx.verified = ShngRootBlocks)
+  /\ (phase \in {"ReadBlank", "Sparse", "ReadRaw", "CommitNX"} => tx.nx = "Zero" /\ "Data" \in writtenRegions)
+  /\ (phase = "ReadRaw" => tx.cursor \in Body /\ Slots[3].first + tx.cursor < BootLogStart)
+  /\ (phase \in {"CommitNX", "ReadNX"} => tx.raw = Body /\ tx.cursor = DataBlocks)
   /\ (operation = "Install" /\ (phase = "ESP" \/ "ESP" \in writtenRegions) =>
-        tx.header = "Q8BINIT2")
-  /\ (fault \in BadInitReadback => writtenRegions \cap {"ESP", "BackupGPT", "GPT"} = {})
+        tx.raw = Body /\ tx.cursor = DataBlocks /\ tx.nx = "Fresh")
+  /\ (fault \in DataFailures => writtenRegions \cap {"ESP", "BackupGPT", "GPT"} = {})
+  /\ (fault = "RetryData" /\ phase = "Stopped" => tx.nx = "Zero" /\ tx.raw = {1} /\ tx.matching = {1})
+  /\ (fault = "RetryData" /\ phase = "Done" => tx.copied = {LastPage})
+  /\ (fault = "RetryBackup" /\ phase = "Done" => tx.copied = {})
+
+UpdateIdentity ==
+  /\ (Updating => writtenRegions \subseteq {"ESP"} /\ tx.nx = Original /\ tx.gpt = InitialPair /\
+                  tx.verified = tx.skipped /\ tx.raw = {} /\ tx.cursor = 0)
+  /\ (Updating /\ "ESP" \in writtenRegions => tx.saved = Original /\ tx.saved \in ValidNX)
+  /\ (phase = "Done" => ObservedGPT = NewPair /\ ObservedNX = tx.nx)
 
 PublicationOrder ==
-  [][ /\ ("DataHeader" \in writtenRegions' \ writtenRegions => phase = "DataInit" /\ operation = "Install")
-      /\ (tx'.header # tx.header => phase = "DataInit")
-      /\ (phase' = "ESP" => phase = (IF Updating THEN "System" ELSE "DataInit"))
+  [][ /\ ("Data" \in writtenRegions' \ writtenRegions => phase = "Invalidate" /\ operation = "Install")
+      /\ (tx'.nx # tx.nx => phase \in {"Invalidate", "CommitNX"})
+      /\ (phase' = "Sparse" /\ phase # "Sparse" => phase \in {"ReadBlank", "ReadRaw"})
+      /\ (tx'.copied \ tx.copied # {} => phase = "Sparse" /\ tx.cursor \in Body \ tx.matching /\
+            tx'.copied \ tx.copied = {tx.cursor} /\ tx.nx = "Zero")
+      /\ (phase = "Sparse" /\ tx.cursor = 2 => UNCHANGED <<writtenRegions, tx.raw, tx.matching, tx.nx, tx.copied>>)
+      /\ (tx'.raw \ tx.raw # {} => phase = "ReadRaw" /\ tx'.raw \ tx.raw = {tx.cursor})
+      /\ (phase' = "ESP" => phase = (IF Updating THEN "System" ELSE "ReadNX"))
       /\ (phase' = "BackupGPT" => phase = "ESP" /\ operation = "Install")
-      /\ (phase' = "PrimaryGPT" => phase = "BackupGPT" /\ tx'.gpt[2] = "StandaloneV2")
+      /\ (phase' = "PrimaryGPT" => phase = "BackupGPT" /\ tx'.gpt[2] = "NativeAPFS")
       /\ (tx'.gpt[1] # tx.gpt[1] => phase = "PrimaryGPT" /\ "BackupGPT" \in writtenRegions)
       /\ (tx'.gpt[2] # tx.gpt[2] => phase = "BackupGPT")
       /\ (phase' = "Verify" => phase = (IF Updating THEN "ESP" ELSE "PrimaryGPT"))
+      /\ (phase = "Stopped" => ~tx.retried /\ tx'.retried /\ phase' = "Preflight" /\
+            UNCHANGED <<tx.gpt, tx.nx, tx.matching>> /\ tx'.verified = 0 /\ tx'.raw = {} /\ tx'.saved = "None")
     ]_vars
 
-\* Every scenario must reach its own outcome under fair host steps.
 Expected ==
-  CASE fault \in {"OK", "SameSystem", "BlankDisk", "Reinstall"} -> "Done"
+  CASE fault \in {"OK", "SameSystem", "BlankDisk", "Reinstall", "DifferentContainer"} \cup Retries -> "Done"
     [] fault \in {"AfterPrimary", "ReinstallCut"} -> "Recognized"
     [] OTHER -> "Rejected"
 DeploymentResolves ==
@@ -289,6 +361,9 @@ InterruptionCoverage ==
   /\ (phase = "Preflight" /\ fault \in GptCuts) ~> (phase = "Probe")
   /\ (phase = "Preflight" /\ fault = "AfterBackup") ~> (phase = "Probe" /\ tx.gpt[1] # tx.gpt[2])
   /\ (phase = "Preflight" /\ fault = "ReinstallCut") ~> (phase = "Probe" /\ tx.gpt = NewPair /\ "GPT" \notin writtenRegions)
-  /\ (phase = "Preflight" /\ fault \in BadInitReadback) ~> (phase = "Rejected" /\ tx.header = fault)
+  /\ (phase = "Preflight" /\ fault = "DataReadback") ~> (phase = "Rejected" /\ tx.raw = {1} /\ tx.nx = "Zero")
+  /\ (phase = "Preflight" /\ fault \in Retries /\ ~tx.retried) ~> (phase = "Stopped")
+  /\ (phase = "Stopped") ~> (phase = "Done" /\ tx.retried /\ tx.skipped = ShngRootBlocks)
+  /\ (phase = "Preflight" /\ fault \in {"ChangedStore", "ChangedGPT"}) ~> (phase = "Verify")
 
 =============================================================================

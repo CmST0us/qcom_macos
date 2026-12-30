@@ -82,7 +82,9 @@ static const char boot_log_dc_fmt_28[] __attribute__((section("__DATA_CONST,__co
 static const char boot_log_dc_fmt_29[] __attribute__((section("__DATA_CONST,__const"))) = "[mic regs] tx %x %x %x %x va %x %x %x swr %x %x %x %x %x %x %x pin %x slew %x";
 static const char boot_log_dc_fmt_30[] __attribute__((section("__DATA_CONST,__const"))) = "[timebase] frequency=%llu physical=%llu virtual=%llu absolute=%llu second=%llu scale=%u/%u";
 static const char boot_log_dc_fmt_31[] __attribute__((section("__DATA_CONST,__const"))) = "D st=%u hdr=%u gpt=%x/%x lba=%llx pres=%llu ld=%llu wr=%llu cm=%llu er=%llu pages=%llu";
+#if !__has_include(<Q8BNativeData.h>)
 static const char boot_log_dc_fmt_32[] __attribute__((section("__DATA_CONST,__const"))) = "DIO wb=%u rd=%llu/%lluM/%llums wr=%llu/%lluM/%llums gate=%llums max=%lluus fl=%llu/%llums/%llu tf=%llu";
+#endif
 static const char boot_log_dc_fmt_33[] __attribute__((section("__DATA_CONST,__const"))) = "A files=%d wr=%d same=%d fail=%d err=%d mount=%d/%d mount2=%d/%d mount3=%d/%d mount4=%d/%d mount5=%d/%d";
 static const char boot_log_dc_fmt_34[] __attribute__((section("__DATA_CONST,__const"))) = "K st=%d err=%x se=%x rom=%x fw=%dms irq=%d fr=%d rep=%x att=%x hall=%x en=%d i2c=%d/%x bus=%d cmd=%d auth=%x palm=%d";
 static const char boot_log_dc_fmt_35[] __attribute__((section("__DATA_CONST,__const"))) = "KP reports=%u idle=%u fingers=%u mixed=%u palms=%u/%u/%u beyond=%u more=%u pairs=%u travel=%u x%d-%d y%d-%d kept=%u";
@@ -186,9 +188,15 @@ extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
-extern volatile uint64_t native_ram_block_resident_bytes, native_ram_block_writes, native_ram_block_failures;
-extern uint8_t native_ram_block_seed_sha256[32];
-extern volatile uint64_t q8b_ram_syncs, q8b_ram_invalid, q8b_ram_offline;
+#if !__has_include(<Q8BNativeData.h>)
+extern volatile uint64_t native_ram_block_resident_bytes __attribute__((weak_import));
+extern volatile uint64_t native_ram_block_writes __attribute__((weak_import));
+extern volatile uint64_t native_ram_block_failures __attribute__((weak_import));
+extern uint8_t native_ram_block_seed_sha256[32] __attribute__((weak_import));
+extern volatile uint64_t q8b_ram_syncs __attribute__((weak_import));
+extern volatile uint64_t q8b_ram_invalid __attribute__((weak_import));
+extern volatile uint64_t q8b_ram_offline __attribute__((weak_import));
+#endif
 extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt_after __attribute__((weak_import));
@@ -253,6 +261,7 @@ extern volatile int native_gestalt_cache_status __attribute__((weak_import));
 extern volatile int native_ls_store_status __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_present __attribute__((weak_import));
 // Data disk I/O (RamBlock NativeRamBlock.cpp) and the store window's commands (ShengUfs NativeUfs.cpp), in mach_absolute_time ticks.
+#if !__has_include(<Q8BNativeData.h>)
 extern volatile uint64_t native_data_io_reads __attribute__((weak_import)), native_data_io_read_bytes __attribute__((weak_import)),
     native_data_io_read_ticks __attribute__((weak_import)), native_data_io_writes __attribute__((weak_import)),
     native_data_io_write_bytes __attribute__((weak_import)), native_data_io_write_ticks __attribute__((weak_import)),
@@ -260,6 +269,7 @@ extern volatile uint64_t native_data_io_reads __attribute__((weak_import)), nati
     native_data_flushes __attribute__((weak_import)), native_data_flush_ticks __attribute__((weak_import)),
     native_data_flush_blocks __attribute__((weak_import)), native_data_timer_flushes __attribute__((weak_import));
 extern volatile uint32_t native_data_write_back __attribute__((weak_import));
+#endif
 extern volatile uint64_t native_ufs_store_rd_ops __attribute__((weak_import)), native_ufs_store_rd_ticks __attribute__((weak_import)),
     native_ufs_store_wr_ops __attribute__((weak_import)), native_ufs_store_wr_ticks __attribute__((weak_import)),
     native_ufs_store_sync_ops __attribute__((weak_import)), native_ufs_store_sync_ticks __attribute__((weak_import)),
@@ -1041,7 +1051,9 @@ static void init_health(void) {
   if (log_display_on) boot_health.required |= Q8BHealthDisplay;
   if (PE_parse_boot_argn("q8b-usb", &usb, sizeof usb) && usb == 1)
     boot_health.required |= Q8BHealthUsb;
+#if !__has_include(<Q8BNativeData.h>)
   PE_parse_boot_argn("data-init-empty", &allow_fresh, sizeof allow_fresh);
+#endif
   if (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) &&
       !PE_parse_boot_argn("autoreset", &reset, sizeof reset))
     PE_parse_boot_argn("q8b-boot", &boot_health.attempt, sizeof boot_health.attempt);
@@ -1050,7 +1062,10 @@ static void init_health(void) {
 static unsigned health_observations(unsigned window, unsigned page, unsigned state) {
   unsigned observed = 0;
   if (__atomic_load_n(&init_ready, __ATOMIC_ACQUIRE)) observed |= Q8BHealthInit;
-  if (__atomic_load_n(&data_mounted, __ATOMIC_ACQUIRE) && !native_ram_block_failures &&
+  if (__atomic_load_n(&data_mounted, __ATOMIC_ACQUIRE) &&
+#if !__has_include(<Q8BNativeData.h>)
+      !native_ram_block_failures &&
+#endif
       &native_data_persist_header && &native_data_persist_gpt && &native_data_persist_gpt_after &&
       &native_data_persist_first_lba && &native_data_persist_pages && &native_data_persist_errors &&
       q8b_store_ready(state, native_data_persist_header, allow_fresh == 1, native_data_persist_gpt,
@@ -1107,11 +1122,15 @@ unsigned q8b_ui_status(char *row, unsigned cap) {
 
 void q8b_live_memory(char *row, unsigned cap) {
   // This board uses 16 KiB pages. Keep the UART independent of the UFS writer.
+  uint64_t ram_mib = 0, failures = 0;
+#if !__has_include(<Q8BNativeData.h>)
+  ram_mib = native_ram_block_resident_bytes >> 20;
+  failures = native_ram_block_failures;
+#endif
   int n = snprintf(row, cap, "free=%u wire=%u ram=%llu fail=%llu",
            &vm_page_free_count ? vm_page_free_count / 64 : 0,
            &vm_page_wire_count ? vm_page_wire_count / 64 : 0,
-           (unsigned long long)(native_ram_block_resident_bytes >> 20),
-           (unsigned long long)native_ram_block_failures);
+           (unsigned long long)ram_mib, (unsigned long long)failures);
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
   if (n > 0 && (unsigned)n + 1 < cap && q8b_footprint_status(row + n + 1, cap - n - 1))
     row[n] = ' ';
@@ -1288,7 +1307,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
       at = put(out, at, cap, row, sizeof row);
     }
   }
-  // The Data store's counters (NativeRamBlock), a row of their own: the ext slots they once shared are taken by other kits.
+  // Both native UFS and development RAM disks report Data I/O here.
   if (&native_data_persist_state && (native_data_persist_state || log_display_on)) {
     char row[400];
     snprintf(row, sizeof row, boot_log_dc_fmt_31, native_data_persist_state,
@@ -1297,7 +1316,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
              (unsigned long long)native_data_persist_syncs, (unsigned long long)native_data_persist_errors, (unsigned long long)native_data_persist_pages);
     at = put(out, at, cap, "[data]", 8);
     at = put(out, at, cap, row, sizeof row);
-    if (!native_data_persist_state) {
+#if !__has_include(<Q8BNativeData.h>)
+    if (!native_data_persist_state && &native_ram_block_resident_bytes && &native_ram_block_writes &&
+        &native_ram_block_failures && &native_ram_block_seed_sha256 && &q8b_ram_syncs &&
+        &q8b_ram_invalid && &q8b_ram_offline) {
       snprintf(row, sizeof row, "[q8b-ram] bytes=%llu wr=%llu fail=%llu",
                (unsigned long long)native_ram_block_resident_bytes,
                (unsigned long long)native_ram_block_writes,
@@ -1322,16 +1344,23 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
     }
     // Disk requests (count/MiB/ms, gate wait, longest in us), synchronize (count/ms/bitmap blocks, timer-started), store commands.
     if (&native_data_io_reads && &native_data_write_back) {
+#else
+    {
+#endif
       uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
 #define BL_MS(t) ((unsigned long long)boot_mach_ms(t))
 #define BL_US(t) ((unsigned long long)boot_mach_us(t))
       char io[560];
+#if __has_include(<Q8BNativeData.h>)
+      int n = snprintf(io, sizeof io, "DIO native-apfs");
+#else
       int n = snprintf(io, sizeof io, boot_log_dc_fmt_32,
                native_data_write_back, (unsigned long long)native_data_io_reads, (unsigned long long)(native_data_io_read_bytes >> 20),
                BL_MS(native_data_io_read_ticks), (unsigned long long)native_data_io_writes, (unsigned long long)(native_data_io_write_bytes >> 20),
                BL_MS(native_data_io_write_ticks), BL_MS(native_data_io_gate_ticks), BL_US(native_data_io_max_ticks),
                (unsigned long long)native_data_flushes, BL_MS(native_data_flush_ticks), (unsigned long long)native_data_flush_blocks,
                (unsigned long long)native_data_timer_flushes);
+#endif
       if (&native_ufs_store_rd_ops && n > 0 && (size_t)n < sizeof io)
         snprintf(io + n, sizeof io - (size_t)n, " ufs r=%llu/%llums w=%llu/%llums s=%llu/%llums umax=%lluus",
                  (unsigned long long)native_ufs_store_rd_ops, BL_MS(native_ufs_store_rd_ticks), (unsigned long long)native_ufs_store_wr_ops,

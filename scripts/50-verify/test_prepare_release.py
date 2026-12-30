@@ -1,11 +1,9 @@
 """Regression coverage for a clean checkout and a partially populated release cache."""
 import hashlib
 import importlib.util
-import os
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -74,39 +72,6 @@ class PrepareReleaseTests(unittest.TestCase):
         prepare.prepare_edl()
         with patch.object(prepare.subprocess, "run", side_effect=AssertionError("unexpected network access")):
             prepare.prepare_edl()
-
-    def test_orphaned_expanded_seed_never_generates_a_new_base(self):
-        directory = self.dl / "q8b-install"
-        directory.mkdir(parents=True)
-        with patch.object(prepare.subprocess, "run", side_effect=AssertionError("unexpected new seed")):
-            for name in ("data.dbr", "data.dbr.json"):
-                (directory / name).touch()
-                with self.assertRaisesRegex(ValueError, "基础模板"):
-                    prepare.prepare_seed(self.dl)
-                (directory / name).unlink()
-
-    def test_fresh_seed_excludes_trial_settings_and_retry_keeps_identity(self):
-        seed = self.dl / "q8b-data-seed/data.dbr"
-        trial = {"Q8B_DATA_RAMDISK": "trial", "Q8B_LAB_USER": "fixture", "Q8B_DATA_GIB": "1"}
-        self.dl.mkdir()
-
-        def create(command, *, env, check):
-            self.assertEqual(command, ["bash", "scripts/30-storage/make-data-seed.sh"])
-            self.assertFalse(trial.keys() & env.keys())
-            self.assertEqual(env["Q8B_DL_DIR"], str(self.dl))
-            seed.write_bytes(b"template")
-
-        def read_seed(path):
-            self.assertEqual(path.read_bytes(), b"template")
-            return SimpleNamespace(size=10 * 1024**3, sha256="digest", volume="uuid"), []
-
-        self.enterContext(patch.dict(os.environ, trial))
-        self.enterContext(patch.object(prepare.runpy, "run_path", return_value={"read_seed": read_seed}))
-        with patch.object(prepare.subprocess, "run", side_effect=create) as writer:
-            prepare.prepare_seed(self.dl)
-            prepare.prepare_seed(self.dl)
-            writer.assert_called_once()
-
 
 if __name__ == "__main__":
     unittest.main()

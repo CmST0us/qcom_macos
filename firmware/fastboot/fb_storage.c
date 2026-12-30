@@ -1,4 +1,5 @@
 #include "fb_storage.h"
+#include "../loader/boot_args.h"
 #include "../loader/kernel_volume.h"
 #include "../loader/boot_log_reader.h"
 
@@ -167,7 +168,7 @@ static EFI_STATUS write_esp_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path,
  * require exactly one Q8B ESP. Never combine handles from different LUNs. */
 static int find_esp(EFI_BOOT_SERVICES *bs, EFI_HANDLE source, EFI_HANDLE *handles,
                     UINTN count, struct boot_log_partition *esp) {
-    const EFI_GUID *guid = &q8b_v2[Q8B_EFI].unique;
+    const EFI_GUID *guid = &q8b_full[Q8B_EFI].unique;
     if (source && boot_log_path(bs, source, esp))
         return boot_log_equal(esp->hd->Signature, guid, sizeof(*guid));
     for (UINTN i = 0; i < count; i++) {
@@ -223,7 +224,7 @@ static int read_bootfail_count(fb_storage_t *stor) {
 }
 
 static int add_gpt_part(fb_storage_t *stor, const char *name, EFI_HANDLE handle,
-                        EFI_BLOCK_IO_PROTOCOL *bio, UINT64 size_bytes, int is_esp) {
+                        EFI_BLOCK_IO_PROTOCOL *bio, UINT64 size_bytes, const char *type) {
     if (!name[0] || stor->part_count >= FB_MAX_GPT_PARTS) return 0;
     for (UINTN i = 0; i < stor->part_count; i++) {
         if (stor->parts[i].bio == bio || cstr_eq_ci(stor->parts[i].name, name)) return 0;
@@ -238,7 +239,7 @@ static int add_gpt_part(fb_storage_t *stor, const char *name, EFI_HANDLE handle,
     dst->handle = handle;
     dst->bio = bio;
     dst->size_bytes = size_bytes;
-    dst->is_esp = is_esp;
+    dst->type = type;
     return 1;
 }
 
@@ -267,27 +268,33 @@ static int entry_named(const UINT8 *entry, const char *name) {
     return 1;
 }
 
-static int entry_matches(const UINT8 *entry, const char *name, const EFI_GUID *type,
-                         const EFI_GUID *unique, UINT64 first, UINT64 blocks) {
-    return boot_log_equal(entry, type, sizeof(EFI_GUID)) &&
-           boot_log_equal(entry + 16, unique, sizeof(EFI_GUID)) &&
+static int entry_matches(const UINT8 *entry, const char *name, const EFI_GUID *unique,
+                         UINT64 first, UINT64 blocks) {
+    return boot_log_equal(entry + 16, unique, sizeof(EFI_GUID)) &&
            rd_u64_le(entry + 32) == first && rd_u64_le(entry + 40) == first + blocks - 1 &&
            entry_named(entry, name);
 }
 
-/* v2 is identified by its roles, never by the absence of "userdata".
- * Legacy GPTs can have a smaller ESP, additional partitions or different
- * disk sizes. Their non-system entries are still visible to getvar. */
-static int matches_v2(const UINT8 *hdr, const UINT8 *entries, UINT64 scale) {
+/* Recovery also supports the old Data type in slot 3. Both versions
+ * expose only the system partition through the userdata write alias. */
+static int full_type_matches(const UINT8 *entry, UINTN slot) {
+    static const EFI_GUID data_type_v2 = {
+        0xe4499e69, 0xc08a, 0x5323, {0x8a, 0xf9, 0x97, 0x13, 0xdc, 0x7f, 0xcc, 0x57}
+    };
+    return boot_log_equal(entry, &q8b_full[slot].type, sizeof(EFI_GUID)) ||
+           (slot == Q8B_DATA && boot_log_equal(entry, &data_type_v2, sizeof(EFI_GUID)));
+}
+
+static int matches_full_layout(const UINT8 *hdr, const UINT8 *entries, UINT64 scale) {
     if (rd_u64_le(hdr + 32) != Q8B_LUN_BLOCKS * scale - 1 ||
-        rd_u64_le(hdr + 40) != q8b_v2[Q8B_EFI].first_4k * scale ||
+        rd_u64_le(hdr + 40) != q8b_full[Q8B_EFI].first_4k * scale ||
         rd_u64_le(hdr + 48) != (Q8B_LUN_BLOCKS - 256) * scale - 1 || mem_is_zero16(hdr + 56))
         return 0;
     for (UINTN i = 0; i < Q8B_PARTITIONS; i++) {
         const UINT8 *entry = entries + i * GPT_ENTRY_BYTES;
-        const struct q8b_partition *part = &q8b_v2[i];
-        if (rd_u64_le(entry + 48) ||
-            !entry_matches(entry, part->name, &part->type, &part->unique,
+        const struct q8b_partition *part = &q8b_full[i];
+        if (rd_u64_le(entry + 48) || !full_type_matches(entry, i) ||
+            !entry_matches(entry, part->name, &part->unique,
                            part->first_4k * scale, part->blocks_4k * scale)) return 0;
     }
     for (UINTN i = Q8B_PARTITIONS * GPT_ENTRY_BYTES; i < GPT_TABLE_BYTES; i++) {
@@ -296,16 +303,18 @@ static int matches_v2(const UINT8 *hdr, const UINT8 *entries, UINT64 scale) {
     return 1;
 }
 
+/* Legacy disks can have a smaller ESP and additional partitions. Reject
+ * any partial match to a dedicated system, Data or log before fallback. */
 static int legacy_layout(const UINT8 *entries, UINT64 scale) {
-    if (!boot_log_equal(entries, &q8b_v2[Q8B_EFI].type, 16) ||
-        !boot_log_equal(entries + 16, &q8b_v2[Q8B_EFI].unique, 16) ||
+    if (!full_type_matches(entries, Q8B_EFI) ||
+        !boot_log_equal(entries + 16, &q8b_full[Q8B_EFI].unique, 16) ||
         rd_u64_le(entries + 32) != 256 * scale || rd_u64_le(entries + 40) >= 131328 * scale) return 0;
     for (UINTN i = 1; i < BOOT_LOG_GPT_ENTRIES; i++) {
         const UINT8 *entry = entries + i * GPT_ENTRY_BYTES;
         for (UINTN slot = Q8B_SYSTEM; slot < Q8B_PARTITIONS; slot++) {
-            if (boot_log_equal(entry, &q8b_v2[slot].type, 16) ||
-                boot_log_equal(entry + 16, &q8b_v2[slot].unique, 16) ||
-                entry_named(entry, q8b_v2[slot].name)) return 0;
+            if (full_type_matches(entry, slot) ||
+                boot_log_equal(entry + 16, &q8b_full[slot].unique, 16) ||
+                entry_named(entry, q8b_full[slot].name)) return 0;
         }
         if (!mem_is_zero16(entry) && rd_u64_le(entry + 32) <= rd_u64_le(entries + 40)) return 0;
     }
@@ -341,8 +350,8 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
     const UINT64 first_usable = rd_u64_le(hdr + 40), last_usable = rd_u64_le(hdr + 48);
     if (first_usable < 2 + GPT_TABLE_BYTES / block || last_usable >= backup || first_usable > last_usable)
         goto done;
-    const int v2 = matches_v2(hdr, entries, scale);
-    const int legacy = !v2 && legacy_layout(entries, scale);
+    const int full = matches_full_layout(hdr, entries, scale);
+    const int legacy = !full && legacy_layout(entries, scale);
     /* Match each HD() to its actual entry on the ESP's parent, including
      * media geometry. Any duplicate or stale handle invalidates the scan. */
     for (UINTN i = 0; i < count; i++) {
@@ -366,13 +375,18 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
         }
         name[n] = 0;
         const int is_esp = part.handle == esp->handle;
-        if (!add_gpt_part(stor, name, part.handle, io, hd->PartitionSize * block, is_esp)) goto ambiguous;
-        if (is_esp && (v2 || legacy)) stor->part_efi = io;
-        if (v2 && hd->PartitionNumber == Q8B_SYSTEM + 1) stor->part_userdata = io;
-        if (legacy && cstr_eq_ci(name, "userdata") &&
-            ((hd->PartitionNumber == 2 && entry_matches(entry, "userdata", &linux_type, &q8b_userdata_guid,
+        // v2 and v3 have identical labels, lengths and partition IDs. Report
+        // APFS only for a verified v3 Data type so ESP rescue can disambiguate.
+        const char *type = is_esp ? "vfat" : "raw";
+        if (full && hd->PartitionNumber == Q8B_DATA + 1 &&
+            boot_log_equal(entry, &q8b_full[Q8B_DATA].type, sizeof(EFI_GUID))) type = "apfs";
+        if (!add_gpt_part(stor, name, part.handle, io, hd->PartitionSize * block, type)) goto ambiguous;
+        if (is_esp && (full || legacy)) stor->part_efi = io;
+        if (full && hd->PartitionNumber == Q8B_SYSTEM + 1) stor->part_userdata = io;
+        if (legacy && boot_log_equal(entry, &linux_type, sizeof(EFI_GUID)) &&
+            ((hd->PartitionNumber == 2 && entry_matches(entry, "userdata", &q8b_userdata_guid,
                                                         131328 * scale, 31114752 * scale)) ||
-             (hd->PartitionNumber == 3 && entry_matches(entry, "userdata", &linux_type, &q8b_dual_userdata_guid,
+             (hd->PartitionNumber == 3 && entry_matches(entry, "userdata", &q8b_dual_userdata_guid,
                                                         23658752 * scale, 7587328 * scale))))
             stor->part_userdata = io;
     }
@@ -486,7 +500,7 @@ int fb_storage_target_info(void *user, const char *target, const char **out_type
     fb_storage_t *stor = (fb_storage_t *)user;
     fb_gpt_part_t *gp = find_gpt_part(stor, target);
     if (gp) {
-        if (out_type) *out_type = gp->is_esp ? "vfat" : "raw";
+        if (out_type) *out_type = gp->type;
         if (out_size) *out_size = gp->size_bytes;
         return 1;
     }
@@ -506,8 +520,7 @@ int fb_storage_target_info(void *user, const char *target, const char **out_type
 void fb_storage_list_partitions(void *user, fb_part_emit_fn emit, void *emit_ctx) {
     fb_storage_t *stor = (fb_storage_t *)user;
     for (UINTN i = 0; i < stor->part_count; i++) {
-        emit(emit_ctx, stor->parts[i].name, stor->parts[i].is_esp ? "vfat" : "raw",
-             stor->parts[i].size_bytes);
+        emit(emit_ctx, stor->parts[i].name, stor->parts[i].type, stor->parts[i].size_bytes);
     }
     if (!find_gpt_part(stor, "efi") && stor->part_efi && stor->part_efi->Media) {
         UINT64 sz = (stor->part_efi->Media->LastBlock + 1ULL) * (UINT64)stor->part_efi->Media->BlockSize;
@@ -786,40 +799,21 @@ EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, EFI_HANDLE volume) {
     st = stor->bs->LocateProtocol((EFI_GUID *)&gUniXNULoaderProtocolGuid, NULL, (void **)&loader);
     if (EFI_ERROR(st) || !loader || !loader->Boot) return EFI_NOT_FOUND;
 
-    CHAR16 boot_args[1000];
+    CHAR16 boot_args[BOOT_ARGS_CAP];
     static const CHAR16 default_args[] =
         u"-v serial=3 vc-text=1 debug=0x14e -enable_kprintf_spam kt_fixed_zones=120 "
         u"-no_slto_panic use_contiguous_hint=0 timebase-hz=24000000 acm_fastsim=1 "
         u"kernel_stack_pages=2 window-auto=0 native-ufs-coherent=0";
     void *args_buf = NULL;
     UINTN args_sz = 0;
-    int got_args = 0;
-    if (!EFI_ERROR(read_esp_file(stor->bs, stor->root, u"\\EFI\\Q8B\\BOOT_ARGS.TXT",
-                                 &args_buf, &args_sz)) && args_buf && args_sz > 0) {
-        UINTN n = args_sz > 990 ? 990 : args_sz;
-        const char *src = (const char *)args_buf;
-        while (n > 0 && (src[n - 1] == '\r' || src[n - 1] == '\n' || src[n - 1] == ' ' || src[n - 1] == '\t' || src[n - 1] == '\0')) n--;
-        if (n > 0) {
-            for (UINTN i = 0; i < n; i++) {
-                unsigned char c = (unsigned char)src[i];
-                boot_args[i] = (c >= 0x20 && c <= 0x7e) ? (CHAR16)c : (CHAR16)' ';
-            }
-            boot_args[n] = 0;
-            got_args = 1;
-        }
-        stor->bs->FreePool(args_buf);
-    }
-    if (!got_args) {
-        UINTN i = 0;
-        while (default_args[i] && i < 999) { boot_args[i] = default_args[i]; i++; }
-        boot_args[i] = 0;
-    }
+    (void)read_esp_file(stor->bs, stor->root, u"\\EFI\\Q8B\\BOOT_ARGS.TXT", &args_buf, &args_sz);
+    copy_boot_args(boot_args, args_buf, args_sz, default_args);
+    if (args_buf) stor->bs->FreePool(args_buf);
 
     void *rd_buf = NULL;
     UINTN rd_sz = 0;
-    if (EFI_ERROR(read_esp_file(stor->bs, stor->root, u"\\EFI\\Q8B\\scratch-data.img", &rd_buf, &rd_sz))) {
-        rd_buf = NULL; rd_sz = 0;
-    }
+    if (!native_apfs(boot_args))
+        (void)read_esp_file(stor->bs, stor->root, u"\\EFI\\Q8B\\scratch-data.img", &rd_buf, &rd_sz);
 
     fb_storage_close(stor);
 
@@ -829,7 +823,7 @@ EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, EFI_HANDLE volume) {
     req.Volume = volume;
     req.KernelPath = Q8B_KERNEL_PATH;
     req.BootArgs = boot_args;
-    req.Ramdisk = rd_buf;
+    req.Ramdisk = rd_sz ? rd_buf : NULL;
     req.RamdiskSize = rd_sz;
 
     st = loader->Boot(loader, &req);

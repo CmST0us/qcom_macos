@@ -21,15 +21,17 @@ def build(release):
     info, health = RELEASE["verify_release"](release)
     if not health:
         raise ValueError("装机诊断需要使用 QBH1 的常驻启动器")
+    if info.get("layout_version") != esp.LAYOUT_VERSION:
+        raise ValueError("装机诊断需要原生 APFS Data 发布包")
     original = release / "esp.img"
     kernel = (WORK / "kernel/kernel.macho").read_bytes()
     expected = json.loads((WORK / "kernel/kernel.json").read_bytes())["candidate_sha256"]
     if hashlib.sha256(kernel).hexdigest() != expected:
         raise ValueError("装机内核与预链接记录不符")
     RELEASE["policy"].validate_kernel(kernel, gpu_mode=4, bench=True, **RELEASE["PROFILE"])
-    for marker in (b"q8b-boot\0", b"QBH1 attempt=", b"RESTART ERR", info["storage"]["data_volume_uuid"].encode()):
+    for marker in (b"q8b-boot\0", b"QBH1 attempt=", b"RESTART ERR"):
         if marker not in kernel:
-            raise ValueError("装机内核缺少启动回执、重启命令或对应的 Data UUID")
+            raise ValueError("装机内核缺少启动回执或重启命令")
     args = info["native_graphics"]["boot_args"].encode() + b" q8b-commission=1 log-sys=1 exec-log=1\n"
     if len(args) > 990:
         raise ValueError("装机参数超过 Q8BStart 的静态参数容量")

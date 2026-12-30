@@ -14,9 +14,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts" / name) for name in ("lib", "30-storage", "50-verify")]
 from artifact_publish import file_revision, media_writer, publication, write_receipt  # noqa: E402
-from ufs_layout import BLOCK, FULL, PACKAGE_FILES  # noqa: E402
+from ufs_layout import BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
 from ufs_sparse import Media  # noqa: E402
-from mk_esp_image import run_mtools, sha256_file  # noqa: E402
+from mk_esp_image import sha256_file  # noqa: E402
 
 KIT_FILES = (
     "scripts/40-deploy/os-install.py",
@@ -62,16 +62,14 @@ def stage_installer(release, out, candidate, pack):
     root = release / "userdata-root.img"
     before = file_revision(root)
     info, health = importlib.import_module("verify-resident-release").verify_release(release)
-    if not health or info.get("layout_version") != 2:
-        raise ValueError("Rebuild the Q8B GPT v2 release before packaging")
+    if not health or info.get("layout_version") != LAYOUT_VERSION:
+        raise ValueError("Rebuild the native APFS release before packaging")
     sha = info["sha256"][root.name]
     path = out / f"macos-system-{sha}.simg.xz"
     with root.open("rb") as source:
         header = source.read(BLOCK)
-    seed = run_mtools(["mcopy", "-i", str(release / "esp.img"), "::/EFI/Q8B/scratch-data.img", "-"], binary=True)
-    if hashlib.sha256(seed).hexdigest() != info["storage"]["data_sha256"]:
-        raise ValueError("Installation seed changed during packaging")
-    del seed
+    if sha256_file(release / DATA_IMAGE) != info["sha256"][DATA_IMAGE]:
+        raise ValueError("APFS installation image changed during packaging")
     if pack:
         packer = importlib.import_module("pack-system")
         path, index = packer.prepare_media(root, out, sha, None, staged=candidate.parent)

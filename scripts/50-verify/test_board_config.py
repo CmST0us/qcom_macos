@@ -100,7 +100,8 @@ class BoardConfigTests(unittest.TestCase):
                 line = next(line for line in self.base.splitlines() if line.startswith(key + "="))
                 self.reject(self.base.replace(line, f"{key}={value}"), key)
         self.reject(self.base + "\nQ8B_UFS_LAYOUT=2\n", "Q8B_UFS_LAYOUT")
-        self.reject(self.native.replace("Q8B_UFS_LAYOUT=2", "Q8B_UFS_LAYOUT=1"), "Q8B_UFS_LAYOUT")
+        self.reject(self.native.replace("Q8B_UFS_LAYOUT=3", "Q8B_UFS_LAYOUT=2"), "Q8B_UFS_LAYOUT")
+        self.reject(self.native.replace("Q8B_WANT_DATA_RAMDISK=0", "Q8B_WANT_DATA_RAMDISK=1"), "Q8B_WANT_DATA_RAMDISK")
         self.reject(self.native.replace("q8b-macos27-edl-adreno", "other"), "Q8B_TARGET_NAME")
 
     def test_cli_and_esp_reject_the_whole_file_on_error(self):

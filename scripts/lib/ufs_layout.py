@@ -1,4 +1,4 @@
-"""Q8B production LUN 0 layout. All LBAs, including the store bitmap, use 4 KiB."""
+"""Q8B production LUN 0 with an independent APFS container. LBAs use 4 KiB."""
 from dataclasses import dataclass
 import struct
 from uuid import UUID, uuid5
@@ -6,7 +6,10 @@ from xml.etree import ElementTree as ET
 import zlib
 
 BLOCK = 4096
-BITS_PER_BLOCK = 8 * BLOCK
+LAYOUT_VERSION = 3
+DATA_IMAGE = "macos-data.simg"
+OVERLAY_FIELDS = frozenset(("seed_identity", "data_volume_uuid", "data_uuid", "data_sha256"))
+APFS_TYPE = UUID("7C3457EF-0000-11AA-AA11-00306543ECAC")
 DISK_ID = UUID("8A4E5138-4200-4D41-834F-533237323032")
 EFI_TYPE = UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 EFI_ID = UUID("B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA")
@@ -21,21 +24,8 @@ TOOL_PINS = {
 }
 PACKAGE_FILES = ("LICENSE.lz4", "gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawprogram0.xml",
                  "patch0.xml", "flash-edl.sh", "flash-fastboot.sh", "esp.img", "userdata-root.img",
-                 "rawprogram-install.xml", "init-data-v2.bin", "install-ufs.py", "q8b_edl.py", "ufs_layout.py",
-                 "ufs_sparse.py", *TOOL_PINS)
-# An explicit, one-use request is distinguishable from a lost SHNGDATA header.
-INIT_DATA = b"Q8BINIT2".ljust(BLOCK, b"\0")
-
-
-def metadata_blocks(pages):
-    return 1 + (pages + BITS_PER_BLOCK - 1) // BITS_PER_BLOCK
-
-
-def usable_pages(blocks):
-    # p + ceil(p / BITS_PER_BLOCK) + one header <= blocks
-    if blocks < 3:
-        raise ValueError("SHNGDATA needs a header, bitmap and at least one page")
-    return (blocks - 1) * BITS_PER_BLOCK // (BITS_PER_BLOCK + 1)
+                 "rawprogram-install.xml", DATA_IMAGE, "install-ufs.py", "q8b_edl.py", "ufs_layout.py",
+                 "ufs_sparse.py", "apfs_partition.py", *TOOL_PINS)
 
 
 @dataclass(frozen=True)
@@ -50,8 +40,6 @@ class Layout:
                 for n in (self.total, self.efi_blocks, self.root_blocks, self.log_blocks))
                 or self.total > 0xffffffff or self.store_first >= self.log_first):
             raise ValueError("Invalid or unaligned UFS partition geometry")
-        if self.page_first + self.data_pages != self.log_first:
-            raise ValueError("SHNGDATA geometry would leave an unused block")
 
     @property
     def system_first(self):
@@ -71,7 +59,7 @@ class Layout:
 
     @property
     def data_pages(self):
-        return usable_pages(self.log_first - self.store_first)
+        return self.log_first - self.store_first
 
     @property
     def data_bytes(self):
@@ -79,14 +67,13 @@ class Layout:
 
     @property
     def metadata_blocks(self):
-        return metadata_blocks(self.data_pages)
+        return 0
 
     @property
     def page_first(self):
-        return self.store_first + self.metadata_blocks
+        return self.store_first
 
     def partitions(self):
-        # SHNGROOT and SHNGDATA are containers, not directly mountable APFS partitions.
         parts = []
         for label, first, end in (("efi", ALIGN, self.system_first),
                                   ("macos-system", self.system_first, self.store_first),
@@ -94,6 +81,8 @@ class Layout:
                                   ("q8b-log", self.log_first, self.total - ALIGN)):
             role = label.split("-")[-1]
             kind = EFI_TYPE if label == "efi" else uuid5(DISK_ID, "type-" + role)
+            if label == "macos-data":
+                kind = APFS_TYPE
             ident = EFI_ID if label == "efi" else uuid5(DISK_ID, "part-" + role)
             part = dict(label=label, first_lba=first, last_lba=end - 1, sectors=end - first,
                         type_guid=str(kind).upper(), guid=str(ident).upper())
@@ -103,7 +92,7 @@ class Layout:
         return parts
 
     def store(self):
-        return dict(store_first_lba=self.store_first, metadata_blocks=self.metadata_blocks,
+        return dict(data_mode="native-apfs", store_first_lba=self.store_first, metadata_blocks=self.metadata_blocks,
                     page_first_lba=self.page_first, data_pages=self.data_pages,
                     data_bytes=self.data_bytes, log_reserve_mib=self.log_reserve_mib)
 
@@ -144,7 +133,7 @@ class Layout:
         yield "EarlyLogClear", "zero_4k.bin", EARLY_LOG, 1
         yield "BootLogClear", "zero_4k.bin", self.log_first, 1
         if first_install:
-            yield "DataInit", "init-data-v2.bin", self.store_first, 1
+            yield "macos-data", DATA_IMAGE, self.store_first, self.data_pages
         yield "efi", "esp.img", ALIGN, self.efi_blocks
         yield "BackupGPT", "gpt_backup0.bin", self.total - 5, 5
         yield "PrimaryGPT", "gpt_main0.bin", 0, 6
@@ -155,7 +144,8 @@ class Layout:
             ET.SubElement(root, "program", SECTOR_SIZE_IN_BYTES=str(BLOCK), file_sector_offset="0",
                           filename=name, label=label, num_partition_sectors=str(count),
                           partofsingleimage="false", physical_partition_number="0",
-                          read_back_verify="false", sparse="false", start_byte_hex=hex(start * BLOCK),
+                          read_back_verify="false", sparse="true" if name == DATA_IMAGE else "false",
+                          start_byte_hex=hex(start * BLOCK),
                           start_sector=str(start))
         ET.indent(root)
         return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"

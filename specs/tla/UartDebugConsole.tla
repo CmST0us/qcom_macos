@@ -42,7 +42,7 @@ Legacy == [bench |-> FALSE, commission |-> 0, attempt |-> "Absent", fault |-> "T
 SignIn == [Legacy EXCEPT !.fault = "SignIn"]
 \* Vary one extra policy mismatch independently of build, opt-in and ID.
 ResidentCases == [bench : BOOLEAN, commission : 0..2, attempt : Tags \cup {"Zero", "Absent"},
-                  fault : {"None", "NoInitEmpty", "NoFua", "NoUsb", "NoDisplay",
+                  fault : {"None", "NoAPFS", "LegacyInit", "NoFua", "NoUsb", "NoDisplay",
                            "Reset", "AutoReset", "LoginTrace", "Radio", "Uart", "BuildTag", "TrialArgs"}]
 
 VARIABLES mode, uart, hid, buildTag, ram, persist, phase, packet, last, link, signal

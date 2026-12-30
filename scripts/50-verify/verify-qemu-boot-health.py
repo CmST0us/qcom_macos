@@ -209,6 +209,8 @@ def boot(disk, edk2, args, attempts, count, *, accepted=False):
 
     expect("BootMode", "STANDALONE_AUTO")
     expect("ArgsSource", "BOOT_ARGS.TXT")
+    if "q8b-apfs=1" in args.split():
+        expect("Ramdisk", "none")
     attempt = read_attempt(read_file(disk, "BOOT_FAIL.CNT"), count + 1)
     if attempt in attempts:
         raise ValueError(f"Reused attempt {attempt:016x}")
@@ -261,7 +263,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="qemu-boot-health-") as temp:
             with (Path(temp) / "disk.img").open("x+b") as disk, image.open("rb") as esp:
                 manifest = json.loads(image.with_name("build-info.json").read_bytes())
-                verify(disk, esp, edk2, full=manifest.get("layout_version") == 2)
+                verify(disk, esp, edk2, full=manifest.get("layout_version") in (2, 3))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"[qemu-boot-health] FAIL  {exc}", file=sys.stderr)
         return 1

@@ -24,6 +24,8 @@ docker/vendor/*
 *.a
 *.efi
 *.img
+*.simg
+*.simg.xz
 *.dmg
 *.aea
 *.dbr

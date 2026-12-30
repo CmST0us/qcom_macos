@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from uuid import UUID
 import zlib
 
 TESTS = Path(__file__).resolve().parent
@@ -102,6 +103,10 @@ def invalid_tables(original, old):
         yield bytes(data)
     yield old[:5 * BLOCK] + original[5 * BLOCK:]
     yield original[:5 * BLOCK] + old[5 * BLOCK:]
+    # The previous overlay occupied the very same LBAs as the APFS partition.
+    data = bytearray(original)
+    data[BLOCK + 256:BLOCK + 272] = UUID("E4499E69-C08A-5323-8AF9-9713DC7FCC57").bytes_le
+    yield refresh(data)
     for offset in (32, 40, 48, 56, 9 * BLOCK + 24, 9 * BLOCK + 32, 9 * BLOCK + 72):
         data = bytearray(original)
         data[offset] ^= 1
@@ -122,7 +127,7 @@ def invalid_tables(original, old):
         data = bytearray(original)
         data[offset] = 1
         yield refresh(data)
-    # No v2 role can redirect legacy tail writes, even when only the GUID or
+    # No v3 role can redirect legacy tail writes, even when only the GUID or
     # UTF-16 label survived and the type was cleared.
     for field, length in ((0, 16), (16, 16), (56, 72)):
         data = bytearray(old)
@@ -133,15 +138,37 @@ def invalid_tables(original, old):
     yield refresh(data)
 
 
+def superblock(*, oid=1, xid=23, kind=0x80000001, subtype=0, magic=b"NXSB", size=BLOCK,
+               blocks=FULL.data_pages, identity=bytes(range(16))):
+    page = bytearray(BLOCK)
+    struct.pack_into("<QQII4sIQ", page, 8, oid, xid, kind, subtype, magic, size, blocks)
+    page[72:88] = identity
+    page[-1] = 0xa5
+    low = high = 0
+    for (word,) in struct.iter_unpack("<I", page[8:]):
+        low = (low + word) % 0xffffffff
+        high = (high + low) % 0xffffffff
+    first = 0xffffffff - (low + high) % 0xffffffff
+    struct.pack_into("<II", page, 0, first, 0xffffffff - (low + first) % 0xffffffff)
+    return bytes(page)
+
+
 def main():
     primary, backup = FULL.gpt()
     original = primary[BLOCK:] + backup
-    assert len(original) == 10 * BLOCK and FULL.data_bytes == 109_801_422_848
+    assert len(original) == 10 * BLOCK and BLOCK == 4096
+    assert FULL.data_bytes == 109_804_781_568 and FULL.data_pages == 26_807_808
+    assert FULL.page_first == FULL.store_first == 4_430_080 and FULL.metadata_blocks == 0
+    assert FULL.store()["data_mode"] == "native-apfs" and FULL.log_first == 31_237_888
+    nx = superblock()
+    bad_nx = [bytes(BLOCK), b"SHNGDATA".ljust(BLOCK, b"\0"), b"Q8BINIT2".ljust(BLOCK, b"\0"), nx[:-1] + b"\0",
+              superblock(oid=2), superblock(xid=0), superblock(kind=1), superblock(subtype=1), superblock(identity=bytes(16)),
+              superblock(magic=b"APSB"), superblock(size=512), superblock(blocks=FULL.data_pages - 1),
+              superblock(blocks=FULL.data_pages + 1), superblock(blocks=(1 << 32) + FULL.data_pages)]
     old = legacy(original, False)
     invalid = list(invalid_tables(original, old))
     with tempfile.TemporaryDirectory(prefix="q8b-layout-") as tmp:
         work = Path(tmp)
-        ramblock = prepare_ramblock(work)
         (work / "Q8BWindows.inc").write_text(sections_of(DRIVER / "NativeUfs.cpp", [
             ("// ---- Persistent Data store window", 'extern "C" int native_ufs_query_desc'),
             ("// ---- Diagnostic log window", "// ---- UniPro attributes"),
@@ -150,31 +177,39 @@ def main():
         binary = work / "Q8BLayout"
         compiler = [os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                    "-I", work, "-I", DRIVER, "-I", ramblock]
+                    "-I", work, "-I", DRIVER]
         crypto = [] if sys.platform == "darwin" else ["-lcrypto"]
-        mount = work / "RamBlockMount"
-        lz4 = work / "test-lz4.o"
-        subprocess.run([os.environ.get("CC", "cc"), "-O2", "-c", work / "third_party/lz4/lib/lz4.c",
-                        "-o", lz4], check=True, timeout=60)
-        subprocess.run([*compiler, "-I", work / "third_party/lz4/lib", TESTS / "RamBlockMount.cpp",
-                        lz4, *crypto, "-o", mount], check=True, timeout=60)
-        subprocess.run([mount], check=True, timeout=30)
-        subprocess.run([*compiler, TESTS / "Q8BLayout.cpp", *crypto, "-o", binary], check=True, timeout=60)
+        subprocess.run([*compiler, "-pthread", TESTS / "Q8BLayout.cpp", *crypto, "-o", binary], check=True, timeout=60)
 
         def run(mode, image, reserve=32, persist=2):
             subprocess.run([binary, mode, str(reserve), str(persist)], input=image, check=True, timeout=30)
 
         run("invalid", b"".join(invalid))
-        run("split", original)
+        run("invalid-nx", original + b"".join(bad_nx))
+        run("split", original + nx)
+        run("no-apfs", original)
+        run("wrong-gpt", old, 1024)
         run("reserve", original, 1024)
         run("reserve", original, 0)
         run("reserve", original, (1 << 32) + 32)
         run("readonly", original, persist=1)
         run("off", original, persist=0)
+        run("off", original, persist=(1 << 32) + 2)
         run("legacy", old, 1024)
         run("dual", legacy(original, True), 1024)
         run("reserve", old, 32)
-        print(f"PASS: Q8B GPT v2, {len(invalid)} malformed tables, 102+ GiB Data, log isolation and legacy layouts")
+        print(f"PASS: Q8B GPT v3, {len(invalid)} malformed tables, {len(bad_nx)} invalid NXSBs, "
+              "native APFS publication, volume lookup, direct I/O, log isolation and legacy layouts", flush=True)
+
+        # Exercise the separate development RAM module only in its own binary.
+        ramblock = prepare_ramblock(work)
+        mount = work / "RamBlockMount"
+        lz4 = work / "test-lz4.o"
+        subprocess.run([os.environ.get("CC", "cc"), "-O2", "-c", work / "third_party/lz4/lib/lz4.c",
+                        "-o", lz4], check=True, timeout=60)
+        subprocess.run([*compiler, "-I", ramblock, "-I", work / "third_party/lz4/lib", TESTS / "RamBlockMount.cpp",
+                        lz4, *crypto, "-o", mount], check=True, timeout=60)
+        subprocess.run([mount], check=True, timeout=30)
 
 
 if __name__ == "__main__":

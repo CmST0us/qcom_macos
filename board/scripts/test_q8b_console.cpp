@@ -165,7 +165,7 @@ static void IOSleep(unsigned ms) {
 
 static void residentBoot() {
     args = {{"q8b-boot", 0x123456781234abcdull}, {"q8b-hid", 1}, {"data-persist", 2},
-            {"data-init-empty", 1}, {"data-fua", 1}, {"q8b-usb", 1}, {"log-display", 1}};
+            {"q8b-apfs", 1}, {"data-fua", 1}, {"q8b-usb", 1}, {"log-display", 1}};
     assert(!configureConsole() && !tag[0] && !networkAllowed);
     if (scenario == "resident") {
         assert(q8b_console_receipt("QBH1 test"));

@@ -52,6 +52,26 @@ class GraphTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return Engine(self.cache, self.runner).process(tasks or (self.first, self.last), explain=explain)
 
+    def test_native_publish_retires_only_the_known_v2_marker(self):
+        directory = self.work / "release"
+        directory.mkdir()
+        marker = directory / "init-data-v2.bin"
+        unrelated = directory / "other"
+        unrelated.write_bytes(b"keep")
+        task = Task("edl-bundle", ("build", "--data-image", "macos-data.simg"),
+                    outputs=(directory / "manifest",), publish=(directory, "--out-dir", ("manifest",)))
+        marker.write_bytes(b"unknown")
+        with self.assertRaisesRegex(ValueError, "retired Data marker"):
+            self.run_tasks(task)
+        self.assertEqual(marker.read_bytes(), b"unknown")
+        marker.write_bytes(b"Q8BINIT2".ljust(4096, b"\0"))
+        with self.assertRaisesRegex(RuntimeError, "abort"), self.runner.destination(task):
+            raise RuntimeError("abort")
+        self.assertTrue(marker.exists())
+        self.run_tasks(task)
+        self.assertFalse(marker.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+
     def test_reuse_follows_content_not_dates(self):
         self.run_tasks()
         self.assertEqual(self.runner.calls, ["compile", "link"])
@@ -191,6 +211,25 @@ class MakeTests(unittest.TestCase):
         self.assertNotIn("older", json.dumps(first))
         self.assertEqual(first["tasks"][-1]["backend"], "host")
         self.assertNotIn("--yes", json.dumps(first))
+
+    def test_native_apfs_is_install_media_only(self):
+        tasks = {task["name"]: task for task in self.plan("os-release")["tasks"]}
+        self.assertNotIn("test-ramblock-store", tasks)
+        self.assertNotIn("install-seed", tasks)
+        self.assertEqual(tasks["video-kernel"]["environment"]["Q8B_NATIVE_APFS"], "1")
+        self.assertEqual(tasks["apfs-data"]["outputs"], ["build/images/macos-data.simg"])
+        self.assertIn("mkbom", tasks["apfs-data"]["tools"])
+        self.assertEqual([name for name in tasks["apfs-data"]["inputs"] if name.startswith("third_party/")],
+                         ["third_party/UniXNU/out/ipsw/26C5035r/141-22233-021.dmg"])
+        self.assertEqual([key for key, task in tasks.items() if "apfs-data" in task["dependencies"]],
+                         ["edl-bundle"])
+        self.assertIn("--data-image", tasks["edl-bundle"]["command"])
+        for name in ("video-kernel", "stage", "esp-image", "edl-bundle", "os-package"):
+            self.assertNotRegex(json.dumps(tasks[name]), r"data\.dbr|scratch-data\.img|--data-ramdisk")
+        trial = self.plan("data-kernel")["tasks"][-1]
+        self.assertEqual(trial["environment"]["Q8B_NATIVE_APFS"], "0")
+        self.assertIn("test-ramblock-store", trial["dependencies"])
+        self.assertIn("dl/q8b-data-seed/data.dbr", trial["inputs"])
 
     def test_read_only_expansion_and_distinct_device_options(self):
         with tempfile.TemporaryDirectory(prefix="out with spaces ") as directory:

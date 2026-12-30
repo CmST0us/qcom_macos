@@ -15,7 +15,7 @@ from pathlib import Path
 
 import resident_package_policy
 from artifact_publish import file_revision, publication, write_receipt
-from ufs_layout import ARCHIVE, BLOCK, FULL, INIT_DATA, LOADER, NO_PATCH, TOOL_PINS
+from ufs_layout import ARCHIVE, BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, LOADER, NO_PATCH, OVERLAY_FIELDS, TOOL_PINS
 from mk_esp_image import image_config, adreno_metadata, read_adreno_esp, sha256_file
 
 EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
@@ -264,7 +264,7 @@ exec "${Q8B_PYTHON:-python3}" -B ./install-ufs.py "$@"
 INSTALL_FASTBOOT_SH = r'''#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-echo "Q8B GPT v2: EFI rescue only. Use the release matching the installed system and Data seed."
+echo "Q8B GPT v3: EFI rescue only. Use the release matching the installed system and native APFS layout."
 echo "Full installation via EDL: python3 -I -B Q8B-Install.zip --install --dry-run"
 case "$#:${1-}" in
   0:|1:--dry-run)
@@ -336,23 +336,24 @@ def check_target():
         raise SystemExit("EFI partition rescue requires ANDROID_SERIAL=tcp:<host>:<port>")
     if not SIZES["efi"] <= size("max-download-size") <= 0x24000000:
         raise SystemExit("Incompatible max-download-size for a single raw EFI download")
+    types = {"efi": "vfat", "macos-data": "apfs"}
     for label, expected in SIZES.items():
-        expect("partition-type:" + label, "vfat" if label == "efi" else "raw")
+        expect("partition-type:" + label, types.get(label, "raw"))
         if size("partition-size:" + label) != expected:
-            raise SystemExit(f"Incompatible GPT v2 partition-size:{label}")
+            raise SystemExit(f"Incompatible GPT v3 partition-size:{label}")
     # getvar also lists protected GPT entries. Only a validated disk exposes lun0=ok.
     status = [line for line in probe("oem", "status") if line.startswith(("esp=", "transport="))]
     if len(status) != 1 or not re.fullmatch(r"esp=ok lun0=ok auto_boot=(yes|no) gpt_parts=4", status[0]):
-        raise SystemExit("Q8B UEFI Fastboot did not confirm the GPT v2 LUN 0 target")
+        raise SystemExit("Q8B UEFI Fastboot did not confirm the GPT v3 LUN 0 target")
 
 
 def stage_esp(destination):
     image = Path("esp.img")
     info = json.loads(Path("build-info.json").read_bytes())
-    if (info["layout_version"] != 2 or info["layout"] != "standalone" or info["sector_size"] != 4096
+    if (info["layout_version"] != 3 or info["layout"] != "standalone" or info["sector_size"] != 4096
             or type(info["lun"]) is not int or info["lun"] != 0
             or info["boot_mode"] != "auto" or info["boot_profile"] != "adreno-metal"):
-        raise SystemExit("Expected a standalone Q8B GPT v2 release")
+        raise SystemExit("Expected a standalone Q8B GPT v3 release")
     metadata = image.lstat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != SIZES["efi"]:
         raise SystemExit("Invalid esp.img file or size")
@@ -395,20 +396,24 @@ INSTALL_SCRIPTS = {
     "q8b_edl.py": PROJECT / "scripts/lib/q8b_edl.py",
     "ufs_layout.py": PROJECT / "scripts/lib/ufs_layout.py",
     "ufs_sparse.py": PROJECT / "scripts/lib/ufs_sparse.py",
+    "apfs_partition.py": PROJECT / "scripts/lib/apfs_partition.py",
 }
 
 
 def install_files():
     primary, backup = FULL.gpt()
     return {"gpt_main0.bin": primary, "gpt_backup0.bin": backup, "zero_4k.bin": bytes(BLOCK),
-            "init-data-v2.bin": INIT_DATA,
             "rawprogram0.xml": FULL.xml(first_install=False),
             "rawprogram-install.xml": FULL.xml(first_install=True), "patch0.xml": NO_PATCH,
             "flash-edl.sh": INSTALL_EDL_SH.encode(), "flash-fastboot.sh": INSTALL_FASTBOOT_SH.encode(),
             **{name: path.read_bytes() for name, path in INSTALL_SCRIPTS.items()}}
 
 
-def write_install_files(directory):
+def write_install_files(directory, data_image):
+    from apfs_partition import validate_image
+
+    shutil.copyfile(data_image, directory / DATA_IMAGE)
+    validate_image(directory / DATA_IMAGE, FULL.data_pages)
     files = install_files()
     for name, data in files.items():
         (directory / name).write_bytes(data)
@@ -420,7 +425,7 @@ def write_install_files(directory):
         if not source.is_file() or sha256_file(source) != TOOL_PINS[name]:
             raise SystemExit(f"Missing or mismatched Q8B installer input: {name}")
         shutil.copyfile(source, directory / name)
-    return [*files, *TOOL_PINS]
+    return [*files, DATA_IMAGE, *TOOL_PINS]
 
 
 def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
@@ -435,16 +440,14 @@ def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
     data = meta["storage"]
     graphics = meta["native_graphics"]
     legacy = data.get("log_reserve_mib") == 1024
-    actual = adreno_metadata(staged, graphics["original_trustcache_sha256"], data["data_volume_uuid"],
+    actual = adreno_metadata(staged, graphics["original_trustcache_sha256"], data.get("data_volume_uuid"),
                          usb_host=usb_host, dpu_mode=dpu_mode, video=video, legacy=legacy)
-    if not legacy and "data_pages" in data:
-        from apfs_seed_layout import packed_ramdisk
-        identity = packed_ramdisk.seed_identity(*packed_ramdisk.regions(staged["scratch-data.img"]))
-        if (data.get("seed_identity") != identity or data["data_pages"] != FULL.data_pages
-                or data.get("log_reserve_mib") != FULL.log_reserve_mib):
-            raise SystemExit("M5 ESP has incompatible UFS geometry or seed identity")
+    if not legacy:
+        if ("scratch-data.img" in staged or OVERLAY_FIELDS.intersection(data)
+                or any(type(data.get(key)) is not type(value) or data[key] != value for key, value in FULL.store().items())):
+            raise SystemExit("Unexpected Data seed or inconsistent native APFS partition geometry")
     if (actual != graphics or any(type(graphics[k]) is not type(v) for k, v in actual.items())
-            or data["data_sha256"] != hashlib.sha256(staged["scratch-data.img"]).hexdigest()
+            or (legacy and data["data_sha256"] != hashlib.sha256(staged["scratch-data.img"]).hexdigest())
             or data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"]).hexdigest()):
         raise SystemExit("M5 ESP contents do not match the graphics or Data metadata")
     return staged
@@ -463,18 +466,31 @@ def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode, video=False):
     return target
 
 
+def retired_data_files(output):
+    """Retire only a known v2 initialization request during a v3 publication."""
+    marker = output / "init-data-v2.bin"
+    if not os.path.lexists(marker):
+        return ()
+    if (marker.is_symlink() or not marker.is_file() or marker.stat().st_size != BLOCK
+            or marker.read_bytes() != b"Q8BINIT2".ljust(BLOCK, b"\0")):
+        raise ValueError(f"Unexpected file at retired Data marker: {marker}")
+    return (marker.name,)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--esp-image", type=Path, required=True)
     ap.add_argument("--userdata-image", type=Path, required=True)
+    ap.add_argument("--data-image", type=Path, help="Sparse APFS partition for first installation")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--usb-fastboot", action="store_true")
     ap.add_argument("--usb-host", action="store_true")
     ap.add_argument("--copy-userdata", action="store_true", help="Copy userdata-root.img instead of creating a portable relative symlink")
     args = resident_package_policy.parse_standalone_args(ap)
 
-    with publication(args.out_dir, commit_last=("SHA256SUMS", "build-info.json")) as staged:
+    obsolete = retired_data_files(args.out_dir) if args.data_image else ()
+    with publication(args.out_dir, commit_last=("SHA256SUMS", "build-info.json"), optional=obsolete) as staged:
         summary = build_bundle(args, staged)
     print(f"[edl-bundle] PASS: {args.out_dir} ({summary})")
     return 0
@@ -505,7 +521,11 @@ def build_bundle(args, staged):
     if not args.userdata_image.is_file():
         raise SystemExit(f"missing userdata image: {args.userdata_image}")
 
-    inputs = (args.esp_image, args.userdata_image)
+    if bool(args.data_image) != native:
+        raise ValueError("Only the native APFS release requires --data-image")
+    inputs = [args.esp_image, args.userdata_image]
+    if native:
+        inputs.append(args.data_image)
     before = [file_revision(path) for path in inputs]
     esp_bytes = args.esp_image.stat().st_size
     ud_bytes = args.userdata_image.stat().st_size
@@ -520,7 +540,7 @@ def build_bundle(args, staged):
     if not native and ud_img_sectors > (ud_last - ud_first + 1 - 1024 - bootlog_blocks - 65536):
         raise SystemExit("userdata-root.img exceeds safe userdata capacity (must keep guard + export + BootLog)")
 
-    persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    persistent = native or cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
     if args.usb_host and not resident:
         raise SystemExit("USB host requires a standalone graphics image")
     if resident and (not persistent or cfg["Q8B_BOOT_MODE"] != "auto" or sector != 4096):
@@ -533,11 +553,11 @@ def build_bundle(args, staged):
             raise SystemExit("Rebuild the matching ESP before bundling")
     if persistent:
         if (profile == "cpu-metal") != ("cpu_graphics" in meta) or native != ("native_graphics" in meta):
-            raise SystemExit("Rebuild the ESP for the selected M3b, M4 or M5 profile")
+            raise SystemExit("Rebuild the ESP for the selected Data and graphics profile")
         if resident:
             if (meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
-                    or meta.get("fat_bps") != 512 or not meta.get("has_data_ramdisk")):
-                raise SystemExit("Resident graphics require a standalone 512-byte FAT ESP with Data")
+                    or meta.get("fat_bps") != 512 or meta.get("has_data_ramdisk") is not (profile == "cpu-metal")):
+                raise SystemExit("Resident EFI boot mode, FAT geometry or Data backend mismatch")
             if native:
                 validate_adreno_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
             else:
@@ -545,7 +565,7 @@ def build_bundle(args, staged):
         data = meta.get("storage", {})
         if native:
             if data.get("data_pages") != FULL.data_pages or data.get("log_reserve_mib") != FULL.log_reserve_mib:
-                raise SystemExit("Rebuild the M5 ESP for the full UFS layout")
+                raise SystemExit("Rebuild the Adreno ESP for the native APFS layout")
             with args.userdata_image.open("rb") as image:
                 root = image.read(BLOCK)
             if root[:8] != b"SHNGROOT" or root[24:56] != b"OS".ljust(32, b"\0"):
@@ -561,7 +581,7 @@ def build_bundle(args, staged):
             data = dict(data, store_first_lba=first)
     if native:
         args.copy_userdata = True
-        plan_files = write_install_files(staged)
+        plan_files = write_install_files(staged, args.data_image)
     else:
         gpt_main, gpt_backup = build_gpt_4k(total_sectors, efi_first, efi_last, ud_first, ud_last)
         (staged / "gpt_main0.bin").write_bytes(gpt_main)
@@ -632,7 +652,7 @@ def build_bundle(args, staged):
     if persistent:
         info["storage"] = data
     if native:
-        info.update(layout_version=2, partitions=FULL.partitions(), native_graphics=meta["native_graphics"])
+        info.update(layout_version=LAYOUT_VERSION, partitions=FULL.partitions(), native_graphics=meta["native_graphics"])
     elif resident:
         info["cpu_graphics"] = meta["cpu_graphics"]
     write_receipt(staged / "build-info.json", json.dumps(info, indent=2) + "\n")

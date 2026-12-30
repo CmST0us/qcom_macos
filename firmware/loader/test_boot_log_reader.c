@@ -156,7 +156,7 @@ static void setup(UINT32 block_size) {
     };
 }
 
-static void setup_v2(UINT32 block_size) {
+static void setup_full(UINT32 block_size) {
     UINT64 scale = 4096 / block_size;
     setup(block_size);
     partition(&macos_system, 2, &system_guid, 131328 * scale, 4298752 * scale, block_size);
@@ -281,61 +281,68 @@ static void test_identity(void) {
 
 static void test_dedicated_log(UINT32 block_size) {
     UINT64 scale = 4096 / block_size;
-    setup_v2(block_size);
+    setup_full(block_size);
     log_partition.media.ReadOnly = TRUE;
     log_partition.media.IoAlign = 65536;
     assert(attempt() == EFI_SUCCESS);
 
-    setup_v2(block_size);
+    /* The firmware may publish no Block I/O handle for the APFS container.
+     * Health still comes from the dedicated log at its own first block. */
+    setup_full(block_size);
+    fixture.devices[1] = &macos_system;
+    fixture.count = 3;
+    assert(attempt() == EFI_SUCCESS);
+
+    setup_full(block_size);
     partition(&extra, 4, &log_guid, 31237888 * scale, 8192 * scale, block_size);
     extra.path.lun = 1;
     fixture.devices[0] = &extra;
     fixture.devices[4] = &log_partition;
     assert(attempt() == EFI_SUCCESS);
 
-    setup_v2(block_size);
+    setup_full(block_size);
     log_partition.path.lun = 1;
     reject_before_read();
-    setup_v2(block_size);
+    setup_full(block_size);
     log_partition.path.hd.Signature[15] ^= 1;
     reject_before_read();
-    setup_v2(block_size);
+    setup_full(block_size);
     log_partition.path.hd.PartitionNumber = 5;
     reject_before_read();
-    setup_v2(block_size);
+    setup_full(block_size);
     log_partition.path.hd.PartitionStart += scale;
     reject_before_read();
-    setup_v2(block_size);
+    setup_full(block_size);
     log_partition.media.BlockSize = block_size == 512 ? 4096 : 512;
     reject_before_read();
-    setup_v2(block_size);
+    setup_full(block_size);
     macos_data.path.hd.PartitionSize--;
     reject_before_read();
-    setup_v2(block_size);
+    setup_full(block_size);
     macos_system.path.hd.Signature[0] ^= 1;
     reject_before_read();
     for (int delta = -1; delta <= 1; delta += 2) {
-        setup_v2(block_size);
+        setup_full(block_size);
         partition(&log_partition, 4, &log_guid, 31237888 * scale, 8192 * scale + delta, block_size);
         reject_before_read();
     }
     /* Neither enumeration order nor a disjoint extent can disambiguate
-     * legacy and v2 candidates on the same LUN. */
+     * legacy and dedicated log candidates on the same LUN. */
     for (unsigned i = 0; i < 2; i++) {
-        setup_v2(block_size);
+        setup_full(block_size);
         partition(&userdata, 2, &userdata_guid, 131328 * scale, 31106560 * scale, block_size);
         fixture.count = 3;
         fixture.devices[i] = &userdata;
         fixture.devices[1 - i] = &log_partition;
         reject_before_read();
     }
-    setup_v2(block_size);
+    setup_full(block_size);
     partition(&extra, 5, &log_guid, 32000000 * scale, 8192 * scale, block_size);
     reject_before_read();
-    setup_v2(block_size);
+    setup_full(block_size);
     partition(&log_partition, 4, &userdata_guid, 31237888 * scale, 8192 * scale, block_size);
     reject_before_read();
-    setup_v2(block_size);
+    setup_full(block_size);
     fixture.read_status = EFI_DEVICE_ERROR;
     assert(attempt() == EFI_DEVICE_ERROR && fixture.reads == 1);
 }

@@ -11,37 +11,43 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #include "RootCommandsBridge.cpp"
-#include "DirectDisk.h"
 #pragma GCC diagnostic pop
 #include "../RootLayout.h"
+#include "NativeUfsDataHost.h"
 
-struct IOLock {};
-static IOLock *IOLockAlloc () { static IOLock lock; return &lock; }
 extern "C" { unsigned long gPhysSize = 12256UL << 20; }
-static uint64_t reserveMiB, persistMode;
-static bool snapshot;
+static uint64_t reserveMiB, persistMode, apfsMode;
+static bool snapshot, ram, forceFua;
 static const char *PE_boot_args () { return ""; }
 static bool PE_parse_boot_argn (const char *key, void *out, size_t bytes)
 {
   uint64_t value = 1;
   if (!strcmp (key, "log-reserve")) value = reserveMiB;
   else if (!strcmp (key, "data-persist")) value = persistMode;
+  else if (!strcmp (key, "q8b-apfs")) value = apfsMode;
+  else if (!strcmp (key, "q8b-ram")) value = ram;
+  else if (!strcmp (key, "data-fua")) value = forceFua;
   else if (strcmp (key, "log") && (strcmp (key, "q8s") || !snapshot)) return false;
   assert (bytes == 4 || bytes == 8);
   memcpy (out, &value, bytes);
   return true;
 }
 
+#define NATIVE_UFS_SOURCE_API 1
 #include "Q8BWindows.inc"
+#include "../NativeUfsData.h"
 
 using Page = std::array<uint8_t, 4096>;
 static std::array<Page, 10> gpt;
-static Page manifest, buffer;
+static Page manifest, buffer, nx;
 static std::map<uint32_t, Page> medium;
 static uint32_t rootLba, lastLba, blockBytes, failLba;
-static unsigned writes, commands;
+static unsigned writes, commands, syncs;
+static bool changeBackup, lastFua, failSync;
+static std::atomic<bool> pauseWrite, inWrite;
+static NativeUfs provider;
 static constexpr uint32_t dataFirst = 4430080, logFirst = 31237888, logEnd = 31246080;
-static constexpr uint64_t pages = 26806988, storeBlocks = 26807808, logicalBytes = 109801422848ULL;
+static constexpr uint64_t storeBlocks = 26807808, logicalBytes = 109804781568ULL;
 
 static uint64_t io (unsigned operation, uint64_t address, uint64_t value, void *)
 {
@@ -59,13 +65,26 @@ static uint64_t io (unsigned operation, uint64_t address, uint64_t value, void *
     putBe32 (slot.data + 4, blockBytes);
     return 0;
   }
-  if (cmd[16] == 0x35) return 0;
+  if (cmd[16] == 0x35) {
+    if (failSync) rsp[7] = 2;
+    ++syncs;
+    return 0;
+  }
   const uint32_t first = loadBe32 (cmd + 18);
   const uint32_t count = (uint32_t (cmd[23]) << 8) | cmd[24];
   assert (count && count <= kDataMax / 4096 && loadBe32 (cmd + 12) == count * 4096);
   if (first == failLba) {
     rsp[7] = 2;
     return 0;
+  }
+  if (cmd[16] == 0x2a) {
+    lastFua = cmd[17] & 8;
+    if (pauseWrite) {
+      inWrite = true;
+      while (pauseWrite) std::this_thread::yield ();
+    }
+  } else if (changeBackup && first == dataFirst) {
+    gpt[9][16] ^= 1;
   }
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t lba = first + i;
@@ -92,14 +111,24 @@ static uint64_t io (unsigned operation, uint64_t address, uint64_t value, void *
 
 static void reset ()
 {
+  static IOLock slots;
   ufs_test_reset (io, 0x80000000);
+  gSlotLock = &slots;
   gStoreGeometry = {};
   gStoreRegionFirst = gStoreRegionBlocks = gLogRegionFirst = gLogRegionBlocks = 0;
   lastLba = 31246335;
   blockBytes = 4096;
   failLba = UINT32_MAX;
-  writes = commands = 0;
-  snapshot = false;
+  writes = commands = syncs = 0;
+  snapshot = ram = forceFua = changeBackup = lastFua = failSync = false;
+  inWrite = pauseWrite = false;
+  native_data_persist_state = 0;
+  native_data_persist_header = 9;
+  native_data_persist_gpt = native_data_persist_gpt_after = 0xff;
+  native_data_persist_first_lba = native_data_persist_pages = 0;
+  native_data_persist_loaded = native_data_persist_writes = 0;
+  native_data_persist_syncs = native_data_persist_errors = 0;
+  assert (!native_q8b_apfs_active ());
   medium.clear ();
 }
 
@@ -137,7 +166,7 @@ static void testRoot (RootLayout &layout)
     assert (findRootLayout (&layout, &why) && layout.manifestStatus == 4 && !layout.windows);
   }
   makeManifest ();
-  assert (findRootLayout (&layout, &why) && !layout.manifestStatus && layout.q8bV2);
+  assert (findRootLayout (&layout, &why) && !layout.manifestStatus && layout.q8bV3);
   assert (layout.userdataFirst == 131328 && layout.userdataLast == dataFirst - 1);
   assert (layout.windows == 2 && layout.window[1].offset + 4096 == 4297728ULL * 4096);
   --lastLba;
@@ -158,83 +187,231 @@ static void publish (const RootLayout &layout)
   assert (native_ufs_store_gpt_check () == 0);
 }
 
-struct Store {
-  bool read (uint64_t b, uint32_t n, void *p) { return native_ufs_store_read (b, n, p); }
-  bool write (uint64_t b, uint32_t n, const void *p) { return native_ufs_store_write (b, n, p); }
-  bool sync () { return native_ufs_store_sync (); }
+static void refuseData ()
+{
+  NativeUfsData disk;
+  const unsigned errors = native_data_persist_errors;
+  assert (!disk.start (&provider) && !native_q8b_apfs_active ());
+  assert (native_data_persist_state == 4 && native_data_persist_errors == errors + 1);
+  assert (!gStoreOpen && !gStoreRegionBlocks && !writes && !syncs);
+  assert (!native_ufs_store_open (storeBlocks, nullptr, nullptr));
+  disk.free ();
+}
+
+static void testAdmission (const RootLayout &layout)
+{
+  reset ();
+  publish (layout);
+  medium[dataFirst] = nx;
+  failLba = dataFirst;
+  refuseData ();
+  failLba = UINT32_MAX;
+  snapshot = true;
+  refuseData ();
+  assert (!q8b_snapshot_open (1));
+  snapshot = false;
+  ram = true;
+  refuseData ();
+  ram = false;
+  changeBackup = true;
+  refuseData ();
+  assert (native_data_persist_gpt == 0 && native_data_persist_gpt_after != 0);
+  gpt[9][16] ^= 1;
+  changeBackup = false;
+  for (unsigned copy : {0U, 1U, 5U, 9U}) {
+    gpt[copy][16] ^= 1;
+    assert (native_ufs_store_gpt_check () != 0);
+    refuseData ();
+    assert (!native_ufs_log_open (nullptr, nullptr, nullptr));
+    gpt[copy][16] ^= 1;
+  }
+  NativeUfsData unpublished;
+  unpublished.publish = false;
+  assert (!unpublished.start (&provider) && !native_q8b_apfs_active ());
+  assert (native_data_persist_state == 4 && !gStoreOpen && !gStoreRegionBlocks);
+  assert (!native_ufs_store_write (0, 1, buffer.data ()) && !writes);
+  unpublished.free ();
+}
+
+static void testVolume (NativeUfsData &disk)
+{
+  IOService container, otherDisk, foreign, volume, sibling;
+  container.parent = &disk;
+  container.type = "AppleAPFSContainer";
+  otherDisk.type = "IOBlockStorageDevice";
+  volume.parent = &container;
+  volume.type = "AppleAPFSVolume";
+  volume.media = true;
+  volume.properties[kIOMediaWritableKey] = kOSBooleanTrue;
+  // A cross-linked System volume can also appear among the descendants.
+  foreign = volume;
+  foreign.parent = &otherDisk;
+  sibling = volume;
+  sibling.properties[kIOMediaWritableKey] = kOSBooleanFalse;
+  disk.descendants = { &container, &foreign, &sibling };
+  dev_t dev;
+  char path[64];
+  uint64_t bytes;
+  auto missing = [&] (size_t size = 64) {
+    dev = 0;
+    bytes = 1;
+    path[0] = 'x';
+    assert (!native_q8b_apfs_volume (&dev, path, size, &bytes));
+    assert (dev == NODEV && !bytes && !path[0]);
+  };
+  missing ();
+  disk.descendants.push_back (&volume);
+  missing (); // BSD client has not attached yet.
+  OSNumber mjr, mnr;
+  OSString name;
+  mjr.value = 6;
+  mnr.value = 123;
+  name.value = "disk9s2";
+  volume.properties[kIOBSDNameKey] = &name;
+  volume.properties[kIOBSDMajorKey] = &mjr;
+  volume.properties[kIOBSDMinorKey] = &mnr;
+  assert (native_q8b_apfs_volume (&dev, path, sizeof ("/dev/disk9s2"), &bytes));
+  assert (dev == makedev (6, 123) && !strcmp (path, "/dev/disk9s2") && bytes == logicalBytes);
+  missing (sizeof ("/dev/disk9s2") - 1);
+  sibling.properties[kIOMediaWritableKey] = kOSBooleanTrue;
+  missing (); // Two writable volumes, even before the second BSD name appears.
+  sibling.inactive = true;
+  volume.media = false;
+  missing ();
+  volume.media = true;
+  volume.type = "AppleAPFSContainer";
+  missing ();
+  volume.type = "AppleAPFSVolume";
+  volume.properties[kIOMediaWritableKey] = kOSBooleanFalse;
+  missing ();
+  volume.properties[kIOMediaWritableKey] = kOSBooleanTrue;
+  name.value = "disk/../x";
+  missing ();
+  name.value = "disk9ss";
+  missing ();
+  name.value = "disk2s11";
+  mjr.value = 256;
+  missing ();
+  mjr.value = 6;
+  mnr.value = 0x1000000;
+  missing ();
+  mnr.value = 42;
+  auto *iterator = IORegistryIterator::iterateOver (&disk, 0, 0);
+  iterator->valid = false;
+  missing ();
+  iterator->valid = true;
+  disk.quiet = kIOReturnTimeout;
+  missing ();
+  disk.quiet = kIOReturnSuccess;
+  assert (native_q8b_apfs_volume (&dev, path, sizeof path, &bytes));
+  assert (dev == makedev (6, 42) && !strcmp (path, "/dev/disk2s11") && bytes == logicalBytes);
+  disk.descendants.clear ();
+}
+
+struct Completion {
+  unsigned calls = 0;
+  IOReturn status = kIOReturnError;
+  uint64_t bytes = 0;
+  static void complete (void *target, void *, IOReturn result, uint64_t done) {
+    auto *self = static_cast<Completion *> (target);
+    ++self->calls;
+    self->status = result;
+    self->bytes = done;
+  }
+  IOStorageCompletion callback () { return {this, complete, nullptr}; }
 };
 
-static void testOverlay ()
+static void testDirectIO (NativeUfsData &disk)
 {
-  Store store;
-  uint8_t identity[32] = {1};
-  assert (persist::windowBlocks (pages) == storeBlocks && persist::bitmapBlocks (pages) == 819);
-  assert (pages * 4096 == logicalBytes && persist::pageBlock (pages, 0) == 820);
-  std::vector<uint8_t> bitmap (819 * 4096);
-  persist::Overlay volume;
-  assert (volume.open (store, pages, identity, false, bitmap.data (), true, true) == persist::Open::Kept);
-  memcpy (medium[dataFirst].data (), "Q8BINIT2", 8);
-  assert (volume.open (store, pages, identity, false, bitmap.data (), false, true) == persist::Open::Fresh);
-  for (uint64_t page : {0ULL, 32767ULL, 32768ULL, 100ULL << 18, 26806987ULL}) {
-    buffer.fill (uint8_t (page + 1));
-    assert (volume.writePage (store, page, buffer.data ()));
-    assert (medium.at (dataFirst + 820 + page) == buffer);
-  }
-  assert (medium.count (logFirst - 1) && !medium.count (logFirst));
-  persist::Overlay resumed;
-  const uint64_t readOps = native_ufs_store_rd_ops;
+  UInt64 value;
+  bool flag;
+  assert (!disk.reportBlockSize (&value) && value == 4096);
+  assert (!disk.reportMaxValidBlock (&value) && value == storeBlocks - 1);
+  assert (!disk.reportMediaState (&flag, nullptr) && flag);
+  assert (!disk.reportWriteProtection (&flag) && !flag);
+  assert (!disk.getWriteCacheState (&flag) && flag == !forceFua);
+
+  Completion result;
+  IOStorageCompletion completion = result.callback ();
+  IOMemoryDescriptor descriptor;
+  descriptor.data.resize (33 * 4096);
+  IOStorageAttributes attributes = {};
+  auto request = [&] (uint64_t block, uint64_t count, IOReturn status, uint64_t done) {
+    result = {};
+    assert (disk.doAsyncReadWrite (&descriptor, block, count, &attributes, &completion) == kIOReturnSuccess);
+    assert (result.calls == 1 && result.status == status && result.bytes == done);
+  };
+  request (0, 1, kIOReturnSuccess, 4096);
+  assert (!memcmp (descriptor.data.data (), nx.data (), 4096));
+  assert (!writes && native_data_persist_loaded == 1);
   const unsigned before = commands;
-  assert (resumed.open (store, pages, identity, false, bitmap.data ()) == persist::Open::Resumed);
-  // Header and four bitmap reads. The host bridge has no direct DMA and
-  // splits the 819 bitmap blocks into 26 commands of at most 128 KiB each.
-  assert (native_ufs_store_rd_ops - readOps == 5 && commands - before == 27);
-  assert (resumed.present == 5 && resumed.has (pages - 1));
-  // The final 512-byte request must preserve the other seven sectors of the last page.
-  struct Sector {
-    uint8_t bytes[512] = {};
-    uint64_t read (uint64_t at, void *p, uint64_t n) { memcpy (p, bytes + at, n); return n; }
-    uint64_t copy (uint64_t at, const void *p, uint64_t n) { memcpy (bytes + at, p, n); return n; }
-  } sector;
-  SeedDisk seed = {};
-  seed.bytes = logicalBytes;
-  bool error = false;
-  Page stage;
-  sector.bytes[511] = 0xa7;
-  for (bool write : {true, false}) {
-    if (!write) sector.bytes[511] = 0;
-    assert (directDiskIO (seed, resumed, store, stage.data (), 1, write, logicalBytes - 512, 512, sector, &error) == 512);
-    assert (!error && sector.bytes[511] == 0xa7);
-    assert (directDiskIO (seed, resumed, store, stage.data (), 1, write, logicalBytes, 512, sector, &error) == 0);
+  for (unsigned direction : {kIODirectionIn, kIODirectionOut}) {
+    descriptor.direction = direction;
+    for (uint64_t block : {storeBlocks - 1, storeBlocks, UINT64_MAX}) {
+      assert (disk.doAsyncReadWrite (&descriptor, block, 2, nullptr, &completion) == kIOReturnBadArgument);
+      assert (disk.doSynchronize (block, 2, 0) == kIOReturnBadArgument);
+    }
+    for (uint64_t count : std::array<uint64_t, 3>{0, 34, UINT64_MAX})
+      assert (disk.doAsyncReadWrite (&descriptor, 0, count, nullptr, &completion) == kIOReturnBadArgument);
   }
-  assert (!memcmp (medium.at (logFirst - 1).data (), buffer.data (), 3584));
-  const unsigned committed = writes;
-  for (uint32_t rel : {1U, 257U, 513U, 769U, 801U}) {
-    failLba = dataFirst + rel;
-    assert (resumed.open (store, pages, identity, false, bitmap.data ()) == persist::Open::Failed);
-    assert (!resumed.active && !resumed.present && writes == committed);
-  }
+  descriptor.direction = 0;
+  assert (disk.doAsyncReadWrite (&descriptor, 0, 1, nullptr, &completion) == kIOReturnBadArgument);
+  assert (result.calls == 1 && commands == before);
+  descriptor.direction = kIODirectionOut;
+  request (0, 1, kIOReturnSuccess, 4096);
+  assert (medium.at (dataFirst) == nx && writes == 1 && lastFua == forceFua);
+  attributes.options = kIOStorageOptionForceUnitAccess;
+  descriptor.data.assign (33 * 4096, 0xa5);
+  descriptor.data.back () = 0x74;
+  request (storeBlocks - 33, 33, kIOReturnSuccess, 33 * 4096);
+  assert (lastFua && writes == 34 && native_data_persist_writes == 34 && !medium.count (logFirst));
+  assert (medium.at (logFirst - 33).front () == 0xa5 && medium.at (logFirst - 1).back () == 0x74);
+  assert (!disk.doSynchronize (0, 0, 0) && syncs == 1 && native_data_persist_syncs == 1);
+  descriptor.direction = kIODirectionIn;
+  descriptor.data.assign (33 * 4096, 0);
+  request (storeBlocks - 33, 33, kIOReturnSuccess, 33 * 4096);
+  assert (descriptor.data.front () == 0xa5 && descriptor.data.back () == 0x74);
+
+  // A synchronize cannot reach the transport until the pending write completes.
+  descriptor.direction = kIODirectionOut;
+  attributes.options = 0;
+  pauseWrite = true;
+  std::thread writer ([&] { request (2, 1, kIOReturnSuccess, 4096); });
+  while (!inWrite) std::this_thread::yield ();
+  std::thread flusher ([] { assert (native_q8b_apfs_sync ()); });
+  while (!sleepers) std::this_thread::yield ();
+  assert (syncs == 1);
+  pauseWrite = false;
+  writer.join ();
+  flusher.join ();
+  assert (syncs == 2 && !native_data_persist_errors && native_data_persist_state == 2);
+
+  failLba = dataFirst + 32;
+  request (0, 33, kIOReturnIOError, 32 * 4096);
+  assert (native_data_persist_errors == 1 && native_data_persist_state == 5);
+  descriptor.direction = kIODirectionIn;
+  request (32, 1, kIOReturnIOError, 0);
   failLba = UINT32_MAX;
-  assert (resumed.open (store, pages, identity, false, bitmap.data ()) == persist::Open::Resumed);
-  assert (resumed.present == 5 && writes == committed);
-  medium.at (dataFirst + 819).back () |= 0x80;
-  assert (resumed.open (store, pages, identity, false, bitmap.data ()) == persist::Open::Failed);
+  descriptor.shortCopy = true;
+  request (1, 1, kIOReturnIOError, 0);
+  const unsigned prior = writes;
+  descriptor.direction = kIODirectionOut;
+  request (1, 1, kIOReturnIOError, 0);
+  assert (writes == prior && native_data_persist_errors == 4);
+  failSync = true;
+  assert (disk.doSynchronizeCache () == kIOReturnIOError && native_data_persist_errors == 5);
+  failSync = false;
+  assert (native_data_persist_syncs == 2 && native_data_persist_state == 5);
 }
 
 static void testSplit (const RootLayout &layout, bool logFirstOpen)
 {
   reset ();
+  medium[dataFirst] = nx;
+  forceFua = logFirstOpen;
   publish (layout);
+  NativeUfsData disk;
   uint64_t first = 0, length = 0;
-  for (unsigned copy : {0U, 1U, 5U, 9U}) {
-    gpt[copy][16] ^= 1;
-    assert (native_ufs_store_gpt_check () != 0);
-    assert (!native_ufs_store_open (storeBlocks, &first, nullptr));
-    assert (!native_ufs_log_open (&first, &length, nullptr));
-    gpt[copy][16] ^= 1;
-  }
-  snapshot = true;
-  assert (!native_ufs_store_open (storeBlocks, &first, nullptr) && !q8b_snapshot_open (1));
-  snapshot = false;
   assert (!gStoreOpen && !gLogOpen && !first && !writes);
   for (bool log : {logFirstOpen, !logFirstOpen}) {
     if (log) {
@@ -243,10 +420,13 @@ static void testSplit (const RootLayout &layout, bool logFirstOpen)
       assert (!native_ufs_log_open (nullptr, nullptr, nullptr));
       if (logFirstOpen) assert (!hostInWindow (logFirst - 1, 1));
     } else {
-      for (uint64_t n : {uint64_t (0), persist::windowBlocks (2621440), storeBlocks - 1, storeBlocks + 1, UINT64_MAX})
+      for (uint64_t n : std::array<uint64_t, 6>{0, 2621521, storeBlocks - 1, storeBlocks, storeBlocks + 1, UINT64_MAX})
         assert (!native_ufs_store_open (n, nullptr, nullptr) && !gStoreOpen);
-      assert (native_ufs_store_open (storeBlocks, &first, nullptr));
-      assert (first == dataFirst && gStoreFirst == dataFirst && gStoreBlocks == storeBlocks);
+      assert (disk.start (&provider) && native_q8b_apfs_active ());
+      assert (gStoreFirst == dataFirst && gStoreBlocks == storeBlocks);
+      assert (native_data_persist_state == 2 && native_data_persist_header == 0 && !native_data_persist_errors);
+      assert (native_data_persist_first_lba == dataFirst && native_data_persist_pages == storeBlocks);
+      assert (!native_data_persist_gpt && !native_data_persist_gpt_after);
       assert (!native_ufs_store_open (storeBlocks, nullptr, nullptr));
       if (!logFirstOpen) assert (!hostInWindow (logFirst, 1));
     }
@@ -265,10 +445,16 @@ static void testSplit (const RootLayout &layout, bool logFirstOpen)
     assert (!hostInWindow (lba, 1));
   assert (!hostInWindow (logFirst - 1, 2) && !hostInWindow (logEnd - 1, 2));
   assert (commands == before);
-  if (logFirstOpen) testOverlay ();
+  testVolume (disk);
+  testDirectIO (disk);
   assert (native_ufs_log_write (0, 1, buffer.data ()) && native_ufs_log_write (8191, 1, buffer.data ()));
   assert (native_ufs_log_sync () && medium.count (logFirst) && medium.count (logEnd - 1));
   assert (!native_ufs_store_gpt_check ());
+  disk.stop (&provider);
+  assert (!native_q8b_apfs_active () && !native_q8b_apfs_sync () && disk.doSynchronizeCache () == kIOReturnNotReady);
+  assert (!gStoreOpen && !hostInWindow (dataFirst, 1) && !native_ufs_store_write (0, 1, buffer.data ()));
+  assert (native_ufs_log_write (0, 1, buffer.data ()));
+  disk.free ();
 }
 
 int main (int argc, char **argv)
@@ -291,8 +477,26 @@ int main (int argc, char **argv)
     return 0;
   }
   assert (findRootLayout (&layout, &why) && layout.manifestStatus == 0);
+  apfsMode = layout.q8bV3;
+  if (mode == "no-apfs" || mode == "wrong-gpt") {
+    apfsMode = !apfsMode;
+    assert (!prepareStoreGeometry (layout, &why) && !gStoreGeometry.valid);
+    assert (!native_ufs_store_open (2621521, nullptr, nullptr) && !gStoreOpen && !writes);
+    return 0;
+  }
+  if (mode == "invalid-nx") {
+    publish (layout);
+    while (fread (nx.data (), sizeof nx, 1, stdin) == 1) {
+      medium[dataFirst] = nx;
+      refuseData ();
+    }
+    assert (feof (stdin) && native_data_persist_errors);
+    return 0;
+  }
   if (mode == "split") {
+    assert (fread (nx.data (), sizeof nx, 1, stdin) == 1);
     testRoot (layout);
+    testAdmission (layout);
     testSplit (layout, true);
     testSplit (layout, false);
     return 0;
@@ -300,13 +504,14 @@ int main (int argc, char **argv)
   publish (layout);
   uint64_t first = 0, length = 0;
   if (mode == "legacy" || mode == "dual") {
-    assert (!layout.q8bV2 && layout.userdataFirst == rootLba && layout.userdataLast == logEnd - 1);
+    assert (!layout.q8bV3 && layout.userdataFirst == rootLba && layout.userdataLast == logEnd - 1);
     assert (native_ufs_store_open (2621521, &first, &why) && first == 28362415);
     assert (native_ufs_log_open (&first, &length, &why) && first == logFirst && length == 8192);
     assert (native_ufs_export_blocks () == 65536 && native_ufs_export_write (0, 1, buffer.data ()));
     assert (medium.count (31172352) && !hostInWindow (31172351, 1));
   } else {
-    assert (!native_ufs_store_open (layout.q8bV2 ? storeBlocks : 2621521, nullptr, &why));
+    if (layout.q8bV3) refuseData ();
+    assert (!native_ufs_store_open (layout.q8bV3 ? storeBlocks : 2621521, nullptr, &why));
     assert (!gStoreOpen && !gStoreRegionBlocks && !writes);
     assert (native_ufs_log_open (&first, &length, &why) == (mode != "reserve"));
     assert (!native_ufs_export_blocks ());

@@ -161,7 +161,7 @@ make desktop-verify CAPTURE_TAG=m3b-72765e2d
 
 ## 独立 EDL 和 Fastboot 包
 
-使用独占 LUN 0 的专用安装目标。先按 [USB Fastboot](../README.md#q8b-usb-fastboot) 准备救援输入，按[持久化 Data 输入](./persistent-data-boot.md)准备镜像与 Data 模板。`make -j1 Q8B_BACKEND=docker os-release` 生成含 VPU、USB-A 键鼠、USB-C 救援和 DPU 异步翻页的[个人安装包](../README.md#安装与更新)。独占盘布局和交付包用 [GPT v2](../README.md#独占-ufs-的-gpt-v2) 与[装机回读](../README.md#独占盘装机取证)核验。
+使用独占 LUN 0 的专用安装目标。先按 [USB Fastboot](../README.md#q8b-usb-fastboot) 准备救援输入，按[构建说明](../README.md#构建)准备固件与系统镜像。`make -j1 Q8B_BACKEND=docker os-release` 生成含 VPU、USB-A 键鼠、USB-C 救援和 DPU 异步翻页的[个人安装包](../README.md#安装与更新)。独占盘布局和交付包用 [GPT v3](../README.md#独占-ufs-的-gpt-v3) 与[装机回读](../README.md#独占盘装机取证)核验。
 
 12,256 MiB 的固定窗口使用 `vm_compressor=2 vm_compression_limit=294912 vm_max_num_swap_files=1 kern.compressor_pool_multiplier=3`。按 16 KiB 页计算，压缩池上限为 4.5 GiB。试启动和常驻构建共用这组参数。若串口停在 `Exit EBS`，先确认早期日志当前扇区和 SHLOG001 的本轮回执，参考[实机记录](./milestones.md#启动与发布)。
 
@@ -181,4 +181,4 @@ shasum -a 256 -c SHA256SUMS
 
 `DPU_MODE=3` 会为暂存目录、ESP 镜像目录和独立包追加 `-dpu3`，同步模式用 `DPU_MODE=2` 和 `-dpu2`。同一配置须贯穿构建、验收和刷写。选择 `DPU_MODE=0` 时对应 `q8b-macos27-edl-adreno-host-usb`。选择 `DPU_MODE=1` 或 `AQUA_MOTION=1` 仅用于限时试验。
 
-常驻 `adreno-metal` 固定 `q8b-gpu=4 q8b-metal=2 data-init-empty=1 data-persist=2`，使用 `AUTO_BOOT.FLAG` 和最终容量的稀疏 Data 种子。正式 addon 共 6 个文件，即挂载工具、发布标记和签名原生插件的 4 个文件。ZIP 在安装时建立本机管理员。GPT v2 个人首启从已提交的 Data 续用，工程空白卷需要一次性 `Q8BINIT2` 标记。板端设置助理的首次设密仍受 [APFS 兼容性问题](./desktop-graphics-session.md#ufs-首次建账与下一次冷启动) 影响。
+常驻 `adreno-metal` 固定 `q8b-gpu=4 q8b-metal=2 q8b-apfs=1 data-persist=2`，使用 `AUTO_BOOT.FLAG` 启动。正式 addon 共 6 个文件，包括挂载工具、发布标记和签名原生插件的 4 个文件。首装时将稀疏 APFS 写入完整 Data 分区，开机后由板端设置助理创建账户。既有[板端建账记录](./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间)来自 GPT v2。

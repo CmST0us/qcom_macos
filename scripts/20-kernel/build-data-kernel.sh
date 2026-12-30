@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
-# Build the seed-bound kernel separately from the recovery kernel.
+# Native installations discover the APFS volume on UFS. RAM trials use a separate provider.
 set -euo pipefail
 source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 cd "$REPO_ROOT"
 export Q8B_DL_DIR="${Q8B_DL_DIR:-$REPO_ROOT/dl}"
 if [[ "$Q8B_DL_DIR" != /* ]]; then Q8B_DL_DIR="$REPO_ROOT/$Q8B_DL_DIR"; fi
-seed="${Q8B_DATA_RAMDISK:-$Q8B_DL_DIR/q8b-data-seed/data.dbr}"
-[ -s "$seed" ] || die "先用 make data-seed 准备 Data 种子"
+seed=""
+steps=(kernel)
+extra=()
+if [ "${Q8B_NATIVE_APFS:-0}" = 1 ]; then
+    [ -z "${Q8B_DATA_RAMDISK:-}" ] || die "原生 APFS 与 RAM Data 参数冲突"
+    provider="$BOARD_DIR/package/BootPayload"
+    export CPATH="$provider"
+else
+    provider="$BUILD_DIR/data-boot/RamBlock"
+    seed="${Q8B_DATA_RAMDISK:-$Q8B_DL_DIR/q8b-data-seed/data.dbr}"
+    [ -s "$seed" ] || die "先用 make data-seed 准备试验卷"
+    steps+=(runtime)
+    extra=(--data-ramdisk "$seed" --trust-cache "$BUILD_DIR/data-boot/runtime/original.trustcache")
+fi
 out="$BUILD_DIR/data-boot/unixnu"
 if [ "${Q8B_BUILD_ADRENO:-0}" = 1 ]; then
     out="$BUILD_DIR/adreno/unixnu"
@@ -15,18 +27,14 @@ if [ "${Q8B_BUILD_ADRENO:-0}" = 1 ]; then
     export Q8B_VIDEO_FIRMWARE="$Q8B_DL_DIR/q8b-video"
 fi
 source "$SCRIPTS_DIR/20-kernel/kernel-workspace.sh"
-opts=(-D "$BOARD_DIR" --out "$out" --local-module "driver:RamBlock=$BUILD_DIR/data-boot/RamBlock")
+opts=(-D "$BOARD_DIR" --out "$out" --local-module "driver:RamBlock=$provider")
 "${unixnu[@]}" defconfig q8b_macos_defconfig "${opts[@]}"
-"${unixnu[@]}" build kernel runtime "${opts[@]}" \
-    --kernelcache "$IPSW_DIR/kernelcache.decompressed" --data-ramdisk "$seed" \
-    --trust-cache "$BUILD_DIR/data-boot/runtime/original.trustcache"
+"${unixnu[@]}" build "${steps[@]}" "${opts[@]}" \
+    --kernelcache "$IPSW_DIR/kernelcache.decompressed" ${extra[@]+"${extra[@]}"}
 python3 - "$UNIXNU_DIR" "$work" "$seed" <<'PY'
 from pathlib import Path
 import hashlib, json, sys
-tree, work, seed = map(Path, sys.argv[1:])
-sys.path.insert(0, str(tree / 'scripts'))
-from unixnu.runtime import seed_uuid
-volume = seed_uuid(tree, seed)
+tree, work = map(Path, sys.argv[1:3])
 directory = work / 'kernel'
 mapping = json.loads((directory / 'kernel.map.json').read_text())
 report = json.loads((directory / 'kernel.json').read_text())
@@ -38,6 +46,15 @@ with (directory / 'kernel.macho').open('rb') as kernel:
     if report['candidate_sha256'] != hashlib.file_digest(kernel, 'sha256').hexdigest():
         raise SystemExit("Prelink report does not match kernel.macho")
 print("Prelink complete, no conflicts, unresolved closure references or stubs")
+if not sys.argv[3]:
+    kernel = (directory / "kernel.macho").read_bytes()
+    if b"Q8B native APFS Data" not in kernel or b"Q8BINIT2" in kernel or b"SHNGDATA" in kernel:
+        raise SystemExit("Expected the native APFS kernel without a Data overlay")
+    print("Q8B Data: native APFS on UFS")
+    sys.exit(0)
+sys.path.insert(0, str(tree / 'scripts'))
+from unixnu.runtime import seed_uuid
+volume = seed_uuid(tree, Path(sys.argv[3]))
 for path in [work / '.config', work / 'tree/build/xnu/owner-data-volume.h', work / 'kernel/kernel.macho']:
     if volume.encode() not in path.read_bytes():
         raise SystemExit(f"Data UUID mismatch in {path.name}")

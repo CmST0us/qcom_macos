@@ -338,7 +338,7 @@ extern "C" void q8b_gpu_init() {
         if (unused != 1 || !arg("q8b-uart", 1) || !arg("data-persist", 0) ||
             !PE_parse_boot_argn("autoreset", &seconds, sizeof seconds) ||
             seconds < 100 || seconds > 1440) return;
-    } else if (selected != 4 || !arg("data-persist", 2) || !arg("data-init-empty", 1) ||
+    } else if (selected != 4 || !arg("data-persist", 2) || !arg("q8b-apfs", 1) ||
                PE_parse_boot_argn("autoreset", &seconds, sizeof seconds) ||
                PE_parse_boot_argn("q8b-uart", &unused, sizeof unused) ||
                PE_parse_boot_argn("q8b-login-trace", &unused, sizeof unused)) {

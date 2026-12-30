@@ -133,23 +133,6 @@ def prepare_system(system_dir):
     build_darwinboot(edk)
 
 
-def prepare_seed(downloads):
-    base = ensure_directory(downloads, Path("q8b-data-seed")) / "data.dbr"
-    if not base.exists() and not base.is_symlink():
-        expanded = downloads / "q8b-install/data.dbr"
-        if expanded.exists() or expanded.with_suffix(".dbr.json").exists():
-            raise ValueError(f"已有扩容种子或回执，请恢复配套的基础模板  {base}")
-        env = dict(os.environ, Q8B_PYTHON=sys.executable, Q8B_DL_DIR=str(downloads))
-        for key in ("Q8B_DATA_RAMDISK", "Q8B_DATA_GIB", "Q8B_LAB_USER", "Q8B_LAB_PASSWORD"):
-            env.pop(key, None)
-        subprocess.run(["bash", "scripts/30-storage/make-data-seed.sh"], env=env, check=True)
-    grow = runpy.run_path(str(SCRIPTS / "30-storage/grow-data-seed.py"))
-    seed, _ = grow["read_seed"](base)
-    if seed.size != 10 * 1024**3:
-        raise ValueError(f"需要 10 GiB Data 模板  {base}")
-    print(f"[prepare] Data  {seed.volume}  {seed.sha256}", flush=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--firmware-dir", required=True, type=Path)
@@ -167,7 +150,6 @@ def main():
     from unixnu.util import Error
     try:
         prepare_system(args.system_dir)
-        prepare_seed(downloads)
     except Error as error:
         raise ValueError(str(error)) from error
     print("[prepare] PASS  ./unixnu docker build  →  ./unixnu build --backend docker")

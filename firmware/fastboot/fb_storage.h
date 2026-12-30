@@ -11,7 +11,7 @@ typedef struct {
     EFI_HANDLE handle;
     EFI_BLOCK_IO_PROTOCOL *bio;
     UINT64 size_bytes;
-    int is_esp;
+    const char *type;
 } fb_gpt_part_t;
 
 typedef struct {

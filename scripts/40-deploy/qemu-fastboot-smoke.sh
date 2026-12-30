@@ -176,6 +176,7 @@ with log_path.open("wb") as lf:
             "product: Q8B-SC8280XP",
             "serialno: Q8B-MACOS-01",
             "max-download-size: 0x24000000",
+            "partition-type:macos-data: apfs",
             *(f"partition-size:{name}: {size:#x}" for name, size in sizes.items()),
         ):
             if not any(line.rstrip().endswith(needle) for line in out_all.splitlines()):
@@ -243,4 +244,4 @@ files="$(MTOOLS_SKIP_CHECK=1 mdir -a -b -i "$ESP_IMG" ::/EFI/Q8B/)"
 if grep -Eqi '/(ENTER_FASTBOOT\.FLAG|BOOT_FAIL\.CNT)$' <<<"$files"; then
   die "ESP 留有已消费的 Fastboot 请求或已清除的启动计数"
 fi
-log "PASS: TCP4 Fastboot GPT v2, bootargs and macos-system readback, Data and log protection"
+log "PASS: TCP4 Fastboot GPT v3, bootargs and macos-system readback, APFS Data and log protection"

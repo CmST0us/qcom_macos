@@ -556,7 +556,7 @@
 +    } else {
 +        uint32_t metal = 0, initial = 0, timer = 0;
 +        if (persist != 2 || !PE_parse_boot_argn("q8b-metal", &metal, sizeof metal) || metal != 2 ||
-+            !PE_parse_boot_argn("data-init-empty", &initial, sizeof initial) || initial != 1 ||
++            !PE_parse_boot_argn("q8b-apfs", &initial, sizeof initial) || initial != 1 ||
 +            PE_parse_boot_argn("autoreset", &timer, sizeof timer)) return;
 +        IOLog("[q8b-vpu] resident Metal profile\n");
 +    }

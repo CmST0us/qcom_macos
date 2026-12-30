@@ -15,14 +15,17 @@ import zlib
 spec = importlib.util.spec_from_file_location("resident_capture_verify", Path(__file__).with_name("verify-resident-capture.py"))
 capture_verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(capture_verify)
+from apfs_seed_layout import fletcher64
 
 ARGS = ("-v native-ufs-root=1 native-ufs-coherent=0 data-init-empty=1 data-persist=2 "
         "data-fua=1 log-reserve=1024 log=1 log-display=1 q8b-usb=1 q8b-dpu=3")
 V2_ARGS = ARGS.replace("log-reserve=1024", "log-reserve=32")
+NATIVE_ARGS = V2_ARGS.replace("data-init-empty=1", "q8b-apfs=1")
 PAGE = 4096
 SIZE = 10 << 30
 V2_PAGES = 26_806_988
 V2_SIZE = 109_801_422_848
+NATIVE_PAGES = 26_807_808
 PRIVATE = "sensitive-fixture-never-echo"
 
 
@@ -60,6 +63,14 @@ def store(bits=5, generation=1, identity=None, *, pages=SIZE // PAGE):
     struct.pack_into("<8sIIQ32sI", data, 0, b"SHNGDATA", 1, 64, pages, identity, generation)
     struct.pack_into("<I", data, 60, zlib.crc32(data[:60]))
     data[PAGE:] = bits.to_bytes(bitmap_bytes, "little")
+    return data
+
+
+def superblock(xid=10, identity=1, pages=NATIVE_PAGES):
+    data = bytearray(PAGE)
+    struct.pack_into("<QQII4sIQ", data, 8, 1, xid, 0x80000001, 0, b"NXSB", PAGE, pages)
+    data[72:88] = identity.to_bytes(16, "big")
+    data[:8] = fletcher64(data[8:])
     return data
 
 
@@ -132,6 +143,19 @@ class CaptureTests(unittest.TestCase):
         return SimpleNamespace(st_mode=stat.S_IFREG, st_size=sizes[path.name], st_dev=1,
                                st_ino=2, st_mtime_ns=3, st_ctime_ns=4)
 
+    def native_capture(self, name="first", detailed=False):
+        resume = name == "next"
+        attempt = 42 if resume else 41
+        args = NATIVE_ARGS + (" log-sys=1" if detailed else "")
+        files = esp(attempt, args, accepted=resume, image=b"")
+        del files["scratch-data.img"]
+        files["XNU_PREBOOT.LOG"] = files["XNU_PREBOOT.LOG"].replace(b"Ramdisk: 0 bytes", b"Ramdisk: none")
+        self.fat[name] = files
+        detail = V2_DETAIL.replace("st=3 hdr=1", "st=2 hdr=0").replace("pres=2", "pres=0")
+        detail = detail.replace("26806988", str(NATIVE_PAGES))
+        self.inputs[name] = {"store.bin": superblock(xid=attempt),
+                             "logwin.bin": log(attempt, 2, attempt + 100, detail=detail if detailed else "", v2=True)}
+
     def mtools(self, cmd, *, binary=False):
         files = self.fat[Path(cmd[cmd.index("-i") + 1]).parent.name]
         if cmd[0] == "mdir":
@@ -185,6 +209,36 @@ class CaptureTests(unittest.TestCase):
         self.cli("--capture", "first", passed=False)
         struct.pack_into("<2I", raw, 136, 0, 32768)
         seal(raw)
+        self.cli("--capture", "first", passed=False)
+
+    def test_native_pair_tracks_apfs_identity_across_checkpoints(self):
+        self.native_capture()
+        self.native_capture("next", detailed=True)
+        args = ("--capture", "next", "--previous", "first", "--expect", "resume")
+        result = self.cli(*args)
+        self.assertEqual((result["layout_version"], result["data_mode"], result["metadata_blocks"]),
+                         (3, "native-apfs", 0))
+        self.assertEqual((result["page_first_lba"], result["pages"], result["xid"]), (4430080, NATIVE_PAGES, 42))
+        self.assertEqual(result["data_counters"], {"wr": 22, "cm": 8})
+        self.assertNotIn("added_pages", result)
+        self.assertIsNone(result["present"])
+        self.assertTrue(result["paired"])
+        for bad in (superblock(xid=40), superblock(xid=42, identity=2), superblock(identity=0),
+                    superblock(pages=V2_PAGES), store(pages=V2_PAGES), bytes(PAGE)):
+            with patch.dict(self.inputs["next"], {"store.bin": bad}):
+                self.cli(*args, passed=False)
+
+    def test_native_rejects_overlay_and_bad_header(self):
+        self.native_capture()
+        data, files = self.inputs["first"], self.fat["first"]
+        for extra in ({"scratch-data.img": V2_SEED}, {"BOOT_ARGS.TXT": V2_ARGS.encode()},
+                      {"BOOT_ARGS.TXT": (NATIVE_ARGS + " data-init-empty=1").encode()},
+                      {"XNU_PREBOOT.LOG": files["XNU_PREBOOT.LOG"].replace(b"none", b"0 bytes")}):
+            with patch.dict(files, extra):
+                self.cli("--capture", "first", passed=False)
+        with patch.dict(data, {"logwin.bin": log(state=3, v2=True)}):
+            self.cli("--capture", "first", passed=False)
+        data["store.bin"][200] ^= 1
         self.cli("--capture", "first", passed=False)
 
     def test_v2_resident_geometry_and_last_page(self):

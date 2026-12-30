@@ -7,6 +7,7 @@ BOOT_MODE="oneshot"
 adreno_kernel=0
 dpu_mode=""
 custom_kernel_paths=0
+custom_ramdisk=0
 EXTRA_ARGS=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -21,7 +22,10 @@ while [ "$#" -gt 0 ]; do
     --kernel|--vroot|--unixnu-out)
       custom_kernel_paths=1
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --trust-cache|--data-ramdisk|--unique-chip-id|--out-dir|--mount-runtime|--memory-mib)
+    --data-ramdisk)
+      custom_ramdisk=1
+      EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --trust-cache|--unique-chip-id|--out-dir|--mount-runtime|--memory-mib)
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     *) die "未知参数: $1" ;;
   esac
@@ -35,7 +39,7 @@ runtime="$BUILD_DIR/data-boot/runtime"
 out="$BUILD_DIR/data-boot/unixnu"
 if [ "$adreno_kernel" = 1 ]; then
   [[ "$PROFILE" == data-resume && "$BOOT_MODE" == oneshot ]] || die "--adreno-kernel 仅用于一次性 data-resume 试验"
-  [ "$custom_kernel_paths" = 0 ] || die "--adreno-kernel 要求使用配套的 M5 内核和 root-policies"
+  [ "$custom_kernel_paths" = 0 ] || die "--adreno-kernel 要求使用配套的 Adreno 内核和 root-policies"
   out="$BUILD_DIR/adreno/unixnu"
 fi
 if [ "$PROFILE" = cpu-metal ]; then
@@ -43,7 +47,8 @@ if [ "$PROFILE" = cpu-metal ]; then
   runtime="$BUILD_DIR/cpu-metal/runtime"
 elif [ "$PROFILE" = adreno-metal ]; then
   [ "$BOOT_MODE" = auto ] || die "adreno-metal 需要 auto 常驻引导"
-  base_profile=data-init
+  [ "$custom_ramdisk" = 0 ] || die "adreno-metal 直接使用 APFS Data，拒绝 --data-ramdisk"
+  base_profile=data-resume
   out="$BUILD_DIR/adreno/unixnu"
   runtime="$BUILD_DIR/adreno/native-runtime"
 fi
@@ -51,12 +56,14 @@ BOOT_ARGS="$(boot_args_for_profile "$base_profile")"
 if [[ "$base_profile" == data-* ]]; then
   if [ "$(uname -s)" = Darwin ]; then export PATH="$BUILD_DIR/data-boot/python/bin:$PATH"; fi
   work="$out/q8b/$OS_PROFILE/q8b_macos"
-  seed_dir=q8b-data-seed
-  if [ "$PROFILE" = adreno-metal ]; then seed_dir=q8b-install; fi
-  seed="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/$seed_dir/data.dbr}"
+  if [ "$PROFILE" = adreno-metal ]; then
+    BOOT_ARGS+=" q8b-apfs=1"
+  elif [ "$custom_ramdisk" = 0 ]; then
+    EXTRA_ARGS+=(--data-ramdisk "${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-data-seed/data.dbr}")
+  fi
   EXTRA_ARGS=(--kernel "$work/kernel/kernel.macho" --unixnu-out "$out"
               --vroot "$work/tree/build/sheng-source-storage/root-policies.bin"
-              --mount-runtime "$runtime" --data-ramdisk "$seed"
+              --mount-runtime "$runtime"
               ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
 fi
 log "暂存 payload (profile=$PROFILE, boot_mode=$BOOT_MODE)"

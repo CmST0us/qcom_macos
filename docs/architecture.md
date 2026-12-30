@@ -12,24 +12,32 @@
 
 仓库根的 `unixnu` 负责整套 Q8B 工程。[内核配方](../scripts/20-kernel/kernel-workspace.sh) 在专用 Python 环境中按路径调用 `./third_party/UniXNU/unixnu`。两个入口各自定位模块，加载 [Shell 集成](../envsetup.sh) 后仍使用固定的上游工具。
 
-首次检出按 [构建说明](../README.md#构建)执行 [prepare](../scripts/00-env/prepare_release.py)。准备和构建共用工作区写锁。准备命令按源码清单和 [板级锁](../board/unixnu.lock) 获取依赖，核对原件与工具包，使用锁定的 Mu BaseTools 编译 DarwinBoot，最后生成或校验基础 Data 模板。进入构建图时，这些文件已经是可计算摘要的输入。再次运行准备命令会保留已有卷身份。
+首次检出按 [构建说明](../README.md#构建)执行 [prepare](../scripts/00-env/prepare_release.py)。准备和构建共用工作区写锁。准备命令按源码清单和 [板级锁](../board/unixnu.lock) 获取依赖，核对原件与工具包，使用锁定的 Mu BaseTools 编译 DarwinBoot。进入构建图时，原件与依赖均可计算摘要。独立的 `apfs-data` 组件负责制作首装卷。
 
 系统 Python 可能向子进程导出宿主的 `SDKROOT`。[板级内核编译器](../board/scripts/q8b_kernel_abi.py) 编译 `arm64e-apple-ios` 的 C 和 C++ 对象时显式选用 iPhoneOS SDK。内核构建记录同时纳入 macOS 与 iPhoneOS 的 SDK 构建版本，任一版本变化都会触发重新核验。
 
 ```text
-install-seed ─────────┐
-test-ramblock-store ──┤
-xnu-headers ──────────┼── video-kernel ────────┐
-mount-runtime ────────┘                        ├── stage ──────┐
-mount-runtime ─────────── adreno-runtime ──────┘              │
-adreno-metal-bundle ────────────┘                             │
-build-uefi ───────────────────────────────────────────────────┤
-build-darwinboot ─────────────────────────────────────────────┼── esp-image ──┐
-usb-fastboot ─────────────────────────────────────────────────┘               ├── edl-bundle ── os-package
-userdata ─────────────────────────────────────────────────────────────────────┘
+xnu-headers ────────── video-kernel ───┐
+mount-runtime ───────┐                 ├── stage ──┐
+adreno-metal-bundle ─┴─ adreno-runtime ┘           │
+build-uefi ────────────────────────────────────────┤
+build-darwinboot ──────────────────────────────────┼── esp-image ─┐
+usb-fastboot ──────────────────────────────────────┘              │
+userdata ────────────────────────────────────────────────────────┼── edl-bundle ── os-package
+apfs-data ───────────────────────────────────────────────────────┘
 ```
 
 `mount-runtime` 只运行一次。常驻载荷、FAT 镜像、整盘发布包和安装介质各有独立校验。独立调用 `verify-release`、`os-package` 可直接使用已有发布目录。安装命令只读取选定的 ZIP 和系统介质，刷写需要显式传入 `--yes`。
+
+## 原生 APFS Data
+
+[独占配置](../configs/q8b_macos27_edl_adreno_defconfig)选用 GPT v3，`macos-data` 使用标准 APFS 类型。分区第一个块就是容器的第一个块。容量由 [LUN 0 布局](../scripts/lib/ufs_layout.py)确定，系统镜像使用 SHNGROOT v2。
+
+1. [制卷工具](../scripts/30-storage/build-apfs-data.py)从锁定的 OS 卷读取初始目录。用 `mkbom` 列出可写文件、目录和原有链接，`ditto` 按清单直接填充按最终容量格式化的 APFS 容器。只读资源指向系统盘，签名包在目录边界建立链接。编码成 Android Sparse v1 后重新展开，校验文件树、执行 `fsck_apfs -n` 并只读挂载。
+2. [介质校验器](../scripts/lib/apfs_partition.py)检查块边界、CRC32、NXSB、检查点、对象映射和初始文件树。安装镜像完整覆盖检查点描述区，包括空槽，防止旧事务残留。稀疏空洞只用于可跳过的区域。
+3. [安装器](../scripts/40-deploy/install-ufs.py)按 4 KiB 块读写 LUN 0。首装令旧 NXSB 失效，写入并核对有效区，最后提交 NXSB。更新核对已安装的两份 GPT、系统摘要和现有 NXSB，只写 EFI。GPT v2 盘切换至 v3 需要首装。
+4. UEFI 传递 `q8b-apfs=1`。设备树的载荷只包含 `GpuAddon`、`RootPolicies` 和 `TrustCache`。[存储入口](../board/package/SourceStorage.cpp)启动 [NativeUfsData](../board/drivers/ShengUfs/NativeUfsData.h)，以 UFS 设备归属定位唯一可写的 APFS 卷。XNU 按实际 BSD 设备号挂载，设置助理在板端创建账户。
+5. [启动接口](../board/package/BootPayload/NativeRamBlock.cpp)沿用锁定版 UniXNU 规定的文件名和 C 函数签名，向内核交付设备路径和容量。正式内核与 EFI 均可独立于首装卷构建。旧版 RAM 试验和双系统开发使用各自的 [Data 工具](./persistent-data-boot.md)。[板级配置](../board/board.toml)中的 `data_gib` 和 `packed_data_ramdisk` 只用于这些开发入口。
 
 ## 缓存与恢复
 
@@ -37,7 +45,7 @@ userdata ───────────────────────�
 
 组件输入和必需产物都匹配时显示 `[reuse]`。输入、产物或成功记录发生变化时，重新执行对应配方。上游重建生成相同字节和权限时，下游可以继续复用。构建结束再检查输入和依赖，发生并发修改时停止发布成功记录。预览重建原因时 `recheck after` 表示需要等待上游结果。
 
-核对两次独立构建时，先比较 SHNGROOT 全镜像与 XZ 的 SHA-256。DarwinBoot 的调试信息包含构建目录，重新制卷会改变 Data 身份，UniXNU 在生成 ADT 时为 `chosen/random-seed` 读取 256 字节新随机数。ESP 和 ZIP 摘要会随之变化。用本次发布的清单和 `./unixnu build verify-release` 核对对应组件。需要分发完全相同的包时，复用同一份已核验的交付目录。
+核对两次独立构建时，先比较 SHNGROOT 全镜像与 XZ 的 SHA-256。DarwinBoot 的调试信息包含构建目录，重新制卷会改变首装镜像的 UUID，UniXNU 在生成 ADT 时为 `chosen/random-seed` 读取 256 字节新随机数。ESP 和 ZIP 摘要会随之变化。用本次发布的清单和 `./unixnu build verify-release` 核对对应组件。需要分发完全相同的包时，复用同一份已核验的交付目录。
 
 [发布工具](../scripts/lib/artifact_publish.py) 在目标文件系统内准备候选文件。独占目录支持原子交换时整组切换。共享目录、挂载点和缺少交换支持的文件系统按文件切换，最后提交清单，异常时逆序恢复。回滚受阻时保留恢复目录并打印路径。安装包与按根镜像摘要命名的 XZ 分开管理，重复打包会复核并复用匹配的介质。
 
@@ -58,6 +66,7 @@ userdata ───────────────────────�
 - `gpt_main0.bin`（24 KiB，6×4K 扇区）与 `gpt_backup0.bin`（20 KiB，5×4K 扇区）：严格通过 IEEE CRC32 与 `RootLayout.h` 边界校验。
 - `esp.img`（512 MiB，FAT32 `bps=512`）：内置 `\EFI\BOOT\BOOTAA64.EFI`（`Q8BStart.efi`）、`DarwinBoot.efi`、`kernel.macho`、`.adt`、`.trustcache`、`.vroot`、`BOOT_ARGS.TXT` 与常驻 `AUTO_BOOT.FLAG`。
 - `userdata-root.img`（`SHNGROOT` v2）：正式安装包使用独立文件。工程变体默认用相对软链，可设 `Q8B_COPY_USERDATA=1` 携带完整副本。
+- `macos-data.simg` 只用于首装。它位于 EDL 发布目录与安装 ZIP 中。
 - `zero_4k.bin`：刷机时清零 `LBA 16`（早期日志头）与 `BootLog` 首块（`NUM_DISK_SECTORS-8448`）。
-- `rawprogram0.xml` 与 `patch0.xml`：仅作用于 `physical_partition_number="0"`（`SECTOR_SIZE_IN_BYTES="4096"`），正式版严格匹配 31,246,336 个逻辑扇区以及主备 GPT。
-- `flash-edl.sh`（自动探测 `edl-ng` / `qdl` 与 `prog_firehose_ufs.elf`）、`flash-fastboot.sh`、`build-info.json`、`SHA256SUMS`。
+- `rawprogram-install.xml` 包含 Data，`rawprogram0.xml` 省略 Data。两份计划与 `patch0.xml`：仅作用于 `physical_partition_number="0"`（`SECTOR_SIZE_IN_BYTES="4096"`），正式版严格匹配 31,246,336 个逻辑扇区以及主备 GPT。
+- `flash-edl.sh` 通过 Python 安装器使用包内 edl-ng 和 DDR Firehose。`flash-fastboot.sh` 校验 APFS 类型并救援 EFI。发布清单与摘要见 `build-info.json` 和 `SHA256SUMS`。

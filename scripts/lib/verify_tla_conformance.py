@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -28,6 +29,7 @@ SPECS = (
     "UsbFastbootLifecycle",
     "FastbootBootLifecycle",
     "PersistentDataBoot",
+    "NativeApfsIO",
     "RenderChannelLifecycle",
     "RamDataTrial",
     "UartDebugConsole",
@@ -117,32 +119,38 @@ def source_order_checker(model: str, root: Path, errors: list[str]):
 
 
 # Disk ABI, independent of the layout and package generators.
-V2_INIT_BLOCK = b"Q8BINIT2" + bytes(4088)
-V2_SLOTS = (
+DATA_FILE = "macos-data.simg"
+DATA_FIRST = 4_430_080
+DATA_PAGES = 26_807_808
+LOG_FIRST = 31_237_888
+V3_SLOTS = (
     ("efi", 256, 131327, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA"),
     ("macos-system", 131328, 4430079, "5D59B988-F356-5BC0-897B-DC32E8B698DE", "E5D704F9-4D0C-5C18-9E4F-2A934A369D89"),
-    ("macos-data", 4430080, 31237887, "E4499E69-C08A-5323-8AF9-9713DC7FCC57", "5F5CA125-A768-5251-8F14-8F431F07CD73"),
+    ("macos-data", 4430080, 31237887, "7C3457EF-0000-11AA-AA11-00306543ECAC", "5F5CA125-A768-5251-8F14-8F431F07CD73"),
     ("q8b-log", 31237888, 31246079, "51DA5B7E-AF33-58E7-8B27-683BBEF04F77", "8F127FF0-8F61-55B4-AB10-E68C04ACBB6A"),
 )
 
 
 def check_ufs_plan() -> None:
     """Compare the packaged bytes and write extents with the fixed LUN 0 contract."""
-    from mk_edl_bundle import install_files
+    from mk_edl_bundle import install_files, write_rawprogram_and_patch
     from mk_esp_image import parse_kv_config, validate_adreno_layout
-    from ufs_layout import BLOCK, FULL, PACKAGE_FILES
+    from ufs_layout import BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, PACKAGE_FILES
 
-    validate_adreno_layout(parse_kv_config(REPO_ROOT / "configs/q8b_macos27_edl_adreno_defconfig"))
+    cfg = parse_kv_config(REPO_ROOT / "configs/q8b_macos27_edl_adreno_defconfig")
+    if LAYOUT_VERSION != 3 or cfg["Q8B_UFS_LAYOUT"] != "3" or cfg["Q8B_WANT_DATA_RAMDISK"] != "0":
+        raise ValueError("adreno-metal requires layout_version=3 and Q8B_WANT_DATA_RAMDISK=0")
+    validate_adreno_layout(cfg)
     files = install_files()
     primary, backup = files["gpt_main0.bin"], files["gpt_backup0.bin"]
     entries = b"".join(struct.pack("<16s16sQQQ72s", UUID(kind).bytes_le, UUID(ident).bytes_le,
                                    first, last, 0, label.encode("utf-16le"))
-                       for label, first, last, kind, ident in V2_SLOTS).ljust(128 * 128, b"\0")
+                       for label, first, last, kind, ident in V3_SLOTS).ljust(128 * 128, b"\0")
     if (BLOCK != 4096 or FULL.total != 31246336 or (primary, backup) != FULL.gpt()
             or len(primary) != 6 * BLOCK or primary[510:512] != b"\x55\xaa"
             or struct.unpack_from("<B3xII", primary, 450) != (0xee, 1, 31246335)
             or primary[2 * BLOCK:] != entries or backup[:-BLOCK] != entries):
-        raise ValueError("GPT v2 slot order, bounds, GUIDs, attributes or mirror differ")
+        raise ValueError("GPT v3 slot order, bounds, GUIDs, attributes or mirror differ")
     headers = ((primary[BLOCK:2 * BLOCK], 1, 31246335, 2), (backup[-BLOCK:], 31246335, 1, 31246331))
     for header, here, other, table in headers:
         crc = zlib.crc32(header[:16] + bytes(4) + header[20:92])
@@ -152,38 +160,63 @@ def check_ufs_plan() -> None:
             raise ValueError(f"GPT header, usable range or CRC mismatch at LBA {here}")
 
     patches = ET.fromstring(files["patch0.xml"])
-    if files["zero_4k.bin"] != bytes(BLOCK) or patches.tag != "patches" or len(patches):
+    if files["zero_4k.bin"] != bytes(BLOCK) or patches.tag != "patches" or patches.attrib or len(patches):
         raise ValueError("expected a zero log block and no GPT patches")
-    if PACKAGE_FILES.count("init-data-v2.bin") != 1 or files.get("init-data-v2.bin") != V2_INIT_BLOCK:
-        raise ValueError("DataInit requires a separate 4096-byte Q8BINIT2 block with zero padding")
+    if (DATA_IMAGE != DATA_FILE or PACKAGE_FILES.count(DATA_FILE) != 1 or DATA_FILE in files
+            or {"init-data-v2.bin", "scratch-data.img"} & (set(files) | set(PACKAGE_FILES))):
+        raise ValueError("macos-data.simg must be a separate first-install image without a RAM seed or marker")
     for first, name in ((True, "rawprogram-install.xml"), (False, "rawprogram0.xml")):
         plan = [("macos-system", "userdata-root.img", 131328, 4297728),
                 ("EarlyLogClear", "zero_4k.bin", 16, 1), ("BootLogClear", "zero_4k.bin", 31237888, 1)]
         if first:
-            plan.append(("DataInit", "init-data-v2.bin", 4430080, 1))
+            plan.append(("macos-data", DATA_FILE, DATA_FIRST, DATA_PAGES))
         plan.extend([("efi", "esp.img", 256, 131072), ("BackupGPT", "gpt_backup0.bin", 31246331, 5),
                      ("PrimaryGPT", "gpt_main0.bin", 0, 6)])
         xml = ET.fromstring(files[name])
-        if xml.tag != "data" or len(xml) != len(plan) or list(FULL.programs(first_install=first)) != plan:
+        if xml.tag != "data" or xml.attrib or len(xml) != len(plan) or list(FULL.programs(first_install=first)) != plan:
             raise ValueError(f"{name} and installer must use the same ordered extents")
         for node, (label, filename, start, count) in zip(xml, plan):
             expected = dict(label=label, filename=filename, start_sector=str(start), num_partition_sectors=str(count),
-                            physical_partition_number="0", SECTOR_SIZE_IN_BYTES="4096", file_sector_offset="0", sparse="false")
-            if (node.tag != "program" or len(node) or not expected.items() <= node.attrib.items()
-                    or int(node.attrib["start_byte_hex"], 0) != start * BLOCK):
+                            physical_partition_number="0", SECTOR_SIZE_IN_BYTES="4096", file_sector_offset="0",
+                            sparse="true" if filename == DATA_FILE else "false", start_byte_hex=hex(start * BLOCK),
+                            partofsingleimage="false", read_back_verify="false")
+            if node.tag != "program" or len(node) or node.attrib != expected:
                 raise ValueError(f"{name} incorrect range or target for {label}")
+
+    # Development rawprogram and dynamic GPT patches use a separate generator.
+    with tempfile.TemporaryDirectory(prefix="q8b-tla-xml-") as folder:
+        write_rawprogram_and_patch(Path(folder), BLOCK, FULL.total, 256, 131072, 131328, 4297728, 8192, 16)
+        for name, tag in (("rawprogram0.xml", "program"), ("patch0.xml", "patch")):
+            root = ET.parse(Path(folder) / name).getroot()
+            if not len(root) or any(node.tag != tag or len(node) or node.get("physical_partition_number") != "0"
+                                    or node.get("SECTOR_SIZE_IN_BYTES") != "4096" for node in root):
+                raise ValueError(f"Legacy {name} must target LUN 0 with 4096-byte blocks")
 
     errors = []
     ordered = source_order_checker("UfsPartitionSafety", REPO_ROOT, errors)
     ordered("scripts/40-deploy/os-install.py",
             'mode.add_argument("--install"', 'mode.add_argument("--update"',
             "install.run(package, install=args.install, write=write, location=port, media=media)")
-    ordered("scripts/40-deploy/install-ufs.py",
-            "def deploy(self, package, info, pieces, *, install):",
-            "for op in FULL.programs(first_install=install):",
-            "elif self.read(FULL.store_first, 1) != INIT_DATA:")
+    ordered("scripts/lib/build_plan.py", 'self.add("apfs-data",', '"scripts/30-storage/build-apfs-data.py"',
+            'args.extend(("--data-image", self.data_image))', 'bundle_deps.append("apfs-data")')
+    ordered("scripts/30-storage/build-apfs-data.py", "def pack_image(", "apfs.validate_superblock(",
+            "apfs.checkpoint_descriptors(nx, blocks)", "apfs.DONT_CARE", "apfs.RAW", "def _produce(", "disk.truncate(FULL.data_bytes)",
+            '"newfs_apfs"', "pack_image(raw, image, FULL.data_pages)", "apfs.validate_image(candidate, FULL.data_pages)")
+    ordered("scripts/lib/mk_edl_bundle.py", "def write_install_files(", "shutil.copyfile(data_image, directory / DATA_IMAGE)",
+            "validate_image(directory / DATA_IMAGE, FULL.data_pages)", "write_install_files(staged, args.data_image)",
+            "layout_version=LAYOUT_VERSION")
+    ordered("scripts/30-storage/build-install-kit.py", 'sha256_file(release / DATA_IMAGE) != info["sha256"][DATA_IMAGE]',
+            "for name in (*PACKAGE_FILES,", 'if name != "userdata-root.img":')
+    ordered("scripts/40-deploy/install-ufs.py", "def verify(", "install or name != DATA_IMAGE",
+            'info["layout_version"] != LAYOUT_VERSION', 'info["lun"] != 0', 'info["sector_size"] != BLOCK',
+            "FULL.store().items()", '(b"SHNGROOT", 2, FULL.root_blocks * BLOCK)',
+            "DataImage(package / name, FULL.data_pages, hashes[name])", "def run(",
+            "verify(package, media, install=install)", "with Firehose(")
+    ordered("scripts/lib/q8b_edl.py", "def _transfer(", '"--memory", "UFS"', '"--lun", "0"',
+            "serial != self._serial", "raise FirehoseError(", "def write(", "if self._serial is None:",
+            "raise FirehoseError(", forbidden=r"""["']--(?:memory["'](?!,\s*["']UFS["'])|lun["'](?!,\s*["']0["']))""")
     if errors:
-        raise ValueError(errors[0])
+        raise ValueError("\n".join(errors))
     for rel in ("scripts/30-storage/build-install-kit.py",
                 "scripts/40-deploy/os-install.py",
                 "scripts/40-deploy/install-ufs.py"):
@@ -195,97 +228,293 @@ def check_ufs_plan() -> None:
         raise ValueError("scripts/30-storage/install-account.py must not exist")
 
 
-def check_data_boot() -> None:
-    """Check runtime admission, marker readback and ESP-only update preflight."""
+def sample_nxsb(*, pages=DATA_PAGES, xid=1, identity=1) -> bytes:
+    """A checksummed APFS container header, independent of the package and its UUID."""
+    block = bytearray(4096)
+    struct.pack_into("<QQII4sIQ", block, 8, 1, xid, 0x80000001, 0, b"NXSB", 4096, pages)
+    block[72:88] = UUID(int=identity).bytes
+    low = high = 0
+    for (word,) in struct.iter_unpack("<I", block[8:]):
+        low += word
+        high += low
+    modulus = 0xffffffff
+    first = modulus - (low + high) % modulus
+    struct.pack_into("<II", block, 0, first, modulus - (low + first) % modulus)
+    return bytes(block)
+
+
+def check_deployment(work: Path) -> None:
+    """Run Installer.deploy on three RAW pages and a hole, without any transport or large images."""
+    import apfs_partition
     from ufs_layout import BLOCK, FULL
 
-    if FULL.store() != dict(store_first_lba=4430080, metadata_blocks=820, page_first_lba=4430900,
-                            data_pages=26806988, data_bytes=109801422848, log_reserve_mib=32):
-        raise ValueError("SHNGDATA v1 geometry or log reserve changed")
+    install = import_module("install-ufs")
+    fresh = sample_nxsb()
+    head, tail = fresh + b"A" * BLOCK, b"B" * BLOCK
+    holes = DATA_PAGES - 3
+    crc = zlib.crc32(tail, apfs_partition.crc_zeros(zlib.crc32(head), holes))
+    sparse = (struct.pack("<I4H4I", 0xed26ff3a, 1, 0, 28, 12, BLOCK, DATA_PAGES, 3, crc)
+              + struct.pack("<HHII", 0xcac1, 0, 2, 12 + len(head)) + head
+              + struct.pack("<HHII", 0xcac3, 0, holes, 12)
+              + struct.pack("<HHII", 0xcac1, 0, 1, 12 + len(tail)) + tail)
+    path = work / DATA_FILE
+    path.write_bytes(sparse)
+    # No OS file tree in this fixture. Keep sparse coverage, CRC, NXSB,
+    # file identity, RAW iteration and readback checks in the real path.
+    with patch.object(apfs_partition, "_check_template") as template:
+        image = install.DataImage(path, DATA_PAGES, hashlib.sha256(sparse).hexdigest())
+        if template.call_count != 1:
+            raise ValueError("APFS installation media must pass the unconfigured template check")
+
+    primary, backup = FULL.gpt()
+    mirror = FULL.total - 5
+    zero = bytes(BLOCK)
+    live = sample_nxsb(xid=82, identity=2)
+    disk = {0: primary, mirror: backup, DATA_FIRST: live, DATA_FIRST + 1: zero, LOG_FIRST - 1: zero}
+    actions, writes = [], []
+    after_esp = {}
+
+    class MemoryLun:
+        fail_tail = True
+
+        def read(self, lba, blocks, dest):
+            if len(disk[lba]) != blocks * BLOCK:
+                raise RuntimeError(f"Unexpected read at LBA {lba} for {blocks} blocks")
+            dest.write_bytes(disk[lba])
+
+        def write(self, lba, src):
+            contents = src.read_bytes()
+            if lba not in (DATA_FIRST, DATA_FIRST + 1, LOG_FIRST - 1) or len(contents) != BLOCK:
+                raise RuntimeError("Data write outside the three RAW pages")
+            writes.append((lba, contents))
+            disk[lba] = zero if self.fail_tail and lba == LOG_FIRST - 1 else contents
+
+    class MemoryInstaller(install.Installer):
+        def image(self, package, pieces, op, *, verify_only=False):
+            actions.append((op, verify_only))
+            if op[1] == DATA_FILE:
+                super().image(package, pieces, op, verify_only=verify_only)
+            elif op[0] == "efi":
+                disk.update(after_esp)
+
+    lun = MemoryLun()
+    device = MemoryInstaller(lun, work)
+    info = {"storage": FULL.store()}
+    pieces = {DATA_FILE: image}
+
+    def reject(reason, *, first=False):
+        actions.clear()
+        writes.clear()
+        try:
+            device.deploy(work, info, pieces if first else {}, install=first)
+        except ValueError:
+            return
+        raise ValueError(f"Installer accepted {reason}")
+
+    plan = [(op, False) for op in FULL.programs(first_install=True)]
+    reject("a failed RAW readback", first=True)
+    if (actions != plan[:4] or disk[DATA_FIRST] != zero or
+            writes != [(DATA_FIRST, zero), (DATA_FIRST + 1, head[BLOCK:]), (LOG_FIRST - 1, tail)]):
+        raise ValueError("A partial install must leave block zero invalid and stop before publishing ESP or GPT")
+    lun.fail_tail = False
+    actions.clear()
+    writes.clear()
+    device.deploy(work, info, pieces, install=True)
+    if (actions != plan or writes != [(DATA_FIRST, zero), (LOG_FIRST - 1, tail), (DATA_FIRST, fresh)]):
+        raise ValueError("Install retry must recheck RAW blocks, skip holes and commit NXSB last")
+
+    # A later ESP update has no image and no seed. Accept a different live
+    # container, then require exactly this GPT and first block on readback.
+    disk[DATA_FIRST] = live
+    actions.clear()
+    writes.clear()
+    device.deploy(work, info, {}, install=False)
+    update = [(("macos-system", "userdata-root.img", 131328, 4297728), True),
+              (("efi", "esp.img", 256, 131072), False)]
+    if actions != update or writes:
+        raise ValueError("Update must verify the system and write only the ESP")
+    for lba, damaged in ((0, bytes(len(primary))), (mirror, bytes(len(backup))),
+                         (DATA_FIRST, zero), (DATA_FIRST, b"SHNGDATA".ljust(BLOCK, b"\0")),
+                         (DATA_FIRST, b"Q8BINIT2".ljust(BLOCK, b"\0")),
+                         (DATA_FIRST, sample_nxsb(xid=0)),
+                         (DATA_FIRST, sample_nxsb(pages=DATA_PAGES - 1)),
+                         (DATA_FIRST, live[:-1] + b"\1")):
+        original = disk[lba]
+        disk[lba] = damaged
+        reject(f"invalid GPT or Data at LBA {lba}")
+        if actions or writes:
+            raise ValueError("Update must reject incompatible media before transferring images")
+        disk[lba] = original
+    for lba, changed in ((0, bytes(len(primary))), (mirror, bytes(len(backup))),
+                         (DATA_FIRST, sample_nxsb(xid=82, identity=3)),
+                         (DATA_FIRST, sample_nxsb(xid=83, identity=2))):
+        original = disk[lba]
+        after_esp[lba] = changed
+        reject(f"a change at LBA {lba} during ESP update")
+        if actions != update or writes:
+            raise ValueError("Expected final GPT and live NXSB comparison after ESP update")
+        after_esp.clear()
+        disk[lba] = original
+
+
+def check_data_boot() -> None:
+    """Bind the published native device and the development-only initializer to their separate layouts."""
+    from ufs_layout import BLOCK, FULL
+
+    expected = dict(data_mode="native-apfs", store_first_lba=DATA_FIRST, page_first_lba=DATA_FIRST,
+                    metadata_blocks=0, data_pages=DATA_PAGES, data_bytes=109804781568, log_reserve_mib=32)
+    if (BLOCK != 4096 or FULL.store() != expected or FULL.log_first != LOG_FIRST
+            or FULL.store_first != FULL.page_first or FULL.page_first + FULL.data_pages != LOG_FIRST
+            or FULL.metadata_blocks != 0 or FULL.data_bytes != DATA_PAGES * BLOCK):
+        raise ValueError("Native APFS must occupy every Data block, with a separate 32 MiB log")
 
     errors = []
     ordered = source_order_checker("PersistentDataBoot", REPO_ROOT, errors)
-    ordered("scripts/20-kernel/prepare-ramblock.sh", "init-empty.patch", "direct-store.patch")
+    ordered("scripts/20-kernel/prepare-ramblock.sh", "apply_patch init-empty.patch", "apply_patch ram-trial.patch",
+            "apply_patch snapshot.patch")
     ordered("board/patches/ramblock/init-empty.patch",
-            'bool initEmpty = PE_parse_boot_argn("data-init-empty", &init, sizeof init) && init == 1;')
-    ordered("board/patches/ramblock/direct-store.patch",
-            "kBlock = 4096;", "kHeaderBytes = 64;", f"kQ8BDataPages = {FULL.data_pages};",
-            "if (pages == kQ8BDataPages)", 'reset = initEmpty && !memcmp (block, "Q8BINIT2", 8);',
-            "if (reset)", "i = 8; i < kBlock; ++i) if (block[i]) return Open::Failed;",
-            "else if (header == 0)", "if (!generation) return Open::Failed;",
-            "i = kHeaderBytes; i < kBlock; ++i) if (block[i]) return Open::Failed;",
-            "else if (initEmpty)", "reset = occupied == 0;",
-            "if (pages == kQ8BDataPages && !total) return Open::Failed;", "return Open::Resumed;")
+            "checkHeader (block, pages, seed, &generation)", "if (initEmpty)", "occupied |= byte",
+            "reset = occupied == 0;", 'PE_parse_boot_argn("data-init-empty", &init, sizeof init) && init == 1;',
+            "overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(), initEmpty)")
+    native = "board/drivers/ShengUfs/NativeUfs.cpp"
+    ordered(native, "prepareStoreGeometry (", 'PE_parse_boot_argn ("q8b-apfs"', "apfs != (layout.q8bV3 ? 1U : 0U)",
+            "q8bLun0CapacityMatches (q8bV3::kLunBlocks)", "int native_ufs_store_open (",
+            "if (gStoreGeometry.q8bV3)", "hostStoreOpen (first, blocks)")
+    ordered(native, "bool validApfsSuperblock (", 'memcmp (block + 32, "NXSB", 4)',
+            "le32 (block + 36) != q8bV3::kBlockBytes", "le64 (block + 40) != q8bV3::kDataBlocks",
+            "le32 (block) == first", "le32 (block + 4) == second",
+            "openNativeApfs (", "!gStoreGeometry.q8bV3", "snapshotSelected ()", "storeMode () != 2",
+            "reserveBlocks () != kLogReserveBlocks", "native_ufs_store_gpt_check ()", "if (native_data_persist_gpt)",
+            "hostRead4k (0, q8bV3::kData.first, 1, block)", "!validApfsSuperblock (block)",
+            "native_ufs_store_gpt_check ()", "if (native_data_persist_gpt_after)",
+            "hostStoreOpen (q8bV3::kData.first, q8bV3::kDataBlocks)", "gStoreRegionFirst = q8bV3::kData.first",
+            "gStoreRegionBlocks = q8bV3::kDataBlocks")
     if errors:
-        raise ValueError(errors[0])
+        raise ValueError("\n".join(errors))
+    with tempfile.TemporaryDirectory(prefix="q8b-apfs-") as work:
+        check_deployment(Path(work))
 
-    seed = bytes(range(32))
 
-    def committed_header(generation):
-        # Give even the zero-generation case the correct seed and CRC.
-        fields = struct.pack("<8sIIQ32sI", b"SHNGDATA", 1, 64, FULL.data_pages, seed, generation)
-        return (fields + struct.pack("<I", zlib.crc32(fields))).ljust(BLOCK, b"\0")
+def check_native_io() -> None:
+    """Bind the block mapping and retry model to ShengUfs, including its independent C++ GPT table."""
+    driver = REPO_ROOT / "board/drivers/ShengUfs"
+    source = (driver / "RootLayout.h").read_text(encoding="utf-8")
+    table = source.partition("kPartitions[] = {")[2].partition("};")[0]
+    slots = []
+    for name, start, last, kind, guid in re.findall(
+            r'\{\s*"([^"]+)",\s*(\d+),\s*(\d+),\s*\{([^{}]+)\},\s*\{([^{}]+)\}\s*\}', table):
+        ids = [bytes(int(byte, 0) for byte in values.split(",")) for values in (kind, guid)]
+        slots.append((name, int(start), int(last), *(str(UUID(bytes_le=value)).upper() for value in ids)))
+    if tuple(slots) != V3_SLOTS:
+        raise ValueError("RootLayout.h disagrees with the LUN 0 partition bounds, type or unique GUID")
 
-    header = committed_header(1)
-    bitmap = b"\x01" + bytes((FULL.metadata_blocks - 1) * BLOCK - 1)
-    primary, backup = FULL.gpt()
-    disk = {0: primary, FULL.total - 5: backup, FULL.store_first: header + bitmap}
-    actions = []
+    errors = []
+    ordered = source_order_checker("NativeApfsIO", driver, errors)
+    ordered("RootLayout.h", "kLunBlocks = 31246336", "kRootBlocks = 4297728", "kDataBlocks = 26807808",
+            "kBlockBytes = 4096", "kLogBlocks = 8192", "memcmp (entries, role.type, 16)",
+            "memcmp (entries + 16, role.guid, 16)", "q8bV3::matches (primary, gScratch)",
+            "q8bV3::mirrorMatches (primary, gScratch)", "version == 1 && !layout->q8bV3", "version == 2",
+            "imageBytes != q8bV3::kRootBlocks * 4096")
+    ordered("RootTransportLayout.h", "kDataMax = 131072")
+    native = "NativeUfs.cpp"
+    bound = "blocks > gStoreRegionBlocks - rel"
+    ordered(native, "int native_ufs_store_read (", "!blocks", "rel >= gStoreRegionBlocks", bound,
+            "hostRead4k (0, gStoreRegionFirst + rel, chunk, dst)", "rel += chunk;", "blocks -= chunk;",
+            "int storeWrite (", "storeMode () != 2", "!blocks", "rel >= gStoreRegionBlocks", bound,
+            "hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, fua)", "rel += chunk;", "blocks -= chunk;",
+            "int native_ufs_store_write (", "storeWrite (rel, blocks, src, true)",
+            "int native_ufs_store_write_cached (", "storeWrite (rel, blocks, src, false)",
+            "int native_ufs_store_sync (", "hostSyncCache ()")
+    ordered(native, "nativeApfsTransfer (", "kDataMax / q8bV3::kBlockBytes", "gHostPanic || gHost.poisoned",
+            "buffer->readBytes (done, stage, bytes) != bytes", "fua ? native_ufs_store_write (block, chunk, stage)",
+            "native_ufs_store_write_cached (block, chunk, stage)", "if (!written) return kIOReturnIOError",
+            "!native_ufs_store_read (block, chunk, stage)", "buffer->writeBytes (done, stage, bytes) != bytes",
+            "done += bytes;", "block += chunk;", "count -= chunk;")
+    ordered(native, "gStoreGeometry.q8bV3 ? 0 : kExportBlocks", "first = q8bV3::kLog.first",
+            "q8bV3::matches (primary, block)", "q8bV3::mirrorMatches (primary, block)",
+            '#include "NativeUfsData.h"', '"Q8B UFS layout v3')
+    device = "NativeUfsData.h"
+    ordered(device, 'getProductString ()', '"Q8B native APFS Data"', "reportBlockSize (", "q8bV3::kBlockBytes",
+            "reportMaxValidBlock (", "q8bV3::kDataBlocks - 1", "NativeUfsData::start (",
+            "openNativeApfs (", "if (failure)", "return false;", 'PE_parse_boot_argn ("data-fua"',
+            "registerService ();", "if (published)", "__atomic_store_n (&gNativeApfsDevice,",
+            forbidden=r"SHNGDATA|DBRDISK1|Q8BINIT2|seed_identity|data_volume_uuid|data_uuid|data_sha256")
+    ordered(device, "NativeUfsData::doAsyncReadWrite (", "!count", "block >= q8bV3::kDataBlocks",
+            "count > q8bV3::kDataBlocks - block", "buffer->getLength () < count * q8bV3::kBlockBytes",
+            "kIODirectionIn", "kIODirectionOut", "return kIOReturnBadArgument;",
+            "while (online && (!available || flushers))", "if (!online)", "available &= ~(1U << index)",
+            "forceUnitAccess ||", "kIOStorageOptionForceUnitAccess", "nativeApfsTransfer (buffer, block, count,",
+            "available |= 1U << index", "completion->action (", "status, done)",
+            "NativeUfsData::flush (", "++flushers", "while (online && available != allocated)",
+            "native_ufs_store_sync ()", "status = kIOReturnIOError", "closeNativeApfs ()")
+    ordered(device, "native_q8b_apfs_volume (", "disk->waitQuiet (", 'metaCast ("AppleAPFSVolume")',
+            "onNativeApfsDevice (media, disk)", "kIOMediaWritableKey", "selected.get () != media",
+            "!selected", "selected->isInactive ()", "&gNativeApfsDevice, __ATOMIC_ACQUIRE) != disk",
+            "*device = candidate", "*bytes = q8bV3::kDataBlocks * q8bV3::kBlockBytes")
+    retry = "if (!hostRetryable (status, scsi, attempt)) break;"
+    progress = ("if (status != kIOReturnSuccess) return status;", "done += chunk;")
+    ordered("RootCommands.h", "kBusyRetries = 50;", "bool hostRetryable (",
+            "status != kIOReturnNotReady || (scsi != 0x08 && scsi != 0x28) || attempt >= kBusyRetries",
+            "return false;", "return true;", "hostRead4k (", "hostScsiDir (slot, lun, cdb, 10, 2,",
+            retry, *progress, "hostReadRuns (", "bool hostInWindow (", "!blocks || lba > 0xffffffffULL - (blocks - 1)",
+            "blocks <= gStoreBlocks - (lba - gStoreFirst)", "bool hostStoreOpen (", "!hostSnapshotMode ()",
+            "gLogFirst >= first + blocks", "hostWrite4k (", "lun != 0", "!hostInWindow (lba, blocks)",
+            "fua ? 0x08 : 0", "hostScsiDir (slot, 0, cdb, 10, 1,", retry, *progress,
+            "hostSyncCache (", "hostScsiDir (slot, 0, cdb, 10, 0,", retry, "return status;", "hostQueryReadDesc (")
+    if errors:
+        raise ValueError("\n".join(errors))
 
-    # The image transfers are stubbed. Supply the final on-disk bytes to deploy().
-    class MemoryInstaller(import_module("install-ufs").Installer):
-        def read(self, lba, blocks):
-            return bytes(disk[lba][:blocks * BLOCK])
 
-        def image(self, package, pieces, op, *, verify_only=False):
-            actions.append((op, verify_only))
+def check_apfs_payload() -> None:
+    """Exercise the resident policy with no seed, then inject one stale field or selector at a time."""
+    import mk_esp_image as esp
+    import resident_package_policy as policy
 
-    device = MemoryInstaller(None, None)
-    info = {"storage": {"seed_identity": seed.hex()}}
-    device.deploy(None, info, {}, install=False)
-    if actions != [(("macos-system", "userdata-root.img", 131328, 4297728), True),
-                   (("efi", "esp.img", 256, 131072), False)]:
-        raise ValueError("update must verify the system and write only the ESP")
+    slots = {"TrustCache", "RootPolicies", "GpuAddon"}
+    if (policy.GRAPHICS_MEMORY_MAP != slots or policy.RAM_GRAPHICS_MEMORY_MAP != slots | {"PackedRAMDisk"}
+            or {"scratch-data.img", DATA_FILE} & set(esp.ADRENO_PAYLOAD)):
+        raise ValueError("Native boot must omit Data files and ADT RAMDisk slots; keep the development map separate")
 
-    def reject_update(reason):
-        actions.clear()
+    args = ("vc-text=0 window-auto=0 native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 "
+            "smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks=1 aks-sls=3 aks-data-identity=2 log=1 apfs-boot-shim=1 "
+            "q8b-apfs=1 data-persist=2 log-reserve=32 " + policy.graphics_args(4, 0))
+    legacy = args.replace("q8b-apfs=1", "data-init-empty=1").replace("log-reserve=32", "log-reserve=1024")
+    policy.validate_boot_args(args, gpu_mode=4)
+    policy.validate_boot_args(legacy, gpu_mode=4, legacy=True)
+
+    def must_reject(reason, check, *values, **options):
         try:
-            device.deploy(None, info, {}, install=False)
-        except ValueError:
-            if not actions:
-                return
-        raise ValueError(f"update must reject {reason} before transferring images")
+            check(*values, **options)
+        except SystemExit:
+            return
+        raise ValueError(f"Resident policy accepted {reason}")
 
-    disk[FULL.total - 5] = bytes(len(backup))
-    reject_update("mismatched GPT")
-    disk[FULL.total - 5] = backup
-    invalid_headers = {
-        "zero header": bytes(BLOCK),
-        "unconsumed marker": V2_INIT_BLOCK,
-        "unrecognized header": b"FOREIGN1".ljust(BLOCK, b"\0"),
-        "zero generation": committed_header(0),
-        "nonzero reserved byte": header[:-1] + b"\x01",
-    }
-    for reason, invalid in invalid_headers.items():
-        disk[FULL.store_first] = invalid + bitmap
-        reject_update(reason)
-    disk[FULL.store_first] = header + bytes(len(bitmap))
-    reject_update("empty bitmap")
+    for key in ("q8b-apfs=1", "data-persist=2", "log-reserve=32", "data-fua=1"):
+        must_reject(f"missing {key}", policy.validate_boot_args, args.replace(key, ""), gpu_mode=4)
+        wrong = key.partition("=")[0] + "=0"
+        must_reject(wrong, policy.validate_boot_args, args.replace(key, wrong), gpu_mode=4)
+    for word in ("q8b-apfs=1", "data-init-empty=1", "data-reset=1", "q8b-ram=1", "q8s=1"):
+        must_reject(word, policy.validate_boot_args, f"{args} {word}", gpu_mode=4)
+    must_reject("APFS selector on legacy media", policy.validate_boot_args, legacy + " q8b-apfs=1",
+                gpu_mode=4, legacy=True)
 
-    actions.clear()
-    disk[FULL.store_first] = V2_INIT_BLOCK
-    device.deploy(None, info, {}, install=True)
-    plan = [(op, False) for op in FULL.programs(first_install=True)]
-    if actions != plan:
-        raise ValueError("engineering install must follow the complete DataInit plan")
-    for invalid in (bytes(BLOCK), V2_INIT_BLOCK[:-1] + b"\x01"):
-        actions.clear()
-        disk[FULL.store_first] = invalid
-        try:
-            device.deploy(None, info, {}, install=True)
-        except ValueError:
-            continue
-        raise ValueError("engineering install accepted an invalid initialization marker on readback")
+    markers = (b"Q8B UFS layout v3", b"Q8B native APFS Data")
+    kernel = b"\0".join((*markers, b"q8b-apfs", b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BEthernet",
+                         b"q8b-hid", b"aks-keybag", b"[q8b-gpu]", b"NativeAdrenoMetal", b"Q8BAdrenoClient"))
+    policy.validate_kernel(kernel, gpu_mode=4)
+    for marker in markers:
+        must_reject(f"missing {marker!r}", policy.validate_kernel, kernel.replace(marker, b""), gpu_mode=4)
+
+    manifest = dict(profile="adreno-metal", boot_mode="auto", flag_file="AUTO_BOOT.FLAG",
+                    original_trustcache="original", boot_args=args, adt_memory_map=sorted(slots))
+    with patch.object(esp, "adreno_metadata", return_value={"boot_args": args}):
+        esp.adreno_stage_metadata({}, manifest, usb_host=False, dpu_mode=0)
+        for key in ("seed_identity", "data_uuid", "data_volume_uuid", "data_sha256"):
+            must_reject(f"stage field {key}", esp.adreno_stage_metadata, {}, {**manifest, key: "legacy"},
+                        usb_host=False, dpu_mode=0)
+        for slot in ("RAMDisk", "PackedRAMDisk"):
+            must_reject(f"ADT slot {slot}", esp.adreno_stage_metadata, {},
+                        dict(manifest, adt_memory_map=sorted(slots | {slot})), usb_host=False, dpu_mode=0)
 
 
 def check_boot_pipeline_conformance() -> list[str]:
@@ -304,14 +533,20 @@ def check_boot_pipeline_conformance() -> list[str]:
             "def validate_boot_args(", "graphics = graphics_args(gpu_mode, dpu_mode)",
             "if len(keys) != len(words)", "raise SystemExit(", "window-auto=0", ") + graphics",
             "missing = set(required.split()).difference(words)", "if missing:", "raise SystemExit(")
+    ordered("scripts/30-storage/stage-payload.sh", 'elif [ "$PROFILE" = adreno-metal ]', "base_profile=data-resume",
+            'if [ "$PROFILE" = adreno-metal ]', 'BOOT_ARGS+=" q8b-apfs=1"')
     ordered("scripts/lib/stage_payload.py", 'native = args.profile == "adreno-metal"',
-            "args.memory_mib = resident_package_policy.ADRENO_MEMORY_MIB", "resident_package_policy.graphics_args(gpu_mode,",
+            "if native and args.data_ramdisk is not None:", "raise SystemExit(",
+            "args.memory_mib = resident_package_policy.ADRENO_MEMORY_MIB", "if not native:", "stage_packed_data(",
+            "FULL.log_reserve_mib if native else 1024", "resident_package_policy.graphics_args(gpu_mode,",
             "resident_package_policy.validate_boot_args(args.boot_args,", 'out_dir / "BOOT_ARGS.TXT"')
     ordered("scripts/lib/mk_esp_image.py", "def adreno_metadata(", 'args = payload["BOOT_ARGS.TXT"]',
             "resident_package_policy.validate_boot_args(args, usb_host=usb_host, gpu_mode=4,",
+            'if data_uuid is not None or "scratch-data.img" in payload:', "raise SystemExit(",
             "memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True)",
             "def adreno_stage_metadata(", "adreno_metadata(staged,", "adreno_stage_metadata(staged, manifest, usb_host=",
-            'tmp_img = work / "esp.img"')
+            'tmp_img = work / "esp.img"', "read_adreno_esp(tmp_img,", 'meta["layout_version"] = LAYOUT_VERSION',
+            'meta["storage"] = {**FULL.store()', "elif persistent:")
 
     start = "firmware/loader/q8b_start.c"
     ordered(start, 'Q8BBootHealth.h"', "BOOT_FAIL.CNT", "read_attempt(", "!attempt->id", "q8b_health_crc(",
@@ -359,7 +594,7 @@ def check_console_conformance() -> list[str]:
     ordered = source_order_checker("UartDebugConsole", REPO_ROOT, errors)
     console = "board/package/Q8BConsole.cpp"
     ordered(console, "bool benchBoot(", "!attempt", 'matches("q8b-commission", 1)', 'matches("data-persist", 2)',
-            'matches("data-init-empty", 1)', 'matches("data-fua", 1)', "return true")
+            'matches("q8b-apfs", 1)', 'matches("data-fua", 1)', '"q8b-ram"', '"data-init-empty"', "return true")
     ordered(console, "configureConsole()", 'PE_parse_boot_argn("q8b-boot"', "#ifdef Q8B_BOOT_BENCH",
             "if (!benchBoot(attempt)) return false", "commissioning = true", "#else", "return false",
             'PE_parse_boot_argn("q8b-uart"', "q8b_persistent_login()", "!configureConsole()",
@@ -525,7 +760,7 @@ def check_static_conformance() -> list[str]:
     must("Q8BFastboot.efi" in mk_esp, "mk_esp_image.py bundles Q8BFastboot.efi into ESP")
 
     mk_edl = (REPO_ROOT / "scripts/lib/mk_edl_bundle.py").read_text(encoding="utf-8")
-    must('physical_partition_number="0"' in mk_edl and 'physical_partition_number="1"' not in mk_edl,
+    must(set(re.findall(r'physical_partition_number="([^"]*)"', mk_edl)) == {"0"},
          "mk_edl_bundle.py targets physical_partition_number=\"0\" ONLY")
     must('SECTOR_SIZE_IN_BYTES="{sector}"' in mk_edl and "Q8B_SECTOR_SIZE" in mk_edl,
          "mk_edl_bundle.py honors 4096-byte UFS sector size")
@@ -589,16 +824,17 @@ def main() -> int:
     specs = (model,) if model else SPECS
     errs = run_tlc_specs(specs)
     paths = [str(REPO_ROOT / "scripts" / folder) for folder in ("lib", "40-deploy")]
-    for name, check in (("UfsPartitionSafety", check_ufs_plan), ("PersistentDataBoot", check_data_boot)):
+    for name, check in (("UfsPartitionSafety", check_ufs_plan), ("PersistentDataBoot", check_data_boot),
+                        ("NativeApfsIO", check_native_io), ("BootPipelineLifecycle", check_apfs_payload)):
         if name not in specs:
             continue
         try:
             with patch.object(sys, "path", paths + sys.path), redirect_stdout(None):
                 check()
-        except (OSError, ValueError, KeyError, TypeError, ImportError, struct.error, ET.ParseError, SystemExit) as error:
+        except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError, struct.error, ET.ParseError, SystemExit) as error:
             errs.append(f"CONFORMANCE FAIL: {name}: {error}")
         else:
-            print(f"[tla-check] PASS {name} installation contract")
+            print(f"[tla-check] PASS {name} storage contract")
     if "BootPipelineLifecycle" in specs:
         errs.extend(check_boot_pipeline_conformance())
     if "UartDebugConsole" in specs:

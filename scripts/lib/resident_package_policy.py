@@ -107,7 +107,8 @@ ADRENO_AUTH_FILES = {mode: files.keys() | ACCOUNT_FILES | LOGINLOG_FILES | METAL
                  for mode, files in ADRENO_FILES.items()}
 RESIDENT_PROFILES = {"cpu-metal": 0, "adreno-metal": 4}
 ADRENO_MEMORY_MIB = 12256
-GRAPHICS_MEMORY_MAP = {"PackedRAMDisk", "TrustCache", "RootPolicies", "GpuAddon"}
+GRAPHICS_MEMORY_MAP = {"TrustCache", "RootPolicies", "GpuAddon"}
+RAM_GRAPHICS_MEMORY_MAP = GRAPHICS_MEMORY_MAP | {"PackedRAMDisk"}
 SCANOUT_SELECTORS = {"q8b-dpu", "vmm-hide", "vsync", "dpu-scanout", "gop-hw-vblank", "fb-gpu", "offline-legacy-transfer"}
 RADIO_SELECTORS = {"q8b-radio", "q8b-wlan", "q8b-lan", "bt-transport-override", "q8b-wmt", "awdl", "no-lc"}
 RADIO_BT = {"probe": None, "usb": "usb", "load": "usb", "auto": "usb", "h4": "h4"}
@@ -115,8 +116,8 @@ RADIO_PRELOAD = ("load", "auto")
 
 
 def parse_standalone_args(parser):
-    parser.add_argument("--video", action="store_true", help="Include Iris on the resident M5 profile")
-    parser.add_argument("--dpu", choices=("0", "2", "3"), action="append", help="M5 resident display mode")
+    parser.add_argument("--video", action="store_true", help="Include Iris on the resident Adreno profile")
+    parser.add_argument("--dpu", choices=("0", "2", "3"), action="append", help="Adreno resident display mode")
     args = parser.parse_args()
     if args.dpu and len(args.dpu) != 1:
         parser.error("Specify --dpu only once")
@@ -172,12 +173,18 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     graphics = graphics_args(gpu_mode, dpu_mode)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
                  "exc-name", "q8b-ram", "q8b-rtc", "q8b-boot", "q8b-commission", "q8b-login-trace", "lab"} | RADIO_SELECTORS
+    if gpu_mode == 4 and not legacy:
+        storage = f"q8b-apfs=1 log-reserve={FULL.log_reserve_mib}"
+        forbidden.add("data-init-empty")
+    else:
+        storage = "data-init-empty=1 log-reserve=1024"
+        forbidden.add("q8b-apfs")
     if dpu_mode:
         forbidden.add("offline-legacy-transfer")
     else:
         forbidden.update(("q8b-dpu", "vmm-hide"))
     if gpu_mode == 4:
-        allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid", "q8b-dpu"}
+        allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid", "q8b-dpu", "q8b-apfs"}
         forbidden.update(key for key in keys if key.startswith("q8b-") and key not in allowed)
         forbidden.update(("serial", "q8s", "autoreset-clean", "boot-ui-trace", "boot-ui-focus3",
                           "diag-export", "exec-log", "storage-probe"))
@@ -192,11 +199,10 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
         raise SystemExit("Invalid resident USB host selector")
     if usb_host is not None and ("q8b-usb=1" in words) != usb_host:
         raise SystemExit("Restage the image with the requested USB host setting")
-    reserve = FULL.log_reserve_mib if gpu_mode == 4 and not legacy else 1024
     required = (
         "vc-text=0 window-auto=0 native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 "
-        "smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks=1 aks-sls=3 data-init-empty=1 "
-        f"aks-data-identity=2 data-persist=2 log=1 log-reserve={reserve} apfs-boot-shim=1 "
+        f"smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks=1 aks-sls=3 {storage} "
+        "aks-data-identity=2 data-persist=2 log=1 apfs-boot-shim=1 "
     ) + graphics
     missing = set(required.split()).difference(words)
     if missing:
@@ -215,10 +221,6 @@ def validate_dpu_kernel(kernel: bytes, dpu_mode):
 
 
 def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0, video=False, bench=False, legacy=False):
-    if gpu_mode == 4 and not legacy:
-        for marker in (b"Q8B UFS layout v2", b"Q8B direct store v2"):
-            if marker not in kernel:
-                raise SystemExit(f"Rebuild the dedicated UFS kernel with {marker.decode()}")
     if (b"q8b-commission\0" in kernel) != bench:
         raise SystemExit("Commissioning kernel and resident release profiles must be kept separate")
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
@@ -233,7 +235,13 @@ def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0, vi
         raise SystemExit("Resident profile and Adreno kernel marker [q8b-gpu] do not match")
     if usb_host and (b"Q8BUsbXhci" not in kernel or b"[q8b-usb]" not in kernel):
         raise SystemExit("Rebuild data-kernel with Q8B USB host support")
-    metal = (b"NativeAdrenoMetal", b"Q8BAdrenoClient", b"data-init-empty") if gpu_mode == 4 else (b"Q8BSoftwareMetal",)
+    if gpu_mode == 4:
+        if not legacy and (b"Q8BINIT2" in kernel or b"SHNGDATA" in kernel):
+            raise SystemExit("Native APFS kernel contains legacy Data overlay markers")
+        storage = (b"data-init-empty",) if legacy else (b"Q8B UFS layout v3", b"Q8B native APFS Data")
+        metal = (b"NativeAdrenoMetal", b"Q8BAdrenoClient", *storage)
+    else:
+        metal = (b"Q8BSoftwareMetal",)
     validate_dpu_kernel(kernel, dpu_mode)
     dpu = (b"vmm-hide",) if dpu_mode else ()
     for marker in (b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BEthernet", b"q8b-hid", b"aks-keybag", *metal, *dpu):

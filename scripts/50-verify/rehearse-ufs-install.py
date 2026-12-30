@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在临时稀疏文件中演练已核验的 OS-1 独立包安装、回读与 EFI 启动载荷恢复。"""
+"""在临时稀疏文件中演练独立包安装、回读与 EFI 启动载荷恢复。"""
 import argparse
 from contextlib import contextmanager
 import hashlib
@@ -18,10 +18,13 @@ import xml.etree.ElementTree as ET
 
 TOP = Path(__file__).resolve().parents[2]
 BUILD = TOP / "build"
-sys.path.insert(0, str(TOP / "scripts/lib"))
+sys.path[:0] = [str(TOP / "scripts/lib"), str(TOP / "scripts/40-deploy")]
+from apfs_partition import validate_superblock  # noqa: E402
 from mk_edl_bundle import build_gpt_4k, crc32, write_rawprogram_and_patch  # noqa: E402
 from mk_esp_image import run_mtools  # noqa: E402
-from ufs_layout import FULL, INIT_DATA, NO_PATCH  # noqa: E402
+from ufs_layout import DATA_IMAGE, FULL, LAYOUT_VERSION, NO_PATCH  # noqa: E402
+
+flash = importlib.import_module("install-ufs")
 
 # Standalone 26C5035r, LUN 0. Only the tests substitute a smaller layout.
 BLOCK = 4096
@@ -90,7 +93,7 @@ def checked_plan(release, work, *, full=False):
         with release_file(release / name, len(expected)) as stream:
             xml = stream.read(len(expected) + 1)
         if xml != expected:
-            raise ValueError(f"Unexpected OS-1 plan in {name}")
+            raise ValueError(f"Unexpected standalone plan in {name}")
         operations = [node.attrib for node in ET.fromstring(xml)]
         if len(operations) != count or any(op.get("physical_partition_number") != "0"
                                            or op.get("SECTOR_SIZE_IN_BYTES") != str(BLOCK) for op in operations):
@@ -146,10 +149,14 @@ def apply_patch(stream, patch):
     stream.write(value.to_bytes(int(patch["size_in_bytes"]), "little"))
 
 
-def install(disk, release, programs, patches):
+def install(disk, release, programs, patches, *, data=None):
     info = os.fstat(disk.fileno())
     if not stat.S_ISREG(info.st_mode) or info.st_size != 0 or info.st_nlink != 1:
         raise ValueError("Expected a new, unshared regular file")
+    if data is None and any(program["filename"] == DATA_IMAGE for program in programs):
+        data = flash.DataImage(release / DATA_IMAGE, FULL.data_pages, image_hashes(release)[DATA_IMAGE])
+    if data is not None:
+        data.check_source()
     # Probe sparseness before extending to the full LUN size on this filesystem.
     disk.truncate(1 << 20)
     if os.fstat(disk.fileno()).st_blocks * 512 >= (1 << 20):
@@ -159,14 +166,27 @@ def install(disk, release, programs, patches):
     for lba in log_heads():
         disk.seek(lba * BLOCK)
         disk.write(b"\xa5" * BLOCK)
-    if any(program["label"] == "DataInit" for program in programs):
-        # Simulate a former installation that requires a deliberate first-boot request.
-        disk.seek(FULL.store_first * BLOCK)
-        disk.write(b"\xa5" * BLOCK)
+    if data is not None:
+        # Simulate a used disk. Only RAW extents may replace these marks.
+        for block in (0, 1, FULL.data_pages // 2, FULL.data_pages - 1):
+            disk.seek((FULL.store_first + block) * BLOCK)
+            disk.write(hashlib.sha256(struct.pack("<Q", block)).digest() * (BLOCK // 32))
     for program in programs:
         name = program["filename"]
         start = sector(program["start_sector"]) * BLOCK
         size = int(program["num_partition_sectors"]) * BLOCK
+        if name == DATA_IMAGE:
+            if data.blocks != FULL.data_pages or (start, size) != (FULL.store_first * BLOCK, FULL.data_bytes):
+                raise ValueError("Invalid APFS installation range")
+            for first, payload in data.writes():
+                offset = start + first * BLOCK
+                disk.seek(offset)
+                disk.write(payload)
+                disk.flush()
+                disk.seek(offset)
+                if read_exact(disk, len(payload)) != payload:
+                    raise ValueError(f"APFS Data readback failed at block {first}")
+            continue
         with release_file(release / name, size) as source:
             if name in ("gpt_main0.bin", "gpt_backup0.bin"):
                 # File-relative patches precede programming. Never patch the release.
@@ -234,7 +254,7 @@ def boot_payload(disk):
     return start + offset, loader
 
 
-def verify_install(disk, hashes, *, first_install=True):
+def verify_system(disk, hashes):
     disk.flush()
     os.fsync(disk.fileno())
     info = os.fstat(disk.fileno())
@@ -242,24 +262,33 @@ def verify_install(disk, hashes, *, first_install=True):
         raise ValueError("Expected sparse LUN 0 geometry")
     full = "rawprogram-install.xml" in hashes
     verify_gpt(disk, full=full)
-    if full and first_install:
+    nxsb = None
+    if full:
         disk.seek(FULL.store_first * BLOCK)
-        if read_exact(disk, BLOCK) != INIT_DATA:
-            raise ValueError("Missing first-boot Data initialization request")
-    for lba in log_heads():
-        disk.seek(lba * BLOCK)
-        if read_exact(disk, BLOCK) != bytes(BLOCK):
-            raise ValueError(f"Log head not cleared at LBA {lba}")
+        nxsb = read_exact(disk, BLOCK)
+        validate_superblock(nxsb, FULL.data_pages)
     disk.seek(USER_FIRST * BLOCK)
     header = read_exact(disk, BLOCK)
     magic, version, count, size = struct.unpack_from("<8sIIQ", header)
     if (magic != b"SHNGROOT" or version != 2 or not 1 <= count <= 8 or size != ROOT_BLOCKS * BLOCK
             or hashlib.sha256(header[:-32]).digest() != header[-32:]):
         raise ValueError("Invalid SHNGROOT v2 manifest")
-    for name, first, length in (("esp.img", EFI_FIRST, esp_bytes()),
-                                ("userdata-root.img", USER_FIRST, size)):
-        if sha256(disk, first * BLOCK, length) != hashes[name]:
-            raise ValueError(f"{name} readback SHA-256 mismatch")
+    if sha256(disk, USER_FIRST * BLOCK, size) != hashes["userdata-root.img"]:
+        raise ValueError("userdata-root.img readback SHA-256 mismatch")
+    return nxsb
+
+
+def verify_install(disk, hashes, *, first_install=True, expected_nxsb=None):
+    nxsb = verify_system(disk, hashes)
+    if expected_nxsb is not None and nxsb != expected_nxsb:
+        raise ValueError("APFS Data NXSB readback mismatch")
+    if first_install:
+        for lba in log_heads():
+            disk.seek(lba * BLOCK)
+            if read_exact(disk, BLOCK) != bytes(BLOCK):
+                raise ValueError(f"Log head not cleared at LBA {lba}")
+    if sha256(disk, EFI_FIRST * BLOCK, esp_bytes()) != hashes["esp.img"]:
+        raise ValueError("esp.img readback SHA-256 mismatch")
     return boot_payload(disk)
 
 
@@ -271,34 +300,27 @@ def verify_backup(backup, digest):
 def recover(disk, backup, hashes):
     start = time.monotonic()
     verify_backup(backup, hashes["esp.img"])
+    nxsb = verify_system(disk, hashes)
     copy_region(backup, 0, esp_bytes(), disk, EFI_FIRST * BLOCK)
-    verify_install(disk, hashes, first_install=False)
+    verify_install(disk, hashes, first_install=False, expected_nxsb=nxsb)
     return time.monotonic() - start
 
 
 def upgrade_window(old, new):
     if old["sha256"]["esp.img"] == new["sha256"]["esp.img"]:
         raise ValueError("Expected two different ESP versions")
-    keys = ("data_volume_uuid", "data_sha256", "store_first_lba", "data_pages", "log_reserve_mib")
-    if (old["partitions"] != new["partitions"] or old["sha256"]["userdata-root.img"] != new["sha256"]["userdata-root.img"]
-            or any(old["storage"][key] != new["storage"][key] for key in keys)):
-        raise ValueError("ESP-only transition requires matching GPT, root and Data identity")
-    # SHNGDATA includes one header and one bitmap bit per 4 KiB page.
-    pages = old["storage"]["data_pages"]
-    blocks = 1 + (pages + 8 * BLOCK - 1) // (8 * BLOCK) + pages
-    start = old["storage"]["store_first_lba"]
-    if start < USER_FIRST + ROOT_BLOCKS or start + blocks > log_heads()[1]:
-        raise ValueError("Invalid Data window for rollback test")
-    return start * BLOCK, blocks * BLOCK
+    for release in (old, new):
+        if (release.get("layout_version") != LAYOUT_VERSION or release["partitions"] != FULL.partitions()
+                or any(release["storage"].get(key) != value for key, value in FULL.store().items())):
+            raise ValueError("ESP-only transition requires GPT v3 and native APFS Data geometry")
+    if old["sha256"]["userdata-root.img"] != new["sha256"]["userdata-root.img"]:
+        raise ValueError("ESP-only transition requires the same system image")
+    return FULL.store_first * BLOCK, FULL.data_bytes
 
 
 def exercise_upgrade(disk, backup, candidate, old, new):
     first, size = upgrade_window(old, new)
-    # Opaque synthetic bytes only. Neither release contains the operator's writable Data.
-    for offset in (0, size // 2, size - BLOCK):
-        disk.seek(first + offset)
-        disk.write(hashlib.sha256(struct.pack("<Q", offset)).digest() * (BLOCK // 32))
-    disk.flush()
+    verify_system(disk, old["sha256"])
     expected = sha256(disk, first, size)
 
     def check_data(stage):
@@ -353,21 +375,29 @@ def rehearse(release, baseline=None):
         raise ValueError("Expected a local build directory")
     with tempfile.TemporaryDirectory(prefix="rehearse-install-", dir=BUILD) as temp:
         work = Path(temp)
-        programs, patches = checked_plan(release, work, full="rawprogram-install.xml" in hashes)
-        # Charge the full programmed extents, independent ESP backup and filesystem headroom.
-        programmed = sum(int(p["num_partition_sectors"]) for p in programs) * BLOCK
-        required = programmed + esp_bytes() + (64 << 20)
+        full = "rawprogram-install.xml" in hashes
+        if full != (DATA_IMAGE in hashes):
+            raise ValueError("Production installation requires a native APFS sparse image")
+        programs, patches = checked_plan(release, work, full=full)
+        data = flash.DataImage(release / DATA_IMAGE, FULL.data_pages, hashes[DATA_IMAGE]) if full else None
+        # DONT_CARE occupies no space on the rehearsal disk.
+        programmed = sum(int(p["num_partition_sectors"]) for p in programs if p["filename"] != DATA_IMAGE)
+        if data is not None:
+            programmed += sum(count for _, count, _ in data.raw)
+        required = programmed * BLOCK + esp_bytes() + (64 << 20)
         if shutil.disk_usage(work).free < required:
             raise ValueError(f"Insufficient build space, need {required} bytes")
         for tool in ("mcopy", "mshowfat"):
             if not shutil.which(tool):
                 raise ValueError(f"Missing mtools program: {tool}")
         with (work / "lun0.img").open("x+b") as disk, (work / "esp.backup").open("x+b") as backup:
-            install(disk, release, programs, patches)
-            offset, loader = verify_install(disk, hashes)
+            install(disk, release, programs, patches, data=data)
+            offset, loader = verify_install(disk, hashes, expected_nxsb=data.nxsb if data else None)
             print(f"[rehearse-install] sparse LUN 0 {TOTAL} x {BLOCK}, {len(programs)} programs, "
                   f"{len(patches)} patches, both GPT CRCs and partition maps verified")
             print(f"[rehearse-install] log heads {log_heads()} cleared, FAT32 ESP and SHNGROOT SHA-256 verified")
+            if data:
+                print(f"[rehearse-install] native APFS Data {FULL.data_bytes} bytes, RAW extents and NXSB verified")
             copy_region(disk, EFI_FIRST * BLOCK, esp_bytes(), backup, 0)
             os.fsync(backup.fileno())
             verify_backup(backup, hashes["esp.img"])

@@ -1,4 +1,4 @@
-"""Exercise resident M4/M5 staging and one-shot graphics inputs with small offline fixtures."""
+"""Exercise resident staging and one-shot graphics inputs with small offline fixtures."""
 from contextlib import contextmanager
 from itertools import combinations, product
 import hashlib
@@ -166,18 +166,7 @@ def seed_fixture(volume):
     return struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, 4096, 10 * 1024**3, 1, 0, 4096) + page
 
 
-def install_seed_fixture(volume):
-    from apfs_seed_layout import fletcher64
-    from ufs_layout import BLOCK, FULL
-
-    nx = bytearray(BLOCK)
-    struct.pack_into("<4sIQ", nx, 32, b"NXSB", BLOCK, FULL.data_pages)
-    nx[:8] = fletcher64(nx[8:])
-    header = struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, BLOCK, FULL.data_bytes, 1, 0, 2 * BLOCK)
-    return header + nx + seed_fixture(volume)[-BLOCK:]
-
-
-def adreno_adt(**overrides):
+def adreno_adt(*, ramdisk="PackedRAMDisk", **overrides):
     from stage_payload import devicetree
 
     properties = {
@@ -189,10 +178,20 @@ def adreno_adt(**overrides):
         "darwinboot-loader-inputs": bytes(64),
     }
     properties.update(overrides)
-    slots = [(name, bytes(16)) for name in ("PackedRAMDisk", "TrustCache", "RootPolicies", "GpuAddon")]
+    slots = [(name, bytes(16)) for name in ("TrustCache", "RootPolicies", "GpuAddon")]
+    if ramdisk:
+        slots.insert(0, (ramdisk, bytes(16)))
     memory = devicetree.node("memory-map", slots)
     chosen = devicetree.node("chosen", properties.items(), [memory])
     return devicetree.node("device-tree", children=[chosen])
+
+
+def legacy_data_payload(payload, volume):
+    args = payload["BOOT_ARGS.TXT"].replace(b"q8b-apfs=1", b"data-init-empty=1")
+    kernel = payload["kernel.macho"].replace(b"Q8B UFS layout v3 Q8B native APFS Data", b"SHNGDATA data-init-empty")
+    return {"BOOT_ARGS.TXT": args.replace(b"log-reserve=32", b"log-reserve=1024"),
+            "kernel.macho": kernel + str(volume).encode(), "kernel.macho.adt": adreno_adt(),
+            "scratch-data.img": seed_fixture(volume)}
 
 
 def assert_stage_preserved(test, stage, manifest):
@@ -211,9 +210,7 @@ def adreno_stage_fixture(*, usb_host=False, dpu_mode=0, video=False):
         root = Path(folder)
         stage = root / "stage"
         work = root / "unixnu/q8b/macos-27.3-26C5035r/q8b_macos"
-        volume = uuid.UUID(int=1)
-        seed = install_seed_fixture(volume)
-        markers = (b"Q8B UFS layout v2 Q8B direct store v2 data-init-empty [q8b-gop] NativeLegacyDisplay Q8BEthernet q8b-hid aks-keybag "
+        markers = (b"Q8B UFS layout v3 Q8B native APFS Data [q8b-gop] NativeLegacyDisplay Q8BEthernet q8b-hid aks-keybag "
                    b"[q8b-gpu] Q8BAdrenoClient NativeAdrenoMetal Q8BUsbXhci [q8b-usb]")
         if dpu_mode:
             markers += b" [q8b-dpu] mode=2 rc=%d vmm-hide"
@@ -221,7 +218,7 @@ def adreno_stage_fixture(*, usb_host=False, dpu_mode=0, video=False):
             markers += b" [q8b-vb]"
         if video:
             markers += VIDEO_MARKERS + b" q8v\0[q8b-vpu] resident"
-        kernel = str(volume).encode() + markers + b"\0"
+        kernel = markers + b"\0"
         original = trust_fixture([1, 1, 1])
         mount = {0: b"", 2: SCANOUT_HELPER, 3: VBLANK_HELPER}[dpu_mode]
         files, trust = hardware_fixture(4, resident=True, mount_payload=mount)
@@ -230,26 +227,19 @@ def adreno_stage_fixture(*, usb_host=False, dpu_mode=0, video=False):
         (root / "original.trustcache").write_bytes(original)
         (root / "kernel").write_bytes(kernel)
         (root / "policy").write_bytes(b"policy")
-        (root / "seed").write_bytes(seed)
         receipts = {
             "kernel/kernel.json": {"candidate_sha256": hashlib.sha256(kernel).hexdigest()},
             "tree/build/sheng-source-storage/report.json": {"policy_bundle_sha256": hashlib.sha256(b"policy").hexdigest()},
-            "runtime/inputs.json": {
-                "data_volume_uuid": str(volume),
-                "inputs": {"trust_cache": {"sha256": hashlib.sha256(original).hexdigest()},
-                           "data_ramdisk": {"sha256": hashlib.sha256(seed).hexdigest()}},
-            },
         }
         for name, record in receipts.items():
             path = work / name
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps(record))
-        base = subprocess.check_output(["bash", "-c", "source ./scripts/lib/common.sh\nboot_args_for_profile data-init"],
+        base = subprocess.check_output(["bash", "-c", "source ./scripts/lib/common.sh\nboot_args_for_profile data-resume"],
                                        cwd=ROOT, text=True).strip()
-        command = ["stage_payload.py", "--profile", "adreno-metal", "--boot-mode", "auto", "--boot-args", base,
+        command = ["stage_payload.py", "--profile", "adreno-metal", "--boot-mode", "auto", "--boot-args", base + " q8b-apfs=1",
                    "--kernel", str(root / "kernel"), "--vroot", str(root / "policy"), "--out-dir", str(stage),
-                   "--unixnu-out", str(root / "unixnu"), "--data-ramdisk", str(root / "seed"),
-                   "--mount-runtime", str(root)]
+                   "--unixnu-out", str(root / "unixnu"), "--mount-runtime", str(root)]
         if usb_host:
             command.append("--usb-host")
         if dpu_mode:
@@ -258,7 +248,7 @@ def adreno_stage_fixture(*, usb_host=False, dpu_mode=0, video=False):
             command.append("--video")
         adt_config = {"owned_memory_excluded_ranges": 64, "packed_data_ramdisk": True}
         board = {"payload": {"adt": adt_config}}
-        tree = adreno_adt()
+        tree = adreno_adt(ramdisk=None)
         with (patch.object(stage_payload.config, "Context", return_value=Mock(board=board)),
               patch.object(stage_payload.devicetree, "compile_hardware", return_value=b"fixture"),
               patch.object(stage_payload.devicetree, "generate", return_value=tree),
@@ -452,6 +442,8 @@ class StandaloneM4(unittest.TestCase):
                 self.assertIn(f"--unixnu-out {out} ", output)
                 self.assertIn(f"--kernel {work}/kernel/kernel.macho ", output)
                 self.assertIn(f"--vroot {work}/tree/build/sheng-source-storage/root-policies.bin ", output)
+                self.assertIn("--data-ramdisk ", output)
+                self.assertNotIn("q8b-apfs", output)
                 self.assertIn("--out-dir build/data-boot/data-resume", output)
         for option, value in (("--profile", "cpu-metal"), ("--profile", "data-init"), ("--boot-mode", "auto"),
                               ("--kernel", "old"), ("--vroot", "old"), ("--unixnu-out", "old")):
@@ -912,6 +904,11 @@ class StandaloneM4(unittest.TestCase):
         config = "q8b_macos27_edl_adreno_defconfig"
         cfg = parse_kv_config(ROOT / "configs" / config)
         validate_adreno_layout(cfg)
+        self.assertEqual(cfg["Q8B_UFS_LAYOUT"], "3")
+        self.assertEqual(cfg["Q8B_WANT_DATA_RAMDISK"], "0")
+        for key, value in (("Q8B_UFS_LAYOUT", "2"), ("Q8B_WANT_DATA_RAMDISK", "1")):
+            with self.subTest(key=key), self.assertRaises(SystemExit):
+                validate_adreno_layout({**cfg, key: value})
         for key in ("Q8B_EFI_LAST_LBA", "Q8B_USERDATA_FIRST_LBA", "Q8B_USERDATA_LAST_LBA",
                     "Q8B_LUN0_TOTAL_SECTORS", "Q8B_EARLYLOG_START_LBA", "Q8B_SECTOR_SIZE", "Q8B_BOOT_MODE"):
             with self.subTest(key=key), self.assertRaises(SystemExit):
@@ -932,6 +929,7 @@ class StandaloneM4(unittest.TestCase):
                 self.assertIn(f'--out-dir "build/stage/{stage}"', output)
                 self.assertIn(f'--stage-dir "build/stage/{stage}"', output)
                 self.assertIn("--memory-mib 12256", output)
+                self.assertNotIn("--data-ramdisk", output)
                 self.assertEqual(output.count("--usb-host"), 6 * host)
                 self.assertIn(f'qemu-fastboot-smoke.sh "{stage}"', output)
                 self.assertEqual(output.count("--dpu "), 6 if dpu else 0)
@@ -941,14 +939,26 @@ class StandaloneM4(unittest.TestCase):
                 self.assertIn(f'--out "build/images/{target}/esp.img"', output)
                 self.assertIn(f'--out-dir "out/release/{target}"', output)
                 self.assertIn('qemu-smoke.sh --profile "adreno-metal"', output)
-        args = subprocess.check_output(
-            ["bash", "./scripts/30-storage/stage-payload.sh", "--profile", "adreno-metal", "--boot-mode", "auto"],
-            cwd=ROOT, env={"PATH": os.defpath, "Q8B_PYTHON": "echo"}, text=True)
+
+    def test_adreno_shell_uses_native_apfs(self):
+        command = ["bash", "./scripts/30-storage/stage-payload.sh", "--profile", "adreno-metal", "--boot-mode", "auto"]
+        env = {"PATH": os.defpath, "Q8B_PYTHON": "echo", "Q8B_DATA_RAMDISK": "trial.dbr"}
+        args = subprocess.check_output(command, cwd=ROOT, env=env, text=True)
         work = ROOT / "build/adreno/unixnu/q8b/macos-27.3-26C5035r/q8b_macos"
         self.assertIn(f"--kernel {work}/kernel/kernel.macho ", args)
         self.assertIn(f"--vroot {work}/tree/build/sheng-source-storage/root-policies.bin ", args)
-        self.assertIn(f"--mount-runtime {ROOT}/build/adreno/native-runtime ", args)
+        words = args.split()
+        self.assertEqual(words[words.index("--mount-runtime") + 1], str(ROOT / "build/adreno/native-runtime"))
+        self.assertIn("q8b-apfs=1", words)
+        self.assertIn("data-persist=2", words)
+        self.assertIn("aks-data-identity=2", words)
+        self.assertNotIn("data-init-empty", args)
+        self.assertNotIn("--data-ramdisk", args)
+        self.assertNotIn("trial.dbr", args)
         self.assertNotIn("--trial-", args)
+        result = subprocess.run([*command, "--data-ramdisk", "trial.dbr"], cwd=ROOT, env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--data-ramdisk", result.stderr)
 
     def test_dpu_scanout_log_make_and_shell_reject_mixed_inputs(self):
         from mk_esp_image import image_config
@@ -1053,9 +1063,9 @@ class StandaloneM4(unittest.TestCase):
         with self.assertRaises(SystemExit):
             resident_package_policy.validate_renderer(addon, trust, gpu_mode=4, resident=True, auth=True)
 
-    def test_adreno_stage_and_first_install_inputs(self):
+    def test_adreno_stage_uses_native_apfs_and_verified_components(self):
         import stage_payload
-        from mk_esp_image import ADRENO_PAYLOAD, adreno_metadata, validate_staged_files
+        from mk_esp_image import ADRENO_PAYLOAD, adreno_metadata, adreno_stage_metadata, validate_staged_files
 
         for usb_host in (False, True):
             with self.subTest(usb_host=usb_host), adreno_stage_fixture(usb_host=usb_host) as (stage, command, config):
@@ -1064,11 +1074,19 @@ class StandaloneM4(unittest.TestCase):
                 self.assertEqual(manifest["boot_mode"], "auto")
                 self.assertEqual(manifest["flag_file"], "AUTO_BOOT.FLAG")
                 self.assertFalse((stage / "BOOT_XNU.FLAG").exists())
+                self.assertFalse((stage / "scratch-data.img").exists())
+                self.assertIs(stage_payload.devicetree.generate.call_args.kwargs["data"], False)
+                self.assertEqual(set(manifest["adt_memory_map"]), {"TrustCache", "RootPolicies", "GpuAddon"})
                 self.assertEqual(config["owned_memory_size"], hex(12256 << 20))
                 payload = {name: (stage / name).read_bytes() for name in ADRENO_PAYLOAD}
                 validate_staged_files(payload, manifest["files"], native=True)
-                info = adreno_metadata(payload, manifest["original_trustcache"], manifest["data_volume_uuid"],
-                                   usb_host=usb_host)
+                info = adreno_metadata(payload, manifest["original_trustcache"], data_uuid=None, usb_host=usb_host)
+                for key in ("data_uuid", "data_volume_uuid", "data_sha256", "seed_identity"):
+                    self.assertNotIn(key, manifest)
+                    with self.subTest(key=key), self.assertRaises(SystemExit):
+                        adreno_stage_metadata(payload, {**manifest, key: "stale"}, usb_host=usb_host, dpu_mode=0)
+                with self.assertRaises(SystemExit):
+                    adreno_metadata(payload, manifest["original_trustcache"], "stale", usb_host=usb_host)
                 for field, value in (("gpu_mode", 4), ("memory_mib", 12256), ("addon_files", 6)):
                     self.assertEqual(manifest[field], value)
                     self.assertEqual(info[field], value)
@@ -1078,7 +1096,8 @@ class StandaloneM4(unittest.TestCase):
                 self.assertEqual(manifest["boot_args"], args)
                 self.assertLessEqual(len(args), 990)
                 self.assertEqual(args.split().count("q8b-usb=1"), int(usb_host))
-                for required in ("q8b-gpu=4", "q8b-metal=2", "gpu-addon=1", "data-init-empty=1",
+                for required in ("q8b-gpu=4", "q8b-metal=2", "gpu-addon=1", "q8b-apfs=1", "log-reserve=32",
+                                 "aks-data-identity=2", "aks-keybag=1", "apfs-boot-shim=1",
                                  "data-persist=2", "data-fua=1", "native-ufs-coherent=0", "window-auto=0",
                                  "vm_compressor=2", "vm_compression_limit=294912",
                                  "vm_max_num_swap_files=1", "kern.compressor_pool_multiplier=3"):
@@ -1086,32 +1105,35 @@ class StandaloneM4(unittest.TestCase):
                     with self.subTest(missing=required), self.assertRaises(SystemExit):
                         resident_package_policy.validate_boot_args(args.replace(required, ""), gpu_mode=4)
                 for extra in ("q8b-uart=1", "serial=3", "autoreset=120", "q8b-login-trace=2", "q8b-ram=1",
-                              "q8s=1", "q8b-metal-test=1", "lab=1", "data-reset=1", "q8b-gpu=4"):
+                              "q8s=1", "q8b-metal-test=1", "lab=1", "data-reset=1", "data-init-empty=1",
+                              "data-init-empty=0", "q8b-apfs=1", "q8b-gpu=4"):
                     with self.subTest(extra=extra), self.assertRaises(SystemExit):
                         resident_package_policy.validate_boot_args(args + " " + extra, gpu_mode=4)
                 with self.assertRaises(SystemExit):
                     resident_package_policy.validate_boot_args(args)
-                for marker in (b"[q8b-gpu]", b"Q8BAdrenoClient", b"NativeAdrenoMetal", b"data-init-empty"):
+                for marker in (b"[q8b-gpu]", b"Q8BAdrenoClient", b"NativeAdrenoMetal",
+                               b"Q8B UFS layout v3", b"Q8B native APFS Data"):
                     with self.subTest(marker=marker), self.assertRaises(SystemExit):
                         resident_package_policy.validate_kernel(payload["kernel.macho"].replace(marker, b""), gpu_mode=4)
-                for extra in (["--memory-mib", "6144"], ["--boot-mode", "oneshot"], ["--trial-auth"]):
+                for marker in (b"Q8BINIT2", b"SHNGDATA"):
+                    with self.subTest(marker=marker), self.assertRaisesRegex(SystemExit, "overlay"):
+                        resident_package_policy.validate_kernel(payload["kernel.macho"] + marker, gpu_mode=4)
+                for extra in (["--memory-mib", "6144"], ["--boot-mode", "oneshot"], ["--trial-auth"],
+                              ["--data-ramdisk", "missing.dbr"], ["--trust-cache", "other.trustcache"]):
                     with self.subTest(extra=extra), patch.object(sys, "argv", command + extra), self.assertRaises(SystemExit):
                         stage_payload.main()
                     assert_stage_preserved(self, stage, manifest)
                 for name, data in payload.items():
                     with self.subTest(name=name), self.assertRaises(SystemExit):
                         validate_staged_files({**payload, name: data + b"x"}, manifest["files"], native=True)
-                for name in ("kernel", "policy", "seed"):
+                for name in ("kernel", "policy", "original.trustcache"):
                     path = stage.parent / name
                     body = path.read_bytes()
                     path.write_bytes(body[:-1] + bytes([body[-1] ^ 1]))
-                    with self.subTest(stale=name), self.assertRaisesRegex(SystemExit, "SHA-256"):
+                    with self.subTest(stale=name), self.assertRaisesRegex(SystemExit, "SHA-256|IPSW"):
                         stage_payload.main()
                     assert_stage_preserved(self, stage, manifest)
                     path.write_bytes(body)
-                for marker in (b".AppleSetupDone", b"ShadowHashData", b"autoLoginUser"):
-                    with self.subTest(marker=marker), self.assertRaisesRegex(SystemExit, "first-install"):
-                        stage_payload.validate_install_seed(payload["scratch-data.img"] + marker)
 
     def test_adreno_resident_video_requires_matching_kernel_and_boot_args(self):
         from mk_esp_image import ADRENO_PAYLOAD, adreno_stage_metadata
@@ -1251,8 +1273,11 @@ class StandaloneM4(unittest.TestCase):
     def test_adreno_adt_checks_memory_bytes_and_map_slots(self):
         from stage_payload import memory_map_keys
 
-        tree = adreno_adt()
+        tree = adreno_adt(ramdisk=None)
         self.assertEqual(memory_map_keys(tree, 12256, native=True), resident_package_policy.GRAPHICS_MEMORY_MAP)
+        for name in ("PackedRAMDisk", "RAMDisk"):
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                memory_map_keys(adreno_adt(ramdisk=name), 12256, native=True)
         for key, value in (("dram-base", bytes(8)), ("dram-size", struct.pack("<Q", 12256 << 20)),
                            ("darwinboot-memory-size", struct.pack("<Q", 6144 << 20)),
                            ("darwinboot-memory-floor", bytes(8)), ("darwinboot-memory-outside-kept", bytes(16)),
@@ -1260,7 +1285,7 @@ class StandaloneM4(unittest.TestCase):
                            ("darwinboot-memory-excluded", bytes(1023) + b"\1"),
                            ("darwinboot-memory-outside", bytes(1023))):
             with self.subTest(key=key), self.assertRaises(RuntimeError):
-                memory_map_keys(adreno_adt(**{key: value}), 12256, native=True)
+                memory_map_keys(adreno_adt(ramdisk=None, **{key: value}), 12256, native=True)
         slot = tree.index(b"GpuAddon") + 36
         for altered in (tree[:-1], tree + b"x", tree.replace(b"GpuAddon", b"OtherKey"),
                         tree[:slot] + b"\1" + tree[slot + 1:]):
@@ -1275,6 +1300,7 @@ class StandaloneM4(unittest.TestCase):
     def check_adreno_fat_readback(self, mode):
         from mk_edl_bundle import validate_adreno_esp
         from mk_esp_image import ADRENO_PAYLOAD, adreno_metadata, read_adreno_esp, run_mtools
+        from ufs_layout import FULL
 
         with adreno_stage_fixture(usb_host=True, dpu_mode=mode) as (stage, _, _):
             manifest = json.loads((stage / "manifest.json").read_bytes())
@@ -1287,10 +1313,8 @@ class StandaloneM4(unittest.TestCase):
             for name, data in payload.items():
                 run_mtools(["mcopy", "-i", str(image), "-", f"::/EFI/Q8B/{name}"], data)
             self.assertEqual(read_adreno_esp(image), payload)
-            volume = manifest["data_volume_uuid"]
-            graphics = adreno_metadata(payload, manifest["original_trustcache"], volume, usb_host=True, dpu_mode=mode)
-            data = dict(data_volume_uuid=volume, kernel_sha256=manifest["files"]["kernel.macho"]["sha256"],
-                        data_sha256=manifest["files"]["scratch-data.img"]["sha256"])
+            graphics = adreno_metadata(payload, manifest["original_trustcache"], data_uuid=None, usb_host=True, dpu_mode=mode)
+            data = {**FULL.store(), "kernel_sha256": manifest["files"]["kernel.macho"]["sha256"]}
             meta = dict(storage=data, native_graphics=graphics, usb_fastboot=False, bytes=2 << 20, mib=2, sectors_4k=512)
             validate_adreno_esp(image, meta, usb_host=True, dpu_mode=mode)
             others = {0, 2, 3} - {mode}
@@ -1307,7 +1331,8 @@ class StandaloneM4(unittest.TestCase):
                 validate_adreno_esp(image, meta, usb_host=False, dpu_mode=mode)
             for label, key in (("native_graphics", "addon_sha256"), ("native_graphics", "trustcache_sha256"), ("native_graphics", "vroot_sha256"),
                                ("native_graphics", "adt_sha256"), ("native_graphics", "original_trustcache_sha256"),
-                               ("storage", "kernel_sha256"), ("storage", "data_sha256")):
+                               ("storage", "kernel_sha256"), ("storage", "data_mode"), ("storage", "data_pages"),
+                               ("storage", "metadata_blocks"), ("storage", "data_sha256")):
                 wrong = {**meta, label: {**meta[label], key: "0" * 64}}
                 with self.subTest(key=key), self.assertRaises(SystemExit):
                     validate_adreno_esp(image, wrong, usb_host=True, dpu_mode=mode)
@@ -1371,7 +1396,7 @@ class StandaloneM4(unittest.TestCase):
             self.assertIn(required, args.split())
         self.assertFalse({"autoreset", "q8b-shot", "build-tag", "data-reset"} & {s.split("=")[0] for s in args.split()})
         for extra in ("autoreset=120", "q8b-shot=90", "data-reset=1", "passcode-reset=1", "vc-text=1",
-                      "q8b-lan=0", "q8b-lan=1",
+                      "q8b-lan=0", "q8b-lan=1", "q8b-apfs=1",
                       "q8b-ram=1", "exc-name=mobileactivationd", "q8b-rtc=1", "q8b-boot=1", "q8b-login-trace=1", "x" * 991):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 resident_package_policy.validate_boot_args(args + " " + extra)

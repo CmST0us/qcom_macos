@@ -6,7 +6,7 @@ export Q8B_CONFIG_EXPLICIT := $(if $(filter command%,$(origin Q8B_CONFIG)),1,0)
 ENV_PYTHON := $(if $(filter docker,$(Q8B_BACKEND)),python3,$(Q8B_PYTHON))
 BUILD_COMPONENTS := plan why defconfig clean-build firmware build-uefi build-darwinboot usb-fastboot \
     kernel base-kernel data-kernel adreno-kernel radio-kernel video-kernel commissioning-kernel \
-    xnu-headers mount-runtime test-ramblock-store policies userdata install-seed \
+    xnu-headers mount-runtime test-ramblock-store policies userdata apfs-data \
     lavapipe-driver turnip-driver adreno-metal-bundle cpu-metal-runtime adreno-runtime \
     radio-runtime video-runtime test-cpu-metal-render stage esp-image edl-bundle fastboot-bundle \
     release os-release verify-release os-package commissioning-esp rehearse-install rehearse-esp-upgrade \

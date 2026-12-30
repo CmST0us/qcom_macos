@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from test_resident_package_policy import adreno_stage_fixture, seed_fixture
+from test_resident_package_policy import adreno_stage_fixture, legacy_data_payload
 from uuid import UUID
 import mk_edl_bundle as edl
 import mk_esp_image as esp
@@ -206,14 +206,18 @@ class Release(unittest.TestCase):
         # Keep the actual ESP geometry (sparse file) and scale just the synthetic SHNGROOT to one block.
         image, pins = self.build_resident_esp()
         # This fixture intentionally exercises the historical two-partition package.
-        data = self.info["storage"]
-        legacy = seed_fixture(UUID(data["data_volume_uuid"]))
-        graphics = self.info["native_graphics"]
-        graphics["boot_args"] = graphics["boot_args"].replace("log-reserve=32", "log-reserve=1024")
-        data.update(data_pages=2621440, log_reserve_mib=1024, data_sha256=hashlib.sha256(legacy).hexdigest())
-        data.pop("seed_identity")
-        for name, content in (("BOOT_ARGS.TXT", graphics["boot_args"].encode("ascii")), ("scratch-data.img", legacy)):
+        volume = UUID(int=1)
+        payload = esp.read_adreno_esp(image, usb_fastboot=True)
+        legacy = legacy_data_payload(payload, volume)
+        for name, content in legacy.items():
             esp.run_mtools(["mcopy", "-o", "-i", str(image), "-", f"::/EFI/Q8B/{name}"], content)
+        original = self.info["native_graphics"]["original_trustcache_sha256"]
+        self.info["native_graphics"] = esp.adreno_metadata({**payload, **legacy}, original, str(volume),
+                                                          legacy=True, **release_verify.PROFILE)
+        self.info["storage"] = dict(data_pages=2621440, log_reserve_mib=1024, store_first_lba=28362415,
+                                    data_volume_uuid=str(volume),
+                                    data_sha256=hashlib.sha256(legacy["scratch-data.img"]).hexdigest(),
+                                    kernel_sha256=hashlib.sha256(legacy["kernel.macho"]).hexdigest())
         self.info["partitions"][1]["image_sectors"] = 1
         self.write_xml()
         header = struct.pack("<8sIIQ", b"SHNGROOT", 2, 1, 4096).ljust(4064, b"\0")
@@ -298,7 +302,7 @@ esac
                           "is-userspace": "no", "max-download-size": "0x24000000"}
         for part in edl.FULL.partitions():
             name = part["label"]
-            self.variables["partition-type:" + name] = "vfat" if name == "efi" else "raw"
+            self.variables["partition-type:" + name] = {"efi": "vfat", "macos-data": "apfs"}.get(name, "raw")
             self.variables["partition-size:" + name] = hex(part["sectors"] * edl.BLOCK)
 
     def invoke(self, *args, serial=TCP, status=STATUS, fail="", extra=""):
@@ -352,7 +356,8 @@ esac
                             ("is-userspace", ""), ("max-download-size", "0x1fffffff"),
                             ("max-download-size", "0x24000000junk"), ("partition-type:efi", "file"),
                             ("partition-size:efi", "0x10000000"), ("partition-size:macos-system", "0x1"),
-                            ("partition-type:macos-data", "vfat"), ("partition-size:q8b-log", "")):
+                            ("partition-type:macos-data", "raw"), ("partition-type:macos-data", "vfat"),
+                            ("partition-size:q8b-log", "")):
             with self.subTest(name=name, value=value), patch.dict(self.variables, {name: value}):
                 self.refused(name)
         self.refused("Duplicate", extra="(bootloader) product: Q8B-SC8280XP")
@@ -365,12 +370,12 @@ esac
             self.refused(command + " failed", fail=command)
 
     def prepare_image(self):
-        # Use the real GPT v2 length with sparse backing. No system image is present.
+        # Use the real GPT v3 length with sparse backing. No system image is present.
         with self.image.open("wb") as stream:
             stream.truncate(edl.FULL.efi_blocks * edl.BLOCK)
         esp.run_mtools(["mformat", "-F", "-i", str(self.image), "::"])
         digest = esp.sha256_file(self.image)
-        info = dict(layout_version=2, layout="standalone", lun=0, sector_size=edl.BLOCK,
+        info = dict(layout_version=3, layout="standalone", lun=0, sector_size=edl.BLOCK,
                     boot_mode="auto", boot_profile="adreno-metal", sha256={"esp.img": digest})
         (self.package / "build-info.json").write_text(json.dumps(info))
         (self.package / "SHA256SUMS").write_text(f"{digest}  esp.img\n")

@@ -57,9 +57,9 @@ bool benchBoot(uint64_t attempt) {
     };
     unsigned unused = 0;
     if (!attempt || !matches("q8b-commission", 1) || !matches("data-persist", 2) ||
-        !matches("data-init-empty", 1) || !matches("data-fua", 1) ||
+        !matches("q8b-apfs", 1) || !matches("data-fua", 1) ||
         !matches("q8b-usb", 1) || !matches("log-display", 1)) return false;
-    const char *excluded[] = {"q8b-ram", "autoreset", "q8b-uart", "data-reset",
+    const char *excluded[] = {"q8b-ram", "autoreset", "q8b-uart", "data-reset", "data-init-empty",
                               "q8b-login-trace", "q8b-radio", "build-tag"};
     for (const char *key : excluded)
         if (PE_parse_boot_argn(key, &unused, sizeof unused)) return false;

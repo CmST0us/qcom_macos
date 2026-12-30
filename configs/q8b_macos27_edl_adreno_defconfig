@@ -1,5 +1,5 @@
-# Dedicated GPT system, full-size persistent Data and health log. USERDATA spans the three slots.
-Q8B_UFS_LAYOUT=2
+# Dedicated GPT system, native APFS Data and health log. USERDATA spans the three slots.
+Q8B_UFS_LAYOUT=3
 Q8B_TARGET_NAME=q8b-macos27-edl-adreno
 Q8B_FLASH_LAYOUT=standalone
 Q8B_BOOT_MODE=auto
@@ -16,4 +16,4 @@ Q8B_USERDATA_BLOCKS=31114752
 Q8B_BOOTLOG_BLOCKS=8192
 Q8B_EARLYLOG_START_LBA=16
 Q8B_EARLYLOG_COUNT=240
-Q8B_WANT_DATA_RAMDISK=1
+Q8B_WANT_DATA_RAMDISK=0

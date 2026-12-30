@@ -195,7 +195,14 @@ static void add(struct device *dev, UINT32 number, const char *name, EFI_GUID ty
     handles[count++] = dev;
 }
 
-enum layout { V2, LEGACY, DUAL };
+enum layout { V3, V2, LEGACY, DUAL };
+
+static const EFI_GUID apfs_type = {
+    0x7c3457ef, 0x0000, 0x11aa, {0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac}
+};
+static const EFI_GUID data_type_v2 = {
+    0xe4499e69, 0xc08a, 0x5323, {0x8a, 0xf9, 0x97, 0x13, 0xdc, 0x7f, 0xcc, 0x57}
+};
 
 static void setup(UINT32 block, enum layout layout) {
     assert(!allocations);
@@ -233,8 +240,7 @@ static void setup(UINT32 block, enum layout layout) {
             (EFI_GUID){0x51da5b7e, 0xaf33, 0x58e7, {0x8b, 0x27, 0x68, 0x3b, 0xbe, 0xf0, 0x4f, 0x77}},
             (EFI_GUID){0x8f127ff0, 0x8f61, 0x55b4, {0xab, 0x10, 0xe6, 0x8c, 0x04, 0xac, 0xbb, 0x6a}},
             31237888, 8192);
-        add(&data_part, 3, "macos-data",
-            (EFI_GUID){0xe4499e69, 0xc08a, 0x5323, {0x8a, 0xf9, 0x97, 0x13, 0xdc, 0x7f, 0xcc, 0x57}},
+        add(&data_part, 3, "macos-data", layout == V3 ? apfs_type : data_type_v2,
             (EFI_GUID){0x5f5ca125, 0xa768, 0x5251, {0x8f, 0x14, 0x8f, 0x43, 0x1f, 0x07, 0xcd, 0x73}},
             4430080, 26807808);
         add(&system_part, 2, "macos-system",
@@ -296,10 +302,18 @@ static void check_layout(UINT32 block, enum layout layout) {
     const char *type;
     assert(fb_storage_target_info(&storage, "userdata", &type, &size));
     assert(!strcmp(type, "raw") && size == (system_part.media.LastBlock + 1) * block);
-    if (layout == V2) {
+    const int full = layout == V3 || layout == V2;
+    if (full) {
         assert(fb_storage_target_info(&storage, "macos-system", NULL, &size) && size == 4298752ULL * 4096);
-        assert(fb_storage_target_info(&storage, "macos-data", NULL, &size) && size == 26807808ULL * 4096);
+        assert(fb_storage_target_info(&storage, "macos-data", &type, &size));
+        assert(!strcmp(type, layout == V3 ? "apfs" : "raw") && size == 26807808ULL * 4096);
         assert(fb_storage_target_info(&storage, "q8b-log", NULL, &size) && size == 8192ULL * 4096);
+        char error[64] = {0};
+        assert(fb_storage_flash_target(&storage, "macos-data", download, 4096, error, sizeof error) < 0);
+        assert(!strcmp(error, "protected partition"));
+        error[0] = 0;
+        assert(fb_storage_erase_target(&storage, "MACOS-DATA", error, sizeof error) < 0);
+        assert(!strcmp(error, "protected partition"));
         allowed("macos-system", &system_part);
     } else {
         denied("macos-system");
@@ -309,7 +323,7 @@ static void check_layout(UINT32 block, enum layout layout) {
     denied("macos-data");
     denied("Q8B-LOG");
     denied("rootfs");
-    if (layout != V2 && block == 4096) {
+    if (!full && block == 4096) {
         expected = &disk;
         unsigned before = flushes;
         assert(!fb_storage_erase_target(&storage, "earlylog", NULL, 0));
@@ -363,54 +377,74 @@ static void reject_raw(void) {
     assert(init() == EFI_SUCCESS);
     denied("userdata");
     denied("macos-system");
+    denied("macos-data");
+    denied("q8b-log");
     denied("efi");
     fb_storage_close(&storage);
 }
 
-static void check_failures(void) {
-    setup(4096, V2);
+static void check_failures(enum layout layout) {
+    setup(4096, layout);
     bad_crc = 1;
     reject_raw();
-    setup(512, V2);
+    setup(512, layout);
     different_backup = 1;
     reject_raw();
-    setup(4096, V2);
+    setup(4096, layout);
     entries[128 + 48] = 1;
     reject_raw();
-    setup(4096, V2);
+    setup(4096, layout);
     entries[256] ^= 1;
     reject_raw();
-    setup(4096, V2);
+    setup(4096, layout);
+    memcpy(entries + 128, entries + 256, sizeof(EFI_GUID)); /* Data type on the system slot */
+    reject_raw();
+    setup(512, layout);
+    entries[256 + 16] ^= 1;
+    data_part.hd.Signature[0] ^= 1;
+    reject_raw();
+    setup(4096, layout);
+    entries[256 + 48] = 1;
+    reject_raw();
+    setup(4096, layout);
+    put64(entries + 256 + 40, 31237886);
+    data_part.hd.PartitionSize--;
+    data_part.media.LastBlock--;
+    reject_raw();
+    setup(4096, LEGACY);
+    memcpy(entries + 128, layout == V3 ? &apfs_type : &data_type_v2, sizeof(EFI_GUID));
+    reject_raw();
+    setup(4096, layout);
     entries[4 * 128 + 16] = 1;
     reject_raw();
-    setup(4096, V2);
+    setup(4096, layout);
     entries[384 + 16] ^= 1;
     log_part.hd.Signature[0] ^= 1;
     reject_raw();
-    setup(4096, V2);
+    setup(4096, layout);
     memcpy(entries + 256 + 56, u"userdata", sizeof(u"userdata"));
     reject_raw();
-    setup(4096, V2);
+    setup(4096, layout);
     data_part.hd.PartitionStart++;
     reject_raw();
-    setup(512, V2);
+    setup(512, layout);
     handles[count++] = &system_part;
     reject_raw();
-    setup(4096, V2);
+    setup(4096, layout);
     other = esp;
     other.lun = 1;
     handles[count++] = &other;
     image.DeviceHandle = NULL;
     assert(EFI_ERROR(init()));
     denied("userdata");
-    setup(4096, V2);
+    setup(4096, layout);
     disk.lun = 1;
     reject_raw();
-    setup(4096, V2);
+    setup(4096, layout);
     disk.media.ReadOnly = TRUE;
     reject_raw();
     assert(fb_storage_target_info(&storage, "userdata", NULL, NULL));
-    setup(512, V2);
+    setup(512, layout);
     other = system_part;
     other.lun = 1;
     other.io.Media = &other.media;
@@ -418,7 +452,7 @@ static void check_failures(void) {
     assert(init() == EFI_SUCCESS);
     allowed("userdata", &system_part);
     fb_storage_close(&storage);
-    setup(4096, V2);
+    setup(4096, layout);
     assert(init() == EFI_SUCCESS);
     expected = &system_part;
     erasing = 1;
@@ -434,13 +468,16 @@ static void check_failures(void) {
 }
 
 int main(void) {
+    check_layout(4096, V3);
+    check_layout(512, V3);
     check_layout(4096, V2);
     check_layout(512, V2);
     check_layout(4096, LEGACY);
     check_layout(512, LEGACY);
     check_layout(4096, DUAL);
     check_legacy_esp();
-    check_failures();
-    puts("PASS: Fastboot GPT binding, system alias, protected regions, aligned transfers and failures");
+    check_failures(V3);
+    check_failures(V2);
+    puts("PASS: Fastboot APFS and legacy GPT binding, system alias, protected regions and aligned transfers");
     return 0;
 }

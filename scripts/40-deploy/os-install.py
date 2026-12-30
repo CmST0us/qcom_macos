@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install macOS on Q8B with a blank Data partition for on-device Setup Assistant, or update its ESP."""
+"""Install macOS on Q8B with native APFS Data for on-device Setup Assistant, or update its ESP."""
 import argparse
 import importlib
 import json
@@ -28,7 +28,7 @@ def main(argv=None):
     parser.add_argument("--media", type=Path, help="Optional macos-system-*.simg.xz for an empty or different disk")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--install", action="store_true",
-                      help="Install macOS and write a blank Q8BINIT2 Data partition for on-device Setup Assistant")
+                      help="Install macOS and replace Data with a fresh native APFS volume for on-device Setup Assistant")
     mode.add_argument("--update", action="store_true",
                       help="Update a matching installation's ESP without changing Data")
     parser.add_argument("--yes", action="store_true")

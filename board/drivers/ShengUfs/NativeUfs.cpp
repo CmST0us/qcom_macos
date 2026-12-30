@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Native sheng SM8550 UFS bring-up. Default-off: no MMIO is touched unless
-// native-ufs-probe=1 is present. This is a register probe, not a storage driver.
+// Native UFS transport, verified root windows and the Q8B APFS Data device.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOMedia.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <libkern/crypto/sha2.h>
@@ -1946,19 +1946,19 @@ static uint32_t be32w (const uint8_t *at)
 }
 
 // ---- Persistent Data store window (data-persist) ----------------------------------------------------------
-// A split GPT gives NativeRamBlock the whole macos-data partition. Legacy userdata
-// carries the root image, its guard, the store and the log reserve in one partition.
+// Only the native APFS device may open macos-data. Legacy userdata carries the
+// root image, its guard, the RAM disk's store and the log reserve in one partition.
 namespace {
 struct StoreGeometry {
   bool valid;
   uint64_t first, last, imageBytes, entriesLba;
   uint32_t headerCrc, entriesCrc, entryCount;
-  bool q8bV2;
+  bool q8bV3;
 };
 StoreGeometry gStoreGeometry;
 IOLock *gStoreGptLock;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
-constexpr uint64_t kLogReserveBlocks = q8bV2::kLogBlocks;
+constexpr uint64_t kLogReserveBlocks = q8bV3::kLogBlocks;
 // Only legacy userdata has a 256 MiB export region below the log.
 constexpr uint64_t kExportBlocks = 65536;
 uint64_t gLogRegionFirst, gLogRegionBlocks;
@@ -1981,7 +1981,7 @@ static unsigned storeMode (void)
 {
   static int cached = -1;
   if (cached < 0) {
-    uint32_t value = 0;
+    uint64_t value = 0;
     if (!PE_parse_boot_argn ("data-persist", &value, sizeof (value)) || value > 2) value = 0;
     cached = static_cast<int> (value);
   }
@@ -1999,7 +1999,13 @@ static bool snapshotSelected ()
 
 static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
 {
-  if (layout.q8bV2 && !q8bLun0CapacityMatches (q8bV2::kLunBlocks)) {
+  uint64_t apfs = 0;
+  PE_parse_boot_argn ("q8b-apfs", &apfs, sizeof (apfs));
+  if (apfs != (layout.q8bV3 ? 1U : 0U)) {
+    *why = "Q8B APFS boot mode and GPT disagree";
+    return false;
+  }
+  if (layout.q8bV3 && !q8bLun0CapacityMatches (q8bV3::kLunBlocks)) {
     *why = "Q8B LUN 0 capacity or block size mismatch";
     return false;
   }
@@ -2009,7 +2015,7 @@ static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
     return false;
   }
   gStoreGeometry = { false, layout.userdataFirst, layout.userdataLast, layout.imageBytes, layout.gptEntriesLba,
-                     layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount, layout.q8bV2 };
+                     layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount, layout.q8bV3 };
   return true;
 }
 
@@ -2023,26 +2029,17 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   if (!storeMode ()) reason = "off";
   else if (snapshotSelected () || hostSnapshotMode ()) reason = "snapshot selected";
   else if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gHost.ready) reason = "no root layout";
+  else if (gStoreGeometry.q8bV3) reason = "macos-data belongs to native APFS";
   else if (gStoreRegionBlocks) reason = "already open";
   else {
     const uint64_t reserve = reserveBlocks ();
+    const uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
+    const uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
     uint64_t first = 0;
-    if (gStoreGeometry.q8bV2) {
-      // windowBlocks(pages) is strictly increasing. Reject a different seed size
-      // before publishing a window or letting the blank initializer read a header.
-      if (storeMode () != 2) reason = "Q8B Data requires direct mode";
-      else if (reserve != kLogReserveBlocks) reason = "Q8B log reserve mismatch";
-      else if (blocks != q8bV2::kStoreBlocks) reason = "Q8B Data seed size mismatch";
-      else if (native_ufs_store_gpt_check ()) reason = "Q8B GPT changed";
-      else first = q8bV2::kData.first;
-    } else {
-      const uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
-      const uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
-      if (reserve == kLogReserveBlocks) reason = "split log reserve on legacy GPT";
-      else if (!blocks || reserve >= partition || blocks > partition - reserve) reason = "size";
-      else if (partition - blocks - reserve < imageBlocks + 1024) reason = "overlaps the root image";
-      else first = gStoreGeometry.last + 1 - reserve - blocks;
-    }
+    if (reserve == kLogReserveBlocks) reason = "split log reserve on legacy GPT";
+    else if (!blocks || reserve >= partition || blocks > partition - reserve) reason = "size";
+    else if (partition - blocks - reserve < imageBlocks + 1024) reason = "overlaps the root image";
+    else first = gStoreGeometry.last + 1 - reserve - blocks;
     if (first && storeMode () == 2 && !hostStoreOpen (first, blocks)) reason = "window refused";
     else if (first) {
       gStoreRegionFirst = first;
@@ -2141,14 +2138,13 @@ static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
   return ok;
 }
 
-// Forced unit access: the block is on the medium when the command completes, so a write-through overlay needs no cache flush.
+// Forced unit access makes the block durable when the command completes.
 extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void *src)
 {
   return storeWrite (rel, blocks, src, true);
 }
 
-// No forced unit access: the device may keep the blocks in its volatile write cache until native_ufs_store_sync. For a
-// write-back overlay, which makes its pages durable with a sync before it writes the bitmap blocks that name them.
+// Cached writes become durable on native_ufs_store_sync.
 extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, const void *src)
 {
   return storeWrite (rel, blocks, src, false);
@@ -2162,6 +2158,113 @@ extern "C" int native_ufs_store_sync (void)
   storeAccount (&native_ufs_store_sync_ops, &native_ufs_store_sync_ticks, t0, 's', 0);
   return ok;
 }
+
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+// The selected boot payload owns these counters in both storage configurations.
+extern "C" {
+extern volatile uint32_t native_data_persist_state, native_data_persist_header;
+extern volatile uint32_t native_data_persist_gpt, native_data_persist_gpt_after;
+extern volatile uint64_t native_data_persist_first_lba, native_data_persist_pages;
+extern volatile uint64_t native_data_persist_loaded, native_data_persist_writes;
+extern volatile uint64_t native_data_persist_syncs, native_data_persist_errors;
+}
+
+static bool validApfsSuperblock (const uint8_t *block)
+{
+  // Physical block zero holds a copy of the container superblock. The APFS
+  // driver chooses the current checkpoint and resolves its volumes.
+  if (le64 (block + 8) != 1 || !le64 (block + 16) || le32 (block + 24) != 0x80000001U || le32 (block + 28) ||
+      memcmp (block + 32, "NXSB", 4) || le32 (block + 36) != q8bV3::kBlockBytes ||
+      le64 (block + 40) != q8bV3::kDataBlocks ||
+      !(le64 (block + 72) | le64 (block + 80))) return false;
+
+  // Fletcher-64 covers the little-endian words after obj_phys_t.o_cksum.
+  // Both running sums fit in 64 bits for a single 4096-byte block.
+  constexpr uint64_t modulus = 0xffffffffULL;
+  uint64_t low = 0, high = 0;
+  for (unsigned i = 8; i < q8bV3::kBlockBytes; i += 4) {
+    low += le32 (block + i);
+    high += low;
+  }
+  const uint64_t first = modulus - (low + high) % modulus;
+  const uint64_t second = modulus - (low + first) % modulus;
+  return le32 (block) == first && le32 (block + 4) == second;
+}
+
+static const char *openNativeApfs (uint8_t *block)
+{
+  if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gStoreGeometry.q8bV3 ||
+      !gHost.ready || gHost.poisoned || gHostPanic) return "no verified Q8B layout";
+  uint64_t ram = 0;
+  PE_parse_boot_argn ("q8b-ram", &ram, sizeof (ram));
+  if (ram || snapshotSelected () || hostSnapshotMode () || storeMode () != 2 ||
+      reserveBlocks () != kLogReserveBlocks) return "incompatible Data boot arguments";
+  if (gStoreRegionBlocks) return "Data already open";
+
+  // Recheck both GPTs around the only read of Data. No write window exists
+  // until every check has passed, including when the first block is blank.
+  native_data_persist_gpt = native_ufs_store_gpt_check ();
+  if (native_data_persist_gpt) return "GPT changed before NXSB";
+  if (hostRead4k (0, q8bV3::kData.first, 1, block) != kIOReturnSuccess) return "NXSB read failed";
+  if (!validApfsSuperblock (block)) return "invalid APFS superblock or capacity";
+  native_data_persist_gpt_after = native_ufs_store_gpt_check ();
+  if (native_data_persist_gpt_after) return "GPT changed after NXSB";
+  if (!hostStoreOpen (q8bV3::kData.first, q8bV3::kDataBlocks)) return "Data window refused";
+  gStoreRegionFirst = q8bV3::kData.first;
+  gStoreRegionBlocks = q8bV3::kDataBlocks;
+  native_data_persist_first_lba = gStoreRegionFirst;
+  native_data_persist_pages = gStoreRegionBlocks;
+  native_data_persist_header = 0;
+  return nullptr;
+}
+
+// The device has stopped admitting requests and drained its in-flight I/O.
+// Revoke the write window under the same lock as hostStoreOpen. BootLog
+// can continue to use its own window, including after a failed publication.
+static void closeNativeApfs ()
+{
+  if (gHostPanic) return;
+  IOLockLock (gSlotLock);
+  __atomic_store_n (&gStoreOpen, false, __ATOMIC_RELEASE);
+  gStoreRegionBlocks = 0;
+  IOLockUnlock (gSlotLock);
+}
+
+static void nativeApfsError (uint32_t state)
+{
+  __atomic_fetch_add (&native_data_persist_errors, 1, __ATOMIC_RELAXED);
+  __atomic_store_n (&native_data_persist_state, state, __ATOMIC_RELEASE);
+}
+
+// The staging area belongs to this request. Every store address is relative
+// to macos-data, including the container superblock at relative LBA zero.
+static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, uint64_t count,
+                                    bool fua, uint8_t *stage, uint64_t &done)
+{
+  const bool write = buffer->getDirection () == kIODirectionOut;
+  constexpr uint32_t maxBlocks = kDataMax / q8bV3::kBlockBytes;
+  while (count) {
+    if (gHostPanic || gHost.poisoned) return kIOReturnIOError;
+    const uint32_t chunk = count > maxBlocks ? maxBlocks : static_cast<uint32_t> (count);
+    const uint32_t bytes = chunk * q8bV3::kBlockBytes;
+    if (write) {
+      if (buffer->readBytes (done, stage, bytes) != bytes) return kIOReturnIOError;
+      const int written = fua ? native_ufs_store_write (block, chunk, stage) :
+                                native_ufs_store_write_cached (block, chunk, stage);
+      if (!written) return kIOReturnIOError;
+      __atomic_fetch_add (&native_data_persist_writes, chunk, __ATOMIC_RELAXED);
+    } else {
+      if (!native_ufs_store_read (block, chunk, stage)) return kIOReturnIOError;
+      if (buffer->writeBytes (done, stage, bytes) != bytes) return kIOReturnIOError;
+      __atomic_fetch_add (&native_data_persist_loaded, chunk, __ATOMIC_RELAXED);
+    }
+    done += bytes;
+    block += chunk;
+    count -= chunk;
+  }
+  return kIOReturnSuccess;
+}
+#endif
 
 extern "C" int native_ufs_query_desc (uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes)
 {
@@ -2397,7 +2500,7 @@ extern "C" int native_ufs_extra_fault (uint32_t *out)
 }
 
 // ---- Diagnostic log window (log=1) --------------------------------------------------------------------------
-// BootLog owns exactly q8b-log on v2. Legacy userdata also has an export area.
+// BootLog owns exactly q8b-log on v3. Legacy userdata also has an export area.
 static unsigned logMode (void)
 {
   static int cached = -1;
@@ -2419,12 +2522,12 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
   else if (gLogRegionBlocks) reason = "already open";
   else {
     const uint64_t reserve = reserveBlocks ();
-    const uint64_t exportBlocks = gStoreGeometry.q8bV2 ? 0 : kExportBlocks;
+    const uint64_t exportBlocks = gStoreGeometry.q8bV3 ? 0 : kExportBlocks;
     uint64_t first = 0;
-    if (gStoreGeometry.q8bV2) {
+    if (gStoreGeometry.q8bV3) {
       if (reserve != kLogReserveBlocks) reason = "Q8B log reserve mismatch";
       else if (native_ufs_store_gpt_check ()) reason = "Q8B GPT changed";
-      else first = q8bV2::kLog.first;
+      else first = q8bV3::kLog.first;
     } else {
       const uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
       const uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
@@ -2459,7 +2562,7 @@ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *
 }
 
 // The export region below the log window: its size in blocks once the log is open, else 0; writes at a block offset inside it.
-extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks && !gStoreGeometry.q8bV2 ? kExportBlocks : 0; }
+extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks && !gStoreGeometry.q8bV3 ? kExportBlocks : 0; }
 
 extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const void *src)
 {
@@ -2531,15 +2634,15 @@ static unsigned checkStoreGpt (uint8_t *block, bool snapshot)
   uint32_t headerBytes = le32 (block + 12);
   if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (block, headerBytes, true) != le32 (block + 16) ||
       le32 (block + 16) != gStoreGeometry.headerCrc) return 3;
-  if (snapshot && (gStoreGeometry.q8bV2 || le64 (block + 32) != kSnapshotLunBlocks - 1 || gStoreGeometry.entryCount < 3)) return 3;
+  if (snapshot && (gStoreGeometry.q8bV3 || le64 (block + 32) != kSnapshotLunBlocks - 1 || gStoreGeometry.entryCount < 3)) return 3;
   uint8_t primary[92];
   memcpy (primary, block, sizeof (primary));
   if (!gStoreGeometry.entryCount || gStoreGeometry.entryCount > 128) return 4;
   uint32_t blocks = (gStoreGeometry.entryCount * 128 + 4095) / 4096;
   if (hostRead4k (0, gStoreGeometry.entriesLba, blocks, block) != kIOReturnSuccess) return 4;
   if (rootCrc32 (block, gStoreGeometry.entryCount * 128) != gStoreGeometry.entriesCrc) return 5;
-  if (gStoreGeometry.q8bV2 && !q8bV2::matches (primary, block)) return 7;
-  if (!q8bV2::mirrorMatches (primary, block)) return 8;
+  if (gStoreGeometry.q8bV3 && !q8bV3::matches (primary, block)) return 7;
+  if (!q8bV3::mirrorMatches (primary, block)) return 8;
   const uint8_t *sda3 = block + 2 * 128;
   if (snapshot && (!rootEntryUsed (sda3) || le64 (sda3 + 32) != kSnapshotUserFirst ||
                    le64 (sda3 + 40) != kSnapshotUserEnd - 1)) return 6;
@@ -2551,7 +2654,7 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
   if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gHost.ready || !gStoreGptLock || gHostPanic) return 1;
   // BootLog and snapshot open share one permanent DMA buffer. Use a separate lock because
   // hostRead4k takes the slot lock, and a transport timeout can leave the buffer device-owned.
-  static uint8_t block[q8bV2::kCheckBytes];
+  static uint8_t block[q8bV3::kCheckBytes];
   IOLockLock (gStoreGptLock);
   const unsigned result = checkStoreGpt (block, snapshotSelected ());
   IOLockUnlock (gStoreGptLock);
@@ -3085,12 +3188,9 @@ extern "C" int native_ufs_block_authenticates (IOService *provider, const char *
 }
 #endif
 
-bool NativeUfsBlock::start (IOService *provider)
+static bool identifyInternalFlash (IOService *device)
 {
-  if (!bounceFree || !windowLock || !IOBlockStorageDevice::start (provider)) {
-    return false;
-  }
-  // These windows belong to internal UFS. Disk Arbitration otherwise defers
+  // These disks belong to internal UFS. Disk Arbitration otherwise defers
   // their mounts until login and can unmount the App cryptex during boot.
   OSDictionary *protocol = OSDictionary::withCapacity (2);
   OSString *location = OSString::withCString (kIOPropertyInternalKey);
@@ -3098,7 +3198,7 @@ bool NativeUfsBlock::start (IOService *provider)
   const bool identified = protocol && location && interconnect &&
       protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, location) &&
       protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
-      setProperty (kIOPropertyProtocolCharacteristicsKey, protocol);
+      device->setProperty (kIOPropertyProtocolCharacteristicsKey, protocol);
   OSSafeReleaseNULL (interconnect);
   OSSafeReleaseNULL (location);
   OSSafeReleaseNULL (protocol);
@@ -3108,10 +3208,22 @@ bool NativeUfsBlock::start (IOService *provider)
   OSDictionary *characteristics = OSDictionary::withCapacity (1);
   OSString *medium = OSString::withCString (kIOPropertyMediumTypeSolidStateKey);
   if (characteristics && medium && characteristics->setObject (kIOPropertyMediumTypeKey, medium)) {
-    setProperty (kIOPropertyDeviceCharacteristicsKey, characteristics);
+    device->setProperty (kIOPropertyDeviceCharacteristicsKey, characteristics);
   }
   OSSafeReleaseNULL (medium);
   OSSafeReleaseNULL (characteristics);
+  return true;
+}
+
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+// Keep the metaclass in the late-initialized NativeUfs.cpp translation unit.
+#include "NativeUfsData.h"
+#endif
+
+bool NativeUfsBlock::start (IOService *provider)
+{
+  if (!bounceFree || !windowLock || !IOBlockStorageDevice::start (provider) ||
+      !identifyInternalFlash (this)) return false;
   online = true;
   registerService ();
   return true;
@@ -3655,7 +3767,7 @@ bool NativeUfs::startRoot (IOService *provider)
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
-  if (layout->q8bV2) IOLog ("Q8B UFS layout v2: macos-system, macos-data, q8b-log\n");
+  if (layout->q8bV3) IOLog ("Q8B UFS layout v3: macos-system, macos-data, q8b-log\n");
   gRootObjects = layout->objects;
   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
   gRootObjectBase = layout->userdataFirst * 4096ULL;
@@ -3739,8 +3851,8 @@ bool NativeUfs::startRoot (IOService *provider)
                           "root window preparation failed");
     return false;
   }
-  // SourceStorage starts RamBlock (including legacy snapshots) as soon as
-  // startRoot returns. Publish synchronously after successful preparation.
+  // SourceStorage starts the Data device as soon as startRoot returns.
+  // Publish the bounds synchronously after successful root preparation.
   __atomic_store_n (&gStoreGeometry.valid, true, __ATOMIC_RELEASE);
   return true;
 }

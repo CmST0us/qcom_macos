@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读核验 OS-1 独立 M5 USB、DPU3、VPU 发布包。"""
+"""只读核验独立 USB、DPU、VPU 和原生 APFS 发布包。"""
 import argparse
 import gzip
 import hashlib
@@ -22,7 +22,7 @@ import resident_package_policy as policy  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
 import mk_esp_image as esp  # noqa: E402
 import shngroot  # noqa: E402
-from ufs_layout import FULL, PACKAGE_FILES  # noqa: E402
+from ufs_layout import DATA_IMAGE, FULL, LAYOUT_VERSION, OVERLAY_FIELDS, PACKAGE_FILES  # noqa: E402
 
 CONFIG = ROOT / "configs/q8b_macos27_edl_adreno_defconfig"
 PROFILE = dict(usb_host=True, dpu_mode=3, video=True)
@@ -101,19 +101,19 @@ def install_plan(cfg, info):
     check_fields(info["native_graphics"], "native_graphics.", gpu_mode=policy.RESIDENT_PROFILES["adreno-metal"], memory_mib=policy.ADRENO_MEMORY_MIB,
                  addon_files=len(policy.NATIVE_FILES), **PROFILE)
     if "layout_version" in info:
-        check_fields(info, "", layout_version=2)
+        check_fields(info, "", layout_version=LAYOUT_VERSION)
         if len(info["partitions"]) != len(FULL.partitions()):
-            raise ValueError("GPT v2 分区数量不符")
+            raise ValueError("GPT v3 分区数量不符")
         for part, expected in zip(info["partitions"], FULL.partitions()):
             check_fields(part, expected["label"] + ".", **expected)
             if part.keys() != expected.keys():
-                raise ValueError("GPT v2 分区字段有误")
+                raise ValueError("GPT v3 分区字段有误")
         check_fields(info["storage"], "storage.", **FULL.store())
-        if not re.fullmatch("[0-9a-f]{64}", info["storage"]["seed_identity"]):
-            raise ValueError("安装种子身份无效")
+        if OVERLAY_FIELDS.intersection(info["storage"]):
+            raise ValueError("原生 APFS 清单含有旧 Data 种子字段")
         return edl.install_files()
 
-    # Old releases remain verifiable as historical evidence, never as a v2 update.
+    # Old releases remain verifiable as historical evidence, never as a native APFS update.
     efi, userdata = info["partitions"]
     check_fields(efi, "efi.", label="efi", first_lba=efi_first, last_lba=efi_last, sectors=efi_sectors)
     check_fields(userdata, "userdata.", label="userdata", first_lba=ud_first, last_lba=ud_last,
@@ -234,12 +234,12 @@ def verify_boot(image, info, mib, *, root_policies=None):
     if read("BOOT/BOOTAA64.EFI") != start:
         raise ValueError("BOOTAA64.EFI 与 Q8BStart.efi 不匹配")
     health = b"BootHealth: accepted" in start
-    if info.get("layout_version") == 2:
+    if info.get("layout_version") == LAYOUT_VERSION:
         log_guid = UUID(FULL.partitions()[-1]["guid"]).bytes_le
         if log_guid not in start or not health:
-            raise ValueError("GPT v2 需要能读取独立日志分区的 QBH1 引导器")
+            raise ValueError("GPT v3 需要能读取独立日志分区的 QBH1 引导器")
         if root_policies is None:
-            raise ValueError("GPT v2 缺少 SHNGROOT 窗口和对象")
+            raise ValueError("GPT v3 缺少 SHNGROOT 窗口和对象")
         verify_vroot(root_policies, payload["kernel.macho.vroot"], payload["kernel.macho"])
     if health != (b"q8b-boot\0" in payload["kernel.macho"]):
         raise ValueError("Q8BStart 与内核的启动回执协议不匹配")
@@ -265,7 +265,11 @@ def verify_release(release):
         raise ValueError("发布目录缺少清单中的文件")
     plan = install_plan(cfg, info)
     header = verify_root(release / shngroot.IMAGE)
-    root_policies = verify_root_entries(header, info) if info.get("layout_version") == 2 else None
+    root_policies = None
+    if info.get("layout_version") == LAYOUT_VERSION:
+        from apfs_partition import validate_image
+        validate_image(release / DATA_IMAGE, FULL.data_pages)
+        root_policies = verify_root_entries(header, info)
     mib = int(cfg["Q8B_ESP_SIZE_MIB"])
     if (release / "esp.img").stat().st_size != mib << 20:
         raise ValueError("esp.img 长度与 EFI 分区不符")
@@ -291,12 +295,12 @@ def main(argv=None):
     print(f"[Release] PASS  {info['target']}  SHA-256 {count}/{count}  adreno-metal AUTO_BOOT.FLAG  "
           f"FAT32 bps=512  addon={info['native_graphics']['addon_files']}  data-persist=2")
     print("启动回执          " + ("QBH1" if health else "旧版，限作回退基线"))
-    if info.get("layout_version") == 2:
-        print(f"GPT v2  首装 7 个范围，固定 LBA  Data {FULL.data_bytes} B  "
-              f"页区 {FULL.page_first}..{FULL.log_first - 1}  元数据 {FULL.metadata_blocks} 块")
+    if info.get("layout_version") == LAYOUT_VERSION:
+        print(f"GPT v{LAYOUT_VERSION}  APFS Data {FULL.data_bytes} B  "
+              f"LBA {FULL.store_first}..{FULL.log_first - 1}")
     print(f"LUN0 4096 B × {info['total_sectors']}  GPT 主备  "
           f"efi={efi['first_lba']}..{efi['last_lba']}  root={userdata['first_lba']}..{root_last}  "
-          f"SHNGDATA={info['storage']['store_first_lba']}")
+          f"Data={info['storage']['store_first_lba']}")
     print(f"esp.img           {info['sha256']['esp.img']}")
     print(f"kernel.macho      {info['storage']['kernel_sha256']}")
     print(f"userdata-root.img {info['sha256']['userdata-root.img']}")

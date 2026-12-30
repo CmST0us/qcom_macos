@@ -241,7 +241,7 @@ class Engine:
             missing = {f"{t.name}: {path}" for t in tasks for path in t.inputs if not path.exists()}
             if missing:
                 message = "Missing build inputs:\n  " + "\n  ".join(sorted(missing))
-                if any(task.name == "install-seed" for task in tasks):
+                if any(task.name == "apfs-data" for task in tasks):
                     message += "\n准备正式版输入请运行 ./unixnu prepare --firmware-dir DIR --system-dir DIR"
                 raise ValueError(message)
         results = {}

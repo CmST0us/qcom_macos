@@ -349,7 +349,6 @@ cat "$PREBOOT_LOG"
 
 if [[ "$PROFILE" = adreno-metal || ( "$PROFILE" = cpu-metal && "$BOOT_MODE" = auto ) ]]; then
   grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "$PROFILE 未读取常驻引导参数"
-  grep -Eq 'Ramdisk: [1-9][0-9]* bytes' "$PREBOOT_LOG" || die "$PROFILE 缺少 Data"
   "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" "$PROFILE" "$ESP_IMG" "$DPU_MODE" "$VIDEO" <<'PY'
 import re
 import sys
@@ -362,6 +361,10 @@ args = [line.removeprefix("BootArgs: ") for line in lines if line.startswith("Bo
 if len(args) != 1:
     raise SystemExit("Expected a single resident BootArgs line")
 mode = RESIDENT_PROFILES[sys.argv[3]]
+ramdisks = [line for line in lines if line.startswith("Ramdisk:")]
+expected = r"Ramdisk: none" if mode == 4 else r"Ramdisk: [1-9][0-9]* bytes"
+if len(ramdisks) != 1 or not re.fullmatch(expected, ramdisks[0]):
+    raise SystemExit("Data provider differs from the selected boot profile")
 handoff = args[0]
 if "BootMode: STANDALONE_AUTO" in lines:
     handoff, _, attempt = handoff.rpartition(" q8b-boot=0x")
