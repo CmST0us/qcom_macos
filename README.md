@@ -37,20 +37,30 @@ python3 -I -B Q8B-Install.zip --install --yes
 
 ## 构建
 
-在仓库根运行 `./unixnu --help`。入口使用 Python 3.9+ 标准库，可直接执行。先按 [持久化 Data 输入准备](./docs/persistent-data-boot.md)、[Adreno Metal](./docs/adreno-metal-display.md)、[Iris VPU](./docs/iris-video-codec.md) 和 [USB 救援](#q8b-usb-fastboot)准备固定版本的源、10 GiB 空白模板、三份系统映像与板级固件。DDR 加载器位于 `./dl/q8b-261015/prog_firehose_ddr.elf`，工具包位于 `./docker/vendor/edl-ng-dist-v1.6.0.zip`。打包时核对两者摘要。
+在仓库根运行 `./unixnu --help`。入口使用 Python 3.9+ 标准库。完整构建在 Apple Silicon Mac 上执行，准备 Xcode 27 和 iPhoneOS SDK、Python 3.13、Python 3.12（NativeMetal）、LLVM、LLD、Ninja、rustup、dtc、mtools 和 Docker。首次准备需要联网，并通过 sudo 保留空白 APFS 模板中的文件属主。
+
+从干净检出开始，提供下表中的十份原件。命令示例中 `../firmware` 和 `../system` 是两个原件目录，可替换为实际位置。
+
+| 参数 | 目录内的相对路径 |
+| --- | --- |
+| `--firmware-dir` | [GPU](./docs/adreno-metal-display.md) 的 `q8b-adreno/a660_gmu.bin`、`q8b-adreno/a660_sqe.fw`、`q8b-adreno/qcdxkmsuc8280.mbn` |
+| | [视频](./docs/iris-video-codec.md) 的 `q8b-video/vpu20_p4_gen2_s6.mbn` |
+| | [USB 救援](#q8b-usb-fastboot)的 `q8b-usb/usb.efi`、`q8b-usb/usb.dtb` 和 EDL 的 `q8b-261015/prog_firehose_ddr.elf` |
+| `--system-dir` | `26C5035r` 的 OS、SystemOS 和 App 原盘 `141-22233-021.dmg`、`141-22145-021.dmg`、`141-22106-021.dmg` |
 
 ```sh
+./unixnu prepare --firmware-dir ../firmware --system-dir ../system
 ./unixnu docker build
-./unixnu fetch --backend docker
-./unixnu doctor --backend host
-./unixnu doctor --backend docker
-./unixnu ufs-layout
-./unixnu plan --backend docker
 ./unixnu build --backend docker
+./unixnu build verify-release --backend host
 ./unixnu os-install --dry-run
 ```
 
-`build` 默认构建 `os-release`，生成 `./out/install/q8b-macos27/` 下的 ZIP、XZ 和校验清单。该预设选定 Adreno、实体 USB、USB 救援、DPU 模式 3、VPU 和独立系统副本。macOS 宿主负责编译 XNU、签名图形组件、准备空白 APFS 种子和系统镜像。选择 Docker 后，容器负责 UEFI、救援环境、载荷、ESP、底层发布目录和安装介质。
+`prepare` 获取锁定的源码、IPSW 小组件和 edl-ng，核对 SHA-256，导入缺失的原件并编译 DarwinBoot。已有原件按缓存内容校验。缺失时从指定目录导入，摘要不符时停止并报告文件。可以先加 `--dry-run` 查看路径。缓存齐全后可以直接执行 `./unixnu prepare`。仅准备顶层源码可用 `./unixnu fetch`。
+
+保管 [10 GiB 空白模板](./docs/persistent-data-boot.md#共用输入) `./dl/q8b-data-seed/data.dbr`、扩容种子 `./dl/q8b-install/data.dbr` 及其 `.json` 回执。`prepare` 会保留已有模板。重新制卷会改变种子身份，保留用户数据的 EFI 更新要求使用与板上匹配的种子。
+
+`build` 默认构建 `os-release`，生成 `./out/install/q8b-macos27/` 下的 ZIP、XZ 和校验清单。该预设选定 Adreno、实体 USB、USB 救援、DPU 模式 3、VPU 和独立系统副本。macOS 宿主负责编译 XNU、签名图形组件、扩容 APFS 种子和制作系统镜像。选择 Docker 后，容器负责 UEFI 应用、救援环境、载荷、ESP、底层发布目录和安装介质。
 
 `./unixnu os-install` 和 `./unixnu os-update` 默认运行交付目录里的 ZIP 做本地预演。确认目标设备后，`./unixnu os-install --yes` 执行首装并初始化 Data，首次开机在板端建账。`./unixnu os-update --yes` 对兼容系统执行 EFI 更新。可用 `--location` 指定物理端口，`--media` 指定系统介质。
 

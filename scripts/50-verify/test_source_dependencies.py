@@ -135,6 +135,28 @@ class SourceDependenciesTest(unittest.TestCase):
             self.assertIn(actual, self.invoke(command, success=False))
         self.assertEqual(self.git(module, "rev-parse", "HEAD"), actual)
 
+    def test_feed_repairs_only_the_named_gitlink_and_preserves_local_edits(self):
+        origin = self.origin("upstream", self.origin("middle", self.origin("leaf")))
+        self.git(self.root, "clone", origin, self.checkout)
+        commit = self.git(origin, "rev-parse", "HEAD")
+        check = """from dependencies import prepare_feed
+from pathlib import Path
+import sys
+prepare_feed(Path(sys.argv[1]), sys.argv[2], [sys.argv[3]])
+"""
+        def invoke(name):
+            return subprocess.run([sys.executable, "-B", "-c", check, self.checkout, commit, name],
+                                  cwd=self.root / "scripts/00-env", env=self.env, capture_output=True, text=True)
+
+        self.assertNotEqual(invoke("absent").returncode, 0)
+        result = invoke("lib")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.checkout / "lib/lib/.git").exists())
+        source = self.checkout / "lib/source"
+        source.write_text("local")
+        self.assertNotEqual(invoke("lib").returncode, 0)
+        self.assertEqual(source.read_text(), "local")
+
     def test_existing_checkout_initializes_only_missing_modules_and_checks_nested_gitlinks(self):
         leaf = self.origin("leaf")
         origin = self.origin("upstream", self.origin("middle", leaf))

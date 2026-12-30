@@ -12,6 +12,8 @@
 
 仓库根的 `unixnu` 负责整套 Q8B 工程。[内核配方](../scripts/20-kernel/kernel-workspace.sh) 在专用 Python 环境中按路径调用 `./third_party/UniXNU/unixnu`。两个入口各自定位模块，加载 [Shell 集成](../envsetup.sh) 后仍使用固定的上游工具。
 
+首次检出按 [构建说明](../README.md#构建)执行 [prepare](../scripts/00-env/prepare_release.py)。准备和构建共用工作区写锁。准备命令按源码清单和 [板级锁](../board/unixnu.lock) 获取依赖，核对原件与工具包，使用锁定的 Mu BaseTools 编译 DarwinBoot，最后生成或校验基础 Data 模板。进入构建图时，这些文件已经是可计算摘要的输入。再次运行准备命令会保留已有卷身份。
+
 系统 Python 可能向子进程导出宿主的 `SDKROOT`。[板级内核编译器](../board/scripts/q8b_kernel_abi.py) 编译 `arm64e-apple-ios` 的 C 和 C++ 对象时显式选用 iPhoneOS SDK。内核构建记录同时纳入 macOS 与 iPhoneOS 的 SDK 构建版本，任一版本变化都会触发重新核验。
 
 ```text
@@ -35,7 +37,7 @@ userdata ───────────────────────�
 
 组件输入和必需产物都匹配时显示 `[reuse]`。输入、产物或成功记录发生变化时，重新执行对应配方。上游重建生成相同字节和权限时，下游可以继续复用。构建结束再检查输入和依赖，发生并发修改时停止发布成功记录。预览重建原因时 `recheck after` 表示需要等待上游结果。
 
-核对两次独立构建时，先比较 SHNGROOT 全镜像与 XZ 的 SHA-256。UniXNU 在生成 ADT 时为 `chosen/random-seed` 读取 256 字节新随机数，重新生成的设备树、ESP 和 ZIP 摘要会随之变化。用本次发布的清单和 `./unixnu build verify-release` 核对对应组件。需要分发完全相同的包时，复用同一份已核验的交付目录。
+核对两次独立构建时，先比较 SHNGROOT 全镜像与 XZ 的 SHA-256。DarwinBoot 的调试信息包含构建目录，重新制卷会改变 Data 身份，UniXNU 在生成 ADT 时为 `chosen/random-seed` 读取 256 字节新随机数。ESP 和 ZIP 摘要会随之变化。用本次发布的清单和 `./unixnu build verify-release` 核对对应组件。需要分发完全相同的包时，复用同一份已核验的交付目录。
 
 [发布工具](../scripts/lib/artifact_publish.py) 在目标文件系统内准备候选文件。独占目录支持原子交换时整组切换。共享目录、挂载点和缺少交换支持的文件系统按文件切换，最后提交清单，异常时逆序恢复。回滚受阻时保留恢复目录并打印路径。安装包与按根镜像摘要命名的 XZ 分开管理，重复打包会复核并复用匹配的介质。
 

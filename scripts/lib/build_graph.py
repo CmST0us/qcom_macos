@@ -240,7 +240,10 @@ class Engine:
                 raise ValueError(f"Expected a local receipt directory: {self.cache}")
             missing = {f"{t.name}: {path}" for t in tasks for path in t.inputs if not path.exists()}
             if missing:
-                raise ValueError("Missing build inputs:\n  " + "\n  ".join(sorted(missing)))
+                message = "Missing build inputs:\n  " + "\n  ".join(sorted(missing))
+                if any(task.name == "install-seed" for task in tasks):
+                    message += "\n准备正式版输入请运行 ./unixnu prepare --firmware-dir DIR --system-dir DIR"
+                raise ValueError(message)
         results = {}
         for task in tasks:
             results[task.name] = self.execute(task, explain=explain)

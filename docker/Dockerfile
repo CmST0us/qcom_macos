@@ -8,7 +8,7 @@
 FROM ubuntu:24.04 AS sdk-lite
 ARG TARGETARCH
 ARG TLA_URL="https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar"
-ARG EDL_NG_URL="https://github.com/strongtz/edl-ng/releases/download/v1.6.0/edl-ng-dist-v1.6.0.zip"
+ARG EDL_NG_URL="https://github.com/strongtz/edl-ng/releases/download/v1.6.0/edl-ng-dist.zip"
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -66,17 +66,14 @@ RUN set -eu; \
       amd64) ARCH_DIR="edl-ng-linux-x64" ;; \
       *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    ZIP_PATH=""; \
-    for z in /tmp/vendor/edl-ng-dist-*.zip; do \
-      if [ -f "$z" ]; then ZIP_PATH="$z"; break; fi; \
-    done; \
-    if [ -z "$ZIP_PATH" ]; then \
-      ZIP_PATH="/tmp/edl-ng-dist.zip"; \
-      curl -fsSL "$EDL_NG_URL" -o "$ZIP_PATH"; \
+    ZIP_PATH="/tmp/vendor/edl-ng-dist-v1.6.0.zip"; \
+    if [ ! -f "$ZIP_PATH" ]; then \
+      curl -fsSL --retry 3 "$EDL_NG_URL" -o "$ZIP_PATH"; \
     fi; \
+    echo "dc062b6c70839ee97d1fa69a93af4df0fd4ceefe2c33d789bb9cda264d7b4571  $ZIP_PATH" | sha256sum -c -; \
     unzip -p "$ZIP_PATH" "${ARCH_DIR}/edl-ng" > /usr/local/bin/edl-ng; \
     chmod 0755 /usr/local/bin/edl-ng; \
-    rm -rf /tmp/vendor /tmp/edl-ng-dist.zip
+    rm -rf /tmp/vendor
 
 COPY docker/entrypoint.sh /usr/local/bin/q8b-entrypoint
 RUN chmod 0755 /usr/local/bin/q8b-entrypoint

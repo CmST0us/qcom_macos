@@ -114,13 +114,17 @@ def _verify_worktree(directory, commit):
         raise DependencyError(f"{directory.name}/{first} 有本地改动或检出中断，请人工检查")
 
 
-def _missing_submodules(directory, commit, *, require_gitlinks):
+def _missing_submodules(directory, commit, *, require_gitlinks, selected=None):
     # The committed tree is authoritative even when local submodule.active,
     # ignore settings or a modified index would hide entries from submodule status.
     entries = _read_git(directory, "ls-tree", "-rz", commit)
     links = [entry for entry in entries.split("\0") if entry.startswith("160000 commit ")]
     if require_gitlinks and not links:
         raise DependencyError(f"{directory.name} 要求子模块，但固定提交中缺少 gitlink")
+    if selected is not None:
+        links = [link for link in links if link.split("\t", 1)[1] in selected]
+        if len(links) != len(selected):
+            raise DependencyError(f"{directory.name} 指定的子模块与固定提交不一致")
     for link in links:
         metadata, relative = link.split("\t", 1)
         expected = metadata.split()[2]
@@ -131,7 +135,20 @@ def _missing_submodules(directory, commit, *, require_gitlinks):
             yield directory, relative
         else:
             _verify_worktree(child, expected)
-            yield from _missing_submodules(child, expected, require_gitlinks=False)
+            if selected is None:
+                yield from _missing_submodules(child, expected, require_gitlinks=False)
+
+
+def prepare_feed(directory, commit, submodules):
+    """UniXNU feeds require only the submodule paths declared in feeds.toml."""
+    _verify_worktree(directory, commit)
+    if not submodules:
+        return
+    missing = list(_missing_submodules(directory, commit, require_gitlinks=True, selected=submodules))
+    if missing:
+        _initialize_submodules(missing, ["--depth", "1"])
+        if any(_missing_submodules(directory, commit, require_gitlinks=True, selected=submodules)):
+            raise DependencyError(f"{directory.name} 子模块检出不完整")
 
 
 def _inspect_checkout(directory: Path, pin: RepositoryPin) -> list[tuple[Path, str]]:
@@ -167,18 +184,22 @@ def check_dependencies(root: Path = PROJECT_ROOT) -> bool:
     return valid
 
 
-def _complete_checkout(directory, pin):
-    # Inspect every populated child before writing to any vacant path.
-    missing = _inspect_checkout(directory, pin)
+def _initialize_submodules(missing, options):
     for parent, name in missing:
         if not _is_missing_or_empty(parent / name):
             raise DependencyError(f"子模块 {name} 在准备期间发生变化，请重试")
         subprocess.run(
             ["git", "--literal-pathspecs", "-C", parent, "submodule", "update",
-             "--init", "--checkout", "--recursive", "--", name],
+             "--init", "--checkout", *options, "--", name],
             env=_git_environment(), check=True,
         )
+
+
+def _complete_checkout(directory, pin):
+    # Inspect every populated child before writing to any vacant path.
+    missing = _inspect_checkout(directory, pin)
     if missing:
+        _initialize_submodules(missing, ["--recursive"])
         _require_complete(directory, pin)
 
 

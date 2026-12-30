@@ -68,8 +68,13 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(dry, self.invoke("--commands", "firmware"))
         self.assertIn("--pull=never", self.invoke("--backend", "docker", "doctor", "--dry-run"))
         self.assertIn("full-xnu", self.invoke("docker", "build", "full-xnu", "--dry-run"))
+        prepare = self.invoke("prepare", "--backend", "docker", "--firmware-dir", "../q8b inputs",
+                              "--system-dir", "../system images", "--dry-run")
+        self.assertEqual(shlex.split(prepare), [sys.executable, "-I", "-B", "scripts/00-env/prepare_release.py",
+                                                "--firmware-dir", "../q8b inputs", "--system-dir", "../system images"])
+        self.assertIn("--firmware-dir 'shared dl'", self.invoke("prepare", "--dl-dir", "shared dl", "--commands"))
         self.invoke("clean-build", "--dry-run")
-        for name in ("build", ".q8b-config", ".q8b-build.lock", "scripts/lib/__pycache__"):
+        for name in ("build", "dl", "shared dl", ".q8b-config", ".q8b-build.lock", "scripts/lib/__pycache__"):
             self.assertFalse((self.root / name).exists(), name)
 
     def test_saved_selection_temporary_override_and_invalid_inputs(self):

@@ -10,7 +10,7 @@ import sys
 
 from board_config import config_path, parse_kv_config, selected_config
 from build_graph import Engine, Task, read_receipt, replace_text, workspace_lock
-from build_plan import DEVICE, Plan, Workspace
+from build_plan import DEVICE, IPSW, Plan, Workspace
 from build_runner import Runner
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -148,9 +148,13 @@ def workspace_command(args, env):
             subprocess.run(cmd, check=True, env=env)
         return
 
-    workspace = Workspace(set(), env)
+    workspace = Workspace({"os-release"} if args.command == "prepare" else set(), env)
     runner = Runner(workspace)
-    if args.command == "docker":
+    if args.command == "prepare":
+        task = Task("prepare", (workspace.python, "-I", "-B", "scripts/00-env/prepare_release.py",
+                                "--firmware-dir", args.firmware_dir or str(workspace.dl),
+                                "--system-dir", args.system_dir or str(IPSW)))
+    elif args.command == "docker":
         task = Task("docker-shell", ("bash",), backend="docker")
     elif args.command == "ufs-layout":
         task = Task("ufs-layout", (workspace.python, "-B", "scripts/lib/ufs_layout.py"))
@@ -159,6 +163,9 @@ def workspace_command(args, env):
         task = Task(args.command, ("bash", script), backend=workspace.backend)
     if args.dry_run:
         show_command(runner, task)
+    elif args.command == "prepare":
+        with workspace_lock(ROOT):
+            runner.run(task)
     else:
         runner.run(task)
 
@@ -188,6 +195,7 @@ def parse_args(argv):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用命令
   unixnu target list
+  unixnu prepare --firmware-dir DIR --system-dir DIR
   unixnu plan --backend docker --json
   unixnu build firmware stage
   unixnu why firmware
@@ -208,12 +216,16 @@ def parse_args(argv):
             command.add_argument("-n", "--dry-run", action="store_true", help="只打印构建命令")
     for name, (_, help_text) in WORKSPACE_SCRIPTS.items():
         commands.add_parser(name, help=help_text)
+    prepare = commands.add_parser("prepare", help="在 macOS 准备正式构建的源码、固件和空白模板",
+                                  description="在 macOS 获取锁定依赖，按摘要导入缺少的原件，编译 DarwinBoot 并准备空白 Data。")
+    prepare.add_argument("--firmware-dir", metavar="DIR", help="板级原件所在的目录，默认使用下载目录")
+    prepare.add_argument("--system-dir", metavar="DIR", help="三份系统 DMG 所在的目录，默认使用项目 IPSW 缓存")
     commands.add_parser("ufs-layout", help="查看 UFS 分区布局")
     docker = commands.add_parser("docker", help="构建镜像或进入容器 Shell")
     docker.add_argument("action", choices=("build", "shell"))
     docker.add_argument("stage", choices=("sdk-lite", "full-xnu"), nargs="?")
     commands.add_parser("clean-build", help="清除组件构建记录，保留产物")
-    for name in (*WORKSPACE_SCRIPTS, "docker", "ufs-layout", "clean-build"):
+    for name in (*WORKSPACE_SCRIPTS, "prepare", "docker", "ufs-layout", "clean-build"):
         commands.choices[name].add_argument("-n", "--dry-run", action="store_true", help="只显示操作")
     for name, help_text in (("os-install", "首装并初始化空白 Data"), ("os-update", "更新兼容系统的 EFI")):
         command = commands.add_parser(name, help=help_text, description=help_text + "。默认预演。")
