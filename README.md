@@ -1,6 +1,6 @@
 # qcom_macos
 
-Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的 **Buildroot / Yocto 风格容器化构建脚手架与独立刷机包工程**。
+Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的容器化构建与独立刷机包工程。用 [unixnu](./unixnu) 从源码构建、验证和打包。
 
 **Q8B 独占安装使用 GPT v2 和 109.80 GB 的可写 APFS Data。** 设备从 UEFI 直接启动。首次安装统一采用跨平台空白 Data 首装（`--install --yes` 写入 `Q8BINIT2` 标记，无需 Mac 宿主制卷或预建账户），首次开机直接在板端 Apple 设置助理离线创建管理员、设定密码并生成 APFS 解锁记录与 Secure Token。见[启动与发布](#启动与发布)、[真机记录](./docs/milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间)和[主力机路线图](./docs/roadmap.html)。
 
@@ -37,22 +37,47 @@ python3 -I -B Q8B-Install.zip --install --yes
 
 ## 构建
 
-从仓库根运行。先按 [持久化 Data 输入准备](./docs/persistent-data-boot.md)、[Adreno Metal](./docs/adreno-metal-display.md)、[Iris VPU](./docs/iris-video-codec.md) 和 [USB 救援](#q8b-usb-fastboot)准备固定版本的源、10 GiB 空白模板、三份系统映像与板级固件。DDR 加载器位于 `./dl/q8b-261015/prog_firehose_ddr.elf`，工具包位于 `./docker/vendor/edl-ng-dist-v1.6.0.zip`。打包时核对两者摘要。
+在仓库根运行 `./unixnu --help`。入口使用 Python 3.9+ 标准库，可直接执行。先按 [持久化 Data 输入准备](./docs/persistent-data-boot.md)、[Adreno Metal](./docs/adreno-metal-display.md)、[Iris VPU](./docs/iris-video-codec.md) 和 [USB 救援](#q8b-usb-fastboot)准备固定版本的源、10 GiB 空白模板、三份系统映像与板级固件。DDR 加载器位于 `./dl/q8b-261015/prog_firehose_ddr.elf`，工具包位于 `./docker/vendor/edl-ng-dist-v1.6.0.zip`。打包时核对两者摘要。
 
 ```sh
-source ./envsetup.sh
-make fetch
-q8b_docker_build sdk-lite
-make ufs-layout
-make -j1 Q8B_BACKEND=docker os-release
-make os-install
+./unixnu docker build
+./unixnu fetch --backend docker
+./unixnu doctor --backend host
+./unixnu doctor --backend docker
+./unixnu ufs-layout
+./unixnu plan --backend docker
+./unixnu build --backend docker
+./unixnu os-install --dry-run
 ```
 
-`os-release` 在 macOS 构建绑定卷 UUID 的内核、签名运行组件及空白 APFS 种子，容器构建 UEFI、底层发布包、压缩稀疏系统介质与跨平台小安装包 `Q8B-Install.zip`。已有底层发布目录时可在容器或宿主机直接运行 `make os-package RESIDENT_RELEASE=发布目录`（零 DMG 挂载、零用户模板提取），用 `OS_INSTALL_DIR` 指定独立交付目录。仓库入口 `make os-install FLASH_ARGS=--yes` 执行首次安装（写入空白 `Q8BINIT2` Data 供板端设置助理建账），`make os-update FLASH_ARGS=--yes` 执行同系统的 EFI 更新。
+`build` 默认构建 `os-release`，生成 `./out/install/q8b-macos27/` 下的 ZIP、XZ 和校验清单。该预设选定 Adreno、实体 USB、USB 救援、DPU 模式 3、VPU 和独立系统副本。macOS 宿主负责编译 XNU、签名图形组件、准备空白 APFS 种子和系统镜像。选择 Docker 后，容器负责 UEFI、救援环境、载荷、ESP、底层发布目录和安装介质。
 
-`make userdata` 可单独运行 `os-release` 使用的 SHNGROOT v2 重建步骤。它复用已验证的镜像，缺少镜像时从 OS、SystemOS、App 及三份匹配的卷校验表生成。使用 `make policies` 可以单独重建校验表。整镜像与固定版本的 SHA-256 一致才进入打包。
+`./unixnu os-install` 和 `./unixnu os-update` 默认运行交付目录里的 ZIP 做本地预演。确认目标设备后，`./unixnu os-install --yes` 执行首装并初始化 Data，首次开机在板端建账。`./unixnu os-update --yes` 对兼容系统执行 EFI 更新。可用 `--location` 指定物理端口，`--media` 指定系统介质。
 
-`make install-seed` 将原始模板扩展到精确的物理可用页数，并将非零页、逻辑长度、页号打包为 DBRDISK1。新目标文件与身份回执为 `./dl/q8b-install/data.dbr`、`data.dbr.json`。保留同一份输入供后续构建复用，避免更换已安装卷的基础身份。首次制卷在临时稀疏文件上完成，解包后再用 `fsck_apfs -n` 检查。系统挂载时直接按最终大小使用 UFS，上电后无需再调整 APFS 容量。
+### 选择组件与排查重建
+
+| 需求 | 在仓库根运行 |
+| --- | --- |
+| 列出板级配置和构建目标 | `./unixnu target list`、`./unixnu components` |
+| 保存选板结果，查看当前配置 | `./unixnu target select q8b_macos27_edl_adreno`、`./unixnu target show` |
+| 用当前配置构建固件和 ESP | `./unixnu build firmware esp-image` |
+| 临时选择配置查看开发包计划 | `./unixnu plan release --target q8b_macos27_edl_cpu_metal` |
+| 查看正式版依赖、执行环境和文件 | `./unixnu plan --backend docker --json` |
+| 查看固件为何重建 | `./unixnu why firmware --backend docker` |
+| 展开命令并核对执行顺序 | `./unixnu build --backend docker --dry-run` |
+| 写入单独的输出目录 | `./unixnu build --backend docker --out-dir out/qa` |
+| 从已有正式包生成交付件 | `./unixnu build os-package --release-dir 发布目录 --install-dir 交付目录` |
+| 验证源码与 TLA+ 模型 | `./unixnu verify-repo --backend host`、`./unixnu verify-tla` |
+
+`target select` 将通过校验的名称写入 `./.q8b-config`，`--target` 仅覆盖当前调用。名称可省略 `_defconfig`。`build release` 使用选定配置，`build os-release` 使用正式预设。`--backend` 优先于 `Q8B_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
+
+`plan` 和 `why` 默认查看 `os-release`，也接受多个组件。检查缓存时沿用构建时的后端和输出目录。`why` 会读取大镜像核对内容，遇到上游待构建时标记 `recheck after`。实际构建在上游完成后按产物摘要决定是否复用下游。修复报错后重跑原命令，`[reuse]` 表示已复核通过的组件。`./unixnu clean-build` 仅清除组件成功记录，可先加 `--dry-run` 查看范围。详见[构建与发布架构](./docs/architecture.md)。
+
+Bash 或 Zsh 中可选 `source ./envsetup.sh`，在任意目录使用 `unixnu` 及 `q8b_*`。原有 `make Q8B_BACKEND=docker os-release`、`make why firmware BUILD_FORMAT=json` 等命令共享 Python 构建图和成功记录。`make help` 列出专项台架工具。
+
+`./unixnu build userdata` 可单独运行 `os-release` 使用的 SHNGROOT v2 重建步骤。它复用已验证的镜像，缺少镜像时从 OS、SystemOS、App 及三份匹配的卷校验表生成。使用 `make policies` 可以单独重建校验表。整镜像与固定版本的 SHA-256 一致才进入打包。
+
+`./unixnu build install-seed` 将原始模板扩展到精确的物理可用页数，并将非零页、逻辑长度、页号打包为 DBRDISK1。新目标文件与身份回执为 `./dl/q8b-install/data.dbr`、`data.dbr.json`。保留同一份输入供后续构建复用，避免更换已安装卷的基础身份。首次制卷在临时稀疏文件上完成，解包后再用 `fsck_apfs -n` 检查。系统挂载时直接按最终大小使用 UFS，上电后无需再调整 APFS 容量。
 
 ## 持久化 Data 与 launchd 真机启动
 
@@ -97,9 +122,9 @@ Q8B 真机已通过 VideoToolbox 的 H.264、HEVC 8 位和 HEVC Main10 HDR10 4K6
 首次构建使用 ARM64 Linux 的 `sdk-lite` 容器。将 `ADB_SERIAL` 设为 `adb devices` 所列的 Q8B 序列号。已有 [固定版本](./scripts/10-firmware/usb-fastboot.py) 的 `./dl/q8b-usb/usb.efi` 与 `usb.dtb` 时可跳过导入。
 
 ```sh
-make fetch
+./unixnu fetch
 make usb-inputs ADB_SERIAL="$ADB_SERIAL"
-make Q8B_BACKEND=docker build-uefi usb-fastboot
+./unixnu build build-uefi usb-fastboot --backend docker
 make usb-arm ADB_SERIAL="$ADB_SERIAL" FLASH_ARGS=--dry-run
 make usb-arm ADB_SERIAL="$ADB_SERIAL"
 ```
@@ -145,14 +170,12 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 [主力机路线图](./docs/roadmap.html) 的专盘常驻发布包使用含 USB 主机、USB 救援、DPU 模式 3 和 VPU 的独立包。下列命令在仓库根执行，用 [Adreno 690 原生图形输入](./docs/adreno-metal-display.md) 和 [视频固件](./docs/iris-video-codec.md) 生成候选版本。可用 `RESIDENT_RELEASE=发布包相对目录` 指定待核验的版本。
 
 ```sh
-make -j1 Q8B_BACKEND=docker Q8B_CONFIG=q8b_macos27_edl_adreno_defconfig \
-  USB_HOST=1 Q8B_USB_FASTBOOT=1 DPU_MODE=3 VIDEO_CODEC=1 Q8B_COPY_USERDATA=1 \
-  release qemu-smoke qemu-usb-boot qemu-fastboot
-make Q8B_BACKEND=host rehearse-install
-make Q8B_BACKEND=docker qemu-boot-health
+./unixnu build os-release qemu-smoke qemu-usb-boot qemu-fastboot --backend docker
+./unixnu build rehearse-install --backend host
+./unixnu build qemu-boot-health --backend docker
 ```
 
-两项演练均先执行 `verify-release`，默认读取 `./out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu/`。可单跑 `make Q8B_BACKEND=host verify-release` 核对 18 项摘要、实际 ESP 内容、救援组件、SHNGROOT 六项清单与 VerifiedRoot 策略、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/display_log_decoder.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
+两项演练均先执行 `verify-release`，默认读取 `./out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu/`。可单跑 `./unixnu build verify-release --backend host` 核对 18 项摘要、实际 ESP 内容、救援组件、SHNGROOT 六项清单与 VerifiedRoot 策略、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/display_log_decoder.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
 
 | 入口 | 实际操作 | 验收依据 |
 | --- | --- | --- |
@@ -160,7 +183,7 @@ make Q8B_BACKEND=docker qemu-boot-health
 | [qemu-boot-health](./scripts/50-verify/verify-qemu-boot-health.py) | 同一份虚拟盘运行 16 个独立 QEMU 进程，使用包内真实 EFI 和模拟 XNU 回执 | 三次无回执后第 4 次进救援，恢复 ESP 后消费 10 份匹配回执，最后一次拒绝残留回执。 |
 | [rehearse-esp-upgrade](./scripts/50-verify/rehearse-ufs-install.py) | 用两个完整发布包在稀疏盘安装 A，中断一次 ESP 写入、恢复 A，再完成 A → B → A | 每次完整切换回读 GPT、ESP、SHNGROOT，逐步复核含合成标记的整个 Data 窗口。 |
 
-用 `make Q8B_BACKEND=host rehearse-esp-upgrade UPGRADE_BASELINE=旧版目录` 复现同布局的两版切换。将 `UPGRADE_BASELINE` 指向本机保留且通过当前核验的旧包 A，`RESIDENT_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的分区、根镜像、卷标识、种子和持久窗口必须一致。实际文件权限、用户设置和登录需要在专用盘逐版验收。
+用 `UPGRADE_BASELINE=旧版目录 ./unixnu build rehearse-esp-upgrade --backend host` 复现同布局的两版切换。将 `UPGRADE_BASELINE` 指向本机保留且通过当前核验的旧包 A，`RESIDENT_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的分区、根镜像、卷标识、种子和持久窗口必须一致。实际文件权限、用户设置和登录需要在专用盘逐版验收。
 
 ### 常驻系统的启动确认与救援
 
@@ -175,7 +198,7 @@ make Q8B_BACKEND=docker qemu-boot-health
 ### 独占盘装机取证
 
 ```sh
-make Q8B_BACKEND=host commissioning-esp
+./unixnu build commissioning-esp --backend host
 make Q8B_BACKEND=host resident-console Q8B_UART="$Q8B_UART" CONSOLE_OUTPUT=build/commissioning/boot-1
 ```
 
@@ -203,7 +226,9 @@ make verify-resident-capture READBACK_CAPTURE="$capture" CAPTURE_EXPECT=resume
 
 | 路径 | 职责 | Git 跟踪 |
 | --- | --- | --- |
-| `./envsetup.sh` · `./Makefile` · `./mk/*.mk` | Buildroot/Yocto 入口、分层规则与 Docker/Host 调度 | 是 |
+| [unixnu](./unixnu) · [命令实现](./scripts/lib/build_cli.py) | Python 构建入口、配置选择、预览、构建与安装 | 是 |
+| `./envsetup.sh` · `./Makefile` · `./mk/*.mk` | Shell 集成、Make 兼容入口与专项台架工具 | 是 |
+| `./scripts/00-env/build.py` · `./scripts/lib/build_*.py` | Make 参数转换、构建计划、组件内容核验、宿主与 Docker 执行、失败恢复 | 是 |
 | `./configs/*_defconfig` | 声明式目标配置（独立 EDL / 单核 / 持久 Data / CPU Metal / Adreno 原生图形 / 双系统开发） | 是 |
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
 | `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |

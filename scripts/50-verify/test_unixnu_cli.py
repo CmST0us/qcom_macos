@@ -1,0 +1,143 @@
+"""Exercise the public executable in a checkout with no SDK, devices or prior build."""
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+CPU = "q8b_macos27_edl_cpu_metal"
+NATIVE = "q8b_macos27_edl_adreno_defconfig"
+
+
+class UnixnuTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="unixnu cli ")
+        self.addCleanup(scratch.cleanup)
+        self.caller = Path(scratch.name).resolve()
+        self.root = self.caller / "source tree"
+        for directory in ("mk", "configs", "scripts/lib"):
+            shutil.copytree(ROOT / directory, self.root / directory, ignore=shutil.ignore_patterns("__pycache__"))
+        for name in ("unixnu", "Makefile", "envsetup.sh", "scripts/00-env/build.py"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, self.root / name)
+        self.cli = self.caller / "unixnu"
+        self.cli.symlink_to(self.root.relative_to(self.caller) / "unixnu")
+        self.env = dict(PATH=os.defpath, Q8B_PYTHON=sys.executable)
+
+    def invoke(self, *args, success=True):
+        result = subprocess.run([self.cli, *args], env=self.env, cwd=self.caller, text=True, capture_output=True)
+        if success:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("Traceback", result.stderr)
+        return result.stdout
+
+    def test_executable_and_make_have_one_product_plan_from_any_directory(self):
+        self.assertIn("unixnu", self.invoke())
+        self.assertIn("os-release", self.invoke("build", "--help"))
+        first = json.loads(self.invoke("--json", "plan", "--out-dir", "out dir", "--backend", "docker"))
+        legacy = subprocess.check_output(
+            ["make", "--no-print-directory", "os-release", "plan", "Q8B_OUT_DIR=out dir",
+             "Q8B_BACKEND=docker", "BUILD_FORMAT=json"], text=True, env=self.env, cwd=self.root)
+        self.assertEqual(first, json.loads(legacy))
+        self.assertEqual(first["config"], "configs/" + NATIVE)
+        self.assertEqual(first["tasks"][-1]["name"], "os-package")
+        self.assertEqual(first["installer"], "out dir/install/q8b-macos27")
+        self.assertFalse((self.caller / "out dir").exists())
+        self.assertFalse((self.root / "out dir").exists())
+
+    def test_read_only_graph_and_cache_explanation(self):
+        # Python is the only tool visible. A recursive Make launcher would fail.
+        (self.caller / "python3").symlink_to(sys.executable)
+        self.env["PATH"] = str(self.caller)
+        components = json.loads(self.invoke("components", "--json"))
+        self.assertIn("firmware", components)
+        self.assertIn("os-package", components)
+        self.assertNotIn("os-install", components)
+        plan = json.loads(self.invoke("why", "firmware", "--json"))
+        self.assertTrue(all(task["reasons"] for task in plan["tasks"]))
+        dry = self.invoke("build", "firmware", "build-uefi", "--dry-run")
+        self.assertEqual(dry.count("build-uefi-apps.sh"), 1)
+        self.assertEqual(dry, self.invoke("--commands", "firmware"))
+        self.assertIn("--pull=never", self.invoke("--backend", "docker", "doctor", "--dry-run"))
+        self.assertIn("full-xnu", self.invoke("docker", "build", "full-xnu", "--dry-run"))
+        self.invoke("clean-build", "--dry-run")
+        for name in ("build", ".q8b-config", ".q8b-build.lock", "scripts/lib/__pycache__"):
+            self.assertFalse((self.root / name).exists(), name)
+
+    def test_saved_selection_temporary_override_and_invalid_inputs(self):
+        names = json.loads(self.invoke("target", "list", "--json"))
+        self.assertEqual(names, sorted(p.name for p in (self.root / "configs").glob("*_defconfig")))
+        self.invoke("target", "select", CPU)
+        choice = self.root / ".q8b-config"
+        self.assertEqual(choice.read_text(), CPU + "_defconfig\n")
+        self.assertEqual(json.loads(self.invoke("target", "show", "--json"))["settings"]["Q8B_BOOT_PROFILE"],
+                         "cpu-metal")
+        plan = json.loads(self.invoke("plan", "stage", "--target", NATIVE, "--json"))
+        self.assertEqual(plan["config"], "configs/" + NATIVE)
+        self.assertEqual(json.loads(self.invoke("plan", "stage", "--json"))["config"], "configs/" + CPU + "_defconfig")
+        for args in (("target", "select", "../bad"), ("target", "select", "missing"),
+                     ("build", "--config", CPU), ("plan", "--backend", "wrong"),
+                     ("build", "unknown"), ("build", "firmware", "os-install"),
+                     ("build", "os-update"), ("build", "flash-adb-dev"), ("build", "--yes"),
+                     ("os-install", "--y"), ("os-update", "--yes", "--dry-run")):
+            with self.subTest(args=args):
+                self.invoke(*args, success=False)
+        self.assertEqual(choice.read_text(), CPU + "_defconfig\n")
+        self.assertFalse((self.root / ".q8b-build.lock").exists())
+
+    def test_shell_selection_and_external_changes(self):
+        for shell in ("bash", "zsh"):
+            if not shutil.which(shell):
+                continue
+            with self.subTest(shell=shell):
+                result = subprocess.run([shell, "-c", """
+                    set -eu
+                    source "./source tree/envsetup.sh" >/dev/null
+                    q8b_lunch q8b_macos27_edl_cpu_metal >/dev/null
+                    test "$Q8B_CONFIG" = q8b_macos27_edl_cpu_metal_defconfig
+                    ./unixnu target select q8b_macos27_edl_adreno >/dev/null
+                    unixnu target show
+                    q8b_make plan firmware
+                """], cwd=self.caller, text=True, capture_output=True, check=True,
+                    env=dict(self.env, Q8B_BACKEND="host"))
+                self.assertIn("Q8B_CONFIG=" + NATIVE, result.stdout)
+                self.assertIn("configs/" + NATIVE, result.stdout)
+
+    def test_other_checkout_defaults_do_not_redirect_outputs(self):
+        previous = self.caller / "previous"
+        self.env.update(Q8B_TOP=str(previous), Q8B_OUT_DIR=str(previous / "out"),
+                        Q8B_DL_DIR=str(previous / "dl"))
+        plan = json.loads(self.invoke("plan", "--json"))
+        self.assertEqual(plan["downloads"], "dl")
+        self.assertEqual(plan["installer"], "out/install/q8b-macos27")
+        self.env["Q8B_DL_DIR"] = "shared downloads"
+        self.assertEqual(json.loads(self.invoke("plan", "--json"))["downloads"], "shared downloads")
+
+    def test_installer_receives_only_explicit_arguments(self):
+        # The stub prints argv, including spaces and quotes, and can never touch hardware.
+        kit = self.root / "local kit"
+        kit.mkdir()
+        with zipfile.ZipFile(kit / "Q8B-Install.zip", "w") as stub:
+            stub.writestr("__main__.py", "import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        self.env["FLASH_ARGS"] = "--yes --location stale"
+        media = "external drive/system's image.simg.xz"
+        args = ["--install-dir", "local kit"]
+        install = self.invoke("os-install", *args, "--media", media)
+        self.assertEqual(json.loads(install.splitlines()[-1]), ["--install", "--dry-run", "--media", media])
+        update = self.invoke("os-update", "--yes", "--location", "test-port", *args)
+        self.assertEqual(json.loads(update.splitlines()[-1]), ["--update", "--yes", "--location", "test-port"])
+        preview = self.invoke("os-install", *args, "--commands", "--media", media)
+        self.assertIn("local kit/Q8B-Install.zip", shlex.split(preview))
+        self.assertEqual(shlex.split(preview)[-1], media)
+
+
+if __name__ == "__main__":
+    unittest.main()

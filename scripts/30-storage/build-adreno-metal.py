@@ -54,11 +54,66 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def work_directory(name, *, fresh=False):
+    """Replace stale links by name, never remove their targets."""
+    path = BUILD / name
+    if path.parent != BUILD or path.name == "..":
+        raise ValueError(f"Invalid build directory: {name}")
+    target = BUILD.resolve() / path.name
+    for source in (CACHE.resolve(), DRIVERS.resolve(), RUNTIME.resolve()):
+        if target.is_relative_to(source) or source.is_relative_to(target):
+            raise SystemExit(f"Build directory overlaps a protected input: {path}")
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif fresh and path.is_dir():
+        shutil.rmtree(path)
+    path.mkdir(exist_ok=True)
+    return path
+
+
+class WorkspaceState:
+    """Path-bound tools and Meson trees are initialized at their final location."""
+
+    def __init__(self, directory, inputs, outputs):
+        self.directory = directory
+        self.record = directory / ".build-state.json"
+        self.outputs = outputs
+        identity = [str(BUILD), str(BUILD.resolve()), digest(Path(__file__)), inputs]
+        self.input_digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+    def snapshot(self):
+        files = {}
+        directory = BUILD.resolve() / self.directory.name
+        for name in self.outputs:
+            path = self.directory / name
+            if not path.is_file() or path.resolve() != directory / name or not path.stat().st_size:
+                raise OSError(f"Missing or redirected build output: {path}")
+            files[name] = [digest(path), path.stat().st_mode]
+        return {"inputs": self.input_digest, "outputs": files}
+
+    def reusable(self):
+        if self.directory.is_symlink() or self.record.is_symlink() or not self.record.is_file():
+            return False
+        try:
+            saved = json.loads(self.record.read_bytes())
+            return (isinstance(saved, dict) and saved.get("inputs") == self.input_digest
+                    and saved == self.snapshot())
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def store(self):
+        with tempfile.TemporaryDirectory(dir=self.directory) as temp:
+            candidate = Path(temp) / self.record.name
+            candidate.write_text(json.dumps(self.snapshot(), sort_keys=True, indent=2) + "\n")
+            candidate.replace(self.record)
+
+
 def run(*args, cwd=BUILD, log=None):
     if log is None:
         subprocess.run(args, check=True, cwd=cwd)
         return
-    with (BUILD / log).open("w") as stream:
+    (BUILD / log).unlink(missing_ok=True)
+    with (BUILD / log).open("x") as stream:
         result = subprocess.run(args, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT)
     if result.returncode:
         lines = (BUILD / log).read_text(errors="replace").splitlines()
@@ -135,8 +190,9 @@ def sources(work):
 
 
 def environment():
-    for path in (CACHE, BUILD / "tmp"):
-        path.mkdir(parents=True, exist_ok=True)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    for name in ("tmp", "modules", "cache", "host-tests"):
+        work_directory(name)
     for key in list(os.environ):
         if key.startswith(("NM_", "NATIVE_METAL_", "IR3_", "FD_MESA_", "NIR_", "MESA_", "TU_")):
             del os.environ[key]
@@ -155,28 +211,61 @@ def environment():
             "--component", "rust-src", "--no-self-update")
 
 
+def python_tools_ready(venv, requirements):
+    python = venv / "bin/python"
+    meson = venv / "bin/meson"
+    pins = [line.strip() for line in requirements.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+    probe = (
+        "import sys, mako, markupsafe, mesonbuild, packaging, ply, yaml\n"
+        "from importlib.metadata import version\n"
+        "for name in sys.argv[1:]: print(f'{name}=={version(name)}')\n"
+    )
+    try:
+        interpreters = ("python", "python3", f"python3.{sys.version_info.minor}")
+        if not all((venv / "bin" / name).samefile(sys.executable) for name in interpreters):
+            return False
+        installed = subprocess.check_output(
+            [python, "-B", "-c", probe, *(pin.split("==")[0] for pin in pins)],
+            text=True, stderr=subprocess.DEVNULL)
+        version = subprocess.check_output([meson, "--version"], text=True, stderr=subprocess.DEVNULL)
+        return installed.splitlines() == pins and f"meson=={version.strip()}" in pins
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
+
 def compiler_tools(tools):
     bison = download("bison-3.8.2.tar.xz", "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz",
                      "9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2")
     prefix = BUILD / "host"
-    if not (prefix / "bison.ready").is_file():
+    bison_state = WorkspaceState(prefix, digest(bison), ("bin/bison", "share/bison/skeletons/yacc.c"))
+    if not bison_state.reusable() or not os.access(prefix / "bin/bison", os.X_OK):
         print("Building local Bison 3.8.2", flush=True)
+        work_directory("host", fresh=True)
         with tempfile.TemporaryDirectory(dir=BUILD) as temp:
             src = Path(temp) / "bison"
             unpack(bison, src)
             run("./configure", f"--prefix={prefix}", "--disable-nls", cwd=src, log="bison-configure.log")
             run("make", "-j", JOBS, cwd=src, log="bison.log")
             run("make", "install", cwd=src, log="bison-install.log")
-        (prefix / "bison.ready").touch()
+        if not os.access(prefix / "bin/bison", os.X_OK):
+            raise SystemExit("Missing local Bison executable after install")
+        bison_state.store()
     venv = BUILD / "venv"
     requirements = tools / "scripts/requirements-adreno-compiler.txt"
-    stamp = venv / "requirements.sha256"
-    if not stamp.is_file() or stamp.read_text() != digest(requirements):
-        run(sys.executable, "-m", "venv", venv)
+    interpreter = Path(sys.executable).resolve()
+    python_inputs = [sys.executable, str(interpreter), sys.version, digest(requirements)]
+    python_state = WorkspaceState(venv, python_inputs, ("pyvenv.cfg", "bin/meson"))
+    if not python_state.reusable() or not python_tools_ready(venv, requirements):
+        work_directory("venv", fresh=True)
+        run(interpreter, "-m", "venv", venv)
         run(venv / "bin/python", "-m", "pip", "install", "--disable-pip-version-check",
             "-r", requirements, log="python-deps.log")
-        stamp.write_text(digest(requirements))
+        if not python_tools_ready(venv, requirements):
+            raise SystemExit("Invalid local Python compiler environment after install")
+        python_state.store()
     os.environ["PATH"] = os.pathsep.join([str(prefix / "bin"), str(venv / "bin"), os.environ["PATH"]])
+    return digest(bison_state.record), digest(python_state.record)
 
 
 def load_module(path):
@@ -186,27 +275,29 @@ def load_module(path):
     return module
 
 
-def build_mesa(gao, tools, plugin):
+def build_mesa(gao, tools, plugin, compiler_identity):
     # Build just the Mesa compiler libraries needed by AIR and PM4.
     tar = archive("chaotic-cx/mesa-mirror", MESA,
                   "44457ab703f3141ca699095f2f4e0c6e4259f86b005d2ade0b41b14b8e751b0f")
-    pins = json.loads((tools / "scripts/data/adreno-compiler-inputs.json").read_text())
+    pins_path = tools / "scripts/data/adreno-compiler-inputs.json"
+    pins = json.loads(pins_path.read_text())
     if pins["mesa"]["commit"] != MESA or plugin.EXPECTED_MESA_COMMIT != MESA:
         raise SystemExit("Compiler source pin mismatch")
     patches = [tools / p for p in pins["patches"]] + [gao / "patches/mesa-ir3-spill-oom.patch"]
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
     flags = ["-target", "arm64e-apple-macos27.0", "-isysroot", sdk, "-fstack-protector-strong",
              f"-ffile-prefix-map={TOP}=."]
-    cross = BUILD / "mesa.cross"
+    root = BUILD / "mesa-compiler"
+    src, out = root / "src", root / "build"
+    cross = root / "mesa.cross"
     contents = (
         "[binaries]\nc = 'clang'\ncpp = 'clang++'\nobjc = 'clang'\nar = 'ar'\nstrip = 'strip'\n"
         "pkg-config = 'false'\n[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\n"
         "cpu = 'arm64'\nendian = 'little'\n[properties]\nneeds_exe_wrapper = true\n"
         "[built-in options]\n" + "".join(f"{lang}_{kind} = {flags!r}\n"
                                          for lang in ("c", "cpp", "objc") for kind in ("args", "link_args")))
-    if not cross.exists() or cross.read_text() != contents:
-        cross.write_text(contents)
     options = [
+        "--wrap-mode=nodownload", "--cross-file", str(cross),
         "-Dgallium-drivers=", "-Dvulkan-drivers=freedreno", "-Dfreedreno-kmds=darwin",
         f"-Dtu-darwin-abi-dir={DRIVERS / 'Adreno740'}", "-Dplatforms=macos", "-Dglx=disabled",
         "-Degl=disabled", "-Dgbm=disabled", "-Dopengl=false", "-Dgles1=disabled", "-Dgles2=disabled",
@@ -215,22 +306,44 @@ def build_mesa(gao, tools, plugin):
         "-Dlmsensors=disabled", "-Dvalgrind=disabled", "-Dexpat=disabled", "-Dzstd=disabled",
         "-Dbuildtype=release", "-Db_ndebug=true",
     ]
-    inputs = [MESA, GENERATOR_SEED, sys.version_info[:3], digest(cross), options, *map(digest, patches)]
-    key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
-    root = BUILD / f"mesa-{key[:16]}"
-    src, out = root / "src", root / "build"
-    if not (root / "configured").exists():
-        if root.exists():
-            shutil.rmtree(root)
+    programs = {}
+    for name in ("clang", "clang++", "ar", "strip", "ninja", "flex", "glslangValidator"):
+        executable = shutil.which(name)
+        if executable:
+            programs[name] = [executable, str(Path(executable).resolve())]
+    inputs = {
+        "mesa": MESA, "pins": digest(pins_path), "patches": list(map(digest, patches)),
+        "plugin": digest(tools / "scripts/build-native-metal-plugin.py"),
+        "abi": digest(DRIVERS / "Adreno740/NativeAdrenoABI.h"),
+        "compiler_tools": compiler_identity, "programs": programs, "seed": GENERATOR_SEED,
+        "sdk": subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-version"], text=True),
+        "clang": subprocess.check_output(["clang", "--version"], text=True),
+        "ninja": subprocess.check_output(["ninja", "--version"], text=True),
+        "cross": contents, "options": options, "targets": plugin.MESA_COMPILER_ARCHIVES,
+    }
+    state = WorkspaceState(root, inputs, (
+        "mesa.cross", "src/.q8b-revision", "src/meson.build", "build/build.ninja",
+        "build/meson-private/coredata.dat", "build/meson-private/build.dat",
+        "build/meson-private/cmd_line.txt", "build/meson-info/meson-info.json",
+        *(f"build/{target}" for target in plugin.MESA_COMPILER_ARCHIVES),
+    ))
+    if state.reusable():
+        state.record.unlink()
+    else:
         print("Preparing arm64e Mesa compiler archives", flush=True)
+        work_directory("mesa-compiler", fresh=True)
+        cross.write_text(contents)
         unpack(tar, src)
         for patch in patches:
             apply(src, patch)
         (src / ".q8b-revision").write_text(MESA)
-        run("meson", "setup", out, src, "--wrap-mode=nodownload", "--cross-file", cross,
-            *options, log="mesa-configure.log")
-        (root / "configured").touch()
+        run(BUILD / "venv/bin/meson", "setup", out, src, *options, log="mesa-configure.log")
+        info = json.loads((out / "meson-info/meson-info.json").read_bytes())
+        if (info["error"] or Path(info["directories"]["source"]).resolve() != src.resolve()
+                or Path(info["directories"]["build"]).resolve() != out.resolve()):
+            raise SystemExit("Meson did not configure the current Mesa source and build directories")
     run("ninja", "-C", out, "-j", JOBS, *plugin.MESA_COMPILER_ARCHIVES, log="mesa.log")
+    state.store()
     return src, out
 
 
@@ -326,6 +439,8 @@ def check_bundle(candidate, src, gao, pm4):
         raise SystemExit(f"Unexpected IOKit imports: {sorted(gpu_io)}")
     air = src / "cpp/air-to-nir"
     probe = BUILD / "probe"
+    if probe.is_symlink():
+        probe.unlink()
     run("xcrun", "clang++", "-std=c++20", "-arch", "arm64e", "-O2", "-Wall", "-Wextra",
         "-Werror", "-DNM_DLOPEN_PROBE=1", "-I", src / "schema/include", "-I", DRIVERS / "Adreno740",
         "-I", src / "cpp/pm4-a740/include", "-I", air / "include", "-I", air / "tests",
@@ -341,16 +456,17 @@ def check_bundle(candidate, src, gao, pm4):
 
 def publish(candidate):
     dest = BUILD / BUNDLE
-    if dest.exists():
-        dest.rename(candidate / "previous")
+    previous = candidate / "previous"
+    if dest.is_symlink() or dest.exists():
+        dest.rename(previous)
     try:
         (candidate / BUNDLE).rename(dest)
         (candidate / "bundle-receipt.json").replace(BUILD / "bundle-receipt.json")
     except BaseException:
         if dest.exists():
             dest.rename(candidate / BUNDLE)
-        if (candidate / "previous").exists():
-            (candidate / "previous").rename(dest)
+        if previous.is_symlink() or previous.exists():
+            previous.rename(dest)
         raise
 
 
@@ -360,19 +476,19 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         os.chdir(BUILD)
         environment()
-        work = BUILD / "stage"
-        if work.exists():
-            shutil.rmtree(work)
+        work = work_directory("stage", fresh=True)
         gao, tools, catalog = sources(work)
-        compiler_tools(tools)
+        compiler_identity = compiler_tools(tools)
         pm4, src = stage(work, gao, tools)
         check_io(src)
         plugin = load_module(tools / "scripts/build-native-metal-plugin.py")
-        mesa, archives = build_mesa(gao, tools, plugin)
+        mesa, archives = build_mesa(gao, tools, plugin, compiler_identity)
         pm4.MESA_XML_DIR = mesa / "src/freedreno/registers/adreno"
         pm4.LINUX_CATALOG = catalog
-        link = BUILD / "link"
-        link.mkdir(exist_ok=True)
+        link = work_directory("link")
+        for path in link.iterdir():
+            if path.is_symlink():
+                path.unlink()
         # ar updates existing archives in place and otherwise retains obsolete members.
         for name in ("libpm4_a740.a", "libcompiler_shim.a", "libair_to_nir.a"):
             (link / name).unlink(missing_ok=True)

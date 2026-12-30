@@ -1,4 +1,4 @@
-# Buildroot / Yocto / AOSP style environment setup for qcom_macos.
+# Optional shell integration for the Q8B unixnu CLI.
 # Usage: source ./envsetup.sh   (compatible with both bash and zsh)
 
 if [ -n "${BASH_SOURCE:-}" ]; then
@@ -9,15 +9,19 @@ else
   _q8b_src="$0"
 fi
 
+_q8b_previous="${Q8B_TOP:-}"
 export Q8B_TOP="$(cd "$(dirname "$_q8b_src")" && pwd)"
 unset _q8b_src
 
-if [ -z "${Q8B_CONFIG:-}" ]; then
-  if [ -f "$Q8B_TOP/.q8b-config" ]; then
-    Q8B_CONFIG="$(tr -d '[:space:]' < "$Q8B_TOP/.q8b-config")"
-  else
-    Q8B_CONFIG="q8b_macos27_edl_standalone_defconfig"
-  fi
+if [ -n "$_q8b_previous" ] && [ "$Q8B_TOP" != "$_q8b_previous" ]; then
+  if [ "${Q8B_DL_DIR:-}" = "$_q8b_previous/dl" ]; then unset Q8B_DL_DIR; fi
+  if [ "${Q8B_OUT_DIR:-}" = "$_q8b_previous/out" ]; then unset Q8B_OUT_DIR; fi
+  unset Q8B_CONFIG Q8B_ENV_CONFIG
+fi
+unset _q8b_previous
+if [ -z "${Q8B_CONFIG:-}" ] || [ "$Q8B_CONFIG" = "${Q8B_ENV_CONFIG:-}" ]; then
+  Q8B_CONFIG="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --selected)" || return $?
+  export Q8B_ENV_CONFIG="$Q8B_CONFIG"
 fi
 export Q8B_CONFIG
 
@@ -37,12 +41,17 @@ croot() {
   cd "$Q8B_TOP" || return $?
 }
 
+unixnu() {
+  "$Q8B_TOP/unixnu" "$@" || return $?
+  case "${1:-} ${2:-}" in
+    "target select"|"defconfig "*)
+      Q8B_CONFIG="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --selected)" || return $?
+      export Q8B_CONFIG Q8B_ENV_CONFIG="$Q8B_CONFIG" ;;
+  esac
+}
+
 q8b_configs() {
-  local f
-  for f in "$Q8B_TOP"/configs/*_defconfig; do
-    [ -f "$f" ] || continue
-    basename "$f"
-  done
+  unixnu target list
 }
 
 q8b_lunch() {
@@ -53,27 +62,11 @@ q8b_lunch() {
     echo "Usage: q8b_lunch <defconfig_name>"
     return 0
   fi
-  case "$chosen" in
-    *_defconfig) ;;
-    *) chosen="${chosen}_defconfig" ;;
-  esac
-  if [ ! -f "$Q8B_TOP/configs/$chosen" ]; then
-    echo "[envsetup] ERROR: config not found: configs/$chosen" >&2
-    return 1
-  fi
-  export Q8B_CONFIG="$chosen"
-  printf '%s\n' "$chosen" > "$Q8B_TOP/.q8b-config"
-  echo "[envsetup] Selected Q8B_CONFIG=$Q8B_CONFIG"
+  unixnu target select "$chosen"
 }
 
 q8b_make() {
-  make -C "$Q8B_TOP" \
-    Q8B_CONFIG="$Q8B_CONFIG" \
-    Q8B_BACKEND="$Q8B_BACKEND" \
-    Q8B_DOCKER_IMAGE="$Q8B_DOCKER_IMAGE" \
-    Q8B_DL_DIR="$Q8B_DL_DIR" \
-    Q8B_OUT_DIR="$Q8B_OUT_DIR" \
-    "$@"
+  make -C "$Q8B_TOP" --no-print-directory "$@"
 }
 
 q8b_docker_build() {
@@ -119,6 +112,7 @@ echo "   Q8B_CONFIG       = $Q8B_CONFIG"
 echo "   Q8B_BACKEND      = $Q8B_BACKEND"
 echo "   Q8B_DOCKER_IMAGE = $Q8B_DOCKER_IMAGE"
 echo "   Q8B_DL_DIR       = $Q8B_DL_DIR"
-echo "   Commands: q8b_configs | q8b_lunch | q8b_docker_build | q8b_make"
+echo "   Commands: unixnu --help | unixnu target list | unixnu build"
+echo "             q8b_configs | q8b_lunch | q8b_docker_build | q8b_make"
 echo "             q8b_qemu | q8b_tla | q8b_flash | q8b_doctor | croot"
 echo "================================================================"

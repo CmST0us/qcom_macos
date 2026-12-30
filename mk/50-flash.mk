@@ -1,9 +1,4 @@
-.PHONY: flash-edl flash-fastboot flash-adb-dev boot-once harvest os-install os-update
-
-OS_HOST_INSTALL_DIR = $(if $(filter /%,$(OS_INSTALL_DIR)),$(OS_INSTALL_DIR),$(if $(filter out/%,$(OS_INSTALL_DIR)),$(Q8B_OUT_DIR)/$(patsubst out/%,%,$(OS_INSTALL_DIR)),$(Q8B_TOP)/$(OS_INSTALL_DIR)))
-os-install os-update:
-	@"$(Q8B_PYTHON)" -I -B "$(OS_HOST_INSTALL_DIR)/Q8B-Install.zip" \
-		$(if $(filter os-install,$@),--install,--update) $(FLASH_ARGS)
+.PHONY: boot-once harvest
 
 .PHONY: trial-console uart-slirp
 UART_NET ?= 0
@@ -35,17 +30,6 @@ dualboot-backup dualboot-check dualboot-arm dualboot-capture dualboot-run:
 .PHONY: usb-arm
 usb-arm:
 	@ADB_SERIAL="$(ADB_SERIAL)" bash ./scripts/40-deploy/arm-usb-fastboot.sh $(FLASH_ARGS)
-
-flash-edl:
-	@test -x "$(Q8B_RELEASE_DIR)/flash-edl.sh" || { echo "ERROR: run make release first ($(Q8B_RELEASE_DIR)/flash-edl.sh missing)" >&2; exit 1; }
-	@bash "$(Q8B_RELEASE_DIR)/flash-edl.sh" $(FLASH_ARGS)
-
-flash-fastboot:
-	@test -x "$(Q8B_RELEASE_DIR)/flash-fastboot.sh" || { echo "ERROR: run make release first ($(Q8B_RELEASE_DIR)/flash-fastboot.sh missing)" >&2; exit 1; }
-	@bash "$(Q8B_RELEASE_DIR)/flash-fastboot.sh" $(FLASH_ARGS)
-
-flash-adb-dev:
-	@bash "$(Q8B_TOP)/scripts/40-deploy/flash-esp.sh" --profile "$(Q8B_BOOT_PROFILE)" $(FLASH_ARGS)
 
 boot-once:
 	@bash "$(Q8B_TOP)/scripts/40-deploy/boot-once.sh" $(FLASH_ARGS)

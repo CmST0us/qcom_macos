@@ -1,0 +1,262 @@
+"""Exercise graph semantics without invoking compilers, containers or hardware."""
+from contextlib import redirect_stdout
+from dataclasses import replace
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+from build_graph import Digests, Engine, Task, ordered_tasks  # noqa: E402
+from build_plan import Plan, RESIDENT  # noqa: E402
+from build_runner import Runner  # noqa: E402
+
+
+class Fixture(Runner):
+    def __init__(self):
+        self.calls = []
+        self.hook = None
+
+    def toolchain(self, task, digests):
+        return task.backend
+
+    def run(self, task, staging=None):
+        self.calls.append(task.name)
+        if self.hook:
+            self.hook(task)
+        for file in task.outputs:
+            target = staging / file.name if staging else file
+            target.write_text(task.command[0])
+
+
+class GraphTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="build graph ")
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name).resolve()
+        self.source = self.work / "input"
+        self.source.write_text("one")
+        self.cache = self.work / "receipts"
+        self.first = Task("compile", ("obj",), inputs=(self.source,), outputs=(self.work / "object",))
+        self.last = Task("link", ("bin",), dependencies=("compile",), outputs=(self.work / "bin",))
+        self.runner = Fixture()
+
+    def run_tasks(self, *tasks, explain=False):
+        self.runner.calls.clear()
+        with redirect_stdout(io.StringIO()):
+            return Engine(self.cache, self.runner).process(tasks or (self.first, self.last), explain=explain)
+
+    def test_reuse_follows_content_not_dates(self):
+        self.run_tasks()
+        self.assertEqual(self.runner.calls, ["compile", "link"])
+        stamp = self.source.stat().st_mtime_ns
+        self.source.write_text("two")
+        os.utime(self.source, ns=(stamp, stamp))
+        reasons = self.run_tasks(explain=True)
+        self.assertIn("inputs: " + str(self.source), reasons["compile"])
+        self.assertIn("recheck after compile", reasons["link"])
+        self.run_tasks()
+        self.assertEqual(self.runner.calls, ["compile"])
+        self.run_tasks()
+        self.assertFalse(self.runner.calls)
+        self.run_tasks(replace(self.first, command=("new",)), self.last)
+        self.assertEqual(self.runner.calls, ["compile", "link"])
+
+    def test_why_does_not_create_cache_and_detects_broken_receipts(self):
+        self.run_tasks(explain=True)
+        self.assertFalse(self.cache.exists())
+        self.assertFalse(self.runner.calls)
+        self.run_tasks()
+        path = next(self.cache.glob("link-*.json"))
+        for contents in ("{", "null", '{"schema":1,"inputs":[],"outputs":[]}', '{"digest":"bad"}'):
+            path.write_text(contents)
+            self.run_tasks()
+            self.assertEqual(self.runner.calls, ["link"])
+        self.last.outputs[0].unlink()
+        self.run_tasks()
+        self.assertEqual(self.runner.calls, ["link"])
+
+    def test_same_size_corruption_and_changed_toolchain(self):
+        self.run_tasks()
+        binary = self.last.outputs[0]
+        stamp = binary.stat().st_mtime_ns
+        binary.write_text("bad")
+        os.utime(binary, ns=(stamp, stamp))
+        self.run_tasks()
+        self.assertEqual(self.runner.calls, ["link"])
+        self.assertEqual(binary.read_text(), "bin")
+        self.run_tasks(replace(self.first, backend="docker"), self.last)
+        self.assertEqual(self.runner.calls, ["compile"])
+
+    def test_tree_follows_symlink_content_permissions_and_target(self):
+        folder = self.work / "inputs"
+        folder.mkdir()
+        link = folder / "source"
+        link.symlink_to("../input")
+        snapshots = Digests()
+        values = [snapshots.tree(folder)]
+        self.source.write_text("new")
+        values.append(snapshots.tree(folder))
+        self.source.chmod(0o700)
+        values.append(snapshots.tree(folder))
+        link.unlink()
+        link.symlink_to(".././input")
+        values.append(snapshots.tree(folder))
+        self.assertEqual(len(set(values)), len(values))
+        link.unlink()
+        link.symlink_to(".")
+        with self.assertRaisesRegex(ValueError, "loop"):
+            snapshots.tree(folder)
+
+    def test_failure_and_mid_build_edit_keep_previous_release(self):
+        out = self.work / "out"
+        task = Task("package", ("old",), inputs=(self.source,), outputs=(out / "receipt",),
+                    publish=(out, "--out", ("receipt",)))
+        self.run_tasks(task)
+        next_task = replace(task, command=("new",))
+        self.runner.hook = lambda _: self.source.write_text("edited")
+        with self.assertRaisesRegex(ValueError, "Inputs changed"):
+            self.run_tasks(next_task)
+        self.assertEqual((out / "receipt").read_text(), "old")
+
+        def interrupt(_):
+            raise KeyboardInterrupt
+
+        self.runner.hook = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_tasks(next_task)
+        self.assertEqual((out / "receipt").read_text(), "old")
+        self.assertFalse(list(self.work.glob(".publish-*")))
+        self.runner.hook = None
+        self.run_tasks(next_task)
+        self.assertEqual((out / "receipt").read_text(), "new")
+
+    def test_upstream_change_during_downstream_build_is_rejected(self):
+        def change(task):
+            if task == self.last:
+                self.first.outputs[0].write_text("replacement")
+        self.runner.hook = change
+        with self.assertRaisesRegex(ValueError, "Dependency compile changed"):
+            self.run_tasks()
+        self.assertFalse(list(self.cache.glob("link-*")))
+
+    def test_first_release_relative_link_is_checked_at_the_final_depth(self):
+        directory = self.work / "out" / "board"
+        link = directory / "userdata-root.img"
+        task = Task("edl-bundle", ("unused",), inputs=(self.source,), outputs=(link,),
+                    publish=(directory, "--out-dir", (link.name,)))
+
+        def stage(task, staging):
+            (staging / link.name).symlink_to(os.path.relpath(self.source, directory))
+
+        self.runner.run = stage
+        self.run_tasks(task)
+        self.assertTrue(link.samefile(self.source))
+        self.assertEqual(self.run_tasks(task, explain=True), {"edl-bundle": []})
+
+    def test_invalid_graph_and_shared_prerequisites(self):
+        tasks = {"compile": self.first, "link": self.last}
+        self.assertEqual(ordered_tasks(tasks, ["link", "compile", "link"]), [self.first, self.last])
+        for deps, message in ((("compile",), "cycle"), (("bad",), "Unknown"), (("link", "link"), "Duplicate")):
+            tasks["compile"] = replace(self.first, dependencies=deps)
+            with self.assertRaisesRegex(ValueError, message):
+                ordered_tasks(tasks, ["compile"])
+
+
+class MakeTests(unittest.TestCase):
+    def make(self, *args, check=True):
+        return subprocess.run(["make", "--no-print-directory", *args], cwd=ROOT,
+                              env={"PATH": os.defpath}, text=True, capture_output=True, check=check)
+
+    def plan(self, *args):
+        return json.loads(self.make("plan", "BUILD_FORMAT=json", *args).stdout)
+
+    def test_os_release_closure_matches_producer_consumer_order(self):
+        flags = ("Q8B_BACKEND=docker", "RESIDENT_RELEASE=older", "Q8B_OUT_DIR=out/qa")
+        first = self.plan("os-install", "os-package", "os-release", *flags)
+        self.assertEqual(first, self.plan("-j4", "os-release", "os-install", "os-package", *flags))
+        names = [row["name"] for row in first["tasks"]]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(names[-3:], ["edl-bundle", "os-package", "os-install"])
+        self.assertIn("video-kernel", names)
+        self.assertIn("adreno-runtime", names)
+        self.assertIn("usb-fastboot", names)
+        self.assertIn("out/qa/install/q8b-macos27/Q8B-Install.zip", first["tasks"][-1]["command"])
+        self.assertNotIn("older", json.dumps(first))
+        self.assertEqual(first["tasks"][-1]["backend"], "host")
+        self.assertNotIn("--yes", json.dumps(first))
+
+    def test_read_only_expansion_and_distinct_device_options(self):
+        with tempfile.TemporaryDirectory(prefix="out with spaces ") as directory:
+            output = Path(directory) / "qa"
+            for mode in ("-n", "--dry-run", "--just-print"):
+                command = self.make(mode, "os-install", "os-package", f"Q8B_OUT_DIR={output}",
+                                    "FLASH_ARGS=--yes", "Q8B_PYTHON=false").stdout
+                self.assertLess(command.index("build-install-kit.py"), command.index("--install"))
+                self.assertIn("qa/install/q8b-macos27/Q8B-Install.zip", command)
+                self.assertFalse(output.exists())
+        self.assertNotEqual(self.make("os-update", "os-install", check=False).returncode, 0)
+
+    def test_component_consumption_and_explicit_old_release(self):
+        info = self.plan("os-package", "RESIDENT_RELEASE=archived", "OS_INSTALL_DIR=install kit")
+        self.assertEqual([row["name"] for row in info["tasks"]], ["os-package"])
+        self.assertEqual(info["release"], "archived")
+        self.assertEqual(info["installer"], "install kit")
+        self.assertEqual(self.plan("os-update")["tasks"][0]["name"], "os-update")
+        self.assertTrue(all(row["name"] != "os-install" for row in self.plan()["tasks"]))
+
+    def test_conflicts_are_rejected_before_any_recipe(self):
+        for flag in ("GPU_MODE=3", "RAM_DATA_SEED=trial", "Q8B_COPY_USERDATA=0", "Q8B_BOOT_PROFILE=single",
+                     "Q8B_BACKEND=typo", "Q8B_CONFIG=../configs/bad_defconfig", "Q8B_DATA_RAMDISK=seed"):
+            result = self.make("-n", "os-release", flag, check=False)
+            self.assertNotEqual(result.returncode, 0, flag)
+            self.assertNotIn("build-uefi-apps.sh", result.stdout)
+        wrong = self.make("-n", "fastboot-bundle", "verify-release", f"Q8B_CONFIG={RESIDENT}", "DPU_MODE=2",
+                          "VIDEO_CODEC=1", "USB_HOST=1", "Q8B_USB_FASTBOOT=1", check=False)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("verify-release", wrong.stderr)
+
+    def test_cpu_host_and_dual_boot(self):
+        config = "Q8B_CONFIG=q8b_macos27_edl_cpu_metal_defconfig"
+        cmd = self.make("-n", "qemu-smoke", "USB_HOST=1", config).stdout
+        self.assertIn('qemu-smoke.sh --profile "cpu-metal" --usb-host', cmd)
+        self.assertIn('build/stage/cpu-metal-host', cmd)
+        self.assertNotEqual(self.make("-n", "release", "Q8B_CONFIG=q8b_macos27_dualboot_dev_defconfig",
+                                     check=False).returncode, 0)
+
+    def test_legacy_oneshot_selector_is_order_independent(self):
+        for order in (("qemu-oneshot", "qemu-delta"), ("qemu-delta", "qemu-oneshot")):
+            cmd = self.make("-n", *order, "DATA_BOOT_PROFILE=data-init").stdout
+            self.assertEqual(cmd.count('--profile "data-resume"'), 4)
+
+    def test_container_path_mapping_does_not_duplicate_custom_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Plan({"os-package"}, {"Q8B_BACKEND": "docker", "Q8B_OUT_DIR": directory})
+            argv, _ = Runner(plan).command(plan.tasks[-1], preview=True)
+            self.assertEqual(argv[argv.index("--out") + 1], "/workspace/out/install/q8b-macos27")
+            self.assertIn(f"{Path(directory).resolve()}:/workspace/out", argv)
+
+    def test_kernel_receipt_tracks_the_target_sdk_separately_from_host_tools(self):
+        plan = Plan({"video-kernel"}, {})
+        versions = {"macosx": "host", "iphoneos": "first"}
+
+        def signature(name):
+            return Runner(plan).toolchain(plan.recipes[name], Digests())
+
+        with patch.object(sys, "platform", "darwin"), patch("shutil.which", return_value=None), \
+                patch("subprocess.check_output", side_effect=lambda argv, **kw: versions[argv[2]]):
+            kernel = signature("video-kernel")
+            helper = signature("mount-runtime")
+            versions["iphoneos"] = "second"
+            self.assertNotEqual(kernel, signature("video-kernel"))
+            self.assertEqual(helper, signature("mount-runtime"))
+
+
+if __name__ == "__main__":
+    unittest.main()

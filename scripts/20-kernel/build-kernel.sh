@@ -6,7 +6,11 @@ KERNELCACHE="${1:-$IPSW_DIR/kernelcache.decompressed}"
 [ -f "$KERNELCACHE" ] || die "未找到 kernelcache: $KERNELCACHE"
 
 log "构建 Q8B XNU 12377.121.6 内核与预链接镜像"
-(cd "$UNIXNU_DIR" && ./unixnu build kernel -D "$BOARD_DIR" --kernelcache "$KERNELCACHE")
+out="$UNIXNU_DIR/out"
+source "$SCRIPTS_DIR/20-kernel/kernel-workspace.sh"
+opts=(-D "$BOARD_DIR" --out "$out" --local-module "driver:RamBlock=$BUILD_DIR/data-boot/RamBlock")
+"${unixnu[@]}" defconfig q8b_macos_defconfig "${opts[@]}"
+"${unixnu[@]}" build kernel "${opts[@]}" --kernelcache "$KERNELCACHE"
 
 PRELINK_LOG="$UNIXNU_WORK/logs/prelink.log"
 [ -f "$PRELINK_LOG" ] || die "缺少 prelink.log: $PRELINK_LOG"

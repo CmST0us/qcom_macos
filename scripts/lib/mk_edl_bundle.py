@@ -2,18 +2,19 @@
 """Generate standalone Qualcomm LUN 0 EDL (rawprogram0.xml/patch0.xml) and Fastboot flash package."""
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 import uuid
 import zlib
 from pathlib import Path
 
 import resident_package_policy
+from artifact_publish import file_revision, publication, write_receipt
 from ufs_layout import ARCHIVE, BLOCK, FULL, INIT_DATA, LOADER, NO_PATCH, TOOL_PINS
 from mk_esp_image import image_config, adreno_metadata, read_adreno_esp, sha256_file
 
@@ -26,25 +27,6 @@ USERDATA_PART_GUID = uuid.UUID("91A50C01-7D42-4888-9F1A-2B3C4D5E6F70").bytes_le
 
 def crc32(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
-
-
-def sha256_cached(path: Path) -> str:
-    st = path.stat()
-    cache = path.parent / f".{path.name}.sha256"
-    if cache.is_file():
-        parts = cache.read_text(encoding="utf-8").strip().split()
-        if len(parts) == 3 and parts[1] == str(st.st_size) and parts[2] == str(st.st_mtime_ns):
-            return parts[0]
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(4 << 20), b""):
-            h.update(chunk)
-    digest = h.hexdigest()
-    try:
-        cache.write_text(f"{digest} {st.st_size} {st.st_mtime_ns}\n", encoding="utf-8")
-    except OSError:
-        pass
-    return digest
 
 
 def build_gpt_4k(total_sectors: int, efi_first: int, efi_last: int, ud_first: int, ud_last: int):
@@ -492,6 +474,13 @@ def main() -> int:
     ap.add_argument("--copy-userdata", action="store_true", help="Copy userdata-root.img instead of creating a portable relative symlink")
     args = resident_package_policy.parse_standalone_args(ap)
 
+    with publication(args.out_dir, commit_last=("SHA256SUMS", "build-info.json")) as staged:
+        summary = build_bundle(args, staged)
+    print(f"[edl-bundle] PASS: {args.out_dir} ({summary})")
+    return 0
+
+
+def build_bundle(args, staged):
     cfg = image_config(args.config, args.dpu)
     layout = cfg["Q8B_FLASH_LAYOUT"]
     profile = cfg["Q8B_BOOT_PROFILE"]
@@ -516,6 +505,8 @@ def main() -> int:
     if not args.userdata_image.is_file():
         raise SystemExit(f"missing userdata image: {args.userdata_image}")
 
+    inputs = (args.esp_image, args.userdata_image)
+    before = [file_revision(path) for path in inputs]
     esp_bytes = args.esp_image.stat().st_size
     ud_bytes = args.userdata_image.stat().st_size
     if esp_bytes % sector != 0 or ud_bytes % sector != 0:
@@ -529,16 +520,15 @@ def main() -> int:
     if not native and ud_img_sectors > (ud_last - ud_first + 1 - 1024 - bootlog_blocks - 65536):
         raise SystemExit("userdata-root.img exceeds safe userdata capacity (must keep guard + export + BootLog)")
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
     persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
     if args.usb_host and not resident:
         raise SystemExit("USB host requires a standalone graphics image")
     if resident and (not persistent or cfg["Q8B_BOOT_MODE"] != "auto" or sector != 4096):
         raise SystemExit("Resident graphics require auto boot, persistent Data and 4096-byte UFS sectors")
-    digest = sha256_file if native else sha256_cached
+    esp_sha = None
     if args.usb_fastboot or persistent:
         meta = json.loads(args.esp_image.with_suffix(".json").read_text())
-        esp_sha = digest(args.esp_image)
+        esp_sha = sha256_file(args.esp_image)
         if meta.get("usb_fastboot") is not args.usb_fastboot or meta.get("sha256") != esp_sha:
             raise SystemExit("Rebuild the matching ESP before bundling")
     if persistent:
@@ -571,55 +561,56 @@ def main() -> int:
             data = dict(data, store_first_lba=first)
     if native:
         args.copy_userdata = True
-        plan_files = write_install_files(args.out_dir)
+        plan_files = write_install_files(staged)
     else:
         gpt_main, gpt_backup = build_gpt_4k(total_sectors, efi_first, efi_last, ud_first, ud_last)
-        (args.out_dir / "gpt_main0.bin").write_bytes(gpt_main)
-        (args.out_dir / "gpt_backup0.bin").write_bytes(gpt_backup)
-        (args.out_dir / "zero_4k.bin").write_bytes(bytes(sector))
-        write_rawprogram_and_patch(args.out_dir, sector, total_sectors, efi_first, esp_sectors,
+        (staged / "gpt_main0.bin").write_bytes(gpt_main)
+        (staged / "gpt_backup0.bin").write_bytes(gpt_backup)
+        (staged / "zero_4k.bin").write_bytes(bytes(sector))
+        write_rawprogram_and_patch(staged, sector, total_sectors, efi_first, esp_sectors,
                                    ud_first, ud_img_sectors, bootlog_blocks, earlylog_lba)
         for fname, content in (("flash-edl.sh", FLASH_EDL_SH), ("flash-fastboot.sh", FLASH_FASTBOOT_SH)):
-            fp = args.out_dir / fname
+            fp = staged / fname
             fp.write_text(content, encoding="utf-8")
             fp.chmod(0o755)
         plan_files = ("gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawprogram0.xml", "patch0.xml",
                       "flash-edl.sh", "flash-fastboot.sh")
 
-    esp_dst = args.out_dir / "esp.img"
-    with tempfile.TemporaryDirectory(dir=args.out_dir) as work:
-        candidate = Path(work) / esp_dst.name
-        shutil.copyfile(args.esp_image, candidate)
-        if native and sha256_file(candidate) != esp_sha:
-            raise SystemExit("M5 ESP changed during packaging")
-        candidate.replace(esp_dst)
-    lz4_license = Path(__file__).resolve().parents[2] / "third_party/lz4/lib/LICENSE"
-    shutil.copyfile(lz4_license, args.out_dir / "LICENSE.lz4")
+    esp_dst = staged / "esp.img"
+    shutil.copyfile(args.esp_image, esp_dst)
+    esp_digest = sha256_file(esp_dst)
+    if esp_dst.stat().st_size != esp_bytes or (esp_sha is not None and esp_digest != esp_sha):
+        raise SystemExit("ESP changed during packaging")
+    shutil.copyfile(PROJECT / "third_party/lz4/lib/LICENSE", staged / "LICENSE.lz4")
 
-    ud_dst = args.out_dir / "userdata-root.img"
-    with tempfile.TemporaryDirectory(dir=args.out_dir) as work:
-        candidate = Path(work) / ud_dst.name
-        if args.copy_userdata:
-            if sys.platform == "darwin":
-                # On APFS a copy-on-write clone is a standalone file even
-                # when there is less than one system image of free space.
-                subprocess.run(["cp", "-c", args.userdata_image.resolve(), candidate], check=True)
-            else:
-                shutil.copyfile(args.userdata_image, candidate)
+    ud_dst = staged / "userdata-root.img"
+    if args.copy_userdata:
+        if sys.platform == "darwin":
+            # On APFS a copy-on-write clone is a standalone file even
+            # when there is less than one system image of free space.
+            subprocess.run(["cp", "-c", args.userdata_image.resolve(), ud_dst], check=True)
         else:
-            rel_src = os.path.relpath(args.userdata_image.resolve(), args.out_dir.resolve())
-            candidate.symlink_to(rel_src)
-        candidate.replace(ud_dst)
+            shutil.copyfile(args.userdata_image, ud_dst)
+        userdata = ud_dst
+    else:
+        # Only the final directory gives this portable link its correct depth.
+        userdata = args.userdata_image.resolve(strict=True)
+        relative = os.path.relpath(userdata, args.out_dir.resolve())
+        if relative == ud_dst.name:
+            raise ValueError("The userdata link would point to itself")
+        ud_dst.symlink_to(relative)
+    if userdata.stat().st_size != ud_bytes:
+        raise SystemExit("Userdata image changed during packaging")
 
-    hashes = {}
-    hashes["LICENSE.lz4"] = digest(args.out_dir / "LICENSE.lz4")
-    hashes["esp.img"] = esp_sha if native else sha256_cached(esp_dst)
+    hashes = {"LICENSE.lz4": sha256_file(staged / "LICENSE.lz4"), "esp.img": esp_digest}
     for fname in plan_files:
-        hashes[fname] = digest(args.out_dir / fname)
-    hashes["userdata-root.img"] = digest(ud_dst if native else args.userdata_image)
+        hashes[fname] = sha256_file(staged / fname)
+    if native and any(hashes[name] != pin for name, pin in TOOL_PINS.items()):
+        raise SystemExit("Installer inputs changed during packaging")
+    hashes["userdata-root.img"] = sha256_file(userdata)
 
     sums_lines = [f"{hashes[k]}  {k}" for k in sorted(hashes)]
-    (args.out_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+    write_receipt(staged / "SHA256SUMS", "\n".join(sums_lines) + "\n")
 
     info = {
         "target": release_target(cfg, usb_host=args.usb_host, usb_fastboot=args.usb_fastboot,
@@ -644,9 +635,15 @@ def main() -> int:
         info.update(layout_version=2, partitions=FULL.partitions(), native_graphics=meta["native_graphics"])
     elif resident:
         info["cpu_graphics"] = meta["cpu_graphics"]
-    (args.out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-    print(f"[edl-bundle] PASS: {args.out_dir} (lun=0, sector=4096, efi={efi_first}..{efi_last}, userdata={ud_first}..{ud_last})")
-    return 0
+    write_receipt(staged / "build-info.json", json.dumps(info, indent=2) + "\n")
+    if native and args.usb_host and args.usb_fastboot and args.dpu == 3 and args.video:
+        # The production verifier has a fixed profile. Other EDL variants have
+        # their own geometry and may intentionally use a relative userdata link.
+        sys.path.insert(0, str(PROJECT / "scripts/50-verify"))
+        importlib.import_module("verify-resident-release").verify_release(staged)
+    if before != [file_revision(path) for path in inputs]:
+        raise SystemExit("An input image changed during packaging")
+    return f"lun=0, sector=4096, efi={efi_first}..{efi_last}, userdata={ud_first}..{ud_last}"
 
 
 if __name__ == "__main__":

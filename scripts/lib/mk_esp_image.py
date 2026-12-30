@@ -7,10 +7,10 @@ import os
 import shutil
 import struct
 import subprocess
-import tempfile
 from pathlib import Path
 
 import resident_package_policy
+from artifact_publish import media_writer, publication, write_receipt
 from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL
 
 ADRENO_PAYLOAD = ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot",
@@ -18,14 +18,9 @@ ADRENO_PAYLOAD = ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache",
 
 
 def parse_kv_config(path: Path) -> dict[str, str]:
-    cfg: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        cfg[k.strip()] = v.strip()
-    return cfg
+    import board_config
+
+    return board_config.parse_kv_config(path)
 
 
 def sha256_file(path: Path) -> str:
@@ -137,12 +132,57 @@ def read_adreno_esp(image, *, usb_fastboot=False):
 
 
 def validate_staged_files(staged, files, *, native=False):
-    if native and files.keys() != staged.keys():
-        raise SystemExit("Unexpected M5 stage manifest entries")
+    if not isinstance(files, dict) or (native and files.keys() != staged.keys()):
+        raise SystemExit("Unexpected stage manifest entries")
     for name, contents in staged.items():
-        if (name not in files or hashlib.sha256(contents).hexdigest() != files[name]["sha256"]
-                or (native and len(contents) != files[name]["bytes"])):
+        entry = files.get(name)
+        if (not isinstance(entry, dict) or hashlib.sha256(contents).hexdigest() != entry.get("sha256")
+                or ((native or "bytes" in entry) and entry.get("bytes") != len(contents))):
             raise SystemExit(f"Missing or inconsistent staged file {name}")
+
+
+def read_stage(directory, profile, boot_mode, *, persistent, native):
+    """Capture one checked generation before making any FAT writes."""
+    flag_name = "AUTO_BOOT.FLAG" if boot_mode == "auto" else "BOOT_XNU.FLAG"
+    other_flag = "BOOT_XNU.FLAG" if boot_mode == "auto" else "AUTO_BOOT.FLAG"
+    receipt = directory / "manifest.json"
+    required = ["kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT"]
+    for name in ("kernel.macho.gpuaddon", "scratch-data.img"):
+        if persistent or os.path.lexists(directory / name):
+            required.append(name)
+
+    # A legacy loose payload has neither a receipt nor a managed stage flag.
+    # A missing receipt during a multi-file replacement must fail closed.
+    manifest = None
+    if os.path.lexists(directory / other_flag):
+        raise SystemExit(f"Unexpected staged boot flag: {other_flag}")
+    if persistent or os.path.lexists(receipt) or os.path.lexists(directory / flag_name):
+        if receipt.is_symlink() or not receipt.is_file():
+            raise SystemExit("Expected a regular stage manifest")
+        try:
+            manifest = json.loads(receipt.read_bytes())
+        except ValueError as error:
+            raise SystemExit("Invalid stage manifest") from error
+        if (not isinstance(manifest, dict) or manifest.get("profile") != profile
+                or manifest.get("boot_mode") != boot_mode or manifest.get("flag_file") != flag_name):
+            raise SystemExit(f"Restage {profile} for {boot_mode} boot")
+        if not native and "dpu_mode" in manifest:
+            raise SystemExit("DPU stage requires the adreno-metal standalone profile")
+        required.append(flag_name)
+
+    staged = {}
+    for name in required:
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise SystemExit(f"Missing or linked staged file: {path}")
+        staged[name] = path.read_bytes()
+    if manifest is not None:
+        files = manifest.get("files")
+        validate_staged_files(staged, files, native=native)
+        if (files.keys() != staged.keys() or staged[flag_name] != b"1"
+                or manifest.get("boot_args") != staged["BOOT_ARGS.TXT"].decode().removesuffix("\n")):
+            raise SystemExit("Inconsistent stage manifest or boot flag")
+    return staged, manifest, flag_name
 
 
 def main() -> int:
@@ -159,12 +199,28 @@ def main() -> int:
         if not shutil.which(tool):
             raise SystemExit(f"missing tool: {tool} (install mtools)")
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.out.parent) as work:
-        return build_esp(args, Path(work))
+    return build_esp(args)
 
 
-def build_esp(args, work):
+def build_esp(args, work=None):
+    # Legacy callers pass a shared scratch directory. Always assemble in a
+    # private workspace on the destination filesystem, even for direct calls.
+    receipt = args.out.with_suffix(".json")
+    if args.out.name.casefold() == receipt.name.casefold():
+        raise SystemExit("ESP image and metadata need distinct output names")
+    if args.out.parent.is_symlink():
+        raise SystemExit(f"Expected an ESP directory, got a symlink: {args.out.parent}")
+    with media_writer(args.out.parent), publication(args.out.parent, commit_last=(receipt.name,)) as staged:
+        meta = assemble_esp(args, staged)
+        if args.out.name != "esp.img":
+            (staged / "esp.img").replace(staged / args.out.name)
+        write_receipt(staged / receipt.name, json.dumps(meta, indent=2) + "\n")
+    print(f"[esp] PASS: {args.out} ({meta['mib']} MiB, bps={meta['fat_bps']}, mode={meta['boot_mode']}, "
+          f"flag={meta['flag_file']}, sha256={meta['sha256'][:16]}...)")
+    return 0
+
+
+def assemble_esp(args, work):
     cfg = image_config(args.config, args.dpu)
     profile = cfg["Q8B_BOOT_PROFILE"]
     resident = profile in resident_package_policy.RESIDENT_PROFILES
@@ -184,18 +240,8 @@ def build_esp(args, work):
         raise SystemExit(f"missing {q8b_start}")
     if not darwin_boot.is_file():
         raise SystemExit(f"missing {darwin_boot}")
-    required_stage = ["kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot", "BOOT_ARGS.TXT"]
     persistent = cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
-    if persistent or (args.stage_dir / "kernel.macho.gpuaddon").is_file():
-        required_stage.append("kernel.macho.gpuaddon")
-    if persistent or (args.stage_dir / "scratch-data.img").is_file():
-        required_stage.append("scratch-data.img")
-    for name in required_stage:
-        if not (args.stage_dir / name).is_file():
-            raise SystemExit(f"missing staged file: {args.stage_dir / name}")
-    # Capture one immutable payload for manifest validation and FAT writes.
-    # In particular a second build may replace the shared stage as we run.
-    staged = {name: (args.stage_dir / name).read_bytes() for name in required_stage}
+    staged, manifest, flag_name = read_stage(args.stage_dir, profile, boot_mode, persistent=persistent, native=native)
     if not native and any(word.partition(b"=")[0] in (b"q8b-dpu", b"vmm-hide")
                           for word in staged["BOOT_ARGS.TXT"].split()):
         raise SystemExit("DPU boot arguments require the adreno-metal standalone profile")
@@ -208,17 +254,7 @@ def build_esp(args, work):
     if resident and (not persistent or boot_mode != "auto" or cfg["Q8B_FLASH_LAYOUT"] != "standalone"):
         raise SystemExit("Resident graphics require standalone auto boot with persistent Data")
     if persistent:
-        manifest = json.loads((args.stage_dir / "manifest.json").read_text())
-        if not native and "dpu_mode" in manifest:
-            raise SystemExit("DPU stage requires the adreno-metal standalone profile")
-        if manifest["profile"] != cfg["Q8B_BOOT_PROFILE"] or manifest["boot_mode"] != boot_mode:
-            raise SystemExit(f"Restage {cfg['Q8B_BOOT_PROFILE']} for {boot_mode} boot")
         files = manifest["files"]
-        if native:
-            if (args.stage_dir / "BOOT_XNU.FLAG").exists():
-                raise SystemExit("M5 cannot include a one-shot request")
-            staged["AUTO_BOOT.FLAG"] = (args.stage_dir / "AUTO_BOOT.FLAG").read_bytes()
-        validate_staged_files(staged, files, native=native)
         boot_args = staged["BOOT_ARGS.TXT"].decode().removesuffix("\n")
         params = boot_args.split()
         reserve = FULL.log_reserve_mib if native else 1024
@@ -263,7 +299,6 @@ def build_esp(args, work):
     for name, contents in staged.items():
         run_mtools(["mcopy", "-i", str(tmp_img), "-", f"::/EFI/Q8B/{name}"], contents)
 
-    flag_name = "AUTO_BOOT.FLAG" if boot_mode == "auto" else "BOOT_XNU.FLAG"
     if flag_name not in staged:
         run_mtools(["mcopy", "-i", str(tmp_img), "-", f"::/EFI/Q8B/{flag_name}"], b"1")
 
@@ -312,12 +347,7 @@ def build_esp(args, work):
             "original_trustcache_sha256": manifest["original_trustcache"],
             "vroot_sha256": files["kernel.macho.vroot"]["sha256"],
         }
-    tmp_meta = work / "esp.json"
-    tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    tmp_img.replace(args.out)
-    tmp_meta.replace(args.out.with_suffix(".json"))
-    print(f"[esp] PASS: {args.out} ({esp_mib} MiB, bps={bps}, mode={boot_mode}, flag={flag_name}, sha256={meta['sha256'][:16]}...)")
-    return 0
+    return meta
 
 
 if __name__ == "__main__":

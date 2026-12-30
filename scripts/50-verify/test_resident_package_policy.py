@@ -195,6 +195,14 @@ def adreno_adt(**overrides):
     return devicetree.node("device-tree", children=[chosen])
 
 
+def assert_stage_preserved(test, stage, manifest):
+    test.assertEqual(json.loads((stage / "manifest.json").read_bytes()), manifest)
+    test.assertEqual({p.name for p in stage.iterdir()}, {*manifest["files"], "manifest.json"})
+    for name, entry in manifest["files"].items():
+        data = (stage / name).read_bytes()
+        test.assertEqual(entry, {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}, name)
+
+
 @contextmanager
 def adreno_stage_fixture(*, usb_host=False, dpu_mode=0, video=False):
     import stage_payload
@@ -822,7 +830,7 @@ class StandaloneM4(unittest.TestCase):
             (runtime / "original.trustcache").write_bytes(trust_fixture([1, 2, 1]))
             with patch.object(sys, "argv", command), self.assertRaisesRegex(SystemExit, "IPSW"):
                 stage_payload.main()
-            self.assertFalse((out / "manifest.json").exists())
+            assert_stage_preserved(self, out, manifest)
             tree.compile_hardware.assert_not_called()
 
     def test_gpu_runtime_replay_matches_the_installed_variant(self):
@@ -1089,7 +1097,7 @@ class StandaloneM4(unittest.TestCase):
                 for extra in (["--memory-mib", "6144"], ["--boot-mode", "oneshot"], ["--trial-auth"]):
                     with self.subTest(extra=extra), patch.object(sys, "argv", command + extra), self.assertRaises(SystemExit):
                         stage_payload.main()
-                    self.assertFalse((stage / "manifest.json").exists())
+                    assert_stage_preserved(self, stage, manifest)
                 for name, data in payload.items():
                     with self.subTest(name=name), self.assertRaises(SystemExit):
                         validate_staged_files({**payload, name: data + b"x"}, manifest["files"], native=True)
@@ -1099,7 +1107,7 @@ class StandaloneM4(unittest.TestCase):
                     path.write_bytes(body[:-1] + bytes([body[-1] ^ 1]))
                     with self.subTest(stale=name), self.assertRaisesRegex(SystemExit, "SHA-256"):
                         stage_payload.main()
-                    self.assertFalse((stage / "manifest.json").exists())
+                    assert_stage_preserved(self, stage, manifest)
                     path.write_bytes(body)
                 for marker in (b".AppleSetupDone", b"ShadowHashData", b"autoLoginUser"):
                     with self.subTest(marker=marker), self.assertRaisesRegex(SystemExit, "first-install"):
@@ -1222,7 +1230,7 @@ class StandaloneM4(unittest.TestCase):
                     with (self.subTest(selector=selector), patch.object(sys, "argv", polluted),
                           self.assertRaisesRegex(SystemExit, "selectors")):
                         stage_payload.main()
-                    self.assertFalse((stage / "manifest.json").exists())
+                    assert_stage_preserved(self, stage, manifest)
 
     def test_dpu_scanout_log_legacy_stage_has_no_display_override(self):
         from mk_esp_image import ADRENO_PAYLOAD, adreno_stage_metadata

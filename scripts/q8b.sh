@@ -12,11 +12,12 @@ usage() {
   10-fw:      build-uefi | build-darwinboot
   20-kernel:  test-isa | build-kernel [KERNELCACHE]
   30-storage: build-policies | build-userdata | make-data-seed [--dry-run] | stage [--profile P] [--boot-mode auto|oneshot]
+  build:      plan | why | os-release | os-package | os-install | os-update
   40-image:   esp-image | edl-bundle | fastboot-bundle | release
   40-deploy:  qemu [args...] | flash-edl [args...] | flash-fastboot [args...] | flash-userdata [--dry-run] | flash-esp [args...] | boot-once [args...] | harvest [args...]
   50-verify:  verify-tla | verify-repo
 
-提示: 亦可运行 `source ./envsetup.sh` 后使用 `q8b_lunch` / `q8b_make` / `q8b_flash`。
+日常构建请运行 `./unixnu --help`。可用 `source ./envsetup.sh` 在当前 Shell 加载 unixnu 和 q8b_* 命令。
 EOF
 }
 
@@ -28,14 +29,33 @@ case "$cmd" in
   fetch)             exec bash "$SCRIPTS_DIR/00-env/fetch-deps.sh" "$@" ;;
   docker-image)      exec make -C "$REPO_ROOT" docker-image "$@" ;;
   docker-image-full) exec make -C "$REPO_ROOT" docker-image-full "$@" ;;
-  build-uefi)        exec bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" "$@" ;;
-  build-darwinboot)  exec bash "$SCRIPTS_DIR/10-firmware/build-darwinboot.sh" "$@" ;;
+  plan|why|os-release|os-package|build-uefi)
+    exec make -C "$REPO_ROOT" --no-print-directory "$cmd" "$@" ;;
+  os-install|os-update)
+    if [[ "${1:-}" = --* ]]; then
+      printf -v FLASH_ARGS '%q ' "$@"
+      export FLASH_ARGS
+      exec make -C "$REPO_ROOT" "$cmd"
+    fi
+    exec make -C "$REPO_ROOT" "$cmd" "$@" ;;
+  build-darwinboot)
+    if [ "$#" = 0 ]; then exec make -C "$REPO_ROOT" build-darwinboot; fi
+    exec bash "$SCRIPTS_DIR/10-firmware/build-darwinboot.sh" "$@" ;;
   test-isa)          exec bash "$SCRIPTS_DIR/20-kernel/test-isa-emu.sh" "$@" ;;
-  build-kernel)      exec bash "$SCRIPTS_DIR/20-kernel/build-kernel.sh" "$@" ;;
-  build-policies)    exec bash "$SCRIPTS_DIR/30-storage/build-policies.sh" "$@" ;;
-  build-userdata)    exec bash "$SCRIPTS_DIR/30-storage/build-userdata.sh" "$@" ;;
+  build-kernel)
+    if [ "$#" = 0 ]; then exec make -C "$REPO_ROOT" kernel; fi
+    make -C "$REPO_ROOT" xnu-headers test-ramblock-store
+    exec bash "$SCRIPTS_DIR/20-kernel/build-kernel.sh" "$@" ;;
+  build-policies)
+    if [ "$#" = 0 ]; then exec make -C "$REPO_ROOT" policies; fi
+    exec bash "$SCRIPTS_DIR/30-storage/build-policies.sh" "$@" ;;
+  build-userdata)
+    if [ "$#" = 0 ]; then exec make -C "$REPO_ROOT" userdata; fi
+    exec bash "$SCRIPTS_DIR/30-storage/build-userdata.sh" "$@" ;;
   make-data-seed)    exec bash "$SCRIPTS_DIR/30-storage/make-data-seed.sh" "$@" ;;
-  stage)             exec bash "$SCRIPTS_DIR/30-storage/stage-payload.sh" "$@" ;;
+  stage)
+    if [ "$#" = 0 ]; then exec make -C "$REPO_ROOT" stage; fi
+    exec bash "$SCRIPTS_DIR/30-storage/stage-payload.sh" "$@" ;;
   esp-image)         exec make -C "$REPO_ROOT" esp-image "$@" ;;
   edl-bundle)        exec make -C "$REPO_ROOT" edl-bundle "$@" ;;
   fastboot-bundle)   exec make -C "$REPO_ROOT" fastboot-bundle "$@" ;;

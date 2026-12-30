@@ -1,0 +1,145 @@
+"""Run the same resolved recipe on the host or in a locally pinned builder."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+
+from artifact_publish import media_writer, publication
+from build_graph import identity
+
+
+class Runner:
+    def __init__(self, plan):
+        self.plan = plan
+        self.builder = None
+        self.sdks = {}
+        self.root = Path.cwd()
+
+    def container(self):
+        if not self.builder:
+            self.builder = subprocess.check_output(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", self.plan.image], text=True
+            ).strip()
+        return self.builder
+
+    def toolchain(self, task, digests):
+        if task.backend == "docker":
+            return {"docker": self.container()}
+        env = self.plan.env
+        overrides = ["SOURCE_DATE_EPOCH"]
+        if "xcrun" in task.tools or "cc" in task.tools:
+            overrides.extend(("SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET",
+                              "CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS"))
+        if task.name == "build-uefi":
+            overrides.extend(("LLVM_CLANG", "LLD_LINK"))
+        if task.name == "usb-fastboot":
+            overrides.append("USB_CC")
+        result = {"host": [platform.system(), platform.release(), platform.machine()],
+                  "environment": identity({k: env[k] for k in overrides if k in env})}
+        tools = [self.plan.python, task.command[0], *task.tools]
+        if "xcrun" in tools and sys.platform == "darwin":
+            # XNU uses host tools and an iOS target SDK in the same recipe.
+            platforms = ("macosx", "iphoneos") if task.name.endswith("-kernel") else ("macosx",)
+            for sdk in platforms:
+                if sdk not in self.sdks:
+                    self.sdks[sdk] = subprocess.check_output(
+                        ["xcrun", "--sdk", sdk, "--show-sdk-build-version"], text=True).strip()
+                result[sdk] = self.sdks[sdk]
+        if task.name == "build-uefi":
+            # Match the Homebrew precedence of the firmware shell recipe.
+            tools.extend(subprocess.check_output(
+                ["bash", "-c", "source scripts/lib/common.sh && detect_llvm_clang && detect_lld_link"],
+                text=True).splitlines())
+        for key in overrides:
+            if key in ("CC", "CXX", "LLVM_CLANG", "LLD_LINK", "USB_CC"):
+                tools.append(env.get(key))
+        for name in tools:
+            if name:
+                path = shutil.which(name)
+                result[Path(name).name] = digests.tree(Path(path)) if path else None
+        return result
+
+    @contextmanager
+    def destination(self, task):
+        if not task.publish:
+            yield None
+            return
+        directory, _, receipts = task.publish
+        kit = task.name == "os-package"
+        # The inner tool also works standalone. Keep the live directory intact
+        # until the engine has rechecked the inputs and the entire output set.
+        with media_writer(directory), publication(directory, commit_last=receipts, keep_media=kit) as staged:
+            if kit:
+                for path in task.outputs:
+                    if path.name not in receipts and path.is_file() and not path.is_symlink():
+                        try:
+                            os.link(path, staged / path.name)
+                        except OSError:
+                            # Media on a filesystem without hard links can be regenerated.
+                            break
+            yield staged
+
+    def docker_command(self, argv, environment, preview):
+        plan = self.plan
+        args = ["docker", "run", "--rm", "--pull=never", "-v", f"{self.root}:/workspace", "-w", "/workspace"]
+        mounts = [(self.root, Path("/workspace"))]
+        folders = [(plan.dl, "dl"), (plan.out, "out"), (plan.release.parent, "release-parent"),
+                   (plan.kit.parent, "kit-parent")]
+        if plan.seed and "--data-ramdisk" in argv:
+            folders.append((plan.seed.parent, "seed-input"))
+        if "--baseline" in argv:
+            folders.append((Path(argv[argv.index("--baseline") + 1]), "baseline"))
+        for folder, alias in folders:
+            if folder.is_absolute() and not any(folder.is_relative_to(base) for base, _ in mounts):
+                target = Path("/workspace") / alias
+                mounts.append((folder, target))
+                access = ":ro" if alias in ("baseline", "seed-input") else ""
+                args.extend(("-v", f"{folder}:{target}{access}"))
+
+        def translate(value):
+            path = Path(value)
+            for base, target in mounts:
+                if path.is_relative_to(base):
+                    return str(target / path.relative_to(base))
+            return value
+
+        for key, value in environment.items():
+            args.extend(("-e", key + "=" + translate(value)))
+        args.append(plan.image if preview else self.container())
+        args.extend(translate(value) for value in argv)
+        return args
+
+    def command(self, task, staging=None, *, preview=False):
+        argv = list(task.command)
+        if staging:
+            argv[argv.index(task.publish[1]) + 1] = str(staging)
+        env = dict(Q8B_DL_DIR=str(self.plan.dl.absolute()), Q8B_OUT_DIR=str(self.plan.out.absolute()),
+                   Q8B_CONFIG=self.plan.target.config.name, PYTHONDONTWRITEBYTECODE="1", **task.environment)
+        if task.backend == "docker":
+            env.update(Q8B_BACKEND="host", Q8B_PYTHON="python3")
+            command = self.docker_command(argv, env, preview)
+            if task.name == "docker-shell":
+                command.insert(2, "-it")
+            return command, {}
+        env.update(Q8B_BACKEND="host", Q8B_PYTHON=self.plan.python)
+        return argv, env
+
+    def run(self, task, staging=None):
+        argv, env = self.command(task, staging)
+        child = self.plan.env.copy()
+        # Do not leak caller Make flags into upstream make/ninja or select a
+        # different kernel via variables inherited from a diagnostic session.
+        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "Q8B_DATA_RAMDISK",
+                    "Q8B_BUILD_VIDEO", "Q8B_BUILD_RADIO", "Q8B_BUILD_ADRENO", "Q8B_BOOT_BENCH"):
+            child.pop(key, None)
+        child.update(env)
+        subprocess.run(argv, env=child, check=True)
+        if task.name == "edl-bundle" and staging:
+            link = staging / "userdata-root.img"
+            if link.is_symlink():
+                target = Path(task.command[task.command.index("--userdata-image") + 1]).resolve(strict=True)
+                link.unlink()
+                link.symlink_to(os.path.relpath(target, task.publish[0]))

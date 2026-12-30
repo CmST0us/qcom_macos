@@ -5,6 +5,7 @@ backups/
 states/
 dl/
 .q8b-config
+.q8b-build.lock
 **/__pycache__/
 **/*.pyc
 **/.cache/

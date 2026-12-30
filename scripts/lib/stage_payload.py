@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import resident_package_policy
+from artifact_publish import media_writer, publication, write_receipt
 from ufs_layout import BLOCK, FULL
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,8 @@ VIDEO_VARIANTS = {
     for suffix in resident_package_policy.VIDEO_ARGUMENTS
 }
 NATIVE_VARIANTS = {"auth", "motion", "radio", "radio-h4"} | VIDEO_VARIANTS.keys()
+OPTIONAL_SIDECARS = ("scratch-data.img", "kernel.macho.gpuaddon", "kernel.macho.trustcache.json",
+                     "AUTO_BOOT.FLAG", "BOOT_XNU.FLAG")
 
 sys.path.insert(0, str(UNIXNU_DIR / "scripts"))
 from unixnu import config, devicetree, runtime as unixnu_runtime  # noqa: E402
@@ -189,9 +192,16 @@ def main() -> int:
     if args.video:
         stage_name += "-vpu"
     out_dir = args.out_dir or (REPO_ROOT / "build" / "stage" / stage_name)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # Invalidate a prior stage even if a replacement input fails preflight.
-    (out_dir / "manifest.json").unlink(missing_ok=True)
+    if out_dir.is_symlink():
+        raise SystemExit(f"Expected a stage directory, got a symlink: {out_dir}")
+    with media_writer(out_dir), publication(out_dir, commit_last=("manifest.json",),
+                                            optional=OPTIONAL_SIDECARS) as staged:
+        mm_keys = build_stage(args, staged, resident=resident, native=native)
+    print(f"[stage] PASS: {out_dir} (memory-map={sorted(mm_keys)})")
+    return 0
+
+
+def build_stage(args, out_dir, *, resident, native):
     if not args.kernel.is_file():
         raise SystemExit(f"missing kernel: {args.kernel}")
     if not args.vroot.is_file():
@@ -266,8 +276,6 @@ def main() -> int:
     elif args.mount_runtime:
         raise SystemExit("The APFS runtime requires a persistent Data profile")
 
-    for stale in ("scratch-data.img", "kernel.macho.gpuaddon", "kernel.macho.trustcache.json"):
-        (out_dir / stale).unlink(missing_ok=True)
     if persistent:
         (out_dir / "kernel.macho").write_bytes(kernel)
         (out_dir / "scratch-data.img").write_bytes(seed)
@@ -369,8 +377,6 @@ def main() -> int:
 
     (out_dir / "BOOT_ARGS.TXT").write_text(args.boot_args.strip() + "\n", encoding="utf-8")
     flag_name = "AUTO_BOOT.FLAG" if args.boot_mode == "auto" else "BOOT_XNU.FLAG"
-    other_flag = "BOOT_XNU.FLAG" if flag_name == "AUTO_BOOT.FLAG" else "AUTO_BOOT.FLAG"
-    (out_dir / other_flag).unlink(missing_ok=True)
     (out_dir / flag_name).write_text("1", encoding="utf-8")
 
     files = {}
@@ -417,9 +423,8 @@ def main() -> int:
             manifest["dpu_mode"] = args.dpu
         if args.video:
             manifest["video"] = True
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"[stage] PASS: {out_dir} (memory-map={sorted(mm_keys)})")
-    return 0
+    write_receipt(out_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
+    return mm_keys
 
 
 if __name__ == "__main__":

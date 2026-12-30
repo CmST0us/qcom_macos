@@ -1,0 +1,442 @@
+"""Q8B target selection and recipes shared by build, plan, why and make -n."""
+from dataclasses import dataclass
+from pathlib import Path
+import shlex
+import shutil
+import sys
+
+from board_config import config_path, parse_kv_config, selected_config
+from build_graph import Task, ordered_tasks
+from mk_edl_bundle import release_target
+from shngroot import IMAGE_SHA256
+from ufs_layout import ARCHIVE, FULL, LOADER, PACKAGE_FILES
+
+
+RESIDENT = "q8b_macos27_edl_adreno_defconfig"
+PRODUCT = {"USB_HOST": "1", "Q8B_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_CODEC": "1",
+           "GPU_MODE": "4", "Q8B_COPY_USERDATA": "1"}
+BUNDLES = {"os-release", "release", "edl-bundle", "fastboot-bundle"}
+CONSUMERS = {"os-package", "verify-release", "rehearse-install", "rehearse-esp-upgrade",
+             "qemu-boot-health", "commissioning-esp"}
+DEVICE = {"os-install", "os-update", "flash-edl", "flash-fastboot", "flash-adb-dev",
+          "usb-smoke", "usb-boot-smoke"}
+UNIXNU = Path("third_party/UniXNU")
+PROFILE = "macos-27.3-26C5035r"
+WORK = Path("q8b") / PROFILE / "q8b_macos"
+IPSW = UNIXNU / "out/ipsw/26C5035r"
+ROOT_DISK = UNIXNU / "out" / WORK / "userdata"
+ROOT_POLICY = ("board/board.toml", "board/scripts/policies", "scripts/lib/shngroot.py",
+               "scripts/lib/extract_raw_windows.py", "scripts/lib/ufs_layout.py",
+               UNIXNU / "profiles/os" / PROFILE, UNIXNU / "scripts")
+MOUNT = Path("build/data-boot/runtime")
+SIDECARS = ("kernel.macho.gpuaddon", "kernel.macho.trustcache", "original.trustcache")
+TRUST = ("141-22106-021.dmg.trustcache", "141-22145-021.dmg.aea.trustcache", "141-22233-021.dmg.aea.trustcache")
+RECEIPTS = ("build-info.json", "SHA256SUMS")
+
+
+def files(directory, names):
+    return tuple(Path(directory) / name for name in names)
+
+
+def local_path(value):
+    path = Path(value).resolve()
+    try:
+        return path.relative_to(Path.cwd())
+    except ValueError:
+        return path
+
+
+@dataclass(frozen=True)
+class Target:
+    config: Path
+    profile: str
+    boot_mode: str
+    stage: str
+    name: str
+    usb: bool
+    host: bool
+    dpu: int
+    video: bool
+    copy: bool
+    gpu: str
+
+    @classmethod
+    def resolve(cls, goals, env):
+        product = "os-release" in goals
+        consuming = bool(goals & (CONSUMERS | {"os-install", "os-update"})) and not goals & BUNDLES
+        standalone = bool(goals & (BUNDLES | {"stage", "esp-image", "qemu-smoke", "qemu-fastboot",
+                                             "qemu-usb-boot", "usb-smoke", "usb-boot-smoke",
+                                             "flash-edl", "flash-fastboot"}))
+        preset = product or (consuming and not standalone)
+        name = env.get("Q8B_CONFIG") or selected_config()
+        if preset:
+            if name != RESIDENT and env.get("Q8B_CONFIG_EXPLICIT") == "1":
+                raise ValueError(f"The resident profile requires Q8B_CONFIG={RESIDENT}")
+            name = RESIDENT
+        path = config_path(name)
+        cfg = parse_kv_config(path)
+        override = sorted(set(env) & (set(cfg) | {"Q8B_STAGE_NAME", "Q8B_RELEASE_DIR", "Q8B_ESP_IMAGE",
+                                                "Q8B_IMAGE_DIR", "Q8B_STAGE_DIR", "Q8B_UFS_LAYOUT"}))
+        if override:
+            raise ValueError(f"DPU_MODE/VIDEO_CODEC: derived fields cannot be overridden: {', '.join(override)}")
+        profile = cfg["Q8B_BOOT_PROFILE"]
+        values = {}
+        for key, required in PRODUCT.items():
+            default = required if preset or key == "GPU_MODE" else "0"
+            value = env.get(key, default)
+            allowed = {"DPU_MODE": ("0", "2", "3"), "GPU_MODE": ("0", "1", "2", "3", "4")}
+            if value not in allowed.get(key, ("0", "1")) or (preset and value != required):
+                raise ValueError(f"Invalid {key}={value!r} for {name} (DPU_MODE/VIDEO_CODEC)")
+            values[key] = value
+        host = values["USB_HOST"] == "1"
+        usb = values["Q8B_USB_FASTBOOT"] == "1"
+        dpu = int(values["DPU_MODE"])
+        video = values["VIDEO_CODEC"] == "1"
+        gpu = values["GPU_MODE"]
+        native = profile == "adreno-metal"
+        if standalone:
+            for key in ("RADIO_TRIAL", "AQUA_MOTION", "VIDEO_4K60", "VIDEO_HDR10", "TRIAL_UART",
+                        "TRIAL_TRACE", "RAM_FIRST_INSTALL", "LAN_PROBE", "WLAN_PROBE"):
+                if env.get(key, "0") != "0":
+                    raise ValueError(f"{key} conflicts with standalone DPU_MODE/VIDEO_CODEC")
+            if (env.get("RAM_DATA_SEED") or env.get("RAM_SNAPSHOT")
+                    or env.get("TRIAL_SESSION", "persistent") != "persistent"):
+                raise ValueError("DPU_MODE/VIDEO_CODEC: separate standalone and RAM trial inputs")
+            if host and profile not in ("cpu-metal", "adreno-metal"):
+                raise ValueError("USB_HOST=1 requires a graphics profile")
+            if ((dpu or video) and name != RESIDENT) or (native and gpu != "4"):
+                raise ValueError("Standalone DPU_MODE/VIDEO_CODEC requires the native Adreno profile and GPU_MODE=4")
+        if product and env.get("Q8B_DATA_RAMDISK"):
+            raise ValueError("os-release uses the full-capacity installation seed")
+        if "adreno-runtime" in goals and gpu not in ("3", "4"):
+            raise ValueError("adreno-runtime requires GPU_MODE=3 or 4")
+        if goals & BUNDLES and cfg["Q8B_FLASH_LAYOUT"] != "standalone":
+            raise ValueError("EDL bundles require a standalone layout")
+        full = native and host and usb and dpu == 3 and video
+        if goals & BUNDLES and goals & CONSUMERS and not full:
+            raise ValueError("verify-release and os-package require the full Adreno USB DPU_MODE=3 VIDEO_CODEC=1 release")
+        if full and values["Q8B_COPY_USERDATA"] == "0" and "Q8B_COPY_USERDATA" in env:
+            raise ValueError("The resident installer requires Q8B_COPY_USERDATA=1")
+        target = release_target(cfg, usb_host=host, usb_fastboot=usb, dpu_mode=dpu, video=video)
+        stage = release_target({"Q8B_TARGET_NAME": profile}, usb_host=host, usb_fastboot=False,
+                               dpu_mode=dpu, video=video)
+        return cls(path, profile, cfg["Q8B_BOOT_MODE"], stage, target, usb, host, dpu, video,
+                   full or values["Q8B_COPY_USERDATA"] == "1", gpu)
+
+
+class Workspace:
+    """Resolved paths and tool choices for both recipes and workspace commands."""
+
+    def __init__(self, goals, env):
+        self.goals = set(goals)
+        self.env = env
+        self.backend = env.get("Q8B_BACKEND", "host")
+        if self.backend not in ("host", "docker"):
+            raise ValueError("Q8B_BACKEND must be host or docker")
+        self.image = env.get("Q8B_DOCKER_IMAGE", "qcom-macos-builder:sdk-lite")
+        self.python = env.get("Q8B_PYTHON") or ("python3.13" if shutil.which("python3.13") else "python3")
+        self.builder_python = "python3" if self.backend == "docker" else self.python
+        self.target = Target.resolve(self.goals, env)
+        self.out = local_path(env.get("Q8B_OUT_DIR", "out"))
+        self.dl = local_path(env.get("Q8B_DL_DIR", "dl"))
+        self.seed = local_path(env["Q8B_DATA_RAMDISK"]) if env.get("Q8B_DATA_RAMDISK") else None
+        self.stage = Path("build/stage") / self.target.stage
+        self.esp = Path("build/images") / self.target.name / "esp.img"
+        self.release = self.out / "release" / self.target.name
+        if not self.goals & BUNDLES and env.get("RESIDENT_RELEASE"):
+            self.release = local_path(env["RESIDENT_RELEASE"])
+        self.kit = local_path(env.get("OS_INSTALL_DIR") or self.out / "install/q8b-macos27")
+
+
+class Plan(Workspace):
+    def __init__(self, goals, env, *, device_args=None):
+        super().__init__(goals, env)
+        if self.goals & {"os-release", "os-package"}:
+            if self.release.is_relative_to(self.kit) or self.kit.is_relative_to(self.release):
+                raise ValueError("Choose separate release and installer directories")
+        if len(self.goals & DEVICE) > 1:
+            raise ValueError("Select one explicit device operation per invocation")
+        self.recipes = {}
+        self.firmware()
+        self.storage()
+        self.kernels()
+        self.graphics()
+        self.images()
+        self.consumers(device_args)
+        self.tasks = self.select()
+
+    def add(self, name, command, outputs=(), *, needs=(), sources=(), backend="host",
+            environment=None, tools=(), publish=()):
+        if name in self.recipes:
+            raise ValueError(f"Duplicate task: {name}")
+        inputs = list(map(Path, sources))
+        if outputs:
+            inputs += [Path(arg) for arg in command if str(arg).startswith("scripts/")]
+            if command[0] == "bash":
+                inputs.append(Path("scripts/lib/common.sh"))
+        self.recipes[name] = Task(name, tuple(map(str, command)), tuple(needs), tuple(dict.fromkeys(inputs)),
+                                  tuple(map(Path, outputs)), backend, environment or {}, tuple(tools), publish)
+
+    def firmware(self):
+        fw = Path("build/firmware")
+        lz4 = Path("third_party/lz4/lib")
+        publication = "scripts/lib/artifact_publish.py"
+        self.add("build-uefi", ["bash", "scripts/10-firmware/build-uefi-apps.sh"],
+                 files(fw, ("Q8BStart.efi", "Q8BFastboot.efi", "Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi")),
+                 sources=("firmware", "board/package/Q8BBootHealth.h", lz4, publication),
+                 backend=self.backend, tools=("cc", "clang", "lld-link"))
+        self.add("build-darwinboot", ["bash", "scripts/10-firmware/build-darwinboot.sh"], [fw / "DarwinBoot.efi"],
+                 sources=(UNIXNU / "build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi", publication),
+                 backend=self.backend)
+        usb_backend = self.backend
+        if sys.platform == "darwin" and not self.env.get("USB_CC") and not shutil.which("aarch64-linux-gnu-gcc"):
+            usb_backend = "docker"
+        self.add("usb-fastboot", ["python3", "-B", "scripts/10-firmware/usb-fastboot.py"],
+                 files("build/usb-fastboot", ("usb.efi", "usb.dtb", "usb.cpio.gz")),
+                 sources=("firmware/fastboot", lz4, self.dl / "q8b-usb"),
+                 backend=usb_backend, tools=("aarch64-linux-gnu-gcc", "gcc"))
+
+    def storage(self):
+        self.add("userdata", ["bash", "scripts/30-storage/build-userdata.sh"],
+                 files(ROOT_DISK, ("userdata-root.img", "userdata-root.json")), sources=ROOT_POLICY,
+                 backend="host" if "os-release" in self.goals else self.backend)
+        self.add("policies", ["bash", "scripts/30-storage/build-policies.sh"],
+                 files(Path("build/root-policies") / PROFILE, ("OS/hashes.bin", "SystemOS/hashes.bin", "App/hashes.bin")),
+                 sources=ROOT_POLICY, backend=self.backend)
+        base = self.dl / "q8b-data-seed/data.dbr"
+        seed = self.dl / "q8b-install/data.dbr"
+        self.add("install-seed", [self.python, "-B", "scripts/30-storage/grow-data-seed.py",
+                                  "--base", base, "--bytes", str(FULL.data_bytes), "--output", seed],
+                 [seed, seed.with_suffix(".dbr.json")], sources=(base, "scripts/lib/ufs_layout.py",
+                  UNIXNU / "scripts/seed-data-grow.py", UNIXNU / "drivers/DarwinBoot/Test/packed_ramdisk.py"))
+        self.add("mount-runtime", ["bash", "scripts/30-storage/build-mount-runtime.sh"], files(MOUNT, SIDECARS),
+                 sources=("board/runtime/apfs_boot_util.c", UNIXNU / "scripts", *files(IPSW, TRUST)),
+                 tools=("xcrun", "codesign", "python3"))
+        self.add("test-ramblock-store", ["bash", "scripts/20-kernel/prepare-ramblock.sh"],
+                 ["build/data-boot/RamBlock"], sources=(UNIXNU / "drivers/RamBlock", "board/patches/ramblock",
+                 "board/scripts/test_q8b_ram_trial.cpp", "third_party/lz4/lib", "scripts/lib/artifact_publish.py"),
+                 tools=("cc", "c++", "patch"), backend="host" if "os-release" in self.goals else self.backend)
+
+    def kernels(self):
+        source = ("scripts/20-kernel/prepare_unixnu.py", "scripts/20-kernel/kernel-workspace.sh",
+                  *files("board", ("board.toml", "configs", "drivers", "dts", "feeds.toml", "package",
+                                   "patches", "scripts", "soc-sc8280xp", "unixnu.lock")),
+                  "third_party/pins.json", "third_party/UniXNU-sheng/drivers", "third_party/UniXNU-sheng/scripts",
+                  "third_party/UniXNU-sheng/patches", "third_party/UniXNU-sheng/package", "third_party/UniXNU-sm8550-common",
+                  *files(UNIXNU, ("drivers", "profiles", "scripts", "patches", "kits", "unixnu", "out/feeds",
+                                  "components.toml", "feeds.toml")), IPSW / "kernelcache.decompressed")
+        outputs = ("kernel/kernel.macho", "kernel/kernel.json", "kernel/kernel.map.json",
+                   "tree/build/sheng-source-storage/root-policies.bin", "tree/build/sheng-source-storage/report.json")
+        self.add("base-kernel", ["bash", "scripts/20-kernel/build-kernel.sh"], files(UNIXNU / "out" / WORK, outputs),
+                 sources=source, needs=("xnu-headers", "test-ramblock-store"), tools=("clang", "xcrun", "dtc", "make"))
+        self.add("xnu-headers", [self.python, "-I", "-B", "scripts/20-kernel/prepare_unixnu.py"],
+                 [self.dl / "q8b-xnu-headers"])
+        for kind in ("data", "adreno", "radio", "video", "commissioning"):
+            gpu = kind != "data"
+            radio = kind in ("radio", "video", "commissioning")
+            video = kind in ("video", "commissioning")
+            full = kind == "commissioning" or (gpu and self.target.profile == "adreno-metal")
+            seed = self.seed or self.dl / ("q8b-install" if full else "q8b-data-seed") / "data.dbr"
+            inputs = list(source)
+            needs = ["mount-runtime", "test-ramblock-store", "xnu-headers"]
+            if full and not self.seed:
+                needs.append("install-seed")
+            else:
+                inputs.append(seed)
+            if gpu:
+                inputs.extend(files(self.dl / "q8b-adreno", ("a660_gmu.bin", "a660_sqe.fw", "qcdxkmsuc8280.mbn")))
+            if radio:
+                inputs.extend(("third_party/WTLWireless", "third_party/QcaBluetooth"))
+            if video:
+                inputs.extend(("third_party/QcomIris", self.dl / "q8b-video/vpu20_p4_gen2_s6.mbn"))
+            family = "data-boot" if not gpu else "commissioning" if kind == "commissioning" else "adreno"
+            directory = Path("build") / family / "unixnu" / WORK
+            flags = dict(Q8B_BUILD_ADRENO=str(int(gpu)), Q8B_BUILD_RADIO=str(int(radio)),
+                         Q8B_BUILD_VIDEO=str(int(video)), Q8B_BOOT_BENCH=str(int(kind == "commissioning")),
+                         Q8B_DATA_RAMDISK=str(seed))
+            self.add(kind + "-kernel", ["bash", "scripts/20-kernel/build-data-kernel.sh"],
+                     files(directory, (*outputs, "runtime/inputs.json", ".config", "tree/build/xnu/owner-data-volume.h")),
+                     needs=needs, sources=inputs, environment=flags, tools=("clang", "xcrun", "dtc", "make"))
+
+    def graphics(self):
+        tools = ("xcrun", "codesign", "ninja", "clang")
+        metal = Path("build/adreno/nativemetal")
+        self.add("adreno-metal-bundle", ["python3.12", "-B", "scripts/30-storage/build-adreno-metal.py"],
+                 files(metal, ("NativeAdrenoMetal.bundle", "bundle-receipt.json")),
+                 sources=(*files("board/runtime", (f"q8b-nativemetal-{kind}.patch"
+                                                  for kind in ("abi", "sysmem", "build", "probe"))),
+                          UNIXNU / "drivers/Adreno740/NativeAdrenoABI.h", UNIXNU / "drivers/GopFramebuffer/NativeGOPWire.h"),
+                 tools=(*tools, "rustup", "python3.12", "flex"))
+        self.add("turnip-driver", ["bash", "scripts/30-storage/build-turnip-driver.sh"],
+                 ["build/adreno/turnip/libvulkan_freedreno.dylib"],
+                 sources=("scripts/30-storage/build-turnip-driver.py", UNIXNU / "drivers/Adreno740",
+                          UNIXNU / "scripts/data/adreno-compiler-inputs.json", UNIXNU / "patches/mesa",
+                          UNIXNU / "scripts/requirements-adreno-compiler.txt", "board/runtime/q8b-turnip-darwin.patch"),
+                 tools=(*tools, "flex", "glslangValidator"))
+        self.add("lavapipe-driver", ["bash", "scripts/30-storage/build-lavapipe.sh"],
+                 ["build/cpu-metal/mesa-q8b/src/gallium/targets/lavapipe/libvulkan_lvp.dylib"],
+                 sources=("board/runtime/q8b_shader_memory.h", "board/runtime/q8b-lavapipe.patch",
+                          "third_party/xnulinux/gpu/xnu-cpu-metal/patches/mesa"), tools=(*tools, "cmake"))
+        runtime = [self.python, "-B", "scripts/30-storage/build-graphics-runtime.py"]
+        for name in ("adreno-runtime", "cpu-metal-runtime", "radio-runtime", "video-runtime"):
+            args = runtime.copy()
+            sources = ["board/runtime", "board/package/Q8BLoginLog.h", "board/package/Q8BBootLogSummary.h",
+                       "scripts/lib/activation_diagnostics.py", "scripts/lib/resident_package_policy.py",
+                       UNIXNU / "scripts", "third_party/xnulinux/gpu"]
+            if name == "cpu-metal-runtime":
+                driver, root = "lavapipe-driver", Path("build/cpu-metal/runtime")
+                variants = ("", "auth", "activation", "login")
+            else:
+                turnip = name == "adreno-runtime" and self.target.gpu == "3"
+                driver = "turnip-driver" if turnip else "adreno-metal-bundle"
+                root = Path("build/adreno") / ("turnip-runtime" if turnip else "native-runtime")
+                args.extend(("--gpu", "3" if turnip else "4"))
+                variants = ("auth",) if turnip else ("", "auth", "motion")
+                if name in ("radio-runtime", "video-runtime"):
+                    args.append("--radio")
+                    sources.extend(("third_party/QcaBluetooth", "board/package/Q8BBtAddress.h",
+                                    "board/scripts/q8b_radio.py", IPSW / "141-22233-021.dmg"))
+                    variants = ("radio", "radio-h4")
+                if name == "video-runtime":
+                    args.append("--video")
+                    variants = tuple(prefix + suffix for prefix in ("video", "video-radio", "video-radio-h4")
+                                     for suffix in ("", "-4k60", "-4k60-hdr10"))
+            self.add(name, args, [root / variant / file for variant in variants for file in SIDECARS],
+                     needs=("mount-runtime", driver), sources=sources, tools=("xcrun", "codesign"))
+        self.add("test-cpu-metal-render", [*runtime, "--host-test"], needs=("lavapipe-driver",))
+
+    def kernel(self):
+        if self.target.profile == "adreno-metal":
+            return "video-kernel" if self.target.video else "adreno-kernel"
+        if self.target.profile in ("data-init", "cpu-metal"):
+            return "data-kernel"
+        return "base-kernel"
+
+    def images(self):
+        t = self.target
+        flags = ["--dpu", str(t.dpu)] if t.dpu else []
+        if t.video:
+            flags.append("--video")
+        if t.host and t.profile in ("cpu-metal", "adreno-metal"):
+            flags.append("--usb-host")
+        self.graphics_flags = flags
+        config = ["--config", t.config]
+        common = ("scripts/lib/ufs_layout.py", "scripts/lib/artifact_publish.py", "scripts/lib/resident_package_policy.py",
+                  "scripts/lib/apfs_seed_layout.py", UNIXNU / "drivers/DarwinBoot/Test/packed_ramdisk.py")
+        payload = [*common, "scripts/lib/stage_payload.py", UNIXNU / "scripts", "board/dts", "board/board.toml",
+                   "board/configs", "board/soc-sc8280xp", *files(IPSW, TRUST)]
+        deps = [self.kernel()]
+        stage = ["bash", "scripts/30-storage/stage-payload.sh", "--profile", t.profile, "--boot-mode",
+                 t.boot_mode, "--out-dir", self.stage, *flags]
+        if t.profile == "adreno-metal":
+            deps.append("adreno-runtime")
+            stage.extend(("--memory-mib", "12256"))
+        if t.profile == "cpu-metal":
+            deps.append("cpu-metal-runtime")
+        if self.seed:
+            stage.extend(("--data-ramdisk", self.seed))
+            payload.append(self.seed)
+        sidecars = ["kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot",
+                    "BOOT_ARGS.TXT", "AUTO_BOOT.FLAG" if t.boot_mode == "auto" else "BOOT_XNU.FLAG", "manifest.json"]
+        if self.kernel() != "base-kernel":
+            sidecars.extend(("scratch-data.img", "kernel.macho.gpuaddon"))
+        elif self.seed:
+            sidecars.append("scratch-data.img")
+        self.add("stage", stage, files(self.stage, sidecars), needs=deps, sources=payload,
+                 backend=self.backend, tools=("dtc",))
+        deps = ["build-uefi", "build-darwinboot", "stage"]
+        args = [self.builder_python, "-B", "scripts/lib/mk_esp_image.py", *config, "--stage-dir", self.stage,
+                *flags, "--firmware-dir", "build/firmware", "--out", self.esp]
+        if t.usb:
+            deps.append("usb-fastboot")
+            args.extend(("--usb-dir", "build/usb-fastboot"))
+        policy = (*common, "scripts/lib/board_config.py", "scripts/lib/stage_payload.py", t.config)
+        self.add("esp-image", args, [self.esp, self.esp.with_suffix(".json")], needs=deps, sources=policy,
+                 backend=self.backend, tools=("mformat", "mcopy", "mmd"))
+        args = [self.builder_python, "-B", "scripts/lib/mk_edl_bundle.py", *config, "--esp-image", self.esp,
+                "--userdata-image", ROOT_DISK / "userdata-root.img", "--out-dir", self.release, *flags]
+        if t.usb:
+            args.append("--usb-fastboot")
+        if t.copy:
+            args.append("--copy-userdata")
+        self.validation = (*ROOT_POLICY, *policy, "scripts/lib/mk_esp_image.py", "scripts/lib/mk_edl_bundle.py",
+                           "scripts/lib/ufs_sparse.py", "scripts/lib/q8b_edl.py",
+                           "scripts/40-deploy/install-ufs.py", "scripts/50-verify/verify-resident-release.py",
+                           "scripts/10-firmware/usb-fastboot.py")
+        native = t.profile == "adreno-metal"
+        inputs = [*self.validation, "third_party/lz4/lib/LICENSE"]
+        if native:
+            inputs.extend([Path("docker/vendor") / ARCHIVE, self.dl / "q8b-261015" / LOADER])
+        self.bundle = files(self.release, (*RECEIPTS, *(PACKAGE_FILES if native else PACKAGE_FILES[:10])))
+        self.add("edl-bundle", args, self.bundle, needs=("esp-image", "userdata"), sources=inputs,
+                 backend=self.backend, tools=("mcopy",), publish=(self.release, "--out-dir", RECEIPTS[::-1]))
+
+    def consumers(self, device_args):
+        env = self.env
+        python = self.builder_python
+        verify = Path("scripts/50-verify")
+        producing = bool(self.goals & BUNDLES)
+        upstream = ("edl-bundle",) if producing else ()
+        inputs = list(self.validation)
+        if not producing:
+            inputs.extend(self.bundle)
+        release = ["--release", self.release]
+        self.add("verify-release", [python, "-B", verify / "verify-resident-release.py", *release],
+                 needs=upstream, backend=self.backend)
+        self.add("commissioning-esp", [self.python, "-B", "scripts/30-storage/build-commissioning-esp.py", *release],
+                 ["build/commissioning/bench-esp.img"], needs=("commissioning-kernel", *upstream), sources=inputs)
+        media = f"macos-system-{IMAGE_SHA256}.simg"
+        kit = files(self.kit, ("Q8B-Install.zip", "SHA256SUMS", media + ".xz", media + ".json"))
+        self.add("os-package", [python, "-I", "-B", "scripts/30-storage/build-install-kit.py", *release,
+                                "--out", self.kit, "--pack"], kit, needs=upstream, backend=self.backend,
+                 sources=(*inputs, "scripts/30-storage/pack-system.py", "scripts/30-storage/installer-main.py",
+                          "scripts/40-deploy/os-install.py", UNIXNU / "LICENSE", UNIXNU / "drivers/DarwinBoot/LICENSE"),
+                 tools=("mcopy",), publish=(self.kit, "--out", ("Q8B-Install.zip", "SHA256SUMS")))
+        for goal in ("rehearse-install", "rehearse-esp-upgrade", "qemu-boot-health"):
+            script = "verify-qemu-boot-health.py" if goal == "qemu-boot-health" else "rehearse-ufs-install.py"
+            args = [python, "-B", verify / script, *release]
+            if goal == "rehearse-esp-upgrade" and goal in self.goals:
+                if not env.get("UPGRADE_BASELINE"):
+                    raise ValueError("rehearse-esp-upgrade requires UPGRADE_BASELINE")
+                args.extend(("--baseline", local_path(env["UPGRADE_BASELINE"])))
+            self.add(goal, args, needs=("verify-release",), backend=self.backend)
+        qemu = ["bash", "scripts/40-deploy/qemu-smoke.sh", "--profile", self.target.profile, *self.graphics_flags]
+        self.add("qemu-smoke", [*qemu, "--esp-image", self.esp, "--boot-mode", self.target.boot_mode],
+                 needs=("esp-image",), backend=self.backend)
+        self.add("qemu-fastboot", ["bash", "scripts/40-deploy/qemu-fastboot-smoke.sh", self.target.stage],
+                 needs=("stage", "build-uefi", "build-darwinboot"), backend=self.backend)
+        for mode in ("usb-boot", "usb-bad-crc"):
+            self.add("qemu-" + mode, [*qemu, "--boot-mode", mode, "--timeout", "60"],
+                     needs=("stage", "build-uefi", "build-darwinboot"), backend=self.backend)
+        if self.goals & DEVICE:
+            # Make passes one quoted string. The Python CLI owns the original argv.
+            flags = shlex.split(env.get("FLASH_ARGS", "")) if device_args is None else device_args
+            for action in ("install", "update"):
+                self.add("os-" + action, [self.python, "-I", "-B", self.kit / "Q8B-Install.zip",
+                                          "--" + action, *flags])
+            for action in ("flash-edl", "flash-fastboot"):
+                self.add(action, ["bash", self.release / (action + ".sh"), *flags])
+            self.add("flash-adb-dev", ["bash", "scripts/40-deploy/flash-esp.sh", "--profile", self.target.profile, *flags])
+            test = ["python3", verify / "usb-smoke.py", env.get("USB_TEST_FILE", self.stage / "kernel.macho")]
+            self.add("usb-smoke", test)
+            self.add("usb-boot-smoke", [*test, "--boot", env.get("ADB_SERIAL", "")])
+
+    def aliases(self):
+        return {"firmware": ("build-uefi", "build-darwinboot"), "kernel": (self.kernel(),),
+                "release": ("edl-bundle",), "fastboot-bundle": ("edl-bundle",),
+                "os-release": ("os-package",), "qemu-usb-boot": ("qemu-usb-boot", "qemu-usb-bad-crc")}
+
+    def select(self):
+        aliases = self.aliases()
+        # A consumer explicitly named alongside a producer sees its new result,
+        # independent of command line order or make -j. Device operations run last.
+        roots = []
+        for goal in sorted(self.goals - DEVICE):
+            roots.extend(aliases.get(goal, (goal,)))
+        tasks = ordered_tasks(self.recipes, [*roots, *sorted(self.goals & DEVICE)])
+        variants = {"adreno-kernel", "video-kernel", "radio-kernel"} & {task.name for task in tasks}
+        if len(variants) > 1:
+            raise ValueError(f"These variants share one kernel tree, select one: {sorted(variants)}")
+        if self.goals & {"os-install", "os-update"} and self.goals & BUNDLES and "os-package" not in roots:
+            raise ValueError("Use os-release or os-package to install a newly built bundle")
+        return tasks

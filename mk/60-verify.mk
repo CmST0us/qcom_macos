@@ -1,26 +1,8 @@
-.PHONY: qemu-smoke qemu-fastboot qemu-usb-boot usb-smoke usb-boot-smoke verify-tla verify-repo
+.PHONY: verify-tla verify-repo verify-dualboot-backup resident-console verify-resident-capture
 
-# When building and verifying together, always check the newly built bundle.
-.PHONY: verify-release rehearse-install qemu-boot-health rehearse-esp-upgrade
-ifneq ($(filter release edl-bundle,$(MAKECMDGOALS)),)
-override RESIDENT_RELEASE := $(Q8B_ENV_OUT_DIR)/release/$(Q8B_TARGET_NAME)
-verify-release rehearse-esp-upgrade: edl-bundle
-else
-RESIDENT_RELEASE ?= $(Q8B_ENV_OUT_DIR)/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu
-endif
-verify-release:
-	@$(call RUN_IN_ENV,"$(ENV_PYTHON)" -B ./scripts/50-verify/verify-resident-release.py --release "$(RESIDENT_RELEASE)")
-
-rehearse-install: verify-release
-	@$(call RUN_IN_ENV,"$(ENV_PYTHON)" -B ./scripts/50-verify/rehearse-ufs-install.py --release "$(RESIDENT_RELEASE)")
-
-.PHONY: verify-dualboot-backup commissioning-esp resident-console verify-resident-capture
 verify-dualboot-backup:
 	@test -n "$(DUALBOOT_BACKUP)" || { echo "请指定 DUALBOOT_BACKUP=原盘备份目录" >&2; exit 1; }
 	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-dualboot-backup.py --backup "$(DUALBOOT_BACKUP)"
-
-commissioning-esp: commissioning-kernel
-	@"$(Q8B_PYTHON)" -B ./scripts/30-storage/build-commissioning-esp.py --release "$(RESIDENT_RELEASE)"
 
 resident-console:
 	@test -n "$(Q8B_UART)" && test -n "$(CONSOLE_OUTPUT)" || { echo "请指定 Q8B_UART 和 CONSOLE_OUTPUT" >&2; exit 1; }
@@ -30,14 +12,6 @@ verify-resident-capture:
 	@test -n "$(READBACK_CAPTURE)" || { echo "请指定 READBACK_CAPTURE=回读目录" >&2; exit 1; }
 	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-resident-capture.py --capture "$(READBACK_CAPTURE)" \
 		$(if $(PREVIOUS_CAPTURE),--previous "$(PREVIOUS_CAPTURE)",) $(if $(CAPTURE_EXPECT),--expect "$(CAPTURE_EXPECT)",)
-
-qemu-boot-health: verify-release
-	@$(call RUN_IN_ENV,"$(ENV_PYTHON)" -B ./scripts/50-verify/verify-qemu-boot-health.py --release "$(RESIDENT_RELEASE)")
-
-rehearse-esp-upgrade:
-	@test -n "$(UPGRADE_BASELINE)" || { echo "请指定 UPGRADE_BASELINE=回退包目录" >&2; exit 1; }
-	@$(call RUN_IN_ENV,"$(ENV_PYTHON)" -B ./scripts/50-verify/rehearse-ufs-install.py \
-		--release "$(RESIDENT_RELEASE)" --baseline "$(UPGRADE_BASELINE)")
 
 # Each QEMU mode owns its disk, NVRAM and log directory. A parallel make
 # can validate the same immutable trial against independent failure modes.
@@ -51,37 +25,8 @@ $(ONESHOT_QEMU_CASES) qemu-case-oneshot-bad-base:
 boot-log-verify:
 	@"$(Q8B_PYTHON)" ./scripts/50-verify/verify-boot-logs.py $(if $(CAPTURE_TAG),--tag "$(CAPTURE_TAG)",)
 
-USB_TEST_FILE ?= build/stage/$(Q8B_STAGE_NAME)/kernel.macho
-usb-smoke:
-	@python3 ./scripts/50-verify/usb-smoke.py "$(USB_TEST_FILE)"
-
-usb-boot-smoke:
-	@python3 ./scripts/50-verify/usb-smoke.py "$(USB_TEST_FILE)" --boot "$(ADB_SERIAL)"
-
-Q8B_QEMU_GRAPHICS = $(Q8B_STANDALONE_DPU) $(Q8B_STANDALONE_VIDEO) $(if $(filter adreno-metal-1,$(Q8B_BOOT_PROFILE)-$(USB_HOST)),--usb-host,)
-qemu-smoke:
-	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
-		--profile "$(Q8B_BOOT_PROFILE)" \
-		$(Q8B_QEMU_GRAPHICS) \
-		--esp-image "build/images/$(Q8B_TARGET_NAME)/esp.img" \
-		--boot-mode "$(Q8B_BOOT_MODE)")
-
-qemu-fastboot:
-	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-fastboot-smoke.sh "$(Q8B_STAGE_NAME)")
-
-qemu-usb-boot: build-uefi
-	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
-		--profile "$(Q8B_BOOT_PROFILE)" $(Q8B_QEMU_GRAPHICS) \
-		--boot-mode usb-boot --timeout 60)
-	@$(call RUN_IN_ENV,Q8B_PYTHON="$(IMAGE_PYTHON)" bash ./scripts/40-deploy/qemu-smoke.sh \
-		--profile "$(Q8B_BOOT_PROFILE)" $(Q8B_QEMU_GRAPHICS) \
-		--boot-mode usb-bad-crc --timeout 60)
-
-verify-tla:
-	@$(call RUN_IN_ENV,bash ./scripts/50-verify/verify-tla.sh)
-
-verify-repo:
-	@$(call RUN_IN_ENV,Q8B_PYTHON="$(ENV_PYTHON)" bash ./scripts/50-verify/verify-repo.sh)
+verify-tla verify-repo:
+	@$(UNIXNU_CLI) $@
 
 .PHONY: display-verify desktop-verify
 display-verify desktop-verify:
@@ -105,7 +50,9 @@ usb-input-verify:
 	@"$(Q8B_PYTHON)" -B ./scripts/50-verify/verify-boot-logs.py --graphics usb $(if $(CAPTURE_TAG),--tag "$(CAPTURE_TAG)",)
 
 .PHONY: qemu-delta
-qemu-delta: override DATA_BOOT_PROFILE = data-resume
+ifneq ($(filter qemu-delta,$(MAKECMDGOALS)),)
+override DATA_BOOT_PROFILE := data-resume
+endif
 qemu-delta: qemu-oneshot qemu-case-oneshot-bad-base
 
 .PHONY: data-volume-state signin-pair-verify ram-snapshot-verify capture-replay

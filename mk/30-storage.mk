@@ -1,4 +1,4 @@
-.PHONY: policies userdata make-data-seed stage
+.PHONY: make-data-seed
 
 DATA_BOOT_PROFILE ?= data-resume
 TRIAL_SECONDS ?= 100
@@ -17,21 +17,12 @@ TRIAL_TRACE ?= 0
 TRIAL_TRACE_MODE = $(strip $(TRIAL_TRACE))
 TRIAL_RUNTIME = build/cpu-metal/runtime$(if $(filter activation login auth,$(TRIAL_TRACE_MODE)),/$(TRIAL_TRACE_MODE))
 TRIAL_MEMORY_MIB ?= 6144
-# The dedicated build target defaults to native Adreno Metal. RAM trials remain opt-in.
-GPU_RUNTIME_MODE := $(if $(filter undefined,$(origin GPU_MODE)),4,$(GPU_MODE))
 GPU_MODE ?= 0
 DPU_MODE ?= 0
 .PHONY: data-seed oneshot-stage oneshot-pack lab-data-seed apfs-role-seed apfs-container-seed apfs-sibling-seed apfs-group-seed
-.PHONY: install-seed ufs-layout
+.PHONY: ufs-layout
 ufs-layout:
 	@"$(Q8B_PYTHON)" -B ./scripts/lib/ufs_layout.py
-
-# APFS formatting runs on a Mac. A Linux builder can consume the validated packed input.
-install-seed:
-	@"$(Q8B_PYTHON)" -B ./scripts/30-storage/grow-data-seed.py \
-		--base "$(Q8B_DL_DIR)/q8b-data-seed/data.dbr" \
-		--bytes "$$("$(Q8B_PYTHON)" -B ./scripts/lib/ufs_layout.py --data-bytes)" \
-		--output "$(Q8B_DL_DIR)/q8b-install/data.dbr"
 
 data-seed:
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh
@@ -51,28 +42,9 @@ oneshot-stage:
 		--boot-mode oneshot --out-dir "build/data-boot/$(DATA_BOOT_PROFILE)" \
 		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))
 
-.PHONY: lavapipe-driver test-cpu-metal-render delta-baseline cpu-metal-runtime trial-pack gop-trial-pack
+.PHONY: delta-baseline trial-pack gop-trial-pack
 delta-baseline:
 	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/dualboot-trial-device.py baseline
-
-lavapipe-driver:
-	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_PYTHON="$(Q8B_PYTHON)" bash ./scripts/30-storage/build-lavapipe.sh
-
-test-cpu-metal-render: lavapipe-driver
-	@Q8B_DL_DIR="$(Q8B_DL_DIR)" "$(Q8B_PYTHON)" ./scripts/30-storage/build-graphics-runtime.py --host-test
-
-cpu-metal-runtime: lavapipe-driver
-	@Q8B_DL_DIR="$(Q8B_DL_DIR)" "$(Q8B_PYTHON)" ./scripts/30-storage/build-graphics-runtime.py
-
-.PHONY: turnip-driver adreno-metal-bundle adreno-runtime
-turnip-driver:
-	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_PYTHON="$(Q8B_PYTHON)" bash ./scripts/30-storage/build-turnip-driver.sh
-
-adreno-metal-bundle:
-	@Q8B_DL_DIR="$(Q8B_DL_DIR)" python3.12 -B ./scripts/30-storage/build-adreno-metal.py
-
-adreno-runtime: mount-runtime $(if $(filter 3,$(GPU_RUNTIME_MODE)),turnip-driver,$(if $(filter 4,$(GPU_RUNTIME_MODE)),adreno-metal-bundle))
-	@Q8B_DL_DIR="$(Q8B_DL_DIR)" "$(Q8B_PYTHON)" -B ./scripts/30-storage/build-graphics-runtime.py --gpu "$(GPU_RUNTIME_MODE)"
 
 # Hold the host device lock across staging and packing. The child make writes
 # a private directory, so it cannot accidentally publish a half-built trial.
@@ -181,24 +153,5 @@ _trial-pack:
 _oneshot-pack: oneshot-stage
 	@$(call RUN_IN_ENV,$(ONESHOT_BUNDLE_CMD) "build/data-boot/$(DATA_BOOT_PROFILE)")
 
-policies:
-	@$(call RUN_IN_ENV,bash ./scripts/30-storage/build-policies.sh)
-
-userdata:
-	@$(call RUN_IN_ENV,bash ./scripts/30-storage/build-userdata.sh)
-
 make-data-seed:
 	@bash "$(Q8B_TOP)/scripts/30-storage/make-data-seed.sh" --dry-run
-
-ifeq ($(Q8B_UFS_LAYOUT),2)
-ifeq ($(strip $(Q8B_DATA_RAMDISK)),)
-stage: install-seed
-endif
-endif
-stage:
-	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(Q8B_BOOT_PROFILE)" \
-		--boot-mode "$(Q8B_BOOT_MODE)" --out-dir "build/stage/$(Q8B_STAGE_NAME)" \
-		$(if $(filter adreno-metal,$(Q8B_BOOT_PROFILE)),--memory-mib 12256,) \
-		$(Q8B_STANDALONE_DPU) $(Q8B_STANDALONE_VIDEO) \
-		$(if $(filter 1,$(USB_HOST)),--usb-host,) \
-		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))

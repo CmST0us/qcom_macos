@@ -26,7 +26,7 @@ os.environ.setdefault("UNIXNU_XNU_ARCH", "arm64e")
 os.environ.setdefault("UNIXNU_IOS_VERSION", "27.0")
 from q8b_kernel_abi import (
     ROOT, DEVICE_SCRIPTS, KITS, compile_cpp, llvm, object_symbols, object_vtable,
-    relocated_bindings, require, run, sdk,
+    relocated_bindings, require, run,
 )
 from kernel_target import ARCH, check_object
 
@@ -133,7 +133,7 @@ def network_bindings(raw, abi, *, wired=False):
     return {name: bindings[name] + slide for name in used}
 
 
-def wireless_fallback(work):
+def wireless_fallback(work, radio):
     # XNU links statically. An unresolved arm64e weak_import still needs an
     # authenticated address. A strong station handler replaces the weak symbol
     # but leaves the private marker at the fallback's address.
@@ -144,8 +144,13 @@ int q8b_wireless_request(unsigned long, void *) { return ENXIO; }
 asm(".private_extern _q8b_wireless_unavailable\n"
     ".set _q8b_wireless_unavailable, _q8b_wireless_request");
 ''')
+    if not radio:
+        # The diagnostic sysctl is linked in every profile. Only Q8BRadio.cpp
+        # provides the HCI handoff in radio-enabled kernels.
+        with source.open("a") as stream:
+            stream.write('#include <stdint.h>\nextern "C" int q8b_publish_bt_controller(uint64_t) { return ENOTSUP; }\n')
     obj = source.with_suffix(".o")
-    compile_cpp(source, obj, ("-isysroot", sdk, "-g0"))
+    compile_cpp(source, obj, ("-g0",))
     return obj
 
 
@@ -153,11 +158,12 @@ def build(work):
     abi = json.loads(ABI.read_text())
     require(abi["kernelcache_sha256"] == json.loads(REFERENCE.read_text())["inputs"]["kernelcache_sha256"],
             "Ethernet ABI and XnuPrelink collection mismatch")
-    flags = ("-isysroot", sdk, *network_headers(work), "-g0",
+    flags = (*network_headers(work), "-g0",
              f'-DQ8B_ETHERNET_CONTROLLER_SIZE={abi["instance_size"]}',
              f'-DQ8B_ETHERNET_INTERFACE_SIZE={abi["interface_instance_size"]}')
     units = ["Q8BEthernet"]
-    if os.environ.get("Q8B_BUILD_RADIO") == "1":
+    radio = os.environ.get("Q8B_BUILD_RADIO") == "1"
+    if radio:
         units.append("Q8BLanInterface")
     bindings, objects = {}, []
     for unit in units:
@@ -170,7 +176,7 @@ def build(work):
              f"--globalize-symbol=__GLOBAL__sub_I_{unit}.cpp", obj, late])
         objects.append(late)
     objects.extend(relocated_bindings(work, "eth", bindings))
-    objects.append(wireless_fallback(work))
+    objects.append(wireless_fallback(work, radio))
     cpu_subtype = slice(8, 12)
     for member in objects:
         data = member.read_bytes()

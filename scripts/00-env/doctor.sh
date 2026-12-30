@@ -21,33 +21,22 @@ check_cmd "dtc" "$(command -v dtc || true)"
 check_cmd "mformat" "$(command -v mformat || true)"
 check_cmd "mcopy" "$(command -v mcopy || true)"
 check_cmd "qemu-system-aarch64" "$(command -v qemu-system-aarch64 || true)"
-check_cmd "adb" "$(command -v adb || true)"
 check_cmd "java" "$(command -v java || true)"
 check_cmd "llvm clang" "$(detect_llvm_clang || true)"
 check_cmd "lld-link" "$(detect_lld_link || true)"
 check_cmd "tla2tools.jar" "$(detect_tla2tools || true)"
 check_cmd "edk2-aarch64-code.fd" "$(detect_qemu_edk2 || true)"
-if command -v xcrun >/dev/null 2>&1; then
+# The Linux builder sets Q8B_BACKEND=host for nested makes.
+if [ "$(uname -s)" = Darwin ]; then
+  check_cmd "adb" "$(command -v adb || true)"
   check_cmd "xcode iphoneos sdk" "$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)"
 else
-  check_cmd "xcode iphoneos sdk" ""
+  log "adb 和 iPhoneOS SDK 由 macOS 宿主检查"
 fi
 
-python3 - "$THIRD_PARTY_DIR/pins.json" "$REPO_ROOT" <<'PY'
-import json, subprocess, sys
-from pathlib import Path
-pins = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-root = Path(sys.argv[2])
-for repo in pins["repositories"]:
-    p = root / repo["path"]
-    if not (p / ".git").exists():
-        print(f"  [MISS] pin {repo['name']}: not cloned at {repo['path']}")
-        continue
-    head = subprocess.check_output(["git", "-C", str(p), "rev-parse", "HEAD"], text=True).strip()
-    status = "OK" if head == repo["commit"] else f"MISMATCH (got {head[:12]})"
-    print(f"  [{status}] pin {repo['name']:<14} {repo['commit'][:12]}")
-PY
-
+if command -v python3 >/dev/null && command -v git >/dev/null; then
+  python3 -B "$SCRIPTS_DIR/00-env/dependencies.py" check || die "固定源码核验失败"
+fi
 if [ "$MISSING" -ne 0 ]; then
   die "共有 $MISSING 项依赖缺失"
 fi

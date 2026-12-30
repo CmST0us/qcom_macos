@@ -3,27 +3,18 @@
 set -euo pipefail
 source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 cd "$REPO_ROOT"
-seed="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-data-seed/data.dbr}"
+export Q8B_DL_DIR="${Q8B_DL_DIR:-$REPO_ROOT/dl}"
+if [[ "$Q8B_DL_DIR" != /* ]]; then Q8B_DL_DIR="$REPO_ROOT/$Q8B_DL_DIR"; fi
+seed="${Q8B_DATA_RAMDISK:-$Q8B_DL_DIR/q8b-data-seed/data.dbr}"
 [ -s "$seed" ] || die "先用 make data-seed 准备 Data 种子"
 out="$BUILD_DIR/data-boot/unixnu"
 if [ "${Q8B_BUILD_ADRENO:-0}" = 1 ]; then
     out="$BUILD_DIR/adreno/unixnu"
     if [ "${Q8B_BOOT_BENCH:-0}" = 1 ]; then out="$BUILD_DIR/commissioning/unixnu"; fi
-    export Q8B_ADRENO_FIRMWARE="${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-adreno"
-    export Q8B_VIDEO_FIRMWARE="${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-video"
+    export Q8B_ADRENO_FIRMWARE="$Q8B_DL_DIR/q8b-adreno"
+    export Q8B_VIDEO_FIRMWARE="$Q8B_DL_DIR/q8b-video"
 fi
-work="$out/q8b/$OS_PROFILE/q8b_macos"
-python="${Q8B_PYTHON:-python3.13}"
-require_cmd "$python"
-mkdir -p "$out"
-for name in feeds ipsw; do
-    [ -d "$UNIXNU_DIR/out/$name" ] || die "缺少 UniXNU 输入目录 $name"
-    if [ ! -e "$out/$name" ]; then ln -s "../../../third_party/UniXNU/out/$name" "$out/$name"; fi
-done
-venv="$BUILD_DIR/data-boot/python"
-if [ ! -x "$venv/bin/python3" ]; then "$python" -m venv --without-pip "$venv"; fi
-export PATH="$venv/bin:$PATH"
-unixnu=(python3 "$UNIXNU_DIR/unixnu")
+source "$SCRIPTS_DIR/20-kernel/kernel-workspace.sh"
 opts=(-D "$BOARD_DIR" --out "$out" --local-module "driver:RamBlock=$BUILD_DIR/data-boot/RamBlock")
 "${unixnu[@]}" defconfig q8b_macos_defconfig "${opts[@]}"
 "${unixnu[@]}" build kernel runtime "${opts[@]}" \

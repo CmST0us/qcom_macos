@@ -11,9 +11,18 @@ done < <(find "$SCRIPTS_DIR" "$REPO_ROOT/docker" -name '*.sh' -type f -print0)
 bash -n "$REPO_ROOT/envsetup.sh"
 
 log "2/5 Python 语法检查 (py_compile)"
-while IFS= read -r -d '' pyfile; do
-  "$python" -m py_compile "$pyfile"
-done < <(find "$SCRIPTS_DIR" "$BOARD_DIR/scripts" -name '*.py' -type f -print0)
+test -x "$REPO_ROOT/unixnu" || die "unixnu 需要可执行权限"
+"$python" -B - "$REPO_ROOT/unixnu" "$SCRIPTS_DIR" "$BOARD_DIR/scripts" <<'PY'
+from pathlib import Path
+import py_compile
+import sys
+import tempfile
+
+with tempfile.TemporaryDirectory() as scratch:
+    for root in map(Path, sys.argv[1:]):
+        for path in (root,) if root.is_file() else root.rglob("*.py"):
+            py_compile.compile(str(path), cfile=str(Path(scratch) / "check.pyc"), doraise=True)
+PY
 
 log "3/5 路径与自明性命名卫生检查（禁止宿主绝对路径、排泄区引用及里程碑节点命名）"
 "$python" - "$REPO_ROOT" <<'PY'
@@ -23,7 +32,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 scan_roots = [
     "AGENTS.md", "README.md", ".gitignore", ".dockerignore",
-    "Makefile", "envsetup.sh", "configs", "mk", "docker",
+    "unixnu", "Makefile", "envsetup.sh", "configs", "mk", "docker",
     "docs", "specs", "scripts", "firmware", "board", "third_party/pins.json",
 ]
 guest_allow = {
@@ -33,7 +42,7 @@ guest_allow = {
 abs_pat = re.compile(r"/(Users|home)/([A-Za-z0-9_.-]+)")
 restroom_pat = re.compile(r"\b" + "rest" + r"room/")
 milestone_pat = re.compile(r"(?<![A-Za-z0-9])(m[0-7][ab]?|M[0-7][ab]?|os[1-3]|OS[1-3])(?=[_-]|[A-Z]|[^A-Za-z0-9]|$)")
-make_target_pat = re.compile(r"^([A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)*)\s*:[^=]")
+make_target_pat = re.compile(r"^([A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)*)\s*:(?!=)")
 make_var_pat = re.compile(r"^(?:export\s+|override\s+)?([A-Za-z0-9_]+)\s*(?:\?=|:=|\+=|=)")
 bad = []
 
@@ -61,7 +70,7 @@ def check_file(p: Path):
         for m in re.finditer(r"-+\s*MODULE\s+([A-Za-z0-9_]+)\s*-+", text):
             if milestone_pat.search(m.group(1)):
                 bad.append(f"{rel}: forbidden milestone token in TLA+ module {m.group(1)}")
-    if p.suffix == ".py":
+    if p.suffix == ".py" or rel == "unixnu":
         tree = ast.parse(text, filename=rel)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and milestone_pat.search(node.name):
@@ -159,7 +168,7 @@ fi
   -o "$BUILD_DIR/cpu-metal/test-boot-attempt"
 "$BUILD_DIR/cpu-metal/test-boot-attempt"
 "$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_*.py'
-bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh"
+bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --check-only
 
 log "5/5 TLA+ 模型穷举检验与代码静态一致性核验"
 bash "$SCRIPTS_DIR/50-verify/verify-tla.sh"

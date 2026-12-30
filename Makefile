@@ -4,7 +4,7 @@
 Q8B_TOP := $(if $(filter Makefile,$(lastword $(MAKEFILE_LIST))),$(CURDIR),$(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST))))))
 space := $(empty) $(empty)
 Q8B_MAKE_TOP := $(subst $(space),\ ,$(Q8B_TOP))
-Q8B_CONFIG ?= $(if $(wildcard $(Q8B_MAKE_TOP)/.q8b-config),$(strip $(shell cat "$(Q8B_TOP)/.q8b-config")),q8b_macos27_edl_standalone_defconfig)
+Q8B_CONFIG ?= $(shell python3 -B "$(Q8B_TOP)/scripts/lib/board_config.py" --selected)
 Q8B_BACKEND ?= host
 Q8B_DOCKER_IMAGE ?= qcom-macos-builder:sdk-lite
 Q8B_DOCKER_FULL_IMAGE ?= qcom-macos-builder:full-xnu
@@ -12,7 +12,10 @@ Q8B_DL_DIR ?= $(Q8B_TOP)/dl
 Q8B_OUT_DIR ?= $(Q8B_TOP)/out
 FLASH_ARGS ?=
 
+include $(Q8B_MAKE_TOP)/mk/build.mk
+ifeq ($(BUILD_REQUEST),)
 include $(Q8B_MAKE_TOP)/mk/config.mk
+endif
 include $(Q8B_MAKE_TOP)/mk/docker.mk
 include $(Q8B_MAKE_TOP)/mk/00-env.mk
 include $(Q8B_MAKE_TOP)/mk/10-firmware.mk
@@ -22,10 +25,12 @@ include $(Q8B_MAKE_TOP)/mk/40-image.mk
 include $(Q8B_MAKE_TOP)/mk/50-flash.mk
 include $(Q8B_MAKE_TOP)/mk/60-verify.mk
 
-.PHONY: help list-configs defconfig release clean-build
+.PHONY: help list-configs
 
 help:
-	@echo "qcom_macos Buildroot-style 构建入口 (Q8B_CONFIG=$(Q8B_CONFIG), Q8B_BACKEND=$(Q8B_BACKEND))"
+	@echo "Q8B macOS · ./unixnu --help  (Q8B_CONFIG=$(Q8B_CONFIG), Q8B_BACKEND=$(Q8B_BACKEND))"
+	@echo "  ./unixnu target list  ·  ./unixnu plan  ·  ./unixnu build --backend docker"
+	@echo "  Make 兼容目标与台架工具"
 	@echo ""
 	@echo "配置与环境:"
 	@echo "  list-configs       列出 configs/*_defconfig"
@@ -46,6 +51,8 @@ help:
 	@echo "  kernel             构建 XNU 内核与预链接镜像"
 	@echo "  ufs-layout         显示量产 GPT、Data 容量和元数据位置"
 	@echo "  install-seed       按独占盘实际容量扩展 APFS，复用同一份空白安装种子"
+	@echo "  plan [目标]         显示依赖、输入、产物和执行环境，默认 os-release"
+	@echo "  why [目标]          核验内容并解释重建原因，BUILD_FORMAT=json 输出机器可读结果"
 	@echo "  os-release         构建独占 UFS 常驻包和可复用的压缩安装介质"
 	@echo "  os-package         从已核验的常驻包生成小安装包与 XZ 稀疏系统介质"
 	@echo "  os-install         预演首装，FLASH_ARGS=--yes 写入系统与空白 Data（开机在板端建账）"
@@ -108,7 +115,7 @@ help:
 	@echo "  userdata           构建 userdata-root.img (SHNGROOT v2)"
 	@echo "  stage              暂存载荷并校验 ADT <-> sidecar 一致性"
 	@echo "  esp-image          构建独立 FAT32 bps=512 esp.img"
-	@echo "  edl-bundle         生成完整 EDL + Fastboot 一键刷机包 (out/release/$(Q8B_TARGET_NAME)/)"
+	@echo "  edl-bundle         生成完整 EDL + Fastboot 一键刷机包"
 	@echo "  release            一键流水线: firmware -> stage -> esp-image -> edl-bundle"
 	@echo "  verify-release         只读校验常驻发布包与恢复组件，可用 RESIDENT_RELEASE 指定目录"
 	@echo "  rehearse-install      在等容量稀疏文件演练整盘安装、引导损坏和 ESP 恢复"
@@ -128,30 +135,7 @@ help:
 	@echo "  flash-edl          调用 edl-ng / qdl 刷写 release 包（支持 FLASH_ARGS=--yes）"
 	@echo "  flash-fastboot     调用 fastboot 刷写 release 包（支持 FLASH_ARGS=--yes）"
 	@echo "  flash-adb-dev      兼容双系统开发模式推送至设备 ESP"
-	@echo "  clean-build        清理 build/ 与 out/release/（保留 dl/、backups/、third_party/）"
+	@echo "  clean-build        清除组件成功记录，下一次按依赖图重新执行配方"
 
 list-configs:
-	@for f in $(Q8B_TOP)/configs/*_defconfig; do [ -f "$$f" ] && basename "$$f"; done
-
-defconfig:
-	@test -f "$(Q8B_TOP)/configs/$(Q8B_CONFIG)" || { echo "ERROR: configs/$(Q8B_CONFIG) not found" >&2; exit 1; }
-	@printf '%s\n' "$(Q8B_CONFIG)" > "$(Q8B_TOP)/.q8b-config"
-	@echo "[make] wrote .q8b-config -> $(Q8B_CONFIG)"
-
-ifneq ($(filter release,$(MAKECMDGOALS)),)
-esp-image: firmware stage
-edl-bundle: esp-image
-endif
-
-.PHONY: os-release
-OS_RELEASE_FLAGS := Q8B_CONFIG=q8b_macos27_edl_adreno_defconfig USB_HOST=1 Q8B_USB_FASTBOOT=1 DPU_MODE=3 VIDEO_CODEC=1 Q8B_COPY_USERDATA=1
-os-release:
-	@$(MAKE) -C "$(Q8B_TOP)" -j1 Q8B_BACKEND=host $(OS_RELEASE_FLAGS) userdata video-kernel adreno-runtime
-	@$(MAKE) -C "$(Q8B_TOP)" -j1 $(OS_RELEASE_FLAGS) release verify-release os-package
-
-release: firmware stage esp-image edl-bundle
-	@echo "[make] release bundle ready: $(Q8B_RELEASE_DIR)"
-
-clean-build:
-	@rm -rf "$(Q8B_TOP)/build" "$(Q8B_OUT_DIR)/release"
-	@echo "[make] cleaned build/ and out/release/ (preserved dl/, backups/, third_party/)"
+	@$(UNIXNU_CLI) target list

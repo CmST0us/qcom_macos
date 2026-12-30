@@ -33,7 +33,8 @@ def prepare_ramblock(work):
     # in an isolated tree, including the existing overlay and RAM trial tests.
     prepare = Path("scripts/20-kernel/prepare-ramblock.sh")
     trial = Path("board/scripts/test_q8b_ram_trial.cpp")
-    for pattern in (str(prepare), str(trial), "scripts/lib/common.sh", "board/patches/ramblock/*.patch",
+    for pattern in (str(prepare), str(trial), "scripts/lib/common.sh", "scripts/lib/artifact_publish.py",
+                    "board/patches/ramblock/*.patch",
                     "board/patches/ramblock/*.h", "third_party/lz4/lib/lz4.[ch]",
                     "third_party/UniXNU/drivers/RamBlock/*.h", "third_party/UniXNU/drivers/RamBlock/*.cpp",
                     "third_party/UniXNU/drivers/RamBlock/LICENSE", "third_party/UniXNU/drivers/RamBlock/Test/*.cpp"):
@@ -152,8 +153,11 @@ def main():
                     "-I", work, "-I", DRIVER, "-I", ramblock]
         crypto = [] if sys.platform == "darwin" else ["-lcrypto"]
         mount = work / "RamBlockMount"
+        lz4 = work / "test-lz4.o"
+        subprocess.run([os.environ.get("CC", "cc"), "-O2", "-c", work / "third_party/lz4/lib/lz4.c",
+                        "-o", lz4], check=True, timeout=60)
         subprocess.run([*compiler, "-I", work / "third_party/lz4/lib", TESTS / "RamBlockMount.cpp",
-                        work / "build/data-boot/test-lz4.o", *crypto, "-o", mount], check=True, timeout=60)
+                        lz4, *crypto, "-o", mount], check=True, timeout=60)
         subprocess.run([mount], check=True, timeout=30)
         subprocess.run([*compiler, TESTS / "Q8BLayout.cpp", *crypto, "-o", binary], check=True, timeout=60)
 

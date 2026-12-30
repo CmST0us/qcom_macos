@@ -25,7 +25,7 @@ with patch.object(sys, "path", [*SCRIPT_DIRS, *sys.path]):
     from test_bench_trial_cycle import CYCLE
     from test_apfs_seed_layout import UUID_DATA, fixture, packed
     from test_resident_package_policy import (VBLANK_HELPER, VIDEO_MARKERS, addon_fixture, diagnostic_fixture, hardware_fixture,
-                                    adreno_adt, signed_fixture, trust_fixture)
+                                    adreno_adt, assert_stage_preserved, signed_fixture, trust_fixture)
     import oneshot_bundle
     import resident_package_policy as runtime
     import mt7925_radio_verify
@@ -501,11 +501,11 @@ class RadioTests(unittest.TestCase):
     def test_h4_requires_both_serial_endpoints(self):
         for marker in (b"cu.BLTH", b"q8b-bth4", b"[q8b-blth] register=", b"q8b_bt_h4_ready", b"no-lc\0"):
             with self.subTest(marker=marker):
-                self.stage_runtime("radio", kernel=KERNEL.replace(marker, b""))
+                previous = self.stage_runtime("radio", kernel=KERNEL.replace(marker, b""))
                 self.pack(bt="probe")
                 with self.assertRaisesRegex(SystemExit, "cu.BLTH"):
                     self.stage_runtime("radio-h4", kernel=KERNEL.replace(marker, b""))
-                self.assertFalse((self.stage / "manifest.json").exists())
+                assert_stage_preserved(self, self.stage, previous)
         self.stage_runtime("radio")
         with self.assertRaisesRegex(SystemExit, "radio-h4"):
             self.pack(bt="h4")

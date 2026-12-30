@@ -26,7 +26,7 @@ done
 
 DPU_MODE="${DPU_MODE:-0}"
 STAGE_NAME="$PROFILE"
-if [[ "$PROFILE" = adreno-metal && "$USB_HOST" = 1 ]]; then STAGE_NAME="$STAGE_NAME-host"; fi
+if [[ ( "$PROFILE" = adreno-metal || "$PROFILE" = cpu-metal ) && "$USB_HOST" = 1 ]]; then STAGE_NAME="$STAGE_NAME-host"; fi
 if [[ "$DPU_MODE" != 0 || "$VIDEO" = 1 ]]; then
   [ "$PROFILE" = adreno-metal ] || die "DPU 和 VPU 需要 adreno-metal 常驻配置"
   if [[ "$BOOT_MODE" = auto && -z "$ESP_INPUT" ]]; then die "原生图形常驻测试需要 --esp-image"; fi

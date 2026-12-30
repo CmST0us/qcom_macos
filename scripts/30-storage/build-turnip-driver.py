@@ -58,25 +58,22 @@ def logged(log, *args, cwd=TOP):
 
 
 def prepare_tools(stage, bison):
+    # Only a driver cache miss reaches this stage. Keep the Bison prefix and
+    # Python entry points with the Meson tree that embeds their paths.
     # The Xcode yacc (Bison 2.3) cannot generate the IR3 parser.
-    prefix = WORK / "host"
-    marker = prefix / ".bison-sha256"
-    if (not marker.is_file() or marker.read_text() != bison["sha256"]
-            or not (prefix / "bin/bison").is_file()):
-        print(f"[turnip] Building host Bison {bison['version']}", flush=True)
-        archive = fetch(f'bison-{bison["version"]}.tar.xz', bison["url"], bison["sha256"])
-        source = stage / "bison"
-        source.mkdir()
-        subprocess.run(["tar", "-xf", archive, "-C", source, "--strip-components=1"], check=True)
-        logged("tools.log", "./configure", f"--prefix={prefix}", "--disable-nls",
-               "--disable-dependency-tracking", cwd=source)
-        logged("tools.log", "make", f"-j{JOBS}", cwd=source)
-        logged("tools.log", "make", "install", cwd=source)
-        marker.write_text(bison["sha256"])
+    prefix = stage / "host"
+    print(f"[turnip] Building host Bison {bison['version']}", flush=True)
+    archive = fetch(f'bison-{bison["version"]}.tar.xz', bison["url"], bison["sha256"])
+    source = stage / "bison"
+    source.mkdir()
+    subprocess.run(["tar", "-xf", archive, "-C", source, "--strip-components=1"], check=True)
+    logged("tools.log", "./configure", f"--prefix={prefix}", "--disable-nls",
+           "--disable-dependency-tracking", cwd=source)
+    logged("tools.log", "make", f"-j{JOBS}", cwd=source)
+    logged("tools.log", "make", "install", cwd=source)
 
-    venv = WORK / "venv"
-    if not (venv / "bin/python3").is_file():
-        subprocess.run([sys.executable, "-m", "venv", venv], check=True)
+    venv = stage / "venv"
+    subprocess.run([sys.executable, "-m", "venv", venv], check=True)
     logged("tools.log", venv / "bin/python3", "-m", "pip", "install", "--disable-pip-version-check",
            "--only-binary=:all:", "--cache-dir", CACHE / "pip", "-r", REQUIREMENTS)
     os.environ["PATH"] = os.pathsep.join((str(prefix / "bin"), str(venv / "bin"), os.environ["PATH"]))
@@ -120,7 +117,7 @@ def build(stage, patches, source_id):
 
     # The render worker owns offscreen Vulkan images. Keep presentation in the Metal client.
     obj = stage / "obj"
-    logged("configure.log", "meson", "setup", obj, source, "--cross-file", cross_file(stage),
+    logged("configure.log", stage / "venv/bin/meson", "setup", obj, source, "--cross-file", cross_file(stage),
            "--wrap-mode=nofallback", "-Dbuildtype=release", "-Db_ndebug=true",
            "-Dplatforms=", "-Dgallium-drivers=", "-Dvulkan-drivers=freedreno",
            "-Dfreedreno-kmds=darwin", f"-Dtu-darwin-abi-dir={ABI.parent}",
@@ -184,7 +181,7 @@ def main():
         raise SystemExit("Turnip needs the macOS 27.3 SDK or later")
     inputs = [MESA_SHA256, series, digest(PINS), digest(REQUIREMENTS), digest(ABI),
               digest(BOARD_PATCH), digest(Path(__file__)), output("xcrun", "clang", "--version").splitlines()[0],
-              sdk_version, output("glslangValidator", "--version"),
+              sdk_version, sys.version_info[:3], output("glslangValidator", "--version"),
               output("flex", "--version")]
     source_id = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
     library = WORK / LIBRARY
@@ -196,7 +193,7 @@ def main():
         return
 
     for log in ("tools.log", "configure.log", "compile.log"):
-        (WORK / log).write_text("")
+        (WORK / log).unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="compile-", dir=WORK) as tmp:
         stage = Path(tmp)
         os.environ.update(TMPDIR=tmp, CLANG_MODULE_CACHE_PATH=str(stage / "clang"),

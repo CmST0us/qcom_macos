@@ -1,21 +1,45 @@
-# Buildroot / Docker 分层构建与刷机架构
+# Q8B 构建与发布架构
 
-`qcom_macos` 采用类似 Buildroot / Yocto 的声明式构建拓扑：`source ./envsetup.sh` 选择配置与后端，`Makefile` 编排 `mk/*.mk` 分层目标，既可在 Docker 容器内密封复现，也能直接输出可由 EDL / Fastboot 一键刷入 Q8B 的完整 LUN 0 刷机包。
+[unixnu](../unixnu) 是 Q8B 的 Python 构建入口，借鉴 flange 的选板、组件图、内容核验和暂存发布方式。每次调用确定一份目标配置，展开一张有向无环图。`./unixnu plan`、`./unixnu why`、`./unixnu build --dry-run` 和实际构建共用同一份配方。用 `./unixnu plan --backend docker --json` 查看正式产品的命令、依赖、输入和输出。
+
+## 从目标到交付件
+
+- [命令行](../scripts/lib/build_cli.py) 基于脚本位置定位仓库。`target list` 枚举六种 defconfig，`target select` 通过[配置校验](../scripts/lib/board_config.py)后原子替换选择文件。`target show` 展示实际板级字段。`--target` 仅为当前调用选板。
+- [Make 入口](../mk/build.mk) 把整组目标交给[参数适配器](../scripts/00-env/build.py)，将 `BUILD_TARGETS`、`BUILD_FORMAT`、`FLASH_ARGS` 和 `make -n` 转换成相同的 Python 调用。`./unixnu os-install` 和 `./unixnu os-update` 只从本次命令行接收设备参数，默认执行安装器预演。
+- [组件计划](../scripts/lib/build_plan.py) 解析板型、后端、图形与救援选项，计算目录及配方。`release` 使用当前 defconfig。`os-release` 选择独占 UFS 正式版。冲突参数在启动编译器前返回错误。
+- [执行器](../scripts/lib/build_runner.py) 按组件选择宿主或本地 Docker 镜像。Mac 负责需要 Xcode、签名与 APFS 的步骤。Docker 使用本次解析到的镜像 ID。缺少 Linux ARM64 交叉编译器的 Mac 也会在容器内构建 USB 救援程序。
+- [任务图](../scripts/lib/build_graph.py) 展开依赖、去重并核验每项产物。共享工作树的构建请求按项目锁串行执行，组件内部可并行编译。Make 同时指定发布与设备操作时，设备操作排在本次构建和验证之后。
+
+仓库根的 `unixnu` 负责整套 Q8B 工程。[内核配方](../scripts/20-kernel/kernel-workspace.sh) 在专用 Python 环境中按路径调用 `./third_party/UniXNU/unixnu`。两个入口各自定位模块，加载 [Shell 集成](../envsetup.sh) 后仍使用固定的上游工具。
+
+系统 Python 可能向子进程导出宿主的 `SDKROOT`。[板级内核编译器](../board/scripts/q8b_kernel_abi.py) 编译 `arm64e-apple-ios` 的 C 和 C++ 对象时显式选用 iPhoneOS SDK。内核构建记录同时纳入 macOS 与 iPhoneOS 的 SDK 构建版本，任一版本变化都会触发重新核验。
 
 ```text
-envsetup.sh + configs/*_defconfig
-        │
-        ▼
-   Makefile + mk/*.mk ──(Q8B_BACKEND=docker)──▶ docker/Dockerfile (sdk-lite / full-xnu)
-        │
-        ├─ L0 00-env     doctor / fetch (third_party/pins.json)
-        ├─ L1 10-fw      firmware/{probe,loader} -> Q8BStart.efi (AUTO_BOOT + ONE_SHOT) + DarwinBoot.efi
-        ├─ L2 20-kernel  test-isa-emu / UniXNU XNU 12377.121.6 (16 KiB arm64e)
-        ├─ L3 30-storage policies / userdata-root.img (SHNGROOT v2) / stage_payload.py (ADT parity)
-        ├─ L4 40-image   mk_esp_image.py (512 MiB FAT32 bps=512) + mk_edl_bundle.py (GPT + rawprogram0.xml + patch0.xml)
-        ├─ L5 50-flash   out/release/<target>/flash-{edl,fastboot}.sh (及可选 flash-adb-dev)
-        └─ L6 60-verify  qemu-smoke.sh (直接启动独立 esp.img) + verify_tla_conformance.py (18 个模型 + 静态核对)
+install-seed ─────────┐
+test-ramblock-store ──┤
+xnu-headers ──────────┼── video-kernel ────────┐
+mount-runtime ────────┘                        ├── stage ──────┐
+mount-runtime ─────────── adreno-runtime ──────┘              │
+adreno-metal-bundle ────────────┘                             │
+build-uefi ───────────────────────────────────────────────────┤
+build-darwinboot ─────────────────────────────────────────────┼── esp-image ──┐
+usb-fastboot ─────────────────────────────────────────────────┘               ├── edl-bundle ── os-package
+userdata ─────────────────────────────────────────────────────────────────────┘
 ```
+
+`mount-runtime` 只运行一次。常驻载荷、FAT 镜像、整盘发布包和安装介质各有独立校验。独立调用 `verify-release`、`os-package` 可直接使用已有发布目录。安装命令只读取选定的 ZIP 和系统介质，刷写需要显式传入 `--yes`。
+
+## 缓存与恢复
+
+每个组件在 `./build/receipts/` 保存成功记录。输入包含配方参数、相关源码与补丁、工具环境和上游实际产物。文件树摘要覆盖相对名称、节点类型、权限、链接指向及内容。跨次构建重新读取文件计算摘要。预先下载的源码版本由 [pins.json](../third_party/pins.json) 固定。`doctor` 只读核对检出与子模块，`fetch` 在锁内准备缺失输入。XNU 所需补充头和索引存放在 `./dl/q8b-xnu-headers/`，可从这些输入创建全新内核工作树。
+
+组件输入和必需产物都匹配时显示 `[reuse]`。输入、产物或成功记录发生变化时，重新执行对应配方。上游重建生成相同字节和权限时，下游可以继续复用。构建结束再检查输入和依赖，发生并发修改时停止发布成功记录。预览重建原因时 `recheck after` 表示需要等待上游结果。
+
+核对两次独立构建时，先比较 SHNGROOT 全镜像与 XZ 的 SHA-256。UniXNU 在生成 ADT 时为 `chosen/random-seed` 读取 256 字节新随机数，重新生成的设备树、ESP 和 ZIP 摘要会随之变化。用本次发布的清单和 `./unixnu build verify-release` 核对对应组件。需要分发完全相同的包时，复用同一份已核验的交付目录。
+
+[发布工具](../scripts/lib/artifact_publish.py) 在目标文件系统内准备候选文件。独占目录支持原子交换时整组切换。共享目录、挂载点和缺少交换支持的文件系统按文件切换，最后提交清单，异常时逆序恢复。回滚受阻时保留恢复目录并打印路径。安装包与按根镜像摘要命名的 XZ 分开管理，重复打包会复核并复用匹配的介质。
+
+`Q8B_OUT_DIR` 指定交付根目录，`OS_INSTALL_DIR` 指定安装器目录。各输出根目录共享编译工作树。图形、无线和视频内核共用一份 Adreno 工作树，一次构建选择其中一种内核。独立 RAM 试验、台架调度和串口工具沿用各自的专用入口。
 
 ## 桌面图形与差量引导
 
@@ -31,7 +55,7 @@ envsetup.sh + configs/*_defconfig
 
 - `gpt_main0.bin`（24 KiB，6×4K 扇区）与 `gpt_backup0.bin`（20 KiB，5×4K 扇区）：严格通过 IEEE CRC32 与 `RootLayout.h` 边界校验。
 - `esp.img`（512 MiB，FAT32 `bps=512`）：内置 `\EFI\BOOT\BOOTAA64.EFI`（`Q8BStart.efi`）、`DarwinBoot.efi`、`kernel.macho`、`.adt`、`.trustcache`、`.vroot`、`BOOT_ARGS.TXT` 与常驻 `AUTO_BOOT.FLAG`。
-- `userdata-root.img`（`SHNGROOT` v2）：默认使用跨宿主/容器有效的相对软链避免重复占用 16.4 GiB 磁盘（设置 `Q8B_COPY_USERDATA=1` 可生成全独立副本）。
+- `userdata-root.img`（`SHNGROOT` v2）：正式安装包使用独立文件。工程变体默认用相对软链，可设 `Q8B_COPY_USERDATA=1` 携带完整副本。
 - `zero_4k.bin`：刷机时清零 `LBA 16`（早期日志头）与 `BootLog` 首块（`NUM_DISK_SECTORS-8448`）。
-- `rawprogram0.xml` 与 `patch0.xml`：仅作用于 `physical_partition_number="0"`（`SECTOR_SIZE_IN_BYTES="4096"`），动态适配实际 UFS LUN 0 扇区数并重算 GPT CRC32。
+- `rawprogram0.xml` 与 `patch0.xml`：仅作用于 `physical_partition_number="0"`（`SECTOR_SIZE_IN_BYTES="4096"`），正式版严格匹配 31,246,336 个逻辑扇区以及主备 GPT。
 - `flash-edl.sh`（自动探测 `edl-ng` / `qdl` 与 `prog_firehose_ufs.elf`）、`flash-fastboot.sh`、`build-info.json`、`SHA256SUMS`。

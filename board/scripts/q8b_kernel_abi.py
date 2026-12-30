@@ -48,7 +48,10 @@ def compile_kernel(src, dst, extra=()):
         elif not value.startswith("-W"):
             cmd.append(value)
         i += 1
+    # Apple's Python launcher can export the host macOS SDKROOT. The XNU
+    # compile records target iOS and may contain only individual -I paths.
     cmd += [
+        "-isysroot", sdk,
         "-Os", "-Wall", "-Wextra", "-Werror",
         "-Wno-unused-parameter", "-Wno-unnecessary-virtual-specifier",
         "-Wno-c99-designator", "-Wno-reorder-init-list",
