@@ -804,7 +804,7 @@ static uint64_t log_ticks(void) {uint64_t v; __asm__ volatile("isb\n\tmrs %0, cn
 // Register the read-only board clock at early boot, before IOKit asks for UTC.
 extern void armdt_platform_clock_register(int (*read)(uint64_t *), void (*set)(uint64_t));
 extern volatile uint64_t armdt_platform_clock_floor;
-static uint64_t trial_rtc, trial_clock_read;
+static uint64_t firmware_rtc, board_clock_read;
 static int trace_calendar;
 
 // One counter pair per public storage boundary. The request/completion paths
@@ -954,30 +954,34 @@ static void volume_row(char *row, size_t size, const char *name, const struct q8
 static int q8b_read_clock(uint64_t *seconds) {
   uint64_t frequency;
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-  if (q8b_trial_utc(trial_rtc, log_ticks(), frequency, seconds)) return 1;
-  __atomic_store_n(&trial_clock_read, *seconds, __ATOMIC_RELEASE);
+  if (q8b_trial_utc(firmware_rtc, log_ticks(), frequency, seconds)) return 1;
+  __atomic_store_n(&board_clock_read, *seconds, __ATOMIC_RELEASE);
   return 0;
 }
 
 static void q8b_clock_start(void) {
   char name[32];
-  unsigned ram = 0, login = 0;
+  unsigned ram = 0, login = 0, nvme = 0;
+  uint64_t attempt = 0;
+  const bool installed = PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt) && attempt;
 #ifdef Q8B_BOOT_BENCH
   unsigned commission = 0;
-  uint64_t attempt = 0;
-  if (PE_parse_boot_argn("q8b-commission", &commission, sizeof commission) && commission == 1 &&
-      PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt) && attempt)
+  if (installed && PE_parse_boot_argn("q8b-commission", &commission, sizeof commission) && commission == 1)
     q8b_volume_trace = 1;
 #endif
-  const bool persistent = q8b_persistent_login();
-  if (!persistent && (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1)) return;
-  const bool login_trial = persistent ||
-      (PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1);
-  q8b_volume_trace = login_trial;
-  if (!login_trial && (!PE_parse_boot_arg_str("exc-name", name, sizeof name) ||
-                       strcmp(name, "mobileactivationd"))) return;
+  if (installed) {
+    if (!PE_parse_boot_argn("q8b-nvme", &nvme, sizeof nvme) || nvme != 1) return;
+  } else {
+    const bool persistent = q8b_persistent_login();
+    if (!persistent && (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1)) return;
+    const bool login_trial = persistent ||
+        (PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1);
+    q8b_volume_trace = login_trial;
+    if (!login_trial && (!PE_parse_boot_arg_str("exc-name", name, sizeof name) ||
+                         strcmp(name, "mobileactivationd"))) return;
+  }
   trace_calendar = 1;
-  if (PE_parse_boot_argn("q8b-rtc", &trial_rtc, sizeof trial_rtc) && trial_rtc)
+  if (PE_parse_boot_argn("q8b-rtc", &firmware_rtc, sizeof firmware_rtc) && firmware_rtc)
     armdt_platform_clock_register(q8b_read_clock, NULL);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, q8b_clock_start);
@@ -1240,7 +1244,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
       clock_usec_t micros;
       clock_get_calendar_microtime(&utc, &micros);
       snprintf(row, sizeof row, "[q8b-clock] utc=%lu read=%llu floor=%llu",
-               (unsigned long)utc, (unsigned long long)__atomic_load_n(&trial_clock_read, __ATOMIC_ACQUIRE),
+               (unsigned long)utc, (unsigned long long)__atomic_load_n(&board_clock_read, __ATOMIC_ACQUIRE),
                (unsigned long long)armdt_platform_clock_floor);
       at = put(out, at, cap, row, sizeof row);
     }

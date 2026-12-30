@@ -113,6 +113,7 @@ static void reset ()
 {
   static IOLock slots;
   ufs_test_reset (io, 0x80000000);
+  gNvme = {};
   gSlotLock = &slots;
   gStoreGeometry = {};
   gStoreRegionFirst = gStoreRegionBlocks = gLogRegionFirst = gLogRegionBlocks = 0;
@@ -457,6 +458,111 @@ static void testSplit (const RootLayout &layout, bool logFirstOpen)
   disk.free ();
 }
 
+// Exercise the same IOBlockStorageDevice and write windows with a namespace
+// whose GPT headers may be unaligned relative to the APFS block size.
+static void testNvme ()
+{
+  uint64_t geometry[3];
+  assert (fread (geometry, sizeof geometry, 1, stdin) == 1);
+  const auto sector = static_cast<uint32_t> (geometry[0]);
+  const auto sectors = geometry[1], pages = geometry[2];
+  static std::vector<uint8_t> head, tail;
+  head.resize (16384 + 2 * sector);
+  tail.resize (16384 + sector);
+  assert (fread (head.data (), head.size (), 1, stdin) == 1);
+  assert (fread (tail.data (), tail.size (), 1, stdin) == 1);
+  assert (fread (nx.data (), sizeof nx, 1, stdin) == 1);
+  gHost.ready = false;
+  gNvme = {
+    sector, 2, sectors,
+    [] (uint64_t lba, uint32_t count, void *out) {
+      const auto &part = lba ? tail : head;
+      assert ((!lba || lba + count == gNvme.sectorCount) && count * gNvme.sectorBytes == part.size ());
+      memcpy (out, part.data (), part.size ());
+      return true;
+    },
+    [] (uint64_t lba, uint32_t count, void *out) {
+      assert (count == 1 && (lba == rootLba || medium.count (lba)));
+      const Page &page = lba == rootLba ? manifest : medium.at (lba);
+      memcpy (out, page.data (), page.size ());
+      return true;
+    },
+    [] (uint64_t lba, uint32_t count, const void *in) {
+      assert (count && count <= gNvme.commandBlocks && lba >= dataFirst && lba + count <= q8bV3::logFirst () + 8192);
+      if (lba == failLba) return false;
+      for (unsigned i = 0; i < count; ++i)
+        memcpy (medium[lba + i].data (), static_cast<const uint8_t *> (in) + i * 4096, 4096);
+      writes += count;
+      return true;
+    },
+    [] () { ++syncs; return !failSync; }
+  };
+  apfsMode = 1;
+  forceFua = true;
+  const char *why = nullptr;
+  RootLayout layout;
+  for (auto *copy : {&head, &tail}) {
+    const size_t offset = copy == &head ? 2 * sector : 0;
+    (*copy)[offset] ^= 1;
+    assert (!findRootLayout (&layout, &why) && !writes && !layout.windows);
+    (*copy)[offset] ^= 1;
+  }
+  assert (findRootLayout (&layout, &why) && layout.manifestStatus == 0 && layout.q8bV3);
+  assert (q8bV3::dataBlocks () == pages && q8bV3::logFirst () == dataFirst + pages);
+  publish (layout);
+  medium[dataFirst] = {};
+  refuseData ();
+  auto transport = gNvme;
+  reset ();
+  gHost.ready = false;
+  gNvme = transport;
+  publish (layout);
+  forceFua = false;
+  medium[dataFirst] = nx;
+  NativeUfsData disk;
+  assert (disk.start (&provider) && native_q8b_apfs_active ());
+  bool cached = true;
+  assert (!disk.getWriteCacheState (&cached) && !cached);
+  UInt64 last = 0;
+  assert (!disk.reportMaxValidBlock (&last) && last == pages - 1);
+  assert (native_q8b_nvme_data_size_valid (pages * 4096));
+  assert (!native_q8b_nvme_data_size_valid (pages * 4096 - 1));
+  assert (!native_q8b_nvme_data_size_valid ((pages - 1) * 4096));
+  uint64_t start = 0, size = 0;
+  assert (native_ufs_log_open (&start, &size, &why) && start == dataFirst + pages && size == 8192);
+  assert (!hostInWindow (dataFirst - 1, 1) && !hostInWindow (start - 1, 2));
+  assert (!hostInWindow (start + size, 1));
+  assert (!native_ufs_log_write (8191, 2, buffer.data ()));
+  assert (!native_ufs_store_write (last, 2, buffer.data ()));
+  assert (!writes && !commands);
+  buffer.fill (0xa5);
+  assert (native_ufs_store_write (last, 1, buffer.data ()));
+  assert (medium.at (start - 1) == buffer);
+  buffer.fill (0);
+  assert (native_ufs_store_read (last, 1, buffer.data ()) && buffer[4095] == 0xa5);
+  assert (native_q8b_apfs_sync () && syncs == 1);
+  assert (native_ufs_log_write (0, 1, buffer.data ()) && native_ufs_log_sync ());
+  assert (medium.at (start) == buffer && writes == 2 && syncs == 2);
+  // Emulate an 8 KiB MDTS. Only the first command of this 16 KiB request succeeds.
+  IOMemoryDescriptor descriptor;
+  descriptor.direction = kIODirectionOut;
+  descriptor.data.assign (4 * 4096, 0x57);
+  Completion result;
+  IOStorageCompletion completion = result.callback ();
+  failLba = dataFirst + 4;
+  assert (!disk.doAsyncReadWrite (&descriptor, 2, 4, nullptr, &completion));
+  assert (result.calls == 1 && result.status == kIOReturnIOError && result.bytes == 8192);
+  assert (writes == 4 && medium.at (dataFirst + 3).back () == 0x57 && !medium.count (failLba));
+  failLba = UINT32_MAX;
+  tail[34] ^= 1;
+  assert (native_ufs_store_gpt_check () != 0);
+  disk.stop (&provider);
+  disk.free ();
+  assert (!gStoreOpen && !native_q8b_nvme_data_size_valid (pages * 4096));
+  assert (!native_ufs_log_panic () && !native_ufs_log_write (0, 1, buffer.data ()));
+  assert (!commands && writes == 4);
+}
+
 int main (int argc, char **argv)
 {
   assert (argc == 4);
@@ -466,6 +572,10 @@ int main (int argc, char **argv)
   rootLba = mode == "dual" ? 23658752 : 131328;
   reset ();
   makeManifest ();
+  if (mode == "nvme") {
+    testNvme ();
+    return 0;
+  }
   RootLayout layout;
   const char *why = nullptr;
   assert (fread (gpt.data (), sizeof gpt, 1, stdin) == 1);

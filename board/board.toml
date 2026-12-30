@@ -42,6 +42,7 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "component:ShengUfs",
+  "device:scripts/build-q8b-nvme.py",
   "component:RamBlock",
   "device:scripts/build-q8b-macos-services.py",
   "device:scripts/build-q8b-display.py",

@@ -24,6 +24,7 @@ SPECS_DIR = REPO_ROOT / "specs" / "tla"
 SPECS = (
     "UfsPartitionSafety",
     "UfsOwnershipHandoff",
+    "NvmeBootStorage",
     "BootPipelineLifecycle",
     "FastbootProtocol",
     "UsbFastbootLifecycle",
@@ -357,6 +358,57 @@ def check_deployment(work: Path) -> None:
         disk[lba] = original
 
 
+def check_nvme_plan() -> None:
+    """Compare the on-disk GPT in native sectors with NvmeBootStorage's MiB windows."""
+    from nvme_layout import NvmeLayout
+    from ufs_layout import BLOCK, EARLY_LOG
+
+    if EARLY_LOG * BLOCK != 65536:
+        raise ValueError("NVMe early log must follow the primary GPT at 64 KiB")
+    for sector in (512, 4096):
+        per_mib = (1 << 20) // sector
+        sizes = ((262144, 0), (262144, 1), (488386, 352256 // sector), (3815447, 876544 // sector))
+        for whole, extra in sizes:
+            count = whole * per_mib + extra
+            layout = NvmeLayout(sector, count)
+            primary, mirror = layout.gpt()
+            layout.validate_gpt(primary, mirror)
+            tail = count - 1 - 16384 // sector
+            if struct.unpack_from("<Q", mirror, len(mirror) - sector + 72)[0] != tail:
+                raise ValueError("NVMe backup table no longer follows the physical last LBA")
+            edges = (1, 513, 17305, whole - 33, whole - 1)
+            for slot, (start, limit) in enumerate(zip(edges, edges[1:])):
+                extent = struct.unpack_from("<QQ", primary, 2 * sector + slot * 128 + 32)
+                if extent != (start * per_mib, limit * per_mib - 1):
+                    raise ValueError(f"NVMe GPT slot {slot + 1} disagrees with the model")
+            if layout.data_pages != (whole - 33 - 17305) * 256 or layout.root_blocks != 4297728:
+                raise ValueError("NVMe APFS capacity or system guard differs from the model")
+
+    errors = []
+    ordered = source_order_checker("NvmeBootStorage", REPO_ROOT, errors)
+    ordered("scripts/lib/nvme_install.py", "def _install_data(", 'target.put("Data invalidation"',
+            'target.put("Data RAW"', 'target.put("Data NXSB"', "def deploy(",
+            "old_backup = target.fetch(", "_system(target,", 'target.put("early log"',
+            'target.put("boot log"', "_install_data(target,", 'target.image("EFI"',
+            'target.put("backup GPT"', 'target.put("primary GPT"', "layout.validate_gpt(main,",
+            "target.fetch(store, BLOCK) != nxsb")
+    ordered("scripts/lib/nvme_stream.py", "def build_plan(", "index.add(main)", "index.add(mirror)",
+            "index.image(system,", "whole.hexdigest() != IMAGE_SHA256", "index.data(data,",
+            "commit = len(index.records)", "index.image(esp,", "index.add(mirror)", "index.add(main)",
+            "_check_inputs(inputs)", "HEADER.pack(")
+    ordered("scripts/lib/nvme_tcp.py", "def transmit(", "plan.check_inputs()", "connection.sendall(LENGTH",
+            "plan.payload(index)", '_message(connection, count, b"R")', "plan.check_inputs()",
+            "connection.sendall(digest)", '_message(connection, count, b"F")')
+    ordered("firmware/installer/nvme_install.c", "static EFI_STATUS receive_plan(", "matches(&plan, bytes, approved)",
+            "plan.header.fingerprint, fingerprint", "nvme_plan_valid(", "static EFI_STATUS transfer(",
+            "TRY(receive_plan(mode))", "TRY(data_check(1))", "TRY(receive_record(i))",
+            "TRY(data_check(mode == NVME_PLAN_INSTALL))", "TRY(verify_gpt())", "message('R'",
+            "boot_log_equal(confirmed, approved", "TRY(write_part(part, data))", "TRY(disk->FlushBlocks(disk))",
+            "TRY(verify_gpt())", "TRY(data_check(0))", "message('F'")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
 def check_data_boot() -> None:
     """Bind the published native device and the development-only initializer to their separate layouts."""
     from ufs_layout import BLOCK, FULL
@@ -381,14 +433,14 @@ def check_data_boot() -> None:
             "q8bLun0CapacityMatches (q8bV3::kLunBlocks)", "int native_ufs_store_open (",
             "if (gStoreGeometry.q8bV3)", "hostStoreOpen (first, blocks)")
     ordered(native, "bool validApfsSuperblock (", 'memcmp (block + 32, "NXSB", 4)',
-            "le32 (block + 36) != q8bV3::kBlockBytes", "le64 (block + 40) != q8bV3::kDataBlocks",
+            "le32 (block + 36) != q8bV3::kBlockBytes", "le64 (block + 40) != q8bV3::dataBlocks ()",
             "le32 (block) == first", "le32 (block + 4) == second",
             "openNativeApfs (", "!gStoreGeometry.q8bV3", "snapshotSelected ()", "storeMode () != 2",
             "reserveBlocks () != kLogReserveBlocks", "native_ufs_store_gpt_check ()", "if (native_data_persist_gpt)",
             "hostRead4k (0, q8bV3::kData.first, 1, block)", "!validApfsSuperblock (block)",
             "native_ufs_store_gpt_check ()", "if (native_data_persist_gpt_after)",
-            "hostStoreOpen (q8bV3::kData.first, q8bV3::kDataBlocks)", "gStoreRegionFirst = q8bV3::kData.first",
-            "gStoreRegionBlocks = q8bV3::kDataBlocks")
+            "hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())", "gStoreRegionFirst = q8bV3::kData.first",
+            "gStoreRegionBlocks = q8bV3::dataBlocks ()")
     if errors:
         raise ValueError("\n".join(errors))
     with tempfile.TemporaryDirectory(prefix="q8b-apfs-") as work:
@@ -430,17 +482,17 @@ def check_native_io() -> None:
             "native_ufs_store_write_cached (block, chunk, stage)", "if (!written) return kIOReturnIOError",
             "!native_ufs_store_read (block, chunk, stage)", "buffer->writeBytes (done, stage, bytes) != bytes",
             "done += bytes;", "block += chunk;", "count -= chunk;")
-    ordered(native, "gStoreGeometry.q8bV3 ? 0 : kExportBlocks", "first = q8bV3::kLog.first",
+    ordered(native, "gStoreGeometry.q8bV3 ? 0 : kExportBlocks", "first = q8bV3::logFirst ()",
             "q8bV3::matches (primary, block)", "q8bV3::mirrorMatches (primary, block)",
             '#include "NativeUfsData.h"', '"Q8B UFS layout v3')
     device = "NativeUfsData.h"
     ordered(device, 'getProductString ()', '"Q8B native APFS Data"', "reportBlockSize (", "q8bV3::kBlockBytes",
-            "reportMaxValidBlock (", "q8bV3::kDataBlocks - 1", "NativeUfsData::start (",
+            "reportMaxValidBlock (", "q8bV3::dataBlocks () - 1", "NativeUfsData::start (",
             "openNativeApfs (", "if (failure)", "return false;", 'PE_parse_boot_argn ("data-fua"',
             "registerService ();", "if (published)", "__atomic_store_n (&gNativeApfsDevice,",
             forbidden=r"SHNGDATA|DBRDISK1|Q8BINIT2|seed_identity|data_volume_uuid|data_uuid|data_sha256")
-    ordered(device, "NativeUfsData::doAsyncReadWrite (", "!count", "block >= q8bV3::kDataBlocks",
-            "count > q8bV3::kDataBlocks - block", "buffer->getLength () < count * q8bV3::kBlockBytes",
+    ordered(device, "NativeUfsData::doAsyncReadWrite (", "!count", "block >= q8bV3::dataBlocks ()",
+            "count > q8bV3::dataBlocks () - block", "buffer->getLength () < count * q8bV3::kBlockBytes",
             "kIODirectionIn", "kIODirectionOut", "return kIOReturnBadArgument;",
             "while (online && (!available || flushers))", "if (!online)", "available &= ~(1U << index)",
             "forceUnitAccess ||", "kIOStorageOptionForceUnitAccess", "nativeApfsTransfer (buffer, block, count,",
@@ -450,7 +502,7 @@ def check_native_io() -> None:
     ordered(device, "native_q8b_apfs_volume (", "disk->waitQuiet (", 'metaCast ("AppleAPFSVolume")',
             "onNativeApfsDevice (media, disk)", "kIOMediaWritableKey", "selected.get () != media",
             "!selected", "selected->isInactive ()", "&gNativeApfsDevice, __ATOMIC_ACQUIRE) != disk",
-            "*device = candidate", "*bytes = q8bV3::kDataBlocks * q8bV3::kBlockBytes")
+            "*device = candidate", "*bytes = q8bV3::dataBlocks () * q8bV3::kBlockBytes")
     retry = "if (!hostRetryable (status, scsi, attempt)) break;"
     progress = ("if (status != kIOReturnSuccess) return status;", "done += chunk;")
     ordered("RootCommands.h", "kBusyRetries = 50;", "bool hostRetryable (",
@@ -546,7 +598,9 @@ def check_boot_pipeline_conformance() -> list[str]:
             "memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True)",
             "def adreno_stage_metadata(", "adreno_metadata(staged,", "adreno_stage_metadata(staged, manifest, usb_host=",
             'tmp_img = work / "esp.img"', "read_adreno_esp(tmp_img,", 'meta["layout_version"] = LAYOUT_VERSION',
-            'meta["storage"] = {**FULL.store()', "elif persistent:")
+            'storage = {"transport": "nvme", "data_mode": "native-apfs"} if nvme else FULL.store()',
+            'meta["storage"] = {**storage, "kernel_sha256": manifest["files"]["kernel.macho"]["sha256"]}',
+            "elif persistent:")
 
     start = "firmware/loader/q8b_start.c"
     ordered(start, 'Q8BBootHealth.h"', "BOOT_FAIL.CNT", "read_attempt(", "!attempt->id", "q8b_health_crc(",
@@ -824,7 +878,8 @@ def main() -> int:
     specs = (model,) if model else SPECS
     errs = run_tlc_specs(specs)
     paths = [str(REPO_ROOT / "scripts" / folder) for folder in ("lib", "40-deploy")]
-    for name, check in (("UfsPartitionSafety", check_ufs_plan), ("PersistentDataBoot", check_data_boot),
+    for name, check in (("UfsPartitionSafety", check_ufs_plan), ("NvmeBootStorage", check_nvme_plan),
+                        ("PersistentDataBoot", check_data_boot),
                         ("NativeApfsIO", check_native_io), ("BootPipelineLifecycle", check_apfs_payload)):
         if name not in specs:
             continue

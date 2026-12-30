@@ -171,8 +171,15 @@ static void residentBoot() {
         assert(q8b_console_receipt("QBH1 test"));
         assert(wire == "\r\nQ8B QBH1 test\r\n");
     }
+#ifdef Q8B_BOOT_BENCH
+    q8b_nvme_early_message("not commissioned");
+    assert(wire.empty());
+#endif
     args["q8b-commission"] = 1;
 #ifdef Q8B_BOOT_BENCH
+    q8b_nvme_early_message("post arm_vm_init\nignored second line");
+    assert(wire == "[nvme-boot] post arm_vm_init\r\n");
+    wire.clear();
     for (auto &entry : args) {
         const auto prior = entry.second;
         entry.second = 0;
@@ -185,7 +192,10 @@ static void residentBoot() {
         assert(!configureConsole() && !tag[0]);
         args.erase(key);
     }
-    assert(configureConsole() && commissioning && !networkAllowed && !strcmp(tag, "q8b-1234abcd"));
+    q8b_console_init();
+    assert(commissioning && !networkAllowed && !strcmp(tag, "q8b-1234abcd"));
+    q8b_nvme_early_message("late message");
+    assert(wire.empty());
     assert(q8b_console_receipt("QBH1 test") == -1);
     releaseUart();
     assert(q8b_console_receipt("QBH1 test") && wire == row("QBH1 test"));

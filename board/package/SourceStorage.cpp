@@ -377,20 +377,23 @@ extern "C" void native_source_storage_start(void)
     OSDictionary *matching = IOService::serviceMatching("IOPlatformExpertDevice");
     IOService *provider = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
     if (!provider) panic("SourceStorage: platform root unavailable");
-    startup_mark("ufs-start");
+    unsigned nvme = 0;
+    const bool useNvme = PE_parse_boot_argn("q8b-nvme", &nvme, sizeof(nvme)) && nvme == 1;
+    const char *transport = useNvme ? "NVMe" : "UFS";
+    startup_mark(useNvme ? "nvme-start" : "ufs-start");
     storageDriver = native_ufs_source_create();
-    if (!storageDriver) panic("SourceStorage: cannot allocate UFS service");
+    if (!storageDriver) panic("SourceStorage: cannot allocate %s service", transport);
     const char *step = !storageDriver->init() ? "init" : !storageDriver->attach(provider) ? "attach" :
                        !storageDriver->start(provider) ? "start" : nullptr;
     if (step)
-        panic("SourceStorage: UFS %s failed (root step %u: %s)", step, native_ufs_root_step,
+        panic("SourceStorage: %s %s failed (root step %u: %s)", transport, step, native_ufs_root_step,
               native_ufs_root_failure ? native_ufs_root_failure : "no reason recorded");
-    printf("SourceStorage: UFS started through public IOStorageFamily interface\n");
+    printf("SourceStorage: %s started through public IOStorageFamily interface\n", transport);
     startup_mark("data-start");
     start_data_disk(nativeApfs ? storageDriver : provider);
     if (&sheng_software_aes_probe) sheng_software_aes_probe();
     if (&native_keystore_probe) native_keystore_probe();
-    // The UFS log area exists from here on; the writer only runs with log=1.
+    // The selected log area exists from here on. The writer only runs with log=1.
     startup_mark("log-start");
     boot_log_tick(0);
     startup_mark("log-check");

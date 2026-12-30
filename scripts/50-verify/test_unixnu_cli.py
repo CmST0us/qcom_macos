@@ -143,6 +143,38 @@ class UnixnuTests(unittest.TestCase):
         self.assertIn("local kit/Q8B-Install.zip", shlex.split(preview))
         self.assertEqual(shlex.split(preview)[-1], media)
 
+    def test_nvme_device_commands_are_isolated_from_ufs_install_flags(self):
+        self.env["FLASH_ARGS"] = "--yes --location stale"
+        image = "disk images/board's data.simg"
+        install = shlex.split(self.invoke("nvme-install", "--commands", "--data-image", image))
+        self.assertEqual(install[3:5], ["scripts/40-deploy/install-nvme.py", "install"])
+        self.assertTrue(install[install.index("--esp") + 1].endswith("-nvme/esp.img"))
+        self.assertEqual(install[-3:], ["--dry-run", "--data-image", image])
+        self.assertNotIn("--yes", install)
+        self.assertNotIn("stale", install)
+        capture = shlex.split(self.invoke("nvme-capture", "--commands", "--location", "board",
+                                          "--output", "next boot", "--previous", "first boot"))
+        self.assertEqual(capture[4], "capture")
+        self.assertEqual(capture[-6:], ["--location", "board", "--output", "next boot",
+                                        "--previous", "first boot"])
+        self.assertNotIn("--yes", capture)
+        self.invoke("nvme-capture", "--commands", "--output", "new", "--yes", success=False)
+        self.invoke("nvme-update", "--commands", "--data-image", image, success=False)
+
+    def test_nvme_tcp_requires_the_local_probe_and_is_exclusive_with_edl(self):
+        peer = ("--tcp", "192.0.2.21")
+        disk = ("--disk", "512:1000215216:" + "12" * 32)
+        for action in ("nvme-install", "nvme-update"):
+            for flag in ("--dry-run", "--yes"):
+                cmd = shlex.split(self.invoke(action, "--commands", *peer, *disk, flag))
+                self.assertEqual(cmd[-5:], [*peer, *disk, flag])
+            nat = ("--peer-ip", "192.0.2.105")
+            routed = shlex.split(self.invoke(action, "--commands", *peer, *disk, *nat))
+            self.assertEqual(routed[-7:], [*peer, *disk, *nat, "--dry-run"])
+            for bad in (peer, disk, nat, (*peer, *disk, "--location", "42")):
+                self.invoke(action, "--commands", *bad, "--yes", success=False)
+        self.invoke("nvme-probe", "--commands", *peer, *disk, success=False)
+
 
 if __name__ == "__main__":
     unittest.main()

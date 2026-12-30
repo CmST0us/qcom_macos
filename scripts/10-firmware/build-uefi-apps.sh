@@ -6,7 +6,9 @@ CLANG="$(detect_llvm_clang)" || die "未找到 clang"
 LLD="$(detect_lld_link)" || die "未找到 lld-link (brew install lld)"
 OUT_FW="$BUILD_DIR/firmware"
 LZ4="$THIRD_PARTY_DIR/lz4/lib"
-[ -f "$LZ4/lz4.c" ] || die "缺少锁定的 LZ4 源码，请运行 make fetch"
+INSTALLER="$FIRMWARE_DIR/installer"
+SHA_DIR="$UNIXNU_DIR/drivers/Adreno740"
+emulation=0
 mkdir -p "$BUILD_DIR"
 work="$(mktemp -d "$BUILD_DIR/.uefi.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -24,8 +26,17 @@ build_efi() {
   fi
   log "编译 UEFI 应用: $name ($# sources)"
   for src in "$@"; do
-    obj="$work/${name}_$(basename "${src%.c}").o"
+    obj="$work/${name}_$(basename "${src%.*}").o"
     flags=("${common[@]}")
+    if [[ "$src" == *.cpp ]]; then
+      flags+=(-fno-rtti -fno-exceptions -I"$INSTALLER/freestanding" -I"$SHA_DIR")
+    fi
+    if [ "$src" = "$INSTALLER/nvme_install.c" ]; then
+      flags+=(-Wno-unused-function)
+      if [ "$emulation" = 1 ]; then
+        flags+=(-DQ8B_NVME_EMULATION)
+      fi
+    fi
     if [ "$src" = "$LZ4/lz4.c" ]; then
       # Keep only LZ4_decompress_safe and its dependencies in the EFI application.
       flags+=(-flto -U_MSC_VER -DLZ4_FREESTANDING=1 -DLZ4_memcpy=__builtin_memcpy
@@ -40,36 +51,58 @@ build_efi() {
   images+=("$efi")
 }
 
-HOST_CC="$(command -v cc || command -v clang || command -v gcc || true)"
-[ -n "$HOST_CC" ] || die "未找到宿主 C 编译器用于 test_fb_proto"
-log "运行宿主 Fastboot 协议单测 (test_fb_proto)"
-"$HOST_CC" -Wall -Wextra -Werror -O2 \
-  "$FIRMWARE_DIR/fastboot/fb_proto.c" \
-  "$FIRMWARE_DIR/fastboot/test_fb_proto.c" \
-  -o "$work/test_fb_proto"
-"$work/test_fb_proto"
+build_boot_apps() {
+  [ -f "$LZ4/lz4.c" ] || die "缺少锁定的 LZ4 源码，请运行 make fetch"
+  HOST_CC="$(command -v cc || command -v clang || command -v gcc || true)"
+  [ -n "$HOST_CC" ] || die "未找到宿主 C 编译器用于 test_fb_proto"
+  log "运行宿主 Fastboot 协议单测 (test_fb_proto)"
+  "$HOST_CC" -Wall -Wextra -Werror -O2 \
+    "$FIRMWARE_DIR/fastboot/fb_proto.c" \
+    "$FIRMWARE_DIR/fastboot/test_fb_proto.c" \
+    -o "$work/test_fb_proto"
+  "$work/test_fb_proto"
 
-"$HOST_CC" -Wall -Wextra -Werror -O2 \
-  "$FIRMWARE_DIR/fastboot/boot_image.c" \
-  "$FIRMWARE_DIR/fastboot/test_boot_image.c" \
-  -o "$work/test_boot_image"
-"$work/test_boot_image"
+  "$HOST_CC" -Wall -Wextra -Werror -O2 \
+    "$FIRMWARE_DIR/fastboot/boot_image.c" \
+    "$FIRMWARE_DIR/fastboot/test_boot_image.c" \
+    -o "$work/test_boot_image"
+  "$work/test_boot_image"
 
-build_efi "Q8BStart" \
-  "$FIRMWARE_DIR/loader/q8b_start.c" \
-  "$FIRMWARE_DIR/loader/kernel_volume.c" \
-  "$FIRMWARE_DIR/fastboot/boot_image.c" \
-  "$LZ4/lz4.c"
-build_efi "Q8BProbe" "$FIRMWARE_DIR/probe/q8b_probe.c"
-build_efi "Q8BUfsProbe" "$FIRMWARE_DIR/probe/q8b_ufs_probe.c"
-build_efi "Q8BRamTest" "$FIRMWARE_DIR/probe/q8b_ramtest.c"
-build_efi "Q8BFastboot" \
-  "$FIRMWARE_DIR/fastboot/q8b_fastboot.c" \
-  "$FIRMWARE_DIR/fastboot/boot_image.c" \
-  "$FIRMWARE_DIR/loader/kernel_volume.c" \
-  "$FIRMWARE_DIR/fastboot/fb_proto.c" \
-  "$FIRMWARE_DIR/fastboot/fb_storage.c" \
-  "$FIRMWARE_DIR/fastboot/fb_tcp.c"
+  build_efi "Q8BStart" \
+    "$FIRMWARE_DIR/loader/q8b_start.c" \
+    "$FIRMWARE_DIR/loader/kernel_volume.c" \
+    "$FIRMWARE_DIR/fastboot/boot_image.c" \
+    "$LZ4/lz4.c"
+  build_efi "Q8BProbe" "$FIRMWARE_DIR/probe/q8b_probe.c"
+  build_efi "Q8BUfsProbe" "$FIRMWARE_DIR/probe/q8b_ufs_probe.c"
+  build_efi "Q8BRamTest" "$FIRMWARE_DIR/probe/q8b_ramtest.c"
+  build_efi "Q8BFastboot" \
+    "$FIRMWARE_DIR/fastboot/q8b_fastboot.c" \
+    "$FIRMWARE_DIR/fastboot/boot_image.c" \
+    "$FIRMWARE_DIR/loader/kernel_volume.c" \
+    "$FIRMWARE_DIR/fastboot/fb_proto.c" \
+    "$FIRMWARE_DIR/fastboot/fb_storage.c" \
+    "$FIRMWARE_DIR/fastboot/fb_tcp.c"
+}
+
+case "${1:-}" in
+  --nvme-installer|--qemu-nvme-installer)
+    if [ "$1" = --qemu-nvme-installer ]; then
+      emulation=1
+    fi
+    shift
+    [ -f "$SHA_DIR/NativeAdrenoSha256.cpp" ] || die "缺少锁定的 UniXNU 源码，请运行 ./unixnu fetch"
+    build_efi Q8BNvmeInstall "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
+      "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp"
+    if [ "$emulation" = 1 ]; then
+      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-nvme-installer.py" \
+        "$work/Q8BNvmeInstall.efi"
+      exit 0
+    fi
+    ;;
+  ""|--check-only) build_boot_apps ;;
+  *) die "未知 UEFI 构建参数 $1" ;;
+esac
 
 if [ "${1:-}" = --check-only ]; then
   log "已校验 ${#images[@]} 个 UEFI 应用"
@@ -88,7 +121,7 @@ from artifact_publish import media_writer, publication
 output = Path(sys.argv[2])
 if output.is_symlink():
     raise SystemExit(f"Refusing redirected firmware directory: {output}")
-with media_writer(output), publication(output, commit_last=("Q8BStart.efi",)) as staged:
+with media_writer(output), publication(output, commit_last=(Path(sys.argv[3]).name,)) as staged:
     for image in map(Path, sys.argv[3:]):
         shutil.move(image, staged / image.name)
 PY

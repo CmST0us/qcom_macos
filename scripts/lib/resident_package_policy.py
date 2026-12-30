@@ -12,6 +12,8 @@ from xml.parsers.expat import ExpatError
 from display_log_decoder import FIXED_WINDOW_ARGS
 from ufs_layout import FULL
 
+NVME_SUFFIX = b" q8b-rtc=0x0000000000000000 q8b-nsid=0x00000000 q8b-boot=0x0000000000000000"
+
 BOOTLOG_JOB = "org.unixnu.q8b.bootlog"
 BOOTLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-bootlog"
 BOOTLOG_FILES = {
@@ -162,7 +164,7 @@ def graphics_args(gpu_mode, dpu_mode):
     )
 
 
-def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, video=False, legacy=False):
+def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, video=False, legacy=False, nvme=False):
     # Q8BStart reads at most 990 ASCII bytes from BOOT_ARGS.TXT.
     if not args.isascii() or not args.isprintable() or len(args) > 990:
         raise SystemExit("Resident boot arguments would be truncated or changed by Q8BStart")
@@ -179,12 +181,22 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     else:
         storage = "data-init-empty=1 log-reserve=1024"
         forbidden.add("q8b-apfs")
+    if nvme:
+        if gpu_mode != 4 or legacy:
+            raise SystemExit("NVMe requires the native APFS profile")
+        if len(args) + len(NVME_SUFFIX) >= 1024:
+            raise SystemExit("NVMe arguments must leave room for the RTC, namespace and boot attempt")
+        storage += " q8b-nvme=1"
+    else:
+        forbidden.add("q8b-nvme")
     if dpu_mode:
         forbidden.add("offline-legacy-transfer")
     else:
         forbidden.update(("q8b-dpu", "vmm-hide"))
     if gpu_mode == 4:
         allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid", "q8b-dpu", "q8b-apfs"}
+        if nvme:
+            allowed.add("q8b-nvme")
         forbidden.update(key for key in keys if key.startswith("q8b-") and key not in allowed)
         forbidden.update(("serial", "q8s", "autoreset-clean", "boot-ui-trace", "boot-ui-focus3",
                           "diag-export", "exec-log", "storage-probe"))

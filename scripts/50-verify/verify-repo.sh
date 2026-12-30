@@ -122,6 +122,10 @@ PY
 log "4/5 ISA、UART、差量载荷、独立包测试和 UEFI 编译"
 bash "$SCRIPTS_DIR/20-kernel/test-isa-emu.sh"
 "$python" -I -B "$BOARD_DIR/drivers/ShengUfs/tests/check_q8b_layout.py"
+mkdir -p "$BUILD_DIR/q8b-nvme"
+"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_nvme_pcie.cpp" -o "$BUILD_DIR/q8b-nvme/test-pcie"
+"$BUILD_DIR/q8b-nvme/test-pcie"
+"$python" -I -B "$BOARD_DIR/scripts/test_q8b_nvme_host.py"
 mkdir -p "$BUILD_DIR/cpu-metal"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_uart.cpp" -o "$BUILD_DIR/cpu-metal/test-uart"
 "$BUILD_DIR/cpu-metal/test-uart"
@@ -159,6 +163,11 @@ fi
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/loader/test_boot_log_reader.c" \
   -o "$BUILD_DIR/cpu-metal/test-boot-reader"
 "$BUILD_DIR/cpu-metal/test-boot-reader"
+for part in plan probe; do
+  "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/installer/test_nvme_${part}.c" \
+    -o "$BUILD_DIR/cpu-metal/test-nvme-$part"
+  "$BUILD_DIR/cpu-metal/test-nvme-$part"
+done
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/fastboot/test_fb_storage.c" \
   "$REPO_ROOT/firmware/fastboot/fb_storage.c" "$REPO_ROOT/firmware/fastboot/fb_proto.c" -o "$BUILD_DIR/cpu-metal/test-fb-storage"
 "$BUILD_DIR/cpu-metal/test-fb-storage"
@@ -169,6 +178,7 @@ fi
 "$BUILD_DIR/cpu-metal/test-boot-attempt"
 "$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_*.py'
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --check-only
+bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --nvme-installer --check-only
 
 log "5/5 TLA+ 模型穷举检验与代码静态一致性核验"
 bash "$SCRIPTS_DIR/50-verify/verify-tla.sh"

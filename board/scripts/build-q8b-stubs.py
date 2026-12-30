@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compile minimal board-level link stubs for Radxa Dragon Q8B (Milestone 2)."""
+"""Compile board-level link stubs and the early Q8B storage logger."""
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -131,6 +132,7 @@ Q8B_RET_NEG1(sheng_wifi_aspm_control)
 )
 
 for src_path, obj_path in ((SRC, OBJ), (LOG_SRC, LOG_OBJ), (EMU_SRC, EMU_OBJ)):
+    diagnostic = src_path == LOG_SRC and os.getenv("Q8B_BOOT_BENCH") == "1"
     subprocess.run(
         [
             "xcrun", "--sdk", "iphoneos", "clang",
@@ -138,6 +140,7 @@ for src_path, obj_path in ((SRC, OBJ), (LOG_SRC, LOG_OBJ), (EMU_SRC, EMU_OBJ)):
             "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
             "-mgeneral-regs-only",
             "-O2", "-Wall", "-Wextra",
+            *(["-DQ8B_BOOT_BENCH=1"] if diagnostic else []),
             "-c", str(src_path), "-o", str(obj_path),
         ],
         check=True,

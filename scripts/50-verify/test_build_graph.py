@@ -250,6 +250,40 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(self.plan("os-update")["tasks"][0]["name"], "os-update")
         self.assertTrue(all(row["name"] != "os-install" for row in self.plan()["tasks"]))
 
+    def test_nvme_commissioning_uses_only_the_existing_nvme_release(self):
+        goal = "nvme-commissioning-esp"
+        plan = self.plan(goal, "Q8B_OUT_DIR=out/qa", "RESIDENT_RELEASE=archived-ufs")
+        cli = subprocess.check_output([ROOT / "unixnu", "plan", goal, "--out-dir", "out/qa", "--json"],
+                                      cwd=ROOT, env={"PATH": os.defpath}, text=True)
+        self.assertEqual(plan, json.loads(cli))
+        release = "out/qa/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu-nvme"
+        self.assertEqual(plan["release"], release)
+        self.assertEqual([row["name"] for row in plan["tasks"]], ["xnu-headers", "commissioning-kernel", goal])
+        kernel, image = plan["tasks"][-2:]
+        self.assertEqual(kernel["environment"]["Q8B_BOOT_BENCH"], "1")
+        self.assertEqual(kernel["environment"]["Q8B_NATIVE_APFS"], "1")
+        self.assertEqual(image["command"][-3:], ["--release", release, "--nvme"])
+        self.assertEqual(image["outputs"], ["build/commissioning/nvme-esp.img"])
+        for name in ("esp.img", "esp.json"):
+            self.assertIn(f"{release}/{name}", image["inputs"])
+        self.assertNotIn("archived-ufs", json.dumps(plan))
+
+    def test_commissioning_shares_kernel_and_orders_explicit_nvme_production(self):
+        goals = ("nvme-release", "commissioning-esp", "nvme-commissioning-esp")
+        plan = self.plan(*goals, "RESIDENT_RELEASE=archived-ufs")
+        self.assertEqual(plan, self.plan("-j4", *reversed(goals), "RESIDENT_RELEASE=archived-ufs"))
+        names = [row["name"] for row in plan["tasks"]]
+        self.assertEqual(names.count("commissioning-kernel"), 1)
+        self.assertEqual(names.count("nvme-esp"), 1)
+        self.assertLess(names.index("nvme-esp"), names.index("nvme-commissioning-esp"))
+        tasks = {row["name"]: row for row in plan["tasks"]}
+        nvme = tasks["nvme-commissioning-esp"]
+        self.assertIn("nvme-esp", nvme["dependencies"])
+        self.assertEqual(tasks["nvme-esp"]["outputs"][0], nvme["command"][-2] + "/esp.img")
+        ufs = tasks["commissioning-esp"]
+        self.assertEqual(ufs["command"][-2:], ["--release", "archived-ufs"])
+        self.assertEqual(ufs["outputs"], ["build/commissioning/bench-esp.img"])
+
     def test_conflicts_are_rejected_before_any_recipe(self):
         for flag in ("GPU_MODE=3", "RAM_DATA_SEED=trial", "Q8B_COPY_USERDATA=0", "Q8B_BOOT_PROFILE=single",
                      "Q8B_BACKEND=typo", "Q8B_CONFIG=../configs/bad_defconfig", "Q8B_DATA_RAMDISK=seed"):

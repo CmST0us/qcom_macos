@@ -13,3 +13,9 @@ Build and interface details: [documentation](https://unixnu.com/drivers/sheng-uf
 `NativeUfs.cpp` 统一注册 UFS 类。设备发布后 `native_q8b_apfs_active()` 返回 1。挂载时调用 `native_q8b_apfs_volume(device, path, size, bytes)`，主父链通向该设备的可写 `AppleAPFSVolume` 唯一且 BSD 节点就绪时，函数返回 1 并给出设备号、设备路径与分区字节数。失败返回 0。
 
 在本目录运行 `python3 -I -B ./tests/check_q8b_layout.py`，用内存 LUN 验证设备发布、卷选择、数据与日志边界以及旧版开发布局。
+
+## Q8B J3 NVMe 启动
+
+独立 NVMe 镜像通过 `q8b-nvme=1` 选择 [PCIe2a](../../package/Q8BNvmePcie.cpp) 和 [NVMe 控制器](../../package/Q8BNvmeHost.cpp)。J3 可直连，或通过 ASM1182 的 `01:00.0 → 02:03.0 → 03:00.0` 路径接入。固件完成链路训练和资源分配。内核接管时核对桥窗口、BAR、活动命名空间和 EFI 传入的 `q8b-nsid`，按 512 B 或 4096 B 读取两份 GPT，再向 VerifiedRoot、APFS 和启动日志提供 4096 B 块。日志位置和 Data 容量取决于实盘末尾，写入范围由各自窗口限定。
+
+在项目根运行 `python3 -I -B ./board/scripts/test_q8b_nvme_host.py` 验证命令队列和异常处理。安装与回读见[项目说明](../../../README.md)。

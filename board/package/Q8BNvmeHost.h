@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Geometry is in native LBAs. commandBlocks is the single-command 4 KiB
+// limit, including both controller MDTS and the available DMA buffer.
+// The caller verifies the disk identity, GPT and permitted partition ranges.
+bool q8b_nvme_start(uint32_t *sectorBytes, uint64_t *sectorCount, uint32_t *nsid, uint32_t *commandBlocks);
+
+// GPT reads use native LBAs, including a partial final 4 KiB unit.
+bool q8b_nvme_read_sectors(uint64_t first, uint32_t sectors, void *dst);
+
+// Synchronous transfers in 4096-byte units. Each write command uses FUA.
+// A failed multi-command transfer may have completed an earlier prefix.
+bool q8b_nvme_read(uint64_t first4k, uint32_t count4k, void *dst);
+bool q8b_nvme_write(uint64_t first4k, uint32_t count4k, const void *src);
+bool q8b_nvme_flush(void);
+
+// Before the log partition is available, also mirror startup diagnostics
+// to the resident TX-only serial port. The regular log remains authoritative.
+void q8b_nvme_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+#ifdef __cplusplus
+}
+#endif

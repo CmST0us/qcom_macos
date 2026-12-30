@@ -92,7 +92,7 @@ class NativeDataTests(unittest.TestCase):
             ("RootLayout.h", "0xef, 0x57, 0x34, 0x7c", "0x00, 0x57, 0x34, 0x7c"),
             ("NativeUfs.cpp", "hostRead4k (0, gStoreRegionFirst + rel", "hostRead4k (1, gStoreRegionFirst + rel"),
             ("NativeUfs.cpp", "blocks > gStoreRegionBlocks - rel", "blocks > gStoreRegionBlocks"),
-            ("NativeUfsData.h", "count > q8bV3::kDataBlocks - block", "count > q8bV3::kDataBlocks"),
+            ("NativeUfsData.h", "count > q8bV3::dataBlocks () - block", "count > q8bV3::dataBlocks ()"),
             ("NativeUfsData.h", "while (online && available != allocated)", "while (false)"),
             ("RootCommands.h", "kBusyRetries = 50;", "kBusyRetries = 500;"),
             ("RootCommands.h", "lun != 0 || !src", "lun != 1 || !src"),

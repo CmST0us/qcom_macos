@@ -8,11 +8,24 @@
 
 static unsigned char log_block[4096];
 static EFI_STATUS read_result;
-static EFI_STATUS fixture_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, void *block, UINT64 *first) {
-    if (device) return read_boot_log(bs, device, block, first);
-    *first = 31237888;
+static UINT64 log_first = 31237888;
+static int reject_disk;
+static EFI_STATUS fixture_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, void *block, UINT64 *first,
+                              struct boot_log_media *media) {
+    if (device) return read_boot_log(bs, device, block, first, media);
+    if (media->nvme) {
+        media->nvme_path = 1;
+        media->nsid = 7;
+        media->block_size = 512;
+        media->last_lba = (log_first + 33 * 256) * 8;
+        media->stage = reject_disk ? "backup" : "log";
+        if (reject_disk) return EFI_UNSUPPORTED;
+        media->verified = 1;
+    }
+    if (read_result != EFI_SUCCESS) return read_result;
+    *first = log_first;
     memcpy(block, log_block, sizeof log_block);
-    return read_result;
+    return EFI_SUCCESS;
 }
 
 #define read_boot_log fixture_log
@@ -88,16 +101,45 @@ static EFI_STATUS open_file(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out, CH
     return EFI_SUCCESS;
 }
 
-static void boot(const char *expected, int count) {
+static char console[192];
+static EFI_STATUS output_string(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out, CHAR16 *value) {
+    assert(out);
+    UINTN n = 0;
+    while (*value) {
+        assert(n + 1 < sizeof(console));
+        console[n++] = (char)*value++;
+    }
+    console[n] = 0;
+    return EFI_SUCCESS;
+}
+
+static struct physical_counter test_counter(void) {
+    return (struct physical_counter){.ticks = 42, .frequency = 3};
+}
+
+static EFI_STATUS test_time(EFI_TIME *time, EFI_TIME_CAPABILITIES *capabilities) {
+    assert(!capabilities);
+    *time = (EFI_TIME){.Year = 2026, .Month = 12, .Day = 31, .TimeZone = EFI_UNSPECIFIED_TIMEZONE};
+    return EFI_SUCCESS;
+}
+
+static void boot_args(CHAR16 *args, const char *expected, int count) {
     EFI_FILE_PROTOCOL root = {
         .Open = open_file, .GetInfo = file_info, .Read = read_file, .Write = write_file,
         .Flush = flush, .Close = close_file
     };
     EFI_BOOT_SERVICES bs = {.AllocatePool = allocate, .FreePool = release};
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL out = {.OutputString = output_string};
+    EFI_RUNTIME_SERVICES rt = {.GetTime = test_time};
+    EFI_SYSTEM_TABLE system = {.BootServices = &bs, .ConOut = &out, .RuntimeServices = &rt};
+    size_t original = 0;
+    while (original < BOOT_ARGS_CAP && args[original]) ++original;
     char log[512];
     LOGBUF lb = {log, sizeof log, 0};
-    CHAR16 args[BOOT_ARGS_CAP] = u"log=1 log-display=1 q8b-apfs=1 data-persist=2 log-reserve=32 q8b-usb=1";
-    const char *reason = begin_auto_boot(&bs, NULL, &root, args, 42, &lb);
+    console[0] = 0;
+    const char *reason = begin_auto_boot(&bs, NULL, &root, args, test_counter, &lb, &system);
+    log[lb.len] = 0;
+    if (console[0]) assert(strstr(log, console));
     if (expected) {
         assert(reason && !strcmp(reason, expected));
         return;
@@ -109,13 +151,30 @@ static void boot(const char *expected, int count) {
     do { actual[i] = (char)args[i]; } while (args[i++]);
     snprintf(suffix, sizeof suffix, " q8b-boot=0x%016llx", (unsigned long long)saved.id);
     assert(strstr(actual, suffix));
+    assert((strstr(actual, " q8b-nsid=0x00000007 q8b-boot=") != NULL) == (nvme_boot_mode(args) == 1));
+    const int sampled = nvme_boot_mode(args) == 1 && original + RTC_ARG_LENGTH + 48 < BOOT_ARGS_CAP;
+    assert((strstr(actual, " q8b-rtc=0x6b359b000000000e q8b-nsid=") != NULL) == sampled);
+    assert((strstr(log, "Q8B RTC: utc=1798675200 counter=14 zone=2047") != NULL) == sampled);
     assert(!required_health(args)); // no static or duplicate attempt
+}
+
+static void boot(const char *expected, int count) {
+    CHAR16 args[BOOT_ARGS_CAP] = u"log=1 log-display=1 q8b-apfs=1 data-persist=2 log-reserve=32 q8b-usb=1";
+    boot_args(args, expected, count);
+    assert(!console[0]);
+}
+
+static void boot_nvme(const char *expected, int count) {
+    CHAR16 args[BOOT_ARGS_CAP] = u"native-ufs-root=1 native-ufs-coherent=0 q8b-nvme=1 q8b-apfs=1 "
+                                  u"log=1 log-display=1 data-persist=2 log-reserve=32 q8b-usb=1";
+    boot_args(args, expected, count);
+    assert(strstr(console, "[Q8BStart] NVMe nsid=7 bps=512"));
 }
 
 static void receipt(UINT64 id, unsigned required) {
     struct boot_log_header h = {
         .version = 5, .header_bytes = sizeof h, .boot_id = 41,
-        .first_lba = 31237888, .window_blocks = 8192, .state = 2, .rounds = 8, .slots_written = 8
+        .first_lba = log_first, .window_blocks = 8192, .state = 2, .rounds = 8, .slots_written = 8
     };
     memcpy(h.magic, "SHLOG001", sizeof h.magic);
     struct q8b_health health = {.attempt = id, .required = required};
@@ -185,6 +244,64 @@ static void check_data_args(void) {
     assert(!memcmp(args, u"-v", sizeof(u"-v")) && !native_apfs(args));
 }
 
+static void check_nvme(void) {
+    assert(nvme_boot_mode(u"other=q8b-nvme=1 q8b-nvme-extra=1") == 0);
+    assert(nvme_boot_mode(u"q8b-nvme=0") == 0);
+    assert(nvme_boot_mode(u"native-ufs-root=1 q8b-apfs=1 q8b-nvme=10") < 0);
+    assert(nvme_boot_mode(u"q8b-nvme=0 q8b-nvme=1 native-ufs-root=1 q8b-apfs=1") < 0);
+    assert(nvme_boot_mode(u"q8b-nvme=1 native-ufs-root=1 q8b-apfs=1 q8b-apfs=0") < 0);
+    assert(nvme_boot_mode(u"q8b-nvme=1 q8b-apfs=1") < 0);
+    assert(nvme_boot_mode(u"native-ufs-root=1 q8b-nvme=1") < 0);
+    length = 0;
+    log_first = 67100416;
+    reject_disk = 1;
+    boot_nvme("FASTBOOT_NVME_MEDIA", 0);
+    assert(!length && strstr(console, "stage=backup"));
+    reject_disk = 0;
+    boot_nvme(NULL, 1);
+    for (unsigned i = 0; i < 10; i++) {
+        receipt(saved.id, Q8BHealthAll);
+        boot_nvme(NULL, 1);
+        assert(strstr(console, "log4k=67100416") && strstr(console, "ack=1"));
+    }
+    /* A valid receipt from the fixed UFS offset must fail on a larger
+     * namespace, even if its attempt and health mask match the ESP. */
+    log_first = 31237888;
+    receipt(saved.id, Q8BHealthAll);
+    log_first = 67100416;
+    boot_nvme(NULL, 2);
+    assert(strstr(console, "ack=0"));
+    boot_nvme(NULL, 3);
+    boot_nvme("FASTBOOT_FAILSAFE", 0);
+    receipt(saved.id, Q8BHealthAll);
+    boot_nvme(NULL, 1);
+    receipt(saved.id, Q8BHealthAll);
+    boot(NULL, 2); /* A UFS boot must keep its fixed APFS offset check. */
+
+    /* The loader must reserve room for both the selected namespace and attempt. */
+    char input[STATIC_ARGS_LIMIT + 2];
+    static const char tail[] = " native-ufs-root=1 q8b-apfs=1 log-display=1 q8b-usb=1 q8b-nvme=1";
+    memset(input, 'x', sizeof(input));
+    memcpy(input + STATIC_ARGS_LIMIT - (sizeof(tail) - 1), tail, sizeof(tail) - 1);
+    input[STATIC_ARGS_LIMIT] = '\r';
+    input[STATIC_ARGS_LIMIT + 1] = '\n';
+    struct trial_inputs trial = {.args = input, .args_size = sizeof(input)};
+    CHAR16 args[BOOT_ARGS_CAP];
+    assert(load_boot_args(NULL, NULL, &trial, args) == STATIC_ARGS_LIMIT);
+    boot_args(args, "FASTBOOT_COUNTER_ARGS", 0);
+    assert(strstr(console, "args=990"));
+    const unsigned limit = BOOT_ARGS_CAP - sizeof(" q8b-nsid=0x00000007 q8b-boot=0x0000000000000000");
+    memcpy(input + limit - (sizeof(tail) - 1), tail, sizeof(tail) - 1);
+    trial.args_size = limit;
+    assert(load_boot_args(NULL, NULL, &trial, args) == limit);
+    boot_args(args, NULL, 3);
+    assert(!args[BOOT_ARGS_CAP - 1]);
+    input[STATIC_ARGS_LIMIT] = '0';
+    trial.args_size = sizeof input;
+    assert(load_boot_args(NULL, NULL, &trial, args) > STATIC_ARGS_LIMIT);
+    log_first = 31237888;
+}
+
 static void check_failures(void) {
     for (enum fault f = SHORT_WRITE; f <= NO_ESP; ++f) {
         error = f;
@@ -202,6 +319,8 @@ static void check_failures(void) {
     assert(required_health(u"log=1") == Q8BHealthInit);
     assert(required_health(u"data-persist=2") == (Q8BHealthInit | Q8BHealthData));
     assert(!required_health(u"q8b-boot=0x1 log=1"));
+    assert(!required_health(u"q8b-nsid=1 log=1"));
+    assert(!required_health(u"q8b-rtc=1 log=1"));
     assert(q8b_store_ready(2, 0, 0, 0, 0, 4430080, 26807808, 0));
     assert(q8b_store_ready(3, 1, 1, 0, 0, 1, 1, 0));
     assert(!q8b_store_ready(3, 1, 0, 0, 0, 1, 1, 0));
@@ -224,6 +343,7 @@ int main(void) {
     check_data_args();
     check_limits();
     check_failures();
-    puts("PASS: native APFS boot acknowledgements, stale/failed trials and persistent rescue");
+    check_nvme();
+    puts("PASS: NVMe and UFS APFS boot acknowledgements, argument limits, stale/failed trials and rescue");
     return 0;
 }

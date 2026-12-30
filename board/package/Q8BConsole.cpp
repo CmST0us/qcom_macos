@@ -49,6 +49,7 @@ char tag[16];
 uint32_t sequence;
 #ifdef Q8B_BOOT_BENCH
 bool commissioning, restartScheduled;
+bool earlyOutputBusy, earlyOutputClosed;
 
 bool benchBoot(uint64_t attempt) {
     auto matches = [](const char *key, unsigned expected) {
@@ -521,6 +522,30 @@ void console(void *, wait_result_t) {
 }
 }
 
+#ifdef Q8B_BOOT_BENCH
+// The NVMe root must come up before the normal log volume is usable.
+// Use the commissioning UART only until the console worker takes ownership.
+// This can run before threads exist or during a panic. Never sleep or wait.
+extern "C" void q8b_nvme_early_message(const char *message) {
+    unsigned enabled = 0;
+    if (!message || __atomic_load_n(&earlyOutputClosed, __ATOMIC_ACQUIRE) ||
+        !PE_parse_boot_argn("q8b-commission", &enabled, sizeof enabled) || enabled != 1 ||
+        __atomic_test_and_set(&earlyOutputBusy, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&earlyOutputClosed, __ATOMIC_ACQUIRE) && q8b_uart_init()) {
+        char row[276];
+        unsigned length = 0;
+        while (length < 256 && message[length] && message[length] != '\n') ++length;
+        const int size = snprintf(row, sizeof row, "[nvme-boot] %.*s\r\n", (int)length, message);
+        for (int offset = 0, turn = 0; offset < size && size < (int)sizeof row && turn < 16; ++turn) {
+            unsigned sent = q8b_uart_write(reinterpret_cast<const uint8_t *>(row + offset), size - offset);
+            if (!sent) break;
+            offset += sent;
+        }
+    }
+    __atomic_clear(&earlyOutputBusy, __ATOMIC_RELEASE);
+}
+#endif
+
 // USB always uses the console worker. A missing console has a bounded wait.
 extern "C" void q8b_usb_point(unsigned point) {
     usbProgress.update(point);
@@ -595,6 +620,12 @@ static bool configureConsole() {
 extern "C" void q8b_console_init() {
     static bool scheduled = false;
     if (__atomic_exchange_n(&scheduled, true, __ATOMIC_RELAXED) || !configureConsole()) return;
+#ifdef Q8B_BOOT_BENCH
+    __atomic_store_n(&earlyOutputClosed, true, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 100 && __atomic_load_n(&earlyOutputBusy, __ATOMIC_ACQUIRE); ++i)
+        IOSleep(1);
+    if (__atomic_load_n(&earlyOutputBusy, __ATOMIC_ACQUIRE)) return;
+#endif
     thread_t thread = nullptr;
     if (kernel_thread_start(console, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

@@ -16,9 +16,12 @@ RESIDENT = "q8b_macos27_edl_adreno_defconfig"
 PRODUCT = {"USB_HOST": "1", "Q8B_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_CODEC": "1",
            "GPU_MODE": "4", "Q8B_COPY_USERDATA": "1"}
 BUNDLES = {"os-release", "release", "edl-bundle", "fastboot-bundle"}
+NVME_PRODUCERS = {"nvme-esp", "nvme-release", "qemu-nvme"}
+NVME_TARGETS = NVME_PRODUCERS | {"nvme-commissioning-esp"}
+NVME_DEVICE = {"nvme-probe", "nvme-install", "nvme-update", "nvme-capture"}
 CONSUMERS = {"os-package", "verify-release", "rehearse-install", "rehearse-esp-upgrade",
              "qemu-boot-health", "commissioning-esp"}
-DEVICE = {"os-install", "os-update", "flash-edl", "flash-fastboot", "flash-adb-dev",
+DEVICE = NVME_DEVICE | {"os-install", "os-update", "flash-edl", "flash-fastboot", "flash-adb-dev",
           "usb-smoke", "usb-boot-smoke"}
 UNIXNU = Path("third_party/UniXNU")
 PROFILE = "macos-27.3-26C5035r"
@@ -62,9 +65,9 @@ class Target:
 
     @classmethod
     def resolve(cls, goals, env):
-        product = "os-release" in goals
+        product = "os-release" in goals or bool(goals & (NVME_TARGETS | NVME_DEVICE))
         consuming = bool(goals & (CONSUMERS | {"os-install", "os-update"})) and not goals & BUNDLES
-        standalone = bool(goals & (BUNDLES | {"stage", "esp-image", "qemu-smoke", "qemu-fastboot",
+        standalone = bool(goals & (BUNDLES | NVME_TARGETS | {"stage", "esp-image", "qemu-smoke", "qemu-fastboot",
                                              "qemu-usb-boot", "usb-smoke", "usb-boot-smoke",
                                              "flash-edl", "flash-fastboot"}))
         preset = product or (consuming and not standalone)
@@ -142,9 +145,12 @@ class Workspace:
         self.seed = local_path(env["Q8B_DATA_RAMDISK"]) if env.get("Q8B_DATA_RAMDISK") else None
         self.stage = Path("build/stage") / self.target.stage
         self.esp = Path("build/images") / self.target.name / "esp.img"
-        self.release = self.out / "release" / self.target.name
+        self.nvme_esp = self.out / "release" / (self.target.name + "-nvme") / "esp.img"
+        self.ufs_release = self.out / "release" / self.target.name
         if not self.goals & BUNDLES and env.get("RESIDENT_RELEASE"):
-            self.release = local_path(env["RESIDENT_RELEASE"])
+            self.ufs_release = local_path(env["RESIDENT_RELEASE"])
+        nvme_only = self.goals and self.goals <= (NVME_TARGETS | NVME_DEVICE)
+        self.release = self.nvme_esp.parent if nvme_only else self.ufs_release
         self.kit = local_path(env.get("OS_INSTALL_DIR") or self.out / "install/q8b-macos27")
 
 
@@ -152,7 +158,7 @@ class Plan(Workspace):
     def __init__(self, goals, env, *, device_args=None):
         super().__init__(goals, env)
         if self.goals & {"os-release", "os-package"}:
-            if self.release.is_relative_to(self.kit) or self.kit.is_relative_to(self.release):
+            if self.ufs_release.is_relative_to(self.kit) or self.kit.is_relative_to(self.ufs_release):
                 raise ValueError("Choose separate release and installer directories")
         if len(self.goals & DEVICE) > 1:
             raise ValueError("Select one explicit device operation per invocation")
@@ -183,8 +189,16 @@ class Plan(Workspace):
         publication = "scripts/lib/artifact_publish.py"
         self.add("build-uefi", ["bash", "scripts/10-firmware/build-uefi-apps.sh"],
                  files(fw, ("Q8BStart.efi", "Q8BFastboot.efi", "Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi")),
-                 sources=("firmware", "board/package/Q8BBootHealth.h", lz4, publication),
+                 sources=("firmware/loader", "firmware/probe", "firmware/fastboot",
+                          "board/package/Q8BBootHealth.h", lz4, publication),
                  backend=self.backend, tools=("cc", "clang", "lld-link"))
+        installer = ("firmware/installer", "firmware/probe/uefi.h", "firmware/loader/boot_log_reader.h",
+                     "firmware/fastboot/fb_uefi_ext.h", UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.cpp",
+                     UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.h", publication)
+        self.add("nvme-installer", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--nvme-installer"],
+                 [fw / "Q8BNvmeInstall.efi"], sources=installer, backend=self.backend, tools=("clang", "lld-link"))
+        self.add("qemu-nvme-installer", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-nvme-installer"],
+                 backend=self.backend, tools=("clang", "lld-link", "qemu-system-aarch64", "mcopy", "mformat"))
         self.add("build-darwinboot", ["bash", "scripts/10-firmware/build-darwinboot.sh"], [fw / "DarwinBoot.efi"],
                  sources=(UNIXNU / "build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi", publication),
                  backend=self.backend)
@@ -193,13 +207,14 @@ class Plan(Workspace):
             usb_backend = "docker"
         self.add("usb-fastboot", ["python3", "-B", "scripts/10-firmware/usb-fastboot.py"],
                  files("build/usb-fastboot", ("usb.efi", "usb.dtb", "usb.cpio.gz")),
-                 sources=("firmware/fastboot", lz4, self.dl / "q8b-usb"),
+                 sources=("firmware/fastboot", "firmware/loader/boot_log_reader.h", "firmware/probe/uefi.h",
+                          lz4, self.dl / "q8b-usb"),
                  backend=usb_backend, tools=("aarch64-linux-gnu-gcc", "gcc"))
 
     def storage(self):
         self.add("userdata", ["bash", "scripts/30-storage/build-userdata.sh"],
                  files(ROOT_DISK, ("userdata-root.img", "userdata-root.json")), sources=ROOT_POLICY,
-                 backend="host" if "os-release" in self.goals else self.backend)
+                 backend="host" if self.goals & {"os-release", "nvme-release"} else self.backend)
         self.add("policies", ["bash", "scripts/30-storage/build-policies.sh"],
                  files(Path("build/root-policies") / PROFILE, ("OS/hashes.bin", "SystemOS/hashes.bin", "App/hashes.bin")),
                  sources=ROOT_POLICY, backend=self.backend)
@@ -356,19 +371,23 @@ class Plan(Workspace):
         if t.usb:
             deps.append("usb-fastboot")
             args.extend(("--usb-dir", "build/usb-fastboot"))
-        policy = (*common, "scripts/lib/board_config.py", "scripts/lib/stage_payload.py", t.config)
+        policy = (*common, "scripts/lib/board_config.py", "scripts/lib/stage_payload.py",
+                  "board/package/LICENSE.NvmeHost", t.config)
         self.add("esp-image", args, [self.esp, self.esp.with_suffix(".json")], needs=deps, sources=policy,
                  backend=self.backend, tools=("mformat", "mcopy", "mmd"))
+        nvme = [self.nvme_esp if arg == self.esp else arg for arg in args]
+        self.add("nvme-esp", [*nvme, "--nvme"], [self.nvme_esp, self.nvme_esp.with_suffix(".json")],
+                 needs=deps, sources=policy, backend=self.backend, tools=("mformat", "mcopy", "mmd"))
         args = [self.builder_python, "-B", "scripts/lib/mk_edl_bundle.py", *config, "--esp-image", self.esp,
-                "--userdata-image", ROOT_DISK / "userdata-root.img", "--out-dir", self.release, *flags]
+                "--userdata-image", ROOT_DISK / "userdata-root.img", "--out-dir", self.ufs_release, *flags]
         if t.usb:
             args.append("--usb-fastboot")
         if t.copy:
             args.append("--copy-userdata")
-        self.validation = (*ROOT_POLICY, *policy, "scripts/lib/mk_esp_image.py", "scripts/lib/mk_edl_bundle.py",
-                           "scripts/lib/ufs_sparse.py", "scripts/lib/q8b_edl.py",
-                           "scripts/40-deploy/install-ufs.py", "scripts/50-verify/verify-resident-release.py",
-                           "scripts/10-firmware/usb-fastboot.py")
+        self.esp_validation = (*ROOT_POLICY, *policy, "scripts/lib/mk_esp_image.py", "scripts/lib/mk_edl_bundle.py",
+                               "scripts/50-verify/verify-resident-release.py", "scripts/10-firmware/usb-fastboot.py")
+        self.validation = (*self.esp_validation, "scripts/lib/ufs_sparse.py", "scripts/lib/q8b_edl.py",
+                           "scripts/40-deploy/install-ufs.py")
         inputs = [*self.validation, "third_party/lz4/lib/LICENSE"]
         bundle_deps = ["esp-image", "userdata"]
         if native:
@@ -377,24 +396,32 @@ class Plan(Workspace):
             self.validation += ("scripts/lib/apfs_partition.py",)
             inputs.append("scripts/lib/apfs_partition.py")
             inputs.extend([Path("docker/vendor") / ARCHIVE, self.dl / "q8b-261015" / LOADER])
-        self.bundle = files(self.release, (*RECEIPTS, *(PACKAGE_FILES if native else PACKAGE_FILES[:10])))
+        self.bundle = files(self.ufs_release, (*RECEIPTS, *(PACKAGE_FILES if native else PACKAGE_FILES[:10])))
         self.add("edl-bundle", args, self.bundle, needs=bundle_deps, sources=inputs,
-                 backend=self.backend, tools=("mcopy",), publish=(self.release, "--out-dir", RECEIPTS[::-1]))
+                 backend=self.backend, tools=("mcopy",), publish=(self.ufs_release, "--out-dir", RECEIPTS[::-1]))
 
     def consumers(self, device_args):
         env = self.env
         python = self.builder_python
         verify = Path("scripts/50-verify")
+        self.add("qemu-nvme", [self.python, "-I", "-B", verify / "verify-qemu-nvme.py",
+                               "--esp", self.nvme_esp], needs=("nvme-esp",), tools=("qemu-system-aarch64",))
         producing = bool(self.goals & BUNDLES)
         upstream = ("edl-bundle",) if producing else ()
         inputs = list(self.validation)
         if not producing:
             inputs.extend(self.bundle)
-        release = ["--release", self.release]
+        release = ["--release", self.ufs_release]
         self.add("verify-release", [python, "-B", verify / "verify-resident-release.py", *release],
                  needs=upstream, backend=self.backend)
-        self.add("commissioning-esp", [self.python, "-B", "scripts/30-storage/build-commissioning-esp.py", *release],
+        commissioning = [self.python, "-B", "scripts/30-storage/build-commissioning-esp.py"]
+        self.add("commissioning-esp", [*commissioning, *release],
                  ["build/commissioning/bench-esp.img"], needs=("commissioning-kernel", *upstream), sources=inputs)
+        nvme_upstream = ("nvme-esp",) if self.goals & NVME_PRODUCERS else ()
+        nvme_inputs = () if nvme_upstream else self.recipes["nvme-esp"].outputs
+        self.add("nvme-commissioning-esp", [*commissioning, "--release", self.nvme_esp.parent, "--nvme"],
+                 ["build/commissioning/nvme-esp.img"], needs=("commissioning-kernel", *nvme_upstream),
+                 sources=(*self.esp_validation, *nvme_inputs), tools=("mcopy", "mdir"))
         media = f"macos-system-{IMAGE_SHA256}.simg"
         kit = files(self.kit, ("Q8B-Install.zip", "SHA256SUMS", media + ".xz", media + ".json"))
         self.add("os-package", [python, "-I", "-B", "scripts/30-storage/build-install-kit.py", *release,
@@ -421,11 +448,15 @@ class Plan(Workspace):
         if self.goals & DEVICE:
             # Make passes one quoted string. The Python CLI owns the original argv.
             flags = shlex.split(env.get("FLASH_ARGS", "")) if device_args is None else device_args
+            for action in ("probe", "install", "update", "capture"):
+                self.add("nvme-" + action, [self.python, "-I", "-B", "scripts/40-deploy/install-nvme.py",
+                                           action, "--esp", self.nvme_esp, "--system", ROOT_DISK / "userdata-root.img",
+                                           "--loader", self.dl / "q8b-261015" / LOADER, *flags])
             for action in ("install", "update"):
                 self.add("os-" + action, [self.python, "-I", "-B", self.kit / "Q8B-Install.zip",
                                           "--" + action, *flags])
             for action in ("flash-edl", "flash-fastboot"):
-                self.add(action, ["bash", self.release / (action + ".sh"), *flags])
+                self.add(action, ["bash", self.ufs_release / (action + ".sh"), *flags])
             self.add("flash-adb-dev", ["bash", "scripts/40-deploy/flash-esp.sh", "--profile", self.target.profile, *flags])
             test = ["python3", verify / "usb-smoke.py", env.get("USB_TEST_FILE", self.stage / "kernel.macho")]
             self.add("usb-smoke", test)
@@ -433,6 +464,7 @@ class Plan(Workspace):
 
     def aliases(self):
         return {"firmware": ("build-uefi", "build-darwinboot"), "kernel": (self.kernel(),),
+                "nvme-release": ("nvme-esp", "userdata", "nvme-installer"),
                 "release": ("edl-bundle",), "fastboot-bundle": ("edl-bundle",),
                 "os-release": ("os-package",), "qemu-usb-boot": ("qemu-usb-boot", "qemu-usb-bad-crc")}
 

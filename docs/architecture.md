@@ -39,6 +39,17 @@ apfs-data ───────────────────────�
 4. UEFI 传递 `q8b-apfs=1`。设备树的载荷只包含 `GpuAddon`、`RootPolicies` 和 `TrustCache`。[存储入口](../board/package/SourceStorage.cpp)启动 [NativeUfsData](../board/drivers/ShengUfs/NativeUfsData.h)，以 UFS 设备归属定位唯一可写的 APFS 卷。XNU 按实际 BSD 设备号挂载，设置助理在板端创建账户。
 5. [启动接口](../board/package/BootPayload/NativeRamBlock.cpp)沿用锁定版 UniXNU 规定的文件名和 C 函数签名，向内核交付设备路径和容量。正式内核与 EFI 均可独立于首装卷构建。旧版 RAM 试验和双系统开发使用各自的 [Data 工具](./persistent-data-boot.md)。[板级配置](../board/board.toml)中的 `data_gib` 和 `packed_data_ramdisk` 只用于这些开发入口。
 
+## J3 NVMe 有线安装与引导
+
+`nvme-release` 将 `nvme-esp`、`userdata`、`nvme-installer` 合成一个构建目标。常驻 EFI、启动器和内核位于 SSD 的 ESP，独立安装器从 UEFI Shell 运行。[Q8BStart](../firmware/loader/q8b_start.c) 复核父盘、命名空间及双 GPT，把 NSID、启动代号与 EFI UTC 采样传给 XNU。[PCIe 接管](../board/package/Q8BNvmePcie.cpp)先停用固件队列，在交换桥上按拓扑恢复总线主控位，再由[原生 NVMe 驱动](../board/package/Q8BNvmeHostController.h)建立管理和 I/O 队列。系统只读窗口、APFS 和启动回执使用同一命名空间。
+
+1. [固件端](../firmware/installer/nvme_install.c)选中唯一的 J3 整盘，结合 NVMe 路径、控制器身份、逻辑扇区几何和 GPT 区域摘要生成指纹。无参数运行时只读探测，允许从独立 FAT 介质安装无分区 SSD。
+2. [主机端](../scripts/40-deploy/install-nvme.py)复核发布回执、ESP 内容、系统完整 SHA-256 和首装卷。[计划](../scripts/lib/nvme_stream.py)按原生 LBA 编码，系统与 EFI 每片至多 8 MiB。板端 Shell 接收由主机生成的模式、板端与主机地址及 SHA-256。TCP4 连接核对双方约定的指纹和摘要，明文传输仅用于可信局域网。
+3. [固件校验器](../firmware/installer/nvme_plan.h)逐项检查窗口、操作、长度和顺序。只允许比对、按摘要请求片段或写零。命中片段原位复用，差异片段按 256 KiB 拆分，执行 Flush 后回读。首装先完成系统和日志初始化，使旧 Data 首块失效，再写稀疏有效区，最后提交新的 NXSB。更新先核对两份 GPT、现有 NXSB 和完整系统。
+4. [传输会话](../scripts/lib/nvme_tcp.py)由板端按序请求数据，主机检查源文件版本。EFI 和待发布的 GPT 差异留在 RAM，待主机最终复核并确认摘要。收到确认后，板端独立写 EFI，首装再写备表和主表，回读双表与 APFS 首块后发送最终写入字节数。断线重试从只读探测开始，重新核对已落盘的片段。EFI 写入期间掉电可从独立 FAT 介质重新执行同一操作。
+
+固件接口依据 [UEFI 2.11 Block I/O](https://uefi.org/specs/UEFI/2.11/13_Protocols_Media_Access.html) 和 [TCP4](https://uefi.org/specs/UEFI/2.11/28_Network_Protocols_TCP_IP_and_Configuration.html)。[模型与故障路径](../specs/tla/README.md#独立-nvme-启动与持久化)覆盖发布前中断、设备变化和写入失败。
+
 ## 缓存与恢复
 
 每个组件在 `./build/receipts/` 保存成功记录。输入包含配方参数、相关源码与补丁、工具环境和上游实际产物。文件树摘要覆盖相对名称、节点类型、权限、链接指向及内容。跨次构建重新读取文件计算摘要。预先下载的源码版本由 [pins.json](../third_party/pins.json) 固定。`doctor` 只读核对检出与子模块，`fetch` 在锁内准备缺失输入。XNU 所需补充头和索引存放在 `./dl/q8b-xnu-headers/`，可从这些输入创建全新内核工作树。

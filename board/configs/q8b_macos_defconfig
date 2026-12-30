@@ -17,4 +17,4 @@ CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/q8b-macos-services/libQ8bMacServices.a -Wl,-force_load,{tree}/build/q8b-ethernet/libQ8bEthernet.a -Wl,-force_load,{tree}/build/q8b-stubs/libQ8bStubs.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/q8b-nvme/libQ8bNvme.a -Wl,-force_load,{tree}/build/q8b-macos-services/libQ8bMacServices.a -Wl,-force_load,{tree}/build/q8b-ethernet/libQ8bEthernet.a -Wl,-force_load,{tree}/build/q8b-stubs/libQ8bStubs.a"

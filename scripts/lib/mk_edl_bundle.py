@@ -428,7 +428,7 @@ def write_install_files(directory, data_image):
     return [*files, DATA_IMAGE, *TOOL_PINS]
 
 
-def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
+def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False, nvme=False):
     size = image.stat().st_size
     with image.open("rb") as stream:
         bpb = stream.read(512)
@@ -441,8 +441,12 @@ def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False):
     graphics = meta["native_graphics"]
     legacy = data.get("log_reserve_mib") == 1024
     actual = adreno_metadata(staged, graphics["original_trustcache_sha256"], data.get("data_volume_uuid"),
-                         usb_host=usb_host, dpu_mode=dpu_mode, video=video, legacy=legacy)
-    if not legacy:
+                             usb_host=usb_host, dpu_mode=dpu_mode, video=video, legacy=legacy, nvme=nvme)
+    if nvme:
+        if (set(data) != {"transport", "data_mode", "kernel_sha256"} or data["transport"] != "nvme"
+                or data["data_mode"] != "native-apfs"):
+            raise SystemExit("Expected NVMe storage selected at installation")
+    elif not legacy:
         if ("scratch-data.img" in staged or OVERLAY_FIELDS.intersection(data)
                 or any(type(data.get(key)) is not type(value) or data[key] != value for key, value in FULL.store().items())):
             raise SystemExit("Unexpected Data seed or inconsistent native APFS partition geometry")

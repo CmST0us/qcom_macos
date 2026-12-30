@@ -12,7 +12,8 @@
 #define EFIVARS "/sys/firmware/efi/efivars"
 #endif
 
-int mount_esp(void);
+enum esp_source { ESP_UNAVAILABLE, ESP_UFS, ESP_NVME };
+enum esp_source mount_esp(void);
 int prepare_boot(void *user, const uint8_t *data, size_t size, fb_info_fn info,
                  void *info_ctx, char *error, size_t capacity);
 const char *boot_route(void);

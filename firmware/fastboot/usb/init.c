@@ -26,7 +26,8 @@ int main(void) {
         goto restart;
     }
 
-    int esp_ready = mount_esp() == 0;
+    enum esp_source source = mount_esp();
+    int esp_ready = source != ESP_UNAVAILABLE;
     if (esp_ready) {
         int log = open(ESP_MOUNT "/EFI/Q8B/USB_FB.LOG",
                        O_WRONLY | O_CREAT | O_TRUNC | O_DSYNC, 0600);
@@ -39,7 +40,8 @@ int main(void) {
     }
 
     fprintf(stderr, "Q8B USB Fastboot pid=1 root=initramfs esp=%s\n", esp_ready ? "ok" : "missing");
-    if (esp_ready && access(ESP_MOUNT "/EFI/Q8B/AUTO_BOOT.FLAG", F_OK) &&
+    /* BootNext=000A belongs exclusively to the dual-boot UFS installation. */
+    if (source == ESP_UFS && access(ESP_MOUNT "/EFI/Q8B/AUTO_BOOT.FLAG", F_OK) &&
         mount_fs("efivarfs", EFIVARS))
         perror("mount efivarfs");
     if (esp_ready) fprintf(stderr, "%s\n", boot_route());

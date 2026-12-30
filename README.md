@@ -2,9 +2,11 @@
 
 Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的容器化构建与独立刷机包工程。用 [unixnu](./unixnu) 从源码构建、验证和打包。
 
-**Q8B 独占安装使用 GPT v3，APFS 直接管理整个 109.80 GB 的 Data 分区。** 首装写入已格式化的空白卷，开机后在板端 Apple 设置助理创建首位管理员。正式内核和 EFI 独立于用户卷。详见[分区与升级边界](#独占-ufs-的-gpt-v3)、[启动与发布](#启动与发布)和[主力机路线图](./docs/roadmap.html)。
+**Q8B 独占安装使用 GPT v3，APFS 直接管理整个 Data 分区。** 板载 UFS 的 Data 为 109.80 GB，[J3 NVMe](#j3-nvme-系统盘) 按 SSD 的实际容量分配。首装写入已格式化的空白卷，开机后在板端 Apple 设置助理创建首位管理员。正式内核和 EFI 独立于用户卷。详见[分区与升级边界](#独占-ufs-的-gpt-v3)、[启动与发布](#启动与发布)和[主力机路线图](./docs/roadmap.html)。
 
 ## 安装与更新
+
+### 独占 UFS
 
 从同一份交付目录 `./out/install/q8b-macos27/` 取得下列文件。`Q8B-Install.zip` 在 macOS 或 Linux 上用 Python 3.9+ 直接运行，零 macOS APFS 宿主工具依赖。安装目标是包含 31,246,336 个 4096 字节块的 Q8B LUN 0。
 
@@ -34,6 +36,42 @@ python3 -I -B Q8B-Install.zip --install --yes
 安装器逐段读取板上的系统分区。每段最大 1 GiB，匹配的段原位复用。首次安装时，差异段从[压缩稀疏镜像](./scripts/lib/ufs_sparse.py)按 64 MiB 帧解码，每个写入范围都要求最终 ACK 和回读一致。安装器将所有读回段按顺序汇入同一个 SHA-256，确认整个系统镜像匹配后才继续。仅有小包且系统内容不匹配时，补齐对应的 XZ 文件。也可以通过 `--media` 指定已有文件。更新时系统不匹配则停止，改用匹配当前板的 ZIP。
 
 **GPT v3 已在 Q8B 上完成清空 Data 后的首次安装。** 装机诊断版通过板端设置助理离线建账、首次设密和冷启动密码登录。两轮均确认 Secure Token 已启用，测试文件的内容、权限与属主跨冷启动一致。见 [GPT v3 真机首装与冷启动登录](./docs/milestones.md#gpt-v3-真机首装与冷启动登录)。此前的[系统设置改密记录](./docs/milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间)来自 GPT v2。
+
+### J3 NVMe 系统盘
+
+**Q8B 已在拔除 UFS 后从 WD PC SN530 512 GB 独立启动 macOS。** 在靠近 microSD 的 J3 M.2 M Key 插槽使用 PCIe NVMe。原厂 SPI UEFI 从 SSD 的 EFI 分区启动。Q8BStart 根据启动路径取得命名空间，XNU 在同一盘读取系统、挂载 Data 并写入启动回执。实测 APFS 管理 493.93 GB。装机版连续 10 次断电上电均进入登录窗口，第 1 次和第 10 次手动密码登录 Finder 并校验文件。经有线网络更新到正式版后，冷启动健康回执通过。参见[板上实测拓扑](./docs/hardware-inventory.md#j3-nvme)和[真机记录](./docs/milestones.md#j3-nvme-独立启动)。
+
+```sh
+./unixnu build nvme-release --backend docker
+./unixnu build qemu-nvme --backend docker
+./unixnu build qemu-nvme-installer --backend host
+./unixnu nvme-install --dry-run
+```
+
+`nvme-release` 生成独立的 `*-nvme/esp.img` 和 `esp.json`、同版 SHNGROOT 原始系统镜像以及 `build/firmware/Q8BNvmeInstall.efi`。QEMU 引导和有线安装回归使用 512 B 和 4096 B 原生扇区的临时虚拟盘。主备 GPT 使用原生 LBA，系统和 Data 使用 4096 B 单位。实际 Data 容量由[布局计算](./scripts/lib/nvme_layout.py)得出。
+
+**有线首装与更新。** 本板实测通过 UEFI TCP4 部署。准备一个 UEFI 能读取的 FAT 卷，可用另一块启动介质引导空 SSD 的安装。把安装器放在卷根目录，在 UEFI Shell 进入对应 `FSn:`。依次执行 `connect -r`、`ifconfig -l`，选择有链路的网口。需要 DHCP 时按实际网口执行 `ifconfig -s eth1 dhcp`，再用 `ifconfig -l eth1` 核对地址。主机和板卡应在同一可信网络，允许主机连接板端 TCP 54572。
+
+1. 在板上运行 `Q8BNvmeInstall.efi`。无参数时只读探测 J3，显示 NSID、可用的 SMART 温度及 `--disk` 值。在构建主机将板端 IPv4 和完整的 `扇区字节数:扇区数:指纹` 分别赋给 `Q8B_IP` 和 `Q8B_DISK`。
+2. **首装重建整盘 GPT 和 Data，会清空 SSD 上的原有账户和文件。** 新装在 Mac 上按容量即时生成空白 APFS，需要复用同容量空白卷时用 `--data-image` 指定已校验的稀疏镜像。保留用户的日常升级选用 `nvme-update`。下面两条写入命令按目的选一条。
+3. 主机检查发布物并打印包含操作类型、双方地址和计划摘要的命令。在板端 Shell 执行该命令。看到 `Q8B listening 54572` 后，在主机交互终端按回车建立连接。自动化调用使用非交互标准输入时，主机直接等候接收端。等待板端 `Q8B result 0` 和主机完整回读确认，随后冷启动。首装在 Apple 设置助理建账。分区状态变化后，下一次操作重新读取 `--disk`。
+
+| 操作 | 主机命令 |
+| --- | --- |
+| 首装预演 | `./unixnu nvme-install --tcp "$Q8B_IP" --disk "$Q8B_DISK" --dry-run` |
+| 首装并初始化 Data | `./unixnu nvme-install --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes` |
+| 保留账户和文件，更新 EFI | `./unixnu nvme-update --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes` |
+
+若局域网使用源地址转换，主机命令追加 `--peer-ip "$Q8B_PEER_IP"`，值为板端收到的源 IPv4 地址。主机仍按本地路由选址，板端核对转换后的地址。出现断线或校验失败时，先查看板端结果，再从只读探测开始重试原操作。板端收到最终提交确认后会独立完成 EFI 写入与回读。见[有线安装的提交顺序](./docs/architecture.md#j3-nvme-有线安装与引导)。
+
+**EDL 路径。** 当前 SN530 真机验收使用有线通道。EDL 的 NVMe 程序员支持仍待实板确认。将 `Q8B_USB_LOCATION` 设置为连接唯一目标板的下载口位置。先在 9008 模式只读探测，核对盘容量、扇区大小和身份，再按需首装。
+
+```sh
+./unixnu nvme-probe --location "$Q8B_USB_LOCATION"
+./unixnu nvme-install --yes --location "$Q8B_USB_LOCATION"
+```
+
+日常更新执行 `./unixnu nvme-update --yes --location "$Q8B_USB_LOCATION"`。安装器先核对双 GPT、APFS 首块和全部系统段，再写入 EFI。装机诊断镜像用 `./unixnu build nvme-commissioning-esp --backend docker` 单独生成到 `./build/commissioning/nvme-esp.img`。用 `./unixnu nvme-capture --location "$Q8B_USB_LOCATION" --output build/commissioning/nvme-first` 回读启动证据。
 
 ## 构建
 
@@ -243,7 +281,7 @@ GPT v3 首装完成时已有可挂载的 APFS，首启和后续冷启均为 `CAP
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
 | `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |
 | `./firmware/` | AArch64 UEFI 探针、Q8BStart、Fastboot 和临时内核交接 | 是 |
-| `./specs/tla/` | [19 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、引导、Fastboot、临时启动、Data 续启、图形传输、内存试验、串口、DPU 直扫、异步翻页、无线与有线联网、VPU 编解码 | 是 |
+| `./specs/tla/` | [20 份 TLA+ 规约](./specs/tla/README.md)，覆盖分区、UFS 权属、NVMe 引导盘、Fastboot、临时启动、Data 续启、图形传输、内存试验、串口、DPU 直扫、异步翻页、无线与有线联网、VPU 编解码 | 是 |
 | `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `q8b.sh` | 是 |
 | `./docs/` | [硬件清单](./docs/hardware-inventory.md)、[架构说明](./docs/architecture.md)、[里程碑](./docs/milestones.md) | 是 |
 | `./third_party/pins.json` | 锁定 `UniXNU`、`UniXNU-sheng` 和 LZ4 精确 commit | 是 |

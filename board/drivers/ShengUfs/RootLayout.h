@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include "NvmeRoot.h"
 // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
 // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
 struct RootWindow {
@@ -72,7 +73,7 @@ constexpr uint32_t kBlockBytes = 4096;
 constexpr uint64_t kLogBlocks = 8192;
 constexpr uint32_t kTableBlocks = 4;
 constexpr size_t kTableBytes = kTableBlocks * 4096;
-constexpr size_t kCheckBytes = 2 * kTableBytes + 4096;
+constexpr size_t kCheckBytes = 2 * kTableBytes + 3 * kBlockBytes;
 static_assert (kDataMax >= kCheckBytes, "GPT tables must fit in the root scratch buffer");
 
 // GUIDs in GPT byte order. A role is identified by all its fields and its slot.
@@ -112,20 +113,78 @@ static bool hasRole (const uint8_t *entry)
   return false;
 }
 
-static bool matches (const uint8_t *header, const uint8_t *entries)
+// All published media use 4 KiB blocks. Only GPT addresses and the reads
+// of its two copies use the native sector size of the selected namespace.
+static uint64_t logFirst ()
 {
-  if (le32 (header + 12) != 92 || le64 (header + 32) != kLunBlocks - 1 ||
-      le64 (header + 40) != kPartitions[0].first || le64 (header + 48) != kLog.last ||
-      !rootEntryUsed (header + 56) || le64 (header + 72) != 2 || le32 (header + 80) != 128) return false;
+  return gNvme.active () ? gNvme.alignedBlocks () - 256 - kLogBlocks : kLog.first;
+}
+
+static uint64_t dataBlocks () { return logFirst () - kData.first; }
+
+static bool matchesEntries (const uint8_t *entries, uint32_t scale, uint64_t logStart)
+{
   for (const auto &role : kPartitions) {
+    const uint64_t first = &role == &kLog ? logStart : role.first;
+    uint64_t end = role.last + 1;
+    if (&role == &kData) end = logStart;
+    if (&role == &kLog) end = logStart + kLogBlocks;
     if (memcmp (entries, role.type, 16) || memcmp (entries + 16, role.guid, 16) ||
-        le64 (entries + 32) != role.first || le64 (entries + 40) != role.last || le64 (entries + 48) ||
+        le64 (entries + 32) != first * scale || le64 (entries + 40) != end * scale - 1 || le64 (entries + 48) ||
         !rootEntryNamed (entries, role.name)) return false;
     for (size_t i = 56 + 2 * strlen (role.name); i < 128; ++i) if (entries[i]) return false;
     entries += 128;
   }
   for (size_t i = 0; i < kTableBytes - 4 * 128; ++i) if (entries[i]) return false;
   return true;
+}
+
+static bool matches (const uint8_t *header, const uint8_t *entries)
+{
+  if (le32 (header + 12) != 92 || le64 (header + 32) != kLunBlocks - 1 ||
+      le64 (header + 40) != kPartitions[0].first || le64 (header + 48) != kLog.last ||
+      !rootEntryUsed (header + 56) || le64 (header + 72) != 2 || le32 (header + 80) != 128) return false;
+  return matchesEntries (entries, 1, kLog.first);
+}
+
+// Identify Namespace supplies the only trusted read addresses. In particular,
+// the last sector of a 512-byte namespace need not end on a 4 KiB boundary.
+static bool readNvmeGpt (uint8_t *scratch)
+{
+  static constexpr uint8_t diskId[16] = {
+    0xe9, 0xa0, 0x84, 0x0e, 0x4e, 0x93, 0xd8, 0x4f, 0xbc, 0x73, 0x96, 0xb7, 0xc0, 0x83, 0x38, 0xac
+  };
+  const uint32_t sector = gNvme.sectorBytes;
+  if ((sector != 512 && sector != kBlockBytes) || !gNvme.readSectors ||
+      gNvme.sectorCount > UINT64_MAX / sector || gNvme.alignedBlocks () <= kData.first + kLogBlocks + 256 ||
+      gNvme.alignedBlocks () > (UINT64_C (1) << 32)) return false;
+  const uint32_t scale = kBlockBytes / sector;
+  const uint32_t tableSectors = kTableBytes / sector;
+  const uint64_t last = gNvme.sectorCount - 1;
+  uint8_t *header = scratch + sector;
+  uint8_t *entries = header + sector;
+  uint8_t *backup = entries + kTableBytes;
+  uint8_t *other = backup + kTableBytes;
+  if (!gNvme.readSectors (0, tableSectors + 2, scratch) ||
+      !gNvme.readSectors (last - tableSectors, tableSectors + 1, backup)) return false;
+  if (scratch[510] != 0x55 || scratch[511] != 0xaa || scratch[450] != 0xee ||
+      le32 (scratch + 454) != 1 || le32 (scratch + 458) != (last > UINT32_MAX ? UINT32_MAX : last))
+    return false;
+  for (unsigned i = 462; i < 510; ++i) if (scratch[i]) return false;
+  if (memcmp (header, "EFI PART", 8) || le32 (header + 8) != 0x10000 || le32 (header + 12) != 92 ||
+      rootCrc32 (header, 92, true) != le32 (header + 16) || le32 (header + 20) ||
+      le64 (header + 24) != 1 || le64 (header + 32) != last ||
+      le64 (header + 40) != kPartitions[0].first * scale ||
+      le64 (header + 48) != (logFirst () + kLogBlocks) * scale - 1 ||
+      memcmp (header + 56, diskId, sizeof (diskId)) || le64 (header + 72) != 2 ||
+      le32 (header + 80) != 128 || le32 (header + 84) != 128 ||
+      rootCrc32 (entries, kTableBytes) != le32 (header + 88) ||
+      !matchesEntries (entries, scale, logFirst ())) return false;
+  return !memcmp (entries, backup, kTableBytes) && !memcmp (header, other, 16) &&
+         rootCrc32 (other, 92, true) == le32 (other + 16) && !le32 (other + 20) &&
+         le64 (other + 24) == last && le64 (other + 32) == 1 &&
+         !memcmp (header + 40, other + 40, 32) && le64 (other + 72) == last - tableSectors &&
+         !memcmp (header + 80, other + 80, 12);
 }
 
 // Q8B publishes the backup before the primary. Also check an old primary against a new
@@ -146,10 +205,25 @@ static bool mirrorMatches (const uint8_t *header, uint8_t *entries)
 
 // Validate the LUN 0 GPT before reading SHNGROOT. A damaged split layout must never
 // fall back to the legacy partition search. The manifest has its own status below.
-static bool findRootLayout (RootLayout *layout, const char **why)
+static bool findRootPartition (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
+  if (gNvme.active ()) {
+    if (!q8bV3::readNvmeGpt (gScratch)) {
+      *why = "NVMe primary/backup GPT or namespace geometry";
+      return false;
+    }
+    const uint8_t *header = gScratch + gNvme.sectorBytes;
+    layout->gptHeaderCrc = le32 (header + 16);
+    layout->gptEntriesCrc = le32 (header + 88);
+    layout->gptEntriesLba = 2;
+    layout->gptEntryCount = 128;
+    layout->q8bV3 = true;
+    layout->userdataFirst = q8bV3::kSystem.first;
+    layout->userdataLast = q8bV3::kSystem.last;
+    return true;
+  }
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
     *why = "GPT header read";
     return false;
@@ -238,6 +312,12 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "Q8B backup GPT mismatch";
     return false;
   }
+  return true;
+}
+
+static bool findRootLayout (RootLayout *layout, const char **why)
+{
+  if (!findRootPartition (layout, why)) return false;
   gRootDiagnostic.first = layout->userdataFirst;
   gRootDiagnostic.last = layout->userdataLast;
   gRootDiagnostic.stage = "root manifest";

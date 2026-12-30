@@ -11,6 +11,13 @@
 
 extern uintptr_t ml_io_map(uintptr_t phys_addr, size_t size);
 extern uintptr_t ml_static_vtop(uintptr_t vaddr);
+extern int PE_parse_boot_argn(const char *arg, void *out, int size);
+#ifdef Q8B_BOOT_BENCH
+extern void q8b_nvme_early_message(const char *message);
+#else
+static inline void q8b_nvme_early_message(const char *message) { (void)message; }
+#endif
+static int q8b_nvme_boot;
 
 #define Q8B_UFSHC_PA      0x01d84000ULL
 #define Q8B_UFSHC_SIZE    0x3000U
@@ -287,7 +294,15 @@ static void q8b_putc_locked(char c) {
 }
 
 void q8b_ufs_log_early_init(void) {
-    if (q8b_ready) return;
+    if (q8b_ready || q8b_nvme_boot) return;
+    // The first serial hook runs before SourceStorage. A detached UFS host
+    // can be clock-gated, and its early log must never follow an NVMe boot.
+    uint64_t nvme = 0;
+    if (PE_parse_boot_argn("q8b-nvme", &nvme, sizeof(nvme)) && nvme) {
+        q8b_nvme_boot = 1;
+        q8b_nvme_early_message("post arm_vm_init");
+        return;
+    }
 
     q8b_hc = ml_io_map((uintptr_t)Q8B_UFSHC_PA, Q8B_UFSHC_SIZE);
     if (!q8b_hc) return;
@@ -363,7 +378,8 @@ int q8b_ufs_log_serial_init(void) {
     if (!q8b_ready) {
         q8b_ufs_log_early_init();
     }
-    return q8b_ready ? 1 : 0;
+    // Keep XNU on the board serial callbacks even without a UFS log queue.
+    return q8b_ready || q8b_nvme_boot;
 }
 
 void q8b_ufs_log_putc(char c) {
@@ -374,6 +390,7 @@ void q8b_ufs_log_putc(char c) {
 }
 
 void q8b_ufs_log_stage(const char *stage) {
+    if (q8b_nvme_boot) q8b_nvme_early_message(stage);
     if (!q8b_ready || !stage) return;
     uint64_t daif = q8b_lock_irqsave();
     const char *pfx = "[Q8B STAGE] ";
@@ -403,6 +420,9 @@ int q8b_ufs_log_early_active(void) {
 }
 
 void q8b_ufs_log_panic_dump(const char *panic_text) {
+    if (q8b_nvme_boot)
+        q8b_nvme_early_message(panic_text && *panic_text ? panic_text : "early panic");
+    if (!q8b_hc) return;
     if (__atomic_exchange_n(&q8b_panic_dumped, 1, __ATOMIC_ACQ_REL)) return;
     __asm__ volatile("msr daifset, #2" ::: "memory");
     if (!q8b_hc || !q8b_utrl_pa || !q8b_ucd_pa || !q8b_sec_pa || !q8b_hdr_pa) {

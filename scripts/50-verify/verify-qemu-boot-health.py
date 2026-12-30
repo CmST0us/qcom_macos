@@ -18,6 +18,7 @@ import time
 LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
 import mk_edl_bundle as edl  # noqa: E402
+from firmware_clock import clock_argument  # noqa: E402
 from resident_package_policy import validate_adreno_handoff  # noqa: E402
 from ufs_layout import FULL  # noqa: E402
 
@@ -37,6 +38,16 @@ USB_START = b"[Q8BStart] Launching USB Fastboot"
 BOOT_TIMEOUT = 60
 
 
+def size_sparse_disk(disk, capacity):
+    # Probe sparseness before extending the temporary file to the full capacity.
+    if not stat.S_ISREG(os.fstat(disk.fileno()).st_mode):
+        raise ValueError("Expected a regular file")
+    disk.truncate(ESP_OFFSET)
+    if os.fstat(disk.fileno()).st_blocks * SECTOR >= ESP_OFFSET:
+        raise ValueError("Expected a sparse file")
+    disk.truncate(capacity)
+
+
 def write_gpt(disk, esp_size, *, full=True):
     # virtio-blk uses 512-byte LBAs. Preserve both 1 MiB margins of LUN 0.
     first = ESP_OFFSET // SECTOR
@@ -45,11 +56,7 @@ def write_gpt(disk, esp_size, *, full=True):
     backup = end + first - 1
     if esp_size <= 0 or esp_size % BLOCK or ESP_OFFSET + esp_size > LOG_LBA * BLOCK:
         raise ValueError("Invalid ESP extent")
-    disk.truncate(ESP_OFFSET)
-    info = os.fstat(disk.fileno())
-    if not stat.S_ISREG(info.st_mode) or info.st_blocks * SECTOR >= ESP_OFFSET:
-        raise ValueError("Expected a regular sparse file")
-    disk.truncate((backup + 1) * SECTOR)
+    size_sparse_disk(disk, (backup + 1) * SECTOR)
 
     if full:
         if esp_size != FULL.efi_blocks * BLOCK:
@@ -91,12 +98,12 @@ def restore_esp(disk, esp, size):
     disk.flush()
 
 
-def health_block(attempt):
+def health_block(attempt, *, layout=FULL):
     # Q8BBootHealth.h: SHLOG001 v5, three healthy samples committed by round four.
     block = bytearray(BLOCK)
     rounds = 4
-    struct.pack_into("<8sIIQQ8I6I", block, 0, b"SHLOG001", 5, 168, time.monotonic_ns(), LOG_LBA,
-                     LOG_BLOCKS, 1, 1024, 0, 1025, 16, 447, rounds,
+    struct.pack_into("<8sIIQQ8I6I", block, 0, b"SHLOG001", 5, 168, time.monotonic_ns(), layout.log_first,
+                     layout.log_blocks, 1, 1024, 0, 1025, 16, 447, rounds,
                      6, rounds, 0, 0, 0, 2)
     struct.pack_into("<4sIQIII", block, 256, b"QBH1", REQUIRED, attempt, 3, 2, REQUIRED)
     struct.pack_into("<I", block, 284, edl.crc32(block[:284]))
@@ -123,23 +130,43 @@ def read_file(disk, name):
     return fat(disk, "mcopy", Q8B + name, "-")
 
 
-def reports(disk):
+def q8b_files(disk):
     listing = fat(disk, "mdir", "-a", "-b", Q8B).decode().splitlines()
-    return {line.rsplit("/", 1)[-1].upper() for line in listing} & {PREBOOT, USB}
+    return {line.rsplit("/", 1)[-1].upper() for line in listing}
 
 
-def run_qemu(disk, edk2, failsafe):
-    # Only the virtio disk survives a cold boot. A fresh pipe belongs to this process alone.
+def reports(disk):
+    return q8b_files(disk) & {PREBOOT, USB}
+
+
+def detect_edk2():
+    return subprocess.check_output(["bash", "-ec", 'source "$1"\ndetect_qemu_edk2', "bash",
+                                    LIB / "common.sh"], text=True, timeout=10).strip()
+
+
+def run_qemu(disk, edk2, failsafe, *, nvme=None):
+    # Only the boot disk survives a cold boot. Each process gets fresh NVRAM and a pipe.
     nvram = Path(disk.name).with_name("vars.fd")
     with nvram.open("wb") as stream:
         stream.truncate(64 << 20)
     command = [
         "qemu-system-aarch64", "-M", "virt", "-cpu", "max,pauth-impdef=on", "-m", "16384",
         "-nic", "none", "-nographic", "-monitor", "none", "-no-reboot",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={edk2}",
-        "-drive", f"if=pflash,format=raw,file={nvram}",
-        "-drive", f"if=virtio,format=raw,file={disk.name}",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={str(edk2).replace(',', ',,')}",
+        "-drive", f"if=pflash,format=raw,file={str(nvram).replace(',', ',,')}",
     ]
+    image = str(disk.name).replace(",", ",,")
+    if nvme is None:
+        command += ["-drive", f"if=virtio,format=raw,file={image}"]
+    else:
+        # One controller with its implicit namespace 1. QEMU NVMe CLI (GPL-2.0)
+        # https://www.qemu.org/docs/master/system/devices/nvme.html
+        command += [
+            "-nodefaults", "-serial", "stdio",
+            "-drive", f"if=none,id=ssd,format=raw,file={image}",
+            "-device", "nvme,drive=ssd,serial=Q8BTEST,bootindex=1,"
+                       f"logical_block_size={nvme.sector_size},physical_block_size={nvme.sector_size}",
+        ]
     console = bytearray()
     deadline = time.monotonic() + BOOT_TIMEOUT
     markers = (HANDOFF, USB_START, b"Loader->Boot FAILED", b"[Q8BStart] USB Fastboot failed")
@@ -180,14 +207,26 @@ def run_qemu(disk, edk2, failsafe):
         validate_adreno_handoff(console.decode(errors="replace"))
 
 
-def boot(disk, edk2, args, attempts, count, *, accepted=False):
+def nvme_handoff_args(args, lines, nsid):
+    clocks = [line for line in lines if line.startswith("Q8B RTC:")]
+    if len(clocks) > 1 or any(word.partition("=")[0] == "q8b-rtc" for word in args.split()):
+        raise ValueError("Invalid NVMe firmware time source")
+    # A pre-RTC image has neither a sample nor the runtime argument.
+    stamp = clock_argument(clocks[0]) if clocks else ""
+    selected = args + stamp + f" q8b-nsid=0x{nsid:08x}"
+    if len(selected) + len(" q8b-boot=0x0000000000000000") >= 1024:
+        raise ValueError("NVMe handoff exceeds the DarwinBoot argument buffer")
+    return selected
+
+
+def boot(disk, edk2, args, attempts, count, *, accepted=False, nvme=None):
     # Remove both reports while QEMU is stopped, including any in the original ESP.
     for name in reports(disk):
         fat(disk, "mdel", Q8B + name)
     if reports(disk):
         raise ValueError("Stale EFI report survived deletion")
     failsafe = count == 3
-    run_qemu(disk, edk2, failsafe)
+    run_qemu(disk, edk2, failsafe, nvme=nvme)
     report = USB if failsafe else PREBOOT
     if reports(disk) != {report}:
         raise ValueError(f"Expected only a fresh {report}")
@@ -200,6 +239,13 @@ def boot(disk, edk2, args, attempts, count, *, accepted=False):
 
     expect("BOOT_FAIL.CNT", count)
     expect("BootHealth", "accepted" if accepted else None)
+    if nvme is not None:
+        media = [line for line in lines if line.startswith("[Q8BStart] NVMe ")]
+        expected = (f"[Q8BStart] NVMe nsid=1 bps={nvme.sector_size} last={nvme.sector_count - 1} "
+                    f"log4k={nvme.log_first} args={len(args)} stage=log status=0x0000000000000000 "
+                    f"ack={int(accepted)}")
+        if media != [expected]:
+            raise ValueError(f"{report} expected {expected}, got {media}")
     if failsafe:
         expect("USB Fastboot", "FASTBOOT_FAILSAFE")
         if read_attempt(read_file(disk, "BOOT_FAIL.CNT"), count) != attempts[-1]:
@@ -218,7 +264,8 @@ def boot(disk, edk2, args, attempts, count, *, accepted=False):
     if len(boot_args) != 1:
         raise ValueError("Expected one BootArgs line")
     match = re.fullmatch(r"BootArgs: (.+) q8b-boot=0x([0-9a-fA-F]{16})", boot_args[0])
-    if not match or match[1] != args or int(match[2], 16) != attempt:
+    selected = nvme_handoff_args(args, lines, 1) if nvme is not None else args
+    if not match or match[1] != selected or int(match[2], 16) != attempt:
         raise ValueError("BootArgs and BOOT_FAIL.CNT disagree")
     attempts.append(attempt)
     print(f"[qemu-boot-health] handoff #{len(attempts)}  attempt=0x{attempt:016x}  "
@@ -258,8 +305,7 @@ def main():
     try:
         if not stat.S_ISREG(image.lstat().st_mode):
             raise ValueError("Expected a regular esp.img")
-        edk2 = subprocess.check_output(["bash", "-ec", 'source "$1"\ndetect_qemu_edk2', "bash",
-                                       LIB / "common.sh"], text=True, timeout=10).strip()
+        edk2 = detect_edk2()
         with tempfile.TemporaryDirectory(prefix="qemu-boot-health-") as temp:
             with (Path(temp) / "disk.img").open("x+b") as disk, image.open("rb") as esp:
                 manifest = json.loads(image.with_name("build-info.json").read_bytes())

@@ -1,11 +1,12 @@
 # TLA+ 完备性校验规约说明
 
-TLA+ 用于**设计期完备性校验**。TLC 穷举下列 19 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
+TLA+ 用于**设计期完备性校验**。TLC 穷举下列 20 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
 | [UfsPartitionSafety.tla](./UfsPartitionSafety.tla) · [TLC 配置](./UfsPartitionSafety.cfg) | 独占 LUN 0、稀疏首装与重试、仅更新 ESP、旧版独立和双系统写保护 | `PartitionSafety`、`MaximalData`、`LegacySafety`、`SpiNorBootloaderImmutable`、`DualBootUbuntuImmutable`、`EarlyLoggerBounded`、`RootImageImmutableAtRuntime`、`EspMountSectorSize512`、`LoopDetachedOnPowerCycle`、`BackupBeforeMutate`、`LogIsolation`、`AccessCoverage`、`DeploymentSafety`、`SparseSafety`、`UpdateIdentity`、`PublicationOrder` 及下表两项活性 |
 | [UfsOwnershipHandoff.tla](./UfsOwnershipHandoff.tla) | UFSHC `0x01d84000` 权属交接、`apps_smmu` 1 MiB `CB[0]` 旁路、`BootLog` 与 panic 导出时序 | `MutualExclusionOwner`、`QuiesceBeforeRebind`、`SmmuBypassPreserved`、`PanicFlushOrder`、`NoCrashdumpWarmReset`、`EventuallyPersistsOnPanic` |
+| [NvmeBootStorage.tla](./NvmeBootStorage.tla) · [TLC 配置](./NvmeBootStorage.cfg) | 独立 NVMe 首装、UEFI 与 XNU 同盘交接、APFS 持久化及冷启健康回执 | `Geometry`、`Publication`、`ControllerSafety`、`WriteIsolation`、`Persistence`、`RaceCoverage`、`AccessOrder`、`Resolves` |
 | [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) | Docker/Host 构建、EDL 发布、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`FixedWindowBudget`、`NativeBootPolicy`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
 | [FastbootProtocol.tla](./FastbootProtocol.tla) | UEFI Fastboot 传输与状态机（`Idle`→`HandshakeOK`→`Downloading`→`ReadyToFlash`→`Flashing`→`ActionPending`）、任意断连恢复、`boot` 不覆写 `kernel.macho`、仅用 `ColdReset` | `NoPartialFlashCommit`、`NoStaleDownloadAfterDisconnect`、`KernelGoodPreservedOnRamBoot`、`ColdResetOnly`、`AlwaysReturnsToIdleOrAction` |
 | [UsbFastbootLifecycle.tla](./UsbFastbootLifecycle.tla) · [TLC 配置](./UsbFastbootLifecycle.cfg) | Q8B 一次性 Linux EFI stub、FunctionFS 断开与重连、ESP 单文件替换、超时及重启 | `BootSelection`、`EntryOrder`、`OneShot`、`NoStaleDownload`、`CompleteFilesOnly`、`OnlyRenamePublishes` 及下表五项活性 |
@@ -82,6 +83,21 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 19 个有限模型的
 - `Update` 从盘上读取主备 GPT v3 和完整的 4096 B NXSB，校验容器头、块大小与容量。系统全部匹配后只写 ESP，最后复核双表并逐字节比对操作前读到的 NXSB。允许已安装卷拥有自己的容器身份和事务号，同次操作中的任一变化均使更新验收失败。更新路径无需打开首装 Data 镜像。
 
 `Use` 覆盖三种布局的主机与运行时访问。双系统开发路径要求操作前备份，按 `bps=512` 挂载 ESP，进入运行阶段前卸载并解除 loop 绑定。双系统保护 Ubuntu 和主备 GPT，三种布局都保护 SPI-NOR、XBL 和 UEFI。
+
+## 独立 NVMe 启动与持久化
+
+[NvmeBootStorage](./NvmeBootStorage.tla) 从空盘首装走到两轮启动。每种 512 B、4Kn 逻辑扇区分别枚举 256 GiB、256 GiB 加一个原生扇区、实测 SN530 的 512,110,190,592 B、4,000,787,030,016 B。模型用整 MiB 数和余下的原生扇区数表示 LBA，保留物理末扇区，也让 4 TB 样本的地址运算落在 [TLC 整数范围](https://github.com/tlaplus/tlaplus/blob/master/tlatools/org.lamport.tlatools/src/tlc2/module/Naturals.java)内。所有区间左闭右开。
+
+| 阶段 | 检查内容 |
+| --- | --- |
+| 选盘 | 以 J3、NSID 1 为样例，绑定控制器路径、命名空间、介质身份、块长和容量。允许另一条路径上存在同布局 SSD 或 UFS。按句柄计数，同一路径的重复句柄、多个活动命名空间、缺盘和换盘均停止操作。所有写命令都须指向原 NVMe，禁止写入 UFS 和 SPI。见 [ESP 父盘定位](../../firmware/loader/boot_log_reader.h)。 |
+| 布局 | Data 从 17,305 MiB 延伸至整盘向下对齐 MiB 后减 33 MiB，随后是 32 MiB 的日志。512 B 与 4Kn 的主表含保护 MBR，分别占 34、6 个扇区，备表占 33、5 个扇区，表头位于物理末 LBA。写前拒绝尾部截断、越过隔离带、RAW 越界、容量不符和 32 位后端无法寻址的计划。见 [NVMe 布局](../../scripts/lib/nvme_layout.py)与 [UEFI 2.11 §5.3](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html)。 |
+| 首装 | 验证系统、早期日志头和启动日志头后使 Data 首块失效，校验其余 RAW 区段后提交 NXSB，依次写入 ESP、备 GPT、主 GPT。每步须同步并回读。逐步注入回读失败，另在备表完成后断电，此时 UEFI 拒绝从单表启动。 |
+| 有线提交与更新 | [主机](../../scripts/lib/nvme_tcp.py)与[板端](../../firmware/installer/nvme_install.c)核对目标指纹和计划。更新只读检查两份 GPT、NXSB 与完整系统后才可写 ESP。模型覆盖计划失配、旧数据异常、提交前断线、输入更换和 ESP 回读失败，约束更新中的安装写入范围仅为 ESP。 |
+| 交接 | UEFI 在选中盘的 ESP 记录启动尝试。退出启动服务后先停用旧队列。使用 ASM1182 时，依次恢复并回读上行口和下行口的总线主控位，任一跳失败均终止接管。根桥与端点确认后再建立 XNU 队列。Identify、双份 GPT、根卷父盘、NXSB 容量和唯一可写卷均须匹配。见 [UEFI 2.11 §7.4.6](https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html)、[控制器](../../board/package/Q8BNvmeHostController.h)、[上游队列交接设计与许可](https://github.com/Ken-u/UniXNU-orangepi5/blob/729ba25f4d67225ff3853ba1e435b95af97e59e3/package/Rk3588Nvme/NvmeHost.h)与 [XNU 分区校验](../../board/drivers/ShengUfs/RootLayout.h)。 |
+| 运行与冷启 | 以 APFS 首块或末块代表一次 FUA 写，排空并 Flush 后记录持久化结果。日志正文试写日志末块，[QBH1](../../board/package/Q8BBootHealth.h) 限于日志首个 4 KiB 块。越界、超时或同步失败阻止本轮发布。冷启忽略异盘、过期和旧 UFS 偏移的回执，重新接管并挂载后核对 Data 写入标记。 |
+
+`RaceCoverage` 在预检通过后的各操作之间检查一次拓扑变化是否可发生。模型假设发命令时能可靠复核介质身份，并把同步、回读和 GPT 校验抽象为结果。真实设备的换盘检测、在途 DMA、断电持久性和跨冷启文件内容仍需分别取证。
 
 ## 持久化 Data 与 launchd
 
@@ -205,6 +221,7 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 | USB boot · `RuntimeFaultReached`、`FailureReturns` | 运行故障用例必须先到达 `Panic`。另假设 panic 后的 `Restart` 弱公平，拒绝后会话最终超时或重启，固件能继续选择默认入口。独立布局的临时内核校验失败或 DarwinBoot 返回时直接尝试默认引导，假设常驻内核与配套文件可用。若删除失败且文件仍在，后续重启依赖外部恢复动作 `Cleanup` 弱公平，即再次选择 Q8BStart 前存储恢复并清除残留。 |
 | USB boot · `RestartReturns` | 成功运行和正常引导均可无限驻留。交接后若发生后续重启，固件最终回到原布局的默认入口。 |
 | UfsPartitionSafety · `DeploymentResolves`、`InterruptionCoverage` | `Next` 弱公平。安装和更新最终到达各场景指定的结果。GPT 写入中断后重新探测，撕裂或主备不一致时拒绝。重装时只写完备表就断电，或写完主表后断电，若双表已匹配则到达 `Recognized`。只有最终回读通过才到达 `Done`。主备 GPT 写入中断场景须实际到达对应写入阶段。 |
+| NvmeBootStorage · `Resolves` | `Next` 弱公平，假定各次 I/O 与控制器等待最终返回。正常路径须到达 `Resumed`，身份失配和写入故障须到达 `Rejected`。各安装回读故障须实际到达相应步骤，冷启丢失 Data 的场景须在接受健康回执后到达 `ReadData`。 |
 | PersistentDataBoot · `BootResolves`、`FreshAndResume`、`AutoReboots` | 对进行中的验收步骤施加弱公平。假设 I/O 最终返回，冷重启或固件回退能够完成，安排的下一轮确实发起。各轮到达默认入口，正常首启和续启都取得完整证据，故障续启保留 Data。独立布局在常驻文件可用、单次故障消失且满足续启条件时最终恢复。最后一次返回 Ubuntu 后可无限驻留。 |
 | PersistentDataBoot · `NativeBoot`、`NativeRefusal` | 假设设置助理在无故障时完成建账，单次读盘故障或建账中断后发起下一轮。正常首装与更新后启动均可进入登录，持久性参数或介质错误阻止挂载。 |
 | NativeApfsIO · `Resolves` | 假设每次 I/O 最终返回。所有请求到达预定的完成、错误或拒绝状态，重试场景必须经过指定的重试次数。 |
@@ -226,6 +243,9 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 # 相对项目根目录，使用本地 TLC
 python3.13 ./scripts/lib/verify_tla_conformance.py
 
+# 只运行独立 NVMe 模型
+python3 -B ./scripts/lib/verify_tla_conformance.py --model NvmeBootStorage
+
 # 宿主机入口
 ./unixnu verify-tla --backend host
 
@@ -240,6 +260,7 @@ make Q8B_BACKEND=docker verify-tla
 | 模型 | generated | distinct | 静态检查 |
 | --- | ---: | ---: | --- |
 | `UfsPartitionSafety` | 3790 | 1875 | `check_ufs_plan` 核对正式配置、主备 GPT 与 CRC、两份 rawprogram、空补丁、Data 独立打包、SHNGROOT v2、LUN 0 与板端建账。 |
+| `NvmeBootStorage` | 17373 | 14142 | `check_nvme_plan` 核对两种原生扇区、四组容量、物理末 LBA、APFS 几何、首装发布顺序和有线更新提交。 |
 | `PersistentDataBoot` | 6131 | 5859 | `check_data_boot` 核对原生挂载与旧版初始化的准入条件。三块 RAW 夹具使用真实稀疏解析和读回逻辑，模拟系统与 ESP 传输及模板目录检查，覆盖写入中断、重试和更新前后身份变化。 |
 | `NativeApfsIO` | 2356 | 2097 | `check_native_io` 比对驱动 GPT 表、分块边界、LUN、重试、FUA 和同步顺序。 |
 

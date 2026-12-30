@@ -191,13 +191,14 @@ def verify(package, media=None, *, install=True):
     return info, pieces
 
 
-def tools(package, work):
+def tools(package, work, *, loader=None):
     system = {"darwin": "macos", "linux": "linux"}.get(sys.platform)
     arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
     if not system or not arch:
         raise RuntimeError("The installer requires macOS or Linux on arm64 or x86_64")
     for name, expected in TOOL_PINS.items():
-        shutil.copyfile(package / name, work / name)
+        source = loader if name == LOADER and loader is not None else package / name
+        shutil.copyfile(source, work / name)
         if digest(work / name) != expected:
             raise ValueError(f"Installer tool changed: {name}")
     with zipfile.ZipFile(work / ARCHIVE) as archive:

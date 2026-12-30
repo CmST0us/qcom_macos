@@ -1,11 +1,12 @@
 /* Host-only EFI fixture. Every permitted read must target the selected
- * partition, even when another disk presents the same partition GUID. */
+ * disk, even when another namespace presents the same partition GUIDs. */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "boot_log_reader.h"
+#include "../../board/package/Q8BBootHealth.h"
 
 static const EFI_GUID esp_guid = {
     0xb8a21cc3, 0xff53, 0x4af4, {0xad, 0xb3, 0x67, 0x24, 0x15, 0xb8, 0xdb, 0xda}
@@ -32,16 +33,30 @@ struct device_path {
     EFI_DEVICE_PATH_PROTOCOL end;
 };
 
+#pragma pack(push, 1)
+struct nvme_path {
+    EFI_DEVICE_PATH_PROTOCOL pci;
+    UINT8 function, device;
+    EFI_DEVICE_PATH_PROTOCOL nvme;
+    UINT32 nsid;
+    UINT64 eui;
+    HARDDRIVE_DEVICE_PATH hd;
+    EFI_DEVICE_PATH_PROTOCOL end;
+};
+#pragma pack(pop)
+
 struct device {
     struct device_path path;
+    struct nvme_path nvme;
     EFI_DEVICE_PATH_PROTOCOL *base;
     EFI_BLOCK_IO_MEDIA media;
     EFI_BLOCK_IO_PROTOCOL io;
 };
 
 static struct device esp, userdata, extra, macos_system, macos_data, log_partition;
+static struct device disk, other;
 static struct boot_log_fixture {
-    EFI_HANDLE devices[5];
+    EFI_HANDLE devices[8];
     UINTN count;
     struct device *expected;
     EFI_HANDLE *handles;
@@ -49,9 +64,11 @@ static struct boot_log_fixture {
     UINTN pool_bytes;
     UINT64 relative, absolute_4k;
     EFI_STATUS locate_status, allocate_status, read_status;
-    unsigned reads;
+    unsigned reads, gpt_reads, change_after;
+    int nvme;
 } fixture;
 static UINT8 raw[4096];
+static struct boot_log_media observed;
 
 static EFI_STATUS handle_protocol(EFI_HANDLE handle, EFI_GUID *guid, void **out) {
     struct device *dev = handle;
@@ -116,9 +133,14 @@ static EFI_STATUS read_blocks(EFI_BLOCK_IO_PROTOCOL *io, UINT32 media_id, UINT64
     return fixture.read_status;
 }
 
+static EFI_STATUS calculate_crc(const void *data, UINTN bytes, UINT32 *out) {
+    *out = q8b_health_crc(data, (unsigned)bytes);
+    return EFI_SUCCESS;
+}
+
 static EFI_BOOT_SERVICES services = {
     .HandleProtocol = handle_protocol, .LocateHandleBuffer = locate_handles,
-    .AllocatePool = allocate_pool, .FreePool = free_pool
+    .AllocatePool = allocate_pool, .FreePool = free_pool, .CalculateCrc32 = calculate_crc
 };
 
 static void partition(struct device *dev, UINT32 number, const EFI_GUID *guid,
@@ -172,7 +194,8 @@ static EFI_STATUS attempt(void) {
     _Alignas(16) UINT8 output[sizeof(raw) + 2];
     memset(output, 0xa5, sizeof(output));
     UINT64 first_lba = UINT64_MAX;
-    EFI_STATUS status = read_boot_log(&services, &esp, output + 1, &first_lba);
+    observed = (struct boot_log_media){.nvme = fixture.nvme};
+    EFI_STATUS status = read_boot_log(&services, &esp, output + 1, &first_lba, &observed);
     assert(!fixture.pool && !fixture.handles);
     if (status == EFI_SUCCESS) {
         assert(fixture.reads == 1 && first_lba == fixture.absolute_4k);
@@ -188,6 +211,252 @@ static EFI_STATUS attempt(void) {
 static void reject_before_read(void) {
     assert(EFI_ERROR(attempt()));
     assert(!fixture.reads);
+}
+
+/* Construct the wire image independently of the loader's GPT structs.
+ * Keep only the two GPT regions and the health block in memory. */
+enum { TABLE_BYTES = 128 * 128, MIB = 1 << 20 };
+static UINT8 primary[TABLE_BYTES + 4096], backup[TABLE_BYTES + 4096];
+
+static void put32(UINT8 *dst, UINT32 value) { memcpy(dst, &value, sizeof(value)); }
+static void put64(UINT8 *dst, UINT64 value) { memcpy(dst, &value, sizeof(value)); }
+
+static void sign_header(UINT8 *header, const UINT8 *entries) {
+    put32(header + 88, q8b_health_crc(entries, TABLE_BYTES));
+    put32(header + 16, 0);
+    put32(header + 16, q8b_health_crc(header, 92));
+}
+
+static EFI_STATUS read_namespace(EFI_BLOCK_IO_PROTOCOL *io, UINT32 id, UINT64 lba,
+                                 UINTN bytes, void *buffer) {
+    assert(io == &disk.io && id == 17);
+    assert((uintptr_t)buffer % disk.media.IoAlign == 0);
+    if (bytes == sizeof(raw)) {
+        assert(fixture.gpt_reads == 2);
+        EFI_STATUS status = read_blocks(io, id, lba, bytes, buffer);
+        if (fixture.change_after == 3) disk.media.MediaId++;
+        return status;
+    }
+    assert(bytes == TABLE_BYTES + disk.media.BlockSize);
+    assert(fixture.gpt_reads < 2 && !fixture.reads);
+    assert(lba == (fixture.gpt_reads ? disk.media.LastBlock - TABLE_BYTES / disk.media.BlockSize : 1));
+    memcpy(buffer, fixture.gpt_reads ? backup : primary, bytes);
+    fixture.gpt_reads++;
+    if (fixture.change_after == fixture.gpt_reads) disk.media.MediaId++;
+    return EFI_SUCCESS;
+}
+
+static void nvme_path(struct device *dev) {
+    dev->nvme = (struct nvme_path){
+        .pci = {1, 1, {6, 0}}, .device = 4, .nvme = {3, 0x17, {16, 0}},
+        .nsid = 7, .eui = 0x0123456789abcdefULL, .hd = dev->path.hd,
+        .end = {END_DEVICE_PATH_TYPE, 0xff, {4, 0}}
+    };
+    dev->base = &dev->nvme.pci;
+}
+
+static void setup_nvme(UINT32 sector, UINT64 capacity) {
+    static const UINT8 guid[16] = {
+        0xe9, 0xa0, 0x84, 0x0e, 0x4e, 0x93, 0xd8, 0x4f, 0xbc, 0x73, 0x96, 0xb7, 0xc0, 0x83, 0x38, 0xac
+    };
+    assert(capacity % sector == 0);
+    const UINT64 last = capacity / sector - 1;
+    const UINT64 mib = MIB / sector;
+    const UINT64 log_mib = capacity / MIB - 33;
+    const UINT64 starts[] = {1, 513, 17305, log_mib, log_mib + 32};
+    struct device *parts[] = {&esp, &macos_system, &macos_data, &log_partition};
+    const EFI_GUID *ids[] = {&esp_guid, &system_guid, &data_guid, &log_guid};
+    memset(primary, 0, sizeof(primary));
+    for (unsigned i = 0; i < 4; i++) {
+        UINT64 first = starts[i] * mib, end = starts[i + 1] * mib;
+        partition(parts[i], i + 1, ids[i], first, end - first, sector);
+        nvme_path(parts[i]);
+        UINT8 *entry = primary + sector + i * 128;
+        memcpy(entry, &q8b_full[i].type, 16);
+        memcpy(entry + 16, ids[i], 16);
+        put64(entry + 32, first);
+        put64(entry + 40, end - 1);
+        for (unsigned n = 0; q8b_full[i].name[n]; n++) entry[56 + 2 * n] = q8b_full[i].name[n];
+    }
+    memcpy(primary, "EFI PART", 8);
+    put32(primary + 8, 0x10000);
+    put32(primary + 12, 92);
+    put64(primary + 24, 1);
+    put64(primary + 32, last);
+    put64(primary + 40, mib);
+    put64(primary + 48, starts[4] * mib - 1);
+    memcpy(primary + 56, guid, sizeof(guid));
+    put64(primary + 72, 2);
+    put32(primary + 80, 128);
+    put32(primary + 84, 128);
+    sign_header(primary, primary + sector);
+    memcpy(backup, primary + sector, TABLE_BYTES);
+    UINT8 *mirror = backup + TABLE_BYTES;
+    memcpy(mirror, primary, sector);
+    put64(mirror + 24, last);
+    put64(mirror + 32, 1);
+    put64(mirror + 72, last - TABLE_BYTES / sector);
+    sign_header(mirror, backup);
+
+    disk = (struct device){
+        .media = {.MediaId = 17, .MediaPresent = TRUE, .BlockSize = sector,
+                  .LastBlock = last, .IoAlign = 65536, .ReadOnly = TRUE},
+        .io = {.Media = &disk.media, .ReadBlocks = read_namespace}
+    };
+    nvme_path(&disk);
+    disk.nvme.hd.Header = disk.nvme.end;
+    other = disk;
+    other.base = &other.nvme.pci;
+    other.io.Media = &other.media;
+    other.nvme.nsid++;
+    fixture = (struct boot_log_fixture){
+        .nvme = 1, .expected = &disk, .absolute_4k = log_mib * 256, .relative = log_mib * mib,
+        .devices = {&other, &esp, &disk, &log_partition, &macos_data, &macos_system}, .count = 6
+    };
+}
+
+static void test_j3_path(void) {
+    /* VenHw/PcieRoot(2)/Pci(0,0)/Pci(0,0)/Pci(3,0)/Pci(0,0)/NVMe(1)/HD(1,...). */
+    UINT8 path[20 + 12 + 4 * 6 + 16 + sizeof(HARDDRIVE_DEVICE_PATH)] = {1, 4, 20, 0};
+    const UINT8 acpi[] = {2, 1, 12, 0, 0xd0, 0x41, 8, 0x0a, 2, 0, 0, 0};
+    memcpy(path + 20, acpi, sizeof(acpi));
+    for (unsigned i = 0; i < 4; i++) {
+        const UINT8 hop[] = {1, 1, 6, 0, 0, i == 2 ? 3 : 0};
+        memcpy(path + 32 + 6*i, hop, sizeof(hop));
+    }
+    const UINT8 ns[16] = {3, 0x17, 16, 0, 1};
+    memcpy(path + 56, ns, sizeof(ns));
+    struct boot_log_partition part = {.path = (void *)path, .hd = (void *)(path + 72)};
+    struct boot_log_media media = {.nvme = 1};
+    assert(boot_log_namespace(&part, &media) && media.nsid == 1);
+    path[28] = 5;
+    assert(!boot_log_namespace(&part, &media));
+    path[28] = 2;
+    path[49] = 7;
+    assert(!boot_log_namespace(&part, &media));
+    memcpy(path + 44, ns, sizeof(ns));
+    part.hd = (void *)(path + 60);
+    assert(boot_log_namespace(&part, &media));
+    path[42] = 1;
+    assert(!boot_log_namespace(&part, &media));
+}
+
+static void test_nvme(UINT32 sector) {
+    const UINT64 capacities[] = {
+        127984992256ULL, 256ULL << 30, 512110190592ULL, 1000204886016ULL, 4000787030016ULL,
+        (4ULL << 40) + sector, (32ULL << 40) - sector
+    };
+    for (UINTN i = 0; i < sizeof(capacities) / sizeof(capacities[0]); i++) {
+        setup_nvme(sector, capacities[i]);
+        assert(attempt() == EFI_SUCCESS && fixture.gpt_reads == 2);
+        assert(observed.verified && observed.nsid == 7 && observed.block_size == sector);
+        assert(observed.last_lba == capacities[i] / sector - 1);
+    }
+
+    const UINT64 capacity = (4ULL << 40) + sector;
+    setup_nvme(sector, capacity);
+    fixture.count = 3; /* No partition handles apart from the ESP. */
+    esp.nvme.eui = disk.nvme.eui = 0;
+    assert(attempt() == EFI_SUCCESS);
+    setup_nvme(sector, capacity);
+    other.nvme.nsid = disk.nvme.nsid;
+    other.nvme.device++;
+    assert(attempt() == EFI_SUCCESS);
+    setup_nvme(sector, capacity);
+    other.nvme.nsid = disk.nvme.nsid;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    disk.nvme.eui++;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    disk.nvme.nsid++;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    disk.nvme.device++;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    esp.nvme.nsid = disk.nvme.nsid = 0;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    esp.nvme.nsid = disk.nvme.nsid = UINT32_MAX;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    esp.nvme.nvme.SubType = 0x19;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    esp.nvme.pci = disk.nvme.pci = (EFI_DEVICE_PATH_PROTOCOL){3, 0x19, {6, 0}};
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    esp.nvme.hd.PartitionStart++;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    macos_data.nvme.hd.PartitionSize--;
+    macos_data.media.LastBlock--;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    fixture.devices[fixture.count++] = &log_partition;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    disk.media.LastBlock = UINT64_MAX / sector;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    disk.media.LastBlock = (UINT64)17338 * MIB / sector - 1;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    disk.media.LogicalPartition = TRUE;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    disk.media.BlockSize = sector == 512 ? 4096 : 512;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    disk.media.IoAlign = 12;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    fixture.nvme = 0;
+    reject_before_read();
+    assert(!fixture.gpt_reads);
+    setup_full(sector);
+    fixture.nvme = 1;
+    reject_before_read();
+
+    /* Re-sign damaged headers and tables so CRC alone cannot pass a bad
+     * disk identity, extent, type, label, attribute or extra partition. */
+    const unsigned fields[] = {8, 12, 20, 24, 32, 40, 48, 56, 72, 80, 84};
+    for (UINTN i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        setup_nvme(sector, capacity);
+        primary[fields[i]] ^= 1;
+        sign_header(primary, primary + sector);
+        reject_before_read();
+        assert(fixture.gpt_reads == 1 && !observed.verified);
+    }
+    const unsigned entries[] = {0, 128 + 16, 256 + 40, 384 + 32, 384 + 48, 384 + 57, 512};
+    for (UINTN i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+        setup_nvme(sector, capacity);
+        backup[entries[i]] ^= 1;
+        sign_header(backup + TABLE_BYTES, backup);
+        reject_before_read();
+        assert(fixture.gpt_reads == 2 && !observed.verified);
+    }
+    setup_nvme(sector, capacity);
+    primary[16] ^= 1;
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    backup[TABLE_BYTES + 88] ^= 1;
+    put32(backup + TABLE_BYTES + 16, 0);
+    put32(backup + TABLE_BYTES + 16, q8b_health_crc(backup + TABLE_BYTES, 92));
+    reject_before_read();
+    setup_nvme(sector, capacity);
+    fixture.read_status = EFI_TIMEOUT;
+    assert(attempt() == EFI_TIMEOUT && fixture.reads == 1 && observed.verified);
+    for (unsigned transfer = 1; transfer <= 3; transfer++) {
+        setup_nvme(sector, capacity);
+        fixture.change_after = transfer;
+        assert(attempt() == BOOT_LOG_MEDIA_CHANGED && !observed.verified);
+        assert(fixture.gpt_reads + fixture.reads == transfer);
+    }
+    setup_nvme(sector, capacity);
+    fixture.read_status = BOOT_LOG_NO_MEDIA;
+    assert(attempt() == BOOT_LOG_NO_MEDIA && !observed.verified);
 }
 
 static void test_read(void) {
@@ -437,8 +706,11 @@ int main(void) {
     test_identity();
     test_dedicated_log(4096);
     test_dedicated_log(512);
+    test_j3_path();
+    test_nvme(4096);
+    test_nvme(512);
     test_bounds();
     test_errors();
-    puts("PASS: dedicated and legacy boot logs, identity, bounds, aligned 4K/512 reads and failures");
+    puts("PASS: NVMe namespace, both GPTs, UFS dedicated and legacy logs, aligned 4K/512 reads and failures");
     return 0;
 }

@@ -10,6 +10,8 @@ BUILD_COMPONENTS := plan why defconfig clean-build firmware build-uefi build-dar
     lavapipe-driver turnip-driver adreno-metal-bundle cpu-metal-runtime adreno-runtime \
     radio-runtime video-runtime test-cpu-metal-render stage esp-image edl-bundle fastboot-bundle \
     release os-release verify-release os-package commissioning-esp rehearse-install rehearse-esp-upgrade \
+    nvme-release nvme-esp nvme-commissioning-esp nvme-installer qemu-nvme qemu-nvme-installer \
+    nvme-probe nvme-install nvme-update nvme-capture \
     qemu-smoke qemu-fastboot qemu-usb-boot qemu-boot-health os-install os-update \
     flash-edl flash-fastboot flash-adb-dev usb-smoke usb-boot-smoke
 

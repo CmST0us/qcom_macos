@@ -1,9 +1,11 @@
 """Check the native APFS ESP, commissioning copy and historical RAM payloads."""
 from contextlib import ExitStack
+import gzip
 import hashlib
 import importlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import unittest
@@ -11,16 +13,20 @@ from unittest.mock import patch
 from uuid import UUID
 
 from test_resident_package_policy import ROOT, UNIXNU, adreno_stage_fixture, legacy_data_payload
+from test_resident_release_verify import efi_fixture
 from mk_edl_bundle import validate_adreno_esp
 import mk_esp_image as esp
 from ufs_layout import DATA_IMAGE, FULL
 
+with patch.object(sys, "path", [str(ROOT / "scripts/30-storage"), *sys.path]):
+    bench = importlib.import_module("build-commissioning-esp")
+
 
 class AdrenoEspTests(unittest.TestCase):
     def setUp(self):
-        stack = ExitStack()
-        self.addCleanup(stack.close)
-        self.stage, _, _ = stack.enter_context(adreno_stage_fixture(usb_host=True, dpu_mode=3, video=True))
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stage, _, _ = self.stack.enter_context(adreno_stage_fixture(usb_host=True, dpu_mode=3, video=True))
         self.root = self.stage.parent
         self.image = self.root / "release/esp.img"
         self.manifest = json.loads((self.stage / "manifest.json").read_bytes())
@@ -44,18 +50,44 @@ class AdrenoEspTests(unittest.TestCase):
         self.assertEqual(set(manifest["adt_memory_map"]), {"TrustCache", "RootPolicies", "GpuAddon"})
         esp.adreno_stage_metadata(payload, manifest, usb_host=True, dpu_mode=3, video=True)
 
-    def test_native_fat_and_commissioning_copy(self):
+    def build_native_image(self, *, nvme=False):
         config = ROOT / "configs/q8b_macos27_edl_adreno_defconfig"
-        # Limit the FAT32 fixture to 40 MiB while exercising the normal CLI and readback.
-        small = dict(esp.image_config(config, 3), Q8B_ESP_SIZE_MIB="40")
-        for name in ("Q8BStart.efi", "DarwinBoot.efi", "Q8BFastboot.efi", "usb.efi", "usb.dtb", "usb.cpio.gz"):
-            (self.root / name).write_bytes(name.encode())
+        start = ("[Q8BStart]".encode("utf-16le") + b"BootHealth: accepted [Q8BStart] NVMe nsid="
+                 + UUID(FULL.partitions()[-1]["guid"]).bytes_le)
+        firmware = {"Q8BStart.efi": efi_fixture(start), "DarwinBoot.efi": efi_fixture(b"DARWINBOOT"),
+                    "Q8BFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
+                    "usb.efi": b"recovery", "usb.dtb": b"board",
+                    "usb.cpio.gz": gzip.compress(b"070701cannot clear standalone boot counter")}
+        for name, data in firmware.items():
+            (self.root / name).write_bytes(data)
         args = ["mk_esp_image.py", "--config", str(config), "--firmware-dir", str(self.root),
                 "--stage-dir", str(self.stage), "--usb-dir", str(self.root), "--usb-host", "--dpu", "3",
                 "--video", "--out", str(self.image)]
-        with patch.object(esp, "image_config", return_value=small), patch.object(sys, "argv", args):
+        if nvme:
+            args.append("--nvme")
+        # Limit the FAT32 fixture to 40 MiB while exercising the normal CLI and readback.
+        small = dict(esp.image_config(config, 3), Q8B_ESP_SIZE_MIB="40")
+        self.stack.enter_context(patch.object(esp, "image_config", return_value=small))
+        with patch.object(sys, "argv", args):
             self.assertEqual(esp.main(), 0)
-        meta = json.loads(self.image.with_suffix(".json").read_bytes())
+        pins = {name: (name, hashlib.sha256(firmware[name]).hexdigest()) for name in ("usb.efi", "usb.dtb")}
+        self.stack.enter_context(patch.dict(bench.RELEASE["USB_BLOBS"], pins))
+        return json.loads(self.image.with_suffix(".json").read_bytes())
+
+    def commissioning_kernel(self, kernel):
+        out = self.root / "commissioning"
+        work = out / "work"
+        (work / "kernel").mkdir(parents=True, exist_ok=True)
+        (work / "kernel/kernel.macho").write_bytes(kernel)
+        (work / "kernel/kernel.json").write_text(json.dumps({"candidate_sha256": hashlib.sha256(kernel).hexdigest()}))
+        policies = work / "tree/build/sheng-source-storage/root-policies.bin"
+        policies.parent.mkdir(parents=True, exist_ok=True)
+        policies.write_bytes(self.payload["kernel.macho.vroot"])
+        self.stack.enter_context(patch.multiple(bench, ROOT=self.root, OUT=out, OUTPUT=out / "bench-esp.img", WORK=work))
+        return policies
+
+    def test_native_fat_and_commissioning_copy(self):
+        meta = self.build_native_image()
         self.assertEqual(meta["layout_version"], 3)
         self.assertIs(meta["has_data_ramdisk"], False)
         self.assertEqual(meta["fat_bps"], 512)
@@ -65,29 +97,80 @@ class AdrenoEspTests(unittest.TestCase):
         self.assertEqual(meta["storage"]["data_pages"], 26_807_808)
         self.assertEqual(validate_adreno_esp(self.image, meta, usb_host=True, dpu_mode=3, video=True), self.payload)
 
-        with patch.object(sys, "path", [str(ROOT / "scripts/30-storage"), *sys.path]):
-            bench = importlib.import_module("build-commissioning-esp")
-        out = self.root / "commissioning"
-        output = out / "bench-esp.img"
-        work = out / "work"
         kernel = self.payload["kernel.macho"] + b"q8b-commission\0q8b-boot\0QBH1 attempt= RESTART ERR"
-        (work / "kernel").mkdir(parents=True)
-        (work / "kernel/kernel.macho").write_bytes(kernel)
-        (work / "kernel/kernel.json").write_text(json.dumps({"candidate_sha256": hashlib.sha256(kernel).hexdigest()}))
-        policies = work / "tree/build/sheng-source-storage/root-policies.bin"
-        policies.parent.mkdir(parents=True)
-        policies.write_bytes(self.payload["kernel.macho.vroot"])
+        policies = self.commissioning_kernel(kernel)
         info = dict(meta, sha256={"esp.img": meta["sha256"]})
-        with (patch.multiple(bench, ROOT=self.root, OUT=out, OUTPUT=output, WORK=work),
-              patch.dict(bench.RELEASE, verify_release=lambda release: (info, True))):
+        with patch.dict(bench.RELEASE, verify_release=lambda release: (info, True)):
             bench.build(self.image.parent)
             self.assertEqual(esp.sha256_file(self.image), meta["sha256"])
             expected = self.payload["BOOT_ARGS.TXT"].rstrip() + b" q8b-commission=1 log-sys=1 exec-log=1\n"
-            self.assertEqual(esp.read_adreno_esp(output, usb_fastboot=True),
+            self.assertEqual(esp.read_adreno_esp(bench.OUTPUT, usb_fastboot=True),
                              {**self.payload, "kernel.macho": kernel, "BOOT_ARGS.TXT": expected})
             policies.write_bytes(b"other")
             with self.assertRaisesRegex(ValueError, "根卷策略"):
                 bench.build(self.image.parent)
+
+    def test_nvme_commissioning_preserves_verified_release_and_ufs_output(self):
+        from extract_raw_windows import inputs
+
+        _, windows, policies = inputs()
+        index = struct.pack("<8s9Q", b"VROOTB01", 1, 3, 1712, 80, 544, 624, 544, 1168, 544)
+        self.payload["kernel.macho.vroot"] = index + b"".join(policies[w.name]["manifest.header.bin"] for w in windows)
+        self.payload["kernel.macho"] += (b"Q8B NVMe layout v3 q8b-nvme\0q8b-nsid\0[q8b-nvme-pcie] ASM1182 q8b-boot\0"
+                                         + policies["OS"]["trusted-key.bin"])
+        for name in ("kernel.macho", "kernel.macho.vroot"):
+            data = self.payload[name]
+            (self.stage / name).write_bytes(data)
+            self.manifest["files"][name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        (self.stage / "manifest.json").write_text(json.dumps(self.manifest))
+        meta = self.build_native_image(nvme=True)
+        kernel = self.payload["kernel.macho"] + b"q8b-commission\0QBH1 attempt= RESTART ERR"
+        self.commissioning_kernel(kernel)
+        bench.OUTPUT.write_bytes(b"existing UFS image")
+        output = bench.OUT / "nvme-esp.img"
+        receipt = self.image.with_suffix(".json")
+        before = receipt.read_bytes()
+        bench.build(self.image.parent, nvme=True)
+        self.assertEqual(esp.sha256_file(self.image), meta["sha256"])
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual(bench.OUTPUT.read_bytes(), b"existing UFS image")
+        expected = self.payload["BOOT_ARGS.TXT"].rstrip() + b" q8b-nvme=1 q8b-commission=1 log-sys=1\n"
+        expected = expected.replace(b" offline-legacy-validate=1 ", b" ")
+        self.assertEqual(esp.read_adreno_esp(output, usb_fastboot=True),
+                         {**self.payload, "kernel.macho": kernel, "BOOT_ARGS.TXT": expected})
+        for name in ("NVME-LICENSE.TXT", "Q8BStart.efi", "usb.cpio.gz"):
+            source, copy = (esp.run_mtools(["mcopy", "-i", str(path), f"::/EFI/Q8B/{name}", "-"], binary=True)
+                            for path in (self.image, output))
+            self.assertEqual(source, copy, name)
+        previous = esp.sha256_file(output)
+        graphics = meta["native_graphics"].copy()
+        graphics["boot_args"] = graphics["boot_args"].replace("q8v=1", "q8v=0")
+        receipt.write_text(json.dumps(dict(meta, native_graphics=graphics)))
+        with self.assertRaisesRegex(SystemExit, "metadata"):
+            bench.build(self.image.parent, nvme=True)
+        receipt.write_text(json.dumps(dict(meta, sha256="0" * 64)))
+        with self.assertRaisesRegex(ValueError, "发布镜像"):
+            bench.build(self.image.parent, nvme=True)
+        receipt.write_bytes(before)
+        self.commissioning_kernel(kernel.replace(b"q8b-nsid", b"missing"))
+        with self.assertRaisesRegex(ValueError, "NVMe 或 PCIe"):
+            bench.build(self.image.parent, nvme=True)
+        self.assertEqual(esp.sha256_file(output), previous)
+
+    def test_nvme_commissioning_reserves_clock_namespace_attempt_and_nul(self):
+        base = "q8b-nvme=1 offline-legacy-validate=1 ".ljust(943, "a")
+        args = bench.commissioning_args(base, nvme=True)
+        self.assertTrue(args.endswith(b" q8b-commission=1 log-sys=1\n"))
+        self.assertNotIn(b"offline-legacy-validate=", args)
+        self.assertEqual(len(bench.NVME_SUFFIX), 75)
+        extra = "x" * (1023 - len(bench.NVME_SUFFIX) - len(args.rstrip()))
+        limit = bench.commissioning_args(base + extra, nvme=True)
+        self.assertEqual(len(limit.rstrip()), 948)
+        self.assertEqual(len(limit.rstrip() + bench.NVME_SUFFIX + b"\0"), 1024)
+        with self.assertRaisesRegex(ValueError, "NSID"):
+            bench.commissioning_args(base + extra + "x", nvme=True)
+        with self.assertRaisesRegex(ValueError, "log-sys"):
+            bench.commissioning_args("q8b-nvme=1 log-sys=0", nvme=True)
 
     def test_readback_detects_legacy_and_rejects_mixed_payloads(self):
         self.image.parent.mkdir()

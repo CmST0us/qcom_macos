@@ -16,6 +16,7 @@ DRIVER = TESTS.parent
 REPO = DRIVER.parents[2]
 sys.path.insert(0, str(REPO / "scripts/lib"))
 from ufs_layout import BLOCK, FULL  # noqa: E402
+from nvme_layout import NvmeLayout  # noqa: E402
 
 
 def sections_of(path, sections):
@@ -198,6 +199,12 @@ def main():
         run("legacy", old, 1024)
         run("dual", legacy(original, True), 1024)
         run("reserve", old, 32)
+        for sector in (512, 4096):
+            for capacity in (1_000_204_886_016, 4_000_787_030_016):
+                disk = NvmeLayout(sector, capacity // sector + 3)
+                geometry = struct.pack("<3Q", sector, disk.sector_count, disk.data_pages)
+                run("nvme", geometry + b"".join(disk.gpt()) + superblock(blocks=disk.data_pages))
+        print("PASS: NVMe GPT, APFS Data and log bounds for 512 B and 4Kn namespaces", flush=True)
         print(f"PASS: Q8B GPT v3, {len(invalid)} malformed tables, {len(bad_nx)} invalid NXSBs, "
               "native APFS publication, volume lookup, direct I/O, log isolation and legacy layouts", flush=True)
 

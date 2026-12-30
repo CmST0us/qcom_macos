@@ -10,7 +10,7 @@ import sys
 
 from board_config import config_path, parse_kv_config, selected_config
 from build_graph import Engine, Task, read_receipt, replace_text, workspace_lock
-from build_plan import DEVICE, IPSW, Plan, Workspace
+from build_plan import DEVICE, IPSW, NVME_DEVICE, Plan, Workspace
 from build_runner import Runner
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -200,7 +200,9 @@ def parse_args(argv):
   unixnu build firmware stage
   unixnu why firmware
   unixnu build --backend docker
-  unixnu os-install --dry-run""")
+  unixnu os-install --dry-run
+  unixnu build nvme-release --backend docker
+  unixnu nvme-probe""")
     commands = parser.add_subparsers(dest="command", title="命令", metavar="COMMAND",
                                      parser_class=partial(argparse.ArgumentParser, allow_abbrev=False))
     board = commands.add_parser("target", help="列出、选择或查看板级配置")
@@ -221,6 +223,24 @@ def parse_args(argv):
     prepare.add_argument("--firmware-dir", metavar="DIR", help="板级原件所在的目录，默认使用下载目录")
     prepare.add_argument("--system-dir", metavar="DIR", help="三份系统 DMG 所在的目录，默认使用项目 IPSW 缓存")
     commands.add_parser("ufs-layout", help="查看 UFS 分区布局")
+    for name, help_text in (("nvme-probe", "只读查询 J3 上的 NVMe 容量及分区"),
+                            ("nvme-capture", "只读回收 NVMe 启动回执，核对相邻两次冷启动"),
+                            ("nvme-install", "在 J3 上安装 macOS 并新建全容量 APFS Data"),
+                            ("nvme-update", "核验同版系统并更新 J3 的 EFI，保留 Data")):
+        command = commands.add_parser(name, help=help_text, description=help_text)
+        command.add_argument("--location", help="macOS USB locationID 或 Linux sysfs 端口")
+        if name == "nvme-capture":
+            command.add_argument("--output", required=True, help="本次启动回执的新目录")
+            command.add_argument("--previous", help="前一次冷启动的回执目录")
+        if name in ("nvme-install", "nvme-update"):
+            command.add_argument("--tcp", metavar="BOARD_IP", help="使用目标板 UEFI 有线 IPv4 地址")
+            command.add_argument("--peer-ip", help="使用源地址转换时，板端看到的发送主机 IPv4 地址")
+            command.add_argument("--disk", help="板端 Q8BNvmeInstall.efi 打印的扇区大小:扇区数:指纹")
+            group = command.add_mutually_exclusive_group()
+            group.add_argument("--yes", action="store_true", help="写入已指定的 NVMe")
+            group.add_argument("--dry-run", action="store_true", help="仅核验本地镜像（默认）")
+        if name == "nvme-install":
+            command.add_argument("--data-image", help="预制的匹配容量的新 APFS 稀疏卷，默认在 Mac 上自动制卷")
     docker = commands.add_parser("docker", help="构建镜像或进入容器 Shell")
     docker.add_argument("action", choices=("build", "shell"))
     docker.add_argument("stage", choices=("sdk-lite", "full-xnu"), nargs="?")
@@ -282,6 +302,27 @@ def dispatch(argv, env):
         view = None if args.command == "build" else args.command
         run_graph(goals, env, view=view, output="json" if args.json else "text",
                   commands=args.commands or getattr(args, "dry_run", False))
+    elif args.command in NVME_DEVICE:
+        flags = []
+        if args.location is not None:
+            flags.extend(("--location", args.location))
+        if args.command == "nvme-capture":
+            flags.extend(("--output", args.output))
+            if args.previous:
+                flags.extend(("--previous", args.previous))
+        if args.command in ("nvme-install", "nvme-update"):
+            if args.peer_ip is not None and args.tcp is None:
+                raise ValueError("--peer-ip requires --tcp")
+            if (args.tcp is None) != (args.disk is None) or (args.tcp is not None and args.location is not None):
+                raise ValueError("Use --tcp BOARD_IP and --disk together, or --location for EDL")
+            if args.tcp is not None:
+                flags.extend(("--tcp", args.tcp, "--disk", args.disk))
+                if args.peer_ip is not None:
+                    flags.extend(("--peer-ip", args.peer_ip))
+            flags.append("--yes" if args.yes else "--dry-run")
+        if getattr(args, "data_image", None) is not None:
+            flags.extend(("--data-image", args.data_image))
+        run_graph({args.command}, env, commands=args.commands, device_args=flags)
     elif args.command in ("os-install", "os-update"):
         flags = ["--yes"] if args.yes else ["--dry-run"]
         if args.location is not None:

@@ -32,6 +32,18 @@ import apfs_partition as apfs  # noqa: E402
 from ufs_layout import BLOCK, DATA_IMAGE, FULL  # noqa: E402
 
 
+def _data_blocks(data_bytes):
+    """Data is specified in bytes on both 512-byte and 4Kn media."""
+    if data_bytes is None:
+        return FULL.data_pages
+    # Apple File System Reference, p. 39, NX_MINIMUM_CONTAINER_SIZE.
+    if (type(data_bytes) is not int or not (1 << 20) <= data_bytes <= apfs.MAX_BLOCKS * BLOCK
+            or data_bytes % BLOCK):
+        raise ValueError(f"--data-bytes requires a {BLOCK}-byte aligned APFS partition of "
+                         f"at least 1 MiB and at most {apfs.MAX_BLOCKS} blocks")
+    return data_bytes // BLOCK
+
+
 def _check_inputs():
     if sys.platform != "darwin":
         raise ValueError("Creating APFS Data requires macOS")
@@ -155,19 +167,19 @@ def _populate(source, mount):
                 time.sleep(0.1)
 
 
-def _check_store(raw, store, image, writable):
+def _check_store(raw, store, image, writable, data_bytes):
     if _store(image) != store:
         raise ValueError("Temporary APFS disk image binding changed")
     info = _query("diskutil", "info", "-plist", store)
     if (info["DeviceIdentifier"] != store or info["ParentWholeDisk"] != store
             or info["VirtualOrPhysical"] != "Virtual" or info["BusProtocol"] != "Disk Image"
-            or info.get("Mounted") or info.get("MountPoint") or info["Size"] != FULL.data_bytes
+            or info.get("Mounted") or info.get("MountPoint") or info["Size"] != data_bytes
             or info["TotalSize"] != raw.stat().st_size or info["TotalSize"] != info["Size"]
             or info["Writable"] is not writable or image["writeable"] is not writable):
         raise ValueError("Expected a private full-length raw disk image")
 
 
-def _check_mount(mount, store):
+def _check_mount(mount, store, data_bytes):
     info = _query("diskutil", "info", "-plist", str(mount))
     ref = info["ParentWholeDisk"]
     container, = _query("diskutil", "apfs", "list", "-plist", ref)["Containers"]
@@ -176,7 +188,7 @@ def _check_mount(mount, store):
     if (not re.fullmatch(r"disk[0-9]+", ref) or ref == store
             or not re.fullmatch(ref + r"s[1-9][0-9]*", info["DeviceIdentifier"])
             or container["ContainerReference"] != ref or physical["DeviceIdentifier"] != store
-            or container["CapacityCeiling"] != FULL.data_bytes or volume["Name"] != "Data"
+            or container["CapacityCeiling"] != data_bytes or volume["Name"] != "Data"
             or info["DeviceIdentifier"] != volume["DeviceIdentifier"] or volume.get("Encryption")
             or volume.get("Locked") or volume.get("Roles") or info["MountPoint"] != str(mount)
             or not mount.is_mount() or info.get("GlobalPermissionsEnabled") is False):
@@ -184,7 +196,11 @@ def _check_mount(mount, store):
 
 
 @contextmanager
-def _attach(raw, *, mount=None, readonly=False):
+def _attach(raw, *, data_bytes=None, mount=None, readonly=False):
+    size = _data_blocks(data_bytes) * BLOCK
+    info = raw.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        raise ValueError("Expected a regular raw file of the requested Data size")
     args = ["hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage", "-nobrowse", "-plist"]
     if readonly:
         args.append("-readonly")
@@ -197,9 +213,9 @@ def _attach(raw, *, mount=None, readonly=False):
     try:
         store = _store(_query(*args, str(raw)))
         image, = _images(raw)
-        _check_store(raw, store, image, not readonly)
+        _check_store(raw, store, image, not readonly, size)
         if mount is not None:
-            _check_mount(mount, store)
+            _check_mount(mount, store, size)
             if bool(os.statvfs(mount).f_flag & os.ST_RDONLY) != readonly:
                 raise ValueError("Unexpected APFS mount access")
         elif any(entity.get("mount-point") for entity in image["system-entities"]):
@@ -218,12 +234,13 @@ def _attach(raw, *, mount=None, readonly=False):
                 raise ValueError("Temporary disk image still attached")
 
 
-def _runs(source, size, descriptors):
+def _runs(source, size, descriptors, nx):
     """Include the complete checkpoint ring, even where the backing file has holes."""
     fd = source.fileno()
     position = 0
     runs = []
     used = 0
+    checkpoint = None
     while position < size:
         try:
             start = os.lseek(fd, position, os.SEEK_DATA)
@@ -240,9 +257,12 @@ def _runs(source, size, descriptors):
             if len(chunk) != length:
                 raise ValueError("Raw APFS volume changed during packing")
             for offset in range(0, length, BLOCK):
-                if chunk[offset:offset + BLOCK] == apfs.ZERO:
+                page = chunk[offset:offset + BLOCK]
+                if page == apfs.ZERO:
                     continue
                 block = (base + offset) // BLOCK
+                if descriptors[0] <= block < descriptors[1] and page[8:32] == nx[8:32]:
+                    checkpoint = page
                 if runs and runs[-1][1] == block:
                     runs[-1][1] += 1
                 else:
@@ -256,6 +276,10 @@ def _runs(source, size, descriptors):
     # A previous installation may have newer, valid checkpoints in slots
     # that are empty on this volume. APFS examines the entire descriptor area.
     runs.append(list(descriptors))
+    # A zero continuation still belongs to the checksummed object. DONT_CARE
+    # would leave stale bytes at this address on a previously used SSD.
+    if checkpoint is not None:
+        runs.extend([addr, addr + 1] for addr in apfs.checkpoint_data(nx, checkpoint))
     merged = []
     for start, end in sorted(runs):
         if merged and start <= merged[-1][1]:
@@ -276,13 +300,16 @@ def _chunks(source, length):
 
 def pack_image(raw, output, blocks):
     """Write standard Android sparse v1 with a CRC of the expanded partition."""
+    if type(blocks) is not int or not 0 < blocks <= apfs.MAX_BLOCKS:
+        raise ValueError("Invalid Android sparse v1 block count")
     size = blocks * BLOCK
-    if raw.stat().st_size != size:
+    info = raw.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
         raise ValueError("Raw APFS size differs from the partition")
     with raw.open("rb", buffering=0) as source, output.open("xb") as dest:
         nx = source.read(BLOCK)
         apfs.validate_superblock(nx, blocks)
-        runs = _runs(source, size, apfs.checkpoint_descriptors(nx, blocks))
+        runs = _runs(source, size, apfs.checkpoint_descriptors(nx, blocks), nx)
         dest.write(bytes(apfs.HEADER.size))
         position = crc = count = 0
         for start, end in runs:
@@ -309,11 +336,12 @@ def pack_image(raw, output, blocks):
                                     BLOCK, blocks, count, crc))
 
 
-def _restore(image, raw):
+def _restore(image, raw, data_bytes=None):
     # Reuse the detached backing file to check the exact bytes shipped to the installer.
-    extents = apfs.validate_image(image, FULL.data_pages)
+    blocks = _data_blocks(data_bytes)
+    extents = apfs.validate_image(image, blocks)
     with image.open("rb") as source, raw.open("wb") as dest:
-        dest.truncate(FULL.data_bytes)
+        dest.truncate(blocks * BLOCK)
         for first, count, offset in extents:
             source.seek(offset)
             dest.seek(first * BLOCK)
@@ -321,7 +349,8 @@ def _restore(image, raw):
                 dest.write(chunk)
 
 
-def _produce(dest):
+def _produce(dest, data_bytes=None):
+    blocks = _data_blocks(data_bytes)
     if os.geteuid() != 0 or sys.platform != "darwin":
         raise ValueError("The template copy requires macOS filesystem ownership privileges")
     work = Path(tempfile.mkdtemp(prefix="q8b-apfs-")).resolve()
@@ -332,17 +361,25 @@ def _produce(dest):
     try:
         with _template(system) as template:
             with raw.open("xb") as disk:
-                disk.truncate(FULL.data_bytes)
-            with _attach(raw) as store:
+                # UfsPartitionSafety checks the fixed UFS sizing, packing and
+                # validation calls explicitly in source order.
+                if data_bytes is None:
+                    disk.truncate(FULL.data_bytes)
+                else:
+                    disk.truncate(data_bytes)
+            with _attach(raw, data_bytes=data_bytes) as store:
                 subprocess.check_output(["newfs_apfs", "-b", str(BLOCK), "-i", "-v", "Data", store], timeout=180)
-            with _attach(raw, mount=mount):
+            with _attach(raw, data_bytes=data_bytes, mount=mount):
                 _populate(template, mount)
-        pack_image(raw, image, FULL.data_pages)
-        _restore(image, raw)
-        with _attach(raw, readonly=True) as store:
+        if data_bytes is None:
+            pack_image(raw, image, FULL.data_pages)
+        else:
+            pack_image(raw, image, blocks)
+        _restore(image, raw, data_bytes)
+        with _attach(raw, data_bytes=data_bytes, readonly=True) as store:
             device = Path(os.devnull).with_name("r" + store)
             subprocess.run(["fsck_apfs", "-n", str(device)], check=True, stdout=sys.stderr, timeout=300)
-        with _attach(raw, readonly=True, mount=mount):
+        with _attach(raw, data_bytes=data_bytes, readonly=True, mount=mount):
             if not (mount / "Users/Shared").is_dir():
                 raise ValueError("Missing Users/Shared on restored APFS Data")
         with image.open("rb") as source:
@@ -353,9 +390,13 @@ def _produce(dest):
         shutil.rmtree(work)
 
 
-def build(output):
+def build(output, data_bytes=None):
+    """Reuse the fixed UFS template or publish one newly formatted image per SSD."""
+    blocks = _data_blocks(data_bytes)
     output = Path(output)
     if os.path.lexists(output):
+        if data_bytes is not None:
+            raise FileExistsError("--data-bytes requires a new output path for each disk")
         return apfs.validate_image(output, FULL.data_pages)
     _check_inputs()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -365,18 +406,24 @@ def build(output):
         # process receives a stream, never a path to chown or replace as root.
         with candidate.open("xb") as dest:
             if os.geteuid() == 0:
-                _produce(dest)
+                _produce(dest, data_bytes)
                 if "SUDO_UID" in os.environ and "SUDO_GID" in os.environ:
                     os.fchown(dest.fileno(), int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
             else:
+                geometry = [] if data_bytes is None else ["--data-bytes", str(data_bytes)]
                 subprocess.run(["sudo", "--", sys.executable, "-I", "-B", str(Path(__file__).resolve()),
-                                "--emit"], stdout=dest, check=True)
+                                *geometry, "--emit"], stdout=dest, check=True)
             dest.flush()
             os.fsync(dest.fileno())
-        extents = apfs.validate_image(candidate, FULL.data_pages)
+        if data_bytes is None:
+            extents = apfs.validate_image(candidate, FULL.data_pages)
+        else:
+            extents = apfs.validate_image(candidate, blocks)
         try:
             os.link(candidate, output)
         except FileExistsError:
+            if data_bytes is not None:
+                raise
             return apfs.validate_image(output, FULL.data_pages)
         return extents
 
@@ -386,6 +433,8 @@ def main():
     options = parser.add_mutually_exclusive_group(required=True)
     options.add_argument("--output", type=Path)
     options.add_argument("--emit", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--data-bytes", type=int,
+                        help="Exact Data partition bytes for a fresh per-disk image (default: reusable UFS)")
     args = parser.parse_args()
     if args.emit:
         if os.geteuid() != 0 or sys.stdout.isatty():
@@ -393,10 +442,10 @@ def main():
         # Reserve the inherited stream exclusively for the checked sparse image.
         with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as dest:
             os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-            _produce(dest)
+            _produce(dest, args.data_bytes)
         return
-    runs = build(args.output)
-    print(f"[APFS Data] {args.output}  {FULL.data_pages} blocks  "
+    runs = build(args.output, args.data_bytes)
+    print(f"[APFS Data] {args.output}  {_data_blocks(args.data_bytes)} blocks  "
           f"{len(runs)} RAW runs  {args.output.stat().st_size} bytes")
 
 

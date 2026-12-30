@@ -50,7 +50,9 @@ if not sys.argv[3]:
     kernel = (directory / "kernel.macho").read_bytes()
     if b"Q8B native APFS Data" not in kernel or b"Q8BINIT2" in kernel or b"SHNGDATA" in kernel:
         raise SystemExit("Expected the native APFS kernel without a Data overlay")
-    print("Q8B Data: native APFS on UFS")
+    if b"Q8B NVMe layout v3" not in kernel or b"[q8b-nvme-pcie]" not in kernel:
+        raise SystemExit("Missing the Q8B NVMe root transport")
+    print("Q8B Data: native APFS on UFS or NVMe")
     sys.exit(0)
 sys.path.insert(0, str(tree / 'scripts'))
 from unixnu.runtime import seed_uuid

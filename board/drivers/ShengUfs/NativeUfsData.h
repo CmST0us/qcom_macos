@@ -11,6 +11,14 @@ extern "C" int native_q8b_apfs_active (void)
   return __atomic_load_n (&gNativeApfsDevice, __ATOMIC_ACQUIRE) != nullptr;
 }
 
+// kern_exec asks for this proof only when the native APFS volume is larger
+// than the 1 TiB ceiling of the memory-backed provider.
+extern "C" int native_q8b_nvme_data_size_valid (uint64_t bytes)
+{
+  return gNvme.active () && native_q8b_apfs_active () &&
+         bytes / q8bV3::kBlockBytes == q8bV3::dataBlocks () && !(bytes % q8bV3::kBlockBytes);
+}
+
 class NativeUfsData : public IOBlockStorageDevice {
   OSDeclareDefaultStructors (NativeUfsData)
   // One 128 KiB buffer per in-flight request, independent of disk capacity.
@@ -32,9 +40,9 @@ public:
   char *getVendorString () override { return const_cast<char *> ("Native"); }
   char *getProductString () override { return const_cast<char *> ("Q8B native APFS Data"); }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 macos-data"); }
+  char *getAdditionalDeviceInfoString () override { return const_cast<char *> (gNvme.active () ? "NVMe macos-data" : "UFS LUN 0 macos-data"); }
   IOReturn reportBlockSize (UInt64 *value) override { *value = q8bV3::kBlockBytes; return kIOReturnSuccess; }
-  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = q8bV3::kDataBlocks - 1; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = q8bV3::dataBlocks () - 1; return kIOReturnSuccess; }
   IOReturn reportMediaState (bool *present, bool *changed) override {
     *present = __atomic_load_n (&online, __ATOMIC_ACQUIRE);
     if (changed) *changed = false;
@@ -47,7 +55,7 @@ public:
   IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
   IOReturn doSynchronizeCache () override { return flush (false); }
   IOReturn doSynchronize (UInt64 block, UInt64 count, IOOptionBits) override {
-    if (block >= q8bV3::kDataBlocks || count > q8bV3::kDataBlocks - block) return kIOReturnBadArgument;
+    if (block >= q8bV3::dataBlocks () || count > q8bV3::dataBlocks () - block) return kIOReturnBadArgument;
     return flush (false);
   }
   IOReturn doAsyncReadWrite (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
@@ -74,7 +82,7 @@ bool NativeUfsData::start (IOService *provider)
     return false;
   }
   uint64_t fua = 0;
-  forceUnitAccess = PE_parse_boot_argn ("data-fua", &fua, sizeof (fua)) && fua == 1;
+  forceUnitAccess = gNvme.active () || (PE_parse_boot_argn ("data-fua", &fua, sizeof (fua)) && fua == 1);
   available = allocated;
   __atomic_store_n (&online, true, __ATOMIC_RELEASE);
   registerService ();
@@ -96,15 +104,15 @@ bool NativeUfsData::start (IOService *provider)
     return false;
   }
   IOLog ("Q8B native APFS Data: first=%llu blocks=%llu block-size=%u fua=%u\n",
-         q8bV3::kData.first, q8bV3::kDataBlocks, q8bV3::kBlockBytes, forceUnitAccess ? 1U : 0U);
+         q8bV3::kData.first, q8bV3::dataBlocks (), q8bV3::kBlockBytes, forceUnitAccess ? 1U : 0U);
   return true;
 }
 
 IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                          IOStorageAttributes *attributes, IOStorageCompletion *completion)
 {
-  if (!buffer || !completion || !completion->action || !count || block >= q8bV3::kDataBlocks ||
-      count > q8bV3::kDataBlocks - block || buffer->getLength () < count * q8bV3::kBlockBytes ||
+  if (!buffer || !completion || !completion->action || !count || block >= q8bV3::dataBlocks () ||
+      count > q8bV3::dataBlocks () - block || buffer->getLength () < count * q8bV3::kBlockBytes ||
       (buffer->getDirection () != kIODirectionIn && buffer->getDirection () != kIODirectionOut))
     return kIOReturnBadArgument;
   if (!gate) return kIOReturnNotReady;
@@ -243,6 +251,6 @@ extern "C" int native_q8b_apfs_volume (dev_t *device, char *path, size_t size, u
       __atomic_load_n (&gNativeApfsDevice, __ATOMIC_ACQUIRE) != disk) return 0;
   snprintf (path, size, "/dev/%s", leaf);
   *device = candidate;
-  *bytes = q8bV3::kDataBlocks * q8bV3::kBlockBytes;
+  *bytes = q8bV3::dataBlocks () * q8bV3::kBlockBytes;
   return 1;
 }

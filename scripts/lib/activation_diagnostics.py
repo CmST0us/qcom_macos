@@ -7,6 +7,7 @@ import struct
 from typing import Optional
 
 from display_log_decoder import _slots
+from firmware_clock import clock_argument
 from persistent_signin_check import persistent_login
 
 
@@ -37,7 +38,6 @@ _SLOT = re.compile(
 _ENABLED = "[Q8B] activation-report enabled"
 _REPORT = re.compile(rf"\[Q8B\] activation-report pid={_PID} category=([123])$")
 _SCAN = re.compile(r"\[Q8B\] activation-scan files=(\d{1,3}) read=(\d{1,3}) errors=(\d{1,3}) matched=\d{1,3}$", re.M)
-_CLOCK = re.compile(r"Q8B RTC: utc=([0-9]{10}) counter=([0-9]{1,10}) zone=(0|2047)")
 
 # Numeric printk records from board/package/Q8BBootLogSummary.h.
 _BOOTLOG = "[Q8B] bootlog"
@@ -81,15 +81,7 @@ def handoff_arguments(trial, lines):
     if (len(clocks) != 1 or (not signin and (expected not in words or "q8b-ram=1" not in words))
             or "q8b-rtc" in keys or len(keys) != len(set(keys)) or len(arguments) > 990):
         raise ValueError("Q8B RTC 记录与试验配置不符")
-    if clocks[0] == "Q8B RTC: unavailable":
-        return arguments
-    match = _CLOCK.fullmatch(clocks[0])
-    if not match:
-        raise ValueError("Q8B RTC 记录格式不符")
-    utc, counter = int(match[1]), int(match[2])
-    if not 1735689600 <= utc < 4102444800 or counter >= 2**32:
-        raise ValueError("Q8B RTC 时间或计数器越界")
-    return f"{arguments} q8b-rtc=0x{utc:08x}{counter:08x}"
+    return arguments + clock_argument(clocks[0])
 
 
 @dataclass(frozen=True)

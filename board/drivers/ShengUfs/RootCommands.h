@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Shared production command path. Included inside the root transport namespace.
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
+#include "NvmeRoot.h"
+
+// Never mark the UFS controller ready on an NVMe boot. UFS-only commands
+// (including device descriptors, RPMB and link control) must stay unavailable.
+static bool rootStorageReady () { return gHost.ready || gNvme.active (); }
+
 // One command slot (RootTransportLayout.h): its request list entry, command descriptor and data area.
 struct UfsSlot {
   unsigned index;
@@ -535,8 +541,12 @@ static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32
 // so deep APFS/VFS call chains stay well inside the 16 KiB kernel stack.
 static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
 {
-  if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) {
+  if (!rootStorageReady () || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) {
     return kIOReturnBadArgument;
+  }
+  if (gNvme.active ()) {
+    if (lun || gHostPanic) return kIOReturnNotReady;
+    return gNvme.read4k (lba, blocks, dst) ? kIOReturnSuccess : kIOReturnIOError;
   }
   uint32_t done = 0;
   while (done < blocks) {
@@ -597,9 +607,16 @@ struct UfsReadRun { uint64_t lba; uint32_t blocks; void *dst; };
 static constexpr unsigned kReadPipe = 4;
 static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned count)
 {
-  if (!gHost.ready || (count && !runs)) return kIOReturnBadArgument;
+  if (!rootStorageReady () || (count && !runs)) return kIOReturnBadArgument;
   for (unsigned i = 0; i < count; ++i) {
     if (!runs[i].dst || !runs[i].blocks || runs[i].lba > 0xffffffffULL - (runs[i].blocks - 1)) return kIOReturnBadArgument;
+  }
+  if (gNvme.active ()) {
+    for (unsigned i = 0; i < count; ++i) {
+      const IOReturn status = hostRead4k (lun, runs[i].lba, runs[i].blocks, runs[i].dst);
+      if (status != kIOReturnSuccess) return status;
+    }
+    return kIOReturnSuccess;
   }
   IOReturn result = kIOReturnSuccess;
   for (unsigned base = 0; base < count; base += kReadPipe) {
@@ -717,9 +734,13 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; iterative (no kernel-stack PRD array or recursion).
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
 {
-  if (!gHost.ready || lun != 0 || !src || blocks > kXferMax / 4096 || !hostInWindow (lba, blocks) ||
+  if (!rootStorageReady () || lun != 0 || !src || blocks > kXferMax / 4096 || !hostInWindow (lba, blocks) ||
       reinterpret_cast<uintptr_t> (src) > UINTPTR_MAX - uint64_t (blocks) * 4096) {
     return kIOReturnBadArgument;
+  }
+  if (gNvme.active ()) {
+    if (gHostPanic || hostSnapshotMode ()) return kIOReturnNotReady;
+    return gNvme.write4k (lba, blocks, src) ? kIOReturnSuccess : kIOReturnIOError;
   }
   uint32_t done = 0;
   while (done < blocks) {
@@ -755,9 +776,13 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
 // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
 static IOReturn hostSyncCache (void)
 {
-  if (!gHost.ready || (!__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) &&
+  if (!rootStorageReady () || (!__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) &&
                        !__atomic_load_n (&gLogOpen, __ATOMIC_ACQUIRE) && hostSnapshotMode () != kSnapshotSave))
     return kIOReturnNotReady;
+  if (gNvme.active ()) {
+    if (gHostPanic) return kIOReturnNotReady;
+    return gNvme.flush () ? kIOReturnSuccess : kIOReturnIOError;
+  }
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
   uint8_t cdb[10] = { 0x35 };

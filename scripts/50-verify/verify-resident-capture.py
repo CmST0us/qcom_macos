@@ -83,7 +83,7 @@ def read_esp(image):
         raise Invalid("mtools 读取 ESP 失败") from exc
 
 
-def preboot(files, layout):
+def preboot(files, layout, *, nsid=None):
     if files["AUTO_BOOT.FLAG"] != b"1":
         raise Invalid("AUTO_BOOT.FLAG 无效")
     try:
@@ -101,8 +101,14 @@ def preboot(files, layout):
     keys = {word.partition("=")[0] for word in words}
     required = {"data-persist=2", "data-fua=1", f"log-reserve={layout.log_reserve_mib}",
                 "log=1", "log-display=1", "q8b-usb=1", "native-ufs-root=1", "native-ufs-coherent=0"}
-    forbidden = {"q8b-boot", "build-tag", "q8s", "q8b-ram", "data-reset", "passcode-reset", "autoreset",
+    forbidden = {"q8b-boot", "q8b-nsid", "build-tag", "q8s", "q8b-ram", "data-reset", "passcode-reset", "autoreset",
                  "q8b-uart", "q8b-login-trace", "q8b-radio", "armcpu-spi-ipi"}
+    if nsid is None:
+        forbidden.add("q8b-nvme")
+    else:
+        if layout is not FULL or not 0 < nsid < 0xffffffff:
+            raise Invalid("Invalid NVMe namespace or Data layout")
+        required.add("q8b-nvme=1")
     if layout is FULL:
         required.add("q8b-apfs=1")
         forbidden.add("data-init-empty")
@@ -121,6 +127,8 @@ def preboot(files, layout):
     if len(report) > 16 * 1024 or b"\0" in report or b"Loader->Boot FAILED" in report:
         raise Invalid("XNU_PREBOOT.LOG 无效或交权失败")
     lines = report.decode("ascii").splitlines()
+    if nsid is not None:
+        args = BOOT_HEALTH["nvme_handoff_args"](args, lines, nsid)
     accepted = "BootHealth: accepted" in lines
     expected = {"BootMode": "STANDALONE_AUTO", "AUTO_BOOT.FLAG present": "YES",
                 "BOOT_XNU.FLAG consumed": "NO", "ENTER_FASTBOOT.FLAG consumed": "NO",

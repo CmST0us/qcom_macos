@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Native UFS transport, verified root windows and the Q8B APFS Data device.
+// UFS or NVMe transport, verified root windows and the Q8B APFS Data device.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
@@ -41,6 +41,7 @@ extern "C" {
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <kern/debug.h>
+#include "../../package/Q8BNvmeHost.h"
 #include "GccUfs.h"
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
@@ -1617,15 +1618,92 @@ static void hostListUncached (unsigned regionSlots, unsigned entries, bool wide)
 // `why` receives a short reason on failure.
 extern "C" void q8b_ufs_log_handoff (void) __attribute__((weak_import));
 
+static void setupDisplayStream (uintptr_t s)
+{
+  // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
+  // <&apps_smmu 0x1c00 0x2>`), the first step of letting the display fetch the compositor's pages. Nothing is written.
+  uint32_t dpu = 0, scanout = 0;
+  PE_parse_boot_argn ("dpu", &dpu, sizeof (dpu));
+  PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));
+  if (dpu >= 2 || scanout) {
+    const uint32_t idr0 = read32 (s, 0x20), idr1 = read32 (s, 0x24);
+    const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255), banks = idr1 & 255;
+    const unsigned pages = 1U << (((idr1 >> 28) & 7) + 1);
+    native_ufs_dpu_smmu[1] = read32 (s, 0x0); native_ufs_dpu_smmu[2] = idr0; native_ufs_dpu_smmu[3] = idr1;
+    unsigned valid = 0;
+    for (unsigned k = 0; k < 2; ++k) native_ufs_dpu_smmu[4 + 9 * k] = 0xffffffffU;
+    for (unsigned i = 0; i < groups; ++i) {
+      const uint32_t smr = read32 (s, 0x800 + 4 * i);
+      if (!(smr & 0x80000000U)) continue;
+      ++valid;
+      const uint32_t mask = (smr >> 16) & 0x7fff;
+      for (unsigned k = 0; k < 2; ++k) {
+        volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];
+        if (r[0] != 0xffffffffU || ((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)) continue;
+        const uint32_t s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;
+        r[0] = i | (bank << 16); r[1] = smr; r[2] = s2cr;
+        if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0x100000) {
+          const uintptr_t cb = s + (pages + bank) * 4096;
+          r[3] = read32 (s, 0x1000 + 4 * bank); r[4] = read32 (s, 0x1800 + 4 * bank);
+          r[5] = read32 (cb, 0x0); r[6] = read32 (cb, 0x20); r[7] = read32 (cb, 0x24); r[8] = read32 (cb, 0x30);
+          native_ufs_dpu_smmu[22 + k] = read32 (cb, 0x58);
+        }
+      }
+    }
+    native_ufs_dpu_smmu[0] = 0x80000000U | groups | (valid << 8) | (banks << 16);
+    // dpu-scanout=1 or more: stage 1 for the display's bank (i562: bank 3, CBAR type 1, SCTLR 0xe0 = translation off, so the display
+    // fetched physical addresses; its pipe address registers are 32-bit and every kernel allocation is above 4 GiB). The table keeps
+    // 0x80000000..0xffffffff as it was (two 1 GiB identity blocks, so the boot loader's scanout at 0xb8000000 carries on unchanged) and adds
+    // kDpuSlots windows of kDpuSlotBytes at kDpuWindow for the compositor's surfaces, filled by native_ufs_dpu_map. Undone at once when the
+    // bank does not take the table or a check translation of 0xb8000000 does not come back identical.
+    const uint32_t found = native_ufs_dpu_smmu[4], smrSlot = found & 0xffffU, bank = found >> 16;
+    if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&
+        ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
+      dpuEnable (s, s + (pages + bank) * 4096, bank, smrSlot, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[9]);
+    } else if (scanout) {
+      native_ufs_dpu_state = 0xdead0001U;
+    }
+  }
+}
+
+// The firmware selected PCIe2a. Never try the UFS controller if that
+// namespace or its GPT is missing. The two devices may coexist.
+static bool startNvmeRoot (const char **why)
+{
+  gRootDiagnostic.stage = "NVMe controller";
+  uint32_t sectorBytes = 0, nsid = 0, commandBlocks = 0;
+  uint64_t sectorCount = 0;
+  if (!q8b_nvme_start (&sectorBytes, &sectorCount, &nsid, &commandBlocks) || !commandBlocks) {
+    *why = "NVMe controller or namespace unavailable";
+    return false;
+  }
+  uint64_t selected = 0;
+  if (!nsid || (sectorBytes != 512 && sectorBytes != 4096) || !sectorCount ||
+      !PE_parse_boot_argn ("q8b-nsid", &selected, sizeof (selected)) || selected != nsid) {
+    *why = "NVMe namespace differs from the EFI boot disk";
+    return false;
+  }
+  // The shared write-window lock does not require a UFS slot pool.
+  gSlotLock = IOLockAlloc ();
+  if (!gSlotLock) {
+    *why = "NVMe write-window lock";
+    return false;
+  }
+  gNvme = { sectorBytes, commandBlocks, sectorCount, q8b_nvme_read_sectors, q8b_nvme_read,
+            q8b_nvme_write, q8b_nvme_flush };
+  IOLog ("Q8B NVMe namespace=%u sectors=%llu logical=%u\n", nsid, sectorCount, sectorBytes);
+  gHost.smmu = mapPhys (0x15000000ULL, 0x100000, gHost.smmuMap);
+  if (gHost.smmu) setupDisplayStream (gHost.smmu);
+  return true;
+}
+
 static bool hostBringUp (const char **why)
 {
   if (gHost.poisoned) {
     *why = "transport quarantined";
     return false;
   }
-  if (gHost.ready) {
-    return true;
-  }
+  if (rootStorageReady ()) return true;
   gRootDiagnostic.stage = "controller map";
   gHost.hc = mapPhys (UFS_HC_BASE, UFS_HC_SIZE, gHost.hcMap);
   if (!gHost.hc) {
@@ -1815,51 +1893,7 @@ static bool hostBringUp (const char **why)
     }
     native_ufs_extra_stream = 0x80000000U | extraReport[0];
   }
-  // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
-  // <&apps_smmu 0x1c00 0x2>`), the first step of letting the display fetch the compositor's pages. Nothing is written.
-  uint32_t dpu = 0, scanout = 0;
-  PE_parse_boot_argn ("dpu", &dpu, sizeof (dpu));
-  PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));
-  if (dpu >= 2 || scanout) {
-    const uintptr_t s = gHost.smmu;
-    const uint32_t idr0 = read32 (s, 0x20), idr1 = read32 (s, 0x24);
-    const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255), banks = idr1 & 255;
-    const unsigned pages = 1U << (((idr1 >> 28) & 7) + 1);
-    native_ufs_dpu_smmu[1] = read32 (s, 0x0); native_ufs_dpu_smmu[2] = idr0; native_ufs_dpu_smmu[3] = idr1;
-    unsigned valid = 0;
-    for (unsigned k = 0; k < 2; ++k) native_ufs_dpu_smmu[4 + 9 * k] = 0xffffffffU;
-    for (unsigned i = 0; i < groups; ++i) {
-      const uint32_t smr = read32 (s, 0x800 + 4 * i);
-      if (!(smr & 0x80000000U)) continue;
-      ++valid;
-      const uint32_t mask = (smr >> 16) & 0x7fff;
-      for (unsigned k = 0; k < 2; ++k) {
-        volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];
-        if (r[0] != 0xffffffffU || ((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)) continue;
-        const uint32_t s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;
-        r[0] = i | (bank << 16); r[1] = smr; r[2] = s2cr;
-        if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0x100000) {
-          const uintptr_t cb = s + (pages + bank) * 4096;
-          r[3] = read32 (s, 0x1000 + 4 * bank); r[4] = read32 (s, 0x1800 + 4 * bank);
-          r[5] = read32 (cb, 0x0); r[6] = read32 (cb, 0x20); r[7] = read32 (cb, 0x24); r[8] = read32 (cb, 0x30);
-          native_ufs_dpu_smmu[22 + k] = read32 (cb, 0x58);
-        }
-      }
-    }
-    native_ufs_dpu_smmu[0] = 0x80000000U | groups | (valid << 8) | (banks << 16);
-    // dpu-scanout=1 or more: stage 1 for the display's bank (i562: bank 3, CBAR type 1, SCTLR 0xe0 = translation off, so the display
-    // fetched physical addresses; its pipe address registers are 32-bit and every kernel allocation is above 4 GiB). The table keeps
-    // 0x80000000..0xffffffff as it was (two 1 GiB identity blocks, so the boot loader's scanout at 0xb8000000 carries on unchanged) and adds
-    // kDpuSlots windows of kDpuSlotBytes at kDpuWindow for the compositor's surfaces, filled by native_ufs_dpu_map. Undone at once when the
-    // bank does not take the table or a check translation of 0xb8000000 does not come back identical.
-    const uint32_t found = native_ufs_dpu_smmu[4], smrSlot = found & 0xffffU, bank = found >> 16;
-    if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&
-        ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
-      dpuEnable (s, s + (pages + bank) * 4096, bank, smrSlot, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[9]);
-    } else if (scanout) {
-      native_ufs_dpu_state = 0xdead0001U;
-    }
-  }
+  setupDisplayStream (gHost.smmu);
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
   gUfsSmmuBank = report[0] >> 16;
   gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + gUfsSmmuBank) * 4096;
@@ -2005,7 +2039,7 @@ static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
     *why = "Q8B APFS boot mode and GPT disagree";
     return false;
   }
-  if (layout.q8bV3 && !q8bLun0CapacityMatches (q8bV3::kLunBlocks)) {
+  if (layout.q8bV3 && !gNvme.active () && !q8bLun0CapacityMatches (q8bV3::kLunBlocks)) {
     *why = "Q8B LUN 0 capacity or block size mismatch";
     return false;
   }
@@ -2028,7 +2062,7 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   int ok = 0;
   if (!storeMode ()) reason = "off";
   else if (snapshotSelected () || hostSnapshotMode ()) reason = "snapshot selected";
-  else if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gHost.ready) reason = "no root layout";
+  else if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !rootStorageReady ()) reason = "no root layout";
   else if (gStoreGeometry.q8bV3) reason = "macos-data belongs to native APFS";
   else if (gStoreRegionBlocks) reason = "already open";
   else {
@@ -2175,7 +2209,7 @@ static bool validApfsSuperblock (const uint8_t *block)
   // driver chooses the current checkpoint and resolves its volumes.
   if (le64 (block + 8) != 1 || !le64 (block + 16) || le32 (block + 24) != 0x80000001U || le32 (block + 28) ||
       memcmp (block + 32, "NXSB", 4) || le32 (block + 36) != q8bV3::kBlockBytes ||
-      le64 (block + 40) != q8bV3::kDataBlocks ||
+      le64 (block + 40) != q8bV3::dataBlocks () ||
       !(le64 (block + 72) | le64 (block + 80))) return false;
 
   // Fletcher-64 covers the little-endian words after obj_phys_t.o_cksum.
@@ -2194,7 +2228,7 @@ static bool validApfsSuperblock (const uint8_t *block)
 static const char *openNativeApfs (uint8_t *block)
 {
   if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gStoreGeometry.q8bV3 ||
-      !gHost.ready || gHost.poisoned || gHostPanic) return "no verified Q8B layout";
+      !rootStorageReady () || gHost.poisoned || gHostPanic) return "no verified Q8B layout";
   uint64_t ram = 0;
   PE_parse_boot_argn ("q8b-ram", &ram, sizeof (ram));
   if (ram || snapshotSelected () || hostSnapshotMode () || storeMode () != 2 ||
@@ -2209,9 +2243,9 @@ static const char *openNativeApfs (uint8_t *block)
   if (!validApfsSuperblock (block)) return "invalid APFS superblock or capacity";
   native_data_persist_gpt_after = native_ufs_store_gpt_check ();
   if (native_data_persist_gpt_after) return "GPT changed after NXSB";
-  if (!hostStoreOpen (q8bV3::kData.first, q8bV3::kDataBlocks)) return "Data window refused";
+  if (!hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())) return "Data window refused";
   gStoreRegionFirst = q8bV3::kData.first;
-  gStoreRegionBlocks = q8bV3::kDataBlocks;
+  gStoreRegionBlocks = q8bV3::dataBlocks ();
   native_data_persist_first_lba = gStoreRegionFirst;
   native_data_persist_pages = gStoreRegionBlocks;
   native_data_persist_header = 0;
@@ -2242,7 +2276,10 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
                                     bool fua, uint8_t *stage, uint64_t &done)
 {
   const bool write = buffer->getDirection () == kIODirectionOut;
-  constexpr uint32_t maxBlocks = kDataMax / q8bV3::kBlockBytes;
+  // Keep each APFS completion increment within one NVMe command. If a
+  // later command fails, report the exact prefix already transferred.
+  uint32_t maxBlocks = kDataMax / q8bV3::kBlockBytes;
+  if (gNvme.active () && gNvme.commandBlocks < maxBlocks) maxBlocks = gNvme.commandBlocks;
   while (count) {
     if (gHostPanic || gHost.poisoned) return kIOReturnIOError;
     const uint32_t chunk = count > maxBlocks ? maxBlocks : static_cast<uint32_t> (count);
@@ -2518,7 +2555,7 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
   const char *reason = "";
   int ok = 0;
   if (!logMode ()) reason = "off";
-  else if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gHost.ready) reason = "no root layout";
+  else if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !rootStorageReady ()) reason = "no root layout";
   else if (gLogRegionBlocks) reason = "already open";
   else {
     const uint64_t reserve = reserveBlocks ();
@@ -2527,7 +2564,7 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
     if (gStoreGeometry.q8bV3) {
       if (reserve != kLogReserveBlocks) reason = "Q8B log reserve mismatch";
       else if (native_ufs_store_gpt_check ()) reason = "Q8B GPT changed";
-      else first = q8bV3::kLog.first;
+      else first = q8bV3::logFirst ();
     } else {
       const uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
       const uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
@@ -2623,13 +2660,20 @@ extern "C" int native_ufs_log_sync (void)
 extern "C" int native_ufs_log_panic (void)
 {
   gHostPanic = true;
-  return gLogRegionBlocks != 0;
+  // NVMe submission uses a sleeping lock that may be held by a stopped CPU.
+  return !gNvme.active () && gLogRegionBlocks != 0;
 }
 
 // Match the CRCs recorded by findRootLayout. Only the dual-boot GPT with userdata in
 // partition slot 3 is eligible for the fixed Q8B snapshot extents.
 static unsigned checkStoreGpt (uint8_t *block, bool snapshot)
 {
+  if (gNvme.active ()) {
+    if (snapshot || !gStoreGeometry.q8bV3 || !q8bV3::readNvmeGpt (block)) return 8;
+    const uint8_t *header = block + gNvme.sectorBytes;
+    if (le32 (header + 16) != gStoreGeometry.headerCrc || le32 (header + 88) != gStoreGeometry.entriesCrc) return 3;
+    return 0;
+  }
   if (hostRead4k (0, 1, 1, block) != kIOReturnSuccess) return 2;
   uint32_t headerBytes = le32 (block + 12);
   if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (block, headerBytes, true) != le32 (block + 16) ||
@@ -2651,7 +2695,7 @@ static unsigned checkStoreGpt (uint8_t *block, bool snapshot)
 
 extern "C" unsigned native_ufs_store_gpt_check (void)
 {
-  if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gHost.ready || !gStoreGptLock || gHostPanic) return 1;
+  if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !rootStorageReady () || !gStoreGptLock || gHostPanic) return 1;
   // BootLog and snapshot open share one permanent DMA buffer. Use a separate lock because
   // hostRead4k takes the slot lock, and a transport timeout can leave the buffer device-owned.
   static uint8_t block[q8bV3::kCheckBytes];
@@ -2734,7 +2778,7 @@ public:
   char *getVendorString () override { return const_cast<char *> ("Native"); }
   char *getProductString () override { return label; }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 userdata window, read-only"); }
+  char *getAdditionalDeviceInfoString () override { return const_cast<char *> (gNvme.active () ? "NVMe macos-system, read-only" : "UFS LUN 0 userdata window, read-only"); }
   IOReturn reportBlockSize (UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bytes / 512 - 1; return kIOReturnSuccess; }
@@ -3190,7 +3234,7 @@ extern "C" int native_ufs_block_authenticates (IOService *provider, const char *
 
 static bool identifyInternalFlash (IOService *device)
 {
-  // These disks belong to internal UFS. Disk Arbitration otherwise defers
+  // These disks belong to internal storage. Disk Arbitration otherwise defers
   // their mounts until login and can unmount the App cryptex during boot.
   OSDictionary *protocol = OSDictionary::withCapacity (2);
   OSString *location = OSString::withCString (kIOPropertyInternalKey);
@@ -3621,6 +3665,9 @@ bool NativeUfs::start (IOService *provider)
   unsigned probe = 0, rootMode = 0;
   PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));
   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
+  uint64_t nvme = 0;
+  if (PE_parse_boot_argn ("q8b-nvme", &nvme, sizeof (nvme)) && nvme && (nvme != 1 || probe || rootMode != 1))
+    return false;
   native_ufs_probe_requested = probe != 0;
   // Default: match for observability only, never touch the controller. Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
@@ -3740,7 +3787,9 @@ bool NativeUfs::startRoot (IOService *provider)
 {
   const char *why = "";
   native_ufs_root_step = 1;
-  if (!hostBringUp (&why)) {
+  uint64_t nvme = 0;
+  PE_parse_boot_argn ("q8b-nvme", &nvme, sizeof (nvme));
+  if (!(nvme ? startNvmeRoot (&why) : hostBringUp (&why))) {
     rootDiagnosticFailure (why);
     IOLog ("NativeUfs: root bring-up failed: %s\n", why);
     return false;
@@ -3767,7 +3816,8 @@ bool NativeUfs::startRoot (IOService *provider)
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
-  if (layout->q8bV3) IOLog ("Q8B UFS layout v3: macos-system, macos-data, q8b-log\n");
+  if (gNvme.active ()) IOLog ("Q8B NVMe layout v3: data=%llu log=%llu\n", q8bV3::dataBlocks (), q8bV3::logFirst ());
+  else if (layout->q8bV3) IOLog ("Q8B UFS layout v3: macos-system, macos-data, q8b-log\n");
   gRootObjects = layout->objects;
   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
   gRootObjectBase = layout->userdataFirst * 4096ULL;

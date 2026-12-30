@@ -3,6 +3,7 @@
 #include "../fastboot/boot_payload.h"
 #include "boot_args.h"
 #include "kernel_volume.h"
+#include "boot_log_reader.h"
 #include "lz4.h"
 
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -198,9 +199,11 @@ static EFI_STATUS usb_file_device_path(EFI_BOOT_SERVICES *bs, EFI_HANDLE device,
 static void launch_usb_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE parent, EFI_HANDLE device,
                                 EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs, EFI_FILE_PROTOCOL **root,
                                 LOGBUF *lb) {
-    static CHAR16 options[] =
+    static const CHAR16 base_options[] =
         u"acpi=off clk_ignore_unused reboot=cold earlycon console=ttyMSM0,115200 panic=10 "
         u"rdinit=/init dtb=\\EFI\\Q8B\\usb.dtb initrd=\\EFI\\Q8B\\usb.cpio.gz";
+    static const CHAR16 nvme_option[] = u" q8b-nvme=1";
+    CHAR16 options[(sizeof(base_options) + sizeof(nvme_option)) / sizeof(CHAR16) - 1];
     EFI_BOOT_SERVICES *bs = st->BootServices;
     EFI_DEVICE_PATH_PROTOCOL *path = NULL;
     EFI_HANDLE child = NULL;
@@ -228,8 +231,23 @@ static void launch_usb_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE parent, EFI_HAN
         lb_str(lb, "LoadedImage.DeviceHandle does not match ESP\r\n");
         goto failed;
     }
+    /* USB_FASTBOOT.FLAG can be consumed before BOOT_ARGS.TXT. Use the
+     * firmware path of this image to select the recovery target too. */
+    struct boot_log_partition esp;
+    struct boot_log_media media = {.nvme = 1};
+    UINT32 option_bytes = sizeof(base_options);
+    memcpy(options, base_options, sizeof(base_options));
+    if (boot_log_path(bs, device, &esp)) {
+        if (boot_log_namespace(&esp, &media)) {
+            memcpy(options + sizeof(base_options) / sizeof(CHAR16) - 1, nvme_option, sizeof(nvme_option));
+            option_bytes = sizeof(options);
+        } else if (media.nvme_path) {
+            lb_str(lb, "Invalid recovery namespace\r\n");
+            goto failed;
+        }
+    }
     loaded->LoadOptions = options;
-    loaded->LoadOptionsSize = sizeof(options);
+    loaded->LoadOptionsSize = option_bytes;
     lb_str(lb, "LoadOptions: "); lb_wstr(lb, options); lb_str(lb, "\r\nStartImage(usb.efi)\r\n");
     write_named_log(*root, usb_log_path, lb);
     (*root)->Close(*root);
@@ -702,8 +720,10 @@ static int earlier_key(const CHAR16 *args, const CHAR16 *key, UINTN size) {
     return 0;
 }
 
+enum { RTC_ARG_LENGTH = sizeof(" q8b-rtc=0x0000000000000000") - 1 };
+
 static int append_rtc_arg(CHAR16 *args, UINTN length, UINT64 stamp) {
-    char suffix[sizeof(" q8b-rtc=0x") + 16];
+    char suffix[RTC_ARG_LENGTH + 1];
     if (length > BOOT_ARGS_CAP - sizeof(suffix)) return 0;
     LOGBUF arg = { suffix, sizeof(suffix), 0 };
     lb_str(&arg, " q8b-rtc=");
@@ -711,6 +731,28 @@ static int append_rtc_arg(CHAR16 *args, UINTN length, UINT64 stamp) {
     for (UINTN i = 0; i < arg.len; i++) args[length++] = suffix[i];
     args[length] = 0;
     return 1;
+}
+
+static UINTN append_board_rtc(CHAR16 *args, UINTN length, EFI_RUNTIME_SERVICES *rt,
+                             struct physical_counter (*read_counter)(void), LOGBUF *lb) {
+    EFI_TIME time = {0};
+    if (!rt || !rt->GetTime || rt->GetTime(&time, NULL) != EFI_SUCCESS) goto unavailable;
+    UINT32 utc = rtc_utc_seconds(&time);
+    if (!utc) goto unavailable;
+    struct physical_counter counter = read_counter();
+    if (!counter.frequency || counter.frequency > UINT32_MAX) goto unavailable;
+    UINT64 seconds = counter.ticks / counter.frequency;
+    if (seconds > UINT32_MAX || !append_rtc_arg(args, length, ((UINT64)utc << 32) | seconds))
+        goto unavailable;
+
+    lb_str(lb, "Q8B RTC: utc="); lb_dec(lb, utc);
+    lb_str(lb, " counter="); lb_dec(lb, seconds);
+    lb_str(lb, " zone="); lb_dec(lb, time.TimeZone); lb_str(lb, "\r\n");
+    return length + RTC_ARG_LENGTH;
+
+unavailable:
+    lb_str(lb, "Q8B RTC: unavailable\r\n");
+    return length;
 }
 
 static void append_trial_rtc(CHAR16 *args, UINTN length, EFI_RUNTIME_SERVICES *rt,
@@ -738,24 +780,8 @@ static void append_trial_rtc(CHAR16 *args, UINTN length, EFI_RUNTIME_SERVICES *r
     }
     if (!(timed_trial && ram) && !(login && persist && fua && !incompatible)) return;
 
-    EFI_TIME time = {0};
-    if (duplicate || !rt || !rt->GetTime ||
-        rt->GetTime(&time, NULL) != EFI_SUCCESS) goto unavailable;
-    UINT32 utc = rtc_utc_seconds(&time);
-    if (!utc) goto unavailable;
-    struct physical_counter counter = read_counter();
-    if (!counter.frequency || counter.frequency > UINT32_MAX) goto unavailable;
-    UINT64 seconds = counter.ticks / counter.frequency;
-    if (seconds > UINT32_MAX || !append_rtc_arg(args, length, ((UINT64)utc << 32) | seconds))
-        goto unavailable;
-
-    lb_str(lb, "Q8B RTC: utc="); lb_dec(lb, utc);
-    lb_str(lb, " counter="); lb_dec(lb, seconds);
-    lb_str(lb, " zone="); lb_dec(lb, time.TimeZone); lb_str(lb, "\r\n");
-    return;
-
-unavailable:
-    lb_str(lb, "Q8B RTC: unavailable\r\n");
+    if (duplicate) lb_str(lb, "Q8B RTC: unavailable\r\n");
+    else append_board_rtc(args, length, rt, read_counter, lb);
 }
 
 static UINTN load_boot_args(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
@@ -768,9 +794,14 @@ static UINTN load_boot_args(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
     UINTN length = trial->args_size;
     if (!buffer && EFI_ERROR(read_file_all(bs, root, u"\\EFI\\Q8B\\BOOT_ARGS.TXT", &buffer, &length)))
         length = 0;
-    length = copy_boot_args(args, buffer, length, default_args);
+    /* A truncated selector could change which disk the kernel will open.
+     * Permit a trailing line ending even at the static argument limit. */
+    const UINT8 *bytes = buffer;
+    while (length > STATIC_ARGS_LIMIT && (bytes[length - 1] == '\r' || bytes[length - 1] == '\n' ||
+           bytes[length - 1] == ' ' || bytes[length - 1] == '\t' || !bytes[length - 1])) length--;
+    UINTN copied = copy_boot_args(args, bytes, length, default_args);
     if (buffer && !trial->args) bs->FreePool(buffer);
-    return length;
+    return length > STATIC_ARGS_LIMIT ? length : copied;
 }
 
 static void finalize_boot_args(CHAR16 *args, UINTN length, const struct trial_inputs *trial,
@@ -783,7 +814,6 @@ static void finalize_boot_args(CHAR16 *args, UINTN length, const struct trial_in
 }
 
 #include "../../board/package/Q8BBootHealth.h"
-#include "boot_log_reader.h"
 
 // The first byte stays readable by older Fastboot status commands.
 static const CHAR16 counter_path[] = u"\\EFI\\Q8B\\BOOT_FAIL.CNT";
@@ -834,7 +864,8 @@ static UINT8 required_health(const CHAR16 *args) {
         while (*args == ' ') ++args;
         const CHAR16 *key = args;
         while (*args && *args != ' ' && *args != '=') ++args;
-        if (arg_equals(key, args, "q8b-boot")) return 0;
+        if (arg_equals(key, args, "q8b-boot") || arg_equals(key, args, "q8b-nsid") ||
+            arg_equals(key, args, "q8b-rtc")) return 0;
         while (*args && *args != ' ') ++args;
         if (arg_equals(key, args, "data-persist=2")) mask |= Q8BHealthData;
         if (arg_equals(key, args, "log-display=1")) mask |= Q8BHealthDisplay;
@@ -843,31 +874,92 @@ static UINT8 required_health(const CHAR16 *args) {
     return mask;
 }
 
+/* q8b-nvme selects a transport. The existing native root and APFS flags
+ * still select system publication and Data. Never infer the transport from
+ * the disk GUID alone, or accept a truncated or ambiguous selector. */
+static int nvme_boot_mode(const CHAR16 *args) {
+    int nvme = 0, root = 0, conflict = 0;
+    const CHAR16 *cursor = args;
+    while (*cursor) {
+        while (*cursor == ' ') cursor++;
+        const CHAR16 *key = cursor;
+        while (*cursor && *cursor != ' ' && *cursor != '=') cursor++;
+        const CHAR16 *end = cursor;
+        while (*cursor && *cursor != ' ') cursor++;
+        if (arg_equals(key, end, "q8b-nvme")) {
+            if (earlier_key(args, key, end - key)) return -1;
+            nvme = arg_equals(key, cursor, "q8b-nvme=1");
+            if (!nvme && !arg_equals(key, cursor, "q8b-nvme=0")) return -1;
+        }
+        if (arg_equals(key, end, "native-ufs-root")) {
+            root = arg_equals(key, cursor, "native-ufs-root=1");
+            conflict |= !root || earlier_key(args, key, end - key);
+        }
+        if (arg_equals(key, end, "q8b-apfs"))
+            conflict |= !arg_equals(key, cursor, "q8b-apfs=1") || earlier_key(args, key, end - key);
+    }
+    if (nvme && (!root || !native_apfs(args) || conflict)) return -1;
+    return nvme;
+}
+
+static void report_nvme(EFI_SYSTEM_TABLE *st, LOGBUF *lb, const struct boot_log_media *media,
+                        EFI_STATUS status, UINT64 first, UINTN length, int accepted) {
+    UINTN start = lb->len;
+    lb_str(lb, "[Q8BStart] NVMe nsid="); lb_dec(lb, media->nsid);
+    lb_str(lb, " bps="); lb_dec(lb, media->block_size);
+    lb_str(lb, " last="); lb_dec(lb, media->last_lba);
+    lb_str(lb, " log4k="); lb_dec(lb, first);
+    lb_str(lb, " args="); lb_dec(lb, length);
+    lb_str(lb, " stage="); lb_str(lb, media->stage);
+    lb_str(lb, " status="); lb_hex(lb, status, 16);
+    lb_str(lb, " ack="); lb_dec(lb, accepted); lb_str(lb, "\r\n");
+    CHAR16 line[192];
+    UINTN i = 0;
+    while (start < lb->len && i + 1 < sizeof(line) / sizeof(line[0])) line[i++] = lb->buf[start++];
+    line[i] = 0;
+    con_puts(st, line);
+}
+
 // Acknowledgement precedes the limit check, including the third attempt.
 // A saved receipt may survive an early boot failure, so match the exact
 // pending attempt and never issue its id again after clearing the counter.
 static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FILE_PROTOCOL *root,
-                                   CHAR16 *args, UINT64 ticks, LOGBUF *lb) {
+                                   CHAR16 *args, struct physical_counter (*read_counter)(void),
+                                   LOGBUF *lb, EFI_SYSTEM_TABLE *system) {
     struct boot_attempt previous = {0};
     EFI_STATUS st = read_attempt(root, &previous);
     if (st != EFI_SUCCESS && st != EFI_NOT_FOUND) return "FASTBOOT_COUNTER_READ";
     unsigned count = st == EFI_SUCCESS ? previous.count - '0' : 0;
-    UINT64 id = previous.id ? previous.id + 1 : ticks;
+    UINT64 id = previous.id ? previous.id + 1 : read_counter().ticks;
     if (!id) id = 1;
+    UINTN length = 0;
+    while (length < BOOT_ARGS_CAP && args[length]) ++length;
+    if (length > STATIC_ARGS_LIMIT) return "FASTBOOT_COUNTER_ARGS";
+    struct boot_log_media media = {.nvme = nvme_boot_mode(args)};
+    if (media.nvme < 0) {
+        media.stage = "args";
+        report_nvme(system, lb, &media, EFI_INVALID_PARAMETER, 0, length, 0);
+        return "FASTBOOT_COUNTER_ARGS";
+    }
+    if (media.nvme) media.stage = "buffer";
+    int accepted = 0;
     void *block = NULL;
     UINT64 first = 0;
     st = bs->AllocatePool(EfiLoaderData, 4096, &block);
-    if (st == EFI_SUCCESS && block) {
-        st = read_boot_log(bs, esp, block, &first);
+    if (st == EFI_SUCCESS && !block) st = EFI_OUT_OF_RESOURCES;
+    if (st == EFI_SUCCESS) {
+        st = read_boot_log(bs, esp, block, &first, &media);
         if (st == EFI_SUCCESS) {
             const struct q8b_health_block *record = block;
             if (q8b_health_matches(record, first, previous.id, previous.required)) {
                 /* State 3 acknowledges initialization of the legacy store.
                  * Native Data must already be mounted and ready (state 2). */
-                const int apfs_ready = (previous.required & Q8BHealthData) &&
-                                       first == q8b_full[Q8B_LOG].first_4k && record->data_state == 2;
+                const int expected_log = media.nvme ? media.verified : first == q8b_full[Q8B_LOG].first_4k;
+                const int apfs_ready = (previous.required & Q8BHealthData) && expected_log &&
+                                       record->data_state == 2;
                 if (apfs_ready || !native_apfs(args)) {
                     count = 0;
+                    accepted = 1;
                     lb_str(lb, "BootHealth: accepted\r\n");
                 }
             }
@@ -876,19 +968,31 @@ static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FI
             log_status(lb, "BootHealth: log unavailable", st);
         }
         bs->FreePool(block);
+    } else if (!EFI_ERROR(st) && block) {
+        bs->FreePool(block);
+    }
+    if (media.nvme || media.nvme_path) {
+        report_nvme(system, lb, &media, st, first, length, accepted);
+        if (!media.verified) return "FASTBOOT_NVME_MEDIA";
     }
     lb_str(lb, "BOOT_FAIL.CNT: "); lb_dec(lb, count); lb_str(lb, "\r\n");
     if (count >= 3) return "FASTBOOT_FAILSAFE";
 
     struct boot_attempt next = { '1' + count, {'B','1'}, required_health(args), 0, id };
-    char suffix[sizeof(" q8b-boot=0x") + 16];
+    char suffix[sizeof(" q8b-nsid=0x00000000 q8b-boot=0x0000000000000000")];
     LOGBUF arg = { suffix, sizeof suffix, 0 };
+    if (media.nvme) {
+        lb_str(&arg, " q8b-nsid=");
+        lb_hex(&arg, media.nsid, 8);
+    }
     lb_str(&arg, " q8b-boot=");
     lb_hex(&arg, id, 16);
-    UINTN length = 0;
-    while (length < BOOT_ARGS_CAP && args[length]) ++length;
     if (!next.required || length + arg.len >= BOOT_ARGS_CAP) return "FASTBOOT_COUNTER_ARGS";
     if (!store_attempt(root, &next)) return "FASTBOOT_COUNTER_WRITE";
+    // Older commissioning images can fill the entire command line. Keep
+    // their boot identity intact when the optional time sample cannot fit.
+    if (media.nvme && length + RTC_ARG_LENGTH + arg.len < BOOT_ARGS_CAP)
+        length = append_board_rtc(args, length, system->RuntimeServices, read_counter, lb);
     for (UINTN i = 0; i < arg.len; ++i) args[length++] = arg.buf[i];
     args[length] = 0;
     return NULL;
@@ -989,10 +1093,15 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     CHAR16 boot_args[BOOT_ARGS_CAP];
     UINTN args_length = 0;
     if (boot_xnu && root) args_length = load_boot_args(BS, root, &trial, boot_args);
+    if (auto_present && args_length > STATIC_ARGS_LIMIT) {
+        con_puts(SystemTable, u"[Q8BStart] BOOT_ARGS.TXT exceeds 990 bytes\r\n");
+        if (download.handle) kernel_volume_close(&download);
+        fastboot_reason = "FASTBOOT_COUNTER_ARGS";
+    }
     if (!fastboot_reason && auto_boot && root) {
         if (check_fastboot_hotkey(SystemTable)) fastboot_reason = "FASTBOOT_KEY";
         else fastboot_reason = begin_auto_boot(BS, li->DeviceHandle, root, boot_args,
-                                               read_physical_counter().ticks, &lb);
+                                               read_physical_counter, &lb, SystemTable);
     }
     if (fastboot_reason) {
         enter_fastboot(SystemTable, ImageHandle, li->DeviceHandle, sfs, &root, &lb, fastboot_reason, auto_boot);
@@ -1090,7 +1199,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
              * once after a failed pre-ExitBootServices handoff. */
             if (auto_present && sfs->OpenVolume(sfs, &root) == EFI_SUCCESS && root) {
                 fastboot_reason = begin_auto_boot(BS, li->DeviceHandle, root, boot_args,
-                                                  read_physical_counter().ticks, &lb);
+                                                  read_physical_counter, &lb, SystemTable);
                 if (fastboot_reason) {
                     if (rd_buf) BS->FreePool(rd_buf);
                     enter_fastboot(SystemTable, ImageHandle, li->DeviceHandle, sfs, &root, &lb,

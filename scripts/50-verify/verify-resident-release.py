@@ -202,14 +202,14 @@ def verify_vroot(root_policies, bundle, kernel):
             raise ValueError(f"VerifiedRoot {name} 与 26C5035r 固定签名头不符")
 
 
-def verify_boot(image, info, mib, *, root_policies=None):
+def verify_boot(image, info, mib, *, root_policies=None, nvme=False):
     with image.open("rb") as stream:
         bpb = stream.read(512)
     if (bpb[82:90] != b"FAT32   " or bpb[510:512] != b"\x55\xaa"
             or struct.unpack_from("<I", bpb, 32)[0] * 512 != mib << 20):
         raise ValueError("esp.img FAT32 容量或签名不符")
     meta = dict(info, mib=mib, bytes=mib << 20, sectors_4k=(mib << 20) // SECTOR)
-    payload = edl.validate_adreno_esp(image, meta, **PROFILE)
+    payload = edl.validate_adreno_esp(image, meta, nvme=nvme, **PROFILE)
 
     def read(name):
         return esp.run_mtools(["mcopy", "-i", str(image), f"::/EFI/{name}", "-"], binary=True)
@@ -231,6 +231,10 @@ def verify_boot(image, info, mib, *, root_policies=None):
     if [n for n in names if n.endswith(".FLAG") or n == "FBBOOT.LZ4"] != ["AUTO_BOOT.FLAG"]:
         raise ValueError("ESP 存在额外的单次启动请求")
     start = read_efi("Q8B/Q8BStart.efi", "[Q8BStart]".encode("utf-16le"))
+    if nvme and b"[Q8BStart] NVMe nsid=" not in start:
+        raise ValueError("ESP 引导器缺少 NVMe 启动路径")
+    if nvme and read("Q8B/NVME-LICENSE.TXT") != (ROOT / "board/package/LICENSE.NvmeHost").read_bytes():
+        raise ValueError("NVMe 控制器许可声明不完整")
     if read("BOOT/BOOTAA64.EFI") != start:
         raise ValueError("BOOTAA64.EFI 与 Q8BStart.efi 不匹配")
     health = b"BootHealth: accepted" in start

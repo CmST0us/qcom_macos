@@ -3,6 +3,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from functools import lru_cache
 import hashlib
+from itertools import chain
 import os
 from pathlib import Path
 import stat
@@ -19,7 +20,9 @@ RAW = 0xCAC1
 DONT_CARE = 0xCAC3
 ZERO = bytes(BLOCK)
 MAX_IMAGE = 512 << 20  # Bound the compact installation file, including its chunk table.
+MAX_BLOCKS = 0xffffffff  # Android sparse v1 total_blks, in APFS blocks.
 NXSB = 0x80000001
+SPACEMAN = 0x80000005
 PHYSICAL = 0x40000000
 OMAP = 11
 FSTREE = 14
@@ -96,14 +99,16 @@ def _index(stream, blocks):
     return extents
 
 
-def _object(page, oid, kind, subtype=0):
+def _object(page, oid, kind, subtype=0, *, continuation=()):
     actual, xid, obj_type, sub = unpack_from("<QQII", page, 8)
     if not xid or (actual, obj_type, sub) != (oid, kind, subtype):
         raise ValueError("Unexpected APFS object or transaction")
     low = high = 0
-    for (word,) in iter_unpack("<I", page[8:]):
-        low += word
-        high += low
+    # Only the first block has a header. Carry both sums across ring wrap.
+    for chunk in chain((page[8:],), continuation):
+        for (word,) in iter_unpack("<I", chunk):
+            low += word
+            high += low
     check = 0xffffffff - (low + high) % 0xffffffff
     if page[:8] != pack("<II", check, 0xffffffff - (low + check) % 0xffffffff):
         raise ValueError("APFS object checksum mismatch")
@@ -124,9 +129,23 @@ def checkpoint_descriptors(nx, blocks):
     """Return the complete descriptor ring of a newly formatted, single-store container."""
     count, capacity, base, data = unpack_from("<IIqq", nx, 104)
     if (not 2 <= count <= min(4096, blocks - base) or not 0 < capacity <= blocks - data
+            or capacity & 0x80000000  # Fragmented checkpoint stores use a tree.
             or min(base, data) <= 0 or not (base + count <= data or data + capacity <= base)):
         raise ValueError("Invalid APFS checkpoint areas")
     return base, base + count
+
+
+def checkpoint_data(nx, checkpoint):
+    """Physical blocks of this transaction in logical order, including zero continuations."""
+    # Apple File System Reference (2020-06-22), pp. 30–31, 40–42.
+    # https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf
+    capacity, _, data = unpack_from("<Iqq", nx, 108)
+    following, = unpack_from("<I", checkpoint, 132)
+    start, used = unpack_from("<II", checkpoint, 144)
+    if (start >= capacity or not 0 < used <= min(capacity, MAX_IMAGE // BLOCK)
+            or following != (start + used) % capacity):
+        raise ValueError("Invalid APFS checkpoint data ring")
+    return tuple(data + (start + i) % capacity for i in range(used))
 
 
 def _checkpoint(read, nx, blocks):
@@ -134,7 +153,6 @@ def _checkpoint(read, nx, blocks):
     xid, = unpack_from("<Q", nx, 16)
     base, end = checkpoint_descriptors(nx, blocks)
     count = end - base
-    capacity, _, data = unpack_from("<Iqq", nx, 108)
     current = {}
     for addr in range(base, end):
         page = read(addr)
@@ -154,23 +172,36 @@ def _checkpoint(read, nx, blocks):
     addr, copy = current[NXSB]
     map_addr, mapping = current[PHYSICAL | 12]
     # Block zero may omit the ring indices and have updated I/O counters.
-    next_desc, next_data, index, length, start, used = unpack_from("<6I", copy, 128)
+    next_desc, _, index, length = unpack_from("<4I", copy, 128)
+    flags, entries = unpack_from("<II", mapping, 32)
     if (copy[8:128] != nx[8:128] or copy[152:984] != nx[152:984] or
             (any(nx[128:152]) and nx[128:152] != copy[128:152]) or
             length != 2 or index >= count or map_addr != base + index or
             addr != base + (index + 1) % count or next_desc != (index + length) % count or
-            start >= capacity or not 0 < used <= min(capacity, (BLOCK - 40) // 40) or
-            next_data != (start + used) % capacity or unpack_from("<II", mapping, 32) != (1, used)):
+            flags != 1 or not 0 < entries <= (BLOCK - 40) // 40):
         raise ValueError("Inconsistent APFS checkpoint")
-    objects = {}
-    for i in range(used):
-        kind, sub, size, pad, fs, oid, addr = unpack_from("<4IQQq", mapping, 40 + 40 * i)
-        if (kind >> 16 != 0x8000 or size != BLOCK or pad or fs or not oid or oid in objects
-                or addr != data + (start + i) % capacity or _object(read(addr), oid, kind, sub) != xid):
-            raise ValueError("Invalid APFS checkpoint mapping")
-        objects[oid] = kind
+    # cpm_count counts objects, cpm_size counts bytes and nx_xp_data_len
+    # counts blocks. A large container's spaceman can span several blocks.
+    # Format cross-check: linux-apfs/apfsprogs, apfsck/super.c, parse_cpoint_map (GPLv2).
+    pages = checkpoint_data(nx, copy)
     spaceman, _, reaper = unpack_from("<3Q", nx, 152)
-    if objects.get(spaceman) != 0x80000005 or objects.get(reaper) != 0x80000011:
+    covered = 0
+    objects = {}
+    for i in range(entries):
+        kind, sub, size, pad, fs, oid, addr = unpack_from("<4IQQq", mapping, 40 + 40 * i)
+        span, remainder = divmod(size, BLOCK)
+        if (kind >> 16 != 0x8000 or pad or fs or not oid or oid in objects
+                or remainder or not 0 < span <= len(pages) - covered or addr != pages[covered]
+                or (span > 1 and (oid, kind, sub) != (spaceman, SPACEMAN, 0))):
+            raise ValueError("Invalid APFS checkpoint mapping")
+        tail = (read(pages[j]) for j in range(covered + 1, covered + span))
+        if _object(read(addr), oid, kind, sub, continuation=tail) != xid:
+            raise ValueError("Invalid APFS checkpoint transaction")
+        objects[oid] = kind, sub
+        covered += span
+    if covered != len(pages):
+        raise ValueError("Incomplete APFS checkpoint data coverage")
+    if objects.get(spaceman) != (SPACEMAN, 0) or objects.get(reaper) != (0x80000011, 0):
         raise ValueError("Missing APFS space manager or reaper")
 
 
@@ -357,7 +388,7 @@ def validate_image(path, blocks) -> list[tuple[int, int, int]]:
     """Return (relative LBA, blocks, file byte offset) for each checked RAW run."""
     path = Path(path)
     before = path.lstat()
-    if (type(blocks) is not int or not 0 < blocks <= 0xffffffff or not stat.S_ISREG(before.st_mode)
+    if (type(blocks) is not int or not 0 < blocks <= MAX_BLOCKS or not stat.S_ISREG(before.st_mode)
             or not HEADER.size < before.st_size <= MAX_IMAGE):
         raise ValueError("Invalid APFS partition size or sparse file")
 

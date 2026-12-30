@@ -91,7 +91,7 @@ def _storage(payload):
         raise FirehoseError("Expected UFS LUN 0 with 31246336 blocks of 4096 bytes")
     if type(serial) is not int or not 0 < serial < (1 << 63):
         raise FirehoseError("Missing UFS identity")
-    return serial
+    return serial, BLOCK
 
 
 _DEBUG = re.compile(r"(?:[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} )?\[DEBUG\] (.*)")
@@ -104,11 +104,12 @@ _WRITE_RAW = "Program command ACKed, raw mode enabled."
 _REENUMERATED = "Connecting to re-enumerated device in Firehose mode..."
 
 
-def _receipt(output, lba, blocks, writing):
+def _receipt(output, lba, blocks, writing, *, memory="UFS", storage=_storage):
     # edl-ng may exit successfully after a missing read ACK or a geometry fallback.
     # Accept only the library's own ordered debug records, never a DEVPRG echo.
     events = []
     serial = None
+    sector_size = None
     reenumerated = False
     try:
         lines = output.decode("utf-8").splitlines()
@@ -117,7 +118,8 @@ def _receipt(output, lba, blocks, writing):
     for line in lines:
         if ("[ERROR]" in line or "DEVPRG LOG: ERROR" in line
                 or re.search(r"\b(?:NAK|NACK)(?:ed)?\b", line, re.I)
-                or "using default sector size" in line or "Using defaults." in line):
+                or "using default sector size" in line or "Using defaults." in line
+                or "Failed to get the block size" in line):
             raise FirehoseError("edl-ng reported an error, NAK or storage fallback")
         match = _DEBUG.fullmatch(line)
         if not match:
@@ -130,21 +132,23 @@ def _receipt(output, lba, blocks, writing):
         elif message == _CONFIG_ACK:
             events.append("configured")
         elif message.startswith("Getting Storage Info for LUN "):
-            if message.lower() != "getting storage info for lun 0 (storagetype: ufs, slot: 0)":
+            if message.lower() != f"getting storage info for lun 0 (storagetype: {memory.lower()}, slot: 0)":
                 raise FirehoseError("Unexpected storage target")
             events.append("query")
         elif message.startswith(_STORAGE) and '"storage_info"' in message:
-            serial = _storage(message[len(_STORAGE):])
+            serial, sector_size = storage(message[len(_STORAGE):])
             events.append("geometry")
         elif message.startswith(("ReadToStream:", "PROGRAM (from stream):")):
+            if not sector_size:
+                raise FirehoseError("Transfer started before reading storage geometry")
             if writing:
                 expected = (f"PROGRAM (from stream): LUN0, Slot: 0, StartSector: {lba}, "
-                            f"numSectorsForXml: {blocks}, TotalBytesToStream: {blocks * BLOCK}, "
-                            f"SectorSize: {BLOCK}, File: ")
+                            f"numSectorsForXml: {blocks}, TotalBytesToStream: {blocks * sector_size}, "
+                            f"SectorSize: {sector_size}, File: ")
                 valid = message.startswith(expected)
             else:
                 valid = message == (f"ReadToStream: LUN0, Slot: 0, FirstSector: {lba}, "
-                                    f"LastSector: {lba + blocks - 1}, SectorSize: {BLOCK}")
+                                    f"LastSector: {lba + blocks - 1}, SectorSize: {sector_size}")
             if not valid:
                 raise FirehoseError("Firehose transfer range mismatch")
             events.append("range")
@@ -165,6 +169,9 @@ def _bounds(lba, blocks):
 
 class Firehose:
     """Use one context per installation. The caller owns the plan and immutable source files."""
+
+    _sector_size = BLOCK
+    _check_range = staticmethod(_bounds)
 
     def __init__(self, edl: Path, loader: Path, *, location=None):
         self._edl = edl.absolute()
@@ -223,27 +230,30 @@ class Firehose:
             raise FirehoseError("A valid exclusive Firehose context is required")
 
     def _transfer(self, lba, blocks, path, *, source_fd=None):
+        args = [self._edl, "--loader", self._loader, "--memory", "UFS"]
+        return self._exchange(args, lba, blocks, path, source_fd, _receipt)
+
+    def _exchange(self, args, lba, blocks, path, source_fd, receipt):
         self._failed = True
         self._check_device()
         writing = source_fd is not None
-        if writing and os.fstat(source_fd).st_size != blocks * BLOCK:
+        if writing and os.fstat(source_fd).st_size != blocks * self._sector_size:
             raise FirehoseError("Source length changed before Firehose write")
         command = ["write-sector", str(lba)] if writing else ["read-sector", str(lba), str(blocks)]
         # Inherit the lock so an orphaned transfer still excludes another installer.
         fds = (self._lock, source_fd) if writing else (self._lock,)
-        output = _run([self._edl, "--loader", self._loader, "--memory", "UFS",
-                       "--vid", "05c6", "--pid", "9008", "--loglevel", "Debug",
+        output = _run([*args, "--vid", "05c6", "--pid", "9008", "--loglevel", "Debug",
                        *command, path.absolute(), "--lun", "0"],
-                      120 + blocks // 256, pass_fds=fds)
-        serial, reenumerated = _receipt(output, lba, blocks, writing)
+                      120 + blocks * self._sector_size // (1 << 20), pass_fds=fds)
+        serial, reenumerated = receipt(output, lba, blocks, writing)
         self._check_device(reenumerated=reenumerated)
         if self._serial is not None and serial != self._serial:
-            raise FirehoseError("UFS identity changed during EDL session")
+            raise FirehoseError("Storage identity changed during EDL session")
         return serial
 
     def read(self, lba: int, blocks: int, dest: Path):
         self._require_session()
-        _bounds(lba, blocks)
+        self._check_range(lba, blocks)
         if os.path.lexists(dest):
             raise FileExistsError("Read destination must be unused")
         # Keep partial bytes private. link() also refuses a racing file or dangling symlink.
@@ -254,7 +264,7 @@ class Firehose:
                 info = part.lstat()
             except FileNotFoundError:
                 raise FirehoseError("Missing Firehose readback file") from None
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != blocks * BLOCK:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != blocks * self._sector_size:
                 raise FirehoseError("Invalid Firehose readback file or length")
             part.chmod(0o600)
             os.link(part, dest, follow_symlinks=False)
@@ -266,10 +276,10 @@ class Firehose:
         if self._serial is None:
             raise FirehoseError("Verify LUN 0 with a successful read before writing")
         before = source.lstat()
-        if not stat.S_ISREG(before.st_mode) or before.st_size % BLOCK:
-            raise ValueError("Expected a regular 4096-byte aligned source")
-        blocks = before.st_size // BLOCK
-        _bounds(lba, blocks)
+        if not stat.S_ISREG(before.st_mode) or before.st_size % self._sector_size:
+            raise ValueError(f"Expected a regular {self._sector_size}-byte aligned source")
+        blocks = before.st_size // self._sector_size
+        self._check_range(lba, blocks)
         # Give the child the validated inode, even if another publisher replaces the path.
         fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
