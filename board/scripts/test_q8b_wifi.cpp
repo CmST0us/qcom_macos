@@ -282,6 +282,18 @@ void testPropertiesAndState() {
     expectBytes(s.get(Capabilities), caps, sizeof(caps));
     expectBytes(s.get(Driver), "Q8B WTLWireless", sizeof("Q8B WTLWireless"));
     expectBytes(s.get(Hardware), "MT7925", sizeof("MT7925"));
+    s.ops.get_chip_info = [](void *, mtk_chip_info *out) {
+        mtk_chip_info info{};
+        info.size = sizeof(info);
+        info.chip_id = 0x2725;
+        info.pci_device = 0x2725;
+        memcpy(info.name, "AX210", sizeof("AX210"));
+        memcpy(out, &info, out->size < sizeof(info) ? out->size : sizeof(info));
+        return 0;
+    };
+    expectBytes(s.get(Driver), "Q8B AX210", sizeof("Q8B AX210"));
+    expectBytes(s.get(Hardware), "AX210", sizeof("AX210"));
+    s.ops.get_chip_info = nullptr;
     expectBytes(s.get(Country), "JP", 3);
     memcpy(s.country, "00", 3);
     expectBytes(s.get(Country), "00", 3);

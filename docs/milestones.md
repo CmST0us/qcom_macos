@@ -1159,6 +1159,27 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 模拟盘复现了备表损坏后已打开的写窗口仍可提交命令的问题。[运行时检查](../board/drivers/ShengUfs/NativeUfs.cpp)现保留本次启动的首次 NVMe GPT 复核错误，写入在锁内检查窗口和停用状态。512 B 和 4Kn 夹具均验证了复核成功后排队写入一次、复核失败后 Data 和日志拒写、只读回查、最终刷新与窗口关闭、panic 期间拒绝排队请求。ASan、UBSan 和 TSan 回归通过。加入三个运行期故障点后，`NvmeBootStorage` 生成 18,149 个状态，其中 14,894 个互异。
 
+### Intel AX210 Wi-Fi 6E 与蓝牙 5.3 适配
+
+2026-12-31，上海时间。在拔除 UFS、仅保留 J3 SN530 512 GB NVMe 的 Q8B 上，将 M.2 E-Key 网卡更换为 Intel AX210（PCIe `8086:2725` rev `0x1a`、子系统 `8086:0024`；USB 蓝牙 `8087:0032`）。经有线 TCP 执行 EFI-only 更新（只读核验 17.96 GB 系统与双份 GPT，保留现有账户与 APFS Data），在真机上完成 Wi-Fi 6E 与原生蓝牙 5.3 双模独立冷启动验证，同时保持 MT7925 双卡兼容零回归。
+
+**真机定位与三处硬件差异。**
+1. **PCIe4 L1 交权**：AX210 在原厂 UEFI 下默认开启 ASPM L1，交权时 `PARF LTSSM` 为 `0x114`（`L1_IDLE`）而非 MT7925 的 `0x111`（`L0`）。[PCIe4 驱动](../board/package/Q8BPcie.cpp)放行 `0x114` 后成功复用 QMP 校准并冷训练至 Gen2 ×1，16 KiB BAR0（`mask=0xffffc004`）探测、ASPM 与 INTx 关闭全部通过。
+2. **USB 蓝牙 `0xE0` 类配置**：AX210 蓝牙（`8087:0032`）设备类为 `0xe0/01/01` 而非复合类 `0xef/02/01`，在 `bt-transport-override=1` 下默认停留在未配置态且无 `IOUSBHostInterface` 子节点。[USB 蓝牙宿主](../board/runtime/q8b_btusb_host.m)发现未配置目标设备时自动调用 `configureWithValue:1 matchInterfaces:YES`，接口数由 4 增至 6 并唯一匹配 IF0。
+3. **常驻 NVMe 设备树节点**：通过[装机 ESP 构建器](../scripts/30-storage/build-commissioning-esp.py)（`--nvme --radio`）注入 `/arm-io/wlan` 与 `/arm-io/bluetooth` 节点并精简默认显示参数使 `BOOT_ARGS.TXT` 保持 900 B（含 `NVME_SUFFIX` 75 B < 1024 B），`[q8b-wlan] dt=1` 与 `q8b_bt_publish_h4()` 均一次通过。
+
+**实机验证证据（独立 NVMe 冷启，启动代号 `0f3e4e5b` / `0f472068` / `0f472069`）。**
+
+| 子系统 | 真机实测记录 |
+| --- | --- |
+| AX210 Wi-Fi 6E | 263 ms 完成初始化：`hw_rev=0x420`、`rf_id=0x10d000`、`fw=72.a764baac.0`、`ALIVE=0xcafe`、`sku=000510d0` 命中 `pnvm ver=0x7a582811`（13,704 B），读取出厂 MAC `08:b4:d2:6c:44:59`、38 信道（2.4 GHz 13 信道）、2×2 MIMO，`stage=7 rc=0` |
+| macOS `airportd` 扫描 | `Q8BWifiInterface en0`（`Q8BTransport=AX210-PCIe`）上电就绪，两轮实机分别完成 15 轮与 10 轮真实硬件扫描（`fail=0`），发现 26–29 个周边热点，向 `airportd` 递交 31 批共 785 条 BSS 记录，零寄存器/命令错误 |
+| AX210 蓝牙 5.3 | `cnvi_top=0x00400410`、`cnvr_top=0x00400410`、`sbe=1`（ECDSA），3.35 s 完成 `ibt-0041-0041.sfi`（2,879 块、713,148 B、0 重试）与 `.ddc` 加载，重启重开 `system=reopen rc=0`、`system=resume rc=0`、`system=address rc=0`、`system=h4 rc=0 hci=13 vendor=2` |
+| 原生 `bluetoothd` H4 | `bluetoothd` 打开 `/dev/cu.BLTH`（`open=0 rc=0`），顺序完成 11 条标准初始化 HCI 命令（`0x0c03`、`0x1001`、`0x1002`、`0x1009`、`0x1003`、`0x1004`、`0x2003`、`0x0c01`、`0x2001`、`0x2060`、`0x1005`），全部返回 `status=0x00` |
+| 有序停机与共存 | Adreno 690（`stage=92 rc=0`）、DPU、Iris VPU（`stage=6 rc=0`）、USB-A（`stage=10 uerr=0`）全在线；串口有序重启均打印 `[q8b-radio] stage=8 rc=0` 后进入 `GPU point=55` |
+
+**离线验证。** `python3.13 -B board/scripts/test_q8b_radio.py` 全部通过（含基于真实 `.ucode`/`.pnvm` 的 [AX210 Gen3 单测](../board/scripts/test_q8b_ax210.cpp)：峰值 DMA 2,992 KiB / 稳态 2,144 KiB、UMAC 扫描、WPA2-PSK 四次握手、CCMP 收发与防重放、零泄漏停机；[Intel 蓝牙单测](../board/scripts/test_q8b_btusb_intel.c) 与 [PCIe4 单测](../board/scripts/test_q8b_pcie.cpp) L1 交权用例；arm64e 交叉链接与 27 个内核目标文件）。`make -j1 Q8B_BACKEND=host verify-repo` 全项通过（含卫生检查、全部 Python/C/C++/UEFI 单测与 20 个 TLA+ 模型）。
+
 ## 后续适配顺序
 
 第 208 轮之后的工作以 [Q8B 主力机路线图](./roadmap.html) 编排。表中保留早期阶段的实测边界，路线图将跨阶段工作按交付域归属，并给出同版常驻验收条件。

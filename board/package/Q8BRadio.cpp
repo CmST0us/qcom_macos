@@ -5,6 +5,7 @@
 #include "WTLWireless.hpp"
 #include "Q8BNetworkLog.h"
 #include "MtkCrypto.h"
+#include "Q8BAx210Core.h"
 #include "Q8BEthernet.h"
 #include "Q8BLan.h"
 #include "Q8BPcie.h"
@@ -22,7 +23,9 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
+#include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
+#include <sys/random.h>
 #include <sys/systm.h>
 #include <libkern/c++/OSSharedPtr.h>
 
@@ -30,10 +33,15 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern uintptr_t q8b_radio_pool_va;
 extern uint32_t q8b_radio_pool_pa;
+extern const uint8_t ax210_fw_ucode[];
+extern const uint32_t ax210_fw_ucode_len;
+extern const uint8_t ax210_fw_pnvm[];
+extern const uint32_t ax210_fw_pnvm_len;
 void q8b_radio_static_init() __asm__("__GLOBAL__sub_I_Q8BRadio.cpp");
 void q8b_bt_serial_init();
 void q8b_bt_serial_stop();
 void q8b_bt_mark_ready();
+bool q8b_wireless_address(uint8_t mac[6]);
 void *q8b_wireless_port();
 mbuf_t q8b_wireless_allocate(void *, uint32_t);
 void q8b_wireless_receive(void *, mbuf_t);
@@ -53,6 +61,11 @@ struct Sample {
 };
 
 WTLWireless *station;
+WTLWireless *ax210Owner;
+Q8BAx210::Core *ax210Station;
+volatile uint8_t *ax210Mmio;
+uint32_t ax210MmioLen;
+void *ax210Port;
 unsigned stage, active, stopping, finished;
 int error;
 bool linkWanted, linkSent;
@@ -64,6 +77,123 @@ IOSimpleLock *sampleLock;
 Sample latest;
 unsigned pendingLength;
 uint8_t pendingFrame[1514];
+
+uint32_t ax210Read32(void *, uint32_t off) {
+    if (!ax210Mmio || (off & 3u) || ax210MmioLen < 4u || off > ax210MmioLen - 4u)
+        return UINT32_MAX;
+    const uint32_t val = *reinterpret_cast<volatile uint32_t *>(ax210Mmio + off);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return val;
+}
+
+void ax210Write32(void *, uint32_t off, uint32_t val) {
+    if (!ax210Mmio || (off & 3u) || ax210MmioLen < 4u || off > ax210MmioLen - 4u)
+        return;
+    __asm__ volatile("dmb osh" ::: "memory");
+    *reinterpret_cast<volatile uint32_t *>(ax210Mmio + off) = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void ax210Write8(void *, uint32_t off, uint8_t val) {
+    if (!ax210Mmio || off >= ax210MmioLen) return;
+    __asm__ volatile("dmb osh" ::: "memory");
+    *(ax210Mmio + off) = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void ax210DelayUs(void *, uint32_t us) { IODelay(us); }
+void ax210SleepMs(void *, uint32_t ms) { IOSleep(ms); }
+
+bool ax210AllocDma(void *, uint32_t bytes, uint32_t align, Q8BAx210::DmaBuf *out) {
+    auto *mem = IONewZero(MtkDmaMem, 1);
+    if (!mem) return false;
+    if (mem->alloc(bytes, nullptr, align) != 0) {
+        IODelete(mem, MtkDmaMem, 1);
+        return false;
+    }
+    out->va = mem->va;
+    out->pa = mem->iova;
+    out->len = mem->len;
+    out->handle = mem;
+    return true;
+}
+
+void ax210FreeDma(void *, Q8BAx210::DmaBuf *buf) {
+    if (!buf || !buf->handle) return;
+    auto *mem = static_cast<MtkDmaMem *>(buf->handle);
+    mem->free();
+    IODelete(mem, MtkDmaMem, 1);
+    *buf = {};
+}
+
+void ax210SyncTo(void *, const Q8BAx210::DmaBuf *buf) {
+    if (buf && buf->handle) static_cast<MtkDmaMem *>(buf->handle)->toDevice();
+}
+
+void ax210SyncFrom(void *, const Q8BAx210::DmaBuf *buf) {
+    if (buf && buf->handle) static_cast<MtkDmaMem *>(buf->handle)->fromDevice();
+}
+
+bool ax210BusMaster(void *, bool enable) { return q8b_pcie_wifi_master(enable); }
+void ax210Random(void *, uint8_t *out, size_t len) { read_random(out, static_cast<u_int>(len)); }
+
+void ax210DeliverRx(void *, const uint8_t *ethFrame, uint32_t len) {
+    if (!ax210Port || !ethFrame || len < 14 || len > 1514) return;
+    mbuf_t m = q8b_wireless_allocate(ax210Port, len);
+    if (!m) return;
+    if (mbuf_copyback(m, 0, len, ethFrame, MBUF_DONTWAIT) != 0) {
+        mbuf_freem(m);
+        return;
+    }
+    q8b_wireless_receive(ax210Port, m);
+}
+
+void ax210OnLink(void *, bool up, uint64_t) {
+    if (!up) pendingLength = 0;
+    __atomic_store_n(&linkWanted, up, __ATOMIC_RELEASE);
+}
+
+void ax210OnScanDone(void *, int status, uint32_t) {
+    if (!status) __atomic_add_fetch(&scanCompletions, 1u, __ATOMIC_RELEASE);
+}
+
+void ax210Log(void *, const char *msg) {
+    if (msg && msg[0]) q8b_network_log("%s", msg);
+}
+
+int ax210WrapGetMac(void *, uint8_t m[6]) { return Q8BAx210::Core::kOps.v5.v4.v3.v2.v1.get_mac(ax210Station, m); }
+int ax210WrapLinkInfo(void *, mtk_link_info *o) { return Q8BAx210::Core::kOps.v5.v4.v3.v2.v1.get_link_info(ax210Station, o); }
+int ax210WrapScan(void *) { return Q8BAx210::Core::kOps.v5.v4.v3.v2.scan(ax210Station); }
+int ax210WrapResults(void *, mtk_scan_result *o, uint32_t m, uint32_t *c) { return Q8BAx210::Core::kOps.v5.v4.v3.v2.get_scan_results(ax210Station, o, m, c); }
+int ax210WrapJoin(void *, const mtk_join_params *p) { return Q8BAx210::Core::kOps.v5.v4.v3.v2.join(ax210Station, p); }
+int ax210WrapDisconnect(void *) { return Q8BAx210::Core::kOps.v5.v4.v3.v2.disconnect(ax210Station); }
+int ax210WrapStatus(void *, mtk_status *o) { return Q8BAx210::Core::kOps.v5.v4.v3.v2.get_status(ax210Station, o); }
+int ax210WrapSetMode(void *, uint32_t m, uint32_t f) { return Q8BAx210::Core::kOps.v5.v4.v3.set_mode(ax210Station, m, f); }
+int ax210WrapGetBss(void *, uint32_t i, mtk_bss_info *o) { return Q8BAx210::Core::kOps.v5.v4.v3.get_bss(ax210Station, i, o); }
+int ax210WrapChannels(void *, uint8_t *l, uint32_t m, uint32_t *c) { return Q8BAx210::Core::kOps.v5.v4.v3.get_channels(ax210Station, l, m, c); }
+int ax210WrapTxBytes(void *, const uint8_t *f, uint32_t l) { return Q8BAx210::Core::kOps.v5.v4.v3.tx_bytes(ax210Station, f, l); }
+int ax210WrapSetMac(void *, const uint8_t m[6]) { return Q8BAx210::Core::kOps.v5.v4.set_mac(ax210Station, m); }
+int ax210WrapRateInfo(void *, mtk_rate_info *o) { return Q8BAx210::Core::kOps.v5.get_rate_info(ax210Station, o); }
+int ax210WrapCountry(void *, const char a[2]) { return Q8BAx210::Core::kOps.v5.set_country(ax210Station, a); }
+int ax210WrapChipInfo(void *, mtk_chip_info *o) { return Q8BAx210::Core::kOps.get_chip_info(ax210Station, o); }
+int ax210WrapChannels2(void *, mtk_chan *l, uint32_t m, uint32_t *c) { return Q8BAx210::Core::kOps.get_channels2(ax210Station, l, m, c); }
+int ax210WrapLinkChan(void *, mtk_chan *o) { return Q8BAx210::Core::kOps.get_link_chan(ax210Station, o); }
+
+const mtk_core_ops_v6 kAx210StationOpsV6 = {
+    { { { { { MTK_CORE_API_V6, sizeof(mtk_core_ops_v6), nullptr, nullptr, nullptr,
+              ax210WrapGetMac, ax210WrapLinkInfo },
+            ax210WrapScan, ax210WrapResults, ax210WrapJoin, ax210WrapDisconnect, ax210WrapStatus },
+          ax210WrapSetMode, ax210WrapGetBss, ax210WrapChannels, ax210WrapTxBytes },
+        ax210WrapSetMac },
+      ax210WrapRateInfo, ax210WrapCountry },
+    ax210WrapChipInfo, ax210WrapChannels2, ax210WrapLinkChan,
+};
+
+IOReturn ax210StatusOnGate(OSObject *, void *out, void *, void *, void *) {
+    if (!ax210Station) return kIOReturnNotReady;
+    ax210Station->coreStatus(static_cast<mtk_status *>(out));
+    return kIOReturnSuccess;
+}
 
 // All joins run on the station gate. A host-directed test and a system
 // association cannot replace each other's target while traffic is live.
@@ -90,9 +220,15 @@ IOReturn joinOnGate(OSObject *owner, void *input, void *, void *, void *) {
     const bool waiting = notice.result != 0;
     IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
     if (waiting) return kIOReturnBusy;
-    const auto selector = request.leave ? kMtkUcDisconnect : kMtkUcJoin;
-    const IOReturn rc = WTLWireless::gatedUserCall(owner, reinterpret_cast<void *>(selector),
-                                                  &request.params, nullptr, nullptr);
+    IOReturn rc = kIOReturnSuccess;
+    if (ax210Station && owner == ax210Owner) {
+        const int r = request.leave ? ax210Station->coreDisconnect() : ax210Station->coreJoin(&request.params);
+        rc = !r ? kIOReturnSuccess : (r == -1 ? kIOReturnBadArgument : kIOReturnNotReady);
+    } else {
+        const auto selector = request.leave ? kMtkUcDisconnect : kMtkUcJoin;
+        rc = WTLWireless::gatedUserCall(owner, reinterpret_cast<void *>(selector),
+                                        &request.params, nullptr, nullptr);
+    }
     if (rc) return rc;
     association.accepted(request.source, request.leave, request.modern);
     return kIOReturnSuccess;
@@ -167,11 +303,59 @@ void notifyLink(WTLWireless *device, bool up) {
     if (!q8b_wireless_name(name, sizeof name)) return;
     mtk_status current{};
     uint32_t length = sizeof(current);
-    auto rc = device->getWorkLoop()->runAction(WTLWireless::gatedUserCall, device,
-        reinterpret_cast<void *>(kMtkUcStatus), nullptr, &current, &length);
+    IOReturn rc = kIOReturnNotReady;
+    if (ax210Station && device == ax210Owner) {
+        rc = device->getWorkLoop()->runAction(ax210StatusOnGate, device, &current);
+    } else {
+        rc = device->getWorkLoop()->runAction(WTLWireless::gatedUserCall, device,
+            reinterpret_cast<void *>(kMtkUcStatus), nullptr, &current, &length);
+    }
     if (rc || length != sizeof(current) || up != (current.link_up && current.port_open)) return;
     const int post = q8b_wifi_link_event(name, up, current.rssi);
     q8b_network_log("[q8b-wlan] link=%u post=%d\n", unsigned(up), post);
+}
+
+void ax210TimerFired(OSObject *owner, IOTimerEventSource *sender) {
+    auto *self = static_cast<WTLWireless *>(owner);
+    if (!self || self->radioStopping || !ax210Station) return;
+    sender->setTimeoutUS(1000);
+    ax210Station->tick();
+
+    association.draining = ax210Station->isDisconnectPending();
+    uint32_t lastRes = ax210Station->lastJoinResult();
+    if (association.surveying(lastRes, ax210Station->wantMissingSince(), ax210Station->ticks()))
+        lastRes = MTK_JOIN_PENDING;
+    if (association.pending && lastRes != MTK_JOIN_PENDING) {
+        mtk_status status{};
+        ax210Station->coreStatus(&status);
+        JoinNotice completed{Q8BWifi::associationResult(status), association.modern, {}};
+        if (completed.result == Q8BWifi::Joined)
+            memcpy(completed.bssid, status.bssid, sizeof completed.bssid);
+        if (nativeWifi) {
+            auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
+            notice = completed;
+            IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
+        }
+        association.pending = false;
+    }
+
+    if (ax210Station->isLinkUp() && ax210Station->isPortOpen() && ax210Station->isReady()) {
+        for (unsigned i = 0; i < 32; ++i) {
+            if (!pendingLength)
+                pendingLength = q8b_ethernet_take(pendingFrame, sizeof(pendingFrame));
+            if (!pendingLength || ax210Station->txEthernetBytes(pendingFrame, pendingLength) == MTK_TX_STALL) break;
+            pendingLength = 0;
+        }
+    }
+    if (ax210Station->ticks() % 200) return;
+    Q8BAx210::StatusSample s{};
+    ax210Station->sampleStatus(s);
+    Sample next = {s.scans, s.scanFails, s.bssCount, s.rxBeacons, s.rxEvents, s.joins, s.joinState,
+                   s.lastResult, s.channel, s.linkUp, s.portOpen, s.ptkInstalled,
+                   s.m1, s.m2, s.m3, s.m4, s.txPackets, s.rxPackets, s.txFreed, s.badAccess, s.cmdFails};
+    auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
+    latest = next;
+    IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
 }
 
 // Do not call IONetworkController::setLinkStatus from the station gate.
@@ -302,6 +486,66 @@ bool WTLWireless::start(IOService *provider) {
     record(4);
     mmio = reinterpret_cast<volatile uint8_t *>(q8b_pcie_wifi_start());
     if (!mmio) { record(4, -1); return false; }
+    uint32_t vidDid = 0, subsys = 0, bar0Bytes = 0;
+    q8b_pcie_wifi_info(&vidDid, &subsys, &bar0Bytes);
+    if (vidDid == 0x27258086u) {
+        mmioLen = bar0Bytes ? bar0Bytes : 0x4000u;
+        pciDevice = 0x2725;
+        record(5);
+        if (!ax210_fw_ucode_len) {
+            q8b_network_log("[q8b-ax210] missing embedded ucode blob\n");
+            record(5, -3);
+            return false;
+        }
+        ax210Mmio = mmio;
+        ax210MmioLen = mmioLen;
+        ax210Station = IONewZero(Q8BAx210::Core, 1);
+        auto *ax210Bss = IONewZero(Q8BAx210::BssEntry, Q8BAx210::Core::kBssCache);
+        auto *ax210Scratch = IONewZero(Q8BAx210::Scratch, 1);
+        if (!ax210Station || !ax210Bss || !ax210Scratch) { record(5, -4); return false; }
+        ax210Owner = this;
+        Q8BAx210::BusOps bus{};
+        bus.read32 = ax210Read32;
+        bus.write32 = ax210Write32;
+        bus.write8 = ax210Write8;
+        bus.delayUs = ax210DelayUs;
+        bus.sleepMs = ax210SleepMs;
+        bus.allocDma = ax210AllocDma;
+        bus.freeDma = ax210FreeDma;
+        bus.syncToDevice = ax210SyncTo;
+        bus.syncFromDevice = ax210SyncFrom;
+        bus.busMaster = ax210BusMaster;
+        bus.randomBytes = ax210Random;
+        bus.deliverRx = ax210DeliverRx;
+        bus.onLink = ax210OnLink;
+        bus.onScanDone = ax210OnScanDone;
+        bus.log = ax210Log;
+        uint8_t boardMac[6] = {};
+        const bool hasMac = q8b_wireless_address(boardMac);
+        ax210Station->init(bus, ax210Bss, ax210Scratch, ax210_fw_ucode, ax210_fw_ucode_len,
+                           ax210_fw_pnvm, ax210_fw_pnvm_len, hasMac ? boardMac : nullptr);
+        chipConfirmed = true;
+        record(6);
+        const int rc = ax210Station->bringUp();
+        if (rc) { record(6, rc); return false; }
+        if (startFrontEnd() != 0) {
+            ax210Station->stop("frontend fail");
+            record(6, -9);
+            return false;
+        }
+        ax210Port = fe.ctx;
+        q8b_wireless_set_transport(fe.ctx, "AX210-PCIe");
+        timer = IOTimerEventSource::timerEventSource(this, ax210TimerFired);
+        if (!timer || workLoop->addEventSource(timer) != kIOReturnSuccess) {
+            ax210Station->stop("timer fail");
+            record(6, -10);
+            return false;
+        }
+        timer->setTimeoutUS(1000);
+        registerService();
+        record(7);
+        return true;
+    }
     mmioLen = 0x200000;
     pciDevice = 0x7925;
     chip = mtkChipForPci(pciDevice);
@@ -376,13 +620,16 @@ IOReturn WTLWireless::stopOnGate(OSObject *owner, void *, void *, void *, void *
         self->radioStopping = true;
         if (self->timer) self->timer->cancelTimeout();
         self->ifEnabled = false;
-        if (self->joinState) self->joinTeardown(3);
-        self->secReset();
-        mtk_zero(self->wantPmk, sizeof(self->wantPmk));
-        mtk_zero(self->eapolQ, sizeof(self->eapolQ));
-        if (self->rxTid) for (uint8_t t = 0; t < 8; ++t) self->rxBaStop(t);
-        self->freePkts(self->amsduHead);
-        self->amsduHead = self->amsduTail = nullptr;
+        if (!(ax210Station && self == ax210Owner)) {
+            if (self->joinState) self->joinTeardown(3);
+            self->secReset();
+            mtk_zero(self->wantPmk, sizeof(self->wantPmk));
+            mtk_zero(self->eapolQ, sizeof(self->eapolQ));
+            if (self->rxTid) for (uint8_t t = 0; t < 8; ++t) self->rxBaStop(t);
+            self->freePkts(self->amsduHead);
+            self->amsduHead = self->amsduTail = nullptr;
+        }
+        ax210Port = nullptr;
         if (self->fe.ctx) q8b_wireless_release(self->fe.ctx);
         self->fe = {};
         self->feScanDone = nullptr;
@@ -392,7 +639,11 @@ IOReturn WTLWireless::stopOnGate(OSObject *owner, void *, void *, void *, void *
         IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
         pendingLength = 0;
     }
-    self->quiesce("shutdown");
+    if (ax210Station && self == ax210Owner) {
+        self->quiesced = ax210Station->stop("shutdown");
+    } else {
+        self->quiesce("shutdown");
+    }
     return (!self->chipConfirmed || self->quiesced) ? kIOReturnSuccess : kIOReturnError;
 }
 
@@ -411,14 +662,33 @@ void WTLWireless::systemWillShutdown(IOOptionBits specifier) {
     IOService::systemWillShutdown(specifier);
 }
 
+bool q8b_ax210_active(WTLWireless *device) {
+    return ax210Station != nullptr && device == ax210Owner;
+}
+
+const mtk_core_ops_v6 &q8b_ax210_station_ops() { return kAx210StationOpsV6; }
+
+const char *q8b_ax210_country() { return ax210Station ? ax210Station->country() : "00"; }
+
+int q8b_ax210_wifi_scan(bool cached, Q8BWifi::ScanRequest *request) {
+    return ax210Station ? ax210Station->wifiScan(cached, request) : -2;
+}
+
 extern "C" void q8b_radio_init() {
-    unsigned mode = 0, ram = 0, persist = 1, usb = 0, seconds = 0;
+    unsigned mode = 0, ram = 0, persist = 1, usb = 0, seconds = 0, nvme = 0, apfs = 0;
     if (!PE_parse_boot_argn("q8b-radio", &mode, sizeof(mode)) || mode != 1) return;
-    if (!PE_parse_boot_argn("q8b-ram", &ram, sizeof(ram)) || ram != 1 ||
-        !PE_parse_boot_argn("data-persist", &persist, sizeof(persist)) || persist ||
-        !PE_parse_boot_argn("q8b-usb", &usb, sizeof(usb)) || usb != 1 ||
-        !PE_parse_boot_argn("autoreset", &seconds, sizeof(seconds)) || seconds < 100 || seconds > 1440)
-        return;
+    if (!PE_parse_boot_argn("q8b-usb", &usb, sizeof(usb)) || usb != 1) return;
+    const bool ramTrial =
+        PE_parse_boot_argn("q8b-ram", &ram, sizeof(ram)) && ram == 1 &&
+        PE_parse_boot_argn("data-persist", &persist, sizeof(persist)) && persist == 0 &&
+        PE_parse_boot_argn("autoreset", &seconds, sizeof(seconds)) && seconds >= 100 && seconds <= 1440;
+    const bool nvmeResident =
+        !PE_parse_boot_argn("q8b-ram", &ram, sizeof(ram)) &&
+        !PE_parse_boot_argn("autoreset", &seconds, sizeof(seconds)) &&
+        PE_parse_boot_argn("q8b-nvme", &nvme, sizeof(nvme)) && nvme == 1 &&
+        PE_parse_boot_argn("q8b-apfs", &apfs, sizeof(apfs)) && apfs == 1 &&
+        PE_parse_boot_argn("data-persist", &persist, sizeof(persist)) && persist == 2;
+    if (!ramTrial && !nvmeResident) return;
     if (__atomic_exchange_n(&active, 1u, __ATOMIC_ACQ_REL)) return;
     unsigned transport = 0;
     unsigned wlan = 0;
@@ -507,18 +777,24 @@ extern "C" int q8b_publish_bt_controller(uint64_t interfaceID) {
     for (unsigned depth = 0; entry && depth < 5; ++depth) {
         if (entry->metaCast("IOUSBHostDevice")) {
             auto *device = OSDynamicCast(IOService, entry.get());
-            if (!device || device->isInactive() || !usbProperty(device, "idVendor", 0x0e8d) ||
-                !usbProperty(device, "idProduct", 0x7925) || interface->isInactive()) return ENODEV;
+            const bool isMt7925 = device && usbProperty(device, "idVendor", 0x0e8d) &&
+                                  usbProperty(device, "idProduct", 0x7925);
+            const bool isAx210 = device && usbProperty(device, "idVendor", 0x8087) &&
+                                 usbProperty(device, "idProduct", 0x0032);
+            if (!device || device->isInactive() || (!isMt7925 && !isAx210) || interface->isInactive()) return ENODEV;
             if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) return EBUSY;
             unsigned transport = 0;
             if (!PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport)) {
                 unsigned preload = 0;
                 if (!PE_parse_boot_argn("q8b-wmt", &preload, sizeof preload) || preload != 1) return EINVAL;
-                // One Bluetooth function behind an IAD. Preserve the
-                // composite device class for the system's own matching.
-                if (!usbProperty(device, "bDeviceClass", 0xef) ||
-                    !usbProperty(device, "bDeviceSubClass", 2) ||
-                    !usbProperty(device, "bDeviceProtocol", 1)) return ENODEV;
+                const bool validClass = isAx210
+                    ? (usbProperty(device, "bDeviceClass", 0xe0) &&
+                       usbProperty(device, "bDeviceSubClass", 1) &&
+                       usbProperty(device, "bDeviceProtocol", 1))
+                    : (usbProperty(device, "bDeviceClass", 0xef) &&
+                       usbProperty(device, "bDeviceSubClass", 2) &&
+                       usbProperty(device, "bDeviceProtocol", 1));
+                if (!validClass) return ENODEV;
                 q8b_network_log("[q8b-bt] match=external\n");
                 return 0;
             }

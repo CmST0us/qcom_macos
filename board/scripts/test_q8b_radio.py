@@ -15,12 +15,13 @@ import tomllib
 from unittest.mock import patch
 
 from q8b_radio import BOARD, BLOBS, CORE, PATCHES, UPSTREAM, build_radio, check_source, firmware_assembly
+from q8b_ax210_fw import AX210_BLOBS, ax210_firmware_assembly, firmware_dir, has_ax210_firmware
 
 
 SCRIPTS = BOARD / "scripts"
 RUNTIME = BOARD / "runtime"
-HCI = RUNTIME / "q8b_btusb_hci.c"
-PROTOCOL = (HCI, RUNTIME / "q8b_btusb_peer.c")
+HCI = (RUNTIME / "q8b_btusb_hci.c", RUNTIME / "q8b_btusb_intel.c")
+PROTOCOL = (*HCI, RUNTIME / "q8b_btusb_peer.c")
 USB = ("-framework", "Foundation", "-framework", "IOKit", "-framework", "IOUSBHost")
 NETWORK = ("-framework", "SystemConfiguration", "-framework", "CoreFoundation", "-lresolv")
 MACOS = platform.system() == "Darwin"
@@ -44,6 +45,7 @@ def prepare(work):
     # The production generator checks each digest and uses mt7925.S for both images.
     wifi = firmware_assembly(core)
     bt = firmware_assembly(work, bluetooth=True)
+    ax210_bt = ax210_firmware_assembly(work, bluetooth=True, elf=not MACOS, allow_missing=True)
     if not MACOS:
         # ELF uses .rodata and C symbols without the Mach-O leading underscore.
         lines = wifi.read_text().splitlines()
@@ -52,10 +54,10 @@ def prepare(work):
                  for line in lines]
         lines.append('.section .note.GNU-stack,"",%progbits')
         wifi.write_text("\n".join(lines) + "\n")
-    return core, wifi, bt
+    return core, wifi, bt, ax210_bt
 
 
-def build_and_test(out, core, wifi, bt, *, cross=False):
+def build_and_test(out, core, wifi, bt, ax210_bt, *, cross=False):
     out.mkdir()
     flags = ["-Wall", "-Wextra", "-Werror", "-O2"]
     tools = []
@@ -99,11 +101,23 @@ def build_and_test(out, core, wifi, bt, *, cross=False):
     test("test_q8b_mtmcu.cpp", core / "MtkChip.cpp", wifi)
     crypto = out / "join-crypto.o"
     run(*cc, "-c", core / "MtkCrypto.c", "-o", crypto, cwd=out)
+    supp = out / "ax210-supp.o"
+    run(*cc, "-c", core / "MtkSupp.c", "-o", supp, cwd=out)
     test("test_q8b_wifi_join.cpp", crypto)
+    ax_exe = link(SCRIPTS / "test_q8b_ax210.cpp", BOARD / "package/Q8BAx210Fw.cpp",
+                  BOARD / "package/Q8BAx210Core.cpp", crypto, supp)
+    if not cross:
+        run(ax_exe, cwd=BOARD.parent)
     test("test_q8b_ble_peer.c")
     image = UPSTREAM / "firmware/mt7925" / BLOBS["bt"][0]
     test("test_q8b_btusb.c", *PROTOCOL, args=(image,))
-    test("test_q8b_bt_h4.c", RUNTIME / "q8b_bt_h4.c", HCI, "-pthread")
+    if has_ax210_firmware(bluetooth=True):
+        ax_root = firmware_dir()
+        test("test_q8b_btusb_intel.c", *HCI,
+             args=(ax_root / AX210_BLOBS["bt_sfi"][0], ax_root / AX210_BLOBS["bt_ddc"][0]))
+    else:
+        print("SKIP Intel AX210 BT firmware loader test requires dl/q8b-ax210", flush=True)
+    test("test_q8b_bt_h4.c", RUNTIME / "q8b_bt_h4.c", *HCI, "-pthread")
     test("test_q8b_bt_serial.c", "-pthread")
     if not MACOS:
         print("SKIP IOUSBHost, SystemConfiguration and arm64e builds require macOS", flush=True)
@@ -126,7 +140,7 @@ def build_and_test(out, core, wifi, bt, *, cross=False):
         link(RUNTIME / "q8b_radio.m", RUNTIME / "q8b_radio_net.c", RUNTIME / "q8b_bt_system.m",
              RUNTIME / "q8b_radio_cw.m", RUNTIME / "q8b_cw_log.m", RUNTIME / "q8b_bt_h4.c",
              RUNTIME / "q8b_bt_compat.c", RUNTIME / "q8b_bt_crash.m",
-             *transport, bt, *NETWORK, "-framework", "OSLog",
+             *transport, bt, ax210_bt, *NETWORK, "-framework", "OSLog",
              "-framework", "CoreWLAN", "-framework", "IOBluetooth")
         print("PASS arm64e macOS 27 offline models, BT USB CLI, BlueTool and radio helper linked", flush=True)
     else:
@@ -139,7 +153,8 @@ def check_report(output):
     if list(inputs) != sorted(inputs) or any(Path(name).name != name for name in inputs):
         raise SystemExit("Expected sorted, path-independent radio input names")
     headers = ("Q8BBtAddress.h", "Q8BEthernet.h", "Q8BPcie.h", "Q8BPciePhy.h",
-               "Q8BPcieWindow.h", "Q8BPcieOutbound.h", "Q8BLan.h", "Q8BLanLink.h", "Q8BLanLinkPhy.h",
+               "Q8BPcieWindow.h", "Q8BPcieOutbound.h", "Q8BAx210Regs.h", "Q8BAx210Fw.h", "Q8BAx210Core.h",
+               "Q8BLan.h", "Q8BLanLink.h", "Q8BLanLinkPhy.h",
                "Q8BLanPcie.h", "Q8BLanPhy.h", "Q8BLanMac.h", "Q8BLanInterface.h",
                "Q8BWifi.h", "Q8BWifiEvents.h", "Q8BWifiWire.h", "Q8BWifiJoin.h", "Q8BNetworkLog.h")
     for name in headers:

@@ -32,12 +32,20 @@ struct q8b_btusb_transport {
     void (*delay_ms)(void *, unsigned);
 };
 
+enum q8b_btusb_chip {
+    Q8B_BT_NONE = 0,
+    Q8B_BT_MT7925 = 1,
+    Q8B_BT_AX210 = 2,
+};
+
 struct q8b_btusb {
     struct q8b_btusb_transport io;
     const volatile sig_atomic_t *cancel;
     uint8_t pending[Q8B_BTUSB_EVENT + Q8B_BTUSB_PACKET];
     size_t buffered;
     int open_cleanup_error;
+    enum q8b_btusb_chip chip;
+    uint16_t vendor_id, product_id;
 };
 
 struct q8b_btusb_version {
@@ -48,6 +56,8 @@ struct q8b_btusb_version {
 struct q8b_btusb_setup {
     const char *stage;
     uint32_t firmware_version;
+    uint32_t intel_cnvi_top, intel_cnvr_top, intel_cnvi_bt;
+    uint8_t intel_img_type, intel_sbe_type;
     struct q8b_btusb_version version;
     unsigned queries, sections, skipped, blocks, bytes, retries, warm, resets, versions;
 };
@@ -91,6 +101,13 @@ int q8b_btusb_close(struct q8b_btusb *bt);
 bool q8b_btusb_system_owner(void);
 
 int q8b_btusb_validate(const uint8_t *firmware, size_t length);
+int q8b_btusb_intel_validate(const uint8_t *sfi, size_t sfi_len,
+                             const uint8_t *ddc, size_t ddc_len,
+                             uint32_t *boot_addr_out);
+int q8b_btusb_intel_setup(struct q8b_btusb *bt, const uint8_t *sfi, size_t sfi_len,
+                          const uint8_t *ddc, size_t ddc_len,
+                          struct q8b_btusb_setup *setup, bool handoff);
+int q8b_btusb_intel_resume(struct q8b_btusb *bt, struct q8b_btusb_setup *setup);
 /* Transport-level WMT only. The caller owns the open session. */
 int q8b_btusb_load_wmt(struct q8b_btusb *bt, const uint8_t *firmware, size_t length,
                        struct q8b_btusb_setup *setup);

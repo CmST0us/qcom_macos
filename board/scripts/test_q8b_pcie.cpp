@@ -19,7 +19,7 @@ struct Model {
     std::map<uint64_t, uint32_t> regs;
     uint64_t refuseMap, dropWrite;
     unsigned writes, maps, cfgReads, qmpWrites, atuWrites, usec, released, linked;
-    bool noPower, noPll, noLink, brokenBar, enableAllowed, reenter;
+    bool noPower, noPll, noLink, brokenBar, enableAllowed, reenter, ax210;
 
     uint32_t &operator[](uint64_t addr) { return regs[addr]; }
 
@@ -42,9 +42,15 @@ struct Model {
             ++cfgReads;
         }
         if (addr >= resource && addr < resource + 0x200000) {
-            assert(addr == resource + 0xe0010);
-            assert((regs[root + 4] & 6) == 2 && (regs[endpoint + 4] & 6) == 2);
-            assert(regs[root + 0x20] == 0x40204000 && regs[endpoint + 0x10] == 0x40000004);
+            if (ax210) {
+                assert(addr == resource + 0x028 || addr == resource + 0x024 || addr == resource + 0x09c);
+                assert((regs[root + 4] & 6) == 2 && (regs[endpoint + 4] & 0x406) == 0x402);
+                assert(regs[root + 0x20] == 0x40004000 && regs[endpoint + 0x10] == 0x40000004);
+            } else {
+                assert(addr == resource + 0xe0010);
+                assert((regs[root + 4] & 6) == 2 && (regs[endpoint + 4] & 6) == 2);
+                assert(regs[root + 0x20] == 0x40204000 && regs[endpoint + 0x10] == 0x40000004);
+            }
         }
     }
 
@@ -61,8 +67,9 @@ struct Model {
         }
         if (dropWrite == addr) return;
         if (half) {
-            assert(addr == root + 4 || addr == root + 0xa0 ||
-                   addr == endpoint + 4 || addr == endpoint + 0x44);
+            assert(addr == root + 4 || addr == root + 0x80 || addr == root + 0xa0 ||
+                   addr == endpoint + 4 || addr == endpoint + 0x44 ||
+                   addr == endpoint + 0x50 || addr == endpoint + 0xcc);
             v = (v & 0xffff0000) | value;
             return;
         }
@@ -112,8 +119,13 @@ struct Model {
         } else if (addr >= endpoint && addr < endpoint + 0x1000) {
             assert(!(regs[endpoint + 4] & 6));
             assert(addr >= endpoint + 0x10 && addr <= endpoint + 0x1c);
-            if (addr == endpoint + 0x10) value = (value & (brokenBar ? 0xfff00000 : 0xffe00000)) | 4;
-            if (addr == endpoint + 0x18) value = (value & 0xffff8000) | 4;
+            if (ax210) {
+                if (addr == endpoint + 0x10) value = (value & (brokenBar ? 0xffff8000 : 0xffffc000)) | 4;
+                if (addr == endpoint + 0x18) value = 0;
+            } else {
+                if (addr == endpoint + 0x10) value = (value & (brokenBar ? 0xfff00000 : 0xffe00000)) | 4;
+                if (addr == endpoint + 0x18) value = (value & 0xffff8000) | 4;
+            }
         } else {
             assert(addr >= root && addr < root + 0x2000);
             if (addr >= atu) ++atuWrites;
@@ -379,6 +391,88 @@ void failures() {
     model[endpoint + 0x14] = 1;
     assert(!q8b_pcie_wifi_master(true) && !(model[root + 4] & 4));
 }
+void ax210Handoff() {
+    setup();
+    model.ax210 = true;
+    // Live Q8B UEFI Shell capture of 0006:01:00.0 (Intel AX210 8086:2725, subsys 8086:0024).
+    model[root + 4] = 0x00100003;
+    model[root + 0x10] = 0x20000004;
+    model[root + 0x18] = 0x00010100;
+    model[root + 0x20] = 0x40004000;
+    model[root + 0x80] = 0x3012004a;
+    model[endpoint] = 0x27258086;
+    model[endpoint + 0x08] = 0x0280001a;
+    model[endpoint + 0x10] = 0x40000004;
+    model[endpoint + 0x14] = 0;
+    model[endpoint + 0x18] = 0;
+    model[endpoint + 0x1c] = 0;
+    model[endpoint + 0x2c] = 0x00248086;
+    model[endpoint + 0x34] = 0xc8;
+    model[endpoint + 0x40] = 0x00028010;
+    model[endpoint + 0x48] = 0x00100c10;
+    model[endpoint + 0x50] = 0x10120042;
+    model[endpoint + 0x80] = 0x000f0011;
+    model[endpoint + 0xc8] = 0xc823d001;
+    model[endpoint + 0xcc] = 0x0d000008;
+    model[endpoint + 0xd0] = 0x00804005;
+    model[endpoint + 4] = 0x00100000;
+    model[resource + 0x028] = 0x00000420;
+    model[resource + 0x024] = 0x040003d8;
+    model[resource + 0x09c] = 0x00000041;
+    uint32_t id = 0, subsys = 0, bar0 = 0;
+    assert(!q8b_pcie_wifi_info(&id, &subsys, &bar0));
+    assert(q8b_pcie_wifi_start() == mockVA);
+    assert(q8b_pcie_wifi_info(&id, &subsys, &bar0) &&
+           id == 0x27258086 && subsys == 0x00248086 && bar0 == 0x4000);
+    assert((model[endpoint + 0x50] & 3) == 0 && (model[root + 0x80] & 3) == 0);
+    assert((model[endpoint + 4] & 0x406) == 0x402 && (model[root + 4] & 6) == 2);
+    model.enableAllowed = true;
+    assert(q8b_pcie_wifi_master(true) && (model[endpoint + 4] & 0x406) == 0x406 && (model[root + 4] & 6) == 6);
+    model.enableAllowed = false;
+    assert(q8b_pcie_wifi_master(false) && !((model[endpoint + 4] | model[root + 4]) & 4));
+    // Reject unexpected BAR0 size and unreadable CSR_HW_REV.
+    setup();
+    model.ax210 = true;
+    model[endpoint] = 0x27258086;
+    model[endpoint + 0x10] = 0x40000004;
+    model[endpoint + 0x18] = 0;
+    model[endpoint + 0x34] = 0xc8;
+    model[endpoint + 0x40] = 0x00028010;
+    model[endpoint + 0x80] = 0x000f0011;
+    model[endpoint + 0xc8] = 0xc823d001;
+    model[endpoint + 0xd0] = 0x00804005;
+    model[endpoint + 4] = 0x00100000;
+    model[resource + 0x028] = UINT32_MAX;
+    assert(!q8b_pcie_wifi_start() && !((model[endpoint + 4] | model[root + 4]) & 6));
+    model.brokenBar = true;
+    model[resource + 0x028] = 0x00000420;
+    assert(!q8b_pcie_wifi_start());
+    // Real Q8B UEFI ECAM handoff with AX210 in ASPM L1_IDLE (ltssm=0x114).
+    setup();
+    model.ax210 = true;
+    model[port + 0] = 0x6400361c;
+    model[port + 0x1b0] = 0x114;
+    model[port + 0x350] = 0;
+    model[port + 0x354] = 4;
+    model[port + 0x634] = 0x1000;
+    model[port + 0x638] = 4;
+    model[port + 0x358] = 0;
+    model[port + 0x35c] = 0x200;
+    model[endpoint] = 0x27258086;
+    model[endpoint + 0x10] = 0x40000004;
+    model[endpoint + 0x18] = 0;
+    model[endpoint + 0x2c] = 0x00248086;
+    model[endpoint + 0x34] = 0xc8;
+    model[endpoint + 0x40] = 0x00028010;
+    model[endpoint + 0x50] = 0x10120042;
+    model[endpoint + 0x80] = 0x000f0011;
+    model[endpoint + 0xc8] = 0xc823d001;
+    model[endpoint + 0xd0] = 0x00804005;
+    model[endpoint + 4] = 0x00100000;
+    model[resource + 0x028] = 0x00000420;
+    assert(q8b_pcie_wifi_start() == mockVA && !model.qmpWrites && model.linked);
+    assert(q8b_pcie_wifi_info(&id, &subsys, &bar0) && id == 0x27258086 && bar0 == 0x4000);
+}
 }
 
 int main() {
@@ -386,5 +480,6 @@ int main() {
     existingWindows();
     training();
     failures();
-    std::puts("PASS Q8B PCIe4 domain 0006 handoff, QMP, CFG0, BARs, DMA gate and failure paths");
+    ax210Handoff();
+    std::puts("PASS Q8B PCIe4 domain 0006 handoff, QMP, CFG0, BARs, AX210, DMA gate and failure paths");
 }

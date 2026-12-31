@@ -19,10 +19,11 @@ using Window = Q8BPcieWindow;
 constexpr uint32_t dbiPA = 0x30000000, atuOffset = 0x1000;
 constexpr uint64_t ecamPA = 0x400000000ull, cfgPA = ecamPA + 0x100000;
 constexpr uint64_t barPA = 0x410000000ull;
-constexpr uint32_t barBus = 0x40000000, bar0Size = 0x200000, bar2Size = 0x8000;
-constexpr uint32_t rootID = 0x010e17cb, wifiID = 0x792514c3;
+constexpr uint32_t barBus = 0x40000000, mtBar0Size = 0x200000, mtBar2Size = 0x8000;
+constexpr uint32_t axBar0Size = 0x4000;
+constexpr uint32_t rootID = 0x010e17cb, mtWifiID = 0x792514c3, axWifiID = 0x27258086;
 constexpr uint32_t high = 1u << 31, ltssmEnable = 1u << 8;
-constexpr uint16_t memory = 2, master = 4;
+constexpr uint16_t memory = 2, master = 4, intxDisable = 0x400;
 constexpr unsigned perst = (141 - 132) * 0x1000;
 constexpr unsigned clkreq = (140 - 132) * 0x1000;
 constexpr unsigned wake = (139 - 132) * 0x1000;
@@ -31,6 +32,17 @@ constexpr unsigned wlan = (134 - 132) * 0x1000;
 Window gcc, pins, parf, phy, dbi, ep, bar;
 unsigned busy;
 bool ready;
+uint32_t detectedID, detectedSubsys;
+unsigned epExpressCap;
+
+bool isAx210() { return detectedID == axWifiID; }
+uint32_t activeBar0Size() { return isAx210() ? axBar0Size : mtBar0Size; }
+uint32_t activeBridgeWindow() { return isAx210() ? 0x40004000u : 0x40204000u; }
+uint16_t activeEpCommand(bool enableMaster) {
+    uint16_t cmd = memory | (enableMaster ? master : 0);
+    if (isAx210()) cmd |= intxDisable;
+    return cmd;
+}
 
 bool fail(const char *stage) {
     IOLog("[q8b-pcie] failed %s\n", stage);
@@ -307,7 +319,7 @@ bool acquireLink() {
             IOLog("[q8b-pcie] PCS=%x reset=%x power=%x start=%x\n",
                   phy.read(0x214), phy.read(0x200), phy.read(0x240), phy.read(0x244));
             if (!phyReady()) return fail("firmware PHY");
-            if (state == 0x111 && parf.read(0) == 0x6400361c && parf.read(0x1000) == 4 &&
+            if ((state == 0x111 || state == 0x114) && parf.read(0) == 0x6400361c && parf.read(0x1000) == 4 &&
                 !parf.read(0x350) && parf.read(0x354) == 4 && parf.read(0x634) == atuOffset &&
                 parf.read(0x638) == 4 && !parf.read(0x358) && parf.read(0x35c) == 0x200) {
                 IOLog("[q8b-pcie] initialize PCIe4 from UEFI ECAM\n");
@@ -337,13 +349,12 @@ using Outbound = Q8BPcieOutbound<Window>;
 // 0x40300000 immediately beyond the bus-1 window.
 constexpr Outbound config{cfgPA, 0x100000, 0, 4, 1u << 28};
 constexpr Outbound mmio{barPA, 0x300000, barBus, 0, 0};
-constexpr uint32_t bridgeWindow = 0x40204000;
 unsigned configSlot, memSlot;
 
 bool endpointPresent() {
     const uint32_t buses = dbi.read(0x18);
     return (buses & 0xffff) == 0x100 && (buses & 0xff0000) && linkUp() &&
-           config.valid(dbi, configSlot) && ep.read(0) == wifiID;
+           config.valid(dbi, configSlot) && detectedID && ep.read(0) == detectedID;
 }
 
 bool routeConfig() {
@@ -358,11 +369,32 @@ bool routeConfig() {
         const uint32_t id = ep.read(0);
         if (id != 0xffff0001) {
             IOLog("[q8b-pcie] CFG0 +%x root=%x ep=%x\n", configSlot, dbi.read(0), id);
-            return id == wifiID && matches(ep, 0x0c, 0x7f0000, 0);
+            if ((id != mtWifiID && id != axWifiID) || !matches(ep, 0x0c, 0x7f0000, 0)) return false;
+            detectedID = id;
+            detectedSubsys = ep.read(0x2c);
+            return true;
         }
         IOSleep(1);
     }
     return false;
+}
+
+bool disableAspm() {
+    // Polling mode on AX210 avoids L0s/L1 link transitions that can stall
+    // CSR/PRPH register accesses after firmware handoff.
+    if (!isAx210() || !epExpressCap) return true;
+    const uint16_t epLctl = uint16_t(ep.read(epExpressCap + 0x10));
+    const uint16_t rpLctl = uint16_t(dbi.read(0x80));
+    if (epLctl == UINT16_MAX || rpLctl == UINT16_MAX) return false;
+    if (epLctl & 3) {
+        ep.write16(epExpressCap + 0x10, epLctl & ~3u);
+        if ((uint16_t(ep.read(epExpressCap + 0x10)) & 3) != 0) return false;
+    }
+    if (rpLctl & 3) {
+        dbi.write16(0x80, rpLctl & ~3u);
+        if ((uint16_t(dbi.read(0x80)) & 3) != 0) return false;
+    }
+    return true;
 }
 
 bool quiesceEndpoint() {
@@ -376,6 +408,7 @@ bool quiesceEndpoint() {
         next = (cap >> 8) & 0xff;
     }
     if (next || !express || express > 0xf4 || pm > 0xf8) return false;
+    epExpressCap = express;
     if (pm) {
         const uint16_t state = uint16_t(ep.read(pm + 4));
         if (state == UINT16_MAX) return false;
@@ -386,6 +419,7 @@ bool quiesceEndpoint() {
             if (!endpointPresent() || !matches(ep, pm + 4, 3, 0)) return false;
         }
     }
+    if (!disableAspm()) return false;
     // Wait for outstanding non-posted transactions to drain before sizing.
     for (unsigned i = 0; i < 100 && linkUp(); ++i) {
         if (matches(ep, express + 8, 1u << 21, 0))
@@ -411,31 +445,40 @@ bool sizeBar(unsigned offset, uint32_t size) {
 }
 
 bool barsValid() {
-    return ep.read(0x10) == (barBus | 4) && ep.read(0x14) == 0 &&
-           ep.read(0x18) == (barBus + bar0Size + 4) && ep.read(0x1c) == 0;
+    if (ep.read(0x10) != (barBus | 4) || ep.read(0x14) != 0) return false;
+    if (isAx210()) return !ep.read(0x18) && !ep.read(0x1c);
+    return ep.read(0x18) == (barBus + mtBar0Size + 4) && ep.read(0x1c) == 0;
 }
 
 bool configureMemory() {
-    if (!sizeBar(0x10, bar0Size) || !sizeBar(0x18, bar2Size) ||
-        ep.read(0x20) || ep.read(0x24)) return fail("BAR layout");
+    if (isAx210()) {
+        if (!sizeBar(0x10, axBar0Size) || ep.read(0x18) || ep.read(0x1c) ||
+            ep.read(0x20) || ep.read(0x24)) return fail("BAR layout");
+    } else {
+        if (!sizeBar(0x10, mtBar0Size) || !sizeBar(0x18, mtBar2Size) ||
+            ep.read(0x20) || ep.read(0x24)) return fail("BAR layout");
+    }
     if (!mmio.install(dbi, memSlot)) return fail("MEM iATU");
     if (!setCommand(dbi, memory | master, 0)) return fail("bridge disable");
     const uint32_t ownBar = dbi.read(0x10);
     if (ownBar == UINT32_MAX || (ownBar >= barBus && ownBar < barBus + mmio.length))
         return fail("root BAR");
-    if (!update(dbi, 0x20, UINT32_MAX, bridgeWindow) || !endpointPresent())
+    if (!update(dbi, 0x20, UINT32_MAX, activeBridgeWindow()) || !endpointPresent())
         return fail("bridge window");
     if (!barsValid()) {
         ep.write(0x14, 0);
         ep.write(0x10, barBus | 4);
-        ep.write(0x1c, 0);
-        ep.write(0x18, barBus + bar0Size + 4);
+        if (!isAx210()) {
+            ep.write(0x1c, 0);
+            ep.write(0x18, barBus + mtBar0Size + 4);
+        }
     }
+    const uint16_t epMask = isAx210() ? (memory | master | intxDisable) : (memory | master);
     if (!barsValid() || !setCommand(dbi, memory | master, memory) ||
-        !endpointPresent() || !setCommand(ep, memory | master, memory))
+        !endpointPresent() || !setCommand(ep, epMask, activeEpCommand(false)))
         return fail("memory enable");
-    IOLog("[q8b-pcie] MEM +%x bridge=%x command=%x/%x BAR0=410000000 BAR2=410200000\n",
-          memSlot, dbi.read(0x20), dbi.read(4), ep.read(4));
+    IOLog("[q8b-pcie] MEM +%x ep=%x subsys=%x bridge=%x command=%x/%x BAR0=410000000\n",
+          memSlot, detectedID, detectedSubsys, dbi.read(0x20), dbi.read(4), ep.read(4));
     return true;
 }
 
@@ -445,13 +488,19 @@ bool canAccessRoot() {
 }
 
 bool memoryReady() {
-    return dbi.read(0x20) == bridgeWindow && matches(dbi, 4, memory, memory) &&
+    return dbi.read(0x20) == activeBridgeWindow() && matches(dbi, 4, memory, memory) &&
            mmio.valid(dbi, memSlot) && endpointPresent() && matches(ep, 4, memory, memory) && barsValid();
 }
 
 bool verifyMemory() {
     if (!configureMemory()) return false;
     if (!memoryReady()) return fail("memory readback");
+    if (isAx210()) {
+        // AX210 CSR space lives in 16 KiB BAR0: HW_REV(+0x028), GP_CNTRL(+0x024), HW_RF_ID(+0x09c).
+        const uint32_t rev = bar.read(0x028), gp = bar.read(0x024), rf = bar.read(0x09c);
+        IOLog("[q8b-pcie] AX210 BAR0 rev=%x gp=%x rf=%x\n", rev, gp, rf);
+        return (rev != 0 && rev != UINT32_MAX && linkUp()) || fail("BAR0 read");
+    }
     // mt7925/pci.c maps CONN_HOST_CSR_TOP (0x7c060000) at BAR0+0xe0000.
     // Sample LPCTL without changing firmware ownership or the remap registers.
     const uint32_t lpctl = bar.read(0xe0010);
@@ -461,11 +510,13 @@ bool verifyMemory() {
 
 bool start() {
     if (ready) return canAccessRoot() && memoryReady();
+    detectedID = detectedSubsys = 0;
+    epExpressCap = 0;
     // Reserve all the fixed mappings before modifying the hardware. Retain
     // them for retries and for the lifetime of the BAR returned to the client.
     if (!gcc.open(0x00100000, 0xc0000) || !parf.open(0x01c00000, 0x3000) ||
         !phy.open(0x01c06000, 0x2000) || !dbi.open(dbiPA, 0x2000) ||
-        !ep.open(cfgPA, 0x1000) || !bar.open(barPA, bar0Size)) return fail("mapping");
+        !ep.open(cfgPA, 0x1000) || !bar.open(barPA, mtBar0Size)) return fail("mapping");
     if (!acquireLink()) return false;
     if (!routeConfig()) return fail("CFG0/identity");
     if (!quiesceEndpoint()) return fail("endpoint D0/drain");
@@ -495,6 +546,14 @@ extern "C" uintptr_t q8b_pcie_wifi_start(void) {
     const uintptr_t result = start() ? bar.va : 0;
     __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
     return result;
+}
+
+extern "C" bool q8b_pcie_wifi_info(uint32_t *vendorDevice, uint32_t *subsys, uint32_t *bar0Bytes) {
+    if (!ready || !detectedID) return false;
+    if (vendorDevice) *vendorDevice = detectedID;
+    if (subsys) *subsys = detectedSubsys;
+    if (bar0Bytes) *bar0Bytes = activeBar0Size();
+    return true;
 }
 
 extern "C" bool q8b_pcie_wifi_master(bool enable) {

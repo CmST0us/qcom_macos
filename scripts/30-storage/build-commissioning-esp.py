@@ -18,10 +18,32 @@ WORK = OUT / "unixnu/q8b/macos-27.3-26C5035r/q8b_macos"
 OUTPUT = OUT / "bench-esp.img"
 NVME_SUFFIX = RELEASE["policy"].NVME_SUFFIX
 NVME_MARKERS = (b"Q8B NVMe layout v3", b"q8b-nvme\0", b"q8b-nsid\0", b"[q8b-nvme-pcie] ASM1182")
+RESIDENT_RADIO_RUNTIME = ROOT / "build/adreno/native-runtime/resident-radio-h4"
+DEFAULT_LEGACY_ARGS = (
+    b" offline-legacy-register=1 ",
+    b" offline-legacy-phase=4 ",
+    b" offline-legacy-gop=1 ",
+    b" offline-legacy-cpu-present=1 ",
+    b" offline-legacy-pm=1 ",
+    b" offline-legacy-validate=1 ",
+    b" fb-gpu=0 ",
+)
 
 
-def commissioning_args(boot_args, *, nvme):
-    args = boot_args.encode("ascii") + b" q8b-commission=1 log-sys=1"
+def commissioning_args(boot_args, *, nvme, radio=False):
+    args = boot_args.encode("ascii")
+    if radio:
+        if not nvme:
+            raise ValueError("--radio 装机诊断仅支持独立 NVMe 模式")
+        # Omit display options whose defaults in NativeLegacyDisplay/NativeGOPPresenter
+        # match these exact values, leaving room for radio + H4 + NVME_SUFFIX < 1024 B.
+        for token in DEFAULT_LEGACY_ARGS:
+            args = args.replace(token, b" ")
+        if b"vmm-hide=WindowServer " not in args:
+            raise ValueError("NVMe 正式参数缺少 vmm-hide=WindowServer")
+        args = args.replace(b"vmm-hide=WindowServer ", b"vmm-hide=WindowServer,bluetoothd ", 1)
+        args += b" q8b-radio=1 q8b-wlan=1 bt-transport-override=1 no-lc=1 awdl=1 log-wifi=1"
+    args += b" q8b-commission=1 log-sys=1"
     if nvme:
         if any(word.partition("=")[0] == "log-sys" for word in boot_args.split()):
             raise ValueError("NVMe 正式参数已包含 log-sys")
@@ -67,13 +89,15 @@ def verify_nvme_copy(image, info, kernel, vroot):
     RELEASE["verify_vroot"](roots, vroot, kernel)
 
 
-def build(release, *, nvme=False):
+def build(release, *, nvme=False, radio=False):
     original = release / "esp.img"
     if nvme:
         info = nvme_receipt(original)
         source_sha = info["sha256"]
-        output = OUT / "nvme-esp.img"
+        output = OUT / ("nvme-radio-esp.img" if radio else "nvme-esp.img")
     else:
+        if radio:
+            raise ValueError("--radio 装机诊断仅支持独立 NVMe 模式")
         info, health = RELEASE["verify_release"](release)
         if not health:
             raise ValueError("装机诊断需要使用 QBH1 的常驻启动器")
@@ -81,7 +105,7 @@ def build(release, *, nvme=False):
             raise ValueError("装机诊断需要原生 APFS Data 发布包")
         source_sha = info["sha256"]["esp.img"]
         output = OUTPUT
-    args = commissioning_args(info["native_graphics"]["boot_args"], nvme=nvme)
+    args = commissioning_args(info["native_graphics"]["boot_args"], nvme=nvme, radio=radio)
     kernel = (WORK / "kernel/kernel.macho").read_bytes()
     expected = json.loads((WORK / "kernel/kernel.json").read_bytes())["candidate_sha256"]
     if hashlib.sha256(kernel).hexdigest() != expected:
@@ -92,6 +116,17 @@ def build(release, *, nvme=False):
             raise ValueError("装机内核缺少启动回执或重启命令")
     if nvme and any(marker not in kernel for marker in NVME_MARKERS):
         raise ValueError("装机内核缺少 NVMe 或 PCIe 支持")
+    radio_updates = []
+    if radio:
+        RELEASE["policy"].validate_radio_kernel(kernel, wlan=True, h4=True)
+        if b"AX210-PCIe" not in kernel:
+            raise ValueError("装机内核缺少 AX210-PCIe 无线驱动")
+        addon = (RESIDENT_RADIO_RUNTIME / "kernel.macho.gpuaddon").read_bytes()
+        trust = (RESIDENT_RADIO_RUNTIME / "kernel.macho.trustcache").read_bytes()
+        orig_trust = (RESIDENT_RADIO_RUNTIME / "original.trustcache").read_bytes()
+        if hashlib.sha256(orig_trust).hexdigest() != info["native_graphics"]["original_trustcache_sha256"]:
+            raise ValueError("常驻无线运行时的 original.trustcache 与发布包不符")
+        radio_updates = [("kernel.macho.gpuaddon", addon), ("kernel.macho.trustcache", trust)]
 
     with tempfile.TemporaryDirectory(dir=OUT) as work:
         image = Path(work) / "esp.img"
@@ -104,9 +139,19 @@ def build(release, *, nvme=False):
         payload = esp.read_adreno_esp(image, usb_fastboot=True)
         if payload["kernel.macho.vroot"] != vroot:
             raise ValueError("装机内核与发布包的根卷策略不匹配")
-        for name, content in (("kernel.macho", kernel), ("BOOT_ARGS.TXT", args)):
+        if radio:
+            import oneshot_bundle
+
+            radio_updates.append(("kernel.macho.adt", oneshot_bundle.radio_adt(
+                payload["kernel.macho.adt"], wlan=True, h4=True)))
+        for name, content in (("kernel.macho", kernel), ("BOOT_ARGS.TXT", args), *radio_updates):
             esp.run_mtools(["mcopy", "-o", "-i", str(image), "-", f"::/EFI/Q8B/{name}"], content)
             payload[name] = content
+        if nvme and radio:
+            installer = ROOT / "build/firmware/Q8BNvmeInstall.efi"
+            if installer.is_file():
+                esp.run_mtools(["mcopy", "-o", "-i", str(image), "-", "::/Q8BNvmeInstall.efi"],
+                               installer.read_bytes())
         if esp.read_adreno_esp(image, usb_fastboot=True) != payload:
             raise ValueError("装机 ESP 的回读内容不符")
         digest = esp.sha256_file(image)
@@ -119,9 +164,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--release", type=Path, required=True)
     parser.add_argument("--nvme", action="store_true", help="从独立 NVMe 发布目录读取 esp.img 和 esp.json")
+    parser.add_argument("--radio", action="store_true", help="启用 NVMe 常驻无线 (Wi-Fi + H4 蓝牙) 装机诊断")
     os.umask(0o077)
     try:
         options = parser.parse_args()
-        build(options.release, nvme=options.nvme)
+        build(options.release, nvme=options.nvme, radio=options.radio)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         raise SystemExit(f"[Resident] {error}") from error

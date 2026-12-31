@@ -127,6 +127,7 @@ static int usb_error(IOReturn code)
 @public
     IOUSBHostInterface *interface;
     uint64_t interfaceID;
+    uint16_t vendorID, productID;
     IOUSBHostPipe *events, *aclIn, *aclOut;
     Q8BEventReader *reader, *aclReader;
 }
@@ -134,13 +135,31 @@ static int usb_error(IOReturn code)
 - (int)close;
 @end
 
-// The Q8B card's sole function spans the HCI, SCO and ISO interfaces.
+// The Q8B card's sole function spans the HCI, SCO and (on MT7925) ISO interfaces.
 // Do not expose a function-level match for a multi-function composite.
 static bool bluetooth_function(const IOUSBDeviceDescriptor *device, const IOUSBConfigurationDescriptor *config)
 {
-    if (!device || device->bDeviceClass != 0xef || device->bDeviceSubClass != 2 ||
-        device->bDeviceProtocol != 1 || device->bNumConfigurations != 1 ||
-        !config || config->bNumInterfaces != 3) return false;
+    if (!device || device->bNumConfigurations != 1 || !config) return false;
+    if (device->idVendor == 0x8087 && device->idProduct == 0x0032) {
+        if (device->bDeviceClass != 0xe0 || device->bDeviceSubClass != 1 ||
+            device->bDeviceProtocol != 1 || config->bNumInterfaces != 2) return false;
+        unsigned defaults = 0;
+        const IOUSBInterfaceDescriptor *desc = IOUSBGetNextInterfaceDescriptor(config, NULL);
+        while (desc) {
+            if (desc->bLength < sizeof(*desc) || desc->bInterfaceNumber >= 2 ||
+                desc->bInterfaceClass != 0xe0 || desc->bInterfaceSubClass != 1 ||
+                desc->bInterfaceProtocol != 1) return false;
+            if (!desc->bAlternateSetting) {
+                unsigned bit = 1u << desc->bInterfaceNumber;
+                if (defaults & bit) return false;
+                defaults |= bit;
+            }
+            desc = IOUSBGetNextInterfaceDescriptor(config, (const IOUSBDescriptorHeader *)desc);
+        }
+        return defaults == 3;
+    }
+    if (device->bDeviceClass != 0xef || device->bDeviceSubClass != 2 ||
+        device->bDeviceProtocol != 1 || config->bNumInterfaces != 3) return false;
     const IOUSBInterfaceAssociationDescriptor *iad = IOUSBGetNextInterfaceAssociationDescriptor(config, NULL);
     if (!iad || iad->bLength < sizeof(*iad) || iad->bFirstInterface || iad->bInterfaceCount != 3 ||
         iad->bFunctionClass != 0xe0 || iad->bFunctionSubClass != 1 || iad->bFunctionProtocol != 1 ||
@@ -190,8 +209,10 @@ static bool on_card(io_service_t interface)
         if (rc || !parent) return false;
         entry = parent;
         if (IOObjectConformsTo(entry, kIOUSBHostDeviceClassName)) {
-            bool target = usb_number(entry, CFSTR("idVendor"), 0x0e8d) &&
-                          usb_number(entry, CFSTR("idProduct"), 0x7925);
+            bool target = (usb_number(entry, CFSTR("idVendor"), 0x0e8d) &&
+                           usb_number(entry, CFSTR("idProduct"), 0x7925)) ||
+                          (usb_number(entry, CFSTR("idVendor"), 0x8087) &&
+                           usb_number(entry, CFSTR("idProduct"), 0x0032));
             IOObjectRelease(entry);
             return target;
         }
@@ -200,36 +221,118 @@ static bool on_card(io_service_t interface)
     return false;
 }
 
+#ifndef IOUSBHostInterface
+static int usb_prop_int(io_registry_entry_t entry, CFStringRef name)
+{
+    CFTypeRef value = IORegistryEntryCreateCFProperty(entry, name, kCFAllocatorDefault, 0);
+    if (!value) return -1;
+    int result = -1;
+    if (CFGetTypeID(value) == CFNumberGetTypeID())
+        CFNumberGetValue(value, kCFNumberIntType, &result);
+    CFRelease(value);
+    return result;
+}
+
+// Intel AX210 BT (8087:0032) uses bDeviceClass=0xE0 (Wireless Controller)
+// rather than 0xEF Composite. With bt-transport-override=1 macOS does not
+// bind IOBluetoothHostControllerUSBTransport, leaving the device unconfigured
+// with zero IOUSBHostInterface children until we send SET_CONFIGURATION(1).
+static bool configure_intel_bt_device(bool report)
+{
+    static unsigned log_count = 0;
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault,
+            IOServiceMatching(kIOUSBHostDeviceClassName), &iterator) || !iterator)
+        return false;
+    char summary[160] = {0};
+    size_t used = 0;
+    unsigned count = 0;
+    bool configured = false;
+    for (io_service_t dev; (dev = IOIteratorNext(iterator)); ) {
+        int vid = usb_prop_int(dev, CFSTR("idVendor"));
+        int pid = usb_prop_int(dev, CFSTR("idProduct"));
+        int cls = usb_prop_int(dev, CFSTR("bDeviceClass"));
+        ++count;
+        if (used + 24 < sizeof summary) {
+            int n = snprintf(summary + used, sizeof summary - used, "%s%04x:%04x/%02x",
+                             used ? "," : "", vid & 0xffff, pid & 0xffff, cls & 0xff);
+            if (n > 0) used += (size_t)n;
+        }
+        if (vid == 0x8087 && pid == 0x0032) {
+            NSError *error = nil;
+            IOUSBHostDevice *usbDev = nil;
+            @try {
+                usbDev = [[IOUSBHostDevice alloc] initWithIOService:dev
+                    options:IOUSBHostObjectInitOptionsNone queue:nil error:&error interestHandler:nil];
+                if (usbDev) {
+                    BOOL hasCfg = (usbDev.configurationDescriptor != NULL);
+                    BOOL ok = hasCfg ? YES : [usbDev configureWithValue:1 matchInterfaces:YES error:&error];
+                    q8b_radio_note("[q8b-btusb] intel-cfg has=%u ok=%u err=%x",
+                                   (unsigned)hasCfg, (unsigned)ok, (unsigned)error.code);
+                    if (ok) configured = true;
+                } else {
+                    q8b_radio_note("[q8b-btusb] intel-dev open err=%x", (unsigned)error.code);
+                }
+            } @catch (NSException *exception) {
+                q8b_radio_note("[q8b-btusb] intel-cfg exception");
+            } @finally {
+                if (usbDev) {
+                    @try { [usbDev destroy]; } @catch (NSException *exception) {}
+                }
+            }
+        }
+        IOObjectRelease(dev);
+    }
+    IOObjectRelease(iterator);
+    if (report && log_count < 4) {
+        ++log_count;
+        q8b_radio_note("[q8b-btusb] devs=%u %s", count, summary[0] ? summary : "none");
+    }
+    if (configured) usleep(150000);
+    return configured;
+}
+#endif
+
 static io_service_t bluetooth_interface(bool report)
 {
-    // Match the device identity on its parent. Not all composite drivers
-    // publish idVendor/idProduct on the interface itself.
-    io_iterator_t iterator = IO_OBJECT_NULL;
-    kern_return_t rc = IOServiceGetMatchingServices(kIOMainPortDefault,
-        IOServiceMatching(kIOUSBHostInterfaceClassName), &iterator);
-    if (rc || !iterator) {
-        q8b_radio_note("[q8b-btusb] enumerate=%x", rc);
-        return IO_OBJECT_NULL;
-    }
-    unsigned interfaces = 0, matches = 0;
-    io_service_t selected = IO_OBJECT_NULL;
-    for (io_service_t item; (item = IOIteratorNext(iterator)); ) {
-        interfaces++;
-        if (on_card(item)) {
-            ++matches;
-            if (!selected) { selected = item; continue; }
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        // Match the device identity on its parent. Not all composite drivers
+        // publish idVendor/idProduct on the interface itself.
+        io_iterator_t iterator = IO_OBJECT_NULL;
+        kern_return_t rc = IOServiceGetMatchingServices(kIOMainPortDefault,
+            IOServiceMatching(kIOUSBHostInterfaceClassName), &iterator);
+        if (rc || !iterator) {
+            q8b_radio_note("[q8b-btusb] enumerate=%x", rc);
+            return IO_OBJECT_NULL;
         }
-        IOObjectRelease(item);
+        unsigned interfaces = 0, matches = 0;
+        io_service_t selected = IO_OBJECT_NULL;
+        for (io_service_t item; (item = IOIteratorNext(iterator)); ) {
+            interfaces++;
+            if (on_card(item)) {
+                ++matches;
+                if (!selected) { selected = item; continue; }
+            }
+            IOObjectRelease(item);
+        }
+        bool valid = IOIteratorIsValid(iterator);
+        IOObjectRelease(iterator);
+        if (report)
+            q8b_radio_note("[q8b-btusb] interfaces=%u matches=%u valid=%u", interfaces, matches, valid);
+        if (selected) {
+            if (matches != 1 || !valid) {
+                IOObjectRelease(selected);
+                return IO_OBJECT_NULL;
+            }
+            return selected;
+        }
+#ifndef IOUSBHostInterface
+        if (pass == 0 && matches == 0 && configure_intel_bt_device(report))
+            continue;
+#endif
+        break;
     }
-    bool valid = IOIteratorIsValid(iterator);
-    IOObjectRelease(iterator);
-    if (report)
-        q8b_radio_note("[q8b-btusb] interfaces=%u matches=%u valid=%u", interfaces, matches, valid);
-    if (selected && (matches != 1 || !valid)) {
-        IOObjectRelease(selected);
-        return IO_OBJECT_NULL;
-    }
-    return selected;
+    return IO_OBJECT_NULL;
 }
 
 // Restrict ownership checks to interface zero on this card. A bluetoothd
@@ -287,14 +390,18 @@ bool q8b_btusb_system_owner(void)
     }
     const IOUSBDeviceDescriptor *device = interface.deviceDescriptor;
     const IOUSBInterfaceDescriptor *desc = interface.interfaceDescriptor;
+    const bool known = device && ((device->idVendor == 0x0e8d && device->idProduct == 0x7925) ||
+                                  (device->idVendor == 0x8087 && device->idProduct == 0x0032));
     // Both publication and reopening require the USB Bluetooth HCI class tuple.
-    if (!device || device->idVendor != 0x0e8d || device->idProduct != 0x7925 ||
+    if (!known ||
         !desc || desc->bInterfaceNumber != 0 ||
         (requireHCI && (desc->bInterfaceClass != 0xe0 || desc->bInterfaceSubClass != 1 ||
                         desc->bInterfaceProtocol != 1))) {
         q8b_radio_note("[q8b-btusb] descriptor=%u/%u", !!device, !!desc);
         return -ENODEV;
     }
+    vendorID = device->idVendor;
+    productID = device->idProduct;
 
     events = [interface copyPipeWithAddress:0x81 error:&error];
     aclIn = [interface copyPipeWithAddress:0x82 error:&error];
@@ -451,6 +558,9 @@ static int open_session(struct q8b_btusb *bt, bool require_hci, uint64_t expecte
         bt->open_cleanup_error = [host close];
         return rc;
     }
+    bt->vendor_id = host->vendorID;
+    bt->product_id = host->productID;
+    bt->chip = (host->vendorID == 0x8087 && host->productID == 0x0032) ? Q8B_BT_AX210 : Q8B_BT_MT7925;
     bt->io = (struct q8b_btusb_transport){
         .context = (__bridge_retained void *)host, .control = control, .bulk = bulk,
         .interrupt = interrupt_in, .begin_hci = begin_hci, .resync = resync,
@@ -477,6 +587,7 @@ int q8b_btusb_reopen(struct q8b_btusb *bt)
     if (!bt || !bt->io.context || bt->io.control != control) return -EINVAL;
     Q8BBluetoothUSB *host = (__bridge Q8BBluetoothUSB *)bt->io.context;
     uint64_t interface_id = host->interfaceID;
+    const bool was_intel = bt->chip == Q8B_BT_AX210;
     const volatile sig_atomic_t *cancel = bt->cancel;
     int rc = q8b_btusb_close(bt);
     if (rc) {
@@ -487,6 +598,10 @@ int q8b_btusb_reopen(struct q8b_btusb *bt)
     if (cancel && *cancel) return -ECANCELED;
 
     rc = open_session(bt, true, interface_id);
+    if (rc == -ENODEV && was_intel && !(cancel && *cancel)) {
+        usleep(250000);
+        rc = open_session(bt, true, 0);
+    }
     if (rc) return rc;
     if (cancel && *cancel) {
         bt->open_cleanup_error = q8b_btusb_close(bt);

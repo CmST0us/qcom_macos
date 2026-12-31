@@ -124,7 +124,8 @@ static bool port_matches(io_registry_entry_t port, io_registry_entry_t device, u
 
 static bool board_port(io_registry_entry_t device, io_registry_entry_t port)
 {
-    if (!port || !port_matches(port, device, 2, 0x320000)) return false;
+    if (!port || (!port_matches(port, device, 2, 0x320000) &&
+                  !port_matches(port, device, 1, 0x310000))) return false;
     io_registry_entry_t hub = usb_parent(port, kIOUSBHostDeviceClassName);
     if (!hub) return false;
     io_registry_entry_t root = IO_OBJECT_NULL, controller = IO_OBJECT_NULL;
@@ -262,14 +263,13 @@ static struct usb_sample usb_snapshot(void)
     struct usb_sample sample = {0};
     CFMutableDictionaryRef match = IOServiceMatching(kIOUSBHostDeviceClassName);
     if (!match) return sample;
-    NSDictionary *ids = @{@"idVendor": @0x0e8d, @"idProduct": @0x7925};
-    CFDictionarySetValue(match, CFSTR(kIOPropertyMatchKey), (__bridge CFDictionaryRef)ids);
     io_iterator_t devices = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &devices) || !devices) return sample;
     bool valid = true;
     for (io_service_t device; (device = IOIteratorNext(devices)); ) {
         io_registry_entry_t port = usb_parent(device, "AppleUSBHostPort");
-        if (usb_id(device, 0x0e8d, 0x7925) && board_port(device, port)) {
+        const bool card = usb_id(device, 0x0e8d, 0x7925) || usb_id(device, 0x8087, 0x0032);
+        if (card && board_port(device, port)) {
             valid = !sample.present && read_owners(device, &sample.device, &sample);
             sample.present = true;
             sample.devicePM = power_state(device);

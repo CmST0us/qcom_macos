@@ -60,10 +60,13 @@ bool benchBoot(uint64_t attempt) {
     if (!attempt || !matches("q8b-commission", 1) || !matches("data-persist", 2) ||
         !matches("q8b-apfs", 1) || !matches("data-fua", 1) ||
         !matches("q8b-usb", 1) || !matches("log-display", 1)) return false;
+    const bool nvme = matches("q8b-nvme", 1);
     const char *excluded[] = {"q8b-ram", "autoreset", "q8b-uart", "data-reset", "data-init-empty",
                               "q8b-login-trace", "q8b-radio", "build-tag"};
-    for (const char *key : excluded)
+    for (const char *key : excluded) {
+        if (nvme && !strcmp(key, "q8b-radio")) continue;
         if (PE_parse_boot_argn(key, &unused, sizeof unused)) return false;
+    }
     return true;
 }
 #endif

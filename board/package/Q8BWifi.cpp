@@ -209,8 +209,22 @@ int Frontend::process(Query &query, const mtk_core_ops_v6 &ops, WTLWireless *dev
         constexpr uint8_t caps[12] = {0x0c, 0x40, 0, 0, 0, 0x40};
         return raw(query, caps, sizeof(caps));
     }
-    case Driver: return raw(query, "Q8B WTLWireless", sizeof("Q8B WTLWireless"));
-    case Hardware: return raw(query, "MT7925", sizeof("MT7925"));
+    case Driver: {
+        mtk_chip_info chip{};
+        chip.size = sizeof(chip);
+        if (ops.get_chip_info && ops.get_chip_info(device, &chip) == 0 && chip.chip_id == 0x2725)
+            return raw(query, "Q8B AX210", sizeof("Q8B AX210"));
+        return raw(query, "Q8B WTLWireless", sizeof("Q8B WTLWireless"));
+    }
+    case Hardware: {
+        mtk_chip_info chip{};
+        chip.size = sizeof(chip);
+        if (ops.get_chip_info && ops.get_chip_info(device, &chip) == 0 && chip.name[0]) {
+            chip.name[sizeof(chip.name) - 1] = 0;
+            return raw(query, chip.name, static_cast<uint32_t>(strlen(chip.name) + 1));
+        }
+        return raw(query, "MT7925", sizeof("MT7925"));
+    }
     case Country: return raw(query, country, 3);
     case ChannelsInfo: {
         // macOS 27 requests the optional channel information table before
@@ -263,10 +277,20 @@ int Frontend::process(Query &query, const mtk_core_ops_v6 &ops, WTLWireless *dev
 }
 } // namespace Q8BWifi
 
+#ifndef Q8B_WIFI_TEST
+bool q8b_ax210_active(WTLWireless *device);
+const mtk_core_ops_v6 &q8b_ax210_station_ops();
+const char *q8b_ax210_country();
+int q8b_ax210_wifi_scan(bool cached, Q8BWifi::ScanRequest *request);
+#endif
+
 // Gate held. Only timestamps are needed to decide whether SET type 3 can
 // reuse the cache. An associated BSS can outlive normal cache eviction.
 int WTLWireless::wifiScan(bool cached, Q8BWifi::ScanRequest *request)
 {
+#ifndef Q8B_WIFI_TEST
+    if (q8b_ax210_active(this)) return q8b_ax210_wifi_scan(cached, request);
+#endif
     if (fwDead || !timer) return -2;
     Q8BWifi::ScanChannels requested{};
     if (request && request->copied) {
@@ -346,6 +370,14 @@ int finish(const Q8BWifi::Query &query, Q8BWifi::Request &request)
 IOReturn WTLWireless::wifiOnGate(OSObject *owner, void *context, void *, void *, void *)
 {
     auto *self = static_cast<WTLWireless *>(owner);
+    if (q8b_ax210_active(self)) {
+        if (self->radioStopping || self->quiesced || !self->timer ||
+            !self->chipConfirmed || !self->ifEnabled) return kIOReturnNotReady;
+        auto &query = *static_cast<Q8BWifi::Query *>(context);
+        absolutetime_to_nanoseconds(mach_continuous_time(), &query.nowNs);
+        query.error = frontend.process(query, q8b_ax210_station_ops(), self, q8b_ax210_country());
+        return kIOReturnSuccess;
+    }
     if (self->radioStopping || self->quiesced || self->fwDead || !self->timer ||
         !self->chipConfirmed || !self->ifEnabled || !self->powerOn) return kIOReturnNotReady;
     auto &query = *static_cast<Q8BWifi::Query *>(context);

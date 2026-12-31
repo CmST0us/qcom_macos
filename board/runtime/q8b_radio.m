@@ -25,6 +25,10 @@
 
 extern const uint8_t mtk_fw_bt[];
 extern const unsigned mtk_fw_bt_len;
+extern const uint8_t ax210_fw_bt_sfi[];
+extern const unsigned ax210_fw_bt_sfi_len;
+extern const uint8_t ax210_fw_bt_ddc[];
+extern const unsigned ax210_fw_bt_ddc_len;
 extern int q8b_bt_publish(uint64_t interface_id);
 extern void q8b_bt_observe(unsigned seconds, const volatile sig_atomic_t *cancel, uint64_t ready_ms);
 static volatile sig_atomic_t stop_requested;
@@ -131,6 +135,29 @@ static int usb_bluetooth(unsigned seconds, struct q8b_radio_options options)
     return rc;
 }
 
+static bool nvme_resident_radio_boot(void)
+{
+    char args[2048];
+    size_t size = sizeof args;
+    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size > sizeof args ||
+        strnlen(args, size) != size - 1)
+        return false;
+    bool nvme = false, apfs = false, persist2 = false, radio = false, usb = false;
+    char *cursor = args, *value;
+    while ((value = strsep(&cursor, " \t\r\n"))) {
+        const char *key = strsep(&value, "=");
+        if (!strcmp(key, "q8b-ram") || !strcmp(key, "autoreset") || !strcmp(key, "q8s") ||
+            !strcmp(key, "data-reset") || !strcmp(key, "data-init-empty"))
+            return false;
+        if (!strcmp(key, "q8b-nvme")) { if (nvme || !value || strcmp(value, "1")) return false; nvme = true; }
+        else if (!strcmp(key, "q8b-apfs")) { if (apfs || !value || strcmp(value, "1")) return false; apfs = true; }
+        else if (!strcmp(key, "data-persist")) { if (persist2 || !value || strcmp(value, "2")) return false; persist2 = true; }
+        else if (!strcmp(key, "q8b-radio")) { if (radio || !value || strcmp(value, "1")) return false; radio = true; }
+        else if (!strcmp(key, "q8b-usb")) { if (usb || !value || strcmp(value, "1")) return false; usb = true; }
+    }
+    return nvme && apfs && persist2 && radio && usb;
+}
+
 static int h4_bluetooth(unsigned seconds)
 {
     struct stat out;
@@ -139,18 +166,28 @@ static int h4_bluetooth(unsigned seconds)
     signal(SIGTERM, stop);
     signal(SIGINT, stop);
     q8b_radio_note("[q8b-bt] relay=1");
-    while (!stop_requested && uptime() < 18) usleep(50000);
+    const unsigned min_uptime = seconds ? 18u : 6u;
+    while (!stop_requested && uptime() < min_uptime) usleep(50000);
     struct q8b_btusb bt = {0};
     struct q8b_btusb_setup setup = {0};
     int rc = -ENODEV;
-    while (!stop_requested && uptime() + 35 < seconds) {
+    while (!stop_requested && (!seconds || uptime() + 35 < seconds)) {
         rc = q8b_btusb_open(&bt);
         if (bt.open_cleanup_error || (rc != -ENODEV && rc != -EBUSY) || uptime() >= 75) break;
-        sleep(2);
+        usleep(seconds ? 2000000 : 500000);
     }
     if (rc) return rc;
     bt.cancel = &stop_requested;
-    rc = q8b_btusb_load_wmt(&bt, mtk_fw_bt, mtk_fw_bt_len, &setup);
+    const bool intel = bt.chip == Q8B_BT_AX210;
+    if (intel) {
+        rc = q8b_btusb_intel_setup(&bt, ax210_fw_bt_sfi, ax210_fw_bt_sfi_len,
+                                   ax210_fw_bt_ddc, ax210_fw_bt_ddc_len, &setup, true);
+        q8b_radio_note("[q8b-btusb] intel cnvi_top=0x%08x cnvr_top=0x%08x cnvi_bt=0x%08x img=%u sbe=%u rc=%d stage=%s",
+                       setup.intel_cnvi_top, setup.intel_cnvr_top, setup.intel_cnvi_bt,
+                       setup.intel_img_type, setup.intel_sbe_type, rc, setup.stage ?: "");
+    } else {
+        rc = q8b_btusb_load_wmt(&bt, mtk_fw_bt, mtk_fw_bt_len, &setup);
+    }
     if (!rc) {
         // Exercise the same release boundary as the system USB driver.
         // No open pipe or buffered bytes can carry an old reply forward.
@@ -179,10 +216,13 @@ static int h4_bluetooth(unsigned seconds)
     q8b_radio_note("[q8b-btusb] queries=%u sections=%u skipped=%u blocks=%u bytes=%u retries=%u "
                    "warm=%u resets=%u versions=%u", setup.queries, setup.sections, setup.skipped,
                    setup.blocks, setup.bytes, setup.retries, setup.warm, setup.resets, setup.versions);
-    // Publish the backend only after the real MT7925 accepted HCI Reset
+    // Publish the backend only after the real controller accepted HCI Reset
     // and reported its version. The system opens its normal cu.BLTH port.
     int port = -1;
-    if (!rc && (setup.version.hci != 13 || setup.version.manufacturer != 70)) rc = -ENODEV;
+    const bool valid_version = intel
+        ? (setup.version.hci >= 11 && setup.version.manufacturer == 2)
+        : (setup.version.hci == 13 && setup.version.manufacturer == 70);
+    if (!rc && !valid_version) rc = -ENODEV;
     if (!rc) {
         port = open("/dev/q8b-bth4", O_NOFOLLOW | O_CLOEXEC | O_RDWR | O_NONBLOCK | O_NOCTTY);
         if (port < 0) rc = -errno;
@@ -204,9 +244,16 @@ static int h4_bluetooth(unsigned seconds)
         if (stop_requested || __atomic_load_n(&report_error, __ATOMIC_RELAXED) ||
             write(STDOUT_FILENO, "R", 1) != 1) rc = -EIO;
         close(STDOUT_FILENO);
-        uint64_t end = (uint64_t)(seconds - 14) * 1000;
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_MSEC;
-        if (!rc) rc = now < end ? q8b_bt_h4_run(&bt, port, (unsigned)(end - now)) : -ETIMEDOUT;
+        if (!rc) {
+            if (!seconds) {
+                rc = q8b_bt_h4_run(&bt, port, 0);
+                if (rc == -ECANCELED && stop_requested) rc = 0;
+            } else {
+                uint64_t end = (uint64_t)(seconds - 14) * 1000;
+                uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_MSEC;
+                rc = now < end ? q8b_bt_h4_run(&bt, port, (unsigned)(end - now)) : -ETIMEDOUT;
+            }
+        }
         if (!rc) (void)ioctl(port, Q8B_BT_H4_QUIESCE);
         int removed = close(port) ? -errno : 0;
         q8b_radio_note("[q8b-bt] system=h4_close rc=%d", removed);
@@ -276,17 +323,19 @@ int main(int argc, char **argv)
     @autoreleasepool {
         enum q8b_login_volume volume;
         unsigned seconds = q8b_login_trial_options(&volume);
-        if (!seconds || volume == Q8B_RESUME_UFS) return 64;
+        const bool resident_nvme = !seconds && nvme_resident_radio_boot();
+        if ((!seconds || volume == Q8B_RESUME_UFS) && !resident_nvme) return 64;
         char args[2048];
         size_t size = sizeof args;
         struct q8b_radio_options options;
         if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size > sizeof args ||
             strnlen(args, size) != size - 1 || !q8b_radio_args(args, &options))
             return 64;
-        if (argc == 2 && !strcmp(argv[1], "--preload") && options.wmt_only && uptime() < 30)
+        if (argc == 2 && !strcmp(argv[1], "--preload") && options.wmt_only && !resident_nvme && uptime() < 30)
             return preload(options.auto_usb);
-        if (argc == 2 && !strcmp(argv[1], "--relay") && options.h4 && uptime() < 30)
-            return h4_bluetooth(seconds) ? 3 : 0;
+        if (argc == 2 && !strcmp(argv[1], "--relay") && options.h4 && (resident_nvme || uptime() < 30))
+            return h4_bluetooth(resident_nvme ? 0 : seconds) ? 3 : 0;
+        if (resident_nvme) return 0;
         return argc == 1 ? run(seconds, options) : 64;
     }
 }

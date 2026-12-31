@@ -685,11 +685,27 @@ static int unixnu_require_root(const struct sysctl_req *req) {
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
 
+static bool q8b_nvme_radio_active(void) {
+  unsigned radio = 0, nvme = 0, apfs = 0, persist = 0, usb = 0, unused = 0;
+  if (!PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) || radio != 1 ||
+      !PE_parse_boot_argn("q8b-nvme", &nvme, sizeof nvme) || nvme != 1 ||
+      !PE_parse_boot_argn("q8b-apfs", &apfs, sizeof apfs) || apfs != 1 ||
+      !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist != 2 ||
+      !PE_parse_boot_argn("q8b-usb", &usb, sizeof usb) || usb != 1)
+    return false;
+  if (PE_parse_boot_argn("q8b-ram", &unused, sizeof unused) ||
+      PE_parse_boot_argn("autoreset", &unused, sizeof unused))
+    return false;
+  return true;
+}
+
 static int q8b_trial_client(const char *selector, const char *program) {
   unsigned enabled = 0, ram = 0, persist = 1;
-  if (!PE_parse_boot_argn(selector, &enabled, sizeof enabled) || enabled != 1 ||
-      !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
-      !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist)
+  const bool nvme_radio = !strcmp(selector, "q8b-radio") && q8b_nvme_radio_active();
+  if (!nvme_radio &&
+      (!PE_parse_boot_argn(selector, &enabled, sizeof enabled) || enabled != 1 ||
+       !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
+       !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist))
     return ENOTSUP;
   if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
   char name[32] = {0};
@@ -773,10 +789,12 @@ static int q8b_bt_h4_ready SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) return EPERM;
   unsigned radio = 0, ram = 0, persist = 1, transport = 0;
-  if (!PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) || radio != 1 ||
-      !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
-      !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist ||
-      !PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport) || transport != 1)
+  const bool nvme_radio = q8b_nvme_radio_active();
+  if (!PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport) || transport != 1 ||
+      (!nvme_radio &&
+       (!PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) || radio != 1 ||
+        !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
+        !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist)))
     return ENOTSUP;
   if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
   int value = __atomic_load_n(&q8b_bt_ready_ms, __ATOMIC_ACQUIRE) ? 0 : EAGAIN;

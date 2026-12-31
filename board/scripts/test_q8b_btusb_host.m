@@ -476,6 +476,20 @@ int main(void)
             descriptors[invalid[i]] = 0xff;
             assert(!bluetooth_function(sample.deviceDescriptor, config));
         }
+        const IOUSBDeviceDescriptor ax210_dev = {
+            .bDeviceClass = 0xe0, .bDeviceSubClass = 1, .bDeviceProtocol = 1,
+            .idVendor = 0x8087, .idProduct = 0x0032, .bNumConfigurations = 1
+        };
+        const uint8_t ax210_cfg[] = {
+            9, 2, 27, 0, 2, 1, 0, 0xe0, 0,
+            9, 4, 0, 0, 3, 0xe0, 1, 1, 0,
+            9, 4, 1, 0, 2, 0xe0, 1, 1, 0
+        };
+        assert(bluetooth_function(&ax210_dev, (const IOUSBConfigurationDescriptor *)ax210_cfg));
+        uint8_t ax210_bad[sizeof ax210_cfg];
+        memcpy(ax210_bad, ax210_cfg, sizeof ax210_cfg);
+        ax210_bad[4] = 3;
+        assert(!bluetooth_function(&ax210_dev, (const IOUSBConfigurationDescriptor *)ax210_bad));
         struct q8b_btusb_result result;
         assert(q8b_btusb_run(fw, 160, &result) == -EINVAL && !lookups);
         assert(q8b_btusb_run(fw, sizeof fw, &result) == -ENODEV && lookups == 1);

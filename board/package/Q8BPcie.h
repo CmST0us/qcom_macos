@@ -12,6 +12,10 @@ extern "C" {
 // A repeat probe checks the live mapping without resetting a running device.
 uintptr_t q8b_pcie_wifi_start(void);
 
+// Return the verified endpoint ID, subsystem ID and BAR0 size in bytes after
+// q8b_pcie_wifi_start succeeds. Returns false before a successful start.
+bool q8b_pcie_wifi_info(uint32_t *vendorDevice, uint32_t *subsys, uint32_t *bar0Bytes);
+
 // Enable only after installing the device's DMA buffers and address policy.
 // Stop DMA before disabling. A false result requires keeping the buffers.
 bool q8b_pcie_wifi_master(bool enable);

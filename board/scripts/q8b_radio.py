@@ -73,7 +73,9 @@ def build_radio():
         for name in ("dma", "firmware", "network"):
             run(["patch", "-s", "-f", "-F", "0", "-p1", "-d", work, "-i", PATCHES / f"q8b-{name}.patch"])
         sources = [work / name for name in CORE]
-        sources.extend(KITS / name for name in ("Q8BPcie.cpp", "Q8BMtDma.cpp", "Q8BRadio.cpp",
+        sources.extend(KITS / name for name in ("Q8BPcie.cpp", "Q8BMtDma.cpp",
+                                                "Q8BAx210Fw.cpp", "Q8BAx210Core.cpp",
+                                                "Q8BRadio.cpp",
                                                 "Q8BWifi.cpp", "Q8BWifiEvents.cpp", "Q8BBtSerial.c",
                                                 "Q8BLan.cpp", "Q8BLanLink.cpp", "Q8BLanPcie.cpp",
                                                 "Q8BLanPhy.cpp", "Q8BLanMac.cpp"))
@@ -104,11 +106,16 @@ def build_radio():
         run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-mkernel", "-c",
              firmware_assembly(work), "-o", blob])
         objects.append(blob)
+        from q8b_ax210_fw import AX210_BLOBS, ax210_firmware_assembly
+        ax_blob = output / "ax210_wifi.o"
+        run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-mkernel", "-c",
+             ax210_firmware_assembly(work, bluetooth=False, allow_missing=True), "-o", ax_blob])
+        objects.append(ax_blob)
         digests = {}
         for path in sorted(inputs, key=lambda path: path.name):
             if path.name in digests:
                 raise SystemExit(f"Ambiguous radio input name: {path.name}")
             digests[path.name] = sha256(path.read_bytes()).hexdigest()
-        report = {"source": commit, "firmware": BLOBS, "inputs": digests}
+        report = {"source": commit, "firmware": BLOBS, "ax210_firmware": AX210_BLOBS, "inputs": digests}
         (output / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
         return objects

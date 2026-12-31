@@ -385,10 +385,10 @@ static bool linear_display(void)
     char args[2048];
     if (!read_boot_string("kern.bootargs", args, sizeof(args)))
         return false;
-    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, APFS, TIMER, VSYNC, SCANOUT, VBLANK, RADIO, BT, WMT, COUNT };
+    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, APFS, NVME, TIMER, VSYNC, SCANOUT, VBLANK, RADIO, BT, WMT, COUNT };
     static const char *const keys[COUNT] = {
-        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "q8b-apfs", "autoreset",
-        "vsync", "dpu-scanout", "gop-hw-vblank", "q8b-radio", "bt-transport-override", "q8b-wmt"
+        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "q8b-apfs", "q8b-nvme",
+        "autoreset", "vsync", "dpu-scanout", "gop-hw-vblank", "q8b-radio", "bt-transport-override", "q8b-wmt"
     };
     const char *value[COUNT] = {0};
     char *cursor = args, *word;
@@ -404,7 +404,10 @@ static bool linear_display(void)
             value[i] = word;
         }
     }
-    if (value[RADIO] && (!value[RAM] || strcmp(value[RADIO], "1")))
+    const bool nvme_resident = !value[RAM] && !value[TIMER] && value[NVME] && !strcmp(value[NVME], "1") &&
+                               value[APFS] && !strcmp(value[APFS], "1") &&
+                               value[PERSIST] && !strcmp(value[PERSIST], "2");
+    if (value[RADIO] && ((!value[RAM] && !nvme_resident) || strcmp(value[RADIO], "1")))
         return false;
     if (value[BT] && (!value[RADIO] || (strcmp(value[BT], "0") && strcmp(value[BT], "1"))))
         return false;
@@ -461,7 +464,7 @@ static void prepare_scanout(const fsid_t *data)
 // Run the existing signed WMT loader during the RAM boot, before the
 // system can claim interface zero. Mount completion must stay bounded
 // even if the USB hub or a user-space framework is unavailable.
-static void load_radio_firmware(const fsid_t *data, bool relay)
+static void load_radio_firmware(const fsid_t *data, bool relay, bool nvme_radio)
 {
     static const char helper[] = DATA_VOLUME "/Library/PrivilegedHelperTools/q8b-radio";
     int fd = open(helper, O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
@@ -495,6 +498,7 @@ static void load_radio_firmware(const fsid_t *data, bool relay)
         return;
     }
     const uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t budget = nvme_radio ? UINT64_C(30000000000) : UINT64_C(14000000000);
     for (;;) {
         pid_t result = waitpid(child, NULL, WNOHANG);
         if (result == child || (result < 0 && errno != EINTR)) {
@@ -510,7 +514,7 @@ static void load_radio_firmware(const fsid_t *data, bool relay)
             }
             if (n >= 0 || (errno != EINTR && errno != EAGAIN)) break;
         }
-        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started >= UINT64_C(14000000000)) break;
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started >= budget) break;
         usleep(50000);
     }
     if (ready[0] >= 0) close(ready[0]);
@@ -524,16 +528,36 @@ static void mark_bluetool_option(int dir, const char *name)
     if (fd >= 0) close(fd);
 }
 
-// Q8B loads the card's MediaTek WMT image. The H4 endpoint also owns
+static bool nvme_resident_radio(const char *bootargs)
+{
+    char copy[2048];
+    if (strlcpy(copy, bootargs, sizeof copy) >= sizeof copy) return false;
+    bool nvme = false, apfs = false, persist2 = false;
+    char *cursor = copy, *word;
+    while ((word = strsep(&cursor, " \t\r\n")) != NULL) {
+        const char *key = strsep(&word, "=");
+        if (!strcmp(key, "q8b-ram") || !strcmp(key, "autoreset") || !strcmp(key, "q8s") ||
+            !strcmp(key, "data-reset") || !strcmp(key, "data-init-empty"))
+            return false;
+        if (!strcmp(key, "q8b-nvme")) { if (nvme || !word || strcmp(word, "1")) return false; nvme = true; }
+        else if (!strcmp(key, "q8b-apfs")) { if (apfs || !word || strcmp(word, "1")) return false; apfs = true; }
+        else if (!strcmp(key, "data-persist")) { if (persist2 || !word || strcmp(word, "2")) return false; persist2 = true; }
+    }
+    return nvme && apfs && persist2;
+}
+
+// Q8B loads the card's Bluetooth firmware. The H4 endpoint also owns
 // firmware boot and only admits data after a real Reset and version read.
 static void prepare_radio(const fsid_t *data)
 {
     char args[2048];
     enum q8b_login_volume volume;
     struct q8b_radio_options options;
-    if (!q8b_login_trial_options(&volume) || volume == Q8B_RESUME_UFS ||
-        !read_boot_string("kern.bootargs", args, sizeof args) ||
-        !q8b_radio_args(args, &options) || !options.system_bt) return;
+    if (!read_boot_string("kern.bootargs", args, sizeof args)) return;
+    const bool ram_trial = q8b_login_trial_options(&volume) && volume != Q8B_RESUME_UFS;
+    const bool nvme_radio = !ram_trial && nvme_resident_radio(args);
+    if ((!ram_trial && !nvme_radio) || !q8b_radio_args(args, &options) || !options.system_bt) return;
+    if (nvme_radio && !options.h4) return;
 
     int etc = open(DATA_VOLUME "/private/etc", O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
     if (etc < 0) return;
@@ -548,7 +572,7 @@ static void prepare_radio(const fsid_t *data)
         }
     }
     close(etc);
-    if (options.wmt_only || options.h4) load_radio_firmware(data, options.h4);
+    if (options.wmt_only || options.h4) load_radio_firmware(data, options.h4, nvme_radio);
 }
 
 #if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)

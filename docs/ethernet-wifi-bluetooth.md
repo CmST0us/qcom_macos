@@ -1,6 +1,6 @@
 # Q8B 有线网络、Wi-Fi 与蓝牙
 
-在 16 GiB Radxa Dragon Q8B、macOS 27.3 `26C5035r` 上，板载 TC9563 双网口连接 PCIe3a。MT7925 的 Wi-Fi 连接 PCIe4，蓝牙连接 USB MP。硬件地址见[实测清单](./hardware-inventory.md)，试验标签和结果见[里程碑](./milestones.md#mt7925-无线与蓝牙适配)。
+在 16 GiB Radxa Dragon Q8B、macOS 27.3 `26C5035r` 上，板载 TC9563 双网口连接 PCIe3a。M.2 E-Key 槽位的无线网卡（支持 MediaTek MT7925 与 Intel AX210 双卡自动识别）Wi-Fi 连接 PCIe4，蓝牙连接 USB MP。硬件地址见[实测清单](./hardware-inventory.md)，试验标签和结果见[里程碑](./milestones.md#mt7925-无线与蓝牙适配)与[Intel AX210 适配记录](./milestones.md#intel-ax210-wi-fi-6e-与蓝牙-53-适配)。
 
 ## 构建与启动
 
@@ -106,17 +106,18 @@ make display-verify CAPTURE_TAG="$tag"
 | [PCIe3a](../board/package/Q8BLanLink.cpp) 和 [TC9563 交换桥](../board/package/Q8BLanPcie.cpp) | 训练 x2 链路，核对两级交换桥和两个 PCI 功能，校验 64 位 BAR、ECAM、内存和 DMA 地址转换。 |
 | [QCA8081](../board/package/Q8BLanPhy.cpp)、[XGMAC2](../board/package/Q8BLanMac.cpp)、[IOKit](../board/package/Q8BLanInterface.cpp) 和 [有线工作线程](../board/package/Q8BLan.cpp) | 每口独立队列、局部管理单播地址和 512 KiB 连续 DMA 内存。动态检测载波。正在发送的队列连续 5 秒无完成进展时停机。关机先停两口 DMA，清两口总线主控并等待在途事务排空，再关闭各级桥的总线主控。全部确认后释放缓冲区。 |
 | [有线验收](../scripts/lib/tc9563_lan_verify.py)和 [DualPortEthernet](../specs/tla/DualPortEthernet.tla) | 校验特定端口双向流量、失效后的证据重建及关闭顺序。 |
-| [PCIe4](../board/package/Q8BPcie.cpp) | 读取完整 64 位 PARF 地址，识别固件 ECAM 配置，保留可用的 QMP 校准后重建 DBI 与 iATU，验证端点及 BAR。 |
-| [低地址池](../board/patches/xnu-12377/q8b-radio-dma.patch)与 [DMA](../board/package/Q8BMtDma.cpp) | 在 4 GiB 以下保留连续 4 MiB，复核 256 个 16 KiB 页。五组环使用 225 页。硬件空闲且总线主控已关闭后才回收环。 |
-| [无线驱动](../board/package/Q8BRadio.cpp)与 [Ethernet](../board/package/Q8BEthernet.cpp) | 启动阶段先为 TimeSync 发布稳定的板级地址。MT7925 复用该地址，驱动在工作循环中处理关联和收发，链路通知在循环外送出。 |
+| [PCIe4](../board/package/Q8BPcie.cpp) | 读取完整 64 位 PARF 地址，识别固件 ECAM 配置（含 L0 `0x111` 与 L1_IDLE `0x114`），保留可用的 QMP 校准后重建 DBI 与 iATU，按 VID/PID 自动识别 MT7925（`14c3:7925`，2 MiB BAR0）或 Intel AX210（`8086:2725`，16 KiB BAR0、关闭 ASPM 与 INTx）。 |
+| [Intel AX210 Gen3 核心](../board/package/Q8BAx210Core.cpp)、[固件解析](../board/package/Q8BAx210Fw.cpp)与[寄存器定义](../board/package/Q8BAx210Regs.h) | 在同一 4 MiB 低地址 DMA 池内以 16 KiB 对齐合并分配（峰值 2,992 KiB、稳态 2,144 KiB），完成 Gen3 Context Info、IML/LMAC/UMAC/Paging 加载、ALIVE、SKU 匹配 PNVM、NVM、MVM 初始化、UMAC v14 扫描、WPA2-PSK 四次握手、CCMP 加解密与防重放，并以 `mtk_core_ops_v6` 接入 `Q8BWifi`。 |
+| [低地址池](../board/patches/xnu-12377/q8b-radio-dma.patch)与 [DMA](../board/package/Q8BMtDma.cpp) | 在 4 GiB 以下保留连续 4 MiB，复核 256 个 16 KiB 页。MT7925 五组环使用 225 页，AX210 峰值 187 页、稳态 134 页。硬件空闲且总线主控已关闭后才回收环。 |
+| [无线驱动](../board/package/Q8BRadio.cpp)与 [Ethernet](../board/package/Q8BEthernet.cpp) | 启动阶段先为 TimeSync 发布稳定的板级地址，支持限时 RAM 试验与独立 NVMe 常驻双路径。按 PCIe4 探测结果调度 MT7925（`MT7925-PCIe`）或 AX210（`AX210-PCIe`），在工作循环中处理关联和收发，链路通知在循环外送出。 |
 | [网络验证](../board/runtime/q8b_radio_net.c) | 核对 `Q8BTransport=MT7925-PCIe` 和租约有效期，绑定实际接口和源地址查询 DNS，再校验 Apple 联网检测页。路由变化时丢弃过期结果。 |
-| [Wi-Fi 前端](../board/package/Q8BWifi.cpp)、[事件](../board/package/Q8BWifiEvents.cpp)与 [CoreWLAN](../board/runtime/q8b_radio_cw.m) | 处理 Apple80211 请求，按实际关联和扫描状态发布通知，记录系统扫描、缓存与网络服务状态。 |
-| [系统蓝牙](../board/runtime/q8b_bt_system.m)、[H4](../board/runtime/q8b_bt_h4.c)与 [BlueTool](../board/runtime/q8b_bluetool.c) | 从系统控制器、接口所有者和启动日志交叉确认接管。H4 路径通过[板级双端串口](../board/package/Q8BBtSerial.c)传递命令、事件和异步 ACL；`BlueTool` 读取 `kern.q8b_bt_h4_ready` 应答 `boot`/`init` 脚本，退出前以 `Q8B_BT_H4_QUIESCE` 保持 `/dev/cu.BLTH` 静默至定时重启。 |
-| [USB 蓝牙](../board/runtime/q8b_btusb_host.m)与 [HCI](../board/runtime/q8b_btusb_hci.c) | 按接口号和最近父设备识别 MT7925，核对事件和 ACL 端点，下载三个固件区段并查询控制器版本。 |
+| [Wi-Fi 前端](../board/package/Q8BWifi.cpp)、[事件](../board/package/Q8BWifiEvents.cpp)与 [CoreWLAN](../board/runtime/q8b_radio_cw.m) | 处理 Apple80211 请求，动态上报当前硬件/驱动名（MT7925 / Intel AX210），按实际关联和扫描状态发布通知，记录系统扫描、缓存与网络服务状态。 |
+| [系统蓝牙](../board/runtime/q8b_bt_system.m)、[H4](../board/runtime/q8b_bt_h4.c)与 [BlueTool](../board/runtime/q8b_bluetool.c) | 从系统控制器、接口所有者和启动日志交叉确认接管。H4 路径通过[板级双端串口](../board/package/Q8BBtSerial.c)传递命令、事件和异步 ACL；`BlueTool` 读取 `kern.q8b_bt_h4_ready` 应答 `boot`/`init` 脚本，兼容 MT7925（`vendor=70`）与 Intel AX210（`vendor=2`）。 |
+| [USB 蓝牙](../board/runtime/q8b_btusb_host.m)、[MTK HCI](../board/runtime/q8b_btusb_hci.c)与 [Intel 装载器](../board/runtime/q8b_btusb_intel.c) | 按接口号和最近父设备识别 MT7925（`0e8d:7925`）或 Intel AX210（`8087:0032`，自动对 `0xE0` 类设备发送 `SET_CONFIGURATION(1)`），执行 WMT 或 `btintel` TLV + `.sfi`（RSA/ECDSA）+ `.ddc` 装载并查询控制器版本。 |
 | [BLE 中央设备](../board/runtime/q8b_btusb_peer.c)与 [CoreBluetooth 外设](../board/runtime/q8b_ble_peer.m) | 仅连接约定服务，按同一读取者验证随机值，成功或故障后收尾。 |
 | [无线验收](../scripts/lib/mt7925_radio_verify.py)与 [TLA+](../specs/tla/WirelessRadioHandoff.tla) | 从同一启动中核对硬件与主机证据。形式化模型检查所有权、故障恢复和有序停机。 |
 
-[构建器](../board/scripts/q8b_radio.py)使用 WTLWireless 的固定提交，在隔离目录应用[板级补丁](../board/patches/radio/)，分别检查三个固件的 SHA-256。来源和版权归属见固定检出的 `third_party/WTLWireless/NOTICE.md` 及 `LICENSES/`。`radio-h4` 复用了固定检出 `third_party/QcaBluetooth`（见[版本清单](../third_party/pins.json)）的 macOS 27.3 `26C5035r` type-0 蓝牙能力适配脚本，并由本地提取的同版本 `bluetoothd` 构建签名，不向仓库提交任何 Apple 二进制。板级 PCIe 时序参考 Linux 的 `pcie-qcom.c`、`phy-qcom-qmp-pcie.c` 与 `gcc-sc8280xp.c`，蓝牙装载顺序对照 `btmtk.c` 和 `btusb.c`。
+[构建器](../board/scripts/q8b_radio.py)使用 WTLWireless 的固定提交，在隔离目录应用[板级补丁](../board/patches/radio/)，分别检查 MT7925 三个固件的 SHA-256；[AX210 固件打包器](../board/scripts/q8b_ax210_fw.py)以固定 SHA-256 校验本地 `dl/q8b-ax210/` 内的 `iwlwifi-ty-a0-gf-a0-72.ucode`、`iwlwifi-ty-a0-gf-a0.pnvm`、`ibt-0041-0041.sfi` 和 `ibt-0041-0041.ddc`（缺省固件时在离线 CI 中以空桩构建，不向仓库提交任何固件二进制）。来源和版权归属见固定检出的 `third_party/WTLWireless/NOTICE.md` 及 `LICENSES/`。`radio-h4` 与独立 NVMe 精简版 `resident-radio-h4` 复用了固定检出 `third_party/QcaBluetooth`（见[版本清单](../third_party/pins.json)）的 macOS 27.3 `26C5035r` type-0 蓝牙能力适配脚本，并由本地提取的同版本 `bluetoothd` 构建签名，不向仓库提交任何 Apple 二进制。独立 NVMe 装机诊断无线镜像由 `scripts/30-storage/build-commissioning-esp.py --release <nvme-dir> --nvme --radio` 生成，注入 `/arm-io/wlan` 与 `/arm-io/bluetooth` 设备树节点并保持启动参数总长低于 1024 B。板级 PCIe 时序参考 Linux 的 `pcie-qcom.c`、`phy-qcom-qmp-pcie.c`、`gcc-sc8280xp.c` 与 OpenBSD `if_iwx.c`，蓝牙装载顺序对照 `btmtk.c`、`btintel.c` 和 `btusb.c`。
 
 ```sh
 python3.13 -B board/scripts/test_q8b_radio.py

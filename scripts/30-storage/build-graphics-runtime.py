@@ -416,14 +416,16 @@ def radio_h4_userland(work):
 def radio_service(work):
     sys.path.insert(0, str(TOP / "board/scripts"))
     from q8b_radio import check_source, firmware_assembly
+    from q8b_ax210_fw import ax210_firmware_assembly
     check_source()
     firmware = firmware_assembly(work, bluetooth=True)
-    support = [BOARD / name for name in ("q8b_btusb_host.m", "q8b_btusb_hci.c",
+    ax210_bt = ax210_firmware_assembly(work, bluetooth=True, allow_missing=True)
+    support = [BOARD / name for name in ("q8b_btusb_host.m", "q8b_btusb_hci.c", "q8b_btusb_intel.c",
                                          "q8b_btusb_peer.c", "q8b_bt_system.m", "q8b_bt_crash.m", "q8b_radio_net.c",
                                          "q8b_radio_cw.m", "q8b_cw_log.m", "q8b_bt_h4.c", "q8b_bt_compat.c")]
     flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "IOKit", "-framework", "IOUSBHost",
              "-framework", "SystemConfiguration", "-framework", "CoreFoundation", "-framework", "OSLog",
-             "-framework", "CoreWLAN", "-framework", "IOBluetooth", "-lresolv", *support, firmware]
+             "-framework", "CoreWLAN", "-framework", "IOBluetooth", "-lresolv", *support, firmware, ax210_bt]
     return diagnostic_service(work, RADIO_JOB, RADIO_PROGRAM, "q8b_radio.m", flags)
 
 
@@ -477,6 +479,13 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
             h4_dirs, h4_hashes = radio_h4_userland(auth)
             write_trial(auth, GPU_OUTPUT[gpu] / (prefix + "radio-h4"), [*base_hashes, *h4_hashes],
                         graphics, extra_dirs=h4_dirs)
+            if not video:
+                # Resident NVMe radio-h4 carries only NativeAdrenoMetal, q8b-radio and H4 userland.
+                resident_radio = work / "resident-radio-h4"
+                resident_radio.mkdir()
+                res_helper = radio_service(resident_radio)
+                write_runtime(resident_radio, GPU_OUTPUT[gpu] / "resident-radio-h4",
+                              [*hashes, res_helper, *h4_hashes], graphics, extra_dirs=h4_dirs)
             return
         write_runtime(auth, GPU_OUTPUT[gpu] / "auth", base_hashes, graphics)
         if gpu == 4:

@@ -112,7 +112,11 @@ static void note_response(struct bridge *h, const uint8_t *event, size_t len)
     if (!status && tracked) {
         if (!matched) return;
         if (op == Reset && len != 6) return;
-        if (op == ReadLocalVersion && (len != 14 || event[6] != 13 || get_le16(event + 10) != 70))
+        const bool intel = h->bt->chip == Q8B_BT_AX210;
+        if (op == ReadLocalVersion &&
+            (len != 14 ||
+             (intel ? (event[6] < 11 || get_le16(event + 10) != 2)
+                    : (event[6] != 13 || get_le16(event + 10) != 70))))
             return;
     }
     q8b_radio_note("[q8b-bt] h4 opcode=0x%04x status=0x%02x", op, status);

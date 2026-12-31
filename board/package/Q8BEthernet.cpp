@@ -481,6 +481,12 @@ extern "C" void *q8b_wireless_port()
     return device;
 }
 
+extern "C" void q8b_wireless_set_transport(void *context, const char *name)
+{
+    if (context && name && name[0])
+        static_cast<Q8BEthernet *>(context)->setProperty("Q8BTransport", name);
+}
+
 extern "C" mbuf_t q8b_wireless_allocate(void *context, uint32_t length)
 {
     return static_cast<Q8BEthernet *>(context)->allocatePacketNoWait(length);

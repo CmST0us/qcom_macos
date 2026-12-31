@@ -342,6 +342,8 @@ int q8b_btusb_resume_hci(struct q8b_btusb *bt, struct q8b_btusb_setup *out)
 {
     if (!bt || !out || !bt->io.context || !bt->io.control || !bt->io.interrupt ||
         !bt->io.begin_hci || !bt->io.now_ms || out->resets || out->versions) return -EINVAL;
+    if (bt->chip == Q8B_BT_AX210)
+        return q8b_btusb_intel_resume(bt, out);
     out->stage = "reopen-identify";
     int rc = identify(bt);
     if (rc) return rc;
