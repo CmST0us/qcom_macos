@@ -50,6 +50,26 @@ uint32_t sequence;
 #ifdef Q8B_BOOT_BENCH
 bool commissioning, restartScheduled;
 bool earlyOutputBusy, earlyOutputClosed;
+// A controller failure also takes out the disk-backed log. Preserve the
+// first failed command in memory without ever taking the UART or disk lock.
+char nvmeFailure[256];
+bool nvmeFailureClaimed, nvmeFailureReady;
+
+void rememberNvmeFailure(const char *message) {
+    constexpr char prefix[] = "[q8b-nvme] ";
+    if (strncmp(message, prefix, sizeof prefix - 1)) return;
+    const char *reason = message + sizeof prefix - 1;
+    if (strncmp(reason, "timeout q=", 10) && strncmp(reason, "controller q=", 13) &&
+        strncmp(reason, "unexpected completion q=", 24) && strncmp(reason, "command status q=", 17)) return;
+    if (__atomic_test_and_set(&nvmeFailureClaimed, __ATOMIC_ACQUIRE)) return;
+    unsigned n = 0;
+    while (n + 1 < sizeof nvmeFailure && message[n] >= ' ' && message[n] <= '~') {
+        nvmeFailure[n] = message[n];
+        ++n;
+    }
+    nvmeFailure[n] = 0;
+    __atomic_store_n(&nvmeFailureReady, true, __ATOMIC_RELEASE);
+}
 
 bool benchBoot(uint64_t attempt) {
     auto matches = [](const char *key, unsigned expected) {
@@ -516,6 +536,10 @@ void console(void *, wait_result_t) {
                 snprintf(message, sizeof message, "LIVE %u %s%s frame=%u %s%s",
                          sequence, ui, usb, q8b_display_generation(), memory, net);
                 failures = line(message) ? 0 : failures + 1;
+#ifdef Q8B_BOOT_BENCH
+                if (!failures && commissioning && __atomic_load_n(&nvmeFailureReady, __ATOMIC_ACQUIRE))
+                    line(nvmeFailure);
+#endif
 #ifdef Q8B_BUILD_VIDEO
                 if (!failures && native_video_stats[0]) {
                     const volatile int32_t *s = native_video_stats;
@@ -571,8 +595,12 @@ void console(void *, wait_result_t) {
 // This can run before threads exist or during a panic. Never sleep or wait.
 extern "C" void q8b_nvme_early_message(const char *message) {
     unsigned enabled = 0;
-    if (!message || __atomic_load_n(&earlyOutputClosed, __ATOMIC_ACQUIRE) ||
-        !PE_parse_boot_argn("q8b-commission", &enabled, sizeof enabled) || enabled != 1 ||
+    if (!message) return;
+    if (__atomic_load_n(&earlyOutputClosed, __ATOMIC_ACQUIRE)) {
+        if (commissioning) rememberNvmeFailure(message);
+        return;
+    }
+    if (!PE_parse_boot_argn("q8b-commission", &enabled, sizeof enabled) || enabled != 1 ||
         __atomic_test_and_set(&earlyOutputBusy, __ATOMIC_ACQUIRE)) return;
     if (!__atomic_load_n(&earlyOutputClosed, __ATOMIC_ACQUIRE) && q8b_uart_init()) {
         char row[276];

@@ -201,6 +201,11 @@ static void residentBoot() {
     assert(commissioning && !networkAllowed && !strcmp(tag, "q8b-1234abcd"));
     q8b_nvme_early_message("late message");
     assert(wire.empty());
+    assert(!nvmeFailureReady);
+    q8b_nvme_early_message("[q8b-nvme] timeout q=1 cid=4\nignored");
+    q8b_nvme_early_message("[q8b-nvme] controller q=1 cid=5");
+    assert(nvmeFailureReady && !strcmp(nvmeFailure, "[q8b-nvme] timeout q=1 cid=4"));
+    assert(wire.empty());
     assert(q8b_console_receipt("QBH1 test") == -1);
     releaseUart();
     assert(q8b_console_receipt("QBH1 test") && wire == row("QBH1 test"));

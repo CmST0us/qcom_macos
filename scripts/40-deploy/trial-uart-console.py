@@ -28,6 +28,7 @@ KEYS = {"enter": 40, "escape": 41, "backspace": 42, "tab": 43, "space": 44,
 KEYS.update({chr(97 + n): 4 + n for n in range(26)})
 KEYS.update({str((i + 1) % 10): 30 + i for i in range(10)})
 PREVIEWS = {"small": (320, 180), "frame": (640, 360)}
+POINTER_BUTTONS = {"move": 0, "click": 1, "right-click": 2}
 REQUEST_TIMEOUT = 6
 
 # The normal Ubuntu console can contain private text. Only fixed shutdown
@@ -132,14 +133,14 @@ def command(text, tag, sequence):
             payload = bytes((1, 0, KEYS[key]))
         case ["shift", key] if key in KEYS:
             payload = bytes((1, 2, KEYS[key]))
-        case [operation, x, y] if operation in ("click", "move"):
+        case [operation, x, y] if operation in POINTER_BUTTONS:
             x, y = int(x), int(y)
             if not (0 <= x < 1920 and 0 <= y < 1080):
                 raise ValueError("坐标超出 1920×1080")
-            payload = struct.pack("<BBHH", 2, int(operation == "click"),
+            payload = struct.pack("<BBHH", 2, POINTER_BUTTONS[operation],
                                   round(x * 32767 / 1919), round(y * 32767 / 1079))
         case _:
-            raise ValueError("支持 frame、small、detail x y、key 键名、shift 键名、move x y、click x y 和 quit")
+            raise ValueError("支持 frame、small、detail x y、key 键名、shift 键名、move x y、click x y、right-click x y 和 quit")
     return request_packet(payload, tag, sequence)
 
 

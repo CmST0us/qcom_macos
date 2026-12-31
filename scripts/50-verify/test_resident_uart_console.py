@@ -144,13 +144,15 @@ class ResidentUartConsoleTests(unittest.TestCase):
         self.replay(b"partial\r\n" + live(37)[:12], live(37)[12:], "ke", "y tab\n",
                     live(37) + row("ACK 37 OK"), "key b\n", row("ACK 38 OK"),
                     row("ACK 39 OK"), "move 1919 1079\n", row("ACK 40 OK"),
-                    "click 0 0\n", row("ACK 41 ERR"), "shift a\n", row("ACK 42 OK"), "quit\n")
+                    "click 0 0\n", row("ACK 41 ERR"), "shift a\n", row("ACK 42 OK"),
+                    "right-click 1919 0\n", row("ACK 43 OK"), "quit\n")
         self.assertEqual(self.packets, [
             (38, bytes((1, 0, 43, 0, 0, 0, 0, 0))),
             (39, bytes((1, 0, 5, 0, 0, 0, 0, 0))),
             (40, bytes((2, 0, 255, 127, 255, 127, 0, 0))),
             (41, bytes((2, 1, 0, 0, 0, 0, 0, 0))),
             (42, bytes((1, 2, 4, 0, 0, 0, 0, 0))),
+            (43, bytes((2, 2, 255, 127, 0, 0, 0, 0))),
         ])
         self.assertNotIn("ACK 37", self.log)
         self.assertEqual(self.rc, 0)
@@ -184,7 +186,7 @@ class ResidentUartConsoleTests(unittest.TestCase):
         self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(1, 4), (2, 5), (3, 7)])
 
     def test_keyboard_cannot_cross_focus_commands_in_either_direction(self):
-        for command in ("small", "frame", "detail 640 720", "move 1 2", "click 3 4", "restart"):
+        for command in ("small", "frame", "detail 640 720", "move 1 2", "click 3 4", "right-click 3 4", "restart"):
             with self.subTest(command=command):
                 self.replay(live(), "key a\nkey b\n", command + "\nshift c\n", row("ACK 1 OK"), "quit\n")
                 self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(1, 4)])
@@ -276,6 +278,16 @@ class ResidentUartConsoleTests(unittest.TestCase):
         self.assertEqual(len(self.packets), 1)
         for token in ("private", "91234", "key z", "click 1329 700", "1329"):
             self.assertNotIn(token, self.text + self.log)
+
+    def test_storage_failure_remains_visible_after_the_log_stops(self):
+        failure = ("[q8b-nvme] command status q=1 cid=92 op=0x1 nsid=1 "
+                   "cdw10=0x123456 cdw11=0 cdw12=0x40000007 sq=0x1000b cqe=0x42005c csts=0x1")
+        health = "logstate=3 rounds=161 logerr=3 rooterr=2 dataerr=6 wrmib=5113"
+        self.replay(live(), row("LIVE 0 [q8b-ui] ws=27 frame=33 " + health), row(failure),
+                    row(failure + " private"), row(failure.replace("q=1", "q=2")), "quit\n")
+        self.assertIn(health, self.log)
+        self.assertEqual(self.log.count("[q8b-nvme]"), 1)
+        self.assertIn(failure, self.log)
 
     def test_login_summary_accepts_only_consistent_numeric_fields(self):
         body = "[q8b-login] up=75 status=0 scanned=4 kinds=c0 od=0 pam=9 account=0"

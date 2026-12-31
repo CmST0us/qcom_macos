@@ -1133,6 +1133,17 @@ void q8b_live_memory(char *row, unsigned cap) {
            &vm_page_free_count ? vm_page_free_count / 64 : 0,
            &vm_page_wire_count ? vm_page_wire_count / 64 : 0,
            (unsigned long long)ram_mib, (unsigned long long)failures);
+#if __has_include(<Q8BNativeData.h>)
+  extern volatile uint64_t native_ufs_block_failures __attribute__((weak_import));
+  if (n > 0 && (unsigned)n < cap && &native_data_persist_writes &&
+      &native_data_persist_errors && &native_ufs_block_failures) {
+    n += snprintf(row + n, cap - (unsigned)n,
+                  " logstate=%u rounds=%u logerr=%u rooterr=%u dataerr=%u wrmib=%u",
+                  boot_log_state, boot_log_rounds, boot_log_errors,
+                  (unsigned)native_ufs_block_failures, (unsigned)native_data_persist_errors,
+                  (unsigned)(native_data_persist_writes >> 8));
+  }
+#endif
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
   if (n > 0 && (unsigned)n + 1 < cap && q8b_footprint_status(row + n + 1, cap - n - 1))
     row[n] = ' ';

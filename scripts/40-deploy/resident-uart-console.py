@@ -28,7 +28,7 @@ RECEIPT = re.compile(
 FRAME = re.compile(rb"FRAME (\d{1,10}) (\d{1,10}) (\d{3}) (\d{3}) (\d{1,6}) ([0-9a-f]{8})")
 LIVE = re.compile(rb"LIVE (\d{1,10}) \[q8b-ui\] (.+)")
 ACK = re.compile(rb"ACK (\d{1,10}) (OK|ERR)")
-HELP = "small / frame / detail x y / key 键名 / shift 键名 / move x y / click x y / restart / quit"
+HELP = "small / frame / detail x y / key 键名 / shift 键名 / move x y / click x y / right-click x y / restart / quit"
 LOGIN = re.compile(rb"\[q8b-login\] up=(\d{1,4}) status=([0-5]) scanned=(\d{1,5}) kinds=([0-9a-f]{1,9}) "
                    rb"od=(\d{1,5}) pam=(\d{1,5}) account=(\d{1,5})")
 
@@ -48,7 +48,12 @@ def login_evidence(body):
             (not int(account) or bool(kinds & (1 << 9))))
 
 
+NVME_FAILURE = re.compile(
+    rb"\[q8b-nvme\] (?:timeout|controller|unexpected completion|command status) q=[01] cid=\d{1,5} "
+    rb"op=(?:0x)?[0-9a-f]{1,2} nsid=\d{1,10} cdw10=(?:0x)?[0-9a-f]{1,8} cdw11=(?:0x)?[0-9a-f]{1,8} "
+    rb"cdw12=(?:0x)?[0-9a-f]{1,8} sq=(?:0x)?[0-9a-f]{1,8} cqe=(?:0x)?[0-9a-f]{1,8} csts=(?:0x)?[0-9a-f]{1,8}")
 UI_KEYS = set(b"ws login setup finder dock systemui render chooser usb uerr udev urx ukbd umouse "
+              b"logstate rounds logerr rooterr dataerr wrmib "
               b"uopen uke upe frame free wire ram fail restart "
               b"createerr geterr acctdone acctstatus".split())
 STOP_KEYS = set(b"mode stage stop ack irq reply power rsc reset gxstop retain drained errors last rc "
@@ -357,6 +362,9 @@ class Console:
             self.record(row)
             return "gpu-stop" if body.endswith(b"55") else "gpu-failed"
         if not self.tag:
+            return
+        if NVME_FAILURE.fullmatch(body):
+            self.record(row)
             return
         if body.startswith(b"[q8b-login] "):
             if login_evidence(body):
