@@ -11,7 +11,7 @@ import tempfile
 def run_case(binary, sector, size, mdts, scenario):
     with tempfile.TemporaryDirectory(dir=binary.parent) as directory:
         disk = Path(directory) / "ssd.raw"
-        valid = scenario in ("cid", "timeout")
+        valid = scenario not in ("empty", "multiple", "metadata")
         with disk.open("wb") as stream:
             stream.truncate(size)
             if valid:
@@ -76,7 +76,9 @@ def main():
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
                         "-O2", "-pthread", source, "-o", binary], env=env, check=True)
         for sector in (512, 4096):
-            run_case(binary, sector, 127_984_992_256, 3, "timeout")
+            for scenario in ("timeout", "required-media", "log-cid", "log-timeout", "log-fatal",
+                             "log-other-status", "log-slow"):
+                run_case(binary, sector, 127_984_992_256, 3, scenario)
             # Exercise CDW11 for each sector size and a partial final 4 KiB unit on 512.
             run_case(binary, sector, (1 << 33) * sector + 3 * sector, 7, "cid")
         for scenario in ("empty", "multiple", "metadata"):

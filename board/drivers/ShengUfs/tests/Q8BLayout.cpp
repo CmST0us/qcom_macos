@@ -7,6 +7,12 @@
 #include <vector>
 #include "RootTestDigest.h"
 
+// Select the real mutex overloads from NativeUfsDataHost.h in the command
+// layer too. The single-threaded transport harness uses void * stubs.
+struct IOLock;
+static void IOLockLock (IOLock *);
+static void IOLockUnlock (IOLock *);
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -36,6 +42,9 @@ static bool PE_parse_boot_argn (const char *key, void *out, size_t bytes)
 #define NATIVE_UFS_SOURCE_API 1
 #include "Q8BWindows.inc"
 #include "../NativeUfsData.h"
+#define _Static_assert static_assert
+#include "PreviousLog.inc"
+#undef _Static_assert
 
 using Page = std::array<uint8_t, 4096>;
 static std::array<Page, 10> gpt;
@@ -45,6 +54,8 @@ static uint32_t rootLba, lastLba, blockBytes, failLba;
 static unsigned writes, commands, syncs;
 static bool changeBackup, lastFua, failSync;
 static std::atomic<bool> pauseWrite, inWrite;
+static std::atomic<bool> pauseBackup, readingBackup;
+static std::atomic<bool> pauseFlush, inFlush;
 static NativeUfs provider;
 static constexpr uint32_t dataFirst = 4430080, logFirst = 31237888, logEnd = 31246080;
 static constexpr uint64_t storeBlocks = 26807808, logicalBytes = 109804781568ULL;
@@ -123,6 +134,7 @@ static void reset ()
   writes = commands = syncs = 0;
   snapshot = ram = forceFua = changeBackup = lastFua = failSync = false;
   inWrite = pauseWrite = false;
+  readingBackup = pauseBackup = inFlush = pauseFlush = false;
   native_data_persist_state = 0;
   native_data_persist_header = 9;
   native_data_persist_gpt = native_data_persist_gpt_after = 0xff;
@@ -182,6 +194,7 @@ static void publish (const RootLayout &layout)
 {
   const char *why = nullptr;
   assert (prepareStoreGeometry (layout, &why));
+  assert (!native_ufs_log_read (0, 1, buffer.data ()));
   assert (!native_ufs_log_open (nullptr, nullptr, &why) && !strcmp (why, "no root layout"));
   assert (!native_ufs_store_open (storeBlocks, nullptr, nullptr));
   __atomic_store_n (&gStoreGeometry.valid, true, __ATOMIC_RELEASE);
@@ -405,6 +418,52 @@ static void testDirectIO (NativeUfsData &disk)
   assert (native_data_persist_syncs == 2 && native_data_persist_state == 5);
 }
 
+static void testPreviousLog (uint64_t first)
+{
+  constexpr uint32_t blocks = q8bV3::kLogBlocks;
+  assert (!native_ufs_log_read (0, 0, buffer.data ()));
+  assert (!native_ufs_log_read (0, 1, nullptr));
+  assert (!native_ufs_log_read (UINT64_MAX, 1, buffer.data ()));
+  assert (!native_ufs_log_read (blocks - 1, 2, buffer.data ()));
+  assert (!native_ufs_log_read (blocks, 1, buffer.data ()));
+
+  boot_log_header old = {};
+  memcpy (old.magic, "SHLOG001", 8);
+  old.version = 5;
+  old.first_lba = first;
+  old.window_blocks = blocks;
+  old.msg_first = LogMsgFirst;
+  old.msg_blocks = LogMsgBlocks;
+  old.slot_first = LogSlotFirst;
+  old.slot_blocks = LogSlotBlocks;
+  old.slot_count = (blocks - LogSlotFirst) / LogSlotBlocks;
+  old.slots_written = old.slot_count + 2;
+  memcpy (medium[first].data (), &old, sizeof old);
+  medium[first + LogSlotFirst - 1].back () = 0x31;
+  medium[first + LogSlotFirst + LogSlotBlocks].front () = 0x42;
+  medium[first + blocks - 1].back () = 0x53;
+
+  uint32_t bytes = 0;
+  auto copy = [&] (uint64_t base) {
+    return prev_log_copy (base, blocks, native_ufs_log_read, prev_alloc, prev_release, &bytes);
+  };
+  assert (!copy (first + 1));
+  failLba = first;
+  assert (!copy (first));
+  failLba = first + LogSlotFirst + LogSlotBlocks;
+  assert (!copy (first) && !bytes);
+  failLba = UINT32_MAX;
+  uint8_t *saved = copy (first);
+  assert (saved && bytes > PrevPrefix && !memcmp (saved, "SHPREV01", 8));
+  const auto *prefix = reinterpret_cast<const prev_log_prefix *> (saved);
+  assert (prefix->extents == PrevSlots + 2 && prefix->window_blocks == blocks);
+  assert (prefix->extent[PrevSlots][0] == LogSlotFirst + LogSlotBlocks);
+  assert (saved[PrevPrefix + LogSlotFirst * LogBlock - 1] == 0x31);
+  assert (saved[PrevPrefix + (LogSlotFirst + (PrevSlots - 1) * LogSlotBlocks) * LogBlock] == 0x42);
+  assert (saved[bytes - 1] == 0x53);
+  prev_release (saved, bytes);
+}
+
 static void testSplit (const RootLayout &layout, bool logFirstOpen)
 {
   reset ();
@@ -448,6 +507,7 @@ static void testSplit (const RootLayout &layout, bool logFirstOpen)
   assert (commands == before);
   testVolume (disk);
   testDirectIO (disk);
+  testPreviousLog (first);
   assert (native_ufs_log_write (0, 1, buffer.data ()) && native_ufs_log_write (8191, 1, buffer.data ()));
   assert (native_ufs_log_sync () && medium.count (logFirst) && medium.count (logEnd - 1));
   assert (!native_ufs_store_gpt_check ());
@@ -456,6 +516,72 @@ static void testSplit (const RootLayout &layout, bool logFirstOpen)
   assert (!gStoreOpen && !hostInWindow (dataFirst, 1) && !native_ufs_store_write (0, 1, buffer.data ()));
   assert (native_ufs_log_write (0, 1, buffer.data ()));
   disk.free ();
+}
+
+static void testQueuedLogWrite (bool valid)
+{
+  // Race a write against the second half of the GPT check.
+  const unsigned before = writes;
+  readingBackup = false;
+  pauseBackup = true;
+  std::thread verifier ([&] { assert ((native_ufs_store_gpt_check () == 0) == valid); });
+  while (!readingBackup) std::this_thread::yield ();
+  std::atomic<bool> finished {false};
+  std::thread writer ([&] {
+    assert (native_ufs_log_write (0, 1, buffer.data ()) == valid);
+    finished = true;
+  });
+  while (!gStoreGptLock->waiting && !finished) std::this_thread::yield ();
+  assert (!finished);
+  pauseBackup = false;
+  verifier.join ();
+  writer.join ();
+  assert (writes == before + valid);
+}
+
+static void testNvmeShutdown ()
+{
+  NativeUfsData disk;
+  assert (disk.start (&provider) && native_ufs_log_open (nullptr, nullptr, nullptr));
+  assert (native_data_persist_state == 2 && !native_data_persist_errors);
+  testQueuedLogWrite (true);
+  IOMemoryDescriptor data;
+  data.direction = kIODirectionOut;
+  data.data.assign (4096, 0x71);
+  Completion result;
+  IOStorageCompletion completion = result.callback ();
+  pauseWrite = true;
+  std::thread writer ([&] { assert (!disk.doAsyncReadWrite (&data, 2, 1, nullptr, &completion)); });
+  while (!inWrite) std::this_thread::yield ();
+  std::thread flusher ([] { assert (native_q8b_apfs_sync ()); });
+  while (!sleepers) std::this_thread::yield ();
+  assert (!syncs);
+  pauseWrite = false;
+  writer.join ();
+  flusher.join ();
+  assert (result.calls == 1 && !result.status && result.bytes == 4096 && writes == 2 && syncs == 1);
+
+  // A direct store write queued during the last Flush must observe stop.
+  pauseFlush = true;
+  std::thread stopper ([&] { disk.stop (&provider); });
+  while (!inFlush) std::this_thread::yield ();
+  std::thread late ([] { assert (!native_ufs_store_write (2, 1, buffer.data ())); });
+  while (!gStoreGptLock->waiting) std::this_thread::yield ();
+  pauseFlush = false;
+  stopper.join ();
+  late.join ();
+  disk.free ();
+  assert (!gStoreOpen && syncs == 2 && writes == 2 && medium.at (dataFirst + 2).front () == 0x71);
+  assert (native_ufs_log_write (0, 1, buffer.data ()));
+
+  // Panic must revoke a waiting log writer even with a healthy GPT.
+  IOLockLock (gStoreGptLock);
+  std::thread pending ([] { assert (!native_ufs_log_write (0, 1, buffer.data ())); });
+  while (!gStoreGptLock->waiting) std::this_thread::yield ();
+  assert (!native_ufs_log_panic ());
+  IOLockUnlock (gStoreGptLock);
+  pending.join ();
+  assert (!native_ufs_log_read (0, 1, buffer.data ()) && writes == 3 && !commands);
 }
 
 // Exercise the same IOBlockStorageDevice and write windows with a namespace
@@ -478,24 +604,47 @@ static void testNvme ()
     [] (uint64_t lba, uint32_t count, void *out) {
       const auto &part = lba ? tail : head;
       assert ((!lba || lba + count == gNvme.sectorCount) && count * gNvme.sectorBytes == part.size ());
+      if (lba && pauseBackup) {
+        readingBackup = true;
+        while (pauseBackup) std::this_thread::yield ();
+      }
       memcpy (out, part.data (), part.size ());
       return true;
     },
     [] (uint64_t lba, uint32_t count, void *out) {
-      assert (count == 1 && (lba == rootLba || medium.count (lba)));
-      const Page &page = lba == rootLba ? manifest : medium.at (lba);
-      memcpy (out, page.data (), page.size ());
+      assert ((lba == rootLba && count == 1) ||
+              (count && lba >= dataFirst && lba + count <= q8bV3::logFirst () + q8bV3::kLogBlocks));
+      for (uint32_t i = 0; i < count; ++i) {
+        if (lba + i == failLba) return false;
+        const Page &page = lba == rootLba ? manifest : medium[lba + i];
+        memcpy (static_cast<uint8_t *> (out) + i * page.size (), page.data (), page.size ());
+      }
       return true;
     },
     [] (uint64_t lba, uint32_t count, const void *in) {
       assert (count && count <= gNvme.commandBlocks && lba >= dataFirst && lba + count <= q8bV3::logFirst () + 8192);
       if (lba == failLba) return false;
+      if (pauseWrite) {
+        inWrite = true;
+        while (pauseWrite) std::this_thread::yield ();
+      }
       for (unsigned i = 0; i < count; ++i)
         memcpy (medium[lba + i].data (), static_cast<const uint8_t *> (in) + i * 4096, 4096);
       writes += count;
       return true;
     },
-    [] () { ++syncs; return !failSync; }
+    [] () {
+      if (pauseFlush) {
+        inFlush = true;
+        while (pauseFlush) std::this_thread::yield ();
+      }
+      ++syncs;
+      return !failSync;
+    },
+    [] (uint64_t lba, uint32_t count, void *out) {
+      assert (lba >= q8bV3::logFirst () && lba + count <= q8bV3::logFirst () + q8bV3::kLogBlocks);
+      return gNvme.read4k (lba, count, out);
+    }
   };
   apfsMode = 1;
   forceFua = true;
@@ -512,17 +661,23 @@ static void testNvme ()
   publish (layout);
   medium[dataFirst] = {};
   refuseData ();
-  auto transport = gNvme;
-  reset ();
-  gHost.ready = false;
-  gNvme = transport;
-  publish (layout);
-  forceFua = false;
-  medium[dataFirst] = nx;
+  const auto transport = gNvme;
+  auto freshBoot = [&] {
+    reset ();
+    gHost.ready = false;
+    gNvme = transport;
+    publish (layout);
+    medium[dataFirst] = nx;
+  };
+  freshBoot ();
+  testNvmeShutdown ();
+  freshBoot ();
   NativeUfsData disk;
   assert (disk.start (&provider) && native_q8b_apfs_active ());
   bool cached = true;
   assert (!disk.getWriteCacheState (&cached) && !cached);
+  bool protectedMedia = true;
+  assert (!disk.reportWriteProtection (&protectedMedia) && !protectedMedia);
   UInt64 last = 0;
   assert (!disk.reportMaxValidBlock (&last) && last == pages - 1);
   assert (native_q8b_nvme_data_size_valid (pages * 4096));
@@ -534,6 +689,8 @@ static void testNvme ()
   assert (!hostInWindow (start + size, 1));
   assert (!native_ufs_log_write (8191, 2, buffer.data ()));
   assert (!native_ufs_store_write (last, 2, buffer.data ()));
+  assert (!writes && !commands);
+  testPreviousLog (start);
   assert (!writes && !commands);
   buffer.fill (0xa5);
   assert (native_ufs_store_write (last, 1, buffer.data ()));
@@ -555,11 +712,26 @@ static void testNvme ()
   assert (writes == 4 && medium.at (dataFirst + 3).back () == 0x57 && !medium.count (failLba));
   failLba = UINT32_MAX;
   tail[34] ^= 1;
+  testQueuedLogWrite (false);
+  // Once a recheck fails, neither an open log nor a mounted APFS volume
+  // may keep writing, even if the GPT appears intact on the next check.
+  assert (!native_ufs_store_write (2, 1, buffer.data ()));
+  assert (!native_ufs_log_write (0, 1, buffer.data ()));
+  tail[34] ^= 1;
   assert (native_ufs_store_gpt_check () != 0);
+  assert (!disk.reportWriteProtection (&protectedMedia) && protectedMedia);
+  assert (!hostInWindow (dataFirst, 1) && !hostInWindow (start, 1));
+  assert (!native_ufs_store_write_cached (last, 1, buffer.data ()));
+  assert (!native_ufs_log_write (8191, 1, buffer.data ()));
+  assert (native_ufs_store_read (last, 1, buffer.data ()) && buffer[4095] == 0xa5);
+  Completion refused;
+  completion = refused.callback ();
+  assert (!disk.doAsyncReadWrite (&descriptor, 2, 1, nullptr, &completion));
+  assert (refused.calls == 1 && refused.status == kIOReturnIOError && !refused.bytes);
   disk.stop (&provider);
   disk.free ();
   assert (!gStoreOpen && !native_q8b_nvme_data_size_valid (pages * 4096));
-  assert (!native_ufs_log_panic () && !native_ufs_log_write (0, 1, buffer.data ()));
+  assert (!native_ufs_log_write (0, 1, buffer.data ()));
   assert (!commands && writes == 4);
 }
 

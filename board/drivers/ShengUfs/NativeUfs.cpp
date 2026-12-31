@@ -1690,7 +1690,7 @@ static bool startNvmeRoot (const char **why)
     return false;
   }
   gNvme = { sectorBytes, commandBlocks, sectorCount, q8b_nvme_read_sectors, q8b_nvme_read,
-            q8b_nvme_write, q8b_nvme_flush };
+            q8b_nvme_write, q8b_nvme_flush, q8b_nvme_read_previous_log };
   IOLog ("Q8B NVMe namespace=%u sectors=%llu logical=%u\n", nsid, sectorCount, sectorBytes);
   gHost.smmu = mapPhys (0x15000000ULL, 0x100000, gHost.smmuMap);
   if (gHost.smmu) setupDisplayStream (gHost.smmu);
@@ -1990,7 +1990,6 @@ struct StoreGeometry {
   bool q8bV3;
 };
 StoreGeometry gStoreGeometry;
-IOLock *gStoreGptLock;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 constexpr uint64_t kLogReserveBlocks = q8bV3::kLogBlocks;
 // Only legacy userdata has a 256 MiB export region below the log.
@@ -2156,8 +2155,8 @@ extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t c
 
 static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
 {
-  if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
-      blocks > gStoreRegionBlocks - rel) return 0;
+  const uint64_t available = __atomic_load_n (&gStoreRegionBlocks, __ATOMIC_ACQUIRE);
+  if (storeMode () != 2 || !src || !blocks || rel >= available || blocks > available - rel) return 0;
   const uint64_t t0 = mach_absolute_time ();
   const uint32_t asked = blocks;
   int ok = 1;
@@ -2245,7 +2244,7 @@ static const char *openNativeApfs (uint8_t *block)
   if (native_data_persist_gpt_after) return "GPT changed after NXSB";
   if (!hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())) return "Data window refused";
   gStoreRegionFirst = q8bV3::kData.first;
-  gStoreRegionBlocks = q8bV3::dataBlocks ();
+  __atomic_store_n (&gStoreRegionBlocks, q8bV3::dataBlocks (), __ATOMIC_RELEASE);
   native_data_persist_first_lba = gStoreRegionFirst;
   native_data_persist_pages = gStoreRegionBlocks;
   native_data_persist_header = 0;
@@ -2260,7 +2259,7 @@ static void closeNativeApfs ()
   if (gHostPanic) return;
   IOLockLock (gSlotLock);
   __atomic_store_n (&gStoreOpen, false, __ATOMIC_RELEASE);
-  gStoreRegionBlocks = 0;
+  __atomic_store_n (&gStoreRegionBlocks, uint64_t (0), __ATOMIC_RELEASE);
   IOLockUnlock (gSlotLock);
 }
 
@@ -2585,6 +2584,14 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
   return ok;
 }
 
+// Only this bounded window may tolerate an unreadable previous log.
+extern "C" int native_ufs_log_read (uint64_t rel, uint32_t blocks, void *dst)
+{
+  if (!dst || !blocks || rel >= gLogRegionBlocks || blocks > gLogRegionBlocks - rel) return 0;
+  if (gNvme.active ()) return !gHostPanic && gNvme.readPreviousLog (gLogRegionFirst + rel, blocks, dst);
+  return hostRead4k (0, gLogRegionFirst + rel, blocks, dst) == kIOReturnSuccess;
+}
+
 extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *src)
 {
   if (!gLogRegionBlocks || !src || !blocks || rel >= gLogRegionBlocks || blocks > gLogRegionBlocks - rel) return 0;
@@ -2700,7 +2707,13 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
   // hostRead4k takes the slot lock, and a transport timeout can leave the buffer device-owned.
   static uint8_t block[q8bV3::kCheckBytes];
   IOLockLock (gStoreGptLock);
-  const unsigned result = checkStoreGpt (block, snapshotSelected ());
+  // A changed namespace layout invalidates both NVMe write windows for
+  // this boot. Keep reads available and preserve the first failure code.
+  unsigned result = gNvme.gptFailure;
+  if (!result) {
+    result = checkStoreGpt (block, snapshotSelected ());
+    if (result && gNvme.active ()) __atomic_store_n (&gNvme.gptFailure, result, __ATOMIC_RELEASE);
+  }
   IOLockUnlock (gStoreGptLock);
   return result;
 }

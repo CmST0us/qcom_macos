@@ -19,6 +19,8 @@ bool q8b_nvme_read_sectors(uint64_t first, uint32_t sectors, void *dst);
 // Synchronous transfers in 4096-byte units. Each write command uses FUA.
 // A failed multi-command transfer may have completed an earlier prefix.
 bool q8b_nvme_read(uint64_t first4k, uint32_t count4k, void *dst);
+// Optional only after the storage driver has checked the boot log window.
+bool q8b_nvme_read_previous_log(uint64_t first4k, uint32_t count4k, void *dst);
 bool q8b_nvme_write(uint64_t first4k, uint32_t count4k, const void *src);
 bool q8b_nvme_flush(void);
 

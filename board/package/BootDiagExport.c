@@ -26,7 +26,7 @@ SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
            &boot_diag_request, 0, d_diag_req);
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_status, CTLFLAG_RD | CTLFLAG_LOCKED,
            (int *)&boot_diag_status, 0, d_diag_st);
-// The previous run's UFS log (BootLog.c prev_log_copy): its header, message area, newest slots and startup checkpoints, copied before
+// The previous boot log (BootLog.c prev_log_copy): its header, message area, newest slots and startup checkpoints, copied before
 // this run's writer first wrote over them; ENOENT when nothing was kept. Read with `sysctl -b kern.unixnu_prev_log > prev.bin` and
 // decode with scripts/read-sheng-log.py --prev prev.bin. Readable by every local user, like the board's other diagnostics.
 extern uint8_t *volatile boot_log_prev;
@@ -37,7 +37,7 @@ static int unixnu_prev_log SYSCTL_HANDLER_ARGS {
   if (!blob) return ENOENT;
   return SYSCTL_OUT(req, blob, boot_log_prev_bytes);
 }
-static const char d_prev_log[] BDE_DC = "The previous run's UFS log, copied before this run's log writer started";
+static const char d_prev_log[] BDE_DC = "The previous boot log, copied before this run's log writer started";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_prev_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_prev_log, "S",
             d_prev_log);
 

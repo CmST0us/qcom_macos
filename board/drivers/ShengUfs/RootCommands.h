@@ -672,6 +672,7 @@ static constexpr Q8BSnapshotExtent kSnapshotExtents[] = {
 static constexpr uint64_t kSnapshotLogFirst = 31172352, kSnapshotUserEnd = 31246080;
 static constexpr unsigned kSnapshotSave = 1, kSnapshotRestore = 2;
 static unsigned gSnapshotMode = 0;
+static IOLock *gStoreGptLock;
 static bool gStoreOpen = false, gLogOpen = false;
 static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
 
@@ -704,7 +705,7 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
 
 static bool hostInWindow (uint64_t lba, uint32_t blocks)
 {
-  if (!blocks || lba > 0xffffffffULL - (blocks - 1)) return false;
+  if (!blocks || lba > 0xffffffffULL - (blocks - 1) || gNvme.writeProtected ()) return false;
   if (__atomic_load_n (&gLogOpen, __ATOMIC_ACQUIRE) && lba >= gLogFirst && lba - gLogFirst < gLogBlocks &&
       blocks <= gLogBlocks - (lba - gLogFirst)) return true;
   if (__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks &&
@@ -734,14 +735,21 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; iterative (no kernel-stack PRD array or recursion).
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
 {
-  if (!rootStorageReady () || lun != 0 || !src || blocks > kXferMax / 4096 || !hostInWindow (lba, blocks) ||
+  if (!rootStorageReady () || lun != 0 || !src || blocks > kXferMax / 4096 ||
       reinterpret_cast<uintptr_t> (src) > UINTPTR_MAX - uint64_t (blocks) * 4096) {
     return kIOReturnBadArgument;
   }
   if (gNvme.active ()) {
-    if (gHostPanic || hostSnapshotMode ()) return kIOReturnNotReady;
-    return gNvme.write4k (lba, blocks, src) ? kIOReturnSuccess : kIOReturnIOError;
+    if (gHostPanic || !gStoreGptLock) return kIOReturnNotReady;
+    // A queued writer must observe any GPT failure, stop or panic that
+    // occurred while it waited for the previous operation to finish.
+    IOLockLock (gStoreGptLock);
+    const bool ok = !gHostPanic && !hostSnapshotMode () && hostInWindow (lba, blocks) &&
+                    gNvme.write4k (lba, blocks, src);
+    IOLockUnlock (gStoreGptLock);
+    return ok ? kIOReturnSuccess : kIOReturnIOError;
   }
+  if (!hostInWindow (lba, blocks)) return kIOReturnBadArgument;
   uint32_t done = 0;
   while (done < blocks) {
     const uint32_t rem = blocks - done;

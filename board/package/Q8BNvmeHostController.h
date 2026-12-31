@@ -84,6 +84,11 @@ constexpr uint8_t kAdminSetFeatures = 0x09;
 constexpr uint8_t kNvmFlush = 0x00;
 constexpr uint8_t kNvmWrite = 0x01;
 constexpr uint8_t kNvmRead = 0x02;
+enum class IoPurpose { Required, PreviousLog };
+// Completion status after removing phase, flags and retry delay (SCT:SC).
+constexpr uint32_t kUnrecoveredRead = 0x281;
+constexpr uint32_t kUnwrittenBlock = 0x287;
+constexpr uint64_t kPreviousLogBudgetUs = 2000000;
 
 // Every queue, PRP list and data buffer starts on a CPU page. The controller
 // can select 4, 8 or 16 KiB pages independently of the CPU and namespace.
@@ -136,6 +141,7 @@ class Controller {
     uint32_t stride = 0;
     uint32_t pageBytes = 0;
     uint32_t maxUnits = kMaxUnits;
+    uint64_t previousLogDeadline = 0;
     bool online = false;
 
     static uint32_t get32(const uint8_t *at) {
@@ -180,7 +186,7 @@ class Controller {
         return false;
     }
 
-    bool submit(unsigned qid, Command &cmd) {
+    bool submit(unsigned qid, Command &cmd, IoPurpose purpose = IoPurpose::Required) {
         Queue &q = queues[qid];
         cmd.cid = q.nextId++;
         uint32_t csts = io->read32(kCsts);
@@ -220,7 +226,19 @@ class Controller {
         q.head = (q.head + 1) % depth;
         if (!q.head) q.phase ^= 1;
         io->write32(sqDoorbell + stride, q.head);
-        if (result >> 17) return commandFailed("command status", qid, cmd, io->read32(kCsts), result, source);
+        if (result >> 17) {
+            csts = io->read32(kCsts);
+            const uint32_t status = (result >> 17) & 0x7ff;
+            // The matching completion was consumed. A local media error in
+            // the optional log discards that copy without retiring the disk.
+            if (purpose == IoPurpose::PreviousLog && qid == 1 && cmd.opcode == kNvmRead &&
+                (status == kUnrecoveredRead || status == kUnwrittenBlock) &&
+                (csts & (kCstsReady | kCstsFatal)) == kCstsReady) {
+                io->log("[q8b-nvme] previous log unavailable cid=%u status=%#x\n", unsigned(cmd.cid), status);
+                return false;
+            }
+            return commandFailed("command status", qid, cmd, csts, result, source);
+        }
         return true;
     }
 
@@ -362,18 +380,19 @@ public:
     const Geometry &geometry() const { return disk; }
     uint32_t commandBlocks() const { return maxUnits; }
 
-    bool transfer4k(uint64_t first4k, uint32_t count4k, void *dst, const void *src) {
+    bool transfer4k(uint64_t first4k, uint32_t count4k, void *dst, const void *src,
+                    IoPurpose purpose = IoPurpose::Required) {
         if (!online) return false;
         const uint32_t ratio = kUnit / disk.sectorBytes;
         if (first4k > UINT64_MAX / ratio) {
             io->log("[q8b-nvme] overflowing first4k=%llu\n", static_cast<unsigned long long>(first4k));
             return false;
         }
-        return transfer(first4k * ratio, uint64_t(count4k) * ratio, dst, src);
+        return transfer(first4k * ratio, uint64_t(count4k) * ratio, dst, src, purpose);
     }
 
     bool readSectors(uint64_t first, uint32_t sectors, void *dst) {
-        return online && transfer(first, sectors, dst, nullptr);
+        return online && transfer(first, sectors, dst, nullptr, IoPurpose::Required);
     }
 
     bool flush() {
@@ -385,7 +404,7 @@ public:
     }
 
 private:
-    bool transfer(uint64_t lba, uint64_t sectors, void *dst, const void *src) {
+    bool transfer(uint64_t lba, uint64_t sectors, void *dst, const void *src, IoPurpose purpose) {
         if (bool(dst) == bool(src) || !sectors || lba >= disk.sectorCount || sectors > disk.sectorCount - lba) {
             io->log("[q8b-nvme] refused lba=%llu sectors=%llu\n", static_cast<unsigned long long>(lba),
                     static_cast<unsigned long long>(sectors));
@@ -393,7 +412,13 @@ private:
         }
         const uint32_t limit = maxUnits * (kUnit / disk.sectorBytes);
         uint64_t offset = 0;
+        // BootLog copies the previous run only once. Share one deadline
+        // across its header, messages and slots to leave time for the first
+        // live round (30 s watchdog). Never abandon a command still in DMA.
+        const bool previous = purpose == IoPurpose::PreviousLog;
+        if (previous && !previousLogDeadline) previousLogDeadline = io->nowUs() + kPreviousLogBudgetUs;
         while (sectors) {
+            if (previous && io->nowUs() >= previousLogDeadline) return false;
             const uint32_t run = sectors < limit ? uint32_t(sectors) : limit;
             const uint32_t bytes = run * disk.sectorBytes;
             Command cmd{};
@@ -405,7 +430,8 @@ private:
             setPrps(cmd, bytes);
             if (src) __builtin_memcpy(dma + kData, static_cast<const uint8_t *>(src) + offset, bytes);
             io->publish(dma + kData, bytes);
-            if (!submit(1, cmd)) return false;
+            if (!submit(1, cmd, purpose)) return false;
+            if (previous && io->nowUs() >= previousLogDeadline) return false;
             if (dst) {
                 io->acquire(dma + kData, bytes);
                 __builtin_memcpy(static_cast<uint8_t *>(dst) + offset, dma + kData, bytes);

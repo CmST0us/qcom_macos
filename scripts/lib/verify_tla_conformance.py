@@ -405,6 +405,18 @@ def check_nvme_plan() -> None:
             "TRY(data_check(mode == NVME_PLAN_INSTALL))", "TRY(verify_gpt())", "message('R'",
             "boot_log_equal(confirmed, approved", "TRY(write_part(part, data))", "TRY(disk->FlushBlocks(disk))",
             "TRY(verify_gpt())", "TRY(data_check(0))", "message('F'")
+    ordered("board/drivers/ShengUfs/NativeUfs.cpp", "unsigned native_ufs_store_gpt_check (",
+            "IOLockLock (gStoreGptLock)", "result = gNvme.gptFailure", "result = checkStoreGpt (",
+            "if (result && gNvme.active ())", "__atomic_store_n (&gNvme.gptFailure, result",
+            "IOLockUnlock (gStoreGptLock)")
+    ordered("board/drivers/ShengUfs/RootCommands.h", "bool hostInWindow (", "gNvme.writeProtected ()",
+            "IOReturn hostWrite4k (", "IOLockLock (gStoreGptLock)", "!gHostPanic", "hostInWindow (lba, blocks)",
+            "gNvme.write4k (lba, blocks, src)", "IOLockUnlock (gStoreGptLock)")
+    ordered("board/drivers/ShengUfs/NativeUfsData.h", "NativeUfsData::flush (", "IOLockLock (gStoreGptLock)",
+            "native_ufs_store_sync ()", "if (stopping)", "closeNativeApfs ()",
+            "IOLockUnlock (gStoreGptLock)")
+    ordered("board/package/BootLog.c", "native_ufs_log_open(&first, &blocks, &why)",
+            "prev_log_copy(first, blocks, native_ufs_log_read,", "native_ufs_log_write(LogSlotFirst")
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -440,7 +452,7 @@ def check_data_boot() -> None:
             "hostRead4k (0, q8bV3::kData.first, 1, block)", "!validApfsSuperblock (block)",
             "native_ufs_store_gpt_check ()", "if (native_data_persist_gpt_after)",
             "hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())", "gStoreRegionFirst = q8bV3::kData.first",
-            "gStoreRegionBlocks = q8bV3::dataBlocks ()")
+            "__atomic_store_n (&gStoreRegionBlocks, q8bV3::dataBlocks (), __ATOMIC_RELEASE)")
     if errors:
         raise ValueError("\n".join(errors))
     with tempfile.TemporaryDirectory(prefix="q8b-apfs-") as work:
@@ -469,10 +481,10 @@ def check_native_io() -> None:
             "imageBytes != q8bV3::kRootBlocks * 4096")
     ordered("RootTransportLayout.h", "kDataMax = 131072")
     native = "NativeUfs.cpp"
-    bound = "blocks > gStoreRegionBlocks - rel"
-    ordered(native, "int native_ufs_store_read (", "!blocks", "rel >= gStoreRegionBlocks", bound,
+    ordered(native, "int native_ufs_store_read (", "!blocks", "rel >= gStoreRegionBlocks", "blocks > gStoreRegionBlocks - rel",
             "hostRead4k (0, gStoreRegionFirst + rel, chunk, dst)", "rel += chunk;", "blocks -= chunk;",
-            "int storeWrite (", "storeMode () != 2", "!blocks", "rel >= gStoreRegionBlocks", bound,
+            "int storeWrite (", "available = __atomic_load_n (&gStoreRegionBlocks, __ATOMIC_ACQUIRE)",
+            "storeMode () != 2", "!blocks", "rel >= available", "blocks > available - rel",
             "hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, fua)", "rel += chunk;", "blocks -= chunk;",
             "int native_ufs_store_write (", "storeWrite (rel, blocks, src, true)",
             "int native_ufs_store_write_cached (", "storeWrite (rel, blocks, src, false)",

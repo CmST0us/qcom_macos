@@ -26,11 +26,16 @@ static void IOFreeAligned (void *memory, size_t) { free (memory); }
 struct IOLock {
   std::mutex mutex;
   std::condition_variable wake;
+  std::atomic<unsigned> waiting {0};
 };
 static std::atomic<unsigned> sleepers;
 static IOLock *IOLockAlloc () { return new IOLock; }
 static void IOLockFree (IOLock *lock) { delete lock; }
-static void IOLockLock (IOLock *lock) { lock->mutex.lock (); }
+static void IOLockLock (IOLock *lock) {
+  ++lock->waiting;
+  lock->mutex.lock ();
+  --lock->waiting;
+}
 static void IOLockUnlock (IOLock *lock) { lock->mutex.unlock (); }
 static void IOLockSleep (IOLock *lock, void *, int) {
   std::unique_lock<std::mutex> held (lock->mutex, std::adopt_lock);

@@ -50,7 +50,7 @@ public:
   }
   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportRemovability (bool *value) override { *value = false; return kIOReturnSuccess; }
-  IOReturn reportWriteProtection (bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportWriteProtection (bool *value) override { *value = gNvme.writeProtected (); return kIOReturnSuccess; }
   IOReturn getWriteCacheState (bool *value) override { *value = !forceUnitAccess; return kIOReturnSuccess; }
   IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
   IOReturn doSynchronizeCache () override { return flush (false); }
@@ -147,6 +147,10 @@ IOReturn NativeUfsData::flush (bool stopping)
   --flushers;
   IOReturn status = kIOReturnNotReady;
   if (online) {
+    // Direct store writers do not borrow a stage. Serialize NVMe Flush
+    // and, on stop, window closure with their final admission check.
+    const bool serialize = gNvme.active () && !gHostPanic;
+    if (serialize) IOLockLock (gStoreGptLock);
     if (!gHostPanic && native_ufs_store_sync ()) {
       __atomic_fetch_add (&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
       status = kIOReturnSuccess;
@@ -160,6 +164,7 @@ IOReturn NativeUfsData::flush (bool stopping)
       if (native_data_persist_state == 2) __atomic_store_n (&native_data_persist_state, 0, __ATOMIC_RELEASE);
       closeNativeApfs ();
     }
+    if (serialize) IOLockUnlock (gStoreGptLock);
   }
   IOLockWakeup (gate, &available, false);
   IOLockUnlock (gate);

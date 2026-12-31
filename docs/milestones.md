@@ -1153,6 +1153,12 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 **离线验证。** `./unixnu build nvme-release nvme-commissioning-esp --backend docker` 构建正式版、装机版和独立有线安装器。`./unixnu build qemu-nvme --backend docker` 覆盖三种容量和两种原生扇区，共 18 次 DarwinBoot 交权，匹配回执获接受，重放回执被拒绝。`./unixnu build qemu-nvme-installer --backend host` 使用空白 512 B 与 4Kn 虚拟盘、完整长度的合成系统和 EFI，测试首块损坏拒写、首装、稀疏有效区和更新后全卷数据一致。宿主和 Docker 的 `verify-repo` 分别发现 954 项 Python 用例，环境限定跳过 54 和 101 项，其余通过。两组均通过 17 项固件用例及 20 个 TLA+ 模型。[独立启动模型](../specs/tla/NvmeBootStorage.tla)生成 17,373 个状态，其中 14,142 个互异。
 
+**真机验收后的离线回归。** 上表对应真机验收版本 `191f4cf`。后续修订在独立目录构建。上一轮启动日志改用已校验的 `q8b-log` 相对块地址回读。测试覆盖环形区回绕后的最新 64 个槽、消息区、尾部检查点、窗口错配、越界和中途失败。[控制器测试](../board/scripts/test_q8b_nvme_host.py)使用 QEMU 的真实队列和故障注入，验证仅在已确认完成、控制器就绪的历史日志局部介质读错时丢弃副本。随后读取 GPT、写入、刷新和回读均通过。命令超时、完成项异常和致命状态仍会停止后续 I/O。
+
+在 4 KiB 控制器页、MDTS 为 3 的 QEMU 场景中，旧日志首段共 1,025 块，需要 129 条命令。模拟每条命令耗时 300 毫秒，读完首段需要 38.7 秒，超过[首轮日志检查](../board/package/SourceStorage.cpp)的 30 秒。[控制器](../board/package/Q8BNvmeHostController.h)现为历史日志的所有区段共用 2 秒预算，已提交的命令仍按正常完成和超时规则处理。两种扇区均在模拟时钟 2.1 秒处完成第 7 条命令，停止后续历史读取。随后 GPT 读取、写入、刷新和回读通过。
+
+模拟盘复现了备表损坏后已打开的写窗口仍可提交命令的问题。[运行时检查](../board/drivers/ShengUfs/NativeUfs.cpp)现保留本次启动的首次 NVMe GPT 复核错误，写入在锁内检查窗口和停用状态。512 B 和 4Kn 夹具均验证了复核成功后排队写入一次、复核失败后 Data 和日志拒写、只读回查、最终刷新与窗口关闭、panic 期间拒绝排队请求。ASan、UBSan 和 TSan 回归通过。加入三个运行期故障点后，`NvmeBootStorage` 生成 18,149 个状态，其中 14,894 个互异。
+
 ## 后续适配顺序
 
 第 208 轮之后的工作以 [Q8B 主力机路线图](./roadmap.html) 编排。表中保留早期阶段的实测边界，路线图将跨阶段工作按交付域归属，并给出同版常驻验收条件。

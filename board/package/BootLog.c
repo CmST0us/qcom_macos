@@ -152,7 +152,7 @@ extern unsigned q8b_footprint_status(char *, unsigned);
 #endif
 
 extern int native_ufs_log_open(uint64_t *, uint64_t *, const char **) __attribute__((weak_import));
-extern int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) __attribute__((weak_import));
+extern int native_ufs_log_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
 extern int native_ufs_log_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 extern uint64_t native_ufs_export_blocks(void) __attribute__((weak_import));
 extern int native_ufs_export_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
@@ -3569,11 +3569,11 @@ static uint8_t *prev_log_copy(uint64_t first, uint64_t blocks, int (*read)(uint6
                               void (*release)(void *, size_t), uint32_t *bytes) {
   if (blocks <= LogSlotFirst || blocks > 0xffffffffu) return NULL;
   const uint32_t slot_count = (uint32_t)((blocks - LogSlotFirst) / LogSlotBlocks);
-  uint8_t *block = alloc(LogBlock);
+  uint8_t *block = (uint8_t *)alloc(LogBlock);
   if (!block) return NULL;
   struct boot_log_header old;
   const int got = read(0, 1, block);
-  memcpy(&old, block, sizeof old);
+  if (got) memcpy(&old, block, sizeof old);
   release(block, LogBlock);
   if (!got || memcmp(old.magic, "SHLOG001", 8) || old.version < 3 || old.first_lba != first || old.window_blocks != blocks ||
       old.msg_first != LogMsgFirst || old.msg_blocks != LogMsgBlocks || old.slot_first != LogSlotFirst ||
@@ -3586,7 +3586,8 @@ static uint8_t *prev_log_copy(uint64_t first, uint64_t blocks, int (*read)(uint6
   p.window_blocks = (uint32_t)blocks;
   uint32_t n = 0, total = 0;
   p.extent[n][0] = 0; p.extent[n][1] = LogSlotFirst; total += LogSlotFirst; ++n;   // the header and the message area
-  uint32_t keep = old.slots_written < PrevSlots ? old.slots_written : PrevSlots;
+  uint32_t keep = old.slots_written;
+  if (keep > PrevSlots) keep = PrevSlots;
   if (keep > slot_count) keep = slot_count;
   for (uint32_t i = old.slots_written - keep; i < old.slots_written; ++i) {
     p.extent[n][0] = LogSlotFirst + (i % slot_count) * LogSlotBlocks; p.extent[n][1] = LogSlotBlocks; total += LogSlotBlocks; ++n;
@@ -3595,7 +3596,7 @@ static uint8_t *prev_log_copy(uint64_t first, uint64_t blocks, int (*read)(uint6
   if (tail < blocks) {p.extent[n][0] = tail; p.extent[n][1] = (uint32_t)(blocks - tail); total += p.extent[n][1]; ++n;}
   p.extents = n;
   const size_t size = PrevPrefix + (size_t)total * LogBlock;
-  uint8_t *out = alloc(size);
+  uint8_t *out = (uint8_t *)alloc(size);
   if (!out) return NULL;
   memset(out, 0, PrevPrefix);
   memcpy(out, &p, sizeof p);
@@ -3610,8 +3611,6 @@ static uint8_t *prev_log_copy(uint64_t first, uint64_t blocks, int (*read)(uint6
 // End of the previous run's log.
 uint8_t *volatile boot_log_prev;         // the copy, for kern.unixnu_prev_log (BootDiagExport.c); NULL when nothing was kept
 volatile uint32_t boot_log_prev_bytes;
-static uint64_t prev_first_lba;
-static int prev_read(uint64_t rel, uint32_t n, void *dst) {return native_ufs_part_read(0, prev_first_lba + rel, n, dst);}
 static void *prev_alloc(size_t n) {return IOMallocAligned(n, LogBlock);}
 static void prev_release(void *p, size_t n) {IOFreeAligned(p, n);}
 
@@ -3627,10 +3626,9 @@ static void writer(void *arg, wait_result_t result) {
     IOSleep(1000);
   }
   boot_log_first_lba = first;
-  if (&native_ufs_part_read) {
+  if (&native_ufs_log_read) {
     uint32_t prev_bytes = 0;
-    prev_first_lba = first;
-    uint8_t *prev = prev_log_copy(first, blocks, prev_read, prev_alloc, prev_release, &prev_bytes);
+    uint8_t *prev = prev_log_copy(first, blocks, native_ufs_log_read, prev_alloc, prev_release, &prev_bytes);
     if (prev) {
       boot_log_prev_bytes = prev_bytes;
       __atomic_store_n(&boot_log_prev, prev, __ATOMIC_RELEASE);

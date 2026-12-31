@@ -95,6 +95,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 20 个有限模型的
 | 首装 | 验证系统、早期日志头和启动日志头后使 Data 首块失效，校验其余 RAW 区段后提交 NXSB，依次写入 ESP、备 GPT、主 GPT。每步须同步并回读。逐步注入回读失败，另在备表完成后断电，此时 UEFI 拒绝从单表启动。 |
 | 有线提交与更新 | [主机](../../scripts/lib/nvme_tcp.py)与[板端](../../firmware/installer/nvme_install.c)核对目标指纹和计划。更新只读检查两份 GPT、NXSB 与完整系统后才可写 ESP。模型覆盖计划失配、旧数据异常、提交前断线、输入更换和 ESP 回读失败，约束更新中的安装写入范围仅为 ESP。 |
 | 交接 | UEFI 在选中盘的 ESP 记录启动尝试。退出启动服务后先停用旧队列。使用 ASM1182 时，依次恢复并回读上行口和下行口的总线主控位，任一跳失败均终止接管。根桥与端点确认后再建立 XNU 队列。Identify、双份 GPT、根卷父盘、NXSB 容量和唯一可写卷均须匹配。见 [UEFI 2.11 §7.4.6](https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html)、[控制器](../../board/package/Q8BNvmeHostController.h)、[上游队列交接设计与许可](https://github.com/Ken-u/UniXNU-orangepi5/blob/729ba25f4d67225ff3853ba1e435b95af97e59e3/package/Rk3588Nvme/NvmeHost.h)与 [XNU 分区校验](../../board/drivers/ShengUfs/RootLayout.h)。 |
+| 运行期 GPT 复核 | 分别在 Data、日志正文和健康回执写入前注入复核失败。`AccessOrder` 要求此后命令、持久化结果和回执保持原值。`Resolves` 检查每个故障都到达对应写入点并终止。主机回归让日志写入排在备表读取之后，验证失败后队列中的请求也被拒绝。 |
 | 运行与冷启 | 以 APFS 首块或末块代表一次 FUA 写，排空并 Flush 后记录持久化结果。日志正文试写日志末块，[QBH1](../../board/package/Q8BBootHealth.h) 限于日志首个 4 KiB 块。越界、超时或同步失败阻止本轮发布。冷启忽略异盘、过期和旧 UFS 偏移的回执，重新接管并挂载后核对 Data 写入标记。 |
 
 `RaceCoverage` 在预检通过后的各操作之间检查一次拓扑变化是否可发生。模型假设发命令时能可靠复核介质身份，并把同步、回读和 GPT 校验抽象为结果。真实设备的换盘检测、在途 DMA、断电持久性和跨冷启文件内容仍需分别取证。
@@ -260,7 +261,7 @@ make Q8B_BACKEND=docker verify-tla
 | 模型 | generated | distinct | 静态检查 |
 | --- | ---: | ---: | --- |
 | `UfsPartitionSafety` | 3790 | 1875 | `check_ufs_plan` 核对正式配置、主备 GPT 与 CRC、两份 rawprogram、空补丁、Data 独立打包、SHNGROOT v2、LUN 0 与板端建账。 |
-| `NvmeBootStorage` | 17373 | 14142 | `check_nvme_plan` 核对两种原生扇区、四组容量、物理末 LBA、APFS 几何、首装发布顺序和有线更新提交。 |
+| `NvmeBootStorage` | 18149 | 14894 | `check_nvme_plan` 核对两种原生扇区、四组容量、物理末 LBA、APFS 几何、首装发布顺序、有线更新提交、历史日志读取和 GPT 复核失败后的写入保护。 |
 | `PersistentDataBoot` | 6131 | 5859 | `check_data_boot` 核对原生挂载与旧版初始化的准入条件。三块 RAW 夹具使用真实稀疏解析和读回逻辑，模拟系统与 ESP 传输及模板目录检查，覆盖写入中断、重试和更新前后身份变化。 |
 | `NativeApfsIO` | 2356 | 2097 | `check_native_io` 比对驱动 GPT 表、分块边界、LUN、重试、FUA 和同步顺序。 |
 

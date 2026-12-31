@@ -174,6 +174,11 @@ extern "C" bool q8b_nvme_read(uint64_t first4k, uint32_t count4k, void *dst) {
     return request.owned && controller.transfer4k(first4k, count4k, dst, nullptr);
 }
 
+extern "C" bool q8b_nvme_read_previous_log(uint64_t first4k, uint32_t count4k, void *dst) {
+    Request request;
+    return request.owned && controller.transfer4k(first4k, count4k, dst, nullptr, IoPurpose::PreviousLog);
+}
+
 extern "C" bool q8b_nvme_write(uint64_t first4k, uint32_t count4k, const void *src) {
     Request request;
     return request.owned && controller.transfer4k(first4k, count4k, nullptr, src);

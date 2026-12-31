@@ -105,7 +105,10 @@ Existing == InstallOps \ {"ESP"}
 BootFaults == {"CutAfterBackup", "WrongESP", "ExitFailed", "DisableTimeout",
                "UpstreamFailed", "DownstreamFailed", "BridgeLost",
                "IdentifyChanged", "MixedGPT", "BadNXSB", "WrongRoot", "WrongData", "TwoVolumes"}
+GptChecks == [Data |-> "GptBeforeData", Log |-> "GptBeforeLog", QBH1 |-> "GptBeforeReceipt"]
+GptFaults == {GptChecks[p] : p \in DOMAIN GptChecks}
 IoFaults == {"Empty", "DataOverrun", "LogOverrun", "WrongHeader", "Timeout", "FlushFailed", "LostData"}
+            \cup GptFaults
 BadReceipts == {"StaleReceipt", "ForeignReceipt", "OldLogOffset"}
 Success == {"OK", "Dual", "WithUfs", "FirstPage", "Switch", "Update"} \cup BadReceipts
 Switched == fault \in {"Switch", "UpstreamFailed", "DownstreamFailed", "BridgeLost", "Race"}
@@ -228,21 +231,27 @@ Issue(first, count, offset, length, next) ==
   THEN /\ cmd' = Command(phase, Device, Pages(first + offset, length), TRUE)
        /\ phase' = next /\ UNCHANGED <<verified, ctrl, durable, ack>>
   ELSE Reject
+RuntimeIO ==
+  \/ /\ phase = "Data"
+     /\ Issue(DataFirst, DataPages, IF fault = "FirstPage" THEN 0 ELSE DataPages - 1,
+              CASE fault = "Empty" -> 0 [] fault = "DataOverrun" -> 2 [] OTHER -> 1, "Drain")
+  \/ /\ phase = "Drain"
+     /\ IF fault = "Timeout" THEN Reject ELSE Move("Flush")
+  \/ /\ phase = "Flush"
+     /\ IF fault = "FlushFailed" THEN Reject
+        ELSE /\ durable' = cmd /\ phase' = "Log"
+             /\ UNCHANGED <<verified, ctrl, cmd, ack>>
+  \/ /\ phase = "Log"
+     /\ Issue(LogFirst, 8192, 8191, IF fault = "LogOverrun" THEN 2 ELSE 1, "QBH1")
+  \/ /\ phase = "QBH1" /\ Synced
+     /\ Issue(LogFirst, 1, IF fault = "WrongHeader" THEN 1 ELSE 0, 1, "PowerOn")
+
+\* Recheck and write admission share a lock. A command that waited for a
+\* failed check cannot use either previously published window this boot.
+GptRevoked == phase \in DOMAIN GptChecks /\ fault = GptChecks[phase]
 Runtime ==
   /\ ctrl = Native
-  /\ \/ /\ phase = "Data"
-        /\ Issue(DataFirst, DataPages, IF fault = "FirstPage" THEN 0 ELSE DataPages - 1,
-                 CASE fault = "Empty" -> 0 [] fault = "DataOverrun" -> 2 [] OTHER -> 1, "Drain")
-     \/ /\ phase = "Drain"
-        /\ IF fault = "Timeout" THEN Reject ELSE Move("Flush")
-     \/ /\ phase = "Flush"
-        /\ IF fault = "FlushFailed" THEN Reject
-           ELSE /\ durable' = cmd /\ phase' = "Log"
-                /\ UNCHANGED <<verified, ctrl, cmd, ack>>
-     \/ /\ phase = "Log"
-        /\ Issue(LogFirst, 8192, 8191, IF fault = "LogOverrun" THEN 2 ELSE 1, "QBH1")
-     \/ /\ phase = "QBH1" /\ Synced
-        /\ Issue(LogFirst, 1, IF fault = "WrongHeader" THEN 1 ELSE 0, 1, "PowerOn")
+  /\ IF GptRevoked THEN Reject ELSE RuntimeIO
 
 \* One topology change can interleave before any further command, including
 \* between a write and its readback, and after XNU has mounted Data.
@@ -337,6 +346,7 @@ AccessOrder ==
       /\ (ctrl'.bound /\ ~ctrl.bound => phase = "Identify" /\ Identify = Target /\ Pinned)
       /\ (durable' # durable => phase = "Flush" /\ ctrl = Native /\ Pinned /\ durable' = cmd)
       /\ (view \in Changes => UNCHANGED <<verified, ctrl, cmd, durable, ack>>)
+      /\ (GptRevoked => UNCHANGED <<cmd, durable, ack>>)
     ]_vars
 
 RaceCoverage ==
@@ -351,6 +361,7 @@ Resolves ==
   /\ (phase = "Preflight" /\ fault \in BeforeCommit) ~> (phase = "Confirm")
   /\ (phase = "Preflight" /\ fault = "UpdateReadback") ~> (phase = "Readback" /\ cmd.op = "ESP")
   /\ (phase = "Preflight" /\ fault \in IoFaults) ~> (phase = "Data")
+  /\ \A p \in DOMAIN GptChecks : (phase = "Preflight" /\ fault = GptChecks[p]) ~> (phase = p)
   /\ (phase = "Preflight" /\ fault = "LostData") ~> (phase = "ReadData" /\ ack = "Accepted")
   /\ (view \in Changes) ~> (phase = "Rejected")
 

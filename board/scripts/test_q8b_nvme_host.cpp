@@ -24,6 +24,9 @@ uint64_t sizeBytes, clockUs;
 bool prepared;
 thread_local bool panicMode;
 std::string fault;
+uint32_t completionStatus;
+unsigned slowCompletions;
+bool fatalCompletion;
 
 std::string qtest(const std::string &command) {
     ++operations;
@@ -134,12 +137,17 @@ struct Platform {
 
     uint32_t read32(uint32_t offset) const {
         assert(bar == bar0 && offset < 8192);
+        if (offset == kCsts && fatalCompletion) return kCstsReady | kCstsFatal;
         return readReg(bar + offset);
     }
 
     void write32(uint32_t offset, uint32_t value) const {
         assert(bar == bar0 && offset < 8192);
         qtest("writel " + std::to_string(bar + offset) + " " + std::to_string(value));
+        if (fault == "slow" && offset == kDoorbells + 3 * 4) {
+            ++slowCompletions;
+            clockUs += 300000;
+        }
     }
 
     static void publish(void *base, uint32_t bytes) {
@@ -172,6 +180,13 @@ struct Platform {
             data[i] = uint8_t((nibble(result[2 + 2 * i]) << 4) | nibble(result[3 + 2 * i]));
         if (ioCompletion && fault == "cid")
             for (uint32_t i = 12; i < bytes; i += 16) data[i] ^= 1;
+        if (ioCompletion && completionStatus) {
+            for (uint32_t i = 12; i < bytes; i += 16) {
+                const uint32_t resultWord = word(data + i) | (completionStatus << 17);
+                std::memcpy(data + i, &resultWord, sizeof(resultWord));
+            }
+            fatalCompletion = fault == "fatal";
+        }
     }
 };
 } // namespace
@@ -222,6 +237,30 @@ int main(int argc, char **argv) {
     panicMode = false;
     assert(before == operations);
 
+    // Completed, local read failures only discard the optional copy. Check
+    // both status codes, including a completion carrying the DNR flag.
+    for (unsigned status : {0x4281u, 0x287u}) {
+        completionStatus = status;
+        std::vector<uint8_t> log(4096, 0xa5);
+        assert(!q8b_nvme_read_previous_log(end - 256, 1, log.data()));
+        assert(std::all_of(log.begin(), log.end(), [](uint8_t v) { return v == 0xa5; }));
+        completionStatus = 0;
+        assert(q8b_nvme_read_previous_log(end - 256, 1, log.data()));
+        assert(std::all_of(log.begin(), log.end(), [](uint8_t v) { return !v; }));
+    }
+    if (scenario == "log-slow") {
+        // A 4 MiB message area needs 129 commands including the header at
+        // MDTS=3. Charge 300 ms at each CQ acknowledgement on the fake clock.
+        fault = "slow";
+        std::vector<uint8_t> log(1025 * kUnit);
+        assert(q8b_nvme_read_previous_log(end - 8448, 1, log.data()));
+        assert(!q8b_nvme_read_previous_log(end - 8448, 1025, log.data()));
+        assert(slowCompletions == 7);
+        const auto expired = operations;
+        assert(!q8b_nvme_read_previous_log(end - 8448, 1, log.data()) && operations == expired);
+        fault.clear();
+    }
+
     // Independent markers at GPT LBA 1 and NSZE-1. Include the backup table
     // in the read and keep guard bytes at both ends of the destination.
     std::vector<uint8_t> gpt(33 * sector + 2, 0xa5);
@@ -256,16 +295,26 @@ int main(int argc, char **argv) {
     a.join();
     b.join();
     c.join();
+    if (scenario == "log-slow") return 0;
 
-    fault = scenario;
+    const bool logRead = scenario.compare(0, 4, "log-") == 0;
+    fault = logRead ? scenario.substr(4) : scenario;
     std::fill(dst.begin(), dst.end(), 0xa5);
-    assert(!q8b_nvme_read(end - 1, 1, dst.data()));
+    if (fault == "required-media" || fault == "fatal") completionStatus = 0x281;
+    if (fault == "other-status") completionStatus = 0x81; // same SC, different SCT
+    if (logRead)
+        assert(!q8b_nvme_read_previous_log(end - 256, 1, dst.data()));
+    else
+        assert(!q8b_nvme_read(end - 1, 1, dst.data()));
     assert(std::all_of(dst.begin(), dst.end(), [](uint8_t value) { return value == 0xa5; }));
     const std::vector<uint8_t> saved(ram, ram + sizeof(ram));
     const auto stopped = operations;
     fault.clear();
+    completionStatus = 0;
+    fatalCompletion = false;
     assert(!q8b_nvme_start(&reported, &sectors, &nsid, &commandBlocks));
     assert(!q8b_nvme_read_sectors(1, 1, dst.data()));
+    assert(!q8b_nvme_read_previous_log(end - 256, 1, dst.data()));
     assert(!q8b_nvme_write(0, 1, src.data()) && !q8b_nvme_read(0, 1, dst.data()) && !q8b_nvme_flush());
     assert(operations == stopped && prepared && binds == 1 && !std::memcmp(ram, saved.data(), saved.size()));
     std::fprintf(stderr, "PASS sector=%u mdts=%u writes=%u flushes=%u fault=%s\n",

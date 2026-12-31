@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Run the kernel's GPT, Data and log paths on an in-memory Q8B LUN 0."""
+"""Run the kernel's GPT, Data and log paths on in-memory UFS and NVMe devices."""
 from pathlib import Path
 import os
 import shutil
@@ -175,6 +175,14 @@ def main():
             ("// ---- Diagnostic log window", "// ---- UniPro attributes"),
             ('extern "C" int native_ufs_log_sync', "// Root window requests, for the log"),
         ]))
+        package = REPO / "board/package"
+        (work / "PreviousLog.inc").write_text(
+            sections_of(package / "Q8BBootHealth.h", [("struct boot_log_header {", "\nenum {")])
+            + sections_of(package / "BootLog.c", [
+                ("enum {LogBlock =", "static struct q8b_health boot_health"),
+                ("enum {PrevSlots =", "// End of the previous run's log."),
+                ("static void *prev_alloc(", "static void writer("),
+            ]))
         binary = work / "Q8BLayout"
         compiler = [os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
@@ -204,7 +212,7 @@ def main():
                 disk = NvmeLayout(sector, capacity // sector + 3)
                 geometry = struct.pack("<3Q", sector, disk.sector_count, disk.data_pages)
                 run("nvme", geometry + b"".join(disk.gpt()) + superblock(blocks=disk.data_pages))
-        print("PASS: NVMe GPT, APFS Data and log bounds for 512 B and 4Kn namespaces", flush=True)
+        print("PASS: NVMe GPT write protection, APFS Data and previous boot logs on 512 B and 4Kn", flush=True)
         print(f"PASS: Q8B GPT v3, {len(invalid)} malformed tables, {len(bad_nx)} invalid NXSBs, "
               "native APFS publication, volume lookup, direct I/O, log isolation and legacy layouts", flush=True)
 

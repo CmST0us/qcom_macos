@@ -18,4 +18,8 @@ Build and interface details: [documentation](https://unixnu.com/drivers/sheng-uf
 
 独立 NVMe 镜像通过 `q8b-nvme=1` 选择 [PCIe2a](../../package/Q8BNvmePcie.cpp) 和 [NVMe 控制器](../../package/Q8BNvmeHost.cpp)。J3 可直连，或通过 ASM1182 的 `01:00.0 → 02:03.0 → 03:00.0` 路径接入。固件完成链路训练和资源分配。内核接管时核对桥窗口、BAR、活动命名空间和 EFI 传入的 `q8b-nsid`，按 512 B 或 4096 B 读取两份 GPT，再向 VerifiedRoot、APFS 和启动日志提供 4096 B 块。日志位置和 Data 容量取决于实盘末尾，写入范围由各自窗口限定。
 
-在项目根运行 `python3 -I -B ./board/scripts/test_q8b_nvme_host.py` 验证命令队列和异常处理。安装与回读见[项目说明](../../../README.md)。
+启动时，[BootLog](../../package/BootLog.c) 从已验证的日志窗口复制上一轮记录，供 `kern.unixnu_prev_log` 读取。若控制器已完成命令、队列标识正确且仍就绪，旧日志中的不可恢复读错误和未写入块只会使本次副本失效。控制器超时、致命状态或异常完成项会停止该控制器上的后续 I/O。
+
+运行期间，NVMe 写入、主备 GPT 复核和 Data 停用时的最终刷新共用同一把锁。复核失败后，驱动在本次启动期间拒绝 Data 和日志写入，读请求仍可提交给就绪的控制器。复核时已在等待的写请求也须重新检查窗口。
+
+在项目根运行 `python3 -I -B ./board/scripts/test_q8b_nvme_host.py` 验证命令队列和异常处理。用 `python3 -I -B ./board/drivers/ShengUfs/tests/check_q8b_layout.py` 验证历史日志回读和并发关机。安装与回读见[项目说明](../../../README.md)。

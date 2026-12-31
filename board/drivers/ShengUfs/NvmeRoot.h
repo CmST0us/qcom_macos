@@ -11,8 +11,11 @@ struct NvmeRoot {
   bool (*read4k) (uint64_t, uint32_t, void *);
   bool (*write4k) (uint64_t, uint32_t, const void *);
   bool (*flush) ();
+  bool (*readPreviousLog) (uint64_t, uint32_t, void *);
+  unsigned gptFailure = 0;
 
   bool active () const { return sectorBytes != 0; }
+  bool writeProtected () const { return __atomic_load_n (&gptFailure, __ATOMIC_ACQUIRE) != 0; }
   uint64_t alignedBlocks () const {
     return sectorCount / (4096 / sectorBytes) & ~uint64_t (255);
   }
