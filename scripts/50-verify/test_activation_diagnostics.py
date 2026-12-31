@@ -45,6 +45,19 @@ def diagnose(messages, *slots, mount=MOUNT):
     return activation.diagnose_activation(mount + "\n" + messages, records)
 
 
+RTC_ARG = f"q8b-rtc=0x{1798296000:08x}0000000c"
+NSID_ARG = "q8b-nsid=0x00000007"
+BOOT_ARG = "q8b-boot=0x000000000000002a"
+NVME_SUFFIX = f"{RTC_ARG} {NSID_ARG} {BOOT_ARG}"
+
+
+def clock_rows(adjustment=0):
+    return [(0, {}, {}, "[q8b-clock] utc=1798296003 read=1798296002 floor=1798200000\n"
+             "[timebase] frequency=19200000 physical=288000000 virtual=288000000 second=24000000"),
+            (2, {}, {}, f"[q8b-clock] utc={1798296005 + adjustment} read=1798296002 floor=1798200000\n"
+             "[timebase] frequency=19200000 physical=326400000 virtual=326400000 second=24000000")]
+
+
 class ActivationTests(unittest.TestCase):
     def test_handoff_uses_only_the_recorded_rtc_sample(self):
         base = "q8b-ram=1 exc-name=mobileactivationd"
@@ -92,11 +105,8 @@ class ActivationTests(unittest.TestCase):
                                                       ["Q8B RTC: unavailable"]), login)
 
     def test_clock_observation_uses_physical_counter(self):
-        rows = [(0, {}, {}, "[q8b-clock] utc=1798296003 read=1798296002 floor=1798200000\n"
-                 "[timebase] frequency=19200000 physical=288000000 virtual=288000000 second=24000000"),
-                (2, {}, {}, "[q8b-clock] utc=1798296005 read=1798296002 floor=1798200000\n"
-                 "[timebase] frequency=19200000 physical=326400000 virtual=326400000 second=24000000")]
-        args = f"fallback=0 q8b-rtc=0x{1798296000:08x}0000000c"
+        rows = clock_rows()
+        args = f"fallback=0 {RTC_ARG}"
         trial = dict(host_utc_before=1798295999, host_utc_after=1798296250, activation_reports=True)
         with redirect_stdout(StringIO()) as output:
             activation.report_clock(rows, args, trial)
@@ -112,6 +122,45 @@ class ActivationTests(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             activation.report_clock([(0, {}, {}, rows[0][3].replace("read=1798296002", "read=0"))], "", trial)
         self.assertIn("初始来源=平台下限", output.getvalue())
+
+    def test_clock_reports_rollback_for_trial_and_nvme(self):
+        trial = dict(host_utc_before=1798295999, host_utc_after=1798296250)
+        for args in (f"fallback=0 {RTC_ARG}", f"fallback=0 {NVME_SUFFIX}",
+                     f"native-ufs-root=1 q8b-apfs=1 q8b-nvme=1 {NVME_SUFFIX}"):
+            with self.subTest(args=args), redirect_stdout(StringIO()) as output:
+                # Two physical seconds elapse while the calendar moves back 58 seconds.
+                activation.report_clock(clock_rows(adjustment=-60), args, trial)
+                self.assertIn("试验窗口内=True", output.getvalue())
+                self.assertIn("最大偏差=60s", output.getvalue())
+
+    def test_clock_nvme_suffix_must_be_complete(self):
+        prefix = "native-ufs-root=1 q8b-apfs=1 q8b-nvme=1 "
+        for length in range(len(NVME_SUFFIX)):
+            with self.subTest(length=length):
+                self.assertIsNone(activation._clock_stamp(prefix + NVME_SUFFIX[:length]))
+        args = prefix.ljust(948) + " " + NVME_SUFFIX
+        self.assertEqual(len(args), 1023)
+        self.assertEqual(activation._clock_stamp(args), (1798296000, 12))
+        self.assertIsNone(activation._clock_stamp("x" + args))
+
+    def test_clock_rejects_ambiguous_or_incomplete_suffix(self):
+        trial = dict(host_utc_before=1798295999, host_utc_after=1798296250)
+        nvme = NVME_SUFFIX
+        for suffix in (
+            f"{RTC_ARG} {RTC_ARG}", f"q8b-rtc=bad {nvme}", f"{NSID_ARG} {nvme}", f"{BOOT_ARG} {nvme}",
+            f"q8b-nvme=0 {nvme}", f"q8b-nvme=1 q8b-nvme=1 {nvme}", f"q8b-rtc {nvme}",
+            f"q8b-nvme=1 {RTC_ARG}", f"{RTC_ARG} {NSID_ARG}", f"{RTC_ARG} {BOOT_ARG}",
+            f"{RTC_ARG} {BOOT_ARG} {NSID_ARG}", f"{nvme} {BOOT_ARG}", f"{nvme} extra=1",
+            RTC_ARG[:-1], RTC_ARG + "0", "q8b-rtc=0x000000000000000c", f"other-{nvme}",
+            f"q8b-rtc=0x{4102444800:08x}0000000c", nvme.replace(" q8b-nsid", "  q8b-nsid"),
+            nvme.replace(NSID_ARG, "q8b-nsid=0x00000000"), nvme.replace(NSID_ARG, "q8b-nsid=0xffffffff"),
+            nvme.replace(NSID_ARG, "q8b-nsid=0x0000007"), nvme.replace(BOOT_ARG, "q8b-boot=0x0000000000000000"),
+            nvme[:-1], nvme + "0", nvme[:-1] + "g", nvme[:-1] + "A", nvme + "\n", f"bad\0 {nvme}",
+        ):
+            with self.subTest(suffix=suffix), redirect_stdout(StringIO()) as output:
+                activation.report_clock(clock_rows(), f"fallback=0 {suffix}", trial)
+                self.assertNotIn("试验窗口内", output.getvalue())
+                self.assertNotIn("最大偏差", output.getvalue())
 
     def test_ring_repetition_truncated_names_and_independent_slides(self):
         messages, slot = sample()

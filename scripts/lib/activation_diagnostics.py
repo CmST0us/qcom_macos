@@ -346,6 +346,32 @@ def _report_bootlog(messages, oic_exits, timing=False):
                   f"前置={count(_SEP_BEFORE)} 后置={count(_SEP_AFTER)}")
 
 
+def _clock_stamp(arguments):
+    # Q8BStart appends either the trial RTC alone or RTC, namespace and boot attempt in that order.
+    if len(arguments) >= 1024 or not arguments.isascii() or not arguments.isprintable():
+        return None
+    match = re.search(r"(?:^| )q8b-rtc=0x([0-9a-f]{8})([0-9a-f]{8})"
+                      r"(?: q8b-nsid=0x([0-9a-f]{8}) q8b-boot=0x([0-9a-f]{16}))?\Z", arguments)
+    if not match:
+        return None
+    utc, counter, nsid, attempt = match.groups()
+    # A second dynamic key anywhere in the static arguments makes the handoff ambiguous.
+    prefix = arguments[:match.start()].split()
+    if any(word.partition("=")[0] in {"q8b-rtc", "q8b-nsid", "q8b-boot"} for word in prefix):
+        return None
+    # Truncation just after the RTC would otherwise look like a complete trial.
+    selectors = [word for word in prefix if word.partition("=")[0] == "q8b-nvme"]
+    expected = "q8b-nvme=1" if nsid else "q8b-nvme=0"
+    if selectors and selectors != [expected]:
+        return None
+    if nsid and (not 0 < int(nsid, 16) < 0xffffffff or not int(attempt, 16)):
+        return None
+    seconds = int(utc, 16)
+    if not 1735689600 <= seconds < 4102444800:  # Same 2025–2099 UTC range as firmware_clock.clock_argument.
+        return None
+    return seconds, int(counter, 16)
+
+
 def report_clock(slots, arguments, trial):
     samples = []
     for _, _, _, text in slots:
@@ -362,10 +388,10 @@ def report_clock(slots, arguments, trial):
     print(f"[Activation UTC] 板钟回调读数={reading} 平台下限={floor} "
           f"初始来源={'板钟' if reading and reading >= floor else '平台下限'}")
     print(f"[Activation UTC] XNU 首次={samples[0][0]} 末次={samples[-1][0]} 样本={len(samples)}")
-    stamp = re.search(r" q8b-rtc=0x([0-9a-f]{8})([0-9a-f]{8})$", arguments)
+    stamp = _clock_stamp(arguments)
     if not stamp:
         return
-    utc, counter = (int(value, 16) for value in stamp.groups())
+    utc, counter = stamp
     if any(now < counter for _, now in samples):
         print("[Activation UTC] 物理计数器早于固件采样，无法比较时间")
         return
