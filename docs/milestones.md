@@ -1229,6 +1229,45 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 **同轮复测。** 普通页再次报错后切回嵌入页，首次加载停在 00:00，刷新后持续播放至 06:18。播放器最终统计丢帧 5/11,337（约 0.044%），322.158 秒采样区间内 H.264 完成数从 11,803 增至 21,475，平均 30.02 帧/秒。控制中心显示 Wi-Fi 未连接。系统设置的声音输出列表显示 `No audio output devices found`，音频输出与分轨播放错误之间的关系待验证。本次结果限于联网装机版的 360p 样本。
 
+## NVMe 装机版的 DP2 与 HDMI 音频
+
+在宿主机运行 `./unixnu build nvme-audio-esp --backend host`，产物为 `build/commissioning/nvme-audio-esp.img`。首次构建按 [Radxa 固件清单](../scripts/20-kernel/adsp_firmware.py) 获取并校验 ADSP 镜像。目标使用 J3 NVMe、板载 HDMI、TC9563 与串口诊断，启用 `q8b-audio=1`。用[装机串口](../scripts/40-deploy/resident-uart-console.py)核对同一次启动的音频与视频计数。
+
+[CoreAudio 插件](../board/runtime/Q8BAudioPlugIn.c)通过 [IOKit 服务](../board/package/Q8BAudioService.cpp)输出 48 kHz 双声道。每个环槽原子发布一对 S16 样本和圈号，迟到的旧样本在下次回绕时失效。[播放线程](../board/package/Q8BAudio.cpp)每 10 毫秒提供 480 帧，最多排队两个周期。ADSP 使用独立的 SID `0xc01` 和 64 KiB DMA 区。[DP2](../board/package/Q8BDpAudio.cpp)先检查当前显示时钟、PLL 和 SST 链路，设置音频包后再启动 [AudioReach](../board/package/Q8BAudioReach.cpp)。停机按相反顺序执行。
+
+| 启动代号 | 板端证据 |
+| --- | --- |
+| `0f3922c2` | ADSP 启动和 PREPARE 成功。先发 GRAPH_START 时 DSP 返回 1，`step=-5 graph=-13/-5/1/0/0`。CoreAudio 宿主已启动，设备列表为空。 |
+| `0f31c027` | 先启用 DP2 后得到 `clk=ff/0/810/4` 及 `graph=11/0/0/2/1`，静音探测收到 WRITE_DONE。客户端停在 `client=1`。目标文件确认 `initWithTask` 读取了父类的电源管理字段 `IOService::initialized`，修订为服务独立的 `serviceReady`。 |
+| `0f3a8823` | 在 SN530 上重做开发卷首装，2,176 条记录，写入并回读 132,612,096 字节。系统设置助理两次播放，共 1,301 次混音写入、868,191 个非零声道样本、954 个含非零样本的 DSP 包。活动期 `client=12 step=9`，DP2 发送器读回开启。 |
+
+第三轮在设置助理提交账户前出现 NVMe 读故障，首条记录为 `q=1 cid=28063 op=0x2 cdw10=0x1ccc4f0 csts=0xffffffff`。当时 Data 累计写入 5,326 MiB，此后 `setupstatus=10`。重启到 UEFI 读得 SMART 356 K。故障时的 SSD 温度和 PCIe 链路状态待采样。
+
+**离线恢复。** 断电降温后从 UEFI 读取 SMART 为 329 K。用离线装机版更新 EFI 后，已有卷在 `0f3f8f20` 进入语言选择器，约三分钟保持黑屏和忙光标。重新用空白 APFS 及离线装机版首装，主机和板端确认写回 31,948,800 字节。冷启 `0f3daab3` 在第 46 秒返回 `observed=15 data=2 hdr=0`。设置助理选择离线连接，新建测试管理员，完成个人设置后 Finder 1499、Dock 1496 运行，正常注销后回到 UEFI。此时 SMART 358 K，说明高温读数也可出现在成功建账之后。
+
+**联调方法**
+
+1. 在系统“声音”里核对输出。静音探测通过时设备名为 `Q8B HDMI`，硬件链路失败时诊断设备显示 `Q8B Audio Test`。连接完成时 `hal` 第一项为打开次数，`client=10` 代表输出环已提供给音频宿主。
+2. 播放、暂停再恢复同一视频。播放期核对 `step=9 rc=0 client=12`，`dp` 第三项为 1，`rb` 第三项即 AUDIO_CFG 的 bit 0 为 1。比较同次启动连续回执的 `hal` 第四项（非零声道样本）、`pcm` 第二项（含非零样本的发送包）和 `vtio` 第二项（交付视频帧）。
+3. `graph` 后两项依次表示本次 START 的提交数与完成数，重新 START 时清零。稳定播放每秒约完成 100 包。暂停后等播放器排空，观察样本增量和硬件解码完成帧是否一起停止。显示器的最终声压和音画偏移需要从 HDMI 接收端测量。
+
+### Safari 与 HDMI 同机播放
+
+2026 年 12 月 31 日，上海时间。通过 UEFI TCP4 向同一台 Q8B 发布联网音频装机版，2,101 条只读检查通过，EFI 写入并回读 125,829,120 字节，耗时 147.89 秒。EFI 的 SHA-256 为 `319dd71061f767c092ff2447a04f4d65cddac31dbad1c922ebc930202eb404e5`，内核为 `f98eb8e510f8dcb37febf0cfd798e4e7d3570cbd5c97af48a1e7d8fc5be7fe3c`。该版还向播放线程上报 DSP 停止和 DP2 恢复失败，避免把未完成的关停报告为就绪。
+
+冷启 `0f3a5503`，第 20 秒健康回执 `observed=15 data=2 hdr=0`。在同一 APFS 卷上手动输入密码，Finder 421、Dock 413 和 WindowServer 175 持续运行。TC9563 端口 1 协商千兆，DHCP、DNS、HTTP 200 与正文校验通过。`system_profiler SPAudioDataType` 显示默认音频和系统提示音均选择 `Q8B HDMI`，传输类型 HDMI、2 声道、48,000 Hz。
+
+在 Safari 中以 B 站访客身份播放 `BV1ay2Gz9Eb3`。普通页 DashPlayer 实播至 07:32，HEVC 和 AAC 分轨，640×360、30 FPS，进度 91/379 段，播放器报告丢帧 3/13,531。官方嵌入页 NativePlayer 的 HTTPS MP4 走 H.264，640×360，丢帧 0/3,721。普通页此前发生 6003 的样本使用 H.264，本次普通页的编码也发生了变化。以下数值来自宿主单调时钟与同一轮串口采样，排除了切换时的预缓冲和尾部排空。
+
+| 采样窗口 | 时长 | Iris 硬解帧 | DSP 完成包 | 非零声道样本增量 |
+| --- | ---: | ---: | ---: | ---: |
+| 普通页播放 | 199.679 秒 | 5,998 | 19,984 | 19,173,043 |
+| 空格暂停后 | 23.101 秒 | 0 | 0 | 0 |
+| 空格恢复后 | 147.239 秒 | 4,420 | 14,722 | 14,110,785 |
+| 嵌入页播放 | 110.648 秒 | 3,318 | 11,065 | 10,616,981 |
+
+三个播放窗口内 DP2 持续启用，暂停窗口中停发，两个计数器分别保持在 8,813 帧和 28,153,370 个非零声道样本。四次输出启动共记录 34 次迟到，表中稳定播放期的迟到和时钟重同步增量均为 0。VideoToolbox 排空时的 STOP 曾返回 `EINVAL`（末错 55/22），普通页开始前已记录一次，切换嵌入页累计两次。全程可见的日志、系统卷和 Data 错误计数均为 0。本轮证据覆盖主机到 DP2 的播放路径，HDMI 接收端的声音及音画偏移待实测。
+
 ## 后续适配顺序
 
 第 208 轮之后的工作以 [Q8B 主力机路线图](./roadmap.html) 编排。表中保留早期阶段的实测边界，路线图将跨阶段工作按交付域归属，并给出同版常驻验收条件。

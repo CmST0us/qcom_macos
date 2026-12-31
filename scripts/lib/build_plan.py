@@ -17,7 +17,7 @@ PRODUCT = {"USB_HOST": "1", "Q8B_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_COD
            "GPU_MODE": "4", "Q8B_COPY_USERDATA": "1"}
 BUNDLES = {"os-release", "release", "edl-bundle", "fastboot-bundle"}
 NVME_PRODUCERS = {"nvme-esp", "nvme-release", "qemu-nvme"}
-NVME_TARGETS = NVME_PRODUCERS | {"nvme-commissioning-esp"}
+NVME_TARGETS = NVME_PRODUCERS | {"nvme-commissioning-esp", "nvme-audio-esp"}
 NVME_DEVICE = {"nvme-probe", "nvme-install", "nvme-update", "nvme-capture"}
 CONSUMERS = {"os-package", "verify-release", "rehearse-install", "rehearse-esp-upgrade",
              "qemu-boot-health", "commissioning-esp"}
@@ -254,6 +254,9 @@ class Plan(Workspace):
         self.add("xnu-headers", [self.python, "-I", "-B", "scripts/20-kernel/prepare_unixnu.py"],
                  [self.dl / "q8b-xnu-headers"])
         wifi = self.ax210_inputs(("iwlwifi-ty-a0-gf-a0-72.ucode", "iwlwifi-ty-a0-gf-a0.pnvm"))
+        adsp = self.dl / "q8b-audio/qcadsp8280.mbn"
+        self.add("adsp-firmware", [self.python, "-B", "scripts/20-kernel/adsp_firmware.py", adsp],
+                 [adsp], tools=("curl",))
         for kind in ("data", "adreno", "radio", "video", "commissioning"):
             gpu = kind != "data"
             radio = kind in ("radio", "video", "commissioning")
@@ -272,6 +275,10 @@ class Plan(Workspace):
             flags = dict(Q8B_BUILD_ADRENO=str(int(gpu)), Q8B_BUILD_RADIO=str(int(radio)),
                          Q8B_BUILD_VIDEO=str(int(video)), Q8B_BOOT_BENCH=str(int(kind == "commissioning")),
                          Q8B_NATIVE_APFS=str(int(full)))
+            if kind == "commissioning" and "nvme-audio-esp" in self.goals:
+                flags["Q8B_BUILD_AUDIO"] = "1"
+                needs.append("adsp-firmware")
+                inputs.append("scripts/20-kernel/adsp_firmware.py")
             artifacts = [*outputs, ".config", "tree/build/xnu/owner-data-volume.h"]
             if not full:
                 seed = self.seed or self.dl / "q8b-data-seed/data.dbr"
@@ -323,7 +330,9 @@ class Plan(Workspace):
                     sources.extend(("third_party/QcaBluetooth", "board/package/Q8BBtAddress.h",
                                     "board/scripts/q8b_radio.py", "board/scripts/q8b_ax210_fw.py",
                                     IPSW / "141-22233-021.dmg", *bluetooth))
-                    variants = ("radio", "radio-h4", "resident-radio-h4", "commissioning-login")
+                    sources.extend(("board/package/ShengAudioAbi.h", "board/package/Q8BAudioRing.h",
+                                    "third_party/UniXNU-sheng/hal/ShengAudioVolume.h"))
+                    variants = ("radio", "radio-h4", "resident-radio-h4", "commissioning-login", "commissioning-audio")
                 if name == "video-runtime":
                     args.append("--video")
                     variants = tuple(prefix + suffix for prefix in ("video", "video-radio", "video-radio-h4")
@@ -432,6 +441,12 @@ class Plan(Workspace):
         self.add("nvme-commissioning-esp", [*commissioning, "--release", self.nvme_esp.parent, "--nvme"],
                  ["build/commissioning/nvme-esp.img"], needs=("commissioning-kernel", *nvme_upstream),
                  sources=(*self.esp_validation, *nvme_inputs), tools=("mcopy", "mdir"))
+        self.add("nvme-audio-esp", [*commissioning, "--release", self.nvme_esp.parent, "--nvme",
+                                    "--radio", "--login-log", "--audio"],
+                 ["build/commissioning/nvme-audio-esp.img"],
+                 needs=("commissioning-kernel", "radio-runtime", "nvme-installer", *nvme_upstream),
+                 sources=(*self.esp_validation, *nvme_inputs),
+                 tools=("mcopy", "mdir"))
         media = f"macos-system-{IMAGE_SHA256}.simg"
         kit = files(self.kit, ("Q8B-Install.zip", "SHA256SUMS", media + ".xz", media + ".json"))
         self.add("os-package", [python, "-I", "-B", "scripts/30-storage/build-install-kit.py", *release,

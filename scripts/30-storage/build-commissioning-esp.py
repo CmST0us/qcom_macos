@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import stat
@@ -29,15 +30,22 @@ DEFAULT_LEGACY_ARGS = (
 )
 
 
-def commissioning_args(boot_args, *, nvme, radio=False, login_log=False):
-    args = boot_args.encode("ascii")
-    if any(word.partition("=")[0] == "login-log" for word in boot_args.split()):
-        raise ValueError("正式参数包含登录诊断开关")
+def check_options(nvme, radio, login_log, audio):
+    if audio and not (nvme and radio and login_log):
+        raise ValueError("--audio 需要 --nvme --radio --login-log")
     if login_log and not (nvme and radio):
         raise ValueError("--login-log 需要 --nvme --radio")
+    if radio and not nvme:
+        raise ValueError("--radio 装机诊断仅支持独立 NVMe 模式")
+
+
+def commissioning_args(boot_args, *, nvme, radio=False, login_log=False, audio=False):
+    check_options(nvme, radio, login_log, audio)
+    args = boot_args.encode("ascii")
+    keys = {word.partition("=")[0] for word in boot_args.split()}
+    if "login-log" in keys or "q8b-audio" in keys:
+        raise ValueError("正式参数包含 login-log 或 q8b-audio 诊断开关")
     if radio:
-        if not nvme:
-            raise ValueError("--radio 装机诊断仅支持独立 NVMe 模式")
         # Omit display options whose defaults in NativeLegacyDisplay/NativeGOPPresenter
         # match these exact values, leaving room for radio + H4 + NVME_SUFFIX < 1024 B.
         for token in DEFAULT_LEGACY_ARGS:
@@ -56,8 +64,12 @@ def commissioning_args(boot_args, *, nvme, radio=False, login_log=False):
     args += b" q8b-commission=1 log-sys=1"
     if login_log:
         args += b" login-log=1"
+    if audio:
+        # BootWatchdogPolicy supplies the same stack size through PE_builtin_boot_args.
+        args = args.replace(b" kernel_stack_pages=2 ", b" ", 1)
+        args += b" q8b-audio=1"
     if nvme:
-        if any(word.partition("=")[0] == "log-sys" for word in boot_args.split()):
+        if "log-sys" in keys:
             raise ValueError("NVMe 正式参数已包含 log-sys")
         # NativeLegacyDisplay defaults this option to 1. The commissioning
         # console needs its space for the firmware's UTC/counter sample.
@@ -101,17 +113,18 @@ def verify_nvme_copy(image, info, kernel, vroot):
     RELEASE["verify_vroot"](roots, vroot, kernel)
 
 
-def build(release, *, nvme=False, radio=False, login_log=False):
+def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
+    check_options(nvme, radio, login_log, audio)
     original = release / "esp.img"
     if nvme:
         info = nvme_receipt(original)
         source_sha = info["sha256"]
         output = OUT / ("nvme-radio-esp.img" if radio else "nvme-esp.img")
-        if login_log:
+        if audio:
+            output = OUT / "nvme-audio-esp.img"
+        elif login_log:
             output = OUT / "nvme-login-esp.img"
     else:
-        if radio:
-            raise ValueError("--radio 装机诊断仅支持独立 NVMe 模式")
         info, health = RELEASE["verify_release"](release)
         if not health:
             raise ValueError("装机诊断需要使用 QBH1 的常驻启动器")
@@ -119,7 +132,8 @@ def build(release, *, nvme=False, radio=False, login_log=False):
             raise ValueError("装机诊断需要原生 APFS Data 发布包")
         source_sha = info["sha256"]["esp.img"]
         output = OUTPUT
-    args = commissioning_args(info["native_graphics"]["boot_args"], nvme=nvme, radio=radio, login_log=login_log)
+    args = commissioning_args(info["native_graphics"]["boot_args"], nvme=nvme, radio=radio,
+                              login_log=login_log, audio=audio)
     kernel = (WORK / "kernel/kernel.macho").read_bytes()
     expected = json.loads((WORK / "kernel/kernel.json").read_bytes())["candidate_sha256"]
     if hashlib.sha256(kernel).hexdigest() != expected:
@@ -130,6 +144,11 @@ def build(release, *, nvme=False, radio=False, login_log=False):
             raise ValueError("装机内核缺少启动回执或重启命令")
     if nvme and any(marker not in kernel for marker in NVME_MARKERS):
         raise ValueError("装机内核缺少 NVMe 或 PCIe 支持")
+    if audio:
+        if not re.search(rb"Q8B-HDMI-AUDIO-1\b", kernel):
+            raise ValueError("装机内核缺少 Q8B-HDMI-AUDIO-1")
+        if b" kernel_stack_pages=2\0" not in kernel:
+            raise ValueError("装机内核缺少内建 kernel_stack_pages=2")
     radio_updates = []
     if radio:
         RELEASE["policy"].validate_radio_kernel(kernel, wlan=True, h4=True, lan=True)
@@ -139,15 +158,17 @@ def build(release, *, nvme=False, radio=False, login_log=False):
         if login_log:
             if b"[q8b-login] up=" not in kernel or b"login-log\0" not in kernel:
                 raise ValueError("装机内核缺少登录诊断")
-            runtime = runtime.with_name("commissioning-login")
+            runtime = runtime.with_name("commissioning-audio" if audio else "commissioning-login")
         addon = (runtime / "kernel.macho.gpuaddon").read_bytes()
         trust = (runtime / "kernel.macho.trustcache").read_bytes()
         orig_trust = (runtime / "original.trustcache").read_bytes()
         RELEASE["policy"].validate_sidecars(addon, trust, resident=True, gpu_mode=4, dpu_mode=3,
                                            radio=True, bt="h4", lan=True, commissioning_lan=True,
-                                           commissioning_login=login_log)
-        if hashlib.sha256(orig_trust).hexdigest() != info["native_graphics"]["original_trustcache_sha256"]:
+                                           commissioning_login=login_log, commissioning_audio=audio)
+        original_sha = info["native_graphics"]["original_trustcache_sha256"]
+        if hashlib.sha256(orig_trust).hexdigest() != original_sha:
             raise ValueError("常驻无线运行时的 original.trustcache 与发布包不符")
+        RELEASE["policy"].validate_original_trust(trust, original_sha)
         radio_updates = [("kernel.macho.gpuaddon", addon), ("kernel.macho.trustcache", trust)]
 
     with tempfile.TemporaryDirectory(dir=OUT) as work:
@@ -188,9 +209,10 @@ if __name__ == "__main__":
     parser.add_argument("--nvme", action="store_true", help="从独立 NVMe 发布目录读取 esp.img 和 esp.json")
     parser.add_argument("--radio", action="store_true", help="启用 NVMe 常驻无线 (Wi-Fi + H4 蓝牙) 装机诊断")
     parser.add_argument("--login-log", action="store_true", help="前十分钟回传本次启动的登录阶段与公开错误码")
+    parser.add_argument("--audio", action="store_true", help="在 --nvme --radio --login-log 装机版启用 HDMI 音频 HAL")
     os.umask(0o077)
     try:
         options = parser.parse_args()
-        build(options.release, nvme=options.nvme, radio=options.radio, login_log=options.login_log)
+        build(options.release, nvme=options.nvme, radio=options.radio, login_log=options.login_log, audio=options.audio)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         raise SystemExit(f"[Resident] {error}") from error

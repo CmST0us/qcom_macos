@@ -558,9 +558,11 @@ extern void q8b_radio_shutdown(void) __attribute__((weak_import));
 extern void q8b_console_radio_stop(void) __attribute__((weak_import));
 extern void q8b_gpu_shutdown(void) __attribute__((weak_import));
 extern void q8b_video_shutdown(void) __attribute__((weak_import));
+extern void q8b_audio_shutdown(void) __attribute__((weak_import));
 // The orderly reboot of autoreset-clean (below): RB_AUTOBOOT, not RB_QUICK, so every process gets SIGTERM before the restart.
 static void clean_reboot(void *arg, wait_result_t result) {
   (void)arg; (void)result;
+  if (&q8b_audio_shutdown) q8b_audio_shutdown();
   if (&q8b_radio_shutdown) {
     q8b_radio_shutdown();
     if (&q8b_console_radio_stop) q8b_console_radio_stop();

@@ -279,6 +279,19 @@ class ResidentUartConsoleTests(unittest.TestCase):
         for token in ("private", "91234", "key z", "click 1329 700", "1329"):
             self.assertNotIn(token, self.text + self.log)
 
+    def test_audio_telemetry_limits_fields_to_device_counters(self):
+        report = ("[q8b-audio] step=9 rc=0 hal=1/2/12/2000/2400/0 adsp=14/0/6/7/28/51/1 "
+                  "graph=8/0/0/12/11 pcm=15/14/0 vtio=15/13/0/30/-1 "
+                  "dp=10000000/0/1/0 clk=7f/1/540/4 rb=1/1/1/0/80004120/1/1/5")
+        current = report.replace("adsp=", "client=12 adsp=")
+        self.replay(live(), row(report), row(current), row(current.replace("12 adsp=", "123 adsp=")),
+                    row(report + " private"), row(report.replace("clk=", "key=")),
+                    row(report, OTHER), "quit\n")
+        self.assertEqual(self.log.count("[q8b-audio]"), 2)
+        self.assertIn(current, self.log)
+        self.assertIn(report, self.log)
+        self.assertNotIn("private", self.log)
+
     def test_storage_failure_remains_visible_after_the_log_stops(self):
         failure = ("[q8b-nvme] command status q=1 cid=92 op=0x1 nsid=1 "
                    "cdw10=0x123456 cdw11=0 cdw12=0x40000007 sq=0x1000b cqe=0x42005c csts=0x1")

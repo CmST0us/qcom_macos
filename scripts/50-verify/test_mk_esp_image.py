@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import gzip
 import hashlib
 import importlib
+from itertools import product
 import json
 import os
 import struct
@@ -173,6 +174,43 @@ class AdrenoEspTests(unittest.TestCase):
         for conflict in (" q8b-lan=0", " q8b-lan=1 q8b-lan=1", " offline-legacy-register=0"):
             with self.assertRaisesRegex(ValueError, "冲突或重复"):
                 bench.commissioning_args(base + conflict, nvme=True, radio=True)
+
+    def test_audio_requires_nvme_radio_login_and_fits_the_firmware_suffix(self):
+        base = self.payload["BOOT_ARGS.TXT"].decode().rstrip() + " q8b-nvme=1"
+        for nvme, radio, login in product((False, True), repeat=3):
+            if nvme and radio and login:
+                continue
+            with self.subTest(nvme=nvme, radio=radio, login=login), self.assertRaisesRegex(ValueError, "--audio"):
+                bench.build(self.image.parent, nvme=nvme, radio=radio, login_log=login, audio=True)
+        profile = dict(nvme=True, radio=True, login_log=True)
+        login = bench.commissioning_args(base, **profile)
+        audio = bench.commissioning_args(base, audio=True, **profile)
+        self.assertEqual(audio, login.rstrip().replace(b" kernel_stack_pages=2 ", b" ") + b" q8b-audio=1\n")
+        for token in b"offline-legacy-register=1 q8b-lan=1 q8b-radio=1 q8v=1 timebase-hz=24000000 login-log=1".split():
+            self.assertEqual(audio.split().count(token), 1)
+        for selector in ("q8b-audio", "q8b-audio=0", "q8b-audio=1"):
+            with self.assertRaisesRegex(ValueError, "q8b-audio"):
+                bench.commissioning_args(base + " " + selector, **profile)
+        padding = " " + "x" * (1022 - len(bench.NVME_SUFFIX) - len(audio.rstrip()))
+        limit = bench.commissioning_args(base + padding, audio=True, **profile)
+        self.assertEqual(len(limit.rstrip() + bench.NVME_SUFFIX + b"\0"), 1024)
+        with self.assertRaisesRegex(ValueError, "NSID"):
+            bench.commissioning_args(base + padding + "x", audio=True, **profile)
+
+    def test_audio_rejects_a_stale_kernel_before_replacing_the_image(self):
+        args = self.payload["BOOT_ARGS.TXT"].decode().rstrip() + " q8b-nvme=1"
+        receipt = dict(sha256="unused", native_graphics=dict(boot_args=args))
+        kernel = (self.payload["kernel.macho"] + b"q8b-commission\0q8b-boot\0QBH1 attempt= RESTART ERR "
+                  + b" ".join(bench.NVME_MARKERS))
+        for suffix, missing in ((b" Q8B-HDMI-AUDIO-10\0 kernel_stack_pages=2\0", "Q8B-HDMI-AUDIO-1"),
+                                (b" Q8B-HDMI-AUDIO-1\0", "kernel_stack_pages=2")):
+            with self.subTest(missing=missing), patch.object(bench, "nvme_receipt", return_value=receipt):
+                self.commissioning_kernel(kernel + suffix)
+                image = bench.OUT / "nvme-audio-esp.img"
+                image.write_bytes(b"previous")
+                with self.assertRaisesRegex(ValueError, missing):
+                    bench.build(self.image.parent, nvme=True, radio=True, login_log=True, audio=True)
+                self.assertEqual(image.read_bytes(), b"previous")
 
     def test_nvme_commissioning_reserves_clock_namespace_attempt_and_nul(self):
         base = "q8b-nvme=1 offline-legacy-validate=1 ".ljust(943, "a")

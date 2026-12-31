@@ -538,10 +538,10 @@ const evidence = {
     refs: ["平台 5–14|./hardware-inventory.md","图形窗口 204–207|../scripts/lib/stage_payload.py","板钟 128|./milestones.md","Radxa 硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info"]
   },
   io: {
-    title: "音频、摄像头和外部盘缺少日用证据", kind: "待验证",
-    fact: "本板具备 USB-A、USB-C、麦克风、耳机接口及 M.2 存储扩展。项目的实体输入记录能证明键鼠工作，不能直接外推 USB 音频、摄像头或移动存储。",
-    gap: "先从已知可用的 USB 口验证标准耳麦和移动盘，再按会议需求接入摄像头。USB-C 救援与普通外设模式分开验收。",
-    refs: ["硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info","USB 主机 136–154|./desktop-graphics-session.md","USB 初始化|../board/package/Q8BUsb.cpp"]
+    title: "HDMI 音频已随 Safari 视频启动", kind: "部分验证",
+    fact: "NVMe 联网装机版将 Q8B HDMI 设为 48 kHz 双声道默认输出。Safari 播放 B 站 HEVC 与 AAC 分轨到 07:32，丢帧 3/13,531。暂停后 DSP 与视频计数同时停止，恢复后每秒约 100 包、30 帧。",
+    gap: "需在常驻版验证 HDMI 接收端出声、音画偏差和长时间播放。标准 USB 耳麦、摄像头和移动盘仍需单独实测。",
+    refs: ["Safari 与 HDMI 同机播放|./milestones.md#safari-与-hdmi-同机播放","硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info","USB 主机 136–154|./desktop-graphics-session.md","USB 初始化|../board/package/Q8BUsb.cpp"]
   }
 };
 
@@ -665,7 +665,7 @@ task("IO-2", "声麦与移动盘", "IO-1 UI-1", "io",
   "优先验证 USB UAC 耳麦和外置盘。用系统声音设置、录音工具和 Finder 走普通用户路径，检查设备切换和安全弹出。", [
   "双向录放 30 分钟无中断，音量、静音、默认设备选择和重插生效。",
   "移动盘复制 5 GiB 测试文件集，安全弹出、重插后摘要一致，键鼠同时可用。"]);
-task("IO-3", "真实媒体播放", "IO-2 UI-2", "video display",
+task("IO-3", "真实媒体播放", "IO-2 UI-2", "video display io",
   "在日常播放器打开实际 H.264、HEVC 和 HDR10 素材，记录 VideoToolbox 的硬件选择、批量属性处理和连续播放行为。", [
   "连续播放 1 小时，抽测音画偏差不超过 100 毫秒；拖动、暂停和全屏切换正常。",
   "两种编解码格式都有应用到固件的硬件回执，退出后缓冲回收且音频仍可用。",

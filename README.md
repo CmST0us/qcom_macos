@@ -73,6 +73,8 @@ python3 -I -B Q8B-Install.zip --install --yes
 
 日常更新执行 `./unixnu nvme-update --yes --location "$Q8B_USB_LOCATION"`。安装器先核对双 GPT、APFS 首块和全部系统段，再写入 EFI。装机诊断镜像用 `./unixnu build nvme-commissioning-esp --backend docker` 单独生成到 `./build/commissioning/nvme-esp.img`。用 `./unixnu nvme-capture --location "$Q8B_USB_LOCATION" --output build/commissioning/nvme-first` 回读启动证据。
 
+联调板载 HDMI 声音和网络视频时，执行 `./unixnu build nvme-audio-esp --backend host`，在 `./build/commissioning/nvme-audio-esp.img` 取得带 CoreAudio、ADSP、DP2 和联网诊断的 EFI。系统在 DP2 开启且 DSP 确认收到探测数据后发布 `Q8B HDMI`。[真机回执与播放验证](./docs/milestones.md#nvme-装机版的-dp2-与-hdmi-音频)记录了设备名、非零样本与传输完成计数的判读方法。
+
 ## 构建
 
 在仓库根运行 `./unixnu --help`。入口使用 Python 3.9+ 标准库。完整构建在 Apple Silicon Mac 上执行，准备 Xcode 27 和 iPhoneOS SDK、Python 3.13、Python 3.12（NativeMetal）、LLVM、LLD、Ninja、rustup、dtc、mtools 和 Docker。首次准备需要联网。第一次构建 APFS 镜像时，制卷工具通过 sudo 保留系统目录属主和权限。

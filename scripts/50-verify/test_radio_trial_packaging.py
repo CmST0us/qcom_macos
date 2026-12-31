@@ -107,7 +107,7 @@ class RadioTests(unittest.TestCase):
         return {**files, **helper}, trust
 
     @classmethod
-    def radio_h4_fixture(cls, base_files, base_cache):
+    def radio_h4_fixture(cls, base_files, base_cache, *extra_records):
         type0, type0_rec = signed_fixture("org.unixnu.bluetooth.Type0", filetype=6)
         bluetool, tool_rec = entitled_fixture(
             "org.unixnu.q8b.BlueTool", {"com.apple.private.security.no-container": True},
@@ -117,7 +117,7 @@ class RadioTests(unittest.TestCase):
             dylib=runtime.RADIO_H4_DYLIB)
         fifth, = struct.unpack_from("<I", base_cache, 20)
         records = [record for record, in struct.iter_unpack("24s", base_cache[fifth + 24:])]
-        records.extend((type0_rec, tool_rec, daemon_rec))
+        records.extend((type0_rec, tool_rec, daemon_rec, *extra_records))
         trust = base_cache[:fifth + 20] + struct.pack("<I", len(records)) + b"".join(sorted(records))
         extra = {
             "lib/QcaBTType0.dylib": (0o755, type0),
@@ -533,6 +533,42 @@ class RadioTests(unittest.TestCase):
             runtime.validate_sidecars(current, old_trust, **options)
         with self.assertRaises(SystemExit):
             runtime.validate_sidecars(current, trust, gpu_mode=4, resident=True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires CoreAudio SDK and codesign")
+    def test_commissioning_audio_requires_the_signed_hal_and_its_own_trust_record(self):
+        build = runpy.run_path(str(ROOT / "scripts/30-storage/build-graphics-runtime.py"))
+        bundle, cdhash = build["audio_hal"](self.root)
+        record = struct.pack("<20sI", bytes.fromhex(cdhash), 2)
+        radio, base = self.radio_fixture(b"[q8b-lan] port=%u service=", resident=True)
+        login, log_trust = diagnostic_fixture(runtime.LOGINLOG_JOB, runtime.LOGINLOG_PROGRAM,
+                                              login=False, payload=b"login-log=1\0")
+        files, trust = self.radio_h4_fixture({**radio, **login}, base, log_trust[-24:], record)
+        prefix = "Library/Audio/Plug-Ins/HAL/Q8BAudio.driver/Contents/"
+        self.assertEqual(bundle.name, "Q8BAudio.driver")
+        for path in (bundle / "Contents").rglob("*"):
+            if path.is_file():
+                name = prefix + path.relative_to(bundle / "Contents").as_posix()
+                files[name] = (0o755 if os.access(path, os.X_OK) else 0o644, path.read_bytes())
+        info = plistlib.loads(files[prefix + "Info.plist"][1])
+        self.assertEqual(info["CFBundleIdentifier"], "org.unixnu.q8b.audio")
+        factory = "7D6CF329-46EA-4C19-92F7-A644F1925D2F"
+        self.assertEqual(info["CFPlugInFactories"], {factory: "Q8BAudioFactory"})
+        self.assertEqual(info["CFPlugInTypes"], {"443ABAB8-E7B3-491A-B985-BEB9187030DB": [factory]})
+        self.assertEqual(info["AudioServerPlugIn_IOKitUserClients"], ["Q8BAudioUserClient"])
+        options = dict(gpu_mode=4, resident=True, radio=True, bt="h4", lan=True, dpu_mode=3,
+                       commissioning_lan=True, commissioning_login=True, commissioning_audio=True)
+        addon = addon_fixture(self.root / "addon", files, renderer=False)
+        self.assertEqual(len(runtime.validate_sidecars(addon, trust, **options)), 16)
+        for flag in ("commissioning_audio", "commissioning_login", "commissioning_lan"):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+                runtime.validate_sidecars(addon, trust, **{**options, flag: False})
+        with self.assertRaisesRegex(SystemExit, "trust module"):
+            runtime.validate_sidecars(addon, trust.replace(record, record[:20] + bytes(4)), **options)
+        for name in ("Info.plist", "_CodeSignature/CodeResources", "MacOS/Q8BAudio"):
+            mode, body = files[prefix + name]
+            damaged = {**files, prefix + name: (mode, body + b"x")}
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                runtime.validate_sidecars(addon_fixture(self.root / "addon", damaged, renderer=False), trust, **options)
 
     def test_radio_h4_requires_signed_userland_and_union_mounts(self):
         def validate(files, cache=self.h4_cache, **changes):

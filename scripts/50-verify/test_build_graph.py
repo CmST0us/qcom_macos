@@ -312,6 +312,21 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(self.plan("os-update")["tasks"][0]["name"], "os-update")
         self.assertTrue(all(row["name"] != "os-install" for row in self.plan()["tasks"]))
 
+    def test_audio_diagnostics_track_firmware_and_use_the_signed_radio_runtime(self):
+        plan = Plan({"nvme-audio-esp"}, {})
+        kernel = plan.recipes["commissioning-kernel"]
+        self.assertEqual(kernel.environment["Q8B_BUILD_AUDIO"], "1")
+        self.assertIn("adsp-firmware", kernel.dependencies)
+        image = Path("dl/q8b-audio/qcadsp8280.mbn")
+        self.assertIn(image, plan.recipes["adsp-firmware"].outputs)
+        self.assertNotIn(image, kernel.inputs)  # A clean cache is populated by the dependency.
+        runtime = plan.recipes["radio-runtime"]
+        self.assertIn(Path("build/adreno/native-runtime/commissioning-audio/kernel.macho.gpuaddon"),
+                      runtime.outputs)
+        self.assertIn("radio-runtime", plan.recipes["nvme-audio-esp"].dependencies)
+        normal = Plan({"nvme-commissioning-esp"}, {}).recipes["commissioning-kernel"]
+        self.assertNotIn("Q8B_BUILD_AUDIO", normal.environment)
+
     def test_nvme_commissioning_uses_only_the_existing_nvme_release(self):
         goal = "nvme-commissioning-esp"
         plan = self.plan(goal, "Q8B_OUT_DIR=out/qa", "RESIDENT_RELEASE=archived-ufs")

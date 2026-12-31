@@ -7,9 +7,9 @@
 #include <errno.h>
 #endif
 
-// Q8B Apps MMU-500, 1 MiB mapping. Serialize pick -> Iris prepare/program
-// -> route with the other Apps SMMU owners. Keep the VPU quiescent until
-// both routes are live and throughout rollback. Only the caller programs
+// Q8B Apps MMU-500, 1 MiB mapping. Serialize pick -> prepare/program
+// -> route with the other Apps SMMU owners. Keep the client quiescent until
+// all routes are live and throughout rollback. Only the caller programs
 // and disables the bank. Keep the tables pinned until detach and disable
 // both succeed. All MMIO requires the controller to still be powered.
 struct Q8BVideoDomain {
@@ -20,10 +20,13 @@ struct Q8BVideoDomain {
     Q8BVideoDomain(const Q8BVideoDomain &) = delete;
     Q8BVideoDomain &operator=(const Q8BVideoDomain &) = delete;
 
-    int pick(volatile uint8_t *smmu) {
+    enum class Streams { Iris, Audio };
+
+    int pick(volatile uint8_t *smmu, Streams streams = Streams::Iris) {
         if (regs) return -EBUSY;
         if (!smmu || (reinterpret_cast<uintptr_t>(smmu) & 7)) return -EINVAL;
         regs = smmu;
+        count = streams == Streams::Audio ? 1 : 2;
         freeSlots = idleBanks = blankBanks = reservedTypes = 0;
         Usage used = {};
         int rc = inspect(used, true);
@@ -62,17 +65,17 @@ struct Q8BVideoDomain {
 
     int route(volatile uint8_t *smmu) {
         if (!regs || smmu != regs || touched || !validSelection()) return -EINVAL;
-        // Allocation may sleep. Recheck both saved pairs, all aliases and
-        // the enabled TTBR0 before making either stream visible.
+        // Allocation may sleep. Recheck the saved pairs, all aliases and
+        // the enabled TTBR0 before making any stream visible.
         root = readRoot();
         if (!exclusive(false)) return -EBUSY;
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < count; ++i) {
             const Slot &s = slots[i];
             if (!original(s)) return rollback();
             ++touched;
             if (!set(s.route(), bank) || !set(s.match(), pattern(i))) return rollback();
         }
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < count; ++i) {
             const Slot &s = slots[i];
             if (read(s.route()) != bank || read(s.match()) != pattern(i) ||
                 !set(s.match(), kValid | pattern(i))) return rollback();
@@ -80,7 +83,7 @@ struct Q8BVideoDomain {
         return exclusive(true) ? 0 : rollback();
     }
 
-    // Retryable on a blocked store. Check detached() before disabling Iris.
+    // Retryable on a blocked store. Check detached() before disabling the bank.
     void unroute(volatile uint8_t *smmu) {
         if (!regs || smmu != regs || !geometry()) return;
         for (unsigned n = touched; n; --n) {
@@ -109,7 +112,10 @@ private:
     static constexpr unsigned kBanks = 110, kGroups = 128;
     static constexpr uint32_t kId2 = 0x5111, kValid = 1u << 31, kFaults = 0xc00001fe;
     static constexpr unsigned context(unsigned b) { return (128 + b) * 4096; }
-    static constexpr uint32_t pattern(unsigned i) {
+    unsigned count = 0;
+    uint32_t pattern(unsigned i) const {
+        // SC8280XP q6apm-dais has a single exact stream, without Iris' mask.
+        if (count == 1) return 0xc01u;
         return (0x400u << 16) | (i ? 0x2a07u : 0x2a00u);
     }
     static constexpr bool overlaps(uint32_t smr, uint32_t match) {
@@ -179,17 +185,18 @@ private:
                     if (type == 3) ++reservedTypes;
                     else {
                         ++freeSlots;
-                        if (found < 2) slots[found++] = {i, smr, s2cr};
+                        if (found < count) slots[found++] = {i, smr, s2cr};
                     }
                 }
                 continue;
             }
-            if (!selecting && touched && (i == slots[0].index || i == slots[1].index)) continue;
-            if (overlaps(smr, pattern(0)) || overlaps(smr, pattern(1))) return -EBUSY;
+            if (!selecting && touched && (i == slots[0].index || (count == 2 && i == slots[1].index))) continue;
+            for (unsigned stream = 0; stream < count; ++stream)
+                if (overlaps(smr, pattern(stream))) return -EBUSY;
             if (type == 3 || (!type && (s2cr & 255) >= kBanks)) return -EIO;
             if (!type) used.busy[s2cr & 255] = true;
         }
-        if (selecting && found != 2) return -ENOSPC;
+        if (selecting && found != count) return -ENOSPC;
         for (unsigned b = 0; b < kBanks; ++b) {
             if (!selecting && b == bank) continue;
             const unsigned cb = context(b);
@@ -220,7 +227,7 @@ private:
     bool exclusive(bool attached) {
         Usage used = {};
         if (inspect(used, false) || used.busy[bank] || used.asid[asid] || !programmed()) return false;
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < count; ++i) {
             const Slot &s = slots[i];
             if (attached) {
                 if (read(s.match()) != (kValid | pattern(i)) || read(s.route()) != bank) return false;

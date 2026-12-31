@@ -60,6 +60,7 @@ help:
 	@echo "  nvme-installer     构建可从 UEFI Shell 运行的 Q8BNvmeInstall.efi"
 	@echo "  qemu-nvme-installer  在隔离虚拟机验证 NVMe 有线安装器"
 	@echo "  nvme-commissioning-esp  从正式 NVMe ESP 生成装机诊断镜像 build/commissioning/nvme-esp.img"
+	@echo "  nvme-audio-esp      生成带 CoreAudio、DP2、ADSP 和有线网络的 NVMe 装机诊断镜像"
 	@echo "  nvme-probe         通过 EDL 只读识别 J3 上的 NVMe"
 	@echo "  nvme-install       核验 NVMe 首装介质，写入需 --yes 与 --location 或 --tcp 加 --disk"
 	@echo "  nvme-update        核验同版系统并仅更新 NVMe EFI"

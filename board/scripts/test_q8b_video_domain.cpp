@@ -121,7 +121,7 @@ void Q8BVideoDomain::write(unsigned at, uint32_t value) {
     if (match && (value >> 31)) {
         assert(hw.liveBank == bank && (hw.word(cb(bank)) & 1));
         assert(hw.word(s2cr(index)) == bank && hw.word(at) == (value & 0x7fffffff));
-        assert(value == matches[0] || value == matches[1]);
+        assert(value == matches[0] || value == matches[1] || value == 0x80000c01u);
     }
     if (++hw.writes != hw.drop) hw.word(at) = value;
 }
@@ -169,6 +169,33 @@ void preference() {
     assert(d.detached() && hw.word(s2cr(8)) == 100 && hw.word(cb(100)) == 0x1027);
     assert(hw.word(smr(9)) == 0x00120044 && hw.word(s2cr(9)) == 0x20000);
     assert(hw.word(smr(10)) == 0x00100022 && !hw.word(s2cr(10)));
+}
+
+void audioBesideVideo() {
+    hw.reset();
+    Q8BVideoDomain iris, audio;
+    assert(!iris.pick(hw.base()));
+    hw.program(iris);
+    assert(!iris.route(hw.base()));
+    hw.usb();
+    auto streams = Q8BVideoDomain::Streams::Audio;
+    assert(!audio.pick(hw.base(), streams));
+    assert(audio.bank != iris.bank && audio.asid != iris.asid);
+    hw.program(audio);
+    assert(!audio.route(hw.base()));
+    assert(hw.word(smr(11)) == 0x80000c01u && hw.word(s2cr(11)) == audio.bank);
+    assert(!hw.word(smr(12)));
+    audio.unroute(hw.base());
+    assert(audio.detached());
+    hw.unchanged();
+    hw.pair(61, 0x80010c00, 3); // Firmware mask includes 0xc01.
+    assert(audio.pick(hw.base(), streams) == -EBUSY);
+    hw.pair(61, 0x80000c00, 3);
+    assert(!audio.pick(hw.base(), streams));
+    hw.program(audio);
+    hw.drop = hw.writes + 3;
+    assert(audio.route(hw.base()) == -EIO && audio.detached());
+    hw.unchanged();
 }
 
 void refusals() {
@@ -500,6 +527,7 @@ void aperture() {
 
 int main() {
     preference();
+    audioBesideVideo();
     refusals();
     interference();
     rollback();

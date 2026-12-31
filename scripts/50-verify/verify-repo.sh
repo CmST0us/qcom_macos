@@ -142,6 +142,19 @@ mkdir -p "$BUILD_DIR/adreno"
 "$BUILD_DIR/adreno/test-hdr10"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_adreno_board.cpp" -o "$BUILD_DIR/adreno/test-board"
 "$BUILD_DIR/adreno/test-board" --strict
+"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror -pthread "$BOARD_DIR/scripts/test_q8b_dp_audio.cpp" \
+  -o "$BUILD_DIR/adreno/test-dp-audio"
+"$BUILD_DIR/adreno/test-dp-audio"
+audio_src="$REPO_ROOT/third_party/UniXNU-sheng/package"
+for part in ShengGpr ShengAudioReach; do
+  "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$audio_src/$part.c" -o "$BUILD_DIR/adreno/$part.o" -c
+done
+"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror -I"$audio_src" "$BOARD_DIR/scripts/test_q8b_audio_reach.cpp" \
+  "$BUILD_DIR/adreno/ShengGpr.o" "$BUILD_DIR/adreno/ShengAudioReach.o" -o "$BUILD_DIR/adreno/test-audio-reach"
+"$BUILD_DIR/adreno/test-audio-reach"
+for fault in map open oob disconnect; do
+  "$BUILD_DIR/adreno/test-audio-reach" "$fault"
+done
 for part in pipe smmu misr irq async; do
   "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror "$BOARD_DIR/scripts/test_q8b_dpu_${part}.cpp" \
     -o "$BUILD_DIR/adreno/test-dpu-$part"

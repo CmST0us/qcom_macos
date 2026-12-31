@@ -22,6 +22,9 @@ extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern void native_legacy_display_static_init() __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern IOService *native_legacy_display_allocate();
 extern void q8b_ethernet_init();
+#ifdef Q8B_BUILD_AUDIO
+extern void q8b_audio_init();
+#endif
 #ifdef Q8B_BUILD_VIDEO
 extern void q8b_video_init();
 #endif
@@ -151,6 +154,10 @@ void native_legacy_display_late_probe() {
 #ifdef Q8B_BUILD_VIDEO
     // Reserve the VPU domain before the asynchronous USB and PCIe workers.
     q8b_video_init();
+#endif
+#ifdef Q8B_BUILD_AUDIO
+    // The audio DMA domain is selected synchronously after Iris and before USB.
+    q8b_audio_init();
 #endif
     q8b_usb_init();
 #ifdef Q8B_BUILD_ADRENO

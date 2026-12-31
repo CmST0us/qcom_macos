@@ -29,6 +29,25 @@ LOGINLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-loginlog"
 LOGINLOG_FILES = {
     LOGINLOG_PROGRAM.encode(), f"Library/LaunchDaemons/{LOGINLOG_JOB}.plist".encode(),
 }
+AUDIO_BUNDLE = "Library/Audio/Plug-Ins/HAL/Q8BAudio.driver"
+AUDIO_CONTENTS = AUDIO_BUNDLE.encode() + b"/Contents/"
+AUDIO_PROGRAM = AUDIO_CONTENTS + b"MacOS/Q8BAudio"
+AUDIO_FILES = {
+    AUDIO_PROGRAM: 0o755,
+    AUDIO_CONTENTS + b"Info.plist": 0o644,
+    AUDIO_CONTENTS + b"_CodeSignature/CodeResources": 0o644,
+}
+AUDIO_FACTORY = "Q8BAudioFactory"
+AUDIO_FACTORY_UUID = "7D6CF329-46EA-4C19-92F7-A644F1925D2F"
+AUDIO_TYPE_UUID = "443ABAB8-E7B3-491A-B985-BEB9187030DB"  # kAudioServerPlugInTypeUUID
+AUDIO_INFO = dict(
+    CFBundleIdentifier="org.unixnu.q8b.audio", CFBundleName="Q8BAudio", CFBundleExecutable="Q8BAudio",
+    CFBundlePackageType="BNDL", CFBundleInfoDictionaryVersion="6.0", CFBundleDevelopmentRegion="en",
+    CFBundleVersion="1", CFBundleShortVersionString="1.0", CFBundleSupportedPlatforms=["MacOSX"],
+    LSMinimumSystemVersion="27.0", CFPlugInFactories={AUDIO_FACTORY_UUID: AUDIO_FACTORY},
+    CFPlugInTypes={AUDIO_TYPE_UUID: [AUDIO_FACTORY_UUID]},
+    AudioServerPlugIn_IOKitUserClients=["Q8BAudioUserClient"],
+)
 METAL_TEST_JOB = "com.q8b.metal-test"
 METAL_TEST_PROGRAM = "Library/PrivilegedHelperTools/q8b-metal-test"
 NATIVE_PROBE_MARKERS = (b"q8b_adreno_compute", b"q8b_adreno_vertex", b"q8b_adreno_fragment",
@@ -175,7 +194,7 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     graphics = graphics_args(gpu_mode, dpu_mode)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
                  "exc-name", "q8b-ram", "q8b-rtc", "q8b-boot", "q8b-commission", "q8b-login-trace",
-                 "login-log", "lab"} | RADIO_SELECTORS
+                 "login-log", "q8b-audio", "lab"} | RADIO_SELECTORS
     if gpu_mode == 4 and not legacy:
         storage = f"q8b-apfs=1 log-reserve={FULL.log_reserve_mib}"
         forbidden.add("data-init-empty")
@@ -448,7 +467,8 @@ def addon_files(addon, *, diagnostics=None, renderer=False, gpu_mode=0) -> set[b
         raise SystemExit("M4 addon exceeds DarwinBoot bounds or lacks its header")
     names = set()
     components = ADRENO_FILES.get(gpu_mode, RENDER_FILES if renderer else {})
-    selected = DIAGNOSTIC_FILES | RADIO_H4_FILES.keys()
+    extra_modes = RADIO_H4_FILES | AUDIO_FILES
+    selected = DIAGNOSTIC_FILES | extra_modes.keys()
     if gpu_mode in ADRENO_FILES:
         selected.update(components)
     elif renderer:
@@ -470,9 +490,7 @@ def addon_files(addon, *, diagnostics=None, renderer=False, gpu_mode=0) -> set[b
             path = name[:-1]
             names.add(path)
             stream.seek(-length % 8, 1)
-            expected_mode = components.get(path)
-            if expected_mode is None and path in RADIO_H4_FILES:
-                expected_mode = RADIO_H4_FILES[path]
+            expected_mode = components.get(path, extra_modes.get(path))
             if expected_mode is not None and mode != expected_mode:
                 raise SystemExit(f"Invalid M4 file permissions: {path.decode()}")
             if (expected_mode is not None or path in DIAGNOSTIC_FILES) and not 0 < length_raw <= 64 * 1024**2:
@@ -544,20 +562,18 @@ def _probe_commands(binary, *, renderer=False, filetype=2, required_dylib=None):
     return end, offset, signature, symtab
 
 
-def _imports_account_policy(binary, symtab, end, limit):
+def _has_external_symbol(binary, symtab, end, limit, target, *, defined):
     if symtab is None:
         return False
     symbols, count, strings, size = symtab
     if symbols < end or symbols + 16 * count > strings or strings + size > limit:
-        raise SystemExit("Invalid account helper symbol table")
-    target = b"_ODRecordAuthenticationAllowed\0"
-    # Only an undefined external nlist_64 entry is an import. A literal,
-    # local definition or an occurrence in another helper proves nothing.
+        raise SystemExit("Invalid helper symbol table")
+    # Distinguish an exported section symbol from an undefined import in nlist_64.
     for pos in range(symbols, symbols + 16 * count, 16):
         name, kind, section, value = struct.unpack_from("<IBB2xQ", binary, pos)
-        if (kind, section, value) == (1, 0, 0) and 0 < name <= size - len(target):
-            if binary.startswith(target, strings + name):
-                return True
+        external = (kind == 0x0f and section != 0) if defined else (kind, section, value) == (1, 0, 0)
+        if external and 0 < name <= size - len(target) and binary.startswith(target, strings + name):
+            return True
     return False
 
 
@@ -621,7 +637,7 @@ def _probe_cdhash(binary, label, signature, offset, *, bundle=None, library=Fals
     if bundle is not None:
         for slot, data in ((1, bundle[0]), (3, bundle[1])):
             if special < slot or not directory.startswith(hashlib.sha256(data).digest(), hashes - 32 * slot):
-                raise SystemExit("Metal bundle metadata does not match its CodeDirectory")
+                raise SystemExit("Bundle metadata does not match its CodeDirectory")
     if entitlements is not None:
         _check_entitlements(signature[:length], index, directory, hashes, special, entitlements,
                             "renderd" if label == RENDER_JOB else label)
@@ -636,6 +652,19 @@ def _probe_cdhash(binary, label, signature, offset, *, bundle=None, library=Fals
         if not directory.startswith(digest, hashes + page * 32):
             raise SystemExit("Helper executable page hash mismatch")
     return hashlib.sha256(directory).digest()[:20]
+
+
+def _check_audio(entries):
+    _, plist = entries.pop(AUDIO_CONTENTS + b"Info.plist")
+    _, resources = entries.pop(AUDIO_CONTENTS + b"_CodeSignature/CodeResources")
+    _, plugin = entries.pop(AUDIO_PROGRAM)
+    if _load_plist(plist, "Q8BAudio") != AUDIO_INFO:
+        raise SystemExit("Unexpected Q8BAudio HAL registration")
+    end, limit, signature, symtab = _probe_commands(plugin, filetype=8)
+    digest = _probe_cdhash(plugin, AUDIO_INFO["CFBundleIdentifier"], signature, limit, bundle=(plist, resources))
+    if not _has_external_symbol(plugin, symtab, end, limit, f"_{AUDIO_FACTORY}\0".encode(), defined=True):
+        raise SystemExit(f"Q8BAudio HAL must export {AUDIO_FACTORY}")
+    return digest
 
 
 def _check_radio_h4(entries):
@@ -700,7 +729,8 @@ def _check_diagnostic(entries, label, program, *, user=None, video_4k60=False, v
                      (b"--ram-motion", b"q8b-ram", b"lab", b"q8s", b"/private/tmp/q8b-motion-v2\0")):
         raise SystemExit("Invalid diagnostic motion program")
     digest = _probe_cdhash(binary, label, signature, limit)
-    policy = label == ACCOUNT_JOB and _imports_account_policy(binary, symtab, end, limit)
+    policy = label == ACCOUNT_JOB and _has_external_symbol(
+        binary, symtab, end, limit, b"_ODRecordAuthenticationAllowed\0", defined=False)
     return digest, policy
 
 
@@ -806,7 +836,8 @@ def _check_adreno_binaries(files, entries, gpu_mode):
 def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False, motion=False,
                       radio=False, usb_bt=False, trial_flags=None, require_renderer=False, gpu_mode=0, resident=False,
                       dpu_mode=0, bt="probe", lan=False, video=False, video_4k60=False,
-                      video_hdr10=False, commissioning_lan=False, commissioning_login=False) -> set[bytes]:
+                      video_hdr10=False, commissioning_lan=False, commissioning_login=False,
+                      commissioning_audio=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
     if type(video_4k60) is not bool or (video_4k60 and not video):
@@ -829,12 +860,16 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     files = addon_files(addon, diagnostics=entries, renderer=require_renderer, gpu_mode=gpu_mode)
     if commissioning_login and not commissioning_lan:
         raise SystemExit("Login diagnostics require the NVMe commissioning profile")
+    if type(commissioning_audio) is not bool or (commissioning_audio and not commissioning_login):
+        raise SystemExit("Q8BAudio requires the NVMe login commissioning profile")
     if commissioning_lan:
         if not (resident and gpu_mode == 4 and h4_userland and lan) or motion or video or usb_bt:
             raise SystemExit("NVMe wired commissioning requires the resident radio H4 profile")
         expected_files = NATIVE_FILES.keys() | RADIO_FILES | RADIO_H4_FILES.keys()
         if commissioning_login:
             expected_files |= LOGINLOG_FILES
+        if commissioning_audio:
+            expected_files |= AUDIO_FILES.keys()
         if files != expected_files:
             raise SystemExit("Unexpected NVMe wired commissioning payload")
     else:
@@ -884,6 +919,8 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         helpers.append(_check_diagnostic(entries, RADIO_JOB, RADIO_PROGRAM))
     if h4_userland:
         probes.extend(_check_radio_h4(entries))
+    if commissioning_audio:
+        probes.append(_check_audio(entries))
     if entries:
         raise SystemExit("RAM diagnostic helper and job do not match the selected trial")
     probes.extend(digest for digest, _ in helpers)
@@ -894,7 +931,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if probes and not metal:
         raise SystemExit("RAM diagnostics require the Metal runtime")
     graphics_hashes = 1 if gpu_mode == 4 else 6
-    extra_hashes = len(RADIO_H4_FILES) if h4_userland else 0
+    extra_hashes = (len(RADIO_H4_FILES) if h4_userland else 0) + int(commissioning_audio)
     modules, expected = (5, graphics_hashes + len(helpers) + extra_hashes) if metal else (4, 1)
     if len(set(probes)) != len(probes):
         raise SystemExit("M4 helpers must have distinct CDHashes")

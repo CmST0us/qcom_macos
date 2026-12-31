@@ -15,7 +15,8 @@ import tempfile
 TOP = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOP / "scripts/lib"))
 from activation_diagnostics import IMAGE_UUID  # noqa: E402
-from resident_package_policy import (ACCOUNT_JOB, ACCOUNT_PROGRAM, BOOTLOG_JOB, BOOTLOG_PROGRAM,  # noqa: E402
+from resident_package_policy import (ACCOUNT_JOB, ACCOUNT_PROGRAM, AUDIO_BUNDLE, AUDIO_FACTORY, AUDIO_INFO,  # noqa: E402
+                           BOOTLOG_JOB, BOOTLOG_PROGRAM,
                            LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM,
                            MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, RADIO_JOB, RADIO_PROGRAM,
                            VIDEO_ARGUMENTS, VIDEO_JOB, VIDEO_PROGRAM)
@@ -429,6 +430,20 @@ def radio_service(work):
     return diagnostic_service(work, RADIO_JOB, RADIO_PROGRAM, "q8b_radio.m", flags)
 
 
+def audio_hal(work):
+    bundle = work / Path(AUDIO_BUNDLE).name
+    contents = bundle / "Contents"
+    executable = contents / "MacOS" / AUDIO_INFO["CFBundleExecutable"]
+    executable.parent.mkdir(parents=True)
+    (contents / "Info.plist").write_bytes(plistlib.dumps(AUDIO_INFO))
+    run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
+        "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-bundle", "-I", TOP / "board/package",
+        "-framework", "CoreAudio", "-framework", "CoreFoundation", "-framework", "IOKit",
+        f"-Wl,-exported_symbol,_{AUDIO_FACTORY}", BOARD / "Q8BAudioPlugIn.c", "-o", executable)
+    sign(bundle, "--identifier", AUDIO_INFO["CFBundleIdentifier"])
+    return bundle, cdhash(executable)
+
+
 def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
     jobs = work / "jobs"
     jobs.mkdir()
@@ -488,8 +503,12 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
                               [*hashes, res_helper, *h4_hashes], graphics, extra_dirs=h4_dirs)
                 for folder, name in (("jobs", LOGINLOG_JOB + ".plist"), ("helpers", Path(LOGINLOG_PROGRAM).name)):
                     shutil.copy2(auth / folder / name, resident_radio / folder / name)
+                login_hashes = [*hashes, res_helper, *h4_hashes, loginlog]
                 write_runtime(resident_radio, GPU_OUTPUT[gpu] / "commissioning-login",
-                              [*hashes, res_helper, *h4_hashes, loginlog], graphics, extra_dirs=h4_dirs)
+                              login_hashes, graphics, extra_dirs=h4_dirs)
+                bundle, audio_hash = audio_hal(work)
+                write_runtime(resident_radio, GPU_OUTPUT[gpu] / "commissioning-audio",
+                              [*login_hashes, audio_hash], graphics, extra_dirs=[*h4_dirs, (AUDIO_BUNDLE, bundle)])
             return
         write_runtime(auth, GPU_OUTPUT[gpu] / "auth", base_hashes, graphics)
         if gpu == 4:

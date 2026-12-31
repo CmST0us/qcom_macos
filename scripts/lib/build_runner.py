@@ -136,7 +136,8 @@ class Runner:
         # Do not leak caller Make flags into upstream make/ninja or select a
         # different kernel via variables inherited from a diagnostic session.
         for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "Q8B_DATA_RAMDISK",
-                    "Q8B_BUILD_VIDEO", "Q8B_BUILD_RADIO", "Q8B_BUILD_ADRENO", "Q8B_BOOT_BENCH", "Q8B_NATIVE_APFS"):
+                    "Q8B_BUILD_VIDEO", "Q8B_BUILD_RADIO", "Q8B_BUILD_AUDIO", "Q8B_BUILD_ADRENO",
+                    "Q8B_BOOT_BENCH", "Q8B_NATIVE_APFS"):
             child.pop(key, None)
         child.update(env)
         subprocess.run(argv, env=child, check=True)

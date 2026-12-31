@@ -48,6 +48,13 @@ def login_evidence(body):
             (not int(account) or bool(kinds & (1 << 9))))
 
 
+AUDIO = re.compile(
+    rb"\[q8b-audio\] step=-?\d{1,2} rc=-?\d{1,10} hal=\d{1,10}(?:/\d{1,20}){5} "
+    rb"(?:client=\d{1,2} )?"
+    rb"adsp=-?\d{1,3}(?:/-?\d{1,10}){6} graph=-?\d{1,3}(?:/-?\d{1,10}){4} "
+    rb"pcm=\d{1,10}(?:/\d{1,10}){2} vtio=\d{1,10}(?:/\d{1,10}){3}/-?\d{1,10} "
+    rb"dp=[0-9a-f]{1,8}/-?\d{1,10}/[012]/[0-9a-f]{1,8} clk=[0-9a-f]{1,8}(?:/[0-9a-f]{1,8}){3} "
+    rb"rb=[0-9a-f]{1,8}(?:/[0-9a-f]{1,8}){7}")
 NVME_FAILURE = re.compile(
     rb"\[q8b-nvme\] (?:timeout|controller|unexpected completion|command status) q=[01] cid=\d{1,5} "
     rb"op=(?:0x)?[0-9a-f]{1,2} nsid=\d{1,10} cdw10=(?:0x)?[0-9a-f]{1,8} cdw11=(?:0x)?[0-9a-f]{1,8} "
@@ -363,7 +370,7 @@ class Console:
             return "gpu-stop" if body.endswith(b"55") else "gpu-failed"
         if not self.tag:
             return
-        if NVME_FAILURE.fullmatch(body):
+        if NVME_FAILURE.fullmatch(body) or AUDIO.fullmatch(body):
             self.record(row)
             return
         if body.startswith(b"[q8b-login] "):

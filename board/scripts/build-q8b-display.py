@@ -20,6 +20,10 @@ adreno = os.getenv("Q8B_BUILD_ADRENO") == "1"
 graphics_flags = ["-DQ8B_BUILD_ADRENO=1"] if adreno else []
 radio = adreno and os.getenv("Q8B_BUILD_RADIO") == "1"
 video = adreno and os.getenv("Q8B_BUILD_VIDEO") == "1"
+audio = os.getenv("Q8B_BUILD_AUDIO") == "1"
+if audio:
+    require(video and radio and os.getenv("Q8B_BOOT_BENCH") == "1", "Audio requires the NVMe commissioning profile")
+    graphics_flags.append("-DQ8B_BUILD_AUDIO=1")
 if os.getenv("Q8B_BOOT_BENCH") == "1":
     require(adreno and video, "Commissioning requires the standalone Adreno + VPU build")
     graphics_flags.append("-DQ8B_BOOT_BENCH=1")
@@ -241,6 +245,9 @@ if radio:
 if video:
     from q8b_video import build_video
     objects.extend(build_video())
+if audio:
+    from q8b_audio import build_audio
+    objects.extend(build_audio())
 for obj in objects:
     member = obj.read_bytes()
     check_object(member, obj.name)
@@ -269,6 +276,8 @@ if radio:
     inputs.append(ROOT / "build/q8b-radio/build-report.json")
 if video:
     inputs.append(ROOT / "build/q8b-video/build-report.json")
+if audio:
+    inputs.append(ROOT / "build/q8b-audio/build-report.json")
 report = {
     "archive_sha256": digest(archive),
     "source_sha256": {str(path.relative_to(ROOT)): digest(path) for path in inputs},

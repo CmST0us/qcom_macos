@@ -15,6 +15,9 @@
 
 extern "C" unsigned q8b_ui_status(char *, unsigned);
 extern "C" void q8b_live_memory(char *, unsigned);
+#ifdef Q8B_BUILD_AUDIO
+extern "C" bool q8b_audio_status(char *, unsigned);
+#endif
 extern "C" void q8b_usb_live(char *, unsigned);
 #ifdef Q8B_BUILD_VIDEO
 extern "C" volatile int32_t native_video_stats[24];
@@ -536,6 +539,9 @@ void console(void *, wait_result_t) {
                 snprintf(message, sizeof message, "LIVE %u %s%s frame=%u %s%s",
                          sequence, ui, usb, q8b_display_generation(), memory, net);
                 failures = line(message) ? 0 : failures + 1;
+#ifdef Q8B_BUILD_AUDIO
+                if (!failures && commissioning && q8b_audio_status(message, sizeof message)) line(message);
+#endif
 #ifdef Q8B_BOOT_BENCH
                 if (!failures && commissioning && __atomic_load_n(&nvmeFailureReady, __ATOMIC_ACQUIRE))
                     line(nvmeFailure);
