@@ -1139,11 +1139,18 @@ void q8b_live_memory(char *row, unsigned cap) {
   extern volatile uint64_t native_ufs_block_failures __attribute__((weak_import));
   if (n > 0 && (unsigned)n < cap && &native_data_persist_writes &&
       &native_data_persist_errors && &native_ufs_block_failures) {
+    // Bound the instant of this completed-page count. The separately
+    // cached SMART sample may have been taken seconds before this LIVE.
+    const uint64_t begin = boot_mach_ms(mach_absolute_time());
+    const uint64_t pages = __atomic_load_n(&native_data_persist_writes, __ATOMIC_ACQUIRE);
+    const uint64_t end = (boot_mach_ns(mach_absolute_time()) + 999999) / 1000000;
     n += snprintf(row + n, cap - (unsigned)n,
-                  " logstate=%u rounds=%u logerr=%u rooterr=%u dataerr=%u wrmib=%u",
+                  " logstate=%u rounds=%u logerr=%u rooterr=%u dataerr=%u wrmib=%u"
+                  " wbegin=%llu wend=%llu wpages=%llu",
                   boot_log_state, boot_log_rounds, boot_log_errors,
                   (unsigned)native_ufs_block_failures, (unsigned)native_data_persist_errors,
-                  (unsigned)(native_data_persist_writes >> 8));
+                  (unsigned)(pages >> 8), (unsigned long long)begin, (unsigned long long)end,
+                  (unsigned long long)pages);
   }
 #endif
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE

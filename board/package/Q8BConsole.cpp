@@ -3,6 +3,7 @@
 // All reports are taps or moves, so link loss cannot leave held buttons.
 #include "Q8BUart.h"
 #include "Q8BEthernet.h"
+#include "Q8BNvmeHost.h"
 #ifndef Q8B_CONSOLE_TEST
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
@@ -569,8 +570,11 @@ void console(void *, wait_result_t) {
                 if (!failures && commissioning && q8b_audio_status(message, sizeof message)) line(message);
 #endif
 #ifdef Q8B_BOOT_BENCH
-                if (!failures && commissioning && __atomic_load_n(&nvmeFailureReady, __ATOMIC_ACQUIRE))
-                    line(nvmeFailure);
+                if (!failures && commissioning) {
+                    if (__atomic_load_n(&nvmeFailureReady, __ATOMIC_ACQUIRE)) line(nvmeFailure);
+                    if (q8b_nvme_health_status(message, sizeof message)) line(message);
+                    if (q8b_nvme_link_status(message, sizeof message)) line(message);
+                }
 #endif
 #ifdef Q8B_BUILD_VIDEO
                 if (!failures && native_video_stats[0]) {

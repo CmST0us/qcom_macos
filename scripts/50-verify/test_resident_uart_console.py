@@ -322,7 +322,33 @@ class ResidentUartConsoleTests(unittest.TestCase):
                     row(failure + " private"), row(failure.replace("q=1", "q=2")), "quit\n")
         self.assertIn(health, self.log)
         self.assertEqual(self.log.count("[q8b-nvme]"), 1)
+        self.assertEqual(self.log.count("[q8b-nvme-invalid]"), 2)
+        self.assertNotIn("private", self.log)
         self.assertIn(failure, self.log)
+
+    def test_write_count_carries_its_own_clock_bounds(self):
+        sample = "wbegin=12345678901 wend=12345678902 wpages=18446744073709551615"
+        line = "LIVE 0 [q8b-ui] ws=27 frame=33 " + sample
+        self.replay(live(), row(line), row(line.replace("51615", "51616")), "quit\n")
+        self.assertEqual(self.log.count("wpages="), 1)
+        self.assertIn(sample, self.log)
+
+    def test_nvme_observations_are_bounded_and_scoped_to_one_boot(self):
+        health = ("[q8b-nvme-health] seq=71 up=192 k=347 peak=352 sensor=0/0/0 warning=0 limits=353/358"
+                  " range=273/358 hctm=338/343 ps=0 apst=-1 mins=553/7 events=38/90 secs=110/424"
+                  " unsafe=91 media=0 errors=21 read=1200 written=4670 maxus=512/1234")
+        link = ("[q8b-nvme-link] fault=1 checks=80ff csts=ffffffff ltssm=111 irq=2 debug=1/2"
+                " parf=0/0/0/0 aer=0/0/0/0 rc=1/2/3/4 up=5/6/7/8 down=0/0/0/0 ep=0/0/0/0 bar=40000004/0")
+        error = ("[q8b-nvme] controller q=1 cid=1898 op=0x1 nsid=1 cdw10=0x2dd2cc0 cdw11=0"
+                 " cdw12=0x40000007 sq=0 cqe=0x75a csts=0xffffffff phase=wait up=420 us=501")
+        paced = health + " ps3=3900/11000 idle=25 pauses=16"
+        self.replay(live(), row(health), row(paced), row(link), row(error), row(error.replace("wait", "late")),
+                    row(paced + " private"), row(paced.replace("idle=25", "idle=0/1")),
+                    row(health.replace("ps=0", "ps=32")), row(link + " private"),
+                    row(link.replace("down=0", "down=g")), row(health, OTHER), "quit\n")
+        expected = (live() + row(health) + row(paced) + row(link) + row(error)
+                    + row("[q8b-nvme-invalid]") * 6)
+        self.assertEqual(self.log, expected.decode().replace("\r\n", "\n"))
 
     def test_login_summary_accepts_only_consistent_numeric_fields(self):
         body = "[q8b-login] up=75 status=0 scanned=4 kinds=c0 od=0 pam=9 account=0"

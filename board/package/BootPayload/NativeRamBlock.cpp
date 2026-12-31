@@ -8,6 +8,7 @@
 #include <sys/param.h>
 #include <vm/vm_kern.h>
 #include "Q8BNativeData.h"
+#include "../Q8BNvmeHost.h"
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
@@ -20,11 +21,14 @@ volatile uint64_t native_data_persist_loaded, native_data_persist_writes;
 volatile uint64_t native_data_persist_syncs, native_data_persist_errors, native_data_persist_present;
 }
 
-// The orderly reboot hook runs after XNU has drained filesystem buffers.
-extern "C" void q8b_save_checkpoint(void) {
-    if (native_q8b_apfs_active() && !native_q8b_apfs_sync()) {
+// Arm normal shutdown only after XNU has drained filesystem buffers.
+extern "C" void q8b_save_checkpoint(int /*poweroff*/) {
+    if (!native_q8b_apfs_active()) return;
+    if (!native_q8b_apfs_sync()) {
         IOLog("Q8B APFS shutdown synchronization failed\n");
+        return;
     }
+    q8b_nvme_arm_shutdown();
 }
 
 // The pinned XNU mount hook also has optional fields for memory-backed media.

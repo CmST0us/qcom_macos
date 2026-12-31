@@ -341,6 +341,8 @@ class Plan(Workspace):
                     args.append("--video")
                     variants = tuple(prefix + suffix for prefix in ("video", "video-radio", "video-radio-h4")
                                      for suffix in ("", "-4k60", "-4k60-hdr10"))
+                elif name == "radio-runtime":
+                    sources.append("board/runtime/q8b_nvme_load.c")
             self.add(name, args, [root / variant / file for variant in variants for file in SIDECARS],
                      needs=("mount-runtime", driver), sources=sources, tools=("xcrun", "codesign"))
         self.add("test-cpu-metal-render", [*runtime, "--host-test"], needs=("lavapipe-driver",))

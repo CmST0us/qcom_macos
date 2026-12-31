@@ -2,6 +2,7 @@
 // Run via test_q8b_nvme_host.py. stdin/stdout are a QEMU qtest connection.
 #include "../package/Q8BNvmeHost.h"
 #include "../package/Q8BNvmeHostController.h"
+#include "../package/Q8BNvmePcie.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdarg>
@@ -13,6 +14,20 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef Q8B_BOOT_BENCH
+namespace {
+void captureLink(uint32_t, bool);
+void publishHealth(const q8b_nvme::Health &);
+}
+
+extern "C" bool q8b_nvme_pcie_snapshot(Q8BNvmePcieSnapshot *s, uint32_t csts, bool failed) {
+    *s = {};
+    s->csts = csts;
+    s->flags = failed ? Q8B_PCIE_FAULT : Q8B_PCIE_RC_LINK;
+    return true;
+}
+#endif
 
 namespace {
 using namespace q8b_nvme;
@@ -27,6 +42,19 @@ std::string fault;
 uint32_t completionStatus;
 unsigned slowCompletions;
 bool fatalCompletion;
+bool lostAfterSubmit;
+bool shutdownSent;
+unsigned deleted;
+bool emulateDrive, identifyController;
+unsigned featureReads, featureWrites;
+uint16_t thermalCid;
+uint32_t thermalValue;
+std::string profile;
+uint16_t idleCid;
+uint16_t powerCid;
+unsigned powerState;
+uint64_t idleTable[32];
+unsigned idleReads, idleWrites;
 
 std::string qtest(const std::string &command) {
     ++operations;
@@ -64,6 +92,7 @@ uintptr_t q8b_nvme_pcie_start(uint64_t pa, uint32_t bytes) {
 using IOLock = std::mutex;
 static void IOLockInlineInit(IOLock *) {}
 static void IOLockLock(IOLock *lock) { assert(!panicMode); lock->lock(); }
+static bool IOLockTryLock(IOLock *lock) { assert(!panicMode); return lock->try_lock(); }
 static void IOLockUnlock(IOLock *lock) { lock->unlock(); }
 static bool ml_get_interrupts_enabled() { return true; }
 static bool panic_active() { return panicMode; }
@@ -132,22 +161,41 @@ unsigned nibble(char ch) {
 struct Platform {
     uintptr_t bar;
     static constexpr auto log = IOLog;
+#ifdef Q8B_BOOT_BENCH
+    static constexpr auto captureLink = ::captureLink;
+    static constexpr auto publishHealth = ::publishHealth;
+#endif
     static uint64_t nowUs() { return clockUs; }
     static void delayUs(uint32_t us) { clockUs += fault == "timeout" ? 1000000 : us; }
+    static void sleepMs(uint32_t ms) {
+        assert(ms && ms <= 400 && !fatalCompletion && !lostAfterSubmit);
+        clockUs += ms * 1000;
+    }
 
     uint32_t read32(uint32_t offset) const {
         assert(bar == bar0 && offset < 8192);
+        if (offset == kCsts && shutdownSent && fault == "shutdown-lost") return UINT32_MAX;
+        if (offset == kCsts && shutdownSent && fault == "shutdown-stalled") return kCstsReady;
+        if (offset == kCsts && (fault == "lost-before" || lostAfterSubmit)) return UINT32_MAX;
         if (offset == kCsts && fatalCompletion) return kCstsReady | kCstsFatal;
         return readReg(bar + offset);
     }
 
     void write32(uint32_t offset, uint32_t value) const {
         assert(bar == bar0 && offset < 8192);
+        if (offset == kCc && (value & kCcShutdownMask)) {
+            assert(!shutdownSent && deleted == 2 && flushes == 2);
+            assert(value == (readReg(bar + offset) | kCcShutdownNormal));
+            shutdownSent = true;
+        }
         qtest("writel " + std::to_string(bar + offset) + " " + std::to_string(value));
+        if (fault == "lost-wait" && offset == kDoorbells + 2 * 4) lostAfterSubmit = true;
         if (fault == "slow" && offset == kDoorbells + 3 * 4) {
             ++slowCompletions;
             clockUs += 300000;
         }
+        if (fault == "shutdown-budget" && (offset == kDoorbells + 12 || offset == kDoorbells + 4))
+            clockUs += 2500000;
     }
 
     static void publish(void *base, uint32_t bytes) {
@@ -157,6 +205,53 @@ struct Platform {
         if (offset >= kIoSq && offset < kIoCq) {
             assert(bytes == 64);
             inspectCommand(data);
+        }
+        if (offset < kAdminCq && bytes == 64 && (data[0] == kAdminDeleteSq || data[0] == kAdminDeleteCq)) {
+            assert(flushes == 2 && deleted < 2 && word(data + 40) == 1);
+            assert(data[0] == (deleted ? kAdminDeleteCq : kAdminDeleteSq));
+            ++deleted;
+        }
+        if (emulateDrive && offset < kAdminCq && bytes == 64) {
+            const auto feature = word(data + 40);
+            identifyController = data[0] == kAdminIdentify && feature == 1;
+            powerCid = 0;
+            if ((data[0] == kAdminGetFeatures || data[0] == kAdminSetFeatures) &&
+                (feature & 0xff) == kPowerManagement) {
+                assert(feature == kPowerManagement && word(data + 4) == 0);
+                powerCid = uint16_t(word(data) >> 16);
+                if (data[0] == kAdminSetFeatures) {
+                    assert(!powerState && word(data + 44) == 2);
+                    powerState = 2;
+                }
+            }
+            idleCid = 0;
+            if ((data[0] == kAdminGetFeatures || data[0] == kAdminSetFeatures) &&
+                (feature & 0xff) == kAutonomousPower) {
+                assert(feature == kAutonomousPower && word(data + 4) == 0 && word(data + 24) == dmaPa + kData);
+                idleCid = uint16_t(word(data) >> 16);
+                if (data[0] == kAdminSetFeatures) {
+                    assert(++idleWrites == 1 && idleReads == 1 && word(data + 44) == 1);
+                    std::memcpy(idleTable, ram + kData, sizeof idleTable);
+                    for (unsigned i = 0; i < 32; ++i)
+                        assert(idleTable[i] == (i < 3 ? (Cooling::idleMs << 8) | 24 : 0));
+                } else {
+                    ++idleReads;
+                }
+            }
+            if ((data[0] == kAdminGetFeatures || data[0] == kAdminSetFeatures) &&
+                (feature & 0xff) == kThermalManagement) {
+                assert(feature == kThermalManagement && word(data + 4) == 0);
+                thermalCid = uint16_t(word(data) >> 16);
+                if (data[0] == kAdminSetFeatures) {
+                    assert(++featureWrites == 1 && featureReads == 1);
+                    assert(word(data + 44) == ((338u << 16) | 343));
+                    if (profile != "reject") thermalValue = word(data + 44);
+                } else {
+                    ++featureReads;
+                }
+            } else {
+                thermalCid = 0;
+            }
         }
         static const char hex[] = "0123456789abcdef";
         std::string cmd = "write " + std::to_string(dmaPa + offset) + " " + std::to_string(bytes) + " 0x";
@@ -173,11 +268,58 @@ struct Platform {
         const size_t offset = size_t(data - ram);
         assert(offset + bytes <= sizeof(ram) && !(offset % 64) && !(bytes % 64));
         const bool ioCompletion = offset >= kIoCq && offset < kPrps;
-        if (ioCompletion && fault == "timeout") return;
+        if (ioCompletion && (fault == "timeout" || lostAfterSubmit)) return;
         auto result = qtest("read " + std::to_string(dmaPa + offset) + " " + std::to_string(bytes));
         assert(result.size() == 2 + 2 * bytes && !result.compare(0, 2, "0x"));
         for (uint32_t i = 0; i < bytes; ++i)
             data[i] = uint8_t((nibble(result[2 + 2 * i]) << 4) | nibble(result[3 + 2 * i]));
+        if (emulateDrive && offset == kData && identifyController) {
+            auto store16 = [data](unsigned off, unsigned v) {
+                data[off] = uint8_t(v);
+                data[off + 1] = uint8_t(v >> 8);
+            };
+            store16(0, 0x15b7);
+            std::memset(data + 24, ' ', 40);
+            std::memcpy(data + 24, profile == "other" ? "WDC PC SN5300" : "WDC PC SN530 ", 13);
+            store16(266, 356);
+            store16(268, 358);
+            data[263] = 4;
+            data[265] = 1;
+            std::memset(data + 2048, 0, 5 * 32);
+            store16(2048, 350);
+            store16(2112, 190);
+            data[2147] = 3;
+            store16(2148, 3900);
+            store16(2152, profile == "reject" ? 40000 : 11000);
+            store16(322, 1);
+            store16(324, 273);
+            store16(326, 358);
+        }
+        if ((idleCid || powerCid) && offset >= kAdminCq && offset < kIoSq) {
+            for (unsigned i = 0; i < bytes; i += 16) {
+                if (uint16_t(word(data + i + 12)) != (idleCid ? idleCid : powerCid)) continue;
+                uint32_t enabled = idleCid ? unsigned(idleWrites || profile == "preconfigured") : powerState;
+                std::memcpy(data + i, &enabled, 4);
+                data[i + 14] &= 1;
+                data[i + 15] = 0;
+            }
+        }
+        if (idleCid && offset == kData && bytes == sizeof idleTable)
+            std::memcpy(data, idleTable, bytes);
+        // QEMU has no HCTM. Retain its real CID, SQHD, phase and timing
+        // and supply only the feature-specific result of a completed command.
+        if (thermalCid && offset >= kAdminCq && offset < kIoSq) {
+            for (unsigned i = 0; i < bytes; i += 16) {
+                if (uint16_t(word(data + i + 12)) != thermalCid) continue;
+                if (profile == "reject" && featureWrites) continue;
+                std::memcpy(data + i, &thermalValue, 4);
+                data[i + 14] &= 1;
+                data[i + 15] = 0;
+            }
+        }
+        if (offset >= kAdminCq && offset < kIoSq && fault == "no-smart") {
+            for (unsigned i = 12; i < bytes; i += 16) data[i + 2] |= 4; // SC=2 invalid field
+        }
         if (ioCompletion && fault == "cid")
             for (uint32_t i = 12; i < bytes; i += 16) data[i] ^= 1;
         if (ioCompletion && completionStatus) {
@@ -200,6 +342,13 @@ int main(int argc, char **argv) {
     sizeBytes = std::stoull(argv[2]);
     mdts = uint32_t(std::stoul(argv[3]));
     const std::string scenario = argv[4];
+    profile = scenario;
+    emulateDrive = scenario == "sn530" || scenario == "other" || scenario == "reject" || scenario == "preconfigured";
+    if (scenario == "preconfigured") {
+        for (unsigned i = 0; i < 3; ++i) idleTable[i] = (Cooling::idleMs << 8) | 24;
+        powerState = 2;
+    }
+    thermalValue = (354u << 16) | 356;
     uint32_t reported = 0, nsid = 0, commandBlocks = 0;
     uint64_t sectors = 0;
     assert(!q8b_nvme_flush() && !q8b_nvme_start(nullptr, &sectors, &nsid, &commandBlocks));
@@ -218,6 +367,38 @@ int main(int argc, char **argv) {
     }
     assert(started && reported == sector && sectors == sizeBytes / sector && nsid == 7);
     assert(q8b_nvme_start(&reported, &sectors, &nsid, &commandBlocks) && binds == 1);
+#ifdef Q8B_BOOT_BENCH
+    char status[512];
+    assert(q8b_nvme_link_status(status, sizeof status) && std::strstr(status, "fault=0"));
+    assert(!q8b_nvme_health_status(status, 12));
+    assert(q8b_nvme_health_status(status, sizeof status) && std::strstr(status, "seq=1 "));
+    assert(sample.temperature > 0 && sample.peak == sample.temperature && !sample.mediaErrors);
+    if (emulateDrive) {
+        const bool managed = scenario == "sn530" || scenario == "preconfigured";
+        assert(sample.powerState == (managed ? 2 : 0));
+        assert(idleWrites == unsigned(scenario == "sn530") && idleReads == idleWrites + 1);
+        assert(sample.apst == int(managed) && sample.idleMs == (managed ? Cooling::idleMs : 0));
+        assert(featureReads == (managed ? 2u : 1u));
+        assert(featureWrites == (scenario == "other" ? 0u : 1u));
+        assert(sample.thermal == thermalValue);
+        auto drive = sample;
+        drive.thermal = (330u << 16) | 345;
+        assert(sn530ThermalTarget(drive) == ((330u << 16) | 343));
+        drive.minimumK = 339;
+        assert(sn530ThermalTarget(drive) == drive.thermal);
+        Cooling test{4 << 20, 1000};
+        assert(test.waitMs(101000, 355) == 300 && !test.bytes);
+        test.bytes = 16 << 20;
+        assert(!test.waitMs(1000, 348));
+        assert(test.waitMs(1000, 349) == 260 && !test.bytes);
+        test.bytes = 48 << 20;
+        assert(!test.waitMs(1000, 340) && !test.bytes);
+        test.bytes = 48 << 20;
+        assert(!test.waitMs(401000, 355) && !test.bytes);
+        test.bytes = 12 << 20;
+        assert(test.waitMs(11000, 352) == 290);
+    }
+#endif
 
     const uint64_t end = sizeBytes / 4096;
     const unsigned blocks = 129;
@@ -239,8 +420,8 @@ int main(int argc, char **argv) {
 
     // Completed, local read failures only discard the optional copy. Check
     // both status codes, including a completion carrying the DNR flag.
-    for (unsigned status : {0x4281u, 0x287u}) {
-        completionStatus = status;
+    for (unsigned mediaStatus : {0x4281u, 0x287u}) {
+        completionStatus = mediaStatus;
         std::vector<uint8_t> log(4096, 0xa5);
         assert(!q8b_nvme_read_previous_log(end - 256, 1, log.data()));
         assert(std::all_of(log.begin(), log.end(), [](uint8_t v) { return v == 0xa5; }));
@@ -295,8 +476,43 @@ int main(int argc, char **argv) {
     a.join();
     b.join();
     c.join();
-    if (scenario == "log-slow") return 0;
+    if (scenario == "log-slow" || emulateDrive) return 0;
+    if (scenario.compare(0, 8, "shutdown") == 0) {
+        const auto beforeShutdown = operations;
+        assert(!q8b_nvme_shutdown());
+        q8b_nvme_arm_shutdown();
+        panicMode = true;
+        assert(!q8b_nvme_shutdown() && operations == beforeShutdown);
+        panicMode = false;
+        fault = scenario;
+        const auto startedAt = clockUs;
+        assert(q8b_nvme_shutdown() == (scenario == "shutdown"));
+        assert(clockUs - startedAt <= kShutdownBudgetUs + 1000);
+        if (scenario == "shutdown-budget") assert(!shutdownSent && deleted == 1);
+        else assert(shutdownSent);
+        const auto afterShutdown = operations;
+        q8b_nvme_arm_shutdown();
+        assert(!q8b_nvme_shutdown() && !q8b_nvme_flush());
+        assert(!q8b_nvme_read(end - 1, 1, dst.data()) && !q8b_nvme_write(first, 1, src.data()));
+        assert(!q8b_nvme_start(&reported, &sectors, &nsid, &commandBlocks) && operations == afterShutdown);
+        return 0;
+    }
 
+#ifdef Q8B_BOOT_BENCH
+    clockUs += 2500000;
+    const auto lastSample = sample.sequence;
+    assert(q8b_nvme_flush() && sample.sequence == lastSample);
+    assert(!q8b_nvme_read(end, 1, dst.data()) && sample.sequence == lastSample);
+    assert(q8b_nvme_read(end - 1, 1, dst.data()));
+    assert(sample.sequence >= 2 && sample.writtenBytes == blocks * 4096 && sample.readBytes > sample.writtenBytes);
+    const auto savedSequence = sample.sequence;
+    fault = "no-smart";
+    clockUs += 2500000;
+    assert(q8b_nvme_read(end - 1, 1, dst.data()) && sample.sequence == savedSequence);
+    fault.clear();
+    clockUs += 2500000;
+    assert(q8b_nvme_read(end - 1, 1, dst.data()) && sample.sequence == savedSequence);
+#endif
     const bool logRead = scenario.compare(0, 4, "log-") == 0;
     fault = logRead ? scenario.substr(4) : scenario;
     std::fill(dst.begin(), dst.end(), 0xa5);
@@ -309,6 +525,16 @@ int main(int argc, char **argv) {
     assert(std::all_of(dst.begin(), dst.end(), [](uint8_t value) { return value == 0xa5; }));
     const std::vector<uint8_t> saved(ram, ram + sizeof(ram));
     const auto stopped = operations;
+    q8b_nvme_arm_shutdown();
+    assert(!q8b_nvme_shutdown() && !shutdownSent);
+#ifdef Q8B_BOOT_BENCH
+    assert(q8b_nvme_health_status(status, sizeof status) && sample.sequence == savedSequence);
+    assert(q8b_nvme_link_status(status, sizeof status) && std::strstr(status, "fault=1"));
+    if (scenario == "lost-before" || scenario == "lost-wait") {
+        assert(lostAfterSubmit == (scenario == "lost-wait"));
+        assert(std::strstr(status, " csts=ffffffff "));
+    }
+#endif
     fault.clear();
     completionStatus = 0;
     fatalCompletion = false;

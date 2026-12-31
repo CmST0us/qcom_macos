@@ -3,10 +3,10 @@
 @@ -321,4 +321,9 @@
  		}
  		halt_log_enter("bufferclean", 0, mach_absolute_time() - startTime);
-+		/* A clean, orderly reboot is the sole publisher of a Q8B RAM checkpoint. */
-+		extern void q8b_save_checkpoint(void) __attribute__((weak_import));
-+		if (!nbusy && howto == RB_AUTOBOOT && &q8b_save_checkpoint) {
-+			q8b_save_checkpoint();
++		/* Only the resident provider also drains storage for power-off. */
++		extern void q8b_save_checkpoint(int poweroff) __attribute__((weak_import));
++		if (!nbusy && (howto == RB_AUTOBOOT || howto == RB_HALT) && &q8b_save_checkpoint) {
++			q8b_save_checkpoint(howto == RB_HALT);
 +		}
  	}
  #if NETWORKING

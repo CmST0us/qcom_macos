@@ -30,6 +30,9 @@ struct Model {
     unsigned bytes, maps, writes, probes, epReads, barReads, starts, waits, retries, pending;
     unsigned el;
     bool stuck, reenter, loseLink, staleRoute, losePage, failEnable, dropRoot, staleBar, badSize, narrow;
+    bool sampling;
+    unsigned reads, dbiReads, upReads, downReads;
+    uint64_t linkDownAfter;
 
     uint32_t &operator[](uint64_t addr) { return words[addr]; }
 
@@ -82,6 +85,8 @@ struct Model {
         words[root + 0x28] = words[root + 0x2c] = 5;
         words[root + 0x70] = 0x01420010;
         words[root + 0x80] = 0x30430042;
+        words[root + 0x728] = 0x14;
+        words[root + 0x72c] = 0x10;
         atu(0x1200, 5, 0x90000000, firmware + 0x200000, firstMem - 1, 0);
         atu(0x1400, 4, 0x90000000, function, function + 0xfffff, 0);
         atu(0x1800, 0, enabled, firstMem, largeMem - 1, 0x40000000);
@@ -145,6 +150,7 @@ struct Model {
         words[ssd + 0xb0] = 0x0010c011;
         words[ssd + 0xc0] = 0x00020010;
         words[ssd + 0xc8] = 0x2910;
+        words[ssd + 0xd0] = 0x10120042;
         words[mmio] = 0x140103ff;
         words[mmio + 4] = 0x30;
         words[mmio + 8] = 0x10400;
@@ -160,6 +166,22 @@ struct Model {
     }
 
     void access(uint64_t base, unsigned off) {
+        if (sampling) {
+            ++reads;
+            if (base == portRegs) assert(off != 0x228 && off != 0x60c);
+            if (base != clocks && base != portRegs) {
+                // SC8280XP can block even local DBI and the entire iATU page.
+                assert(!(words[portRegs + 0x224] & 0x1002));
+                assert(words[portRegs + 0x230] != UINT32_MAX);
+                const unsigned state = words[portRegs + 0x1b0] & 0x93f;
+                assert(state == 0x111 || state == 0x114);
+                assert(base != mmio && base != tlmm);
+                if (base == root) ++dbiReads;
+                if (endpoint == ssd && base == function) ++upReads;
+                if (base == switchPort) ++downReads;
+                if (base == endpoint && narrow) assert(off != 0x14);
+            }
+        }
         if (base == clocks) return;
         if (base == tlmm) {
             assert((off & 0xfff) <= 4);
@@ -280,6 +302,13 @@ struct Q8BPcieWindow {
         assert(va && off + 4 <= length && !(off & 3));
         const uint64_t base = va - bias;
         model.access(base, off);
+        if (model.sampling && model.reenter) {
+            model.reenter = false;
+            Q8BNvmePcieSnapshot nested;
+            assert(!q8b_nvme_pcie_snapshot(&nested, UINT32_MAX, true));
+        }
+        if (model.sampling && base + off == model.linkDownAfter)
+            model[portRegs + 0x224] |= 2;
         if (base == function && !off && model.retries) {
             --model.retries;
             return 0xffff0001;
@@ -305,6 +334,8 @@ void IOSleep(unsigned ms) {
     if (model.reenter) {
         model.reenter = false;
         assert(!q8b_nvme_pcie_start(pool, poolBytes));
+        Q8BNvmePcieSnapshot s;
+        assert(!q8b_nvme_pcie_snapshot(&s, UINT32_MAX, true));
     }
 }
 
@@ -462,6 +493,186 @@ void switchedController() {
     model.switched();
     model[switchPort + 0x10] = 0x40000000;
     assert(!start() && !model.barReads);
+}
+
+Q8BNvmePcieSnapshot snapshot(uint32_t csts = 1, bool firstFault = false) {
+    const unsigned writes = model.writes, maps = model.maps, waits = model.waits;
+    const unsigned barReads = model.barReads, reads = model.reads;
+    const unsigned cfgSlot = port.cfgSlot, cfg1Slot = port.cfg1Slot, memSlot = port.memSlot;
+    const size_t logSize = model.log.size();
+    Q8BNvmePcieSnapshot s;
+    model.sampling = true;
+    assert(q8b_nvme_pcie_snapshot(&s, csts, firstFault));
+    model.sampling = false;
+    assert(model.writes == writes && model.maps == maps && model.waits == waits);
+    assert(model.log.size() == logSize && model.barReads == barReads);
+    assert(port.cfgSlot == cfgSlot && port.cfg1Slot == cfg1Slot && port.memSlot == memSlot);
+    assert(model.reads - reads < 1024);
+    return s;
+}
+
+void startSwitch() {
+    setup();
+    model.switched();
+    assert(start() == firstMem + bias);
+    model.epReads = 0;
+}
+
+void snapshotHealth() {
+    setup();
+    Q8BNvmePcieSnapshot cold{};
+    assert(!q8b_nvme_pcie_snapshot(&cold, UINT32_MAX, true) && !model.maps);
+    constexpr unsigned direct = Q8B_PCIE_PARF | Q8B_PCIE_RC_CFG | Q8B_PCIE_RC_LINK |
+        Q8B_PCIE_CFG0 | Q8B_PCIE_MEM | Q8B_PCIE_DMA | Q8B_PCIE_EP_CFG | Q8B_PCIE_BAR;
+    for (bool wide : {false, true}) {
+        setup(wide, true);
+        model.atu(0x1400, 4, enabled, function, function + 4095, 1u << 24);
+        if (!wide) {
+            model.narrow = true;
+            model[function + 0x10] = uint32_t(model.bus);
+            model[function + 0x14] = 0x40200000;
+        }
+        assert(start() == model.mmio + bias);
+        assert(!q8b_nvme_pcie_snapshot(nullptr, 1, false));
+        const auto s = snapshot();
+        assert(s.flags == direct && s.ep.id == s.expectedId && s.ep.link == 0x10430040);
+        assert(s.bar0 == s.expectedBar0 && s.bar0 == (model.bus | (wide ? 4u : 0u)));
+        assert(!s.up.id && !s.down.id && s.rc.cmd == model[model.root + 4]);
+    }
+
+    startSwitch();
+    model[portRegs + 0x224] = 0x800000; // unrelated MSI
+    model[firmware + 0x100] = 0x18010003;
+    model[firmware + 0x180] = 0x00020001;
+    model[firmware + 0x184] = 0x4000;
+    model[firmware + 0x190] = 0x1080;
+    model[firmware + 0x1b0] = 4;
+    model[firmware + 0x1b4] = 0x02180000;
+    model[function + 0x88] = 0x10000;
+    model[switchPort + 0x88] = 0x20000;
+    model.reenter = true;
+    const auto s = snapshot();
+    assert(!model.reenter);
+    assert(s.flags == (direct | Q8B_PCIE_SWITCHED | Q8B_PCIE_CFG1 | Q8B_PCIE_AER |
+                       Q8B_PCIE_UP_CFG | Q8B_PCIE_UP_LINK | Q8B_PCIE_DOWN_CFG | Q8B_PCIE_DOWN_LINK));
+    assert(s.ltssm == 0x114 && s.irq == 0x800000 && s.rc.link == 0x3012004a);
+    assert(s.aerUnc == 0x4000 && s.aerCor == 0x1080 && s.aerRoot == 4 && s.aerSource == 0x02180000);
+    assert(s.up.link == 0x10120042 && s.down.link == 0x70120042);
+    assert(s.up.dev == 0x10000 && s.down.dev == 0x20000 && s.ep.dev == 0x2910);
+    assert(s.ep.id == 0x500715b7 && s.ep.cmd == 0x100407 && s.bar0 == 0x40000004);
+    model[portRegs + 0x230] = 0x8b40;
+    model[portRegs + 0x1b0] = 0x111;
+    model[portRegs + 0x224] = 0x42000;
+    assert(snapshot().flags == s.flags);
+    for (uint32_t invalid : {0x10010003u, 0x10110003u, 0x70010003u, 0xffc10003u}) {
+        model[firmware + 0x100] = invalid;
+        assert(!(snapshot().flags & Q8B_PCIE_AER));
+    }
+    const auto first = snapshot(3, true);
+    assert((first.flags & Q8B_PCIE_FAULT) && (first.flags & Q8B_PCIE_BAR));
+    const unsigned reads = model.reads;
+    model[clocks + 0x9d004] = 0;
+    const auto replay = snapshot(UINT32_MAX, true);
+    assert(replay.flags == (first.flags | Q8B_PCIE_REPLAY) && replay.csts == 3);
+    assert(replay.ep.cmd == first.ep.cmd && reads == model.reads);
+}
+
+void snapshotParfStop() {
+    startSwitch();
+    model[clocks + 0x9d004] = 0;
+    assert(snapshot().flags == Q8B_PCIE_SWITCHED && !model.dbiReads);
+    for (unsigned off : {0x224u, 0x1b0u, 0x230u, 0x634u}) {
+        startSwitch();
+        model[portRegs + 0x3c0] = 0x51;
+        model[portRegs + 0x610] = 0x12;
+        model[portRegs + 0x630] = 0x34;
+        if (off == 0x224) model[portRegs + off] = 2;
+        if (off == 0x1b0) model[portRegs + off] |= 0x800;
+        if (off == 0x230) model[portRegs + off] = UINT32_MAX;
+        if (off == 0x634) model[portRegs + off] = 0;
+        const auto s = snapshot(UINT32_MAX, true);
+        assert(!model.dbiReads && !model.upReads && !model.downReads && !model.epReads);
+        assert((s.flags & Q8B_PCIE_PARF) && !(s.flags & Q8B_PCIE_CFG0));
+        assert(bool(s.flags & Q8B_PCIE_BLOCKED) == (off != 0x634));
+        assert(s.irq == model[portRegs + 0x224] && s.ltssm == model[portRegs + 0x1b0]);
+        assert(s.parfStatus == model[portRegs + 0x230] && s.coreErrors == 0x51);
+        assert(s.q2a == 0x12 && s.axi == 0x34);
+    }
+    startSwitch();
+    model[portRegs + 0x224] = 0x1000;
+    assert((snapshot().flags & Q8B_PCIE_BLOCKED) && !model.dbiReads);
+    model[portRegs + 0x224] = 0;
+    model[portRegs + 0x1b0] = 0x101;
+    assert((snapshot().flags & Q8B_PCIE_BLOCKED) && !model.dbiReads);
+
+    // Fatal AER can precede Link Down. Capture it without following the path.
+    startSwitch();
+    model[firmware + 0x100] = 0x00020001;
+    model[firmware + 0x130] = 0x40;
+    const auto fatal = snapshot(3, true);
+    assert((fatal.flags & Q8B_PCIE_AER) && fatal.aerRoot == 0x40 && !model.upReads);
+
+    // Insert Link Down between two reads at each level. Model::access
+    // rejects any subsequent DBI, iATU, bridge, endpoint or BAR transaction.
+    for (uint64_t addr : {firmware + 4, firmware + 0x1004, function + 4, switchPort + 0x90, ssd}) {
+        startSwitch();
+        model.linkDownAfter = addr;
+        const auto s = snapshot(1, true);
+        assert((s.flags & Q8B_PCIE_BLOCKED) && s.irq == 2 && !(s.flags & Q8B_PCIE_BAR));
+    }
+}
+
+void snapshotPath() {
+    for (uint64_t addr : {firmware + 0x80, firmware + 0x72c, firmware + 0x1404,
+                          firmware + 0x1a04, function + 4, function + 0x90,
+                          switchPort + 0x18, switchPort + 0x90}) {
+        startSwitch();
+        model[addr] = 0;
+        const auto s = snapshot();
+        assert(!model.epReads && !(s.flags & Q8B_PCIE_EP_CFG));
+        if (addr < function && addr != firmware + 0x1a04) assert(!model.upReads);
+        if (addr < switchPort) assert(!model.downReads);
+        if (addr == firmware + 0x1a04) assert(!(s.flags & Q8B_PCIE_CFG1) && (s.flags & Q8B_PCIE_CFG0));
+        if (addr == function + 0x90) assert((s.flags & Q8B_PCIE_UP_CFG) && !(s.flags & Q8B_PCIE_UP_LINK));
+        if (addr == switchPort + 0x90)
+            assert((s.flags & Q8B_PCIE_DOWN_CFG) && !(s.flags & Q8B_PCIE_DOWN_LINK));
+    }
+    startSwitch();
+    model[switchPort + 4] &= ~4u;
+    const auto noBme = snapshot();
+    assert(noBme.down.cmd == 0x100003 && !(noBme.flags & Q8B_PCIE_DOWN_CFG));
+    assert((noBme.flags & Q8B_PCIE_DOWN_LINK) && !model.epReads);
+    startSwitch();
+    model[switchPort + 0x90] &= ~(1u << 29);
+    const auto down = snapshot(UINT32_MAX, true);
+    assert(down.down.link == 0x50120042 && !(down.flags & Q8B_PCIE_DOWN_LINK) && !model.epReads);
+    startSwitch();
+    model.atu(0x1c00, 4, 0x90000000, function, function + 4095, 0);
+    assert(!(snapshot().flags & Q8B_PCIE_CFG0) && !model.upReads);
+    model[firmware + 0x1404] = 0; // a unique replacement is still the wrong bank
+    assert(!(snapshot().flags & Q8B_PCIE_CFG0) && !model.upReads);
+    startSwitch();
+    model.put64(portRegs + 0x378, switchPort);
+    model.put64(portRegs + 0x370, switchPort);
+    assert(!(snapshot().flags & Q8B_PCIE_CFG1) && !model.downReads);
+    startSwitch();
+    model[firmware + 0x1014] += 0x10000;
+    model.atu(0x1100, 0, enabled, pool, pool + poolBytes - 1, pool + 0x100000);
+    const auto atu = snapshot();
+    assert(!(atu.flags & (Q8B_PCIE_MEM | Q8B_PCIE_DMA)) && (atu.flags & Q8B_PCIE_BAR));
+    startSwitch();
+    model[ssd + 0x10] += 0x4000;
+    const auto bar = snapshot();
+    assert((bar.flags & Q8B_PCIE_EP_CFG) && !(bar.flags & Q8B_PCIE_BAR) && bar.bar0 != bar.expectedBar0);
+    model.epReads = 0;
+    model[ssd] = UINT32_MAX;
+    assert(snapshot().ep.id == UINT32_MAX && model.epReads == 1);
+    startSwitch();
+    const auto lost = snapshot(UINT32_MAX, true);
+    assert((lost.flags & Q8B_PCIE_DOWN_LINK) && (lost.flags & Q8B_PCIE_MEM) && !model.epReads);
+    assert(!lost.ep.id && !lost.bar0 && lost.expectedId == 0x500715b7 && lost.expectedBar0 == 0x40000004);
+    const unsigned reads = model.reads;
+    assert((snapshot().flags & Q8B_PCIE_REPLAY) && model.reads == reads);
 }
 
 void reject(const char *stage) {
@@ -664,5 +875,9 @@ int main() {
     invalidResources();
     invalidEndpoint();
     dmaPolicy();
+    snapshotHealth();
+    snapshotParfStop();
+    snapshotPath();
     std::puts("PASS Q8B J3 direct and ASM1182 handoff, iATU, BAR0, EL1 DMA bounds and BME ordering");
+    std::puts("PASS Q8B read-only PCIe snapshots, PARF Link Down/Flush gating and first-fault replay");
 }

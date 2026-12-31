@@ -72,23 +72,35 @@ constexpr uint32_t kAcq = 0x30;    // 64 bit
 constexpr uint32_t kDoorbells = 0x1000;
 
 constexpr uint32_t kCcEnable = 1u << 0;
+constexpr uint32_t kCcShutdownNormal = 1u << 14;
+constexpr uint32_t kCcShutdownMask = 3u << 14;
 constexpr uint32_t kCstsReady = 1u << 0;
 constexpr uint32_t kCstsFatal = 1u << 1;
+constexpr uint32_t kCstsShutdownMask = 3u << 2;
+constexpr uint32_t kCstsShutdownComplete = 2u << 2;
 
 // Admin opcodes
+constexpr uint8_t kAdminDeleteSq = 0x00;
 constexpr uint8_t kAdminCreateSq = 0x01;
+constexpr uint8_t kAdminGetLog = 0x02;
+constexpr uint8_t kAdminDeleteCq = 0x04;
 constexpr uint8_t kAdminCreateCq = 0x05;
 constexpr uint8_t kAdminIdentify = 0x06;
 constexpr uint8_t kAdminSetFeatures = 0x09;
+constexpr uint8_t kAdminGetFeatures = 0x0a;
+constexpr uint32_t kPowerManagement = 0x02;
+constexpr uint32_t kAutonomousPower = 0x0c;
+constexpr uint32_t kThermalManagement = 0x10;
 // NVM opcodes
 constexpr uint8_t kNvmFlush = 0x00;
 constexpr uint8_t kNvmWrite = 0x01;
 constexpr uint8_t kNvmRead = 0x02;
-enum class IoPurpose { Required, PreviousLog };
+enum class IoPurpose { Required, PreviousLog, OptionalAdmin };
 // Completion status after removing phase, flags and retry delay (SCT:SC).
 constexpr uint32_t kUnrecoveredRead = 0x281;
 constexpr uint32_t kUnwrittenBlock = 0x287;
 constexpr uint64_t kPreviousLogBudgetUs = 2000000;
+constexpr uint64_t kShutdownBudgetUs = 5000000;
 
 // Every queue, PRP list and data buffer starts on a CPU page. The controller
 // can select 4, 8 or 16 KiB pages independently of the CPU and namespace.
@@ -109,6 +121,78 @@ struct Geometry {
     uint32_t sectorBytes;
     uint64_t sectorCount;
     uint32_t nsid;
+};
+
+// Identify Controller and SMART / Health Information, NVM Express 1.4.
+// Kelvin throughout. No serial, model string, or namespace data leaves the host.
+struct Health {
+    uint16_t warningK, criticalK, minimumK, maximumK;
+    int powerState = -1, apst = -1;
+    uint32_t thermal;
+    uint32_t sequence, seconds;
+    uint16_t temperature, peak, sensor1, sensor2, hottest;
+    uint8_t warning;
+    uint32_t warningMinutes, criticalMinutes;
+    uint32_t transitions1, transitions2, seconds1, seconds2;
+    uint64_t mediaErrors, errors, unsafe;
+    uint64_t readBytes, writtenBytes;
+    uint32_t slowestReadUs, slowestWriteUs;
+    uint32_t entryUs, exitUs, idleMs, pauses;
+};
+
+// The PC SN530 in the Q8B J3 slot reports 354/356 K out of reset. The
+// second trip occurs at the drive's own SMART warning temperature. Use
+// its two autonomous thermal stages before the 70 C operating limit.
+// HCTM CDW11 is TMT1 in the high half, TMT2 in the low half (Kelvin).
+inline uint32_t sn530ThermalTarget(const Health &h) {
+    constexpr unsigned mild = 338, strong = 343;
+    const unsigned first = h.thermal >> 16, second = h.thermal & 0xffff;
+    if (!h.minimumK || h.minimumK > mild || h.maximumK < strong ||
+        !h.warningK || h.warningK <= strong || h.criticalK <= h.warningK ||
+        (first && (first < h.minimumK || first > h.maximumK)) ||
+        (second && (second < h.minimumK || second > h.maximumK)) ||
+        (first && second && first >= second)) return h.thermal;
+    // Preserve lower limits set by firmware. Never raise either threshold.
+    const unsigned t1 = first && first < mild ? first : mild;
+    const unsigned t2 = second && second < strong ? second : strong;
+    return t1 < t2 ? (t1 << 16) | t2 : h.thermal;
+}
+
+// Leave room for PS3 residency, not just its transition time. Charging the
+// previous command's wall time also charged every wake and HCTM stall,
+// producing many short, ineffective sleeps even for a handful of pages.
+struct Cooling {
+    static constexpr unsigned idleMs = 50;
+    uint64_t bytes = 0, finished = 0;
+
+    unsigned waitMs(uint64_t now, unsigned kelvin) {
+        const uint64_t gap = (now - finished) / 1000;
+        if (kelvin < 343 || kelvin == UINT16_MAX || !finished) {
+            bytes = 0;
+            return 0;
+        }
+        unsigned burstMiB = 48, rest = 200;
+        if (kelvin >= 354) {
+            burstMiB = 4;
+            rest = 400;
+        } else if (kelvin >= 352) {
+            burstMiB = 12;
+            rest = 300;
+        } else if (kelvin >= 349) {
+            burstMiB = 16;
+            rest = 260;
+        } else if (kelvin >= 346) {
+            burstMiB = 24;
+            rest = 220;
+        }
+        if (gap >= rest) {
+            bytes = 0;
+            return 0;
+        }
+        if (bytes < (burstMiB << 20)) return 0;
+        bytes = 0;
+        return rest - unsigned(gap);
+    }
 };
 
 // The caller serializes whole requests, including the bounce copies and flush.
@@ -142,7 +226,17 @@ class Controller {
     uint32_t pageBytes = 0;
     uint32_t maxUnits = kMaxUnits;
     uint64_t previousLogDeadline = 0;
+    uint64_t shutdownDeadline = 0;
     bool online = false;
+    Health health{};
+    bool hasApst = false, hasThermal = false;
+    bool sn530 = false, shallowIdle = false, lowPowerIo = false;
+    Cooling cooling{};
+    uint64_t nextSample = 0;
+
+    static uint16_t get16(const uint8_t *at) {
+        return uint16_t(at[0] | (uint16_t(at[1]) << 8));
+    }
 
     static uint32_t get32(const uint8_t *at) {
         uint32_t value;
@@ -176,23 +270,35 @@ class Controller {
     }
 
     bool commandFailed(const char *error, unsigned qid, const Command &cmd, uint32_t csts,
-                       uint32_t result = 0, uint32_t source = 0) {
+                       const char *stage, uint64_t elapsed, uint32_t result = 0, uint32_t source = 0) {
         // A late completion may still DMA into this window. Never issue a
         // retry, reset the queues, rebind the namespace or reuse the pages.
         online = false;
+#ifdef Q8B_BOOT_BENCH
+        io->captureLink(csts, true);
+#endif
         io->log("[q8b-nvme] %s q=%u cid=%u op=%#x nsid=%u cdw10=%#x cdw11=%#x cdw12=%#x"
-                " sq=%#x cqe=%#x csts=%#x\n", error, qid, unsigned(cmd.cid), unsigned(cmd.opcode), cmd.nsid,
-                cmd.cdw10, cmd.cdw11, cmd.cdw12, source, result, csts);
+                " sq=%#x cqe=%#x csts=%#x phase=%s up=%u us=%llu\n", error, qid, unsigned(cmd.cid),
+                unsigned(cmd.opcode), cmd.nsid, cmd.cdw10, cmd.cdw11, cmd.cdw12, source, result, csts,
+                stage, unsigned(io->nowUs() / 1000000), static_cast<unsigned long long>(elapsed));
         return false;
     }
 
-    bool submit(unsigned qid, Command &cmd, IoPurpose purpose = IoPurpose::Required) {
+    bool submit(unsigned qid, Command &cmd, IoPurpose purpose = IoPurpose::Required,
+                uint32_t *value = nullptr) {
         Queue &q = queues[qid];
         cmd.cid = q.nextId++;
         uint32_t csts = io->read32(kCsts);
         if ((csts & (kCstsReady | kCstsFatal)) != kCstsReady)
-            return commandFailed("controller", qid, cmd, csts);
+            return commandFailed("controller", qid, cmd, csts, "before", 0);
 
+        uint32_t timeoutUs = qid ? 10000000 : 5000000;
+        if (shutdownDeadline) {
+            const uint64_t now = io->nowUs();
+            if (now >= shutdownDeadline)
+                return commandFailed("timeout", qid, cmd, csts, "before", 0);
+            timeoutUs = uint32_t(shutdownDeadline - now);
+        }
         const uint32_t sqDoorbell = kDoorbells + 2 * qid * stride;
         uint8_t *entry = dma + (qid ? kIoSq : kAdminSq) + q.tail * sizeof(Command);
         __builtin_memcpy(entry, &cmd, sizeof(cmd));
@@ -202,7 +308,6 @@ class Controller {
 
         const uint32_t cqOffset = (qid ? kIoCq : kAdminCq) + q.head * 16;
         const auto *cq = reinterpret_cast<const volatile uint32_t *>(dma + cqOffset);
-        const uint32_t timeoutUs = qid ? 10000000 : 5000000;
         const uint64_t start = io->nowUs();
         uint32_t result;
         for (uint32_t polls = 0; ; ++polls) {
@@ -211,24 +316,35 @@ class Controller {
             result = __atomic_load_n(cq + 3, __ATOMIC_ACQUIRE);
             if (((result >> 16) & 1) == q.phase) break;
             if (polls >= timeoutUs || io->nowUs() - start >= timeoutUs)
-                return commandFailed("timeout", qid, cmd, io->read32(kCsts), result);
+                return commandFailed("timeout", qid, cmd, io->read32(kCsts), "wait", io->nowUs() - start, result);
             if ((polls & 255) == 255) {
                 csts = io->read32(kCsts);
                 if ((csts & (kCstsReady | kCstsFatal)) != kCstsReady)
-                    return commandFailed("controller", qid, cmd, csts, result);
+                    return commandFailed("controller", qid, cmd, csts, "wait", io->nowUs() - start, result);
             }
             io->delayUs(1);
         }
 
         const uint32_t source = cq[2];
         if ((result & 0xffff) != cmd.cid || (source >> 16) != qid || (source & 0xffff) != q.tail)
-            return commandFailed("unexpected completion", qid, cmd, io->read32(kCsts), result, source);
+            return commandFailed("unexpected completion", qid, cmd, io->read32(kCsts),
+                                 "complete", io->nowUs() - start, result, source);
+        // DW0 belongs to this completion only until the CQ head doorbell.
+        const uint32_t response = value ? cq[0] : 0;
         q.head = (q.head + 1) % depth;
         if (!q.head) q.phase ^= 1;
         io->write32(sqDoorbell + stride, q.head);
         if (result >> 17) {
             csts = io->read32(kCsts);
             const uint32_t status = (result >> 17) & 0x7ff;
+            // Unsupported optional features/logs have a valid, consumed CQE.
+            // A failed transport, bad CID or fatal controller still retires the disk.
+            if (purpose == IoPurpose::OptionalAdmin && qid == 0 &&
+                (status == 1 || status == 2 || status == 0x109 || status == 0x10e) &&
+                (csts & (kCstsReady | kCstsFatal)) == kCstsReady) {
+                io->log("[q8b-nvme] optional op=%#x cdw10=%#x status=%#x\n", cmd.opcode, cmd.cdw10, status);
+                return false;
+            }
             // The matching completion was consumed. A local media error in
             // the optional log discards that copy without retiring the disk.
             if (purpose == IoPurpose::PreviousLog && qid == 1 && cmd.opcode == kNvmRead &&
@@ -237,8 +353,18 @@ class Controller {
                 io->log("[q8b-nvme] previous log unavailable cid=%u status=%#x\n", unsigned(cmd.cid), status);
                 return false;
             }
-            return commandFailed("command status", qid, cmd, csts, result, source);
+            return commandFailed("command status", qid, cmd, csts, "complete", io->nowUs() - start, result, source);
         }
+        if (value) *value = response;
+#ifdef Q8B_BOOT_BENCH
+        if (qid == 1 && (cmd.opcode == kNvmRead || cmd.opcode == kNvmWrite)) {
+            const bool write = cmd.opcode == kNvmWrite;
+            uint32_t &maxUs = write ? health.slowestWriteUs : health.slowestReadUs;
+            const uint64_t elapsed = io->nowUs() - start;
+            if (elapsed > maxUs) maxUs = uint32_t(elapsed);
+            (write ? health.writtenBytes : health.readBytes) += uint64_t((cmd.cdw12 & 65535) + 1) * disk.sectorBytes;
+        }
+#endif
         return true;
     }
 
@@ -260,6 +386,39 @@ class Controller {
         if (!identify(1, 0)) return false;
         const uint32_t nn = get32(page + 516);
         const uint32_t mdts = page[77];
+        health.warningK = get16(page + 266);
+        health.criticalK = get16(page + 268);
+        hasApst = page[265] & 1;
+        hasThermal = get16(page + 322) & 1;
+        // MN is a space-padded 40-byte field. Restrict tuning to this
+        // family, including the WDC and Western Digital model prefixes.
+        if (get16(page) == 0x15b7) {
+            for (unsigned i = 24; i + 5 < 64; ++i) {
+                if ((i == 24 || page[i - 1] == ' ') && !__builtin_memcmp(page + i, "SN530", 5) &&
+                    (page[i + 5] == ' ' || page[i + 5] == 0)) sn530 = true;
+            }
+        }
+        // PSD0..2 must be operational and PSD3 non-operational. Never
+        // request the deepest sleep state or assume a fixed wake latency.
+        if (sn530 && hasApst && page[263] >= 3 && page[263] < 32) {
+            const auto *states = page + 2048;
+            const auto *ps3 = states + 3 * 32;
+            health.entryUs = get32(ps3 + 4);
+            health.exitUs = get32(ps3 + 8);
+            shallowIdle = !((states[3] | states[35] | states[67]) & 2) && (ps3[3] & 2) &&
+                          health.entryUs && health.exitUs && health.entryUs <= 5000 && health.exitUs <= 15000;
+            // Only select an operational PS2 that actually reduces the
+            // sustained power ceiling. The MP scale flag selects 0.0001 W.
+            const auto power = [](const uint8_t *ps) {
+                return unsigned(get16(ps)) * (ps[3] & 1 ? 1u : 100u);
+            };
+            const unsigned limit = power(states + 64);
+            lowPowerIo = shallowIdle && limit && limit <= 20000 && limit < power(states);
+        }
+        if (hasThermal) {
+            health.minimumK = get16(page + 324);
+            health.maximumK = get16(page + 326);
+        }
         // MDTS is a power of two in CAP.MPSMIN pages. Zero means unlimited.
         if (mdts && mdts < 16) {
             const uint32_t limit = (pageBytes / kUnit) << mdts;
@@ -318,6 +477,122 @@ class Controller {
         return submit(0, sq);
     }
 
+    // The admin queue shares the data bounce buffer with normal I/O. Only
+    // issue these commands at request boundaries while holding the host gate.
+    bool readFeature(uint32_t id, uint32_t &value) {
+        if (!online) return false;
+        Command cmd{};
+        cmd.opcode = kAdminGetFeatures;
+        cmd.cdw10 = id;
+        if (id == kAutonomousPower) {
+            cmd.prp1 = pa + kData;
+            __builtin_memset(dma + kData, 0, 512);
+            io->publish(dma + kData, 512);
+        }
+        if (!submit(0, cmd, IoPurpose::OptionalAdmin, &value)) return false;
+        if (id == kAutonomousPower) io->acquire(dma + kData, 256);
+        return true;
+    }
+
+    void configureThermal() {
+        if (!hasThermal) return;
+#ifndef Q8B_BOOT_BENCH
+        if (!sn530) return;
+#endif
+        if (!readFeature(kThermalManagement, health.thermal) || !sn530) return;
+        const uint32_t target = sn530ThermalTarget(health);
+        if (target == health.thermal) return;
+        Command cmd{};
+        cmd.opcode = kAdminSetFeatures;
+        cmd.cdw10 = kThermalManagement; // SV=0: scoped to this controller session
+        cmd.cdw11 = target;
+        if (!submit(0, cmd, IoPurpose::OptionalAdmin)) return;
+        health.thermal = 0;
+        if (!readFeature(kThermalManagement, health.thermal) || health.thermal != target)
+            io->log("[q8b-nvme] thermal readback expected=%x actual=%x\n", target, health.thermal);
+    }
+
+    void configurePower() {
+        uint32_t value;
+        if (readFeature(kPowerManagement, value)) {
+            health.powerState = int(value & 31);
+            if (lowPowerIo && health.powerState < 2) {
+                Command cmd{};
+                cmd.opcode = kAdminSetFeatures;
+                cmd.cdw10 = kPowerManagement;
+                cmd.cdw11 = (value & 0xe0u) | 2;
+                if (submit(0, cmd, IoPurpose::OptionalAdmin)) {
+                    health.powerState = -1;
+                    if (readFeature(kPowerManagement, value)) health.powerState = int(value & 31);
+                }
+            }
+        }
+        if (!hasApst || !readFeature(kAutonomousPower, value)) return;
+        health.apst = int(value & 1);
+        if (!shallowIdle) return;
+
+        // NVMe APST is a 256-byte table indexed by current power state.
+        // ITPT is in ms, ITPS in bits 7:3. Leave PS3 and PS4 entries zero.
+        constexpr uint64_t transition = (Cooling::idleMs << 8) | (3u << 3);
+        auto *table = reinterpret_cast<uint64_t *>(dma + kData);
+        if (!health.apst) {
+            __builtin_memset(table, 0, 256);
+            for (unsigned i = 0; i < 3; ++i) table[i] = transition;
+            io->publish(table, 256);
+            Command cmd{};
+            cmd.opcode = kAdminSetFeatures;
+            cmd.prp1 = pa + kData;
+            cmd.cdw10 = kAutonomousPower;
+            cmd.cdw11 = 1;
+            if (!submit(0, cmd, IoPurpose::OptionalAdmin)) return;
+            health.apst = -1;
+            if (!readFeature(kAutonomousPower, value)) return;
+            health.apst = int(value & 1);
+            if (!health.apst) return;
+        }
+        // Reuse an identical preconfigured table. Do not silently replace
+        // another controller policy or claim its idle time as ours.
+        for (unsigned i = 0; i < 32; ++i) {
+            if (table[i] != (i < 3 ? transition : 0)) return;
+        }
+        health.idleMs = Cooling::idleMs;
+    }
+
+    bool sampleHealth() {
+        Command cmd{};
+        cmd.opcode = kAdminGetLog;
+        cmd.nsid = UINT32_MAX;
+        cmd.prp1 = pa + kData;
+        cmd.cdw10 = (127u << 16) | (1u << 15) | 2; // 512 B, retain async events, SMART
+        auto *page = dma + kData;
+        __builtin_memset(page, 0, 512);
+        io->publish(page, 512);
+        if (!submit(0, cmd, IoPurpose::OptionalAdmin)) return false;
+        io->acquire(page, 512);
+        ++health.sequence;
+        health.seconds = uint32_t(io->nowUs() / 1000000);
+        health.warning = page[0];
+        health.temperature = get16(page + 1);
+        if (health.temperature > health.peak) health.peak = health.temperature;
+        health.unsafe = get64(page + 144);
+        health.mediaErrors = get64(page + 160);
+        health.errors = get64(page + 176);
+        health.warningMinutes = get32(page + 192);
+        health.criticalMinutes = get32(page + 196);
+        health.sensor1 = get16(page + 200);
+        health.sensor2 = get16(page + 202);
+        health.hottest = 0;
+        for (unsigned offset = 200; offset < 216; offset += 2) {
+            const uint16_t kelvin = get16(page + offset);
+            if (kelvin > health.hottest) health.hottest = kelvin;
+        }
+        health.transitions1 = get32(page + 216);
+        health.transitions2 = get32(page + 220);
+        health.seconds1 = get32(page + 224);
+        health.seconds2 = get32(page + 228);
+        return true;
+    }
+
     void setPrps(Command &cmd, uint32_t bytes) {
         const uint32_t pages = (bytes + pageBytes - 1) / pageBytes;
         cmd.prp1 = pa + kData;
@@ -370,6 +645,18 @@ public:
         io->write32(kCc, kCcEnable | (mps << 7) | (6u << 16) | (4u << 20));
         if (!waitReady(true, timeoutUs) || !discover() || !createQueues()) return false;
         online = true;
+        configureThermal();
+#ifdef Q8B_BOOT_BENCH
+        configurePower();
+#else
+        if (shallowIdle) configurePower();
+#endif
+        if (!online) return false;
+#ifdef Q8B_BOOT_BENCH
+        io->captureLink(io->read32(kCsts), false);
+#endif
+        observe();
+        if (!online) return false;
         io->log("[q8b-nvme] ready nsid=%u sector=%u sectors=%llu page=%u depth=%u max4k=%u\n",
                 disk.nsid, disk.sectorBytes, static_cast<unsigned long long>(disk.sectorCount),
                 pageBytes, depth, maxUnits);
@@ -379,6 +666,18 @@ public:
     bool ready() const { return online; }
     const Geometry &geometry() const { return disk; }
     uint32_t commandBlocks() const { return maxUnits; }
+
+    void observe() {
+#ifndef Q8B_BOOT_BENCH
+        if (!health.idleMs) return;
+#endif
+        if (!online || io->nowUs() < nextSample) return;
+        const bool sampled = sampleHealth();
+        nextSample = sampled ? io->nowUs() + 2000000 : UINT64_MAX;
+#ifdef Q8B_BOOT_BENCH
+        io->publishHealth(health);
+#endif
+    }
 
     bool transfer4k(uint64_t first4k, uint32_t count4k, void *dst, const void *src,
                     IoPurpose purpose = IoPurpose::Required) {
@@ -403,6 +702,44 @@ public:
         return submit(1, cmd);
     }
 
+    // Final orderly shutdown only, after admission has closed and the last
+    // request returned. Flush and FUA alone do not signal power removal.
+    bool shutdown(uint64_t deadline) {
+        shutdownDeadline = deadline;
+        if (!flush()) return false;
+        online = false;
+        Command sq{};
+        sq.opcode = kAdminDeleteSq;
+        sq.cdw10 = 1;
+        if (!submit(0, sq)) return false;
+        Command cq{};
+        cq.opcode = kAdminDeleteCq;
+        cq.cdw10 = 1;
+        if (!submit(0, cq)) return false;
+
+        const uint32_t cc = io->read32(kCc);
+        if ((cc & (kCcEnable | kCcShutdownMask)) != kCcEnable) {
+            io->log("[q8b-nvme] shutdown invalid cc=%#x\n", cc);
+            return false;
+        }
+        uint32_t status = io->read32(kCsts);
+        if ((status & (kCstsReady | kCstsFatal | kCstsShutdownMask)) != kCstsReady ||
+            io->nowUs() >= deadline) {
+            io->log("[q8b-nvme] shutdown before SHN csts=%#x\n", status);
+            return false;
+        }
+        io->write32(kCc, cc | kCcShutdownNormal);
+        for (unsigned tick = 0; tick < 5000; ++tick) {
+            status = io->read32(kCsts);
+            if (status == UINT32_MAX || (status & kCstsFatal)) break;
+            if ((status & kCstsShutdownMask) == kCstsShutdownComplete) return true;
+            if (io->nowUs() >= deadline) break;
+            io->sleepMs(1);
+        }
+        io->log("[q8b-nvme] shutdown awaiting SHST csts=%#x\n", status);
+        return false;
+    }
+
 private:
     bool transfer(uint64_t lba, uint64_t sectors, void *dst, const void *src, IoPurpose purpose) {
         if (bool(dst) == bool(src) || !sectors || lba >= disk.sectorCount || sectors > disk.sectorCount - lba) {
@@ -419,6 +756,15 @@ private:
         if (previous && !previousLogDeadline) previousLogDeadline = io->nowUs() + kPreviousLogBudgetUs;
         while (sectors) {
             if (previous && io->nowUs() >= previousLogDeadline) return false;
+            if (!previous) observe();
+            if (!online) return false;
+            if (!previous && health.idleMs) {
+                const unsigned wait = cooling.waitMs(io->nowUs(), health.temperature);
+                if (wait) {
+                    io->sleepMs(wait);
+                    ++health.pauses;
+                }
+            }
             const uint32_t run = sectors < limit ? uint32_t(sectors) : limit;
             const uint32_t bytes = run * disk.sectorBytes;
             Command cmd{};
@@ -431,6 +777,10 @@ private:
             if (src) __builtin_memcpy(dma + kData, static_cast<const uint8_t *>(src) + offset, bytes);
             io->publish(dma + kData, bytes);
             if (!submit(1, cmd, purpose)) return false;
+            if (health.idleMs && !previous) {
+                cooling.finished = io->nowUs();
+                cooling.bytes += bytes;
+            }
             if (previous && io->nowUs() >= previousLogDeadline) return false;
             if (dst) {
                 io->acquire(dma + kData, bytes);

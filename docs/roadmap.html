@@ -441,10 +441,10 @@ const evidence = {
     title: "J3 独立系统盘与全容量 APFS",
     kind: "真机通过",
     fact: "原厂 SPI UEFI 从 WD PC SN530 512 GB 启动，XNU 接管 PCIe2a、ASM1182 和 NVMe。APFS 管理 493.93 GB，首登可用 491 GB。第 4 次连续失败进入 USB Fastboot 时，救援内核也识别到同一命名空间。",
-    gap: "实盘为经交换桥连接的 512 B 扇区盘。直连、4Kn 和 NVMe EDL 路径需分别取得真机证据。",
-    command: "./unixnu build nvme-release --backend docker\n./unixnu build qemu-nvme --backend docker\n./unixnu build qemu-nvme-installer --backend host",
-    result: "装机版 10 次断电启动都到登录窗口，9 组回执配对通过，第 1 和第 10 次登录 Finder 并校验文件。返回固件后 SMART 温度为 336–340 K。正式版仅更新 EFI，Data 首块一致。冷启 0f3f4120 回执 observed=15、data=2。",
-    refs: ["NVMe 真机记录|./milestones.md#j3-nvme-独立启动","安装与更新|../README.md#j3-nvme-系统盘","硬件拓扑|./hardware-inventory.md#j3-nvme","安装模型|../specs/tla/NvmeBootStorage.tla"]
+    gap: "长测峰值约 80 °C，高于厂商标注的 70 °C 工作上限。进入 UEFI 后切断 C2，非正常关机计数增加 1。仍需复核 J3 散热、固件断电行为及直连、4Kn 和 EDL 真机路径。",
+    command: "./unixnu build nvme-release --backend docker\n./unixnu build qemu-nvme --backend docker\n./unixnu build qemu-nvme-installer --backend host\n./unixnu build nvme-audio-esp --backend host",
+    result: "10 次断电启动都到登录窗口，9 组回执配对通过。SN530 连续 83 分 40 秒写入并回读 72 GiB，4,608 轮逐字节校验通过，零存储错误和 SMART 告警。直接重启时非正常关机计数保持 150。直接重启和完全断电后均登录 Finder，复验完成标记和末轮 16 MiB 样本。",
+    refs: ["持续负载和温控|./milestones.md#nvme-持续读写与温控","回归命令|../README.md#nvme-持续读写回归","NVMe 真机记录|./milestones.md#j3-nvme-独立启动","安装与更新|../README.md#j3-nvme-系统盘","硬件拓扑|./hardware-inventory.md#j3-nvme","安装模型|../specs/tla/NvmeBootStorage.tla"]
   },
   boot: {
     title: "独占 UFS 首装与 USB 救援",

@@ -6,6 +6,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
+#include "Q8BNvmeHost.h"
 
 enum {
   PsciFeatures = 0x8400000au,
@@ -52,10 +53,16 @@ static int q8b_halt_restart(unsigned type) {
   switch (type) {
     case kPEHaltCPU:
     case kPEUPSDelayHaltCPU:
-      if (g_off_ok) (void)q8b_psci(PsciSystemOff, 0);
+      if (g_off_ok) {
+        (void)q8b_nvme_shutdown();
+        (void)q8b_psci(PsciSystemOff, 0);
+      }
       return -1;
     case kPERestartCPU:
-      if (g_reset_ok) (void)q8b_psci(PsciSystemReset, 0);
+      if (g_reset_ok) {
+        (void)q8b_nvme_shutdown();
+        (void)q8b_psci(PsciSystemReset, 0);
+      }
       return -1;
     case kPEPanicRestartCPU:
     case kPEPanicRestartCPUNoCallouts:

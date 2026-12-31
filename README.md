@@ -75,6 +75,30 @@ python3 -I -B Q8B-Install.zip --install --yes
 
 联调板载 HDMI 声音和网络视频时，执行 `./unixnu build nvme-audio-esp --backend host`，在 `./build/commissioning/nvme-audio-esp.img` 取得带 CoreAudio、ADSP、DP2 和联网诊断的 EFI。系统在 DP2 开启且 DSP 确认收到探测数据后发布 `Q8B HDMI`。[真机回执与播放验证](./docs/milestones.md#nvme-装机版的-dp2-与-hdmi-音频)记录了设备名、非零样本与传输完成计数的判读方法。
 
+### NVMe 持续读写回归
+
+实测 WD PC SN530 512 GB 通过 72 GiB 写入与逐字节回读，完整过程 83 分 40 秒。直接重启和断电冷启后均登录并复验末轮文件。峰值约 80 °C，仍需关注 J3 散热。详见[温控及实盘边界](./docs/milestones.md#nvme-持续读写与温控)。
+
+用 `nvme-audio-esp` 启动装机版，在主机从启动前开始记录串口，每轮使用独立输出目录。板端用普通账户登录，在终端手动运行 [q8b-io](./board/runtime/q8b_nvme_load.c)。程序在主目录建独立目录，每轮最多保留 16 MiB 样本，完成后输出六位测试 ID。第一个数是累计写入 MiB，第二个数是目标 MiB/s，填 0 可去掉程序的主动等待。速度包含同步和全量回读时间。
+
+```sh
+# 主机
+python3.13 -IB scripts/40-deploy/resident-uart-console.py --port "$Q8B_UART" --output out/reports/nvme-run
+
+# 板端
+cd /Library/PrivilegedHelperTools
+caffeinate -di ./q8b-io run 12288 30
+```
+
+确认板端输出 `PASS run` 并保留六位测试 ID。趁桌面仍在，主机按相同目标复核串口证据。保留完整日志快照，以便注销后重放。
+
+```sh
+cp out/reports/nvme-run/boot.log out/reports/nvme-run/desktop.log
+python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/desktop.log --mib 12288
+```
+
+验收检查同一次启动的桌面进程、SMART、控制器读写和 Data 增量，要求至少一个 180 秒内增写 3 GiB 的窗口。取样时间和已完成的 4 KiB 页数来自同一条 LIVE。旧日志可回看总量和温度，缺失同源时间时无法判定写入窗口。文件校验以终端结果为准。冷启动后进入相同目录，将 `id` 设为测试 ID，用 `./q8b-io check "$id"` 复核完成标记和末轮文件，再用 `./q8b-io clean "$id"` 清理本轮样本。
+
 ## 构建
 
 在仓库根运行 `./unixnu --help`。入口使用 Python 3.9+ 标准库。完整构建在 Apple Silicon Mac 上执行，准备 Xcode 27 和 iPhoneOS SDK、Python 3.13、Python 3.12（NativeMetal）、LLVM、LLD、Ninja、rustup、dtc、mtools 和 Docker。首次准备需要联网。第一次构建 APFS 镜像时，制卷工具通过 sudo 保留系统目录属主和权限。

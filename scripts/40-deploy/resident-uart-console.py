@@ -116,9 +116,22 @@ AUDIO = re.compile(
 NVME_FAILURE = re.compile(
     rb"\[q8b-nvme\] (?:timeout|controller|unexpected completion|command status) q=[01] cid=\d{1,5} "
     rb"op=(?:0x)?[0-9a-f]{1,2} nsid=\d{1,10} cdw10=(?:0x)?[0-9a-f]{1,8} cdw11=(?:0x)?[0-9a-f]{1,8} "
-    rb"cdw12=(?:0x)?[0-9a-f]{1,8} sq=(?:0x)?[0-9a-f]{1,8} cqe=(?:0x)?[0-9a-f]{1,8} csts=(?:0x)?[0-9a-f]{1,8}")
+    rb"cdw12=(?:0x)?[0-9a-f]{1,8} sq=(?:0x)?[0-9a-f]{1,8} cqe=(?:0x)?[0-9a-f]{1,8} csts=(?:0x)?[0-9a-f]{1,8}"
+    rb"(?: phase=(?:before|wait|complete) up=\d{1,10} us=\d{1,20})?")
+NVME_HEALTH = re.compile(
+    rb"\[q8b-nvme-health\] seq=\d{1,10} up=\d{1,10} k=\d{1,5} peak=\d{1,5} sensor=\d{1,5}(?:/\d{1,5}){2}"
+    rb" warning=[0-9a-f]{1,2} limits=\d{1,5}/\d{1,5} range=\d{1,5}/\d{1,5} hctm=\d{1,5}/\d{1,5}"
+    rb" ps=(?:-1|[0-9]|[12][0-9]|3[01]) apst=(?:-1|[01]) mins=\d{1,10}/\d{1,10}"
+    rb" events=\d{1,10}/\d{1,10} secs=\d{1,10}/\d{1,10} unsafe=\d{1,20} media=\d{1,20}"
+    rb" errors=\d{1,20} read=\d{1,20} written=\d{1,20} maxus=\d{1,10}/\d{1,10}"
+    rb"(?: ps3=\d{1,10}/\d{1,10} idle=\d{1,10} pauses=\d{1,10})?")
+NVME_LINK = re.compile(
+    rb"\[q8b-nvme-link\] fault=[01] checks=[0-9a-f]{1,8} csts=[0-9a-f]{1,8} ltssm=[0-9a-f]{1,8}"
+    rb" irq=[0-9a-f]{1,8} debug=[0-9a-f]{1,8}/[0-9a-f]{1,8}"
+    + b"".join(b" " + name + rb"=[0-9a-f]{1,8}(?:/[0-9a-f]{1,8}){3}" for name in b"parf aer rc up down ep".split())
+    + rb" bar=[0-9a-f]{1,16}/[0-9a-f]{1,16}")
 UI_KEYS = set(b"ws login setup finder dock systemui render chooser usb uerr udev urx ukbd umouse "
-              b"logstate rounds logerr rooterr dataerr wrmib "
+              b"logstate rounds logerr rooterr dataerr wrmib wbegin wend wpages "
               b"uopen uke upe frame free wire ram fail restart "
               b"createerr geterr acctdone acctstatus".split())
 STOP_KEYS = set(b"mode stage stop ack irq reply power rsc reset gxstop retain drained errors last rc "
@@ -555,7 +568,10 @@ class Console:
             return
         state = LIVE.fullmatch(body)
         if state:
-            fields = telemetry(state[2], UI_KEYS, rb"\d{1,10}")
+            fields = telemetry(state[2], UI_KEYS, rb"\d{1,20}")
+            if any(int(value) > ((1 << 64) - 1 if key in (b"wbegin", b"wend", b"wpages") else MAX_SEQ)
+                   for key, value in fields.items()):
+                return
             sequence = int(state[1])
             if b"ws" not in fields or b"frame" not in fields or sequence > MAX_SEQ:
                 return
@@ -591,8 +607,12 @@ class Console:
             return "gpu-stop" if body.endswith(b"55") else "gpu-failed"
         if not self.tag:
             return
-        if NVME_FAILURE.fullmatch(body) or AUDIO.fullmatch(body):
+        if (NVME_FAILURE.fullmatch(body) or NVME_HEALTH.fullmatch(body) or
+                NVME_LINK.fullmatch(body) or AUDIO.fullmatch(body)):
             self.record(row)
+            return
+        if body.startswith(b"[q8b-nvme"):
+            self.record(prefix + b"[q8b-nvme-invalid]")
             return
         if body.startswith(b"[q8b-login] "):
             results = login_results(body)

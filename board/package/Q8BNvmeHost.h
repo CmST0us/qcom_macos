@@ -23,6 +23,16 @@ bool q8b_nvme_read(uint64_t first4k, uint32_t count4k, void *dst);
 bool q8b_nvme_read_previous_log(uint64_t first4k, uint32_t count4k, void *dst);
 bool q8b_nvme_write(uint64_t first4k, uint32_t count4k, const void *src);
 bool q8b_nvme_flush(void);
+// The clean APFS reboot hook arms the final platform callback. Neither
+// normal I/O nor a panic may initiate controller shutdown.
+void q8b_nvme_arm_shutdown(void);
+bool q8b_nvme_shutdown(void);
+
+#ifdef Q8B_BOOT_BENCH
+// Cached diagnostics only. No hardware or blocking I/O on the UART thread.
+bool q8b_nvme_health_status(char *row, unsigned capacity);
+bool q8b_nvme_link_status(char *row, unsigned capacity);
+#endif
 
 // Before the log partition is available, also mirror startup diagnostics
 // to the resident TX-only serial port. The regular log remains authoritative.

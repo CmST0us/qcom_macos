@@ -37,6 +37,9 @@ AUDIO_FILES = {
     AUDIO_CONTENTS + b"Info.plist": 0o644,
     AUDIO_CONTENTS + b"_CodeSignature/CodeResources": 0o644,
 }
+NVME_LOAD_ID = "org.unixnu.q8b.io"
+NVME_LOAD_PROGRAM = "Library/PrivilegedHelperTools/q8b-io"
+COMMISSIONING_AUDIO_FILES = AUDIO_FILES | {NVME_LOAD_PROGRAM.encode(): 0o755}
 AUDIO_FACTORY = "Q8BAudioFactory"
 AUDIO_FACTORY_UUID = "7D6CF329-46EA-4C19-92F7-A644F1925D2F"
 AUDIO_TYPE_UUID = "443ABAB8-E7B3-491A-B985-BEB9187030DB"  # kAudioServerPlugInTypeUUID
@@ -467,7 +470,7 @@ def addon_files(addon, *, diagnostics=None, renderer=False, gpu_mode=0) -> set[b
         raise SystemExit("M4 addon exceeds DarwinBoot bounds or lacks its header")
     names = set()
     components = ADRENO_FILES.get(gpu_mode, RENDER_FILES if renderer else {})
-    extra_modes = RADIO_H4_FILES | AUDIO_FILES
+    extra_modes = RADIO_H4_FILES | COMMISSIONING_AUDIO_FILES
     selected = DIAGNOSTIC_FILES | extra_modes.keys()
     if gpu_mode in ADRENO_FILES:
         selected.update(components)
@@ -607,7 +610,7 @@ def _check_entitlements(signature, index, directory, hashes, special, expected, 
 
 
 def _probe_cdhash(binary, label, signature, offset, *, bundle=None, library=False, entitlements=None):
-    """Bind the signed arm64e executable and its launchd identity to the same CDHash."""
+    """Bind the signed arm64e binary and its signing identifier to the same CDHash."""
     if entitlements is None and label == RENDER_JOB:
         entitlements = {"com.apple.security.cs.allow-jit": True}
     magic, length, slots = struct.unpack_from(">III", signature)
@@ -665,6 +668,14 @@ def _check_audio(entries):
     if not _has_external_symbol(plugin, symtab, end, limit, f"_{AUDIO_FACTORY}\0".encode(), defined=True):
         raise SystemExit(f"Q8BAudio HAL must export {AUDIO_FACTORY}")
     return digest
+
+
+def _check_nvme_load(entries):
+    _, binary = entries.pop(NVME_LOAD_PROGRAM.encode())
+    start, limit, signature, _ = _probe_commands(binary)
+    if not re.search(rb"\bQ8B-NVME-LOAD-1\b", binary[start:limit]):
+        raise SystemExit("Missing Q8B-NVME-LOAD-1 in the signed q8b-io executable")
+    return _probe_cdhash(binary, NVME_LOAD_ID, signature, limit)
 
 
 def _check_radio_h4(entries):
@@ -869,7 +880,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         if commissioning_login:
             expected_files |= LOGINLOG_FILES
         if commissioning_audio:
-            expected_files |= AUDIO_FILES.keys()
+            expected_files |= COMMISSIONING_AUDIO_FILES.keys()
         if files != expected_files:
             raise SystemExit("Unexpected NVMe wired commissioning payload")
     else:
@@ -921,6 +932,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         probes.extend(_check_radio_h4(entries))
     if commissioning_audio:
         probes.append(_check_audio(entries))
+        probes.append(_check_nvme_load(entries))
     if entries:
         raise SystemExit("RAM diagnostic helper and job do not match the selected trial")
     probes.extend(digest for digest, _ in helpers)
@@ -931,7 +943,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if probes and not metal:
         raise SystemExit("RAM diagnostics require the Metal runtime")
     graphics_hashes = 1 if gpu_mode == 4 else 6
-    extra_hashes = (len(RADIO_H4_FILES) if h4_userland else 0) + int(commissioning_audio)
+    extra_hashes = (len(RADIO_H4_FILES) if h4_userland else 0) + 2 * int(commissioning_audio)
     modules, expected = (5, graphics_hashes + len(helpers) + extra_hashes) if metal else (4, 1)
     if len(set(probes)) != len(probes):
         raise SystemExit("M4 helpers must have distinct CDHashes")

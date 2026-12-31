@@ -37,10 +37,11 @@
 +
    void attachStore() {
      if (!gate) return;
-@@ -392,4 +407,12 @@
+@@ -392,4 +407,13 @@
  OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
 
-+extern "C" void q8b_save_checkpoint(void) {
++extern "C" void q8b_save_checkpoint(int poweroff) {
++  if (poweroff) return; // Only an orderly reboot publishes the RAM checkpoint.
 +  NativeRamBlock *disk = __atomic_exchange_n(&checkpointDisk, nullptr, __ATOMIC_ACQ_REL);
 +  if (disk) {
 +    disk->saveCheckpoint();
@@ -50,7 +51,7 @@
 +
  bool NativeRamBlock::start(IOService *provider)
  {
-@@ -504,4 +527,41 @@
+@@ -504,4 +528,41 @@
      if (!published) return false;
      IOLog("[Q8B] RAM Data registered as Virtual Interface / RAM\n");
 +  }
@@ -92,7 +93,7 @@
 +    }
    }
    online = true;
-@@ -703,4 +763,5 @@
+@@ -703,4 +764,5 @@
  void NativeRamBlock::free()
  {
 +  if (snapshot) IOFreeData(snapshot, sizeof(Q8BSnapshot));

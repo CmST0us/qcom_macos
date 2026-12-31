@@ -22,4 +22,10 @@ Build and interface details: [documentation](https://unixnu.com/drivers/sheng-uf
 
 运行期间，NVMe 写入、主备 GPT 复核和 Data 停用时的最终刷新共用同一把锁。复核失败后，驱动在本次启动期间拒绝 Data 和日志写入，读请求仍可提交给就绪的控制器。复核时已在等待的写请求也须重新检查窗口。
 
+**SN530 持续负载。** [控制器](../../package/Q8BNvmeHostController.h)按 Identify 的厂商、型号、功耗状态描述符、进入与退出延迟和温控范围选择策略。仅对匹配的 WD SN530 写入易失特性并回读。PS2 用于有 I/O 的时段，APST 在空闲 50 ms 后允许进入 PS3。若已有空闲表，保留原表。两级温控取 338/343 K 与现有有效阈值中的更低值。
+
+已核实空闲表的 SN530 在常规数据命令之间采样 SMART。控制器和 Data 使用同一块 DMA 中转区，管理读只在上一条命令完成后发起。达到温控区间时，按已完成的读写字节数和自然空闲时间安排短暂休息。旧日志回读与同步请求直接使用各自的路径。所有写命令带 FUA。设备返回可选功能不支持时，主机须核实完成项标识、消费该完成项并确认控制器就绪，才能继续常规 I/O。传输失联、超时和完成项错配触发本次启动内的停机，保留在途 DMA 内存。
+
+**关机与回放。** XNU 正常卸载并排空缓冲后，由[原生卷回调](../../package/BootPayload/NativeRamBlock.cpp)同步 Data。[平台复位入口](../../package/BootReset.c)在正常关机或重启的 PSCI 调用前关闭请求入口，排空单个在途请求，刷新控制器、删除 I/O 队列并等待关机完成。装机版通过串口保留 [SMART 和首错现场](../../../docs/milestones.md#nvme-持续读写与温控)。串口用缓存副本，存储失联时仍能输出证据。
+
 在项目根运行 `python3 -I -B ./board/scripts/test_q8b_nvme_host.py` 验证命令队列和异常处理。用 `python3 -I -B ./board/drivers/ShengUfs/tests/check_q8b_layout.py` 验证历史日志回读和并发关机。安装与回读见[项目说明](../../../README.md)。

@@ -83,6 +83,12 @@ def main():
             run_case(binary, sector, (1 << 33) * sector + 3 * sector, 7, "cid")
         for scenario in ("empty", "multiple", "metadata"):
             run_case(binary, 512, 64 << 20, 3, scenario)
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                        "-O2", "-pthread", "-DQ8B_BOOT_BENCH=1", source, "-o", binary], env=env, check=True)
+        for sector in (512, 4096):
+            for scenario in ("lost-before", "lost-wait", "sn530", "reject", "other", "preconfigured",
+                             "shutdown", "shutdown-stalled", "shutdown-lost", "shutdown-budget"):
+                run_case(binary, sector, 127_984_992_256, 3, scenario)
 
 
 if __name__ == "__main__":

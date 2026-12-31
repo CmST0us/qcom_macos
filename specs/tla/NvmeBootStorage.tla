@@ -11,9 +11,10 @@ LE(a, b) == a.mib < b.mib \/ (a.mib = b.mib /\ a.sector <= b.sector)
 Within(r, w) ==
   /\ LE(w.first, r.first) /\ ~LE(r.limit, r.first) /\ LE(r.limit, w.limit)
 
-VARIABLES sector, size, fault, view, phase, verified, ctrl, cmd, durable, ack
-fixed == <<sector, size, fault>>
-progress == <<phase, verified, ctrl, cmd, durable, ack>>
+VARIABLES sector, size, fault, reply, view, phase, verified, ctrl, cmd, dataRings, durable, ack
+fixed == <<sector, size, fault, reply>>
+writeState == <<cmd, dataRings, durable, ack>>
+progress == <<phase, verified, ctrl, writeState>>
 vars == <<fixed, view, progress>>
 
 Scale == 4096 \div sector
@@ -107,38 +108,64 @@ BootFaults == {"CutAfterBackup", "WrongESP", "ExitFailed", "DisableTimeout",
                "IdentifyChanged", "MixedGPT", "BadNXSB", "WrongRoot", "WrongData", "TwoVolumes"}
 GptChecks == [Data |-> "GptBeforeData", Log |-> "GptBeforeLog", QBH1 |-> "GptBeforeReceipt"]
 GptFaults == {GptChecks[p] : p \in DOMAIN GptChecks}
-IoFaults == {"Empty", "DataOverrun", "LogOverrun", "WrongHeader", "Timeout", "FlushFailed", "LostData"}
+IoFaults == {"Empty", "DataOverrun", "LogOverrun", "WrongHeader", "Timeout", "FlushFailed",
+             "LostBefore", "LostWait", "LostData"}
             \cup GptFaults
+\* One optional queue-0 command per test. A bad CQE or fatal CSTS can
+\* accompany the same status as a benign unsupported feature.
+AdminNext == [Thermal |-> "Mount", SMART |-> "Data"]
+AdminOps == DOMAIN AdminNext
+AdminStatus == [OK |-> 0, InvalidOpcode |-> 1, InvalidField |-> 2,
+                InvalidLog |-> \h109, FixedFeature |-> \h10E,
+                TransferError |-> 4, StraySuccess |-> 0, StrayUnsupported |-> 2, Fatal |-> 2]
+NoCQE == {"Timeout", "ControllerLost"}
+Replies == IF fault \in AdminOps THEN DOMAIN AdminStatus \cup NoCQE ELSE {"OK"}
+AdminFailures == NoCQE \cup {"TransferError", "StraySuccess", "StrayUnsupported", "Fatal"}
+\* Expected last step before PSCI, checked independently of the transition guards.
+ResetFrom == [Panic |-> "Checkpoint", BusyBuffers |-> "Checkpoint",
+              SyncFailed |-> "VolumeSync", PanicArmed |-> "Armed", CannotSleep |-> "Armed",
+              GateTimeout |-> "DrainGate", FinalFlushFailed |-> "FinalFlush",
+              DeleteSQFailed |-> "DeleteSQ", DeleteCQFailed |-> "DeleteCQ",
+              BadCC |-> "CheckSHN", BadCSTS |-> "CheckSHN", BudgetExpired |-> "CheckSHN",
+              SHSTLost |-> "WaitSHST", SHSTFatal |-> "WaitSHST", SHSTTimeout |-> "WaitSHST",
+              Reboot |-> "ShutdownComplete"]
+Reboots == DOMAIN ResetFrom
+ShutdownPrev == [Checkpoint |-> "QBH1", VolumeSync |-> "Checkpoint", Armed |-> "VolumeSync",
+                 DrainGate |-> "Armed", FinalFlush |-> "DrainGate", DeleteSQ |-> "FinalFlush",
+                 DeleteCQ |-> "DeleteSQ", CheckSHN |-> "DeleteCQ", WaitSHST |-> "CheckSHN",
+                 ShutdownComplete |-> "WaitSHST"]
 BadReceipts == {"StaleReceipt", "ForeignReceipt", "OldLogOffset"}
 Success == {"OK", "Dual", "WithUfs", "FirstPage", "Switch", "Update"} \cup BadReceipts
 Switched == fault \in {"Switch", "UpstreamFailed", "DownstreamFailed", "BridgeLost", "Race"}
-Cases == Success \cup Changes \cup BadPlans \cup InstallOps \cup BootFaults \cup IoFaults
-         \cup BadExisting \cup BeforeCommit \cup {"UpdateReadback"}
+Cases == Success \cup Changes \cup BadPlans \cup InstallOps \cup BootFaults \cup IoFaults \cup AdminOps
+         \cup BadExisting \cup BeforeCommit \cup {"UpdateReadback"} \cup Reboots
          \cup {"Race"} \cup (IF size.sector # 0 THEN {"RoundedTail"} ELSE {})
          \cup (IF sector = 512 /\ size.mib > 2097152 THEN {"Lba32"} ELSE {})
 Terminal == {"Rejected", "Resumed"}
 Off == [efi |-> FALSE, queues |-> "None", bound |-> FALSE]
 Firmware == [efi |-> TRUE, queues |-> "UEFI", bound |-> FALSE]
 Native == [efi |-> FALSE, queues |-> "XNU", bound |-> TRUE]
+Retired == [efi |-> FALSE, queues |-> "Retired", bound |-> FALSE]
+Closed == [Off EXCEPT !.queues = "Closed"]  \* Admission closed, shutdown owns the remaining steps.
 Command(op, disk, span, fua) == [op |-> op, disk |-> disk, span |-> span, fua |-> fua]
 NoCommand == Command("None", Target, Span(Page(0), Page(0)), FALSE)
 Synced == durable.op = "Data"
 
 Init ==
-  /\ sector \in {512, 4096} /\ size \in Sizes(sector) /\ fault \in Cases
+  /\ sector \in {512, 4096} /\ size \in Sizes(sector) /\ fault \in Cases /\ reply \in Replies
   /\ view = IF fault \in Changes \cup {"Dual", "WithUfs"} THEN fault ELSE "Solo"
   /\ phase = "Preflight" /\ verified = {} /\ ctrl = Off
-  /\ cmd = NoCommand /\ durable = NoCommand /\ ack = "None"
+  /\ cmd = NoCommand /\ dataRings = 0 /\ durable = NoCommand /\ ack = "None"
 
 Move(next) ==
-  /\ phase' = next /\ UNCHANGED <<verified, ctrl, cmd, durable, ack>>
+  /\ phase' = next /\ UNCHANGED <<verified, ctrl, writeState>>
 Reject == Move("Rejected")
 
 Program ==
   /\ phase = "Program" /\ phase' = "Readback"
   /\ LET op == IF Updating THEN "ESP" ELSE Order[Cardinality(verified) + 1]
      IN cmd' = Command(op, Device, Plan[op], FALSE)
-  /\ UNCHANGED <<verified, ctrl, durable, ack>>
+  /\ UNCHANGED <<verified, ctrl, dataRings, durable, ack>>
 
 Readback ==
   /\ phase = "Readback"
@@ -147,7 +174,7 @@ Readback ==
           /\ phase' = CASE cmd.op = "NXSB" -> "Confirm"
                         [] Updating \/ cmd.op = "Primary" \/ (cmd.op = "Backup" /\ fault = "CutAfterBackup") -> "PowerOn"
                         [] OTHER -> "Program"
-          /\ UNCHANGED <<ctrl, cmd, durable, ack>>
+          /\ UNCHANGED <<ctrl, writeState>>
 
 \* A successful read-only update preflight establishes the installed layout
 \* and all non-ESP prerequisites without issuing an installation write.
@@ -155,7 +182,7 @@ CheckExisting ==
   /\ phase = "Existing"
   /\ IF fault \in BadExisting THEN Reject
      ELSE /\ verified' = Existing /\ phase' = "Confirm"
-          /\ UNCHANGED <<ctrl, cmd, durable, ack>>
+          /\ UNCHANGED <<ctrl, writeState>>
 
 \* Buffer and authenticate ESP (and fresh GPT). No more input is needed
 \* once the sender has checked the sources again and confirmed this plan.
@@ -167,7 +194,7 @@ Confirm ==
 \* On the next cold boot, the last command names the durable QBH1 block.
 PowerOn ==
   /\ phase = "PowerOn" /\ phase' = "UEFI" /\ ctrl' = Firmware
-  /\ UNCHANGED <<verified, cmd, durable, ack>>
+  /\ UNCHANGED <<verified, writeState>>
 EspParent == IF fault = "WrongESP" THEN Peer ELSE Device
 ReceiptDisk == IF fault = "ForeignReceipt" THEN Peer ELSE cmd.disk
 ReceiptAttempt == IF fault = "StaleReceipt" THEN 1 ELSE 2
@@ -180,12 +207,27 @@ Boot ==
   /\ phase = "UEFI"
   /\ IF {"Primary", "Backup"} \subseteq verified /\ EspParent = Target
      THEN /\ ack' = ReadReceipt /\ cmd' = Command("Counter", EspParent, Esp, FALSE)
-          /\ phase' = "Exit" /\ UNCHANGED <<verified, ctrl, durable>>
+          /\ phase' = "Exit" /\ UNCHANGED <<verified, ctrl, dataRings, durable>>
      ELSE Reject
 
 \* ExitBootServices ends Block I/O. Old queues may still DMA until RDY=0.
 Handoff(next, state) ==
-  /\ phase' = next /\ ctrl' = state /\ UNCHANGED <<verified, cmd, durable, ack>>
+  /\ phase' = next /\ ctrl' = state /\ UNCHANGED <<verified, writeState>>
+Stop == Handoff("Stopped", Retired)
+
+\* HCTM follows discovery. A bench SMART sample holds the request gate
+\* before Data uses the shared DMA window. Race visits both boundaries.
+Optional(op) == IF ack = "None" /\ fault \in {op, "Race"} THEN op ELSE AdminNext[op]
+Admin ==
+  /\ phase \in AdminOps /\ ctrl = Native
+  /\ IF reply \in NoCQE THEN Stop
+     ELSE LET \* Collapse the phase, CID, SQID and SQHD checks into one match.
+              matched == reply \notin {"StraySuccess", "StrayUnsupported"}
+              ready == reply # "Fatal"  \* RDY=1, CFS=0 on error
+              status == AdminStatus[reply]
+          IN IF matched /\ (status = 0 \/ (ready /\ status \in {1, 2, \h109, \h10E}))
+             THEN Move(AdminNext[phase]) ELSE Stop
+
 Identify == IF fault = "IdentifyChanged" THEN [Device EXCEPT !.nsid = 2] ELSE Device
 Takeover ==
   \/ /\ phase = "Exit"
@@ -203,7 +245,7 @@ Takeover ==
      /\ Handoff("Identify", [ctrl EXCEPT !.queues = "XNU"])
   \/ /\ phase = "Identify"
      /\ IF Identify = cmd.disk /\ verified = InstallOps /\ fault # "MixedGPT"
-        THEN Handoff("Mount", [ctrl EXCEPT !.bound = TRUE]) ELSE Reject
+        THEN Handoff(Optional("Thermal"), [ctrl EXCEPT !.bound = TRUE]) ELSE Reject
 
 RootParent == IF fault = "WrongRoot" THEN Peer ELSE Device
 \* Each candidate is a writable volume with the expected UUID. Follow
@@ -219,7 +261,7 @@ Recovered == IF fault = "LostData" THEN NoCommand ELSE durable
 Mount ==
   /\ phase = "Mount" /\ ctrl = Native /\ cmd.op = "Counter"
   /\ IF RootParent = cmd.disk /\ Cardinality(Volumes) = 1 /\ NXPages = DataPages
-     THEN Move(IF ack = "None" THEN "Data" ELSE "ReadData") ELSE Reject
+     THEN Move(IF ack = "None" THEN Optional("SMART") ELSE "ReadData") ELSE Reject
 ReadData ==
   /\ phase = "ReadData"
   /\ IF Recovered = Command("Data", Device, ExpectedData, TRUE) THEN Move("Resumed") ELSE Reject
@@ -229,29 +271,53 @@ ReadData ==
 Issue(first, count, offset, length, next) ==
   IF offset >= 0 /\ offset < count /\ length > 0 /\ length <= count - offset
   THEN /\ cmd' = Command(phase, Device, Pages(first + offset, length), TRUE)
+       \* Count SQ doorbells even when a replay would leave cmd identical.
+       /\ dataRings' = IF phase = "Data" THEN dataRings + 1 ELSE dataRings
        /\ phase' = next /\ UNCHANGED <<verified, ctrl, durable, ack>>
   ELSE Reject
 RuntimeIO ==
   \/ /\ phase = "Data"
-     /\ Issue(DataFirst, DataPages, IF fault = "FirstPage" THEN 0 ELSE DataPages - 1,
-              CASE fault = "Empty" -> 0 [] fault = "DataOverrun" -> 2 [] OTHER -> 1, "Drain")
+     /\ IF fault = "LostBefore" THEN Stop
+        ELSE Issue(DataFirst, DataPages, IF fault = "FirstPage" THEN 0 ELSE DataPages - 1,
+                   CASE fault = "Empty" -> 0 [] fault = "DataOverrun" -> 2 [] OTHER -> 1, "Drain")
   \/ /\ phase = "Drain"
-     /\ IF fault = "Timeout" THEN Reject ELSE Move("Flush")
+     /\ IF fault \in {"LostWait", "Timeout"} THEN Stop ELSE Move("Flush")
   \/ /\ phase = "Flush"
-     /\ IF fault = "FlushFailed" THEN Reject
+     /\ IF fault = "FlushFailed" THEN Stop
         ELSE /\ durable' = cmd /\ phase' = "Log"
-             /\ UNCHANGED <<verified, ctrl, cmd, ack>>
+             /\ UNCHANGED <<verified, ctrl, cmd, dataRings, ack>>
   \/ /\ phase = "Log"
      /\ Issue(LogFirst, 8192, 8191, IF fault = "LogOverrun" THEN 2 ELSE 1, "QBH1")
   \/ /\ phase = "QBH1" /\ Synced
-     /\ Issue(LogFirst, 1, IF fault = "WrongHeader" THEN 1 ELSE 0, 1, "PowerOn")
+     /\ Issue(LogFirst, 1, IF fault = "WrongHeader" THEN 1 ELSE 0, 1,
+              IF fault \in Reboots THEN "Checkpoint" ELSE "PowerOn")
+
+\* PSCI proceeds even when shutdown fails. The resident checkpoint arms
+\* once. Closing admission precedes waiting for the last request. Entering
+\* WaitSHST represents the single CC.SHN write after CC/CSTS/deadline checks.
+ShutdownStep(next, failures) == Move(IF fault \in failures THEN "PowerOn" ELSE next)
+Shutdown ==
+  /\ phase \in DOMAIN ShutdownPrev
+  /\ CASE phase = "Checkpoint" -> ShutdownStep("VolumeSync", {"Panic", "BusyBuffers"})
+       [] phase = "VolumeSync" -> ShutdownStep("Armed", {"SyncFailed"})
+       [] phase = "Armed" -> IF fault \in {"PanicArmed", "CannotSleep"} THEN Move("PowerOn")
+                             ELSE Handoff("DrainGate", Closed)
+       [] phase = "DrainGate" -> ShutdownStep("FinalFlush", {"GateTimeout"})
+       [] phase = "FinalFlush" -> ShutdownStep("DeleteSQ", {"FinalFlushFailed"})
+       [] phase = "DeleteSQ" -> ShutdownStep("DeleteCQ", {"DeleteSQFailed"})
+       [] phase = "DeleteCQ" -> ShutdownStep("CheckSHN", {"DeleteCQFailed"})
+       [] phase = "CheckSHN" -> ShutdownStep("WaitSHST", {"BadCC", "BadCSTS", "BudgetExpired"})
+       [] phase = "WaitSHST" -> ShutdownStep("ShutdownComplete", {"SHSTLost", "SHSTFatal", "SHSTTimeout"})
+       [] phase = "ShutdownComplete" -> Move("PowerOn")
 
 \* Recheck and write admission share a lock. A command that waited for a
 \* failed check cannot use either previously published window this boot.
 GptRevoked == phase \in DOMAIN GptChecks /\ fault = GptChecks[phase]
 Runtime ==
-  /\ ctrl = Native
-  /\ IF GptRevoked THEN Reject ELSE RuntimeIO
+  \* The next caller sees the retired controller even if the link recovers.
+  IF ctrl = Retired THEN Reject
+  ELSE /\ ctrl = Native
+       /\ IF GptRevoked THEN Reject ELSE RuntimeIO
 
 \* One topology change can interleave before any further command, including
 \* between a write and its readback, and after XNU has mounted Data.
@@ -263,7 +329,7 @@ Step ==
      /\ IF PlanOK /\ fault \notin {"WrongFingerprint", "WrongPlan"}
            THEN Move(IF Updating THEN "Existing" ELSE "Program") ELSE Reject
   \/ CheckExisting \/ Confirm
-  \/ Program \/ Readback \/ PowerOn \/ Boot \/ Takeover \/ Mount \/ ReadData \/ Runtime
+  \/ Program \/ Readback \/ PowerOn \/ Boot \/ Takeover \/ Admin \/ Mount \/ ReadData \/ Runtime \/ Shutdown
 Next ==
   /\ UNCHANGED fixed
   /\ IF phase \in Terminal THEN UNCHANGED <<view, progress>>
@@ -272,11 +338,13 @@ Next ==
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 TypeOK ==
-  /\ sector \in {512, 4096} /\ size \in Sizes(sector) /\ fault \in Cases
+  /\ sector \in {512, 4096} /\ size \in Sizes(sector) /\ fault \in Cases /\ reply \in Replies
   /\ view \in Changes \cup {"Solo", "Dual", "WithUfs"}
-  /\ phase \in Terminal \cup {"Preflight", "Existing", "Confirm", "Program", "Readback", "PowerOn", "UEFI",
-       "Exit", "Disable", "Upstream", "Downstream", "Start", "Identify", "Mount", "Data", "Drain", "Flush", "Log", "QBH1", "ReadData"}
-  /\ verified \subseteq InstallOps /\ ctrl.queues \in {"None", "UEFI", "XNU"}
+  /\ phase \in Terminal \cup AdminOps \cup DOMAIN ShutdownPrev \cup
+       {"Preflight", "Existing", "Confirm", "Program", "Readback", "PowerOn", "UEFI", "Exit", "Disable",
+        "Upstream", "Downstream", "Start", "Identify", "Mount", "Data", "Drain", "Flush", "Log", "QBH1",
+        "ReadData", "Stopped"}
+  /\ verified \subseteq InstallOps /\ ctrl.queues \in {"None", "UEFI", "XNU", "Retired", "Closed"}
   /\ ctrl.efi \in BOOLEAN /\ ctrl.bound \in BOOLEAN /\ durable.op \in {"None", "Data"}
   /\ ack \in {"None", "Accepted", "Ignored"}
 
@@ -308,7 +376,35 @@ ControllerSafety ==
   /\ (phase \in {"Upstream", "Downstream", "Start"} => ctrl = Off)
   /\ (phase \in {"Upstream", "Downstream"} => Switched)
   /\ (phase = "Identify" => ~ctrl.efi /\ ctrl.queues = "XNU" /\ ~ctrl.bound)
+  /\ (phase \in AdminOps => ctrl = Native /\ cmd.op = "Counter" /\ dataRings = 0)
   /\ (phase \in {"Mount", "Data", "Drain", "Flush", "Log", "QBH1", "ReadData", "Resumed"} => ctrl = Native)
+
+ShutdownSafety ==
+  /\ (phase \in DOMAIN ShutdownPrev =>
+       /\ fault \in Reboots /\ cmd.op = "QBH1" /\ ack = "None"
+       /\ durable = Command("Data", Target, ExpectedData, TRUE)
+       /\ ctrl = (IF phase \in {"Checkpoint", "VolumeSync", "Armed"} THEN Native ELSE Closed))
+  /\ (phase = "WaitSHST" => fault \in {"Reboot", "SHSTLost", "SHSTFatal", "SHSTTimeout"})
+  /\ (phase = "ShutdownComplete" => fault = "Reboot")
+
+\* Expected first failure, independent of submit's status-code checks.
+StopPoint ==
+  CASE reply \in AdminFailures -> fault
+    [] fault = "LostBefore" -> "Data"
+    [] fault \in {"LostWait", "Timeout"} -> "Drain"
+    [] fault = "FlushFailed" -> "Flush"
+    [] OTHER -> "None"
+FirstError ==
+  /\ dataRings \in 0..1
+  /\ (cmd.op = "Data" \/ Synced => dataRings = 1)
+  /\ (StopPoint # "None" =>
+       /\ durable = NoCommand /\ ack = "None" /\ cmd.op \notin {"Log", "QBH1"}
+       /\ (StopPoint \notin {"Drain", "Flush"} => dataRings = 0))
+  /\ (phase = "Stopped" => ctrl = Retired)
+  /\ (ctrl = Retired =>
+       /\ StopPoint # "None" /\ phase \in {"Stopped", "Rejected"}
+       /\ IF StopPoint \in {"Drain", "Flush"} THEN cmd.op = "Data" /\ dataRings = 1
+          ELSE cmd.op = "Counter" /\ dataRings = 0)
 
 WriteIsolation ==
   /\ cmd.disk.bus \notin {"UFS", "SPI"} /\ cmd.disk = Target
@@ -344,25 +440,44 @@ AccessOrder ==
             ELSE phase = "Disable" /\ fault # "DisableTimeout")
       /\ (ctrl'.queues = "XNU" /\ ctrl.queues # "XNU" => phase = "Start" /\ ctrl = Off)
       /\ (ctrl'.bound /\ ~ctrl.bound => phase = "Identify" /\ Identify = Target /\ Pinned)
+      /\ (phase' # phase /\ phase' = "Thermal" => phase = "Identify")
+      /\ (phase' # phase /\ phase' = "SMART" => phase = "Mount")
+      /\ (phase \in AdminOps =>
+            /\ UNCHANGED writeState
+            /\ (Pinned /\ phase' # phase /\ reply \notin AdminFailures => phase' = AdminNext[phase]))
+      /\ (dataRings' # dataRings => phase = "Data" /\ phase' = "Drain" /\ dataRings' = dataRings + 1)
+      /\ (phase = StopPoint => phase' = "Stopped")
+      /\ (ctrl' = Retired => UNCHANGED <<verified, writeState>>)
+      /\ (ctrl = Retired => ctrl' = Retired)
+      /\ (phase' \in DOMAIN ShutdownPrev => phase = ShutdownPrev[phase'])
+      /\ (phase \in DOMAIN ShutdownPrev =>
+            /\ UNCHANGED <<verified, writeState>>
+            /\ IF phase = ResetFrom[fault] THEN phase' = "PowerOn" /\ ctrl' = ctrl
+               ELSE phase' \in DOMAIN ShutdownPrev)
       /\ (durable' # durable => phase = "Flush" /\ ctrl = Native /\ Pinned /\ durable' = cmd)
-      /\ (view \in Changes => UNCHANGED <<verified, ctrl, cmd, durable, ack>>)
-      /\ (GptRevoked => UNCHANGED <<cmd, durable, ack>>)
+      /\ (view \in Changes => UNCHANGED <<verified, ctrl, writeState>>)
+      /\ (GptRevoked => UNCHANGED writeState)
     ]_vars
 
 RaceCoverage ==
   fault = "Race" /\ view = "Solo" /\ phase \notin Terminal \cup {"Preflight"} =>
     \A v \in Changes : ENABLED (Next /\ view' = v)
 Expected ==
-  IF fault \in Success \/ (fault = "Race" /\ view = "Solo") THEN "Resumed" ELSE "Rejected"
+  IF fault \in Success \cup Reboots \/ (fault \in AdminOps /\ reply \notin AdminFailures)
+     \/ (fault = "Race" /\ view = "Solo")
+  THEN "Resumed" ELSE "Rejected"
 Resolves ==
   /\ (phase = "Preflight") ~> (phase = Expected)
   /\ (phase = "Preflight" /\ fault \in InstallOps) ~> (phase = "Readback" /\ cmd.op = fault)
   /\ (phase = "Preflight" /\ fault = "CutAfterBackup") ~> (phase = "UEFI" /\ "Backup" \in verified)
   /\ (phase = "Preflight" /\ fault \in BeforeCommit) ~> (phase = "Confirm")
   /\ (phase = "Preflight" /\ fault = "UpdateReadback") ~> (phase = "Readback" /\ cmd.op = "ESP")
+  /\ (phase = "Preflight" /\ fault \in AdminOps) ~> (phase = fault)
+  /\ (phase = "Preflight" /\ StopPoint # "None") ~> (phase = StopPoint)
   /\ (phase = "Preflight" /\ fault \in IoFaults) ~> (phase = "Data")
   /\ \A p \in DOMAIN GptChecks : (phase = "Preflight" /\ fault = GptChecks[p]) ~> (phase = p)
   /\ (phase = "Preflight" /\ fault = "LostData") ~> (phase = "ReadData" /\ ack = "Accepted")
+  /\ (phase = "Preflight" /\ fault \in Reboots) ~> (fault \in Reboots /\ phase = ResetFrom[fault])
   /\ (view \in Changes) ~> (phase = "Rejected")
 
 =============================================================================

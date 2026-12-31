@@ -323,6 +323,7 @@ class MakeTests(unittest.TestCase):
         self.assertIn(image, plan.recipes["adsp-firmware"].outputs)
         self.assertNotIn(image, kernel.inputs)  # A clean cache is populated by the dependency.
         runtime = plan.recipes["radio-runtime"]
+        self.assertIn(Path("board/runtime/q8b_nvme_load.c"), runtime.inputs)
         self.assertIn(Path("build/adreno/native-runtime/commissioning-audio/kernel.macho.gpuaddon"),
                       runtime.outputs)
         esp = plan.recipes["nvme-audio-esp"]

@@ -18,8 +18,8 @@ from activation_diagnostics import IMAGE_UUID  # noqa: E402
 from resident_package_policy import (ACCOUNT_JOB, ACCOUNT_PROGRAM, AUDIO_BUNDLE, AUDIO_FACTORY, AUDIO_INFO,  # noqa: E402
                            BOOTLOG_JOB, BOOTLOG_PROGRAM,
                            LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM,
-                           MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, RADIO_JOB, RADIO_PROGRAM,
-                           VIDEO_ARGUMENTS, VIDEO_JOB, VIDEO_PROGRAM)
+                           MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, NVME_LOAD_ID, NVME_LOAD_PROGRAM,
+                           RADIO_JOB, RADIO_PROGRAM, VIDEO_ARGUMENTS, VIDEO_JOB, VIDEO_PROGRAM)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
 QCA_BT = TOP / "third_party/QcaBluetooth"
@@ -191,15 +191,20 @@ def host_test(work, dest):
     print("[Q8B MPS] all frame pairs match", hashes.pop())
 
 
-def diagnostic_service(work, label, program, source, flags, *, user=None):
+def diagnostic_program(work, identifier, program, source, flags=(), *, standard="gnu11"):
     tools = work / "helpers"
-    jobs = work / ("agents" if label == MOTION_JOB else "jobs")
-    jobs.mkdir(exist_ok=True)
     tools.mkdir(exist_ok=True)
     probe = tools / Path(program).name
     run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
-        "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", *flags, BOARD / source, "-o", probe)
-    sign(probe, "--identifier", label)
+        f"-std={standard}", "-O2", "-Wall", "-Wextra", "-Werror", *flags, BOARD / source, "-o", probe)
+    sign(probe, "--identifier", identifier)
+    return cdhash(probe)
+
+
+def diagnostic_service(work, label, program, source, flags, *, user=None):
+    digest = diagnostic_program(work, label, program, source, flags)
+    jobs = work / ("agents" if label == MOTION_JOB else "jobs")
+    jobs.mkdir(exist_ok=True)
     job = dict(Label=label, ProgramArguments=["/" + program], RunAtLoad=True,
                ProcessType="Background", LaunchOnlyOnce=True)
     if user:
@@ -211,7 +216,7 @@ def diagnostic_service(work, label, program, source, flags, *, user=None):
         job["ProgramArguments"].append("--ram-motion")
         job.update(ProcessType="Interactive", LimitLoadToSessionType="Aqua")
     (jobs / f"{label}.plist").write_bytes(plistlib.dumps(job))
-    return cdhash(probe)
+    return digest
 
 
 def write_runtime(work, out, hashes, graphics, *, extra_dirs=()):
@@ -508,8 +513,12 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
                 write_runtime(resident_radio, GPU_OUTPUT[gpu] / "commissioning-login",
                               login_hashes, graphics, extra_dirs=h4_dirs)
                 bundle, audio_hash = audio_hal(work)
+                # Manual only. Stage after the last non-audio variant has been written.
+                load_hash = diagnostic_program(resident_radio, NVME_LOAD_ID, NVME_LOAD_PROGRAM,
+                                               "q8b_nvme_load.c", standard="c11")
                 write_runtime(resident_radio, GPU_OUTPUT[gpu] / "commissioning-audio",
-                              [*login_hashes, audio_hash], graphics, extra_dirs=[*h4_dirs, (AUDIO_BUNDLE, bundle)])
+                              [*login_hashes, audio_hash, load_hash], graphics,
+                              extra_dirs=[*h4_dirs, (AUDIO_BUNDLE, bundle)])
             return
         write_runtime(auth, GPU_OUTPUT[gpu] / "auth", base_hashes, graphics)
         if gpu == 4:

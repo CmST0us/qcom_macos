@@ -258,10 +258,12 @@ static void checkAksReplay() {
     };
     args["login-log"] = 0;
     heartbeat();
+    assert(wire.find(row("[q8b-nvme-health] seq=1") + row("[q8b-nvme-link] fault=1")) != std::string::npos);
     assert(!aksReads && wire.find("[q8b-aks]") == std::string::npos);
     args["login-log"] = 1;
     commissioning = false;
     heartbeat();
+    assert(wire.find("[q8b-nvme-") == std::string::npos);
     assert(!aksReads && wire.find("[q8b-aks]") == std::string::npos);
     commissioning = true;
 
@@ -407,6 +409,14 @@ static void residentBoot() {
 }
 
 #ifdef Q8B_BOOT_BENCH
+extern "C" bool q8b_nvme_health_status(char *out, unsigned cap) {
+    return snprintf(out, cap, "[q8b-nvme-health] seq=1") > 0;
+}
+
+extern "C" bool q8b_nvme_link_status(char *out, unsigned cap) {
+    return snprintf(out, cap, "[q8b-nvme-link] fault=1") > 0;
+}
+
 extern "C" int q8b_schedule_reboot() {
     assert(!requested && wire == "!\r\n" + row("ACK 5 OK"));
     requested = true;

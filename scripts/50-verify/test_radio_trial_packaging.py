@@ -535,14 +535,23 @@ class RadioTests(unittest.TestCase):
             runtime.validate_sidecars(current, trust, gpu_mode=4, resident=True)
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires CoreAudio SDK and codesign")
-    def test_commissioning_audio_requires_the_signed_hal_and_its_own_trust_record(self):
+    def test_commissioning_audio_requires_signed_hal_and_manual_nvme_load(self):
         build = runpy.run_path(str(ROOT / "scripts/30-storage/build-graphics-runtime.py"))
         bundle, cdhash = build["audio_hal"](self.root)
         record = struct.pack("<20sI", bytes.fromhex(cdhash), 2)
+        program = "Library/PrivilegedHelperTools/q8b-io"
+        load_hash = build["diagnostic_program"](self.root, runtime.NVME_LOAD_ID, program,
+                                                "q8b_nvme_load.c", standard="c11")
+        load_record = struct.pack("<20sI", bytes.fromhex(load_hash), 2)
+        tool = self.root / "helpers/q8b-io"
+        self.assertTrue(os.access(tool, os.X_OK))
+        self.assertFalse((self.root / "jobs").exists())
+        self.assertFalse((self.root / "agents").exists())
         radio, base = self.radio_fixture(b"[q8b-lan] port=%u service=", resident=True)
         login, log_trust = diagnostic_fixture(runtime.LOGINLOG_JOB, runtime.LOGINLOG_PROGRAM,
                                               login=False, payload=b"login-log=1\0")
-        files, trust = self.radio_h4_fixture({**radio, **login}, base, log_trust[-24:], record)
+        files, trust = self.radio_h4_fixture({**radio, **login}, base, log_trust[-24:], record, load_record)
+        files[program] = (0o755, tool.read_bytes())
         prefix = "Library/Audio/Plug-Ins/HAL/Q8BAudio.driver/Contents/"
         self.assertEqual(bundle.name, "Q8BAudio.driver")
         for path in (bundle / "Contents").rglob("*"):
@@ -558,12 +567,31 @@ class RadioTests(unittest.TestCase):
         options = dict(gpu_mode=4, resident=True, radio=True, bt="h4", lan=True, dpu_mode=3,
                        commissioning_lan=True, commissioning_login=True, commissioning_audio=True)
         addon = addon_fixture(self.root / "addon", files, renderer=False)
-        self.assertEqual(len(runtime.validate_sidecars(addon, trust, **options)), 16)
+        self.assertEqual(len(runtime.validate_sidecars(addon, trust, **options)), 17)
         for flag in ("commissioning_audio", "commissioning_login", "commissioning_lan"):
             with self.subTest(flag=flag), self.assertRaises(SystemExit):
                 runtime.validate_sidecars(addon, trust, **{**options, flag: False})
-        with self.assertRaisesRegex(SystemExit, "trust module"):
-            runtime.validate_sidecars(addon, trust.replace(record, record[:20] + bytes(4)), **options)
+        for item in (record, load_record):
+            with self.subTest(record=item), self.assertRaisesRegex(SystemExit, "trust module"):
+                runtime.validate_sidecars(addon, trust.replace(item, item[:20] + bytes(4)), **options)
+        _, binary = files[program]
+        missing = files.copy()
+        del missing[program]
+        damaged = binary[:24] + bytes([binary[24] ^ 1]) + binary[25:]
+        stale, _ = signed_fixture(runtime.NVME_LOAD_ID, payload=b"Q8B-NVME-LOAD-10\0")
+        wrong_id, _ = signed_fixture(runtime.LOGINLOG_JOB, payload=b"Q8B-NVME-LOAD-1\0")
+        entitled, _ = signed_fixture(runtime.NVME_LOAD_ID, payload=b"Q8B-NVME-LOAD-1\0", entitlement=5)
+        for changed, error in (
+            (missing, "payload"),
+            ({**files, program: (0o700, binary)}, "permissions"),
+            ({**files, program: (0o755, damaged)}, "page hash"),
+            ({**files, program: (0o755, stale)}, "Q8B-NVME-LOAD-1"),
+            ({**files, program: (0o755, wrong_id)}, "signing identifier"),
+            ({**files, program: (0o755, entitled)}, "entitlements"),
+            ({**files, "Library/LaunchDaemons/org.unixnu.q8b.io.plist": (0o644, b"job")}, "payload"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(SystemExit, error):
+                runtime.validate_sidecars(addon_fixture(self.root / "addon", changed, renderer=False), trust, **options)
         for name in ("Info.plist", "_CodeSignature/CodeResources", "MacOS/Q8BAudio"):
             mode, body = files[prefix + name]
             damaged = {**files, prefix + name: (mode, body + b"x")}

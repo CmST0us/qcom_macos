@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Q8BNvmeHost.h"
 #include "Q8BNvmeHostController.h"
-#ifndef Q8B_NVME_HOST_TEST
 #include "Q8BNvmePcie.h"
+#ifndef Q8B_NVME_HOST_TEST
 #include "Q8BUart.h"
 #include "BootTime.h"
 #include <libkern/libkern.h>
@@ -12,6 +12,71 @@
 #include <IOKit/IOLocks.h>
 #include <kern/debug.h>
 #include <machine/machine_routines.h>
+#endif
+
+#ifdef Q8B_BOOT_BENCH
+namespace {
+// The console must remain responsive while the storage worker is blocked
+// or offline. Publish a bounded copy, never borrow its DMA buffer or gate.
+q8b_nvme::Health sample;
+bool sampleBusy, sampleValid;
+Q8BNvmePcieSnapshot initialLink, failedLink;
+bool initialValid, failedValid;
+
+void publishHealth(const q8b_nvme::Health &value) {
+    if (__atomic_test_and_set(&sampleBusy, __ATOMIC_ACQUIRE)) return;
+    sample = value;
+    sampleValid = true;
+    __atomic_clear(&sampleBusy, __ATOMIC_RELEASE);
+}
+
+void captureLink(uint32_t csts, bool failed) {
+    auto &link = failed ? failedLink : initialLink;
+    auto &valid = failed ? failedValid : initialValid;
+    if (q8b_nvme_pcie_snapshot(&link, csts, failed))
+        __atomic_store_n(&valid, true, __ATOMIC_RELEASE);
+}
+}
+
+extern "C" bool q8b_nvme_health_status(char *row, unsigned capacity) {
+    if (__atomic_test_and_set(&sampleBusy, __ATOMIC_ACQUIRE)) return false;
+    const auto h = sample;
+    const bool valid = sampleValid;
+    __atomic_clear(&sampleBusy, __ATOMIC_RELEASE);
+    if (!valid) return false;
+    const int n = snprintf(row, capacity,
+        "[q8b-nvme-health] seq=%u up=%u k=%u peak=%u sensor=%u/%u/%u warning=%x limits=%u/%u"
+        " range=%u/%u hctm=%u/%u ps=%d apst=%d mins=%u/%u events=%u/%u secs=%u/%u"
+        " unsafe=%llu media=%llu errors=%llu read=%llu written=%llu maxus=%u/%u"
+        " ps3=%u/%u idle=%u pauses=%u",
+        h.sequence, h.seconds, h.temperature, h.peak, h.sensor1, h.sensor2, h.hottest, h.warning,
+        h.warningK, h.criticalK, h.minimumK, h.maximumK, h.thermal >> 16, h.thermal & 0xffff,
+        h.powerState, h.apst, h.warningMinutes, h.criticalMinutes, h.transitions1, h.transitions2,
+        h.seconds1, h.seconds2, static_cast<unsigned long long>(h.unsafe),
+        static_cast<unsigned long long>(h.mediaErrors), static_cast<unsigned long long>(h.errors),
+        static_cast<unsigned long long>(h.readBytes >> 20), static_cast<unsigned long long>(h.writtenBytes >> 20),
+        h.slowestReadUs, h.slowestWriteUs, h.entryUs, h.exitUs, h.idleMs, h.pauses);
+    return n > 0 && unsigned(n) < capacity;
+}
+
+extern "C" bool q8b_nvme_link_status(char *row, unsigned capacity) {
+    const bool failed = __atomic_load_n(&failedValid, __ATOMIC_ACQUIRE);
+    if (!failed && !__atomic_load_n(&initialValid, __ATOMIC_ACQUIRE)) return false;
+    const auto &s = failed ? failedLink : initialLink;
+    const int n = snprintf(row, capacity,
+        "[q8b-nvme-link] fault=%u checks=%x csts=%x ltssm=%x irq=%x debug=%x/%x"
+        " parf=%x/%x/%x/%x aer=%x/%x/%x/%x"
+        " rc=%x/%x/%x/%x up=%x/%x/%x/%x down=%x/%x/%x/%x ep=%x/%x/%x/%x bar=%llx/%llx",
+        unsigned(failed), s.flags, s.csts, s.ltssm, s.irq, s.debug0, s.debug1,
+        s.parfStatus, s.coreErrors, s.q2a, s.axi, s.aerUnc, s.aerCor, s.aerRoot, s.aerSource,
+        s.rc.id, s.rc.cmd, s.rc.dev, s.rc.link, s.up.id, s.up.cmd, s.up.dev, s.up.link,
+        s.down.id, s.down.cmd, s.down.dev, s.down.link, s.ep.id, s.ep.cmd, s.ep.dev, s.ep.link,
+        static_cast<unsigned long long>(s.expectedBar0), static_cast<unsigned long long>(s.bar0));
+    return n > 0 && unsigned(n) < capacity;
+}
+#endif
+
+#ifndef Q8B_NVME_HOST_TEST
 
 namespace {
 bool startupTx;
@@ -19,8 +84,13 @@ bool startupTx;
 struct Platform {
     uintptr_t bar;
     static constexpr auto log = q8b_nvme_log;
+#ifdef Q8B_BOOT_BENCH
+    static constexpr auto captureLink = ::captureLink;
+    static constexpr auto publishHealth = ::publishHealth;
+#endif
     static uint64_t nowUs() { return boot_mach_us(mach_absolute_time()); }
     static void delayUs(uint32_t us) { IODelay(us); }
+    static void sleepMs(uint32_t ms) { IOSleep(ms); }
 
     uint32_t read32(uint32_t offset) const {
         const uint32_t value = *reinterpret_cast<volatile uint32_t *>(bar + offset);
@@ -84,9 +154,10 @@ using namespace q8b_nvme;
 Platform platform;
 Controller<Platform> controller;
 IOBufferMemoryDescriptor *window;
-IOLock gate;
-enum : unsigned { Cold, Starting, Started, Failed };
+IOLock requestGate;
+enum : unsigned { Cold, Starting, Started, Failed, Retired };
 unsigned state;
+bool cleanReboot;
 
 // The panic logger uses the serial console. A stopped CPU may own the gate.
 bool canSleep() {
@@ -94,7 +165,7 @@ bool canSleep() {
 }
 
 bool initialize() {
-    IOLockInlineInit(&gate);
+    IOLockInlineInit(&requestGate);
     constexpr IOOptionBits options = static_cast<IOOptionBits>(kIODirectionInOut) |
                                      static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
                                      static_cast<IOOptionBits>(kIOMemoryMapperNone);
@@ -130,12 +201,16 @@ struct Request {
 
     Request() {
         if (!canSleep() || __atomic_load_n(&state, __ATOMIC_ACQUIRE) != Started) return;
-        IOLockLock(&gate);
+        IOLockLock(&requestGate);
+        if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != Started) {
+            IOLockUnlock(&requestGate);
+            return;
+        }
         owned = true;
     }
 
     ~Request() {
-        if (owned) IOLockUnlock(&gate);
+        if (owned) IOLockUnlock(&requestGate);
     }
 };
 } // namespace
@@ -187,4 +262,29 @@ extern "C" bool q8b_nvme_write(uint64_t first4k, uint32_t count4k, const void *s
 extern "C" bool q8b_nvme_flush(void) {
     Request request;
     return request.owned && controller.flush();
+}
+
+extern "C" void q8b_nvme_arm_shutdown(void) {
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == Started)
+        __atomic_store_n(&cleanReboot, true, __ATOMIC_RELEASE);
+}
+
+extern "C" bool q8b_nvme_shutdown(void) {
+    if (!canSleep() || !__atomic_exchange_n(&cleanReboot, false, __ATOMIC_ACQ_REL)) return false;
+    unsigned expected = Started;
+    if (!__atomic_compare_exchange_n(&state, &expected, Retired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return false;
+    // No further callers can enter. Drain the single active transfer.
+    // Even a failed shutdown keeps the DMA window pinned through PSCI.
+    const uint64_t deadline = platform.nowUs() + kShutdownBudgetUs;
+    while (!IOLockTryLock(&requestGate)) {
+        if (platform.nowUs() >= deadline) {
+            q8b_nvme_log("[q8b-nvme] shutdown waiting for request gate\n");
+            return false;
+        }
+        platform.sleepMs(1);
+    }
+    const bool done = controller.shutdown(deadline);
+    IOLockUnlock(&requestGate);
+    return done;
 }

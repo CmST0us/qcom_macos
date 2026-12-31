@@ -4,7 +4,10 @@
 // -radxa-dragon-q8b.dts,-el2.dtso} (BSD-3-Clause), drivers/clk/qcom/
 // gcc-sc8280xp.c (GPL-2.0-only), drivers/pci/controller/dwc/{pcie-qcom,
 // pcie-designware,pcie-designware-host}.c (GPL-2.0). See also Linux
-// 86624b718f94 for local DBI/iATU access with the outbound blocker armed.
+// 86624b718f94 for the outbound range blocker. SC8280XP's Q2A Link Down
+// blocker can also block DBI. See radxa/kernel d054b30afa13 pcie-qcom.c,
+// cfg_sc8280xp_link_down, qcom_pcie_block_link_down_accesses and
+// qcom_pcie_fill_dump_buf (lines 1390-1412, 1680-1686 and 1899-1903).
 // TLMM layout: pinctrl-sc8280xp.c (GPL-2.0-only), GPIO135/142/143/145.
 // Cross-check: MisaZhu/ewokos.hardwares 9d88d110f784 (Apache-2.0),
 // qcom/8gen3/system/libs/bsp/src/{pcie,nvme}.c, Q8B firmware apertures.
@@ -79,12 +82,14 @@ bool mapWindow(Window &window, uint64_t pa, unsigned length) {
     return ml_vtophys(window.va + length - 1) == pa + length - 1;
 }
 
-uint64_t pair(const Window &w, unsigned offset) {
+template <typename Registers>
+uint64_t pair(const Registers &w, unsigned offset) {
     const uint32_t lo = w.read(offset);
     return (uint64_t(w.read(offset + 4)) << 32) | lo;
 }
 
-bool matches(const Window &w, unsigned offset, uint32_t mask, uint32_t bits) {
+template <typename Registers>
+bool matches(const Registers &w, unsigned offset, uint32_t mask, uint32_t bits) {
     const uint32_t value = w.read(offset);
     return value != UINT32_MAX && (value & mask) == bits;
 }
@@ -101,7 +106,8 @@ struct Translation {
     uint64_t base, end, target;
     uint32_t type, ctrl;
 
-    bool read(const Window &dbi, unsigned off, bool trace) {
+    template <typename Registers>
+    bool read(const Registers &dbi, unsigned off, bool trace) {
         ctrl = dbi.read(off + 4);
         if (ctrl == UINT32_MAX) return false;
         if (!(ctrl & high)) return true;
@@ -133,13 +139,50 @@ struct Translation {
     }
 };
 
+// Inspect the unrolled page once for all the addresses in a snapshot. A
+// cached bank alone cannot prove that another bank hasn't started overlapping.
+struct OutboundMap {
+    Translation banks[8];
+
+    template <typename Registers>
+    bool read(const Registers &dbi, bool trace) {
+        unsigned off = Outbound::atuOffset;
+        for (auto &bank : banks) {
+            if (!bank.read(dbi, off, trace)) return false;
+            off += 0x200;
+        }
+        return true;
+    }
+
+    // BAR0 always has a nonzero bus address. Zero selects a config lookup.
+    unsigned slot(uint64_t address, unsigned bytes, uint64_t barBus = 0) const {
+        unsigned found = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const Translation &t = banks[i];
+            if (!(t.ctrl & high) || t.base >= address + bytes || t.end < address) continue;
+            if (found || t.base > address || t.end < address + bytes - 1) return 0;
+            if (!barBus) {
+                if (!t.config(address)) return 0;
+            } else {
+                const uint64_t start = address < mem64 ? mem32 : mem64;
+                const uint64_t limit = address < mem64 ? mem64 : memEnd;
+                if (t.type || t.ctrl != high || t.base < start || t.end >= limit ||
+                    t.target != barBus - (address - t.base)) return 0;
+            }
+            found = Outbound::atuOffset + i * 0x200;
+        }
+        return found;
+    }
+};
+
 struct Port {
     Window gcc, pins, parf, dbi, upstream, downstream, ep, bar;
     uint64_t dbiPa, barBus, barPa, dmaPa;
     uint32_t epId, dmaBytes, capLo, capHi, version;
-    unsigned cfgSlot, cfg1Slot, express, barBytes;
+    unsigned cfgSlot, cfg1Slot, memSlot, express, barBytes;
     bool rootKnown, endpointKnown, wideBar, ready;
     bool enabledUpstream, enabledDownstream;
+    Q8BNvmePcieSnapshot fault;
 
     bool running(unsigned offset, unsigned vote = 0, unsigned bit = 0) const {
         const uint32_t v = gcc.read(offset);
@@ -167,11 +210,14 @@ struct Port {
                pair(parf, 0x350) == dbiPa && pair(parf, 0x634) == dbiPa + Outbound::atuOffset;
     }
 
-    bool trained() const {
-        if (!localDecoder()) return false;
+    static bool trainedState(uint32_t ltssm) {
         // LTSSM enabled, no flush. A trained idle link may be in L1.
-        const uint32_t state = parf.read(0x1b0) & 0x93f;
+        const uint32_t state = ltssm & 0x93f;
         return state == 0x111 || state == 0x114;
+    }
+
+    bool trained() const {
+        return localDecoder() && trainedState(parf.read(0x1b0));
     }
 
     bool permitted(uint64_t base, unsigned bytes) const {
@@ -189,21 +235,27 @@ struct Port {
         return true;
     }
 
-    bool rootIdentity() const {
+    template <typename Registers>
+    static bool rootIdentity(const Registers &regs) {
         // The same DWC core reports ff000000 before software class fixup
         // on PCIe3a. Require the Qualcomm ID, type-1 header and Root Port.
-        const uint32_t cls = dbi.read(8);
-        return dbi.read(0) == rootId && (cls >> 8 == 0x060400 || cls == 0xff000000) &&
-               matches(dbi, 0xc, 0x7f0000, 0x10000) && matches(dbi, 0x70, 0xff00ff, 0x420010);
+        const uint32_t cls = regs.read(8);
+        return regs.read(0) == rootId && (cls >> 8 == 0x060400 || cls == 0xff000000) &&
+               matches(regs, 0xc, 0x7f0000, 0x10000) && matches(regs, 0x70, 0xff00ff, 0x420010);
     }
 
-    bool link() const {
-        if (!trained() || !rootIdentity()) return false;
-        const uint32_t buses = dbi.read(0x18), status = dbi.read(0x80) >> 16;
+    static bool rootLink(uint32_t buses, uint32_t link) {
+        const uint32_t status = link >> 16;
         const unsigned speed = status & 15, width = (status >> 4) & 63;
         return (buses & 0xffff) == 0x100 && (buses & 0xff0000) &&
                (status & 0x2800) == 0x2000 && speed >= 1 && speed <= 3 &&
                (width == 1 || width == 2 || width == 4);
+    }
+
+    bool link() const {
+        if (!trained() || !rootIdentity(dbi)) return false;
+        const uint32_t buses = dbi.read(0x18);
+        return rootLink(buses, dbi.read(0x80));
     }
 
     bool root() {
@@ -240,18 +292,19 @@ struct Port {
               dbi.read(0xc), dbi.read(4), dbi.read(0x70), dbi.read(0x78), dbi.read(0x80), dbi.read(0x18),
               dbi.read(0x20), dbi.read(0x24), dbi.read(0x28), dbi.read(0x2c),
               dbi.read(0x10), dbi.read(0x14));
-        rootKnown = rootIdentity();
+        rootKnown = rootIdentity(dbi);
         return (rootKnown && link()) || fail("root/link");
     }
 
     // SC8280XP has no dma-ranges offset. A live inbound MEM translation
     // must also be identity for this stream. BAR match and address aliases
     // cannot be validated as a flat DMA aperture. Leave all banks untouched.
-    bool inbound(bool trace = false) const {
+    template <typename Registers>
+    bool inbound(const Registers &regs, bool trace = false) const {
         bool translated = false;
         for (unsigned off = 0x1100; off < 0x2000; off += 0x200) {
             Translation t;
-            if (!t.read(dbi, off, trace)) return false;
+            if (!t.read(regs, off, trace)) return false;
             if (!(t.ctrl & high)) continue;
             if (t.ctrl != high || (t.type & ~extended) || t.target != t.base) return false;
             if (t.base >= dmaPa + dmaBytes || t.end < dmaPa) continue;
@@ -266,22 +319,10 @@ struct Port {
     // configuration. Never probe an address with missing or ambiguous routing.
     bool route(uint64_t address, unsigned bytes, bool config, bool trace = false) {
         if (!link() || !permitted(address, bytes)) return false;
-        unsigned found = 0;
-        for (unsigned off = Outbound::atuOffset; off < 0x2000; off += 0x200) {
-            Translation t;
-            if (!t.read(dbi, off, trace)) return false;
-            if (!(t.ctrl & high) || t.base >= address + bytes || t.end < address) continue;
-            if (found || t.base > address || t.end < address + bytes - 1) return false;
-            if (config) {
-                if (!t.config(address)) return false;
-            } else {
-                const uint64_t start = address < mem64 ? mem32 : mem64;
-                const uint64_t limit = address < mem64 ? mem64 : memEnd;
-                if (t.type || t.ctrl != high || t.base < start || t.end >= limit ||
-                    t.target != barBus - (address - t.base)) return false;
-            }
-            found = off;
-        }
+        OutboundMap map;
+        if (!map.read(dbi, trace)) return false;
+        const unsigned found = map.slot(address, bytes, config ? 0 : barBus);
+        if (!config) memSlot = found;
         if (config && address == cfg) cfgSlot = found;
         if (config && address != cfg) {
             if (cfg1Slot && cfg1Slot != found) return false;
@@ -298,15 +339,31 @@ struct Port {
 
     // Mu PciBusDxe can clear BME on every PCI bridge at ExitBootServices.
     // Configuration and downstream memory decode remain valid in that state.
+    template <typename Registers>
+    static bool bridgeConfig(const Registers &bridge, uint32_t buses, unsigned portType,
+                             Q8BNvmePcieFunction &sample) {
+        sample.id = bridge.read(0);
+        if (sample.id != asm1182 || (bridge.read(8) >> 8) != 0x060400 ||
+            !matches(bridge, 0xc, 0x7f0000, 0x10000)) return false;
+        sample.cmd = bridge.read(4);
+        return sample.cmd != UINT32_MAX && (sample.cmd & memory) &&
+               matches(bridge, 0x18, 0xffffff, buses) &&
+               matches(bridge, 0x80, 0xf000ff, (portType << 20) | 0x10) &&
+               matches(bridge, 0x3c, 1u << 22, 0);
+    }
+
     // Only use DLLLA when the port advertises link active reporting.
-    static bool bridgeLive(const Window &bridge, uint32_t buses, unsigned portType) {
-        if (bridge.read(0) != asm1182 || (bridge.read(8) >> 8) != 0x060400 ||
-            !matches(bridge, 0xc, 0x7f0000, 0x10000) || !matches(bridge, 4, memory, memory) ||
-            !matches(bridge, 0x18, 0xffffff, buses) || !matches(bridge, 0x80, 0xf000ff, (portType << 20) | 0x10) ||
-            !matches(bridge, 0x3c, 1u << 22, 0)) return false;
-        const uint32_t caps = bridge.read(0x8c), status = bridge.read(0x90) >> 16;
+    static bool bridgeLink(uint32_t caps, uint32_t link) {
+        const uint32_t status = link >> 16;
         return caps != UINT32_MAX && !(status & 0x800) && (status & 15) && (status & 0x3f0) &&
                (!(caps & (1u << 20)) || (status & 0x2000));
+    }
+
+    static bool bridgeLive(const Window &bridge, uint32_t buses, unsigned portType) {
+        Q8BNvmePcieFunction sample;
+        if (!bridgeConfig(bridge, buses, portType, sample)) return false;
+        const uint32_t caps = bridge.read(0x8c);
+        return bridgeLink(caps, bridge.read(0x90));
     }
 
     bool throughUpstream() const {
@@ -334,7 +391,7 @@ struct Port {
             if (&w == &downstream) return configLive();
             // Even after loss of DLL, a reachable port can close upstream
             // forwarding. Reopening always requires a trained live link.
-            return bits ? link() : localDecoder() && rootIdentity();
+            return bits ? link() : localDecoder() && rootIdentity(dbi);
         };
         if (!accessible()) return false;
         const uint16_t old = uint16_t(w.read(4));
@@ -438,7 +495,8 @@ struct Port {
         return fail("drain");
     }
 
-    bool bridgeCovers(const Window &bridge, uint64_t last) const {
+    template <typename Registers>
+    bool bridgeCovers(const Registers &bridge, uint64_t last) const {
         const uint32_t mem = bridge.read(0x20);
         const uint64_t base = uint64_t(mem & 0xfff0) << 16;
         const uint64_t end = (mem & 0xfff00000u) | 0xfffff;
@@ -523,7 +581,7 @@ struct Port {
         return route(cfg, 4096, true) &&
                (!upstream.va || (route(downstreamCfg, 4096, true) && route(switchedCfg, 4096, true))) &&
                route(barPa, barBytes, false) &&
-               inbound() && barValid() && matches(dbi, 4, memory | master, memory | rootMaster) &&
+               inbound(dbi) && barValid() && matches(dbi, 4, memory | master, memory | rootMaster) &&
                (!rootMaster || !upstream.va ||
                 (matches(upstream, 4, master, master) && matches(downstream, 4, master, master))) &&
                matches(ep, 4, memory | master | noIntx, memory | epMaster | noIntx) &&
@@ -590,7 +648,7 @@ struct Port {
 
     bool start() {
         if (!root() || !endpoint()) return false;
-        if (!inbound(true)) return fail("inbound-dma");
+        if (!inbound(dbi, true)) return fail("inbound-dma");
         if (!mapBar() || !haltController()) return false;
         if (!validDma(dmaPa, dmaBytes) || !resources(0, 0) || !stable() ||
             !matches(bar, 0x14, 1, 0) || !matches(bar, 0x1c, 3, 0)) return fail("pre-master");
@@ -601,6 +659,199 @@ struct Port {
         q8b_nvme_log("[q8b-nvme-pcie] ready dma=direct bytes=%u cmd=%x/%x\n",
               dmaBytes, dbi.read(4), ep.read(4));
         return true;
+    }
+};
+
+// The SC8280XP Q2A blocker also covers local DBI and unrolled iATU.
+// Recheck PARF before each access. Stop for the rest of this sample even
+// if a transient link fault clears. Q2A/AXI debug values are evidence,
+// never a signal to resume transactions (pcie-qcom.c:2156-2165).
+struct SnapshotDbi {
+    const Port &p;
+    Q8BNvmePcieSnapshot &s;
+
+    bool allowed() const {
+        if (s.flags & Q8B_PCIE_BLOCKED) return false;
+        constexpr uint32_t linkDown = 1u << 1, resetFlush = 1u << 12;
+        const uint32_t status = p.parf.read(0x230);
+        const uint32_t ltssm = p.parf.read(0x1b0);
+        const uint32_t irq = p.parf.read(0x224);
+        // PARF_STATUS.FLUSH_COMPLETED is also set in healthy L0 (0x8b40).
+        // PARF_LTSSM.FLUSH_MODE, checked by trainedState(), indicates an
+        // active flush. See the SC8280XP Q2A recovery sequence in pcie-qcom.c.
+        const bool safe = status != UINT32_MAX && Port::trainedState(ltssm) && !(irq & (linkDown | resetFlush));
+        if (!(s.flags & Q8B_PCIE_PARF) || !safe) {
+            s.ltssm = ltssm;
+            s.irq = irq;
+            s.parfStatus = status;
+            s.coreErrors = p.parf.read(0x3c0);
+            s.q2a = p.parf.read(0x610);
+            s.axi = p.parf.read(0x630);
+            s.flags |= Q8B_PCIE_PARF;
+        }
+        if (!safe) s.flags |= Q8B_PCIE_BLOCKED;
+        return safe;
+    }
+
+    uint32_t read(unsigned off) const {
+        return allowed() ? p.dbi.read(off) : UINT32_MAX;
+    }
+
+    bool configLiveAt(uint64_t address, unsigned slot) const {
+        Translation t;
+        return p.localDecoder() && p.permitted(address, 4096) && slot &&
+               t.read(*this, slot, false) && (t.ctrl & high) && t.config(address);
+    }
+};
+
+// Linux dw_pcie_other_conf_map_bus() documents the race between a link
+// check and the following TLP. Check the route at each hop and the local
+// link before each config read. Never retry a failed downstream access.
+constexpr uint32_t phyUp = 1u << 4, training = 1u << 29; // DWC PORT_LINK_DEBUG1
+
+struct LiveConfig {
+    const SnapshotDbi &dbi;
+    const Window &device;
+    uint32_t downCaps;
+    mutable bool failed = false;
+
+    bool live() const {
+        return matches(dbi, 0x72c, phyUp | training, phyUp) &&
+               matches(dbi, 0x80, 0x28000010, 0x20000000) && dbi.allowed();
+    }
+
+    uint32_t read(unsigned off) const {
+        if (failed || !live()) {
+            failed = true;
+            return UINT32_MAX;
+        }
+        const Port &p = dbi.p;
+        if (&device == &p.ep && p.upstream.va) {
+            const uint32_t link = p.downstream.read(0x90);
+            if ((link & 0x10) || !Port::bridgeLink(downCaps, link)) {
+                dbi.s.down.link = link;
+                dbi.s.flags &= ~uint32_t(Q8B_PCIE_DOWN_LINK);
+                return UINT32_MAX;
+            }
+            if (!live()) return UINT32_MAX;
+        }
+        const uint32_t value = device.read(off);
+        failed = value == UINT32_MAX;
+        return value;
+    }
+};
+
+struct Capture {
+    const Port &p;
+    Q8BNvmePcieSnapshot &s;
+    SnapshotDbi dbi{p, s};
+
+    // Only follow aligned extended capabilities inside the local DBI config
+    // area. DWC port logic starts at 0x700. Read status before any config TLP.
+    void rootErrors() const {
+        unsigned off = 0x100;
+        for (unsigned i = 0; i < 8 && off >= 0x100 && off <= 0x6c8 && !(off & 3); ++i) {
+            const uint32_t header = dbi.read(off);
+            if (!header || header == UINT32_MAX || !(header & 0xf0000)) return;
+            if (uint16_t(header) == 1) { // PCI_EXT_CAP_ID_ERR
+                s.aerUnc = dbi.read(off + 4);
+                s.aerCor = dbi.read(off + 0x10);
+                s.aerRoot = dbi.read(off + 0x30);
+                s.aerSource = dbi.read(off + 0x34);
+                if (s.aerUnc != UINT32_MAX && s.aerCor != UINT32_MAX &&
+                    s.aerRoot != UINT32_MAX && s.aerSource != UINT32_MAX) s.flags |= Q8B_PCIE_AER;
+                return;
+            }
+            const unsigned next = header >> 20;
+            if (next <= off) return;
+            off = next;
+        }
+    }
+
+    void routes() const {
+        if (p.inbound(dbi) && matches(p.parf, 0x3d4, snoop, snoop)) s.flags |= Q8B_PCIE_DMA;
+        OutboundMap map;
+        if (!map.read(dbi, false)) return;
+        if (p.cfgSlot && map.slot(cfg, 4096) == p.cfgSlot && p.permitted(cfg, 4096))
+            s.flags |= Q8B_PCIE_CFG0;
+        if (p.upstream.va && p.cfg1Slot && map.slot(downstreamCfg, 4096) == p.cfg1Slot &&
+            map.slot(switchedCfg, 4096) == p.cfg1Slot && p.permitted(downstreamCfg, 4096) &&
+            p.permitted(switchedCfg, 4096)) s.flags |= Q8B_PCIE_CFG1;
+        if (p.memSlot && map.slot(p.barPa, p.barBytes, p.barBus) == p.memSlot &&
+            p.permitted(p.barPa, p.barBytes)) s.flags |= Q8B_PCIE_MEM;
+    }
+
+    bool bridge(const Window &w, Q8BNvmePcieFunction &sample, uint32_t &caps) const {
+        const bool up = &w == &p.upstream;
+        const LiveConfig view{dbi, w, 0};
+        if (!dbi.configLiveAt(up ? cfg : downstreamCfg, up ? p.cfgSlot : p.cfg1Slot) ||
+            !Port::bridgeConfig(view, up ? 0x040201 : 0x030302, up ? 5 : 6, sample)) return false;
+        sample.dev = view.read(0x88);
+        if (sample.dev == UINT32_MAX) return false;
+        caps = view.read(0x8c);
+        if (caps == UINT32_MAX) return false;
+        if (!p.bridgeCovers(view, p.barBus + p.barBytes - 1) || view.failed) return false;
+        if (sample.cmd & master) s.flags |= up ? Q8B_PCIE_UP_CFG : Q8B_PCIE_DOWN_CFG;
+        sample.link = view.read(0x90);
+        if ((sample.link & 0x10) || !Port::bridgeLink(caps, sample.link)) return false;
+        s.flags |= up ? Q8B_PCIE_UP_LINK : Q8B_PCIE_DOWN_LINK;
+        return sample.cmd & master;
+    }
+
+    void endpoint(uint32_t downCaps) const {
+        if (s.csts == UINT32_MAX || !dbi.configLiveAt(p.upstream.va ? switchedCfg : cfg,
+                                                     p.upstream.va ? p.cfg1Slot : p.cfgSlot)) return;
+        const LiveConfig view{dbi, p.ep, downCaps};
+        s.ep.id = view.read(0);
+        if (s.ep.id != p.epId || (view.read(8) >> 8) != 0x010802 ||
+            !matches(view, 0xc, 0xff0000, 0) || !matches(view, p.express, 0xf000ff, 0x10)) return;
+        s.ep.cmd = view.read(4);
+        if (s.ep.cmd == UINT32_MAX) return;
+        s.ep.dev = view.read(p.express + 8);
+        if (s.ep.dev == UINT32_MAX) return;
+        s.ep.link = view.read(p.express + 0x10);
+        if ((s.ep.link & 0x10) || !Port::bridgeLink(0, s.ep.link)) return;
+        if ((s.ep.cmd & (memory | master | noIntx)) == (memory | master | noIntx))
+            s.flags |= Q8B_PCIE_EP_CFG;
+        s.bar0 = view.read(0x10);
+        if (s.bar0 == UINT32_MAX) return;
+        if (p.wideBar) s.bar0 |= uint64_t(view.read(0x14)) << 32;
+        if (s.bar0 == s.expectedBar0) s.flags |= Q8B_PCIE_BAR;
+    }
+
+    void run() const {
+        s.expectedId = p.epId;
+        s.expectedBar0 = p.barBus | (p.wideBar ? 4u : 0u);
+        if (p.upstream.va) s.flags |= Q8B_PCIE_SWITCHED;
+        if (!p.powered() || !dbi.allowed() || !p.localDecoder() || !Port::rootIdentity(dbi)) return;
+        s.rc.id = rootId;
+        s.rc.cmd = dbi.read(4);
+        s.rc.dev = dbi.read(0x78);
+        s.rc.link = dbi.read(0x80);
+        s.debug0 = dbi.read(0x728);
+        s.debug1 = dbi.read(0x72c);
+        const uint32_t buses = dbi.read(0x18);
+        rootErrors();
+        routes();
+        if (s.rc.cmd != UINT32_MAX && s.rc.dev != UINT32_MAX &&
+            (s.rc.cmd & (memory | master)) == (memory | master) &&
+            (!p.upstream.va || (buses & 0xffffff) == 0x040100) &&
+            matches(dbi, 0x3c, 1u << 22, 0) && p.bridgeCovers(dbi, p.barBus + p.barBytes - 1))
+            s.flags |= Q8B_PCIE_RC_CFG;
+        if ((s.flags & Q8B_PCIE_BLOCKED) ||
+            (s.debug1 & (phyUp | training)) != phyUp || (s.rc.link & 0x10) ||
+            !Port::rootLink(buses, s.rc.link)) return;
+        s.flags |= Q8B_PCIE_RC_LINK;
+        if (!(s.flags & Q8B_PCIE_RC_CFG) || !(s.flags & Q8B_PCIE_CFG0)) return;
+        // A fatal AER can precede the Link Down IRQ (pcie-qcom.c:2150).
+        if ((s.aerRoot & (1u << 6)) || (s.aerUnc & (1u << 5)) || (s.rc.dev & (1u << 18))) return;
+        uint32_t downCaps = 0;
+        if (p.upstream.va) {
+            uint32_t upCaps;
+            if (!bridge(p.upstream, s.up, upCaps) || !(s.flags & Q8B_PCIE_CFG1) ||
+                !bridge(p.downstream, s.down, downCaps)) return;
+        }
+        endpoint(downCaps);
     }
 };
 
@@ -632,4 +883,23 @@ extern "C" uintptr_t q8b_nvme_pcie_start(uint64_t dmaPa, uint32_t dmaBytes) {
     }
     __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
     return result;
+}
+
+extern "C" bool q8b_nvme_pcie_snapshot(Q8BNvmePcieSnapshot *out, uint32_t csts, bool firstFault) {
+    if (!out || __atomic_exchange_n(&busy, 1u, __ATOMIC_ACQUIRE)) return false;
+    const bool ready = port.ready;
+    if (port.fault.flags & Q8B_PCIE_FAULT) {
+        *out = port.fault;
+        out->flags |= Q8B_PCIE_REPLAY;
+    } else if (ready) {
+        *out = {};
+        out->csts = csts;
+        Capture{port, *out}.run();
+        if (firstFault || csts == UINT32_MAX) {
+            out->flags |= Q8B_PCIE_FAULT;
+            port.fault = *out;
+        }
+    }
+    __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
+    return ready;
 }
