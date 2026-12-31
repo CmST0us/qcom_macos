@@ -323,7 +323,7 @@ class Plan(Workspace):
                     sources.extend(("third_party/QcaBluetooth", "board/package/Q8BBtAddress.h",
                                     "board/scripts/q8b_radio.py", "board/scripts/q8b_ax210_fw.py",
                                     IPSW / "141-22233-021.dmg", *bluetooth))
-                    variants = ("radio", "radio-h4", "resident-radio-h4")
+                    variants = ("radio", "radio-h4", "resident-radio-h4", "commissioning-login")
                 if name == "video-runtime":
                     args.append("--video")
                     variants = tuple(prefix + suffix for prefix in ("video", "video-radio", "video-radio-h4")

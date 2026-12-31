@@ -63,6 +63,16 @@ class BoardShutdown(unittest.TestCase):
 
 
 class UartDebugConsole(unittest.TestCase):
+    def test_native_detail_is_bounded_and_uses_the_standard_frame(self):
+        uart = monitor.__globals__
+        packet = uart["command"]("detail 1280 720", TAG, 18)
+        self.assertEqual(packet[16:24], struct.pack("<BBHHxx", 3, 1, 1280, 720))
+        for invalid in ("1281 0", "0 721", "-1 720", "1280 -1", "0"):
+            with self.assertRaises(ValueError):
+                uart["command"]("detail " + invalid, TAG, 19)
+        self.assertEqual(self.replay(live(0), "detail 640 720\n", frame(1, 640), row("ACK 1 OK")), [(1, 3, 1)])
+        self.assertEqual(self.files["frame-42.png"], self.files["preview-1-42-640x360.png"])
+
     def replay(self, *events, short_write=False, guide=None, on_shutdown=None):
         # Bytes are board chunks, strings are stdin chunks, numbers advance the clock.
         stdin = SimpleNamespace()

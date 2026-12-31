@@ -85,9 +85,14 @@ extern "C" bool q8b_ethernet_receive(const uint8_t *, unsigned) { return false; 
 extern "C" unsigned q8b_ethernet_take(uint8_t *, unsigned) { return 0; }
 extern "C" int q8b_input_report(bool, const uint8_t *) { return 0; }
 extern "C" unsigned q8b_display_generation() { return 42; }
-extern "C" unsigned q8b_display_preview(uint16_t *out, unsigned scale) {
-    assert(scale == 6);
-    memset(out, 0x51, 320 * 180 * 2);
+extern "C" unsigned q8b_display_preview(uint16_t *out, unsigned scale, unsigned left, unsigned top) {
+    if (scale == 1) {
+        assert(left == 1280 && top == 720);
+        memset(out, 0x51, 640 * 360 * 2);
+    } else {
+        assert(scale == 6 && !left && !top);
+        memset(out, 0x51, 320 * 180 * 2);
+    }
     return 42;
 }
 
@@ -213,6 +218,30 @@ static void residentBoot() {
     sendLanReports();
     assert(wire == row(offline) + row(online));
     wire.clear();
+    assert(!q8b_console_login_enabled());
+    args["login-log"] = args["q8b-nvme"] = args["q8b-radio"] = 1;
+    assert(q8b_console_login_enabled());
+    for (auto &entry : args) {
+        const auto prior = entry.second;
+        entry.second = 0;
+        if (entry.first != "q8b-hid") assert(!q8b_console_login_enabled());
+        entry.second = prior;
+    }
+    q8b_console_login_note("test");
+    loginReport.send();
+    loginReport.send();
+    assert(wire == row("test"));
+    wire.clear();
+    uint8_t detail[8] = {3, 1, 0, 5, 208, 2};
+    assert(dispatch(detail));
+    assert(wire.find("FRAME 0 42 640 360 ") != std::string::npos);
+    wire.clear();
+    for (unsigned offset : {2, 4, 6, 7}) {
+        ++detail[offset];
+        assert(!dispatch(detail));
+        --detail[offset];
+    }
+    assert(wire.empty());
     auto send = [](unsigned seq, unsigned opcode, bool stale = false, bool bad = false) {
         Command request = {{'Q','8','I','1'}, {}, seq, {uint8_t(opcode), 1}, 0};
         memcpy(request.tag, stale ? "11223344" : tag + 4, 8);

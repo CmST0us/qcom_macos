@@ -29,8 +29,12 @@ DEFAULT_LEGACY_ARGS = (
 )
 
 
-def commissioning_args(boot_args, *, nvme, radio=False):
+def commissioning_args(boot_args, *, nvme, radio=False, login_log=False):
     args = boot_args.encode("ascii")
+    if any(word.partition("=")[0] == "login-log" for word in boot_args.split()):
+        raise ValueError("正式参数包含登录诊断开关")
+    if login_log and not (nvme and radio):
+        raise ValueError("--login-log 需要 --nvme --radio")
     if radio:
         if not nvme:
             raise ValueError("--radio 装机诊断仅支持独立 NVMe 模式")
@@ -50,6 +54,8 @@ def commissioning_args(boot_args, *, nvme, radio=False):
                 raise ValueError(f"装机参数冲突或重复: {option.decode()}")
         args += b" q8b-radio=1 q8b-wlan=1 bt-transport-override=1 no-lc=1 awdl=1 log-wifi=1"
     args += b" q8b-commission=1 log-sys=1"
+    if login_log:
+        args += b" login-log=1"
     if nvme:
         if any(word.partition("=")[0] == "log-sys" for word in boot_args.split()):
             raise ValueError("NVMe 正式参数已包含 log-sys")
@@ -95,12 +101,14 @@ def verify_nvme_copy(image, info, kernel, vroot):
     RELEASE["verify_vroot"](roots, vroot, kernel)
 
 
-def build(release, *, nvme=False, radio=False):
+def build(release, *, nvme=False, radio=False, login_log=False):
     original = release / "esp.img"
     if nvme:
         info = nvme_receipt(original)
         source_sha = info["sha256"]
         output = OUT / ("nvme-radio-esp.img" if radio else "nvme-esp.img")
+        if login_log:
+            output = OUT / "nvme-login-esp.img"
     else:
         if radio:
             raise ValueError("--radio 装机诊断仅支持独立 NVMe 模式")
@@ -111,7 +119,7 @@ def build(release, *, nvme=False, radio=False):
             raise ValueError("装机诊断需要原生 APFS Data 发布包")
         source_sha = info["sha256"]["esp.img"]
         output = OUTPUT
-    args = commissioning_args(info["native_graphics"]["boot_args"], nvme=nvme, radio=radio)
+    args = commissioning_args(info["native_graphics"]["boot_args"], nvme=nvme, radio=radio, login_log=login_log)
     kernel = (WORK / "kernel/kernel.macho").read_bytes()
     expected = json.loads((WORK / "kernel/kernel.json").read_bytes())["candidate_sha256"]
     if hashlib.sha256(kernel).hexdigest() != expected:
@@ -127,11 +135,17 @@ def build(release, *, nvme=False, radio=False):
         RELEASE["policy"].validate_radio_kernel(kernel, wlan=True, h4=True, lan=True)
         if b"AX210-PCIe" not in kernel:
             raise ValueError("装机内核缺少 AX210-PCIe 无线驱动")
-        addon = (RESIDENT_RADIO_RUNTIME / "kernel.macho.gpuaddon").read_bytes()
-        trust = (RESIDENT_RADIO_RUNTIME / "kernel.macho.trustcache").read_bytes()
-        orig_trust = (RESIDENT_RADIO_RUNTIME / "original.trustcache").read_bytes()
+        runtime = RESIDENT_RADIO_RUNTIME
+        if login_log:
+            if b"[q8b-login] up=" not in kernel or b"login-log\0" not in kernel:
+                raise ValueError("装机内核缺少登录诊断")
+            runtime = runtime.with_name("commissioning-login")
+        addon = (runtime / "kernel.macho.gpuaddon").read_bytes()
+        trust = (runtime / "kernel.macho.trustcache").read_bytes()
+        orig_trust = (runtime / "original.trustcache").read_bytes()
         RELEASE["policy"].validate_sidecars(addon, trust, resident=True, gpu_mode=4, dpu_mode=3,
-                                           radio=True, bt="h4", lan=True, commissioning_lan=True)
+                                           radio=True, bt="h4", lan=True, commissioning_lan=True,
+                                           commissioning_login=login_log)
         if hashlib.sha256(orig_trust).hexdigest() != info["native_graphics"]["original_trustcache_sha256"]:
             raise ValueError("常驻无线运行时的 original.trustcache 与发布包不符")
         radio_updates = [("kernel.macho.gpuaddon", addon), ("kernel.macho.trustcache", trust)]
@@ -173,9 +187,10 @@ if __name__ == "__main__":
     parser.add_argument("--release", type=Path, required=True)
     parser.add_argument("--nvme", action="store_true", help="从独立 NVMe 发布目录读取 esp.img 和 esp.json")
     parser.add_argument("--radio", action="store_true", help="启用 NVMe 常驻无线 (Wi-Fi + H4 蓝牙) 装机诊断")
+    parser.add_argument("--login-log", action="store_true", help="前十分钟回传本次启动的登录阶段与公开错误码")
     os.umask(0o077)
     try:
         options = parser.parse_args()
-        build(options.release, nvme=options.nvme, radio=options.radio)
+        build(options.release, nvme=options.nvme, radio=options.radio, login_log=options.login_log)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         raise SystemExit(f"[Resident] {error}") from error

@@ -30,7 +30,7 @@ extern "C" bool q8b_radio_join(const uint8_t *, unsigned);
 #include "Q8BDpu.h"
 extern "C" unsigned q8b_gpu_status(char *, unsigned);
 #endif
-extern "C" unsigned q8b_display_preview(uint16_t *, unsigned);
+extern "C" unsigned q8b_display_preview(uint16_t *, unsigned, unsigned, unsigned);
 extern "C" unsigned q8b_display_generation();
 extern "C" int q8b_input_report(bool, const uint8_t *);
 #ifdef Q8B_BOOT_BENCH
@@ -158,21 +158,28 @@ bool line(const char *message, bool shutdown = false) {
 #ifdef Q8B_BOOT_BENCH
 // The helper runs independently of UART frame transfers. Keep the latest
 // complete report for each port until the console owns the wire again.
-struct LanReport {
+struct ConsoleReport {
     bool busy;
     char text[256];
+
+    void update(const char *row) {
+        if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) return;
+        snprintf(text, sizeof text, "%s", row);
+        __atomic_clear(&busy, __ATOMIC_RELEASE);
+    }
+    void send() {
+        if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) return;
+        char copy[sizeof text];
+        memcpy(copy, text, sizeof copy);
+        text[0] = 0;
+        __atomic_clear(&busy, __ATOMIC_RELEASE);
+        if (copy[0]) line(copy);
+    }
 };
-LanReport lanReports[2];
+ConsoleReport lanReports[2], loginReport;
 
 void sendLanReports() {
-    for (auto &report : lanReports) {
-        if (__atomic_test_and_set(&report.busy, __ATOMIC_ACQUIRE)) continue;
-        char text[sizeof report.text];
-        memcpy(text, report.text, sizeof text);
-        report.text[0] = 0;
-        __atomic_clear(&report.busy, __ATOMIC_RELEASE);
-        if (text[0]) line(text);
-    }
+    for (auto &report : lanReports) report.send();
 }
 #endif
 
@@ -361,15 +368,21 @@ unsigned encode(const uint8_t *source, unsigned size, uint8_t *dest, unsigned ca
     return written;
 }
 
-bool preview(unsigned scale) {
-    if (scale != 3 && scale != 6) return false;
-    const unsigned size = (1920 / scale) * (1080 / scale) * 2;
+bool preview(const uint8_t *data) {
+    unsigned scale = data[1], left = 0, top = 0;
+    if (scale == 1) {
+        left = data[2] | (data[3] << 8);
+        top = data[4] | (data[5] << 8);
+        if (left > 1280 || top > 720 || data[6] || data[7]) return false;
+    } else if (scale != 3 && scale != 6) return false;
+    const unsigned width = scale == 6 ? 320 : 640, height = scale == 6 ? 180 : 360;
+    const unsigned size = width * height * 2;
     const unsigned capacity = size + 4096;
     auto *pixels = static_cast<uint16_t *>(IOMallocData(size));
     if (!pixels) return false;
     unsigned frame = 0;
     for (unsigned attempt = 0; !frame && attempt < 15; ++attempt) {
-        frame = q8b_display_preview(pixels, scale);
+        frame = q8b_display_preview(pixels, scale, left, top);
         if (!frame) IOSleep(11);
     }
     auto *output = frame ? static_cast<uint8_t *>(IOMallocData(capacity)) : nullptr;
@@ -379,7 +392,7 @@ bool preview(unsigned scale) {
     if (length) {
         char header[96];
         snprintf(header, sizeof header, "FRAME %u %u %u %u %u %08x",
-                 sequence, frame, 1920 / scale, 1080 / scale, length, (unsigned)crc32(0, output, length));
+                 sequence, frame, width, height, length, (unsigned)crc32(0, output, length));
         ok = line(header) && sendBytes(output, length);
         sendBytes((const uint8_t *)"\r\n", 2);
     }
@@ -408,7 +421,7 @@ bool dispatch(const uint8_t *data) {
     }
 #endif
     if (data[0] == 4) return networkCommand(data);
-    if (data[0] == 3) return preview(data[1]);
+    if (data[0] == 3) return preview(data);
     uint8_t report[8] = {};
     if (data[0] == 1) {
         if (data[2] < 4 || data[2] > 0x65) return false;
@@ -519,7 +532,10 @@ void console(void *, wait_result_t) {
                 if (!failures) sendRadioStatus(false);
                 if (!failures && q8b_lan_status(message, sizeof message)) line(message);
 #ifdef Q8B_BOOT_BENCH
-                if (!failures && commissioning) sendLanReports();
+                if (!failures && commissioning) {
+                    sendLanReports();
+                    loginReport.send();
+                }
 #endif
 #endif
 #ifdef Q8B_BUILD_ADRENO
@@ -581,10 +597,28 @@ extern "C" void q8b_console_lan_note(const char *row) {
     if (!commissioning || strncmp(row, prefix, sizeof prefix - 1)) return;
     const unsigned port = row[sizeof prefix - 1] - '0';
     if (port > 1 || row[sizeof prefix] != ' ') return;
-    auto &report = lanReports[port];
-    if (__atomic_test_and_set(&report.busy, __ATOMIC_ACQUIRE)) return;
-    snprintf(report.text, sizeof report.text, "%s", row);
-    __atomic_clear(&report.busy, __ATOMIC_RELEASE);
+    lanReports[port].update(row);
+#else
+    (void)row;
+#endif
+}
+
+extern "C" int q8b_console_login_enabled() {
+#if defined(Q8B_BOOT_BENCH) && defined(Q8B_BUILD_RADIO)
+    uint64_t attempt = 0;
+    unsigned enabled = 0, nvme = 0, radio = 0;
+    return PE_parse_boot_argn("login-log", &enabled, sizeof enabled) && enabled == 1 &&
+           PE_parse_boot_argn("q8b-nvme", &nvme, sizeof nvme) && nvme == 1 &&
+           PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1 &&
+           PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt) && benchBoot(attempt);
+#else
+    return 0;
+#endif
+}
+
+extern "C" void q8b_console_login_note(const char *row) {
+#if defined(Q8B_BOOT_BENCH) && defined(Q8B_BUILD_RADIO)
+    if (commissioning && q8b_console_login_enabled()) loginReport.update(row);
 #else
     (void)row;
 #endif

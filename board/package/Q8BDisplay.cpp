@@ -364,13 +364,17 @@ struct DisplayRead {
     }
 };
 
-extern "C" unsigned q8b_display_preview(uint16_t *pixels, unsigned divisor) {
-    if (!pixels || (divisor != 3 && divisor != 6) ||
-        __atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 10 || !scanout) return 0;
+extern "C" unsigned q8b_display_preview(uint16_t *pixels, unsigned divisor, unsigned left, unsigned top) {
+    if (!pixels || __atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 10 || !scanout) return 0;
+    const bool detail = divisor == 1;
+    if (detail) {
+        if (left > 1280 || top > 720) return 0;
+    } else if ((divisor != 3 && divisor != 6) || left || top) return 0;
     DisplayRead read;
     if (!read.pixels) return 0;
-    for (unsigned y = 0; y < 1080; y += divisor) {
-        for (unsigned x = 0; x < 1920; x += divisor) {
+    const unsigned bottom = detail ? top + 360 : 1080, right = detail ? left + 640 : 1920;
+    for (unsigned y = top; y < bottom; y += divisor) {
+        for (unsigned x = left; x < right; x += divisor) {
             uint32_t p = read.pixels[y * 1920 + x];
             *pixels++ = (uint16_t)(((p >> 8) & 0xf800) | ((p >> 5) & 0x7e0) | ((p >> 3) & 31));
         }

@@ -486,6 +486,10 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
                 res_helper = radio_service(resident_radio)
                 write_runtime(resident_radio, GPU_OUTPUT[gpu] / "resident-radio-h4",
                               [*hashes, res_helper, *h4_hashes], graphics, extra_dirs=h4_dirs)
+                for folder, name in (("jobs", LOGINLOG_JOB + ".plist"), ("helpers", Path(LOGINLOG_PROGRAM).name)):
+                    shutil.copy2(auth / folder / name, resident_radio / folder / name)
+                write_runtime(resident_radio, GPU_OUTPUT[gpu] / "commissioning-login",
+                              [*hashes, res_helper, *h4_hashes, loginlog], graphics, extra_dirs=h4_dirs)
             return
         write_runtime(auth, GPU_OUTPUT[gpu] / "auth", base_hashes, graphics)
         if gpu == 4:

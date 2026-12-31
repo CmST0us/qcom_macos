@@ -174,7 +174,8 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
         raise SystemExit("Unsupported resident graphics mode")
     graphics = graphics_args(gpu_mode, dpu_mode)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
-                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-boot", "q8b-commission", "q8b-login-trace", "lab"} | RADIO_SELECTORS
+                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-boot", "q8b-commission", "q8b-login-trace",
+                 "login-log", "lab"} | RADIO_SELECTORS
     if gpu_mode == 4 and not legacy:
         storage = f"q8b-apfs=1 log-reserve={FULL.log_reserve_mib}"
         forbidden.add("data-init-empty")
@@ -805,7 +806,7 @@ def _check_adreno_binaries(files, entries, gpu_mode):
 def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False, motion=False,
                       radio=False, usb_bt=False, trial_flags=None, require_renderer=False, gpu_mode=0, resident=False,
                       dpu_mode=0, bt="probe", lan=False, video=False, video_4k60=False,
-                      video_hdr10=False, commissioning_lan=False) -> set[bytes]:
+                      video_hdr10=False, commissioning_lan=False, commissioning_login=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
     if type(video_4k60) is not bool or (video_4k60 and not video):
@@ -826,10 +827,15 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     h4_userland = radio and bt == "h4"
     entries = {}
     files = addon_files(addon, diagnostics=entries, renderer=require_renderer, gpu_mode=gpu_mode)
+    if commissioning_login and not commissioning_lan:
+        raise SystemExit("Login diagnostics require the NVMe commissioning profile")
     if commissioning_lan:
         if not (resident and gpu_mode == 4 and h4_userland and lan) or motion or video or usb_bt:
             raise SystemExit("NVMe wired commissioning requires the resident radio H4 profile")
-        if files != NATIVE_FILES.keys() | RADIO_FILES | RADIO_H4_FILES.keys():
+        expected_files = NATIVE_FILES.keys() | RADIO_FILES | RADIO_H4_FILES.keys()
+        if commissioning_login:
+            expected_files |= LOGINLOG_FILES
+        if files != expected_files:
             raise SystemExit("Unexpected NVMe wired commissioning payload")
     else:
         validate_gpu_addon(files, gpu_mode, resident=resident, motion=motion, radio=radio, h4=h4_userland, video=video)
@@ -845,7 +851,9 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         helpers.append(_check_diagnostic(entries, BOOTLOG_JOB, BOOTLOG_PROGRAM))
     if login or auth:
         helpers.append(_check_diagnostic(entries, ACCOUNT_JOB, ACCOUNT_PROGRAM, user="nobody"))
-    if auth:
+    if commissioning_login and b"login-log=1\0" not in entries[LOGINLOG_PROGRAM.encode()][1]:
+        raise SystemExit("Rebuild radio-runtime with commissioning login diagnostics")
+    if auth or commissioning_login:
         helpers.append(_check_diagnostic(entries, LOGINLOG_JOB, LOGINLOG_PROGRAM))
     if gpu_mode == 4 and auth:
         _, binary = entries[METAL_TEST_PROGRAM.encode()]

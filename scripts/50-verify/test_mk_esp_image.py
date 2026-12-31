@@ -159,8 +159,15 @@ class AdrenoEspTests(unittest.TestCase):
 
     def test_radio_keeps_display_probe_and_ethernet(self):
         base = "q8b-nvme=1 offline-legacy-register=1 vmm-hide=WindowServer vsync=60"
+        traced = bench.commissioning_args(base, nvme=True, radio=True, login_log=True)
+        self.assertEqual(traced.split().count(b"login-log=1"), 1)
+        with self.assertRaises(ValueError):
+            bench.commissioning_args(base, nvme=True, login_log=True)
+        with self.assertRaises(ValueError):
+            bench.commissioning_args(base + " login-log=1", nvme=True, radio=True)
         for suffix in ("", " q8b-lan=1"):
             args = bench.commissioning_args(base + suffix, nvme=True, radio=True)
+            self.assertNotIn(b"login-log=", args)
             for option in (b"offline-legacy-register=1", b"q8b-lan=1", b"q8b-radio=1"):
                 self.assertEqual(args.split().count(option), 1)
         for conflict in (" q8b-lan=0", " q8b-lan=1 q8b-lan=1", " offline-legacy-register=0"):

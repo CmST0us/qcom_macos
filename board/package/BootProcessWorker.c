@@ -15,6 +15,9 @@ extern unsigned q8b_activation_exits(void);
 extern void q8b_activation_report_capture(unsigned exits);
 extern void q8b_bootlog_capture(void);
 extern void q8b_loginlog_capture(void);
+extern int q8b_console_login_enabled(void);
+extern void q8b_commission_login_capture(void);
+static int commission_login;
 static unsigned started;
 static unsigned stacks, memory;
 
@@ -36,7 +39,9 @@ static void capture_worker(void *argument, wait_result_t result) {
       PE_parse_boot_argn("data-persist", &persist, sizeof persist) && persist == 0 &&
       PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1;
   const int login_trial = ram_login || (stacks == 1 && memory == 1 && q8b_persistent_login());
-  if (reports) {
+  if (commission_login) {
+    clock_interval_to_deadline(30, NSEC_PER_SEC, &next_summary);
+  } else if (reports) {
     clock_interval_to_deadline(50, NSEC_PER_SEC, &next_summary);
     printf("[Q8B] activation-report enabled\n");
   } else if (login_trial) {
@@ -48,7 +53,11 @@ static void capture_worker(void *argument, wait_result_t result) {
       if (memory == 1) q8b_footprint_capture();
       if (stacks == 1) boot_process_capture(reports);
       // An ordinary service can report an error without crashing.
-      if ((reports || login_trial) && summary_checks < 16 && mach_absolute_time() >= next_summary) {
+      if (commission_login && mach_absolute_time() >= next_summary) {
+        q8b_commission_login_capture();
+        if (++summary_checks >= 120) break;
+        clock_interval_to_deadline(6, NSEC_PER_SEC, &next_summary);
+      } else if ((reports || login_trial) && summary_checks < 16 && mach_absolute_time() >= next_summary) {
         ++summary_checks;
         if (reports) q8b_bootlog_capture();
         else q8b_loginlog_capture();
@@ -72,13 +81,15 @@ static void capture_worker(void *argument, wait_result_t result) {
     assert_wait_timeout((event_t)&started, THREAD_UNINT, 2000, NSEC_PER_MSEC);
     thread_block(THREAD_CONTINUE_NULL);
   }
+  thread_terminate(current_thread());
 }
 
 void boot_process_start(void) {
   if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
   PE_parse_boot_argn("boot-ui-trace", &stacks, sizeof stacks);
   PE_parse_boot_argn("q8b-uart", &memory, sizeof memory);
-  if (stacks != 1 && memory != 1) return;
+  commission_login = q8b_console_login_enabled();
+  if (stacks != 1 && memory != 1 && !commission_login) return;
   thread_t thread;
   if (kernel_thread_start_priority(capture_worker, NULL, MINPRI_KERNEL, &thread) == KERN_SUCCESS) {
     thread_deallocate(thread);

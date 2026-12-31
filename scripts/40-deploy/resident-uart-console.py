@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """监听一次 Q8B 常驻启动。调试 ESP 首次收到 LIVE 后开放键鼠、预览和有序重启。"""
 import argparse
+from collections import deque
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import tc9563_lan_verify as lan  # noqa: E402
 from setup_assistant_guide import SetupGuide  # noqa: E402
 TIMEOUT = TRIAL_UART["REQUEST_TIMEOUT"]
 MAX_SEQ = (1 << 32) - 1
+MAX_KEYS = 64
 TAGGED = re.compile(rb"Q8B (q8b-[0-9a-f]{8}) (.+)")
 RECEIPT = re.compile(
     rb"Q8B (?:(q8b-[0-9a-f]{8}) )?QBH1 attempt=0x([0-9a-f]{16}) ready=(\d{1,10}) "
@@ -26,7 +28,26 @@ RECEIPT = re.compile(
 FRAME = re.compile(rb"FRAME (\d{1,10}) (\d{1,10}) (\d{3}) (\d{3}) (\d{1,6}) ([0-9a-f]{8})")
 LIVE = re.compile(rb"LIVE (\d{1,10}) \[q8b-ui\] (.+)")
 ACK = re.compile(rb"ACK (\d{1,10}) (OK|ERR)")
-HELP = "small / frame / key 键名 / shift 键名 / move x y / click x y / restart / quit"
+HELP = "small / frame / detail x y / key 键名 / shift 键名 / move x y / click x y / restart / quit"
+LOGIN = re.compile(rb"\[q8b-login\] up=(\d{1,4}) status=([0-5]) scanned=(\d{1,5}) kinds=([0-9a-f]{1,9}) "
+                   rb"od=(\d{1,5}) pam=(\d{1,5}) account=(\d{1,5})")
+
+
+def login_evidence(body):
+    match = LOGIN.fullmatch(body)
+    if not match:
+        return False
+    uptime, status, scanned, mask, od, pam, account = match.groups()
+    kinds = int(mask, 16)
+    if not 0 < int(uptime) <= 1440 or int(scanned) > 65536 or kinds >= 1 << 34 or kinds & 1:
+        return False
+    if kinds.bit_count() > int(scanned) or (int(status) and int(scanned)):
+        return False
+    return ((not int(od) or bool(kinds & ((1 << 1) | (1 << 22)))) and
+            (not int(pam) or bool(kinds & (1 << 7))) and
+            (not int(account) or bool(kinds & (1 << 9))))
+
+
 UI_KEYS = set(b"ws login setup finder dock systemui render chooser usb uerr udev urx ukbd umouse "
               b"uopen uke upe frame free wire ram fail restart "
               b"createerr geterr acctdone acctstatus".split())
@@ -121,6 +142,11 @@ class Console:
         self.attempt = None
         self.sequence = 0
         self.last_live = None
+        self.live_deadline = 0
+        self.last_lock = None
+        self.partial = bytearray()
+        # The head stays in place until its own ACK. No other request owns this queue.
+        self.keys = deque()
         self.pending = None
         self.expected = None
         self.frame = None
@@ -135,8 +161,36 @@ class Console:
         self.log.flush()
         print(line.decode("ascii"), flush=True)
 
+    def clear_keys(self):
+        self.keys.clear()
+        self.partial.clear()
+
+    def manual(self, lines):
+        overflow = False
+        for text in lines:
+            if text == "quit":
+                return "quit"
+            if not text or overflow:
+                continue
+            parts = text.lower().split()
+            if len(parts) == 2 and parts[0] in ("key", "shift") and parts[1] in TRIAL_UART["KEYS"]:
+                if len(self.keys) >= MAX_KEYS:
+                    self.clear_keys()
+                    print("按键队列已满，已丢弃待发按键", flush=True)
+                    overflow = True
+                    continue
+                self.keys.append(" ".join(parts))
+                if len(self.keys) > 1:
+                    continue
+            else:
+                self.clear_keys()
+            self.send(text)
+        if self.header or self.restarting or self.stopping or (self.pending is not None and not self.keys):
+            self.partial.clear()
+
     def send(self, text, *, guided=False):
         if not self.tag or self.restarting or self.stopping:
+            self.clear_keys()
             return
         text = text.lower()
         if not guided and text == "help":
@@ -144,8 +198,10 @@ class Console:
             return
         if not guided and self.guide:
             self.guide.stop("收到手动命令")
+        now = time.monotonic()
         if (self.pending is not None or self.header or self.last_live is None or
-                time.monotonic() - self.last_live > TIMEOUT):
+                now - self.last_live > TIMEOUT or (self.keys and now >= self.live_deadline)):
+            self.clear_keys()
             if not guided:
                 print("请等待新的 LIVE 或当前请求的 ACK", flush=True)
             return
@@ -159,6 +215,7 @@ class Console:
                 packet = TRIAL_UART["command"](text, self.tag, sequence)
             except ValueError:
                 # int() can include a private argument in ValueError.
+                self.clear_keys()
                 print(HELP, flush=True)
                 return
         self.sequence = sequence
@@ -166,17 +223,21 @@ class Console:
             raise ValueError("串口短写，已停止本轮发送")
         self.pending = sequence
         self.guided = text if guided else None
-        self.expected = TRIAL_UART["PREVIEWS"].get(text)
+        self.expected = TRIAL_UART["preview_dimensions"](text)
         self.restarting = text == "restart"
         self.deadline = time.monotonic() + TIMEOUT
 
     def expire(self):
-        if time.monotonic() < self.deadline:
+        now = time.monotonic()
+        if now >= self.live_deadline:
+            self.clear_keys()
+        if now < self.deadline:
             return
         if self.header:
             # A partial binary reply has no safe text boundary for rediscovery.
             raise ValueError("画面接收超时，已停止本轮发送")
         if self.pending is not None:
+            self.clear_keys()
             if self.guided and self.guide:
                 self.guide.stop("串口请求超时")
             self.pending = self.guided = self.frame = self.expected = self.last_live = None
@@ -208,6 +269,8 @@ class Console:
             row = bytes(self.buffer[:end]).rstrip(b"\r")
             del self.buffer[:end + 1]
             result = self.line(row)
+            if self.header or self.restarting or self.stopping:
+                self.clear_keys()
             if result is not None:
                 return result
 
@@ -260,17 +323,25 @@ class Console:
         state = LIVE.fullmatch(body)
         if state:
             fields = telemetry(state[2], UI_KEYS, rb"\d{1,10}")
-            if b"ws" not in fields or b"frame" not in fields or int(state[1]) > MAX_SEQ:
+            sequence = int(state[1])
+            if b"ws" not in fields or b"frame" not in fields or sequence > MAX_SEQ:
                 return
             self.tag = tag.decode()
+            if fields.get(b"restart", b"0") != b"0":
+                self.restarting = True
             # A lost ACK is ambiguous. Reopen only when the board confirms
             # processing our sequence and explicitly reports no queued reboot.
-            if (self.restarting and self.pending is None and int(state[1]) >= self.sequence
+            if (self.restarting and self.pending is None and sequence >= self.sequence
                     and fields.get(b"restart") == b"0"):
                 self.restarting = False
                 print("板端确认重启未调度，可重新发送命令", flush=True)
-            self.sequence = max(self.sequence, int(state[1]))
+            if sequence > self.sequence:
+                # An intervening request outside this console may have changed focus.
+                self.clear_keys()
+                self.sequence = sequence
             self.last_live = time.monotonic()
+            # ACKs refresh request liveness, but only a real heartbeat authorizes more keys.
+            self.live_deadline = self.last_live + TIMEOUT
             sanitized = b"[q8b-ui] " + counters(fields)
             self.record(prefix + b"LIVE " + state[1] + b" " + sanitized)
             if self.guide:
@@ -287,6 +358,16 @@ class Console:
             return "gpu-stop" if body.endswith(b"55") else "gpu-failed"
         if not self.tag:
             return
+        if body.startswith(b"[q8b-login] "):
+            if login_evidence(body):
+                self.record(row)
+                lock = body.rsplit(b"=", 1)[-1]
+                if lock in (b"1024", b"1025") and lock != self.last_lock:
+                    self.last_lock = lock
+                    self.clear_keys()
+                    reason = "账户暂时锁定" if lock == b"1024" else "账户已锁定"
+                    print(f"{reason}，已停止待发按键。请查看登录窗口中的恢复提示。", flush=True)
+            return
         if body.startswith(LAN_PREFIX):
             if lan_evidence(body[len(LAN_PREFIX):]):
                 self.record(row)
@@ -296,7 +377,10 @@ class Console:
             self.record(row)
             self.last_live = time.monotonic()
             if ack[2] == b"ERR":
+                self.clear_keys()
                 self.restarting = False
+            elif self.keys:
+                self.keys.popleft()
             if self.guided and self.guide:
                 if self.guided == "small":
                     if ack[2] == b"OK" and self.frame:
@@ -344,7 +428,7 @@ def monitor(fd, output, *, save_frames=False, guide_mode="off"):
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="commissioning-", dir=output))
         log = stack.enter_context((output / "boot.log").open("ab"))
         console = Console(fd, log, Path(directory), output=output, save_frames=save_frames, guide=guide)
-        partial = bytearray()
+        stack.callback(console.clear_keys)
         readers = [fd]
         if sys.stdin is not None:
             readers.append(sys.stdin)
@@ -365,20 +449,21 @@ def monitor(fd, output, *, save_frames=False, guide_mode="off"):
                     stack.enter_context(TRIAL_UART["quiet_input"](sys.stdin))
                     interactive = True
             if sys.stdin in ready:
-                lines = TRIAL_UART["read_commands"](sys.stdin, partial)
+                lines = TRIAL_UART["read_commands"](sys.stdin, console.partial)
                 if lines is None:
+                    console.clear_keys()
                     readers.remove(sys.stdin)
                     continue
                 # Discard input from before the first LIVE instead of replaying
                 # it when switching from passive listening to commissioning.
-                if not attached or len(partial) > 1024:
-                    partial.clear()
+                if not attached or len(console.partial) > 1024:
+                    console.clear_keys()
                     continue
-                for text in lines:
-                    if text == "quit":
-                        return "quit"
-                    if text:
-                        console.send(text)
+                if console.manual(lines) == "quit":
+                    return "quit"
+            # A stop marker or focus change may have followed the ACK in this select cycle.
+            if console.keys and console.pending is None:
+                console.send(console.keys[0])
             if (console.guide and console.pending is None and not console.header
                     and console.last_live is not None and not console.restarting and not console.stopping):
                 action = console.guide.request(time.monotonic())

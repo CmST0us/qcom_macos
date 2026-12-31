@@ -964,11 +964,9 @@ static void q8b_clock_start(void) {
   unsigned ram = 0, login = 0, nvme = 0;
   uint64_t attempt = 0;
   const bool installed = PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt) && attempt;
-#ifdef Q8B_BOOT_BENCH
-  unsigned commission = 0;
-  if (installed && PE_parse_boot_argn("q8b-commission", &commission, sizeof commission) && commission == 1)
-    q8b_volume_trace = 1;
-#endif
+  // Only the console target has Q8B_BOOT_BENCH in its compiler flags.
+  extern int q8b_console_login_enabled(void);
+  if (installed && q8b_console_login_enabled()) q8b_volume_trace = 1;
   if (installed) {
     if (!PE_parse_boot_argn("q8b-nvme", &nvme, sizeof nvme) || nvme != 1) return;
   } else {

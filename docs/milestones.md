@@ -1199,6 +1199,12 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 最终装机镜像 SHA-256 为 `554bb1a7bacf0075390b87f6f0844eb7a3598533c960e0afc4fc2c169c757f96`。两轮均用 UEFI `reset -c`，登录前由 macOS 完成 DHCP、绑定 DNS、HTTP 200 和正文校验。六次检查的 IPv4 主接口均匹配端口 1，网关有效。AX210 处于扫描状态，`link=0 port=0`。1000 Mb/s 是协商速率。端口 0 接线、持续吞吐、浏览器 HTTPS 和普通发布镜像仍需分别验收。
 
+## NVMe 登录窗口和账户锁定诊断
+
+2026-12-31，上海时间。J3 SN530 + AX210 + TC9563，沿用原有 APFS Data。通过 UEFI 有线更新核验 2,165 条记录，其中前 2,101 条只读。写入并回读 EFI 的 117,440,512 字节，耗时 151.44 秒，板端返回 0。[装机诊断参数](./desktop-graphics-session.md#nvme-登录诊断)静态长度 948 字节，内核 SHA-256 为 `059eb997cfc9caf9747fa2040165093b3973b9da0e67ab8018dedc6e265c4532`。
+
+冷启动 `0f230407` 收到 `observed=15 data=2 hdr=0`。端口 1 为默认千兆出口，五次探测中有一次错误，后续通过 DHCP、DNS、HTTP 200 和正文校验。美式输入源，登录前 `up=169 status=0 scanned=0`。逐键确认并提交后，`up=186 status=0 scanned=1 kinds=200 od=0 pam=0 account=1025`。位 9 为 `pam_acct_mgmt` 失败，Apple SDK 的 `PAM_APPLE_ACCT_LOCKED` 与登录窗口的账户锁定提示一致。该轮 `createerr=0 geterr=0`，WindowServer 和 loginwindow 持续运行，Finder 和 Dock 尚未启动。锁定的最初触发因素仍待核对。
+
 ## 后续适配顺序
 
 第 208 轮之后的工作以 [Q8B 主力机路线图](./roadmap.html) 编排。表中保留早期阶段的实测边界，路线图将跨阶段工作按交付域归属，并给出同版常驻验收条件。

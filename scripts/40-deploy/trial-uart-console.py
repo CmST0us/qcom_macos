@@ -112,12 +112,22 @@ def serial_port(path):
         os.close(fd)
 
 
+def preview_dimensions(text):
+    operation = text.lower().split(maxsplit=1)[0] if text.strip() else ""
+    return PREVIEWS.get("frame" if operation == "detail" else operation)
+
+
 def command(text, tag, sequence):
     match text.lower().split():
         case ["frame"]:
             payload = bytes((3, 3))
         case ["small"]:
             payload = bytes((3, 6))
+        case ["detail", x, y] if x.isdecimal() and y.isdecimal():
+            left, top = int(x), int(y)
+            if left > 1280 or top > 720:
+                raise ValueError("640×360 局部预览超出 1920×1080 桌面")
+            payload = struct.pack("<BBHH", 3, 1, left, top)
         case ["key", key] if key in KEYS:
             payload = bytes((1, 0, KEYS[key]))
         case ["shift", key] if key in KEYS:
@@ -129,7 +139,7 @@ def command(text, tag, sequence):
             payload = struct.pack("<BBHH", 2, int(operation == "click"),
                                   round(x * 32767 / 1919), round(y * 32767 / 1079))
         case _:
-            raise ValueError("支持 frame、small、key 键名、shift 键名、move x y、click x y 和 quit")
+            raise ValueError("支持 frame、small、detail x y、key 键名、shift 键名、move x y、click x y 和 quit")
     return request_packet(payload, tag, sequence)
 
 
@@ -430,7 +440,7 @@ def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, gu
                     # A network frame can occupy the wire for half a second.
                     # Grant one input the next turn, never past its deadline.
                     busy = pending is not None or screen is not None or bool(commands)
-                    preview = text.lower() in PREVIEWS
+                    preview = preview_dimensions(text) is not None
                     sending_network = network and network.pending is not None and not commands and not screen
                     if busy and not preview and not sending_network:
                         print("等待当前试验的 LIVE 或上一个命令完成")
@@ -452,7 +462,7 @@ def monitor(fd, tag, directory, network=None, *, finished=None, on_live=None, gu
                     except (ValueError, struct.error) as exc:
                         print(exc)
                         continue
-                    expected = PREVIEWS.get(text.lower())
+                    expected = preview_dimensions(text)
                 elif network:
                     payload = network.request(time.monotonic())
                     if payload is None:

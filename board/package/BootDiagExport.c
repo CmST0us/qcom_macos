@@ -1269,6 +1269,40 @@ void q8b_bootlog_capture(void) {
            summary.observations[i].detail);
 }
 
+// The commissioning worker reads the atomic snapshot outside the UART thread.
+// Only event kinds and public numeric results from this boot reach the wire.
+extern void q8b_console_login_note(const char *row);
+void q8b_commission_login_capture(void) {
+  static const char path[] BDE_DC = Q8B_LOGIN_LOG_PATH;
+  static struct q8b_login_log summary;
+  static unsigned previous;
+  if (!bootsessionuuid_string[0] || !read_trial_summary(path, &summary, sizeof summary) ||
+      !q8b_login_log_valid(&summary, bootsessionuuid_string) || summary.uptime <= previous) return;
+  previous = summary.uptime;
+  unsigned long long kinds = 0;
+  unsigned od = 0, pam = 0, account = 0, od_at = 0, pam_at = 0, account_at = 0;
+  for (unsigned i = 0; i < summary.count; ++i) {
+    const struct q8b_login_event *e = &summary.rows[i];
+    kinds |= 1ULL << e->kind;
+    if ((e->kind == Q8B_OD_VERIFY_FAILED || e->kind == Q8B_OD_AUTH_FAILED) && e->last >= od_at) {
+      od = e->code;
+      od_at = e->last;
+    }
+    if (e->kind == Q8B_PAM_AUTH_FAILED && e->last >= pam_at) {
+      pam = e->code;
+      pam_at = e->last;
+    }
+    if (e->kind == Q8B_PAM_ACCOUNT_FAILED && e->last >= account_at) {
+      account = e->code;
+      account_at = e->last;
+    }
+  }
+  char row[192];
+  snprintf(row, sizeof row, "[q8b-login] up=%u status=%u scanned=%u kinds=%llx od=%u pam=%u account=%u",
+           summary.uptime, summary.status, summary.scanned, kinds, od, pam, account);
+  q8b_console_login_note(row);
+}
+
 void q8b_loginlog_capture(void) {
   q8b_motion_capture();
   static bool reported;

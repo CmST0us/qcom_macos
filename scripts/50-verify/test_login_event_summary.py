@@ -82,6 +82,18 @@ class LoginLogTests(unittest.TestCase):
 @end
 int main(void) {
     @autoreleasepool {
+        const char *base = "login-log=1 q8b-commission=1 q8b-nvme=1 q8b-apfs=1 data-persist=2 "
+                           "data-fua=1 q8b-radio=1 q8b-usb=1";
+        char args[256];
+        strcpy(args, base);
+        assert(commissioning_args(args));
+        strcpy(args, base + strlen("login-log=1 "));
+        assert(!commissioning_args(args));
+        for (NSString *suffix in @[@"q8b-ram=1", @"autoreset=600", @"q8b-login-trace=2", @"data-init-empty",
+                                    @"login-log=1", @"data-persist=2", @"q8b-nvme=0", @"q8s=1"]) {
+            snprintf(args, sizeof args, "%s %s", base, suffix.UTF8String);
+            assert(!commissioning_args(args));
+        }
         struct q8b_login_log s = {.version=1, .boot_uuid="11223344-0102-0102-0102-010203040506", .uptime=1390};
         Entry *e = [Entry new];
         e.processIdentifier = 2468;

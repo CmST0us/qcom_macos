@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// One read-only query of public log metadata from the current boot.
+// Bounded read-only queries of public log metadata from the current boot.
 // Never request composed messages, string arguments, account data or payloads.
 #import <Foundation/Foundation.h>
 #import <OSLog/OSLog.h>
@@ -222,39 +222,91 @@ static enum q8b_login_status collect(struct q8b_login_log *s)
     return uptime() >= deadline ? Q8B_LOGIN_TIMEOUT : Q8B_LOGIN_OK;
 }
 
-static bool publish(const struct q8b_login_log *s)
+// This selector is independent of the timed login trial. It grants no account
+// or volume operations, even when a previous commissioning job is still present.
+static bool commissioning_args(char *args)
 {
-    const char temporary[] = Q8B_LOGIN_LOG_PATH ".tmp";
-    int fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    const char *required[] = {"login-log=1", "q8b-commission=1", "q8b-nvme=1", "q8b-apfs=1",
+                              "data-persist=2", "data-fua=1", "q8b-radio=1", "q8b-usb=1"};
+    bool found[sizeof required / sizeof *required] = {0};
+    char *word;
+    while ((word = strsep(&args, " \t\r\n"))) {
+        size_t n = strcspn(word, "=");
+        if (!n) continue;
+        const char *excluded[] = {"q8b-ram", "autoreset", "q8s", "data-reset", "data-init-empty", "q8b-login-trace"};
+        for (size_t i = 0; i < sizeof excluded / sizeof *excluded; ++i)
+            if (strlen(excluded[i]) == n && !strncmp(word, excluded[i], n)) return false;
+        for (size_t i = 0; i < sizeof found / sizeof *found; ++i) {
+            if (strcspn(required[i], "=") != n || strncmp(word, required[i], n)) continue;
+            if (found[i] || strcmp(word, required[i])) return false;
+            found[i] = true;
+        }
+    }
+    for (size_t i = 0; i < sizeof found / sizeof *found; ++i)
+        if (!found[i]) return false;
+    return true;
+}
+
+static bool commissioning_boot(void)
+{
+    char args[2048];
+    size_t length = sizeof args;
+    return !sysctlbyname("kern.bootargs", args, &length, NULL, 0) && length && length <= sizeof args &&
+           strnlen(args, length) == length - 1 && commissioning_args(args);
+}
+
+static bool publish(const struct q8b_login_log *s, bool replace)
+{
+    char temporary[] = Q8B_LOGIN_LOG_PATH ".XXXXXX";
+    int fd = mkstemp(temporary);
     if (fd < 0) return false;
     bool complete = write(fd, s, sizeof *s) == sizeof *s;
-    if (close(fd) == 0 && complete && renamex_np(temporary, Q8B_LOGIN_LOG_PATH, RENAME_EXCL) == 0)
+    if (close(fd) == 0 && complete && renamex_np(temporary, Q8B_LOGIN_LOG_PATH, replace ? 0 : RENAME_EXCL) == 0)
         return true;
     unlink(temporary);
     return false;
+}
+
+static bool sample(struct q8b_login_log *summary, bool live)
+{
+    memset(&summary->status, 0, sizeof *summary - offsetof(struct q8b_login_log, status));
+    alarm(40);
+    enum q8b_login_status status = collect(summary);
+    if (status != Q8B_LOGIN_OK) {
+        memset(&summary->scanned, 0, sizeof *summary - offsetof(struct q8b_login_log, scanned));
+        summary->status = status;
+    }
+    summary->uptime = (unsigned)uptime();
+    bool ok = q8b_login_log_valid(summary, summary->boot_uuid) && publish(summary, live);
+    alarm(0);
+    return ok;
 }
 
 int main(void)
 {
     @autoreleasepool {
         unsigned duration = q8b_login_trial_seconds();
-        if (!duration || getuid() || geteuid()) return 1;
+        if (getuid() || geteuid() || (!duration && !commissioning_boot())) return 1;
         struct q8b_login_log summary = {.version = 1};
         size_t size = sizeof summary.boot_uuid;
         uuid_t uuid;
         if (sysctlbyname("kern.bootsessionuuid", summary.boot_uuid, &size, NULL, 0) ||
             size != sizeof summary.boot_uuid || summary.boot_uuid[36] ||
             uuid_parse(summary.boot_uuid, uuid) || uuid_is_null(uuid)) return 1;
+        if (!duration) {
+            // No persistent listener. The kernel accepts only this boot UUID.
+            while (uptime() < 30) sleep(1);
+            while (uptime() <= 600) {
+                @autoreleasepool {
+                    if (!sample(&summary, true)) return 3;
+                }
+                sleep(15);
+            }
+            return 0;
+        }
         // Include the manual sign-in and leave time to publish before reset.
         while (uptime() < duration - 50) sleep(1);
         if (uptime() >= duration - 40) return 2;
-        alarm(40);
-        enum q8b_login_status status = collect(&summary);
-        if (status != Q8B_LOGIN_OK) {
-            memset(&summary.scanned, 0, sizeof summary - offsetof(struct q8b_login_log, scanned));
-            summary.status = status;
-        }
-        summary.uptime = (unsigned)uptime();
-        return q8b_login_log_valid(&summary, summary.boot_uuid) && publish(&summary) ? 0 : 3;
+        return sample(&summary, false) ? 0 : 3;
     }
 }

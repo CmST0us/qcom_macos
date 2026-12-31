@@ -353,8 +353,23 @@ make dualboot-check ADB_SERIAL="$ADB_SERIAL"
 | 命令 | 用途 |
 | --- | --- |
 | `small` / `frame` | 回读 320×180 / 640×360 RGB565 预览，校验 CRC32 后解压为 PNG |
+| `detail 640 720` | 从原屏坐标 (640, 720) 读取 640×360 原像素区域，便于查看登录提示。左上角范围为 x=0…1280、y=0…720 |
 | `move 720 540` / `click 960 963` | 按原始 1920×1080 坐标移动或点击 |
 | `key enter` / `key down` / `shift tab` | 发送单次键盘按下和释放 |
+
+[常驻装机串口](../scripts/40-deploy/resident-uart-console.py)每次发一键，收到对应序号的 `ACK OK` 后再发下一键。连续输入上限为 64 键，含在途按键。预览、鼠标操作、错误、超时、启动切换和首次观察到账户锁定均会中止待发按键。录入密码前确认输入源和焦点，录入期间暂停预览，清空输入框后再保留截图。
+
+### NVMe 登录诊断
+
+使用[有线装机版](./ethernet-wifi-bluetooth.md#nvme-常驻系统的有线网络)的发布输入，单独生成 `build/commissioning/nvme-login-esp.img`。
+
+```sh
+./unixnu build commissioning-kernel radio-runtime --backend host
+python3.13 -B scripts/30-storage/build-commissioning-esp.py \
+    --release out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu-nvme --nvme --radio --login-log
+```
+
+`login-log=1` 只在 NVMe 无线装机版启用。[观察器](../board/runtime/q8b_loginlog.m)在启动后第 30 至 600 秒内定期查询本轮统一日志的固定格式，按启动 UUID 原子发布数字摘要。串口行 `[q8b-login]` 的 `up` 是采样秒数，`status=0` 表示查询成功，`scanned` 为命中过滤条件的条数。`kinds` 是十六进制累计位图，每个[事件编号](../board/package/Q8BLoginLog.h)对应 `1ULL << kind`。`od`、`pam`、`account` 分别给出最近的目录验证、PAM 认证和账户检查公开错误码。零值可能表示系统未提供公开整数。桌面验收还需核对 Finder、Dock 及实际交互。
 
 GENI 控制器复用固件的 `0x00884000`、115200 8N1 配置。独立线程收发每条 28 字节的输入请求及有界预览。请求绑定本次标签、单调序号与 CRC32。控制台在 `build/data-boot/trial/<标签>/` 保存引导摘要和预览，`preview-<请求序号>-<帧号>-<尺寸>.png` 区分同帧的不同请求，`frame-<帧号>.png` 指向该帧最后一次成功接收的内容。完整画面由 BootLog 另行采集。默认的持久化试启动使用 `TRIAL_SESSION=persistent`。使用 `TRIAL_SESSION=setup` 且未启用串口时，诊断程序只在看到 Language Chooser 后发送一次回车。
 

@@ -49,11 +49,14 @@ class ResidentUartConsoleTests(unittest.TestCase):
         events = iter(events)
         transcript = io.StringIO()
         self.packets = []
+        self.write_steps = []
         self.images = []
         clock = 0
+        step = 0
 
         def ready(readers, *_):
-            nonlocal clock
+            nonlocal clock, step
+            step += 1
             for path in output.glob("*/preview.png"):
                 png = path.read_bytes()
                 self.assertTrue(png.startswith(b"\x89PNG"))
@@ -77,6 +80,7 @@ class ResidentUartConsoleTests(unittest.TestCase):
             magic, suffix, seq, payload, crc = struct.unpack("<4s8sI8sI", data)
             self.assertEqual((magic, suffix, crc), (b"Q8I1", TAG[4:].encode(), zlib.crc32(data[:24])))
             self.packets.append((seq, payload))
+            self.write_steps.append(step)
             return 9 if short_write else len(data)
 
         wire = SimpleNamespace(write=send, path=os.path)
@@ -139,16 +143,85 @@ class ResidentUartConsoleTests(unittest.TestCase):
     def test_attach_mid_boot_and_hid(self):
         self.replay(b"partial\r\n" + live(37)[:12], live(37)[12:], "ke", "y tab\n",
                     live(37) + row("ACK 37 OK"), "key b\n", row("ACK 38 OK"),
-                    "move 1919 1079\n", row("ACK 39 OK"), "click 0 0\n", row("ACK 40 ERR"),
-                    "shift a\n", row("ACK 41 OK"), "quit\n")
+                    row("ACK 39 OK"), "move 1919 1079\n", row("ACK 40 OK"),
+                    "click 0 0\n", row("ACK 41 ERR"), "shift a\n", row("ACK 42 OK"), "quit\n")
         self.assertEqual(self.packets, [
             (38, bytes((1, 0, 43, 0, 0, 0, 0, 0))),
-            (39, bytes((2, 0, 255, 127, 255, 127, 0, 0))),
-            (40, bytes((2, 1, 0, 0, 0, 0, 0, 0))),
-            (41, bytes((1, 2, 4, 0, 0, 0, 0, 0))),
+            (39, bytes((1, 0, 5, 0, 0, 0, 0, 0))),
+            (40, bytes((2, 0, 255, 127, 255, 127, 0, 0))),
+            (41, bytes((2, 1, 0, 0, 0, 0, 0, 0))),
+            (42, bytes((1, 2, 4, 0, 0, 0, 0, 0))),
         ])
         self.assertNotIn("ACK 37", self.log)
         self.assertEqual(self.rc, 0)
+
+    def test_keyboard_burst_waits_for_each_ack_and_keeps_fifo_order(self):
+        self.replay(live(7), "key A\nshift B\nkey 1\n", "key tab\n",
+                    live(8) + row("ACK 7 OK") + row("ACK 9 OK"),
+                    row("ACK 8 OK") + row("ACK 9 OK"), row("ACK 8 OK"),
+                    (row("ACK 9 OK"), "key enter\n"), row("ACK 10 OK"),
+                    row("ACK 11 OK"), row("ACK 12 OK"), "quit\n")
+        # Even a future ACK in the same read cannot acknowledge an unsent key.
+        self.assertEqual(self.write_steps, [2, 5, 7, 8, 9])
+        self.assertEqual([(seq, *data[:3]) for seq, data in self.packets], [
+            (8, 1, 0, 4), (9, 1, 2, 5), (10, 1, 0, 30), (11, 1, 0, 43), (12, 1, 0, 40),
+        ])
+        for text in ("key A", "key a", "shift B", "shift b", "key 1", "key tab", "key enter"):
+            self.assertNotIn(text, self.text + self.log)
+        self.assertEqual(self.rc, 0)
+
+    def test_keyboard_abort_discards_tail_and_partial_line_without_retry(self):
+        for events in ((row("ACK 1 ERR"),), (CLI["TIMEOUT"] + 1, row("ACK 1 OK"), live(1))):
+            with self.subTest(events=events):
+                self.replay(live(), "key a\nshift b\nkey ", *events, "c\n", row("ACK 1 OK"),
+                            "key d\n", row("ACK 2 OK"), "quit\n")
+                self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(1, 4), (2, 7)])
+
+    def test_keyboard_requires_fresh_live_even_with_acks(self):
+        self.replay(row(RECEIPT), "key z\nkey y\n", (live(), "key x\nkey w\n"),
+                    "key a\nkey b\nkey c\n", CLI["TIMEOUT"] - 1, row("ACK 1 OK"),
+                    2, row("ACK 2 OK"), "shift e\n", live(2), "key d\n", row("ACK 3 OK"), "quit\n")
+        self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(1, 4), (2, 5), (3, 7)])
+
+    def test_keyboard_cannot_cross_focus_commands_in_either_direction(self):
+        for command in ("small", "frame", "detail 640 720", "move 1 2", "click 3 4", "restart"):
+            with self.subTest(command=command):
+                self.replay(live(), "key a\nkey b\n", command + "\nshift c\n", row("ACK 1 OK"), "quit\n")
+                self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(1, 4)])
+                self.replay(live(), command + "\nkey b\n", "shift c\nkey ", row("ACK 1 OK"), "d\n", "quit\n")
+                self.assertEqual(len(self.packets), 1)
+                self.assertNotEqual(self.packets[0][1][0], 1)
+        self.replay(live(), "key a\nkey b\n", (row("ACK 1 OK"), "click 0 0\n"), row("ACK 2 OK"), "quit\n")
+        self.assertEqual([data[0] for _, data in self.packets], [1, 2])
+        self.replay(live(), "restart\n", row("ACK 1 OK"), "key ", row("RESTART ERR"),
+                    "b\n", "key d\n", row("ACK 2 OK"), "quit\n")
+        self.assertEqual([(seq, data[0], data[2]) for seq, data in self.packets], [(1, 6, 0), (2, 1, 7)])
+
+    def test_keyboard_checks_entire_ready_batch_before_sending_next(self):
+        for marker in (live(1, OTHER), live(2), b"Exit EBS\n", row("USB point=16"), row("GPU point=55"),
+                       row("[q8b-dpu] stop=1"), row("LIVE 1 [q8b-ui] ws=1 frame=2 restart=1"), frame(0)):
+            with self.subTest(marker=marker[:40]):
+                self.replay(live(), "key a\nshift b\n", row("ACK 1 OK") + marker, "quit\n")
+                self.assertEqual(len(self.packets), 1)
+        for end in ("quit\n", ""):
+            self.replay(live(), "key a\nshift b\n", (row("ACK 1 OK"), end), live(1))
+            self.assertEqual(len(self.packets), 1)
+
+    def test_keyboard_overflow_and_invalid_key_cancel_waiting_keys(self):
+        for interruption in ("key b\n" * CLI["MAX_KEYS"], "shift invalid_input\n"):
+            self.replay(live(), "key a\nkey b\n" + interruption + "key c\n",
+                        row("ACK 1 OK"), "key d\n", row("ACK 2 OK"), "quit\n")
+            self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(1, 4), (2, 7)])
+            self.assertNotIn("invalid_input", self.text + self.log)
+
+    def test_keyboard_limit_includes_inflight_key_and_preserves_quit(self):
+        limit = CLI["MAX_KEYS"]
+        sequences = list(range(1, limit + 1))
+        self.replay(live(), "key a\n" * limit, *(row(f"ACK {seq} OK") for seq in sequences), "quit\n")
+        self.assertEqual([seq for seq, _ in self.packets], sequences)
+        self.replay(live(), "key a\n" * (limit + 1) + "quit\n", row("ACK 1 OK"), "key b\n")
+        self.assertEqual(self.rc, 0)
+        self.assertEqual(len(self.packets), 1)
 
     def test_preview_needs_matching_tag_sequence_size_crc_and_ack(self):
         for width, command in ((320, "small"), (640, "frame")):
@@ -203,6 +276,25 @@ class ResidentUartConsoleTests(unittest.TestCase):
         self.assertEqual(len(self.packets), 1)
         for token in ("private", "91234", "key z", "click 1329 700", "1329"):
             self.assertNotIn(token, self.text + self.log)
+
+    def test_login_summary_accepts_only_consistent_numeric_fields(self):
+        body = "[q8b-login] up=75 status=0 scanned=4 kinds=c0 od=0 pam=9 account=0"
+        self.replay(live(), row(body), row(body + " text=private"), row(body.replace("kinds=c0", "kinds=40")),
+                    row(body.replace("up=75", "up=1441")), row(body.replace("scanned=4", "scanned=1")),
+                    row(body.replace("status=0", "status=1")), row(body.replace("c0", "400000000")), "quit\n")
+        self.assertEqual(self.log, (live() + row(body)).decode().replace("\r\n", "\n"))
+
+    def test_detail_preview_requires_crc_and_ack(self):
+        self.replay(live(), "detail 640 720\n", frame(1, width=640), row("ACK 1 OK"), "quit\n")
+        self.assertEqual(self.images, [(640, 360)])
+        self.assertEqual(self.packets, [(1, struct.pack("<BBHHxx", 3, 1, 640, 720))])
+
+    def test_account_lock_cancels_the_remaining_keys_once(self):
+        locked = row("[q8b-login] up=186 status=0 scanned=1 kinds=200 od=0 pam=0 account=1025")
+        self.replay(live(), "key a\nkey enter\n", row("ACK 1 OK") + locked, locked, "quit\n")
+        self.assertEqual(len(self.packets), 1)
+        self.assertEqual(self.text.count("账户已锁定"), 1)
+        self.assertNotIn("key a", self.text + self.log)
 
     def test_lan_live_phy_and_stop_records(self):
         rows = [
@@ -286,9 +378,9 @@ class ResidentUartConsoleTests(unittest.TestCase):
     def test_lan_is_passive_and_bound_to_the_current_boot(self):
         self.replay(row(LAN_LIVE, OTHER), row(RECEIPT), row(LAN_SERVICE), "restart\n",
                     live(37), "key a\n", row(LAN_ONLINE), "key b\n", row("ACK 38 OK"),
-                    7, (row(LAN_LIVE), "key c\n"), live(38), "key d\n", row("ACK 39 OK"),
+                    7, (row(LAN_LIVE), "key c\n"), live(38), "key d\n", row("ACK 40 OK"),
                     frame(0, payload=b"\n" + row(LAN_STOP)), (row(LAN_STOP, OTHER), "key e\n"))
-        self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(38, 4), (39, 7)])
+        self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(38, 4), (39, 5), (40, 7)])
         for marker in (LAN_SERVICE, LAN_ONLINE, LAN_LIVE):
             self.assertEqual(self.log.count(marker), 1)
         self.assertNotIn(LAN_STOP, self.log)
