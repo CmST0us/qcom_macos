@@ -30,6 +30,10 @@ extern "C" unsigned q8b_wifi_client_status(char *, unsigned);
 extern "C" unsigned q8b_lan_status(char *, unsigned);
 extern "C" unsigned q8b_lan_stop_status(char *, unsigned);
 extern "C" bool q8b_radio_join(const uint8_t *, unsigned);
+#ifdef Q8B_BOOT_BENCH
+extern "C" int q8b_console_login_enabled();
+extern "C" unsigned q8b_aks_event_after(unsigned last, char *out, unsigned cap);
+#endif
 #endif
 #ifdef Q8B_BUILD_ADRENO
 #include "Q8BDpu.h"
@@ -170,10 +174,10 @@ bool sendBytes(const uint8_t *bytes, unsigned count, bool shutdown = false) {
 }
 
 bool line(const char *message, bool shutdown = false) {
-    // Re-establish framing after a partial write before the next record.
+    // Invalidate a truncated numeric field before terminating the partial line.
     static bool interrupted;
     char text[1024];
-    int n = snprintf(text, sizeof text, "%sQ8B %s %s\r\n", interrupted ? "\r\n" : "", tag, message);
+    int n = snprintf(text, sizeof text, "%sQ8B %s %s\r\n", interrupted ? "!\r\n" : "", tag, message);
     if (n <= 0 || (unsigned)n >= sizeof text) return false;
     interrupted = !sendBytes((const uint8_t *)text, (unsigned)n, shutdown);
     return !interrupted;
@@ -185,23 +189,26 @@ bool line(const char *message, bool shutdown = false) {
 // complete report per source until the console owns the wire again.
 struct ConsoleReport {
     bool busy;
+    unsigned published, sent;
     char text[256];
 
     void update(const char *row) {
         if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) return;
         snprintf(text, sizeof text, "%s", row);
+        ++published;
         __atomic_clear(&busy, __ATOMIC_RELEASE);
     }
     void send() {
         if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) return;
+        const unsigned version = published;
         char copy[sizeof text];
         memcpy(copy, text, sizeof copy);
-        text[0] = 0;
         __atomic_clear(&busy, __ATOMIC_RELEASE);
-        if (copy[0]) line(copy);
+        // Only the heartbeat advances sent. A newer publication stays pending during I/O.
+        if (version != sent && copy[0] && line(copy)) sent = version;
     }
 };
-ConsoleReport lanReports[2], loginReport, wifiConnection, wifiService, wifiCache, wifiScans[2];
+ConsoleReport lanReports[2], loginReport, policyReport, wifiConnection, wifiService, wifiCache, wifiScans[2];
 
 void sendNetworkReports() {
     for (auto &report : lanReports) report.send();
@@ -209,6 +216,17 @@ void sendNetworkReports() {
     wifiService.send();
     for (auto &report : wifiScans) report.send();
     wifiConnection.send();
+}
+
+void sendAksEvents(char *message, unsigned cap) {
+    if (!q8b_console_login_enabled()) return;
+    // Only the heartbeat owns this cursor. Retry an interrupted row on the next beat.
+    static unsigned last = 0;
+    for (unsigned sent = 0; sent < 6; ++sent) {
+        const unsigned next = q8b_aks_event_after(last, message, cap);
+        if (!next || !line(message)) break;
+        last = next;
+    }
 }
 #endif
 
@@ -422,8 +440,10 @@ bool preview(const uint8_t *data) {
         char header[96];
         snprintf(header, sizeof header, "FRAME %u %u %u %u %u %08x",
                  sequence, frame, width, height, length, (unsigned)crc32(0, output, length));
-        ok = line(header) && sendBytes(output, length);
-        sendBytes((const uint8_t *)"\r\n", 2);
+        if (line(header)) {
+            ok = sendBytes(output, length);
+            sendBytes((const uint8_t *)"\r\n", 2);
+        }
     }
     if (output) IOFreeData(output, capacity);
     return ok;
@@ -572,7 +592,9 @@ void console(void *, wait_result_t) {
                     if (q8b_wifi_status(message, sizeof message)) line(message);
                     if (q8b_wifi_client_status(message, sizeof message)) line(message);
                     sendNetworkReports();
+                    policyReport.send();
                     loginReport.send();
+                    sendAksEvents(message, sizeof message);
                 }
 #endif
 #endif
@@ -671,7 +693,9 @@ extern "C" int q8b_console_login_enabled() {
 
 extern "C" void q8b_console_login_note(const char *row) {
 #if defined(Q8B_BOOT_BENCH) && defined(Q8B_BUILD_RADIO)
-    if (commissioning && q8b_console_login_enabled()) loginReport.update(row);
+    if (!commissioning || !q8b_console_login_enabled()) return;
+    if (!strncmp(row, "[q8b-policy] ", 13)) policyReport.update(row);
+    else loginReport.update(row);
 #else
     (void)row;
 #endif

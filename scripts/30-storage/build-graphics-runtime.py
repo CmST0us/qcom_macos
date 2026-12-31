@@ -467,7 +467,8 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
     # addon receives a single directory per prefix, including the renderer.
     auth = work / "auth"
     shutil.copytree(login, auth)
-    login_flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "OSLog", "-I", TOP / "board/package"]
+    login_flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "OSLog",
+                   "-framework", "OpenDirectory", "-I", TOP / "board/package"]
     loginlog = diagnostic_service(auth, LOGINLOG_JOB, LOGINLOG_PROGRAM, "q8b_loginlog.m", login_flags)
     if gpu:
         metal_flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "CoreGraphics",

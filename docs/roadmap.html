@@ -483,11 +483,11 @@ const evidence = {
   },
   account: {
     title: "板端建账、Secure Token 与改密", kind: "部分验证",
-    fact: "GPT v3 已通过板端设置助理离线建账、首次设密、Secure Token 和冷启动密码登录。两轮均进入 Finder，UID 为 501。",
-    gap: "在 GPT v3 上复验系统设置改密，继续验证锁屏解锁、注销重登、登录钥匙串和 FileVault。",
+    fact: "已在板端完成建账和首次设密。NVMe 装机版修正了用户认证请求误计入设备失败次数的问题。同卷冷启动后用密码进入 Finder，UID 501，Secure Token 已启用。",
+    gap: "继续核对管理员授权弹窗、改密与登录钥匙串，并跟踪高写入量下的 NVMe 失联。独立用户密钥袋与 FileVault 仍需验证。",
     command: "python3 -I -B Q8B-Install.zip --install --dry-run\npython3 -B scripts/50-verify/test_q8b_keystore_fv.py",
-    result: "0f6b32f0 首轮有 7 条 APFS 容器密钥袋写入记录。0f6b32f1 在原生登录窗口提交一次密码后恢复桌面，两轮 sysadminctl 均报告 Secure Token 已启用。",
-    refs: ["GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","空白卷首装|../scripts/40-deploy/os-install.py","KeyStore FV 服务|../board/package/Q8BKeyStoreEvents.cpp","GPT v2 改密实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_q8b_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
+    result: "旧版首次建账交接使设备失败数从 0 升至 4，恢复时升至 5。保卷修复后稳定在 5。新卷 0f3fa677 与 0f3fa678 两轮完成 2 次断电后登录、10 次锁屏解锁、3 次注销重登，设备与目录失败数均为 0。",
+    refs: ["账户锁定实测|./milestones.md#nvme-账户锁定与密钥袋归属","装机诊断|./desktop-graphics-session.md#nvme-登录诊断","GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","空白卷首装|../scripts/40-deploy/os-install.py","KeyStore FV 服务|../board/package/Q8BKeyStoreEvents.cpp","GPT v2 改密实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_q8b_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
   },
   lan: {
     title: "NVMe 装机版登录前自动连接千兆有线网络", kind: "真机通过",
@@ -500,7 +500,7 @@ const evidence = {
   wifi: {
     title: "AX210 原生扫描、连接和登录前自动重连", kind: "部分验证",
     fact: "NVMe 装机版从控制中心加入 5 GHz WPA2 个人网络。手动连接后验证了无线网关、独立 DNS 和 HTTPS。两轮登录前各完成两次 CoreWLAN 主动扫描和三次无线 DHCP、DNS、HTTP 200 正文校验。",
-    gap: "待复验 MT7925 原生选网、忘记后重新加入、拔掉网线的浏览和五次有线无线切换。默认 DNS 随出口切换、正式发布镜像和账户锁定需单独复核。",
+    gap: "待复验 MT7925 原生选网、忘记后重新加入、拔掉网线的浏览和五次有线无线切换。默认 DNS 随出口切换和正式发布镜像需单独复核。",
     refs: ["构建与回放|./ethernet-wifi-bluetooth.md#nvme-装机版原生-wi-fi","Wi-Fi 观测|../board/runtime/q8b_radio_cw.m","真机记录|./milestones.md#ax210-原生扫描与自动加入"],
     command: "./unixnu build nvme-audio-esp --backend host\npython3.13 -B board/scripts/test_q8b_radio.py",
     result: "0f35b9ab 手动连接信道 64，en0 单次下行约 17.8 Mb/s、上行约 25.3 Mb/s。0f35b9ac 冷启自动连接信道 161。0f38c0bc 和 0f32135b 自动连接信道 64，四次主动扫描各返回 6 项，缓存峰值分别为 27 和 31 条。"
@@ -752,12 +752,13 @@ const startingNotes = {
   "OS-2":"0f6b32f0 与 0f6b32f1 回执配对通过。还需断开调试连接做 10 次实体键鼠冷启登录。",
   "FS-1":"SN530 上 0f2e0caa → 0f2e0cac → 0f3e4c78 跨断电复核通过。原样本、改名后文件和高偏移内容均匹配，删除结果保留。",
   "FS-4":"SN530 经 ASM1182 已通过 10 次冷启、EFI 更新、密码登录、1 小时 236 轮文件比对及 448 GiB 偏移复核。温度采样在返回 UEFI 后进行。直连拓扑和负载中温度仍待实测。",
-  "ID-1":"b8fc8de 装机诊断版离线建账成功。0f6b32f0 → 0f6b32f1 在同一 APFS 卷上手动密码登录，Secure Token 已启用。",
+  "ID-1":"GPT v3 及 NVMe 均完成板端建账、冷启动密码登录及 Secure Token 核对。已定位用户与设备密钥袋之间的失败误计，NVMe 同卷回归中设备失败数保持原值。",
+  "ID-2":"NVMe 装机版同一账户 10 次锁屏解锁和 3 次注销重登通过。管理员授权弹窗、改密与登录钥匙串待验。",
   "NET-1":"NVMe 装机版两次 UEFI 冷启动均通过 TC9563 端口 1 自动联网、默认 IPv4 出口和绑定探测。双网并用时的有线 DNS 与日常发布镜像待复核。",
   "NET-4":"AX210 已在控制中心加入 WPA2，三次冷启动自动重连。后两轮登录前共四次主动扫描、六次无线绑定联网成功。待复测忘记后加入、断开网线浏览、切换和 MT7925。"
 };
 const blank = t => ({
-  status:({"OS-1":"doing","OS-2":"review","OS-3":"review","FS-1":"review","FS-4":"doing","ID-1":"review","NET-1":"review","NET-4":"doing"})[t.id] || "todo",
+  status:({"OS-1":"doing","OS-2":"review","OS-3":"review","FS-1":"review","FS-4":"doing","ID-1":"review","ID-2":"doing","NET-1":"review","NET-4":"doing"})[t.id] || "todo",
   owner:"", due:"", note:startingNotes[t.id]||"",
   round:firstRound.includes(t.id),
   checks:t.checks.map((_,i) => t.id==="FS-1" || (t.id==="FS-4" && (i===1 || i===2)) ||

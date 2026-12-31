@@ -21,6 +21,7 @@ from setup_assistant_guide import SetupGuide  # noqa: E402
 TIMEOUT = TRIAL_UART["REQUEST_TIMEOUT"]
 MAX_SEQ = (1 << 32) - 1
 MAX_KEYS = 64
+AKS_HISTORY = 32  # Match the board's event ring.
 TAGGED = re.compile(rb"Q8B (q8b-[0-9a-f]{8}) (.+)")
 RECEIPT = re.compile(
     rb"Q8B (?:(q8b-[0-9a-f]{8}) )?QBH1 attempt=0x([0-9a-f]{16}) ready=(\d{1,10}) "
@@ -30,22 +31,79 @@ LIVE = re.compile(rb"LIVE (\d{1,10}) \[q8b-ui\] (.+)")
 ACK = re.compile(rb"ACK (\d{1,10}) (OK|ERR)")
 HELP = "small / frame / detail x y / key 键名 / shift 键名 / move x y / click x y / right-click x y / restart / quit"
 LOGIN = re.compile(rb"\[q8b-login\] up=(\d{1,4}) status=([0-5]) scanned=(\d{1,5}) kinds=([0-9a-f]{1,9}) "
-                   rb"od=(\d{1,5}) pam=(\d{1,5}) account=(\d{1,5})")
+                   rb"od=(\d{1,5}) pam=(\d{1,5}) (?:account_at=(0|[1-9][0-9]{0,3}) )?account=(\d{1,5})")
+POLICY_FIELDS = (
+    (b"up", 1, 1440),
+    (b"utc", 0, 4102444799),
+    (b"local", -4, 10003),
+    (b"auth", -4, 10003),
+    (b"wait", -1, 4294967295),
+    (b"failed", -1, 65535),
+    (b"last", 0, 4102444799),
+    (b"limit", -1, 65535),
+    (b"denied", -1, 65535),
+    (b"aks", -1, 65535),
+    (b"delay", -1, 4294967295),
+)
+POLICY = re.compile(rb"\[q8b-policy\] " + b" ".join(
+    name + rb"=(0|-?[1-9][0-9]{0,9})" for name, _, _ in POLICY_FIELDS))
+AKS_FIELDS = (
+    (b"seq", 1, 4294967295),
+    (b"up", 0, 4294967295),
+    (b"pid", 0, 2147483647),
+    (b"op", 1, 10),
+    (b"scope", 0, 4),
+    (b"result", 0, 7),
+    (b"before", 0, 4294967295),
+    (b"after", 0, 4294967295),
+    (b"delay", 0, 4294967295),
+)
+AKS = re.compile(rb"\[q8b-aks\] " + b" ".join(
+    name + rb"=(0|[1-9][0-9]{0,9})" for name, _, _ in AKS_FIELDS)
+    + rb"(?: caller=[0-2] role=[0-5])?")
 
 
-def login_evidence(body):
+def login_results(body):
     match = LOGIN.fullmatch(body)
     if not match:
-        return False
-    uptime, status, scanned, mask, od, pam, account = match.groups()
+        return None
+    uptime, status, scanned, mask, od, pam, stamp, account = match.groups()
     kinds = int(mask, 16)
     if not 0 < int(uptime) <= 1440 or int(scanned) > 65536 or kinds >= 1 << 34 or kinds & 1:
-        return False
+        return None
     if kinds.bit_count() > int(scanned) or (int(status) and int(scanned)):
-        return False
-    return ((not int(od) or bool(kinds & ((1 << 1) | (1 << 22)))) and
-            (not int(pam) or bool(kinds & (1 << 7))) and
-            (not int(account) or bool(kinds & (1 << 9))))
+        return None
+    if stamp and int(stamp) > int(uptime):
+        return None
+    if ((int(od) and not kinds & ((1 << 1) | (1 << 22))) or
+            (int(pam) and not kinds & (1 << 7)) or
+            ((int(account) or int(stamp or 0)) and not kinds & (1 << 9))):
+        return None
+    return int(uptime), account, int(stamp) if stamp else None
+
+
+def policy_results(body):
+    """Return both directory results only after validating the entire sample."""
+    match = POLICY.fullmatch(body)
+    if not match:
+        return None
+    fields = {}
+    for (name, low, high), raw in zip(POLICY_FIELDS, match.groups()):
+        value = int(raw)
+        if not low <= value <= high:
+            return None
+        fields[name] = value
+    return fields[b"up"], fields[b"local"], fields[b"auth"]
+
+
+def aks_sequence(body):
+    match = AKS.fullmatch(body)
+    if not match:
+        return None
+    for (_, low, high), raw in zip(AKS_FIELDS, match.groups()):
+        if not low <= int(raw) <= high:
+            return None
+    return int(match[1])
 
 
 AUDIO = re.compile(
@@ -263,7 +321,13 @@ class Console:
         self.sequence = 0
         self.last_live = None
         self.live_deadline = 0
-        self.last_lock = None
+        self.lock_level = 0
+        self.decision_up = 0
+        self.policy_up = 0
+        self.pam_up = 0
+        self.pam_lock = None
+        self.aks_last = 0
+        self.aks_recent = {}
         self.partial = bytearray()
         # The head stays in place until its own ACK. No other request owns this queue.
         self.keys = deque()
@@ -284,6 +348,55 @@ class Console:
     def clear_keys(self):
         self.keys.clear()
         self.partial.clear()
+
+    def observe_pam(self, up, account, stamp):
+        # The same failure can recur in every scan. New firmware also dates
+        # the event so a later failure of the same kind can raise a fresh alert.
+        if up < self.pam_up:
+            return
+        self.pam_up = up
+        if account in (b"1024", b"1025") and (account, stamp) != self.pam_lock:
+            self.pam_lock = account, stamp
+            self.warn_lock(up, temporary=account == b"1024")
+
+    def observe_policy(self, up, local, auth):
+        if up <= self.policy_up:
+            return
+        self.policy_up = up
+        if local == auth == 0 and up > self.decision_up:
+            self.decision_up = up
+            self.lock_level = 0
+        elif 5305 in (local, auth) or 5304 in (local, auth):
+            self.warn_lock(up, temporary=5305 not in (local, auth))
+
+    def warn_lock(self, up, *, temporary):
+        # A cumulative failure cannot override an equal or newer explicit allow.
+        if up < self.decision_up or (up == self.decision_up and not self.lock_level):
+            return
+        self.decision_up = up
+        level = 1 if temporary else 2
+        if level <= self.lock_level:
+            return
+        self.lock_level = level
+        self.clear_keys()
+        reason = "账户暂时锁定" if temporary else "账户已锁定"
+        print(f"{reason}，已停止待发按键。请查看登录窗口中的恢复提示。", flush=True)
+
+    def record_aks(self, seq, row):
+        if seq <= self.aks_last:
+            if seq not in self.aks_recent:
+                print(f"AKS 序号回退 seq={seq}，观测不完整", flush=True)
+            elif self.aks_recent[seq] and self.aks_recent[seq] != row:
+                self.aks_recent[seq] = None
+                print(f"AKS 序号冲突 seq={seq}，观测不完整，请排除此序号", flush=True)
+            return
+        if seq > self.aks_last + 1:
+            print(f"AKS 缺号 {self.aks_last + 1}-{seq - 1}，观测不完整", flush=True)
+        self.aks_last = seq
+        self.aks_recent[seq] = row
+        if len(self.aks_recent) > AKS_HISTORY:
+            del self.aks_recent[next(iter(self.aks_recent))]
+        self.record(row)
 
     def manual(self, lines):
         overflow = False
@@ -482,14 +595,22 @@ class Console:
             self.record(row)
             return
         if body.startswith(b"[q8b-login] "):
-            if login_evidence(body):
+            results = login_results(body)
+            if results is not None:
                 self.record(row)
-                lock = body.rsplit(b"=", 1)[-1]
-                if lock in (b"1024", b"1025") and lock != self.last_lock:
-                    self.last_lock = lock
-                    self.clear_keys()
-                    reason = "账户暂时锁定" if lock == b"1024" else "账户已锁定"
-                    print(f"{reason}，已停止待发按键。请查看登录窗口中的恢复提示。", flush=True)
+                self.observe_pam(*results)
+            return
+        if body.startswith(b"[q8b-policy] "):
+            results = policy_results(body)
+            if results is not None:
+                self.record(row)
+                self.observe_policy(*results)
+            return
+        if body.startswith(b"[q8b-aks] "):
+            # Storage request numbers are independent of console commands and ACKs.
+            seq = aks_sequence(body)
+            if seq is not None:
+                self.record_aks(seq, row)
             return
         if body.startswith(LAN_PREFIX):
             if lan_evidence(body[len(LAN_PREFIX):]):

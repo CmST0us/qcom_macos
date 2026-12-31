@@ -3,6 +3,7 @@
 #pragma once
 
 #define Q8B_LOGIN_LOG_PATH "/private/var/run/q8b-loginlog-v1"
+#define Q8B_LOGIN_POLICY_PATH "/private/var/run/q8b-login-policy-v1"
 #define Q8B_LOGIN_LOG_SLOTS 48u
 #define Q8B_LOGIN_LOG_LIMIT 65536u
 
@@ -67,11 +68,47 @@ struct q8b_login_log {
 
 _Static_assert(sizeof(struct q8b_login_log) == 1228, "Q8B login log ABI");
 
+// A separate file keeps directory latency and policy availability independent
+// of the event summary. Only the NVMe commissioning observer publishes it.
+enum q8b_policy_result {
+    Q8B_POLICY_UNKNOWN = -1,
+    Q8B_POLICY_MISSING = -2,
+    Q8B_POLICY_AMBIGUOUS = -3,
+    Q8B_POLICY_MISMATCH = -4,
+};
+
+struct q8b_login_policy {
+    uint32_t version;
+    char boot_uuid[37];
+    uint8_t reserved[3];
+    uint32_t uptime, utc, last;
+    int32_t local, auth, failed, limit, denied;
+    uint32_t padding;
+    int64_t wait;
+};
+
+_Static_assert(sizeof(struct q8b_login_policy) == 88, "Q8B login policy ABI");
+
+static inline bool q8b_login_boot_matches(const char boot[37], const char *uuid)
+{
+    return uuid && uuid[0] && !boot[36] && !memchr(boot, 0, 36) &&
+           !strncasecmp(boot, uuid, 37) && strcmp(boot, "00000000-0000-0000-0000-000000000000");
+}
+
+static inline bool q8b_login_policy_valid(const struct q8b_login_policy *p, const char *uuid)
+{
+    return p->version == 1 && q8b_login_boot_matches(p->boot_uuid, uuid) &&
+           !p->reserved[0] && !p->reserved[1] && !p->reserved[2] && !p->padding &&
+           p->uptime && p->uptime <= 1440 && p->utc <= 4102444799u && p->last <= 4102444799u &&
+           p->local >= Q8B_POLICY_MISMATCH && p->local <= 10003 &&
+           p->auth >= Q8B_POLICY_MISMATCH && p->auth <= 10003 &&
+           p->failed >= -1 && p->failed <= 65535 && p->limit >= -1 && p->limit <= 65535 &&
+           p->denied >= -1 && p->denied <= 65535 && p->wait >= -1 && p->wait <= 4294967295LL;
+}
+
 static inline bool q8b_login_log_valid(const struct q8b_login_log *s, const char *uuid)
 {
-    if (!uuid || !uuid[0] || s->version != 1 || s->boot_uuid[36] ||
-        memchr(s->boot_uuid, 0, 36) || strncasecmp(s->boot_uuid, uuid, 37) ||
-        !strcmp(s->boot_uuid, "00000000-0000-0000-0000-000000000000") ||
+    if (s->version != 1 || !q8b_login_boot_matches(s->boot_uuid, uuid) ||
         s->reserved[0] || s->reserved[1] || s->reserved[2] ||
         s->status > Q8B_LOGIN_GROUP_LIMIT || !s->uptime || s->uptime > 1440 ||
         s->scanned > Q8B_LOGIN_LOG_LIMIT || s->count > Q8B_LOGIN_LOG_SLOTS ||

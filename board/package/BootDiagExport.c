@@ -1272,11 +1272,44 @@ void q8b_bootlog_capture(void) {
 // The commissioning worker reads the atomic snapshot outside the UART thread.
 // Only event kinds and public numeric results from this boot reach the wire.
 extern void q8b_console_login_note(const char *row);
+extern void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
+
+static void commission_policy_capture(void) {
+  static const char path[] BDE_DC = Q8B_LOGIN_POLICY_PATH;
+  static unsigned previous;
+  struct q8b_login_policy p;
+  if (!read_trial_summary(path, &p, sizeof p) || !q8b_login_policy_valid(&p, bootsessionuuid_string) ||
+      p.uptime <= previous) return;
+  previous = p.uptime;
+
+  // Sample the storage service independently. Its retry counter and OD's
+  // per-account retry policy are separate observations.
+  int failures = -1;
+  long long delay = -1;
+  if (&native_aks_query_keybag_state) {
+    bool hasPasscode = false;
+    uint32_t count = 0, seconds = 0;
+    native_aks_query_keybag_state(&hasPasscode, NULL, &count, &seconds);
+    if (hasPasscode) {
+      if (count <= 65535) failures = (int)count;
+      delay = seconds;
+    }
+  }
+  char row[224];
+  snprintf(row, sizeof row, "[q8b-policy] up=%u utc=%u local=%d auth=%d wait=%lld failed=%d last=%u "
+           "limit=%d denied=%d aks=%d delay=%lld",
+           p.uptime, p.utc, p.local, p.auth, (long long)p.wait, p.failed, p.last,
+           p.limit, p.denied, failures, delay);
+  q8b_console_login_note(row);
+}
+
 void q8b_commission_login_capture(void) {
   static const char path[] BDE_DC = Q8B_LOGIN_LOG_PATH;
   static struct q8b_login_log summary;
   static unsigned previous;
-  if (!bootsessionuuid_string[0] || !read_trial_summary(path, &summary, sizeof summary) ||
+  if (!bootsessionuuid_string[0]) return;
+  commission_policy_capture();
+  if (!read_trial_summary(path, &summary, sizeof summary) ||
       !q8b_login_log_valid(&summary, bootsessionuuid_string) || summary.uptime <= previous) return;
   previous = summary.uptime;
   unsigned long long kinds = 0;
@@ -1298,8 +1331,9 @@ void q8b_commission_login_capture(void) {
     }
   }
   char row[192];
-  snprintf(row, sizeof row, "[q8b-login] up=%u status=%u scanned=%u kinds=%llx od=%u pam=%u account=%u",
-           summary.uptime, summary.status, summary.scanned, kinds, od, pam, account);
+  snprintf(row, sizeof row, "[q8b-login] up=%u status=%u scanned=%u kinds=%llx od=%u pam=%u "
+           "account_at=%u account=%u",
+           summary.uptime, summary.status, summary.scanned, kinds, od, pam, account_at, account);
   q8b_console_login_note(row);
 }
 

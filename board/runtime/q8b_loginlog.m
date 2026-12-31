@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Bounded read-only queries of public log metadata from the current boot.
-// Never request composed messages, string arguments, account data or payloads.
+// Bounded public log metadata from this boot. The NVMe observer also asks
+// Open Directory for policy decisions, without attempting authentication.
 #import <Foundation/Foundation.h>
 #import <OSLog/OSLog.h>
+#import <OpenDirectory/OpenDirectory.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -222,8 +224,7 @@ static enum q8b_login_status collect(struct q8b_login_log *s)
     return uptime() >= deadline ? Q8B_LOGIN_TIMEOUT : Q8B_LOGIN_OK;
 }
 
-// This selector is independent of the timed login trial. It grants no account
-// or volume operations, even when a previous commissioning job is still present.
+// This selector is independent of the timed login trial.
 static bool commissioning_args(char *args)
 {
     const char *required[] = {"login-log=1", "q8b-commission=1", "q8b-nvme=1", "q8b-apfs=1",
@@ -255,16 +256,188 @@ static bool commissioning_boot(void)
            strnlen(args, length) == length - 1 && commissioning_args(args);
 }
 
-static bool publish(const struct q8b_login_log *s, bool replace)
+static bool publish(const char *path, const void *data, size_t size, bool replace)
 {
     char temporary[] = Q8B_LOGIN_LOG_PATH ".XXXXXX";
     int fd = mkstemp(temporary);
     if (fd < 0) return false;
-    bool complete = write(fd, s, sizeof *s) == sizeof *s;
-    if (close(fd) == 0 && complete && renamex_np(temporary, Q8B_LOGIN_LOG_PATH, replace ? 0 : RENAME_EXCL) == 0)
+    bool complete = write(fd, data, size) == (ssize_t)size;
+    if (close(fd) == 0 && complete && renamex_np(temporary, path, replace ? 0 : RENAME_EXCL) == 0)
         return true;
     unlink(temporary);
     return false;
+}
+
+// Unknown is distinct from zero. Reject booleans and out-of-range values
+// instead of treating malformed directory data as a successful evaluation.
+static int64_t policy_number(id value, uint32_t maximum)
+{
+    if (![value isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return -1;
+    double number = [value doubleValue];
+    if (!(number >= 0 && number <= maximum) || number != (int64_t)number) return -1;
+    return (int64_t)number;
+}
+
+static int policy_decision(BOOL allowed, NSError *error, struct q8b_login_policy *p)
+{
+    if (allowed && !error) return 0;
+    if (allowed || ![error.domain isEqual:ODFrameworkErrorDomain] ||
+        error.code <= 0 || error.code > 10003) return Q8B_POLICY_UNKNOWN;
+    int64_t seconds = policy_number(error.userInfo[kODBackOffSeconds], UINT32_MAX);
+    // Each field is shared by both nodes. Unknown (-1) ranks below a known zero.
+    p->wait = MAX(p->wait, seconds);
+    NSArray *details = error.userInfo[kODPolicyKeyEvaluationDetails];
+    if ([details isKindOfClass:NSArray.class] && details.count && details.count <= 65535) {
+        int failed = 0;
+        for (NSDictionary *item in details) {
+            if (![item isKindOfClass:NSDictionary.class]) return (int)error.code;
+            NSNumber *ok = item[kODPolicyKeyPolicySatisfied];
+            if (![ok isKindOfClass:NSNumber.class] ||
+                CFGetTypeID((__bridge CFTypeRef)ok) != CFBooleanGetTypeID()) return (int)error.code;
+            if (!ok.boolValue) ++failed;
+        }
+        p->denied = MAX(p->denied, failed);
+    }
+    return (int)error.code;
+}
+
+static int policy_limit(NSDictionary *policies)
+{
+    NSArray *rules = policies[kODPolicyCategoryAuthentication];
+    if (![rules isKindOfClass:NSArray.class]) return -1;
+    int limit = -1;
+    for (NSDictionary *rule in rules) {
+        if (![rule isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *parameters = rule[kODPolicyKeyParameters];
+        if (![parameters isKindOfClass:NSDictionary.class]) continue;
+        int value = (int)policy_number(parameters[kODPolicyAttributeMaximumFailedAuthentications], 65535);
+        if (value < 0) continue;
+        if (limit >= 0 && value != limit) return -1;
+        limit = value;
+    }
+    return limit;
+}
+
+// Optional local-node metadata. Keep only the retry count and last failure
+// timestamp. The native attribute can be absent on other directory backends.
+static void retry_metadata(id raw, struct q8b_login_policy *p)
+{
+    if ([raw isKindOfClass:NSString.class]) raw = [raw dataUsingEncoding:NSUTF8StringEncoding];
+    if (![raw isKindOfClass:NSData.class] || [raw length] > 65536) return;
+    NSDictionary *info = [NSPropertyListSerialization propertyListWithData:raw
+        options:NSPropertyListImmutable format:NULL error:nil];
+    if (![info isKindOfClass:NSDictionary.class]) return;
+    p->failed = (int)policy_number(info[@"failedLoginCount"], 65535);
+    NSNumber *stamp = info[@"failedLoginTimestamp"];
+    if ([stamp isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)stamp) != CFBooleanGetTypeID() &&
+        stamp.doubleValue > 0 && stamp.doubleValue <= 4102444799.0) p->last = (uint32_t)stamp.doubleValue;
+}
+
+static int32_t policy_lookup_error(NSError *error)
+{
+    if (![error.domain isEqual:ODFrameworkErrorDomain]) return Q8B_POLICY_UNKNOWN;
+    switch (error.code) {
+    case kODErrorRecordNoLongerExists:
+    case kODErrorCredentialsAccountNotFound:
+    case kODErrorRecordAttributeNotFound:
+    case kODErrorRecordAttributeValueNotFound:
+        return Q8B_POLICY_MISSING;
+    default:
+        return Q8B_POLICY_UNKNOWN;
+    }
+}
+
+static ODRecord *policy_record(ODNode *node, ODAttributeType attribute, NSString *value, int32_t *status)
+{
+    *status = Q8B_POLICY_UNKNOWN;
+    if (!node) return nil;
+    NSArray *attributes = [attribute isEqual:kODAttributeTypeUniqueID]
+        ? @[kODAttributeTypeRecordName, kODAttributeTypeGUID] : @[kODAttributeTypeGUID];
+    NSError *error = nil;
+    ODQuery *query = [ODQuery queryWithNode:node forRecordTypes:kODRecordTypeUsers
+        attribute:attribute matchType:kODMatchEqualTo queryValues:value
+        returnAttributes:attributes maximumResults:2 error:&error];
+    NSArray *rows = error ? nil : [query resultsAllowingPartial:NO error:&error];
+    if (rows.count > 1) {
+        *status = Q8B_POLICY_AMBIGUOUS;
+        return nil;
+    }
+    if (!rows || error) {
+        *status = policy_lookup_error(error);
+        return nil;
+    }
+    if (!rows.count) *status = Q8B_POLICY_MISSING;
+    return rows.firstObject;
+}
+
+static NSUUID *policy_guid(ODRecord *record, int32_t *status)
+{
+    NSError *error = nil;
+    NSArray *values = [record valuesForAttribute:kODAttributeTypeGUID error:&error];
+    if (error) {
+        *status = policy_lookup_error(error);
+        return nil;
+    }
+    if (values.count != 1) {
+        *status = values.count ? Q8B_POLICY_AMBIGUOUS : Q8B_POLICY_MISSING;
+        return nil;
+    }
+    NSString *value = values.firstObject;
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSUUID *guid = [[NSUUID alloc] initWithUUIDString:value];
+    if (!guid) return nil;
+    uuid_t bytes;
+    [guid getUUIDBytes:bytes];
+    return uuid_is_null(bytes) ? nil : guid;
+}
+
+static void inspect_policy(struct q8b_login_policy *p)
+{
+    ODSession *session = ODSession.defaultSession;
+    ODNode *local = [ODNode nodeWithSession:session name:@"/Local/Default" error:nil];
+    ODRecord *record = policy_record(local, kODAttributeTypeUniqueID, @"501", &p->local);
+    if (!record) return;
+    NSArray *values = [record valuesForAttribute:@"dsAttrTypeNative:accountPolicyData" error:nil];
+    if (values.count == 1) retry_metadata(values.firstObject, p);
+    NSError *error = nil;
+    BOOL allowed = [record authenticationAllowedAndReturnError:&error];
+    p->local = policy_decision(allowed, error, p);
+    p->limit = policy_limit([record accountPoliciesAndReturnError:nil]);
+    if (p->limit < 0) p->limit = policy_limit([local accountPoliciesAndReturnError:nil]);
+
+    // Match PAM's name lookup. Keep the canonical name and both GUIDs in memory only.
+    NSString *name = record.recordName;
+    if (![name isKindOfClass:NSString.class] || !name.length) {
+        p->auth = Q8B_POLICY_MISSING;
+        return;
+    }
+    NSUUID *first = policy_guid(record, &p->auth);
+    if (!first) return;
+    ODNode *search = [ODNode nodeWithSession:session type:kODNodeTypeAuthentication error:nil];
+    ODRecord *other = policy_record(search, kODAttributeTypeRecordName, name, &p->auth);
+    if (!other) return;
+    NSUUID *second = policy_guid(other, &p->auth);
+    if (!second) return;
+    if (![first isEqual:second]) {
+        p->auth = Q8B_POLICY_MISMATCH;
+        return;
+    }
+    error = nil;
+    allowed = [other authenticationAllowedAndReturnError:&error];
+    p->auth = policy_decision(allowed, error, p);
+}
+
+static void sample_policy(const char *uuid)
+{
+    struct q8b_login_policy p = {.version = 1, .local = Q8B_POLICY_UNKNOWN, .auth = Q8B_POLICY_UNKNOWN,
+        .wait = -1, .failed = -1, .limit = -1, .denied = -1};
+    memcpy(p.boot_uuid, uuid, sizeof p.boot_uuid);
+    inspect_policy(&p);
+    time_t now = time(NULL);
+    if (now > 0 && now <= 4102444799LL) p.utc = (uint32_t)now;
+    p.uptime = (uint32_t)uptime();
+    if (q8b_login_policy_valid(&p, uuid)) publish(Q8B_LOGIN_POLICY_PATH, &p, sizeof p, true);
 }
 
 static bool sample(struct q8b_login_log *summary, bool live)
@@ -277,7 +450,8 @@ static bool sample(struct q8b_login_log *summary, bool live)
         summary->status = status;
     }
     summary->uptime = (unsigned)uptime();
-    bool ok = q8b_login_log_valid(summary, summary->boot_uuid) && publish(summary, live);
+    bool ok = q8b_login_log_valid(summary, summary->boot_uuid) &&
+              publish(Q8B_LOGIN_LOG_PATH, summary, sizeof *summary, live);
     alarm(0);
     return ok;
 }
@@ -295,9 +469,19 @@ int main(void)
             uuid_parse(summary.boot_uuid, uuid) || uuid_is_null(uuid)) return 1;
         if (!duration) {
             // No persistent listener. The kernel accepts only this boot UUID.
+            dispatch_semaphore_t idle = dispatch_semaphore_create(1);
+            NSData *boot = [NSData dataWithBytes:summary.boot_uuid length:sizeof summary.boot_uuid];
             while (uptime() < 30) sleep(1);
             while (uptime() <= 600) {
                 @autoreleasepool {
+                    // A stalled directory query must not stall event collection
+                    // or cause an unbounded queue of overlapping snapshots.
+                    if (!dispatch_semaphore_wait(idle, DISPATCH_TIME_NOW)) {
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                            @autoreleasepool { sample_policy(boot.bytes); }
+                            dispatch_semaphore_signal(idle);
+                        });
+                    }
                     if (!sample(&summary, true)) return 3;
                 }
                 sleep(15);

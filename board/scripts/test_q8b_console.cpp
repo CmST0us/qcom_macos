@@ -53,6 +53,17 @@ bool requested, slow;
 
 std::string row(const char *body) { return prefix + body + "\r\n"; }
 
+#ifdef Q8B_BOOT_BENCH
+unsigned aksReads;
+unsigned bytesBeforeStall;
+const char *updateDuringWrite;
+
+std::string aksEvent(unsigned seq) {
+    return "[q8b-aks] seq=" + std::to_string(seq) +
+           " up=32 pid=42 op=2 scope=1 result=0 before=0 after=0 delay=0";
+}
+#endif
+
 void stopRadio() {
     radio = scenario == "failed" ? "[q8b-radio] stage=8 rc=-1" : "[q8b-radio] stage=8 rc=0";
     q8b_console_radio_stop();
@@ -65,6 +76,20 @@ void stopGpu() {
     q8b_gpu_point(scenario == "failed" ? 59 : 55);
 }
 }
+
+#ifdef Q8B_BOOT_BENCH
+extern "C" unsigned q8b_aks_event_after(unsigned last, char *out, unsigned cap) {
+    ++aksReads;
+    if (last == 48) return 0;
+    // The first retained sequence need not be one.
+    const unsigned next = last ? last + 1 : 41;
+    const auto event = aksEvent(next);
+    assert(event.size() < cap);
+    memcpy(out, event.c_str(), event.size() + 1);
+    if (aksReads == 2) stalls = 5; // Fail the second line after the first succeeds.
+    return next;
+}
+#endif
 
 extern "C" unsigned q8b_radio_status(char *out, unsigned cap) { return snprintf(out, cap, "%s", radio); }
 extern "C" unsigned q8b_wifi_status(char *, unsigned) { return 0; }
@@ -102,6 +127,12 @@ extern "C" bool q8b_uart_init() { return scenario != "offline"; }
 extern "C" bool q8b_uart_init_tx() { return scenario == "resident"; }
 extern "C" unsigned q8b_uart_read(uint8_t *out, unsigned cap) {
     assert(!uartIdle);
+#ifdef Q8B_BOOT_BENCH
+    if (scenario == "bench") {
+        gpuRequestedUart = true; // End this worker turn after its heartbeat.
+        return 0;
+    }
+#endif
     if (scenario != "frame" || sequence) return 0;
     Command request = {{'Q','8','I','1'}, {}, 1, {3, 6}, 0};
     memcpy(request.tag, tag + 4, 8);
@@ -113,6 +144,12 @@ extern "C" unsigned q8b_uart_read(uint8_t *out, unsigned cap) {
 
 extern "C" unsigned q8b_uart_write(const uint8_t *bytes, unsigned n) {
     assert(!uartIdle && n);
+#ifdef Q8B_BOOT_BENCH
+    if (updateDuringWrite) {
+        q8b_console_login_note(updateDuringWrite);
+        updateDuringWrite = nullptr;
+    }
+#endif
     if (stalls) {
         --stalls;
         return 0;
@@ -130,6 +167,13 @@ extern "C" unsigned q8b_uart_write(const uint8_t *bytes, unsigned n) {
     }
     if (n > 9) n = 9;
     if (slow) n = 1;
+#ifdef Q8B_BOOT_BENCH
+    if (bytesBeforeStall) {
+        if (n > bytesBeforeStall) n = bytesBeforeStall;
+        bytesBeforeStall -= n;
+        if (!bytesBeforeStall) stalls = 5;
+    }
+#endif
     now += slow ? 4 * NSEC_PER_MSEC : n * 87000;
     wire.append(reinterpret_cast<const char *>(bytes), n);
     return n;
@@ -169,6 +213,72 @@ static void IOSleep(unsigned ms) {
     assert(gpu.sent == (scenario == "failed" ? 59u : 55u));
     stopGpu();
 }
+
+#ifdef Q8B_BOOT_BENCH
+static void checkReportReplay() {
+    const char *locked = "[q8b-login] up=42 status=0 scanned=1 kinds=200 od=0 pam=0 account=1025";
+    const auto complete = row(locked);
+    // A bare CRLF would turn the truncated account=102 into a valid result.
+    const auto partial = complete.substr(0, complete.size() - 3);
+    wire.clear();
+    q8b_console_login_note(locked);
+    bytesBeforeStall = partial.size();
+    loginReport.send();
+    assert(wire == partial);
+    stalls = 5;
+    loginReport.send();
+    assert(wire == partial && !stalls);
+    loginReport.send();
+    loginReport.send();
+    assert(wire == partial + "!\r\n" + complete);
+
+    // Publish while the previous snapshot is in flight, on both completion paths.
+    const char *older = "[q8b-policy] up=32";
+    const char *newer = "[q8b-policy] up=47";
+    for (bool fail : {false, true}) {
+        wire.clear();
+        q8b_console_login_note(older);
+        updateDuringWrite = newer;
+        stalls = fail ? 5 : 0;
+        policyReport.send();
+        policyReport.send();
+        policyReport.send();
+        assert(wire == (fail ? "!\r\n" : row(older)) + row(newer));
+    }
+    wire.clear();
+}
+
+static void checkAksReplay() {
+    auto heartbeat = [] {
+        wire.clear();
+        console(nullptr, 0);
+        assert(gpuRequestedUart && takeUart());
+        gpuRequestedUart = false;
+        assert(wire.find(prefix + "LIVE ") != std::string::npos);
+    };
+    args["login-log"] = 0;
+    heartbeat();
+    assert(!aksReads && wire.find("[q8b-aks]") == std::string::npos);
+    args["login-log"] = 1;
+    commissioning = false;
+    heartbeat();
+    assert(!aksReads && wire.find("[q8b-aks]") == std::string::npos);
+    commissioning = true;
+
+    heartbeat();
+    assert(aksReads == 2 && wire.find(row(aksEvent(41).c_str()) + "!\r\n") != std::string::npos);
+    assert(wire.find("[q8b-aks] seq=42") == std::string::npos);
+    heartbeat();
+    std::string retry;
+    for (unsigned seq = 42; seq <= 47; ++seq) retry += row(aksEvent(seq).c_str());
+    assert(aksReads == 8 && wire.find(retry) != std::string::npos);
+    heartbeat();
+    assert(aksReads == 10 && wire.find(row(aksEvent(48).c_str())) != std::string::npos);
+    heartbeat();
+    assert(aksReads == 11 && wire.find("[q8b-aks]") == std::string::npos);
+    wire.clear();
+}
+#endif
 
 static void residentBoot() {
     args = {{"q8b-boot", 0x123456781234abcdull}, {"q8b-hid", 1}, {"data-persist", 2},
@@ -242,13 +352,24 @@ static void residentBoot() {
         entry.second = prior;
     }
     q8b_console_login_note("test");
+    q8b_console_login_note("[q8b-policy] up=32");
+    policyReport.send();
+    policyReport.send();
     loginReport.send();
     loginReport.send();
-    assert(wire == row("test"));
-    wire.clear();
+    assert(wire == row("[q8b-policy] up=32") + row("test"));
+    checkReportReplay();
+    checkAksReplay();
     uint8_t detail[8] = {3, 1, 0, 5, 208, 2};
     assert(dispatch(detail));
-    assert(wire.find("FRAME 0 42 640 360 ") != std::string::npos);
+    const auto header = wire.substr(0, wire.find("\r\n"));
+    assert(header.find(prefix + "FRAME 0 42 640 360 ") == 0);
+    wire.clear();
+    bytesBeforeStall = header.size();
+    assert(!dispatch(detail));
+    assert(wire == header);
+    assert(line("ACK 0 ERR"));
+    assert(wire == header + "!\r\n" + row("ACK 0 ERR"));
     wire.clear();
     for (unsigned offset : {2, 4, 6, 7}) {
         ++detail[offset];
@@ -287,7 +408,7 @@ static void residentBoot() {
 
 #ifdef Q8B_BOOT_BENCH
 extern "C" int q8b_schedule_reboot() {
-    assert(!requested && wire == "\r\n" + row("ACK 5 OK"));
+    assert(!requested && wire == "!\r\n" + row("ACK 5 OK"));
     requested = true;
     return 1;
 }
@@ -308,7 +429,7 @@ int main(int argc, char **argv) {
         if (!slow) stalls = 50;
         stopGpu();
         assert(!gpu.sent && now <= 208ull * NSEC_PER_MSEC);
-        if (!slow) assert(wire == "\r\n" + row(display));
+        if (!slow) assert(wire == "!\r\n" + row(display));
         slow = false;
         stopGpu();
         const auto recovered = "\r\n" + row(graphics) + row(display) + row("GPU point=55");
@@ -322,7 +443,7 @@ int main(int argc, char **argv) {
         stopRadio();
         q8b_gpu_request_uart();
         stopGpu();
-        assert(wire == "\r\n" + row(radio) + row(graphics) + row(display) + row("GPU point=55"));
+        assert(wire == "!\r\n" + row(radio) + row(graphics) + row(display) + row("GPU point=55"));
         return 0;
     }
     if (scenario == "offline") {

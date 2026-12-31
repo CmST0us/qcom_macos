@@ -1,6 +1,7 @@
 """Replay OS-2 CLI sessions with a fake clock, UART and stdin. No port is opened."""
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
+from itertools import product
 import os
 from pathlib import Path
 import runpy
@@ -18,6 +19,9 @@ TAG = "q8b-0000abcd"
 OTHER = "q8b-0000abce"
 RECEIPT = "QBH1 attempt=0x123456780000abcd ready=20 rounds=21 observed=15 data=2 hdr=0 uptime=42"
 FRESH = RECEIPT.replace("data=2 hdr=0", "data=3 hdr=1")
+POLICY = ("[q8b-policy] up=31 utc=1798750100 local=5305 auth=5305 wait=-1 failed=10 "
+          "last=1798740000 limit=-1 denied=0 aks=0 delay=0")
+AKS = "[q8b-aks] seq=1 up=0 pid=0 op=1 scope=0 result=0 before=0 after=0 delay=0"
 LAN_LIVE = "[q8b-lan] live=poll mask=3 p0=0/0/0 p1=0/0/0"
 LAN_STOP = "[q8b-lan] stop=1 ready=3 idle=3 master=0"
 LAN_SERVICE = "[q8b-lan] port=1 service=missing up=0 running=0 result=0"
@@ -41,6 +45,14 @@ def row(body, tag=TAG):
 
 def live(seq=0, tag=TAG):
     return row(f"LIVE {seq} [q8b-ui] ws=106 login=109 usb=10 frame=41 free=6334", tag)
+
+
+def policy(up, local, auth):
+    return row(POLICY.replace("up=31", f"up={up}").replace("local=5305 auth=5305", f"local={local} auth={auth}"))
+
+
+def pam(up, account, scanned=1):
+    return row(f"[q8b-login] up={up} status=0 scanned={scanned} kinds=200 od=0 pam=0 account={account}")
 
 
 def frame(seq, width=320, *, corrupt=False, payload=None):
@@ -330,6 +342,218 @@ class ResidentUartConsoleTests(unittest.TestCase):
         self.assertEqual(len(self.packets), 1)
         self.assertEqual(self.text.count("账户已锁定"), 1)
         self.assertNotIn("key a", self.text + self.log)
+
+    def test_policy_requires_a_verified_current_tag(self):
+        self.replay(row(POLICY), row(POLICY, OTHER), row(RECEIPT), row(POLICY), row(POLICY, OTHER))
+        self.assertEqual(self.log, (row(RECEIPT) + row(POLICY)).decode().replace("\r\n", "\n"))
+        self.assertEqual(self.text.count("账户已锁定"), 1)
+        self.assertNotIn(OTHER, self.text)
+        self.assertIn("tag-changed", self.text)
+        self.assertFalse(self.packets)
+
+    def test_policy_allows_boundaries_and_missing_values_without_inferring_lock(self):
+        low = ("[q8b-policy] up=1 utc=0 local=-4 auth=-4 wait=-1 failed=-1 last=0 "
+               "limit=-1 denied=-1 aks=-1 delay=-1")
+        high = ("[q8b-policy] up=1440 utc=4102444799 local=10003 auth=10003 wait=4294967295 "
+                "failed=65535 last=4102444799 limit=65535 denied=65535 aks=65535 delay=4294967295")
+        allowed = POLICY.replace("5305", "0").replace("failed=10", "failed=5305")
+        other = POLICY.replace("local=5305 auth=5305", "local=1024 auth=1025")
+        wire = row(low) + row(high) + row(allowed) + row(other)
+        self.replay(live(), wire[:41], wire[41:], "quit\n")
+        self.assertEqual(self.log, (live() + wire).decode().replace("\r\n", "\n"))
+        self.assertNotIn("锁定", self.text)
+        self.assertFalse(self.packets)
+
+    def test_policy_rejects_malformed_or_out_of_range_samples_in_full(self):
+        invalid = [
+            POLICY + " ", POLICY + " extra=0", POLICY + " delay=0", POLICY.removesuffix(" delay=0"),
+            POLICY.replace("local=5305 auth=5305", "auth=5305 local=5305"),
+            POLICY.replace(" auth=", " local="), POLICY.replace(" utc=", "  utc="),
+            POLICY.replace(" utc=", "\tutc="), POLICY.replace("aks=0", "aks=０"),
+        ]
+        for field, values in (
+            ("up=31", ("0", "1441", "031", "+31", "3.1")),
+            ("utc=1798750100", ("-1", "4102444800")),
+            ("local=5305", ("-5", "10004", "-0", "-01")),
+            ("auth=5305", ("-5", "10004", "05305")),
+            ("wait=-1", ("-2", "4294967296")),
+            ("failed=10", ("-2", "65536")),
+            ("last=1798740000", ("-1", "4102444800")),
+            ("limit=-1", ("-2", "65536")),
+            ("denied=0", ("-2", "65536", "00")),
+            ("aks=0", ("-2", "65536")),
+            ("delay=0", ("-2", "4294967296", "9" * 100)),
+        ):
+            name = field.split("=")[0]
+            invalid.extend(POLICY.replace(field, f"{name}={value}") for value in values)
+        self.replay(live(), *(row(body) for body in invalid), "quit\n")
+        self.assertEqual(self.log, live().decode().replace("\r\n", "\n"))
+        self.assertNotIn("[q8b-policy]", self.text)
+        self.assertNotIn("锁定", self.text)
+        self.assertFalse(self.packets)
+
+    def test_policy_lock_clears_unsent_input_and_preserves_inflight_ack(self):
+        for local, auth, reason in (
+            (5304, 0, "账户暂时锁定"), (-1, 5304, "账户暂时锁定"),
+            (5305, 5304, "账户已锁定"), (5304, 5305, "账户已锁定"),
+            (5305, 0, "账户已锁定"), (0, 5305, "账户已锁定"),
+        ):
+            body = POLICY.replace("local=5305 auth=5305", f"local={local} auth={auth}")
+            with self.subTest(local=local, auth=auth), redirect_stdout(io.StringIO()) as output:
+                console = CLI["Console"](None, io.BytesIO(), None)
+                console.receive(live())
+                console.pending = 1
+                console.keys.extend((object(), object()))
+                console.partial.append(0)
+                console.receive(row(body))
+                self.assertFalse(console.keys)
+                self.assertFalse(console.partial)
+                self.assertEqual(console.pending, 1)
+                console.receive(row("ACK 1 OK") + row(body))
+                self.assertIsNone(console.pending)
+                self.assertEqual(output.getvalue().count(reason), 1)
+                self.assertEqual(output.getvalue().count("已停止待发按键"), 1)
+
+    def test_policy_and_pam_share_alerts_and_allow_diagnostics_and_restart(self):
+        pam = "[q8b-login] up=186 status=0 scanned=1 kinds=200 od=0 pam=0 account=1025"
+        self.replay(live(), row(POLICY.replace("5305", "5304")), row(pam.replace("1025", "1024")),
+                    row(pam), row(POLICY), row(POLICY.replace("up=31", "up=46")),
+                    "help\n", "restart\n", row("ACK 1 OK"), row("GPU point=55"))
+        self.assertEqual(self.text.count("账户暂时锁定"), 1)
+        self.assertEqual(self.text.count("账户已锁定"), 1)
+        self.assertIn(CLI["HELP"], self.text)
+        self.assertEqual(self.packets, [(1, bytes((6, 1, 0, 0, 0, 0, 0, 0)))])
+        self.assertEqual(self.rc, 0)
+
+    def test_older_pam_summary_cannot_rearm_a_policy_lock_alert(self):
+        temporary = row("[q8b-login] up=31 status=0 scanned=1 kinds=200 od=0 pam=0 account=1024")
+        samples = (temporary + row(POLICY)) * 4
+        self.replay(live(), samples, "quit\n")
+        self.assertEqual(self.log, (live() + samples).decode().replace("\r\n", "\n"))
+        self.assertEqual(self.text.count("账户暂时锁定"), 1)
+        self.assertEqual(self.text.count("账户已锁定"), 1)
+        self.assertFalse(self.packets)
+
+    def test_policy_relock_clears_new_queue_and_partial_input_but_keeps_ack(self):
+        for code in (5304, 5305):
+            with self.subTest(code=code):
+                self.replay(live(), row(POLICY), pam(32, 1025), policy(46, 0, 0),
+                            "key a\nkey b\n", pam(32, 1025) + pam(61, 1025, 8) + row(POLICY),
+                            row("ACK 1 OK"), row("ACK 2 OK"), "key c\nkey d\nkey ",
+                            policy(76, code, code), row("ACK 3 OK"), "e\n", "key tab\n", row("ACK 4 OK"), "quit\n")
+                self.assertEqual(self.text.count("已停止待发按键"), 2)
+                self.assertEqual(self.text.count("账户暂时锁定"), int(code == 5304))
+                self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(1, 4), (2, 5), (3, 6), (4, 43)])
+                self.assertIn("ACK 3 OK", self.log)
+
+    def test_only_newer_explicit_policy_rearms_lock_alerts(self):
+        self.replay(live(), pam(45, 1025), policy(31, 0, 0), policy(45, 0, 0), policy(46, 0, -1),
+                    policy(61, -4, 0), policy(76, 5305, 5305), policy(76, 0, 0), policy(91, 5305, 5305),
+                    "quit\n")
+        self.assertEqual(self.text.count("账户已锁定"), 1)
+        self.replay(live(), policy(46, 0, 0), pam(31, 1024), pam(46, 1024), pam(61, 1024),
+                    pam(76, 1025), "quit\n")
+        self.assertNotIn("账户暂时锁定", self.text)
+        self.assertEqual(self.text.count("账户已锁定"), 1)
+        self.assertEqual(self.log.count("[q8b-login]"), 4)
+
+    def test_unknown_policy_keeps_pam_fallback_and_rescans_do_not_redate_a_lock(self):
+        self.replay(live(), policy(31, -1, 0), pam(31, 1024), pam(90, 1024, 8),
+                    policy(61, 0, 0), pam(75, 1025), policy(105, 5304, 0), "quit\n")
+        self.assertEqual(self.text.count("账户暂时锁定"), 2)
+        self.assertNotIn("账户已锁定", self.text)
+
+    def test_timestamped_pam_lock_distinguishes_a_new_event_from_a_rescan(self):
+        def event(up, at):
+            return pam(up, 1025).replace(b"account=", f"account_at={at} account=".encode())
+
+        self.replay(live(), event(45, 40), policy(50, 0, 0), event(60, 40), event(75, 70),
+                    event(90, 100), event(91, "070"), "quit\n")
+        self.assertEqual(self.text.count("账户已锁定"), 2)
+        self.assertEqual(self.log.count("[q8b-login]"), 3)
+
+    def test_aks_boundaries_and_fragmented_rows_require_current_tag(self):
+        high = row("[q8b-aks] seq=4294967295 up=4294967295 pid=2147483647 op=10 scope=4 result=6 "
+                   "before=4294967295 after=4294967295 delay=4294967295")
+        self.replay(row(AKS), row(AKS, OTHER), row(RECEIPT), row(AKS), live(5),
+                    high[:41], high[41:-1], high[-1:] + row(AKS, OTHER))
+        expected = row(RECEIPT) + row(AKS) + live(5) + high
+        self.assertEqual(self.log, expected.decode().replace("\r\n", "\n"))
+        self.assertNotIn(OTHER, self.text)
+        self.assertIn("tag-changed", self.text)
+        self.assertFalse(self.packets)
+
+    def test_aks_records_all_operation_scope_and_result_codes_without_actions(self):
+        codes = product(range(1, 11), range(5), range(8))
+        samples = [
+            row(f"[q8b-aks] seq={seq} up=31 pid=7 op={op} scope={scope} result={result} "
+                "before=5304 after=5305 delay=1025")
+            for seq, (op, scope, result) in enumerate(codes, 1)
+        ]
+        samples.append(row(AKS.replace("seq=1", f"seq={len(samples) + 1}") + " caller=2 role=5"))
+        self.replay(live(), *samples, samples[0], samples[-2], "quit\n")
+        self.assertEqual(self.log, (live() + b"".join(samples)).decode().replace("\r\n", "\n"))
+        self.assertEqual(self.text.count("序号回退"), 1)
+        self.assertNotIn("序号冲突", self.text)
+        self.assertNotIn("锁定", self.text)
+        self.assertFalse(self.packets)
+
+    def test_aks_gaps_duplicates_and_conflicts_are_passive_and_anonymous(self):
+        first = row(AKS.replace("seq=1", "seq=3"))
+        later = row(AKS.replace("seq=1", "seq=6") + " caller=2 role=5")
+        conflict = later.replace(b"role=5", b"role=4")
+        invalid = row(AKS.replace("seq=1", "seq=9") + " extra=private")
+        self.replay(live(), "key a\nkey b\n", first + first + invalid + later + first,
+                    conflict + conflict + row("ACK 1 OK"), row("ACK 2 OK"), "quit\n")
+        expected = live() + first + later + row("ACK 1 OK") + row("ACK 2 OK")
+        self.assertEqual(self.log, expected.decode().replace("\r\n", "\n"))
+        self.assertEqual(self.text.count("缺号"), 2)
+        self.assertIn("缺号 1-2", self.text)
+        self.assertIn("缺号 4-5", self.text)
+        self.assertEqual(self.text.count("序号冲突 seq=6"), 1)
+        self.assertNotIn("role=4", self.text)
+        self.assertNotIn("private", self.text)
+        self.assertNotIn("锁定", self.text)
+        self.assertEqual([seq for seq, _ in self.packets], [1, 2])
+
+    def test_aks_rejects_noncanonical_or_out_of_range_rows_in_full(self):
+        invalid = [
+            AKS + " ", AKS + " extra=1", AKS + " delay=0", AKS.removesuffix(" delay=0"),
+            AKS.replace("up=0 pid=0", "pid=0 up=0"), AKS.replace(" pid=", " up="),
+            AKS.replace(" op=", "  op="), AKS.replace(" scope=", "\tscope="),
+            AKS.replace("result=0", "result=０"), AKS.replace("pid=0", "pid=1.0"),
+            AKS.replace("seq=1", "seq=" + "9" * 100), AKS.replace("op=1", "op=0"),
+            AKS.replace("seq=1", "seq=0"),
+            AKS + " caller=1", AKS + " caller=3 role=1", AKS + " caller=1 role=6",
+            AKS + " caller=0 role=2 name=unexpected",
+        ]
+        for field in AKS.split()[1:]:
+            name, value = field.split("=")
+            upper = {"pid": 2147483647, "op": 10, "scope": 4, "result": 7}.get(name, 4294967295)
+            for bad in ("", "-1", "-0", "+" + value, "0" + value, str(upper + 1)):
+                invalid.append(AKS.replace(field, f"{name}={bad}"))
+        self.replay(live(), *(row(body) for body in invalid), "quit\n")
+        self.assertEqual(self.log, live().decode().replace("\r\n", "\n"))
+        self.assertNotIn("[q8b-aks]", self.text)
+        self.assertFalse(self.packets)
+
+    def test_aks_sequence_neither_acknowledges_input_nor_changes_lock_alerts(self):
+        denied = row("[q8b-aks] seq=1 up=31 pid=7 op=7 scope=1 result=3 before=4 after=5 delay=60")
+        with redirect_stdout(io.StringIO()) as output:
+            console = CLI["Console"](None, io.BytesIO(), None)
+            console.receive(live())
+            console.sequence = console.pending = 1
+            queued = (object(), object())
+            console.keys.extend(queued)
+            heartbeat = console.last_live
+            console.receive(denied)
+            self.assertEqual((console.sequence, console.pending, console.last_live), (1, 1, heartbeat))
+            self.assertEqual(tuple(console.keys), queued)
+            self.assertEqual(console.lock_level, 0)
+            console.receive(row("ACK 1 OK") + row(POLICY) + denied + row(POLICY))
+            self.assertIsNone(console.pending)
+            self.assertFalse(console.keys)
+            self.assertEqual(output.getvalue().count("账户已锁定"), 1)
 
     def test_wireless_driver_heartbeats_and_failures(self):
         idle = ("[q8b-radio] stage=0 rc=0 scans=0 fail=0 bss=0 beacon=0 events=0 joins=0 state=0 "

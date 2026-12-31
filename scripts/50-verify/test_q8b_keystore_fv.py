@@ -141,6 +141,17 @@ extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32
 
 static uint64_t g_now_sec = 1000;
 static uint8_t g_slots[2][4096] = {};
+static bool g_trace = true;
+static uint32_t g_caller = 0;
+static unsigned g_copies = 0;
+extern "C" int proc_selfpid(void) { return 82; }
+extern "C" void proc_selfname(char *name, int size) {
+    assert(size >= 12);
+    strcpy(name, "loginwindow");
+}
+extern "C" uint32_t kauth_getuid(void) { return g_caller; }
+extern "C" int q8b_console_login_enabled(void) { return g_trace; }
+extern "C" unsigned q8b_aks_event_after(unsigned, char *, unsigned);
 
 extern "C" bool native_aks_state_enabled(void) { return true; }
 extern "C" uint32_t native_aks_lock_state(void) { return 3; }
@@ -162,6 +173,7 @@ extern "C" void native_aks_keybag_free_scratch(void *p, size_t bytes) {
     if (p) { memset(p, 0, bytes); free(p); }
 }
 extern "C" int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
+    ++g_copies;
     if (!uaddr || !dst) return 14;
     memcpy(dst, reinterpret_cast<const void *>(static_cast<uintptr_t>(uaddr)), len);
     return 0;
@@ -230,6 +242,12 @@ static void decodeBlobStateSet(const uint8_t *der, size_t derLen,
 
 int main() {
     assert(native_aks_keybag_load_slots(nullptr, nullptr) == 0);
+    char row[200] = {};
+    assert(q8b_aks_event_after(0, row, 8) == 0);
+    assert(q8b_aks_event_after(0, row, sizeof row) == 1);
+    assert(strcmp(row, "[q8b-aks] seq=1 up=1000 pid=82 op=1 scope=0 result=0 before=0 after=0 delay=0 "
+                       "caller=0 role=2") == 0);
+    assert(q8b_aks_event_after(1, row, sizeof row) == 0);
 
     // 1. Service publication & callPlatformFunction (both OSSymbol* and const char*)
     IOService provider;
@@ -527,6 +545,53 @@ int main() {
     assert(native_aks_set_passcode_kernel(nullptr, 0,
                                           reinterpret_cast<const uint8_t *>(p2Str), strlen(p2Str),
                                           unixnu::aks_keybag::kKdfPbkdf2Sha256) == 0);
+    unsigned cursor = q8b_aks_event_after(1, row, sizeof row);
+    assert(cursor == 2 && strstr(row, " op=8 scope=0 result=0 before=0 after=0 delay=0"));
+
+    // An opaque system context is not a password. It must neither open the
+    // keybag nor consume a retry, even when it resembles valid input.
+    uint64_t context[4] = {0, reinterpret_cast<uintptr_t>(badStr), strlen(badStr), 1};
+    IOExternalMethodArguments ctx{};
+    ctx.scalarInput = context;
+    ctx.scalarInputCount = 4;
+    const auto contextResult = uc->externalMethod(9, &ctx);
+    cursor = q8b_aks_event_after(cursor, row, sizeof row);
+    assert(cursor == 3 && strstr(row, " op=3 scope=0 result=4 before=0 after=0 delay=0"));
+    assert(contextResult == kIOReturnUnsupported);
+
+    // Replay the first sign-in sequence on the V1 device-only store.
+    // User/session requests have no target here, even with a device credential.
+    constexpr IOReturn missing = static_cast<IOReturn>(0xe00002f0);
+    const unsigned copied = g_copies;
+    uint8_t beforeSlots[sizeof g_slots];
+    memcpy(beforeSlots, g_slots, sizeof g_slots);
+    uint64_t user[4] = {0, reinterpret_cast<uintptr_t>(badStr), strlen(badStr), 0};
+    IOExternalMethodArguments scoped{};
+    scoped.scalarInput = user;
+    scoped.scalarInputCount = 4;
+    const uint64_t handles[] = {uint64_t(-501), uint32_t(-501), uint64_t(-502), uint32_t(-3)};
+    for (uint64_t handle : handles) {
+        user[0] = handle;
+        g_caller = handle == uint32_t(-3) ? 501 : 0;
+        assert(uc->externalMethod(9, &scoped) == missing);
+        cursor = q8b_aks_event_after(cursor, row, sizeof row);
+        assert(cursor && strstr(row, " result=7 before=0 after=0 delay=0"));
+        assert(strstr(row, g_caller ? " op=2 scope=3 " : " op=2 scope=2 "));
+    }
+    scoped.structureInput = p2Str;
+    scoped.structureInputSize = strlen(p2Str);
+    assert(uc->externalMethod(9, &scoped) == missing);
+    cursor = q8b_aks_event_after(cursor, row, sizeof row);
+    assert(cursor && strstr(row, " op=4 scope=3 result=7 before=0 after=0 delay=0 caller=2 role=2"));
+    uint64_t vOther[5] = {user[0], 0, 0, 0, 0};
+    IOExternalMethodArguments other{};
+    other.scalarInput = vOther;
+    other.scalarInputCount = 5;
+    assert(uc->externalMethod(42, &other) == missing);
+    cursor = q8b_aks_event_after(cursor, row, sizeof row);
+    assert(cursor && strstr(row, " op=5 scope=3 result=7 before=0 after=0"));
+    g_caller = 0;
+    assert(g_copies == copied && !memcmp(beforeSlots, g_slots, sizeof g_slots));
 
     // Wrap & unwrap protection classes 10 (cku) and 11 (dku)
     const uint64_t kTestClasses[2] = {10ULL, 11ULL};
@@ -552,6 +617,41 @@ int main() {
 
     // sel=42 with standard _aks_pack_data [itemCount=1, len, bytes[align4]]
     {
+        namespace kb = unixnu::aks_keybag;
+        constexpr uint64_t session = uint64_t(-3);
+        constexpr uint64_t systemKeychain = uint64_t(-6);
+        auto lockRequest = [uc](uint32_t selector, uint64_t handle, const char *pass = nullptr) {
+            uint64_t input[] = {handle, reinterpret_cast<uintptr_t>(pass), pass ? strlen(pass) : 0};
+            IOExternalMethodArguments args{};
+            args.scalarInput = input;
+            args.scalarInputCount = selector == 9 ? 3 : 1;
+            return uc->externalMethod(selector, &args);
+        };
+        auto expectDevice = [uc](bool expectedLocked, uint32_t attempts, uint32_t delay = 0) {
+            bool hasPasscode = false, locked = false;
+            uint32_t failed = 0, blocked = 0;
+            native_aks_query_keybag_state(&hasPasscode, &locked, &failed, &blocked);
+            assert(hasPasscode && locked == expectedLocked && failed == attempts && blocked == delay);
+            uint64_t device = 0, flags = 0;
+            IOExternalMethodArguments state{};
+            state.scalarInput = &device;
+            state.scalarInputCount = 1;
+            state.scalarOutput = &flags;
+            state.scalarOutputCount = 1;
+            assert(uc->externalMethod(7, &state) == 0);
+            assert(bool(flags & kb::kStateLocked) == expectedLocked);
+        };
+
+        // A missing user's lock cannot latch the screen. A session lock can.
+        assert(lockRequest(8, uint64_t(-501)) == missing);
+        expectDevice(false, 0);
+        assert(lockRequest(32, uint32_t(-502)) == missing);
+        expectDevice(false, 0);
+        g_caller = 501;
+        assert(lockRequest(8, session) == 0);
+        expectDevice(true, 0);
+        g_caller = 0;
+
         uint32_t plen = static_cast<uint32_t>(strlen(p2Str));
         uint8_t packed[64] = {};
         unixnu::aks_crypto::storeLe32(packed + 0, 1u);
@@ -561,7 +661,16 @@ int main() {
         uint64_t vIn[5] = {0, 0, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(packed)), totalLen, 0};
         IOExternalMethodArguments va{};
         va.scalarInput = vIn; va.scalarInputCount = 5;
+        vIn[0] = systemKeychain;
         assert(uc->externalMethod(42, &va) == 0);
+        expectDevice(true, 0);
+        cursor = q8b_aks_event_after(cursor, row, sizeof row);
+        assert(cursor && strstr(row, " op=5 scope=1 result=0 before=0 after=0 delay=0"));
+        vIn[0] = 0;
+        assert(uc->externalMethod(42, &va) == 0);
+        expectDevice(true, 0);
+        cursor = q8b_aks_event_after(cursor, row, sizeof row);
+        assert(cursor && strstr(row, " op=5 scope=0 result=0 before=0 after=0 delay=0"));
 
         // Trigger 5 failures -> backoff 60s -> sel=75 also reports 0xe007c008 while blocked!
         uint32_t blen = static_cast<uint32_t>(strlen(badStr));
@@ -573,8 +682,25 @@ int main() {
         for (int i = 0; i < 4; ++i) {
             assert(uc->externalMethod(42, &va) == (IOReturn)0xe00002ce);
         }
+        // Only the next genuine device failure may start the backoff.
+        expectDevice(true, 4);
+        assert(lockRequest(9, uint32_t(-501), badStr) == missing);
+        expectDevice(true, 4);
         assert(uc->externalMethod(42, &va) == (IOReturn)0xe007c008);
         assert(callVerify75(p2Str, ucVerifier2, nullptr) == (IOReturn)0xe007c008);
+        for (int i = 0; i < 6; ++i) {
+            unsigned next = q8b_aks_event_after(cursor, row, sizeof row);
+            assert(next == cursor + 1);
+            cursor = next;
+        }
+        assert(strstr(row, " op=5 scope=0 result=2 before=4 after=5 delay=60"));
+        const uint64_t deviceHandles[] = {0, systemKeychain};
+        for (uint64_t handle : deviceHandles) {
+            assert(lockRequest(9, handle, p2Str) == kb::kStatusBlocked);
+            expectDevice(true, 5, 60);
+            cursor = q8b_aks_event_after(cursor, row, sizeof row);
+            assert(cursor && strstr(row, " result=2 before=5 after=5 delay=60"));
+        }
 
         // Simulated reboot with low uptime clears stale persisted blockedUntilSec on disk.
         g_now_sec = 5;
@@ -583,6 +709,22 @@ int main() {
         bool hasP = false, locked = false;
         native_aks_query_keybag_state(&hasP, &locked, &failed, &blocked);
         assert(hasP && locked && failed == 5u && blocked == 0u);
+        cursor = q8b_aks_event_after(cursor, row, sizeof row);
+        assert(cursor && strstr(row, " up=5 pid=82 op=1 scope=0 result=0 before=5 after=5 delay=0"));
+        context[1] = reinterpret_cast<uintptr_t>(p2Str);
+        context[2] = strlen(p2Str);
+        assert(uc->externalMethod(9, &ctx) == kIOReturnUnsupported);
+        native_aks_query_keybag_state(&hasP, &locked, &failed, &blocked);
+        assert(hasP && locked && failed == 5 && !blocked);
+        cursor = q8b_aks_event_after(cursor, row, sizeof row);
+        assert(cursor && strstr(row, " op=3 scope=0 result=4 before=5 after=5 delay=0"));
+        g_caller = 501;
+        assert(uc->externalMethod(9, &scoped) == missing);
+        native_aks_query_keybag_state(&hasP, &locked, &failed, &blocked);
+        assert(hasP && locked && failed == 5 && !blocked);
+        g_caller = 0;
+        cursor = q8b_aks_event_after(cursor, row, sizeof row);
+        assert(cursor && strstr(row, " op=4 scope=3 result=7 before=5 after=5 delay=0"));
 
         // sel=9 unlock via scalarInput[1,2] userland pointer
         uint64_t uIn[3] = {
@@ -595,6 +737,62 @@ int main() {
         assert(uc->externalMethod(9, &ula) == 0);
         native_aks_query_keybag_state(&hasP, &locked, &failed, &blocked);
         assert(hasP && !locked && failed == 0u && blocked == 0u);
+        cursor = q8b_aks_event_after(cursor, row, sizeof row);
+        assert(cursor && strstr(row, " op=2 scope=0 result=0 before=5 after=0 delay=0"));
+        IOExternalMethodArguments empty{};
+        g_trace = false;
+        assert(uc->externalMethod(9, &empty) == 0);
+        assert(!q8b_aks_event_after(0, row, sizeof row));
+        g_trace = true;
+        assert(!q8b_aks_event_after(cursor, row, sizeof row));
+        for (int i = 0; i < 35; ++i) assert(uc->externalMethod(9, &empty) == 0);
+        assert(q8b_aks_event_after(cursor, row, sizeof row) == cursor + 4);
+        assert(strstr(row, " op=10 scope=0 result=0 before=0 after=0 delay=0"));
+
+        // Exercise both callers through kauth_getuid with the same session handle.
+        assert(lockRequest(32, session) == 0);
+        assert(lockRequest(9, session) == kb::kStatusNotPermitted);
+        expectDevice(true, 0);
+        assert(lockRequest(9, systemKeychain, badStr) == kb::kStatusWrongPasscode);
+        expectDevice(true, 1);
+        assert(native_aks_keybag_load_slots(g_slots[0], g_slots[1]) == 0);
+        expectDevice(true, 1);
+        memcpy(beforeSlots, g_slots, sizeof g_slots);
+        const unsigned copiesBeforeMissing = g_copies;
+        const uint64_t missingHandles[] = {uint64_t(-502), session};
+        for (uint64_t handle : missingHandles) {
+            g_caller = handle == session ? 501 : 0;
+            assert(lockRequest(9, handle, p2Str) == missing);
+            expectDevice(true, 1);
+            vIn[0] = handle;
+            assert(uc->externalMethod(42, &va) == missing);
+            expectDevice(true, 1);
+            uint64_t change[12] = {handle, 0, 0, reinterpret_cast<uintptr_t>(p2Str), strlen(p2Str)};
+            uint64_t output = 0;
+            IOExternalMethodArguments remove{};
+            remove.scalarInput = change;
+            remove.scalarInputCount = 12;
+            remove.scalarOutput = &output;
+            remove.scalarOutputCount = 1;
+            assert(uc->externalMethod(15, &remove) == missing);
+            expectDevice(true, 1);
+        }
+        assert(g_copies == copiesBeforeMissing && !memcmp(beforeSlots, g_slots, sizeof g_slots));
+        g_caller = 501;
+        assert(lockRequest(9, session) == kb::kStatusNotPermitted);
+        expectDevice(true, 1);
+        assert(lockRequest(9, systemKeychain, p2Str) == 0);
+        assert(lockRequest(9, session) == 0);
+        expectDevice(false, 0);
+        assert(lockRequest(8, session) == 0);
+        assert(lockRequest(9, 0, badStr) == kb::kStatusWrongPasscode);
+        expectDevice(true, 1);
+        g_caller = 0;
+        assert(lockRequest(9, session, badStr) == kb::kStatusWrongPasscode);
+        expectDevice(true, 2);
+        assert(lockRequest(9, session, p2Str) == 0);
+        assert(lockRequest(9, session) == 0);
+        expectDevice(false, 0);
     }
 
     uc->clientClose();
@@ -630,7 +828,7 @@ class Q8BKeyStoreFvTests(unittest.TestCase):
             binary = work / "test_fv"
             subprocess.run([
                 cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                "-DNATIVE_AKS_HOST_TEST=1", "-DXNU_TARGET_OS_OSX=1",
+                "-DNATIVE_AKS_HOST_TEST=1", "-DXNU_TARGET_OS_OSX=1", "-DQ8B_KEYSTORE_TRACE=1",
                 "-I", str(work), "-I", str(AKS_DIR), "-I", str(PKG_DIR),
                 str(PKG_DIR / "Q8BKeyStoreEvents.cpp"), str(harness),
                 "-o", str(binary),

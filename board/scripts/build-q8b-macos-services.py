@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compile AppleKeyStoreState + SoftwareAES + FairPlayIdentity for Q8B macOS 27.3 (26C5035r)."""
 import json
+import os
 
 from q8b_kernel_abi import (
     ROOT, DEVICE_SCRIPTS, KITS, compile_cpp, llvm, object_symbols, object_vtable,
@@ -17,7 +18,10 @@ aks_inc = ("-I", str(ROOT / "drivers/AppleKeyStoreState"), "-I", str(KITS))
 aks_probe_obj = OUT / "KeyStoreProbe.o"
 compile_cpp(KITS / "KeyStoreProbe.cpp", aks_probe_obj, aks_inc)
 keyevents_obj = OUT / "Q8BKeyStoreEvents.o"
-compile_cpp(KITS / "Q8BKeyStoreEvents.cpp", keyevents_obj, aks_inc)
+events_flags = aks_inc
+if os.getenv("Q8B_BOOT_BENCH") == "1" and os.getenv("Q8B_BUILD_RADIO") == "1":
+    events_flags += ("-DQ8B_KEYSTORE_TRACE=1",)
+compile_cpp(KITS / "Q8BKeyStoreEvents.cpp", keyevents_obj, events_flags)
 
 fv_raw = keyevents_obj.read_bytes()
 fv_syms = object_symbols(fv_raw)
