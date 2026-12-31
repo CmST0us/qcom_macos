@@ -4,6 +4,13 @@
 // IOTimeSyncFamily uses the Ethernet address to form its clock identifier.
 
 #include "Q8BEthernet.h"
+#include "Q8BWifiRequest.h"
+#ifdef Q8B_BUILD_RADIO
+#include "Q8BWifiUserRequest.h"
+#include <IOKit/IOKitKeys.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOUserClient.h>
+#endif
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -38,10 +45,8 @@ namespace {
 
 constexpr unsigned minFrame = 14, maxFrame = 1514, queueDepth = 32;
 UInt64 lineRate = 115200; // GENI serial0 unless the radio owns this port.
-bool wireless;     // MT7925 owns the transport, including in Ethernet mode.
+bool wireless;     // The station owns the transport, including in Ethernet mode.
 bool wifiFrontend; // Expose the station to the BSD Wi-Fi stack.
-constexpr unsigned long setApple80211 = 0x802869c8UL; // _IOW('i', 200, struct apple80211req)
-constexpr unsigned long getApple80211 = 0xc02869c9UL; // _IOWR('i', 201, struct apple80211req)
 
 struct Frame {
     unsigned length;
@@ -84,6 +89,154 @@ bool boardAddress(IOEthernetAddress &address)
 
 } // namespace
 
+#ifdef Q8B_BUILD_RADIO
+namespace {
+// The inner radio handler can fill a record even if the outer IOKit copy
+// subsequently fails. Count only completed transfers at this boundary.
+unsigned wifiOpens, wifiClients, wifiMethods, wifiScanRows, wifiScanEnds, wifiCopyErrors;
+}
+
+extern "C" unsigned q8b_wifi_client_status(char *buffer, unsigned size)
+{
+    if (!wifiFrontend) return 0;
+    const int n = snprintf(buffer, size, "[q8b-wifi-client] open=%u clients=%u methods=%u rows=%u end=%u errors=%u",
+                           __atomic_load_n(&wifiOpens, __ATOMIC_RELAXED),
+                           __atomic_load_n(&wifiClients, __ATOMIC_RELAXED),
+                           __atomic_load_n(&wifiMethods, __ATOMIC_RELAXED),
+                           __atomic_load_n(&wifiScanRows, __ATOMIC_RELAXED),
+                           __atomic_load_n(&wifiScanEnds, __ATOMIC_RELAXED),
+                           __atomic_load_n(&wifiCopyErrors, __ATOMIC_RELAXED));
+    return n > 0 && unsigned(n) < size ? unsigned(n) : 0;
+}
+
+// Apple80211 uses a type-0 connection for synchronous requests. In particular
+// the scan iterator must see EIO at end of list, not the BSD syscall's -1.
+// Events continue to arrive on the system kernel-event socket.
+class Q8BWifiUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(Q8BWifiUserClient)
+    task_t owner = TASK_NULL;
+    Q8BWifi::Cursor cursor{};
+
+    static bool readRequest(IOExternalMethodArguments &args, Q8BWifi::UserRequest &input)
+    {
+        if (auto *descriptor = args.structureInputDescriptor) {
+            if (descriptor->getLength() != sizeof input || descriptor->prepare() != kIOReturnSuccess)
+                return false;
+            const auto n = descriptor->readBytes(0, &input, sizeof input);
+            return descriptor->complete() == kIOReturnSuccess && n == sizeof input;
+        }
+        if (!args.structureInput || args.structureInputSize != sizeof input) return false;
+        memcpy(&input, args.structureInput, sizeof input);
+        return true;
+    }
+
+    static IOReturn reply(IOExternalMethodArguments &args, const void *data, uint32_t size)
+    {
+        if (auto *descriptor = args.structureOutputDescriptor) {
+            if (size > args.structureOutputDescriptorSize || size > descriptor->getLength())
+                return kIOReturnNoSpace;
+            if (descriptor->prepare() != kIOReturnSuccess) return kIOReturnVMError;
+            const auto n = descriptor->writeBytes(0, data, size);
+            if (descriptor->complete() != kIOReturnSuccess || n != size) return kIOReturnVMError;
+            args.structureOutputDescriptorSize = size;
+        } else {
+            if (!args.structureOutput || size > args.structureOutputSize) return kIOReturnNoSpace;
+            memcpy(args.structureOutput, data, size);
+            args.structureOutputSize = size;
+        }
+        return kIOReturnSuccess;
+    }
+
+    IOReturn perform(IOExternalMethodArguments &args, Q8BWifi::UserRequest &input)
+    {
+        const uint32_t room = args.structureOutputDescriptor
+            ? args.structureOutputDescriptorSize : args.structureOutputSize;
+        if (!readRequest(args, input) || !input.prepare(room)) {
+            __atomic_add_fetch(&wifiCopyErrors, 1u, __ATOMIC_RELAXED);
+            return kIOReturnBadArgument;
+        }
+        auto &request = input.request;
+        const auto capacity = request.length;
+        const bool result = input.command == Q8BWifi::Get && request.type == Q8BWifi::Result;
+        // External methods serialize on this client. Commit GET11 progress
+        // only after the record was copied out, or the iterator reached EIO.
+        auto next = cursor;
+        const int rc = q8b_wireless_kernel_request(input.command, &request, input.payload, &next);
+        if (result && rc == EIO) {
+            cursor = next;
+            __atomic_add_fetch(&wifiScanEnds, 1u, __ATOMIC_RELAXED);
+        }
+        if (rc) return static_cast<IOReturn>(rc);
+        if (input.command == Q8BWifi::Set) {
+            cursor = next;
+            args.structureOutputSize = 0;
+            args.structureOutputDescriptorSize = 0;
+            return kIOReturnSuccess;
+        }
+        const uint32_t size = request.length < capacity ? request.length : capacity;
+        const auto status = capacity ? reply(args, input.payload, size)
+                                     : reply(args, &request.value, sizeof request.value);
+        if (status) __atomic_add_fetch(&wifiCopyErrors, 1u, __ATOMIC_RELAXED);
+        else if (result) {
+            cursor = next;
+            __atomic_add_fetch(&wifiScanRows, 1u, __ATOMIC_RELAXED);
+        }
+        return status;
+    }
+
+public:
+    bool initWithTask(task_t task, void *security, UInt32 type) override
+    {
+        if (!task || type || task != current_task() ||
+            clientHasPrivilege(security, kIOClientPrivilegeAdministrator) != kIOReturnSuccess ||
+            !IOUserClient::initWithTask(task, security, type) ||
+            !setProperty(kIOUserClientEntitlementsKey, "com.apple.private.wifid.interface.management") ||
+            !setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue) ||
+            !setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanTrue) ||
+            !setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanTrue))
+            return false;
+        task_reference(task);
+        owner = task;
+        return true;
+    }
+
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *, OSObject *, void *) override
+    {
+        if (!args) return kIOReturnBadArgument;
+        if (isInactive() || owner != current_task()) return kIOReturnNotPermitted;
+        if (selector == 1 || selector == 5 || selector == 7) {
+            // Synchronous requests, no event pipe, no DriverKit transport.
+            const uint8_t supported = selector == 1;
+            return reply(*args, &supported, sizeof supported);
+        }
+        if (selector != 0) return kIOReturnUnsupported;
+        __atomic_add_fetch(&wifiMethods, 1u, __ATOMIC_RELAXED);
+        using Q8BWifi::UserRequest;
+        auto *input = static_cast<UserRequest *>(IOMallocData(sizeof(UserRequest)));
+        if (!input) return kIOReturnNoMemory;
+        const IOReturn rc = perform(*args, *input);
+        // The same envelope also carries a system association request.
+        memset_s(input, sizeof *input, 0, sizeof *input);
+        IOFreeData(input, sizeof *input);
+        return rc;
+    }
+
+    IOReturn clientClose() override
+    {
+        terminate();
+        return kIOReturnSuccess;
+    }
+
+    void free() override
+    {
+        if (owner) task_deallocate(owner);
+        IOUserClient::free();
+    }
+};
+OSDefineMetaClassAndStructors(Q8BWifiUserClient, IOUserClient)
+#endif
+
 class Q8BWifiInterface : public IOEthernetInterface {
     OSDeclareDefaultStructors(Q8BWifiInterface)
 
@@ -91,7 +244,7 @@ protected:
     SInt32 performCommand(IONetworkController *controller, unsigned long command,
                           void *ifnet, void *data) override
     {
-        if (command != setApple80211 && command != getApple80211)
+        if (command != Q8BWifi::Set && command != Q8BWifi::Get)
             return IOEthernetInterface::performCommand(controller, command, ifnet, data);
         if (!wifiFrontend) return ENXIO;
         if (!data) return EINVAL;
@@ -99,6 +252,35 @@ protected:
     }
 
 public:
+#ifdef Q8B_BUILD_RADIO
+    IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out) override
+    {
+        if (type) return IOEthernetInterface::newUserClient(task, security, type, out);
+        if (!out) return kIOReturnBadArgument;
+        *out = nullptr;
+        if (!wifiFrontend || isInactive()) return kIOReturnNotReady;
+        __atomic_add_fetch(&wifiOpens, 1u, __ATOMIC_RELAXED);
+        auto *client = OSTypeAlloc(Q8BWifiUserClient);
+        if (!client) return kIOReturnNoMemory;
+        if (!client->initWithTask(task, security, type)) {
+            client->release();
+            return kIOReturnNotPrivileged;
+        }
+        if (!client->attach(this)) {
+            client->release();
+            return kIOReturnNotAttached;
+        }
+        if (!client->start(this)) {
+            client->detach(this);
+            client->release();
+            return kIOReturnError;
+        }
+        *out = client;
+        __atomic_add_fetch(&wifiClients, 1u, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+#endif
+
     IOReturn attachToDataLinkLayer(IOOptionBits options, void *parameter) override
     {
         // IONetworkStack has assigned the unit. The family consumes the subtype
@@ -220,11 +402,12 @@ extern "C" bool q8b_ethernet_link(bool up)
     IOLockLock(&portLock);
     Q8BEthernet *device = port;
     bool ok = false;
-    if (device) {
+    if (device && (!wifiFrontend || !up || device->enabled)) {
         device->retain();
         device->connected = up;
         ok = device->updateLink() && port == device && device->connected == up;
-    }
+        if (wifiFrontend) ok = ok && !device->reporting && device->reported == up;
+    } else device = nullptr;
     IOLockUnlock(&portLock);
     OSSafeReleaseNULL(device);
     return ok;
@@ -316,6 +499,11 @@ IONetworkInterface *Q8BEthernet::createInterface()
     if (wifi && (!wifi->init(this) || !wifi->setProperty("IO80211InterfaceRole", "Infrastructure"))) {
         OSSafeReleaseNULL(wifi);
     }
+#ifdef Q8B_BUILD_RADIO
+    // Bind this port's native provider to the system Wi-Fi manager. The
+    // client also requires administrator privilege and its Apple entitlement.
+    if (wifi && !wifi->setProperty("NativeSandboxGrantProcess", "airportd")) OSSafeReleaseNULL(wifi);
+#endif
     return wifi;
 }
 

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <sys/errno.h>
 
 using namespace Q8BWifi;
 using Station = WTLWireless;
@@ -70,6 +71,16 @@ public:
     unsigned rateReads = 0;
 
     int wifiScan(bool cached, ScanRequest *request);
+    WTLWireless *getWorkLoop() { return this; }
+    static int wifiOnGate(Station *s, Query *query) {
+        query->nowNs = s->nowNs;
+        query->error = s->frontend.process(*query, s->ops, s, s->country);
+        return 0;
+    }
+    int runAction(decltype(&wifiOnGate) action, Station *owner, Query *query) {
+        assert(owner == this);
+        return action(owner, query);
+    }
     uint32_t domainChannels(uint8_t *, uint32_t *, uint32_t *);
     int scanStart();
     void scanService();
@@ -209,11 +220,149 @@ public:
     }
 };
 
+// Exercise the ioctl entry point with one simulated BSD address. Kernel
+// requests must work even if that address is absent or would overflow.
+namespace {
+using IOReturn = int;
+bool privileged = true;
+bool kauth_cred_get() { return privileged; }
+bool kauth_cred_issuser(bool cred) { return cred; }
+int proc_selfpid() { return 101; }
+void q8b_network_log(const char *, ...) {}
+constexpr uint64_t userAddress = 0x1000;
+uint32_t userWords[] = {1, 1, 1};
+int copyin(uint64_t address, void *out, size_t size) {
+    if (address != userAddress || size > sizeof(userWords)) return EFAULT;
+    memcpy(out, userWords, size);
+    return 0;
+}
+int copyout(const void *in, uint64_t address, size_t size) {
+    if (address != userAddress || size > sizeof(userWords)) return EFAULT;
+    memcpy(userWords, in, size);
+    return 0;
+}
+} // namespace
+#define IONewZero(type, count) new type[count]{}
+#define IODelete(ptr, type, count) delete[] ptr
 #include "../package/Q8BWifi.cpp"
+#undef IODelete
+#undef IONewZero
 #define MTKWLAN_HPP // Use the patched WTL domain and scan machine with the host station.
 #include "MtkScan.cpp"
 
 namespace {
+void testIoctlBuffers() {
+    Station s;
+    Request req{};
+    req.type = Power;
+    req.length = sizeof(userWords);
+    req.reserved = 1;
+    assert(q8b_wifi_ioctl(&s, Set, &req) == EFAULT && !req.reserved);
+    req.address = userAddress;
+    req.reserved = 1;
+    assert(!q8b_wifi_ioctl(&s, Set, &req) && !req.reserved);
+    req.type = Country;
+    req.length = 2;
+    req.reserved = 1;
+    assert(!q8b_wifi_ioctl(&s, Get, &req) && !req.reserved);
+    assert(req.length == 3 && !memcmp(userWords, s.country, 2));
+
+    uint8_t reply[4] = {0, 0, 0xff, 0xff};
+    req.address = UINT64_MAX;
+    req.length = 2;
+    assert(!q8b_wifi_ioctl(&s, Get, &req, reply));
+    assert(req.length == 2 && !memcmp(reply, s.country, 2) && reply[2] == 0xff);
+    req.length = sizeof(reply);
+    assert(!q8b_wifi_ioctl(&s, Get, &req, reply));
+    assert(req.length == 3 && !memcmp(reply, s.country, 3) && reply[3] == 0xff);
+    req.type = OpMode;
+    req.length = 0;
+    assert(!q8b_wifi_ioctl(&s, Get, &req, reply) && !req.length && req.value == 1);
+    assert(!memcmp(reply, s.country, 3) && reply[3] == 0xff);
+    s.status.link_up = 1;
+    req.type = Ssid;
+    req.length = sizeof(reply);
+    assert(!q8b_wifi_ioctl(&s, Get, &req, reply) && !req.length); // Empty raw reply.
+    assert(!memcmp(reply, s.country, 3) && reply[3] == 0xff);
+}
+
+void testKernelScan() {
+    Station s;
+    s.set(Scan, true); // Populate the station timestamps for both cached rows.
+    s.expectBss(0);
+    Request req{};
+    uint8_t caps[16]{};
+    req.type = Capabilities;
+    req.length = sizeof(caps);
+    assert(!q8b_wifi_ioctl(&s, Get, &req, caps));
+    assert(req.length == SHENG_WIFI_CAPS_BYTES && (caps[5] & 0x40)); // Scan-done event.
+    req.type = Scan;
+    req.address = UINT64_MAX;
+    uint32_t scan[0x38 / 4]{};
+    scan[0x34 / 4] = SHENG_WIFI_SCAN_TYPE_CACHED;
+    req.length = sizeof(scan) - 1;
+    assert(q8b_wifi_ioctl(&s, Set, &req, scan) == EINVAL);
+    req.length = sizeof(scan);
+    privileged = false;
+    assert(q8b_wifi_ioctl(&s, Set, &req, scan) == EPERM);
+    privileged = true;
+    assert(!q8b_wifi_ioctl(&s, Set, &req, scan));
+    assert(!s.scanWanted && !s.userScanPending && req.address == UINT64_MAX);
+
+    struct { ScanResult result; uint64_t guard; } out{{}, UINT64_MAX};
+    req.type = Result;
+    req.address = 0;
+    req.length = sizeof(out);
+    privileged = false;
+    assert(q8b_wifi_ioctl(&s, Get, &req, &out) == EPERM && !out.result.version);
+    privileged = true;
+    for (unsigned i = 0; i < s.status.bss_count; ++i) {
+        req.length = sizeof(out);
+        assert(!q8b_wifi_ioctl(&s, Get, &req, &out));
+        assert(req.length == sizeof(ScanResult) && out.guard == UINT64_MAX);
+        assert(out.result.version == 1 && out.result.ch.channel == s.cache[i].channel);
+    }
+    req.length = sizeof(out);
+    assert(q8b_wifi_ioctl(&s, Get, &req, &out) == EIO);
+    assert(req.length == sizeof(out) && out.result.ch.channel == s.cache[1].channel);
+    assert(!q8b_wifi_ioctl(&s, Get, &req, &out) && out.result.ch.channel == s.cache[0].channel);
+}
+
+void testClientCursors() {
+    Station station;
+    Cursor first{}, second{};
+    auto readRow = [&](Cursor &reader, unsigned expected) {
+        Request req{};
+        ScanResult row{};
+        req.type = Result;
+        req.length = sizeof row;
+        const int rc = q8b_wifi_ioctl(&station, Get, &req, &row, &reader);
+        if (expected == station.status.bss_count) {
+            assert(rc == EIO && !reader.index);
+        } else {
+            assert(!rc && row.ch.channel == station.cache[expected].channel);
+        }
+    };
+    // Two IOKit connections in one process can enumerate independently.
+    // Simulate the first descriptor failing to receive a prepared row.
+    Cursor uncommitted = first;
+    readRow(uncommitted, 0);
+    readRow(first, 0);
+    readRow(second, 0);
+    station.expectBss(0);
+    uint32_t scan[0x38 / 4]{};
+    Request req{};
+    req.type = Scan;
+    req.length = sizeof scan;
+    assert(!q8b_wifi_ioctl(&station, Set, &req, scan, &second));
+    readRow(first, 1);
+    readRow(second, 0);
+    station.expectBss(1);
+    readRow(first, 2);
+    readRow(first, 0);
+    readRow(second, 1);
+}
+
 void testAssociationResult() {
     static_assert(AssociationResult == 21);
     Station s;
@@ -319,7 +468,7 @@ void testPropertiesAndState() {
     expectBytes(s.get(Bssid), ap.bssid, sizeof(ap.bssid));
     expectWords(s.get(AuthType), {1, 1, 0, 0});
     s.status.security = MTK_SEC_RSN;
-    expectWords(s.get(AuthType), {1, 1, 0x10, 0});
+    expectWords(s.get(AuthType), {1, 1, 8, 0});
     s.status.link_up = s.status.port_open = 0;
     s.status.state = MTK_ST_WAITING;
     s.expectScalar(State, 0);
@@ -345,6 +494,9 @@ void testChannels() {
         const auto query = s.get(type);
         assert(!query.bytes && query.length == sizeof(expected));
         assert(!memcmp(&query.reply.channels, &expected, sizeof(expected)));
+        constexpr auto required = offsetof(ChannelList, entries) + 3 * sizeof(Channel);
+        s.get(type, EINVAL, required - 1);
+        assert(s.get(type, 0, required).reply.channels.count == 3);
     }
     s.channels[0] = s.channels[1];
     s.channelCount = 1;
@@ -733,11 +885,15 @@ void testBadInput() {
     core.get_bss = getBss;
     s.expectBss(0);
     core.v2.get_status = [](void *, mtk_status *) { return -2; };
-    for (int type : {Power, State, Capabilities, Result, Rate}) s.get(type, EIO);
+    const int queries[] = {Power, State, Capabilities, Result, Rate};
+    for (int type : queries) s.get(type, EIO);
 }
 } // namespace
 
 int main() {
+    testIoctlBuffers();
+    testKernelScan();
+    testClientCursors();
     testAssociationResult();
     testPropertiesAndState();
     testChannels();
@@ -749,5 +905,5 @@ int main() {
     testSignalAndRate();
     testBadInput();
     testCursorLifetime();
-    std::puts("PASS Q8B Wi-Fi WTL v6 properties, GET21, link, scan cursors, protected BSS, MT7925 channel TLVs, coalescing and errors");
+    std::puts("PASS Q8B Wi-Fi BSD and kernel ioctl, GET11/EIO, WTL v6 properties, GET21, link, scan cursors, protected BSS, MT7925 channel TLVs, coalescing and errors");
 }

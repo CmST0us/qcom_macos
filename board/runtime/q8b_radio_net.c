@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Probe the radio and the two TC9563 ports from independent LaunchDaemon workers.
 #include "q8b_radio_net.h"
+#include "q8b_radio_transport.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOBSD.h>
@@ -32,12 +33,13 @@ extern void q8b_radio_note(const char *fmt, ...) __attribute__((format(printf, 1
 #define PROBE_HOST "captive.apple.com"
 enum {
     max_servers = 3, poll_slice_ms = 100, dns_ms = 2000, http_ms = 5000,
+    commission_ms = 180000,
     recheck_ms = 60000,
     // The two LAN ports share a worker. Leave room for a full transaction
     // on the other jack before the normal one-minute recheck falls due.
     lan_recheck_ms = recheck_ms - max_servers * dns_ms - http_ms
 };
-enum transport { tc9563_0 = 0, tc9563_1 = 1, mt7925 };
+enum transport { tc9563_0 = 0, tc9563_1 = 1, wifi_port };
 
 struct path {
     enum transport port;
@@ -89,11 +91,13 @@ static enum stage port_state(const char *name, enum transport port)
 
     enum stage result = wait_interface;
     CFTypeRef transport = IORegistryEntryCreateCFProperty(controller, CFSTR("Q8BTransport"), NULL, 0);
-    static const CFStringRef tags[] = {
-        [tc9563_0] = CFSTR("TC9563-0"), [tc9563_1] = CFSTR("TC9563-1"), [mt7925] = CFSTR("MT7925-PCIe")
+    static const CFStringRef lan_tags[] = {
+        [tc9563_0] = CFSTR("TC9563-0"), [tc9563_1] = CFSTR("TC9563-1")
     };
-    if (transport && CFEqual(transport, tags[port]) &&
-        IOObjectConformsTo(controller, port == mt7925 ? "Q8BEthernet" : kIOEthernetControllerClass)) {
+    bool wireless = port == wifi_port;
+    bool matched = wireless ? q8b_is_wifi_transport(transport)
+                            : transport && CFEqual(transport, lan_tags[port]);
+    if (matched && IOObjectConformsTo(controller, wireless ? "Q8BEthernet" : kIOEthernetControllerClass)) {
         result = wait_link;
         CFTypeRef link = IORegistryEntryCreateCFProperty(controller, CFSTR(kIOLinkStatus), NULL, 0);
         int bits = 0;
@@ -724,7 +728,7 @@ static bool sample(struct monitor *watch, struct deadline session)
         watch->attempt = 0;
         // Break the LAN success streak before probing a replacement path.
         // The poll itself ran no transaction, so both counters stay put.
-        if (state == probe_dns && watch->port != mt7925 && watch->last == online)
+        if (state == probe_dns && watch->port != wifi_port && watch->last == online)
             state = path_changed;
     }
     bool probed = state == probe_dns;
@@ -746,7 +750,7 @@ static bool sample(struct monitor *watch, struct deadline session)
             watch->previous = path;
             if (state == online) {
                 watch->attempt = 0;
-                watch->next_probe = now + (watch->port == mt7925 ? recheck_ms : lan_recheck_ms);
+                watch->next_probe = now + (watch->port == wifi_port ? recheck_ms : lan_recheck_ms);
             } else {
                 watch->next_probe = now + (watch->attempt < 3 ? 2000u << watch->attempt : 15000u);
                 ++watch->attempt;
@@ -757,8 +761,8 @@ static bool sample(struct monitor *watch, struct deadline session)
     }
 
     bool changed = state != watch->last;
-    if (changed || now >= watch->next_note || state == online || (probed && watch->port != mt7925)) {
-        if (watch->port != mt7925) {
+    if (changed || now >= watch->next_note || state == online || (probed && watch->port != wifi_port)) {
+        if (watch->port != wifi_port) {
             note_lan(watch, state, &io, session.end != UINT64_MAX);
         } else if (state == online) {
             q8b_radio_note("[q8b-net] stage=online dhcp=1 ipv4=1 dns=1 http=200 content=1 tx=%zu rx=%zu online=1",
@@ -789,8 +793,14 @@ static void monitor_ports(struct monitor *ports, size_t count, const volatile si
 
 void q8b_radio_net(const volatile sig_atomic_t *cancel)
 {
-    struct monitor radio = { .port = mt7925 };
+    struct monitor radio = { .port = wifi_port };
     monitor_ports(&radio, 1, cancel, UINT64_MAX);
+}
+
+void q8b_wifi_commission(const volatile sig_atomic_t *cancel)
+{
+    struct monitor radio = { .port = wifi_port, .skip_refresh = true };
+    monitor_ports(&radio, 1, cancel, now_ms() + commission_ms);
 }
 
 void q8b_lan_net(const volatile sig_atomic_t *cancel)
@@ -808,5 +818,5 @@ void q8b_lan_commission(const volatile sig_atomic_t *cancel)
         { .port = tc9563_1, .configure_at = start + 20000 },
         { .port = tc9563_0, .configure_at = start + 20000 }
     };
-    monitor_ports(ports, sizeof ports / sizeof ports[0], cancel, start + 180000);
+    monitor_ports(ports, sizeof ports / sizeof ports[0], cancel, start + commission_ms);
 }

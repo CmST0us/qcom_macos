@@ -164,6 +164,7 @@ def build(work):
     units = ["Q8BEthernet"]
     radio = os.environ.get("Q8B_BUILD_RADIO") == "1"
     if radio:
+        flags += ("-DQ8B_BUILD_RADIO",)
         units.append("Q8BLanInterface")
     bindings, objects = {}, []
     for unit in units:

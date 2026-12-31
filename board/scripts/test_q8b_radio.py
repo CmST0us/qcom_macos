@@ -132,6 +132,7 @@ def build_and_test(out, core, wifi, bt, ax210_bt, *, cross=False):
     test("test_q8b_bt_crash.m", "-fobjc-arc", "-framework", "Foundation")
     test("test_q8b_radio_net.c", *NETWORK)
     test("test_q8b_wifi_wire.cpp")
+    test("test_q8b_wifi_user_request.cpp")
     test("test_q8b_wifi.cpp")
     test("test_q8b_wifi_events.cpp")
     test("test_q8b_radio_cw.m", "-fobjc-arc", "-framework", "Foundation", "-framework", "CoreFoundation",
@@ -160,7 +161,7 @@ def check_report(output):
                "Q8BPcieWindow.h", "Q8BPcieOutbound.h", "Q8BAx210Regs.h", "Q8BAx210Fw.h", "Q8BAx210Core.h",
                "Q8BLan.h", "Q8BLanLink.h", "Q8BLanLinkPhy.h",
                "Q8BLanPcie.h", "Q8BLanPhy.h", "Q8BLanMac.h", "Q8BLanInterface.h",
-               "Q8BWifi.h", "Q8BWifiEvents.h", "Q8BWifiWire.h", "Q8BWifiJoin.h", "Q8BNetworkLog.h")
+               "Q8BWifi.h", "Q8BWifiRequest.h", "Q8BWifiEvents.h", "Q8BWifiWire.h", "Q8BWifiJoin.h", "Q8BNetworkLog.h")
     for name in headers:
         if inputs.get(name) != sha256((BOARD / "package" / name).read_bytes()).hexdigest():
             raise SystemExit(f"Missing or stale radio header digest: {name}")

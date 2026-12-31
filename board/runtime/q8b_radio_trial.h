@@ -5,7 +5,7 @@
 
 // The caller has already checked the RAM session and its deadline.
 struct q8b_radio_options {
-    bool system_bt, wlan, wmt_only, h4, auto_usb, lan;
+    bool system_bt, wlan, wmt_only, h4, auto_usb, lan, commissioning;
 };
 
 static inline bool q8b_radio_args(char *args, struct q8b_radio_options *options)
@@ -35,6 +35,9 @@ static inline bool q8b_radio_args(char *args, struct q8b_radio_options *options)
         } else if (!strcmp(key, "q8b-lan")) {
             if (selected.lan || !value || strcmp(value, "1")) return false;
             selected.lan = true;
+        } else if (!strcmp(key, "q8b-commission")) {
+            if (selected.commissioning || !value || strcmp(value, "1")) return false;
+            selected.commissioning = true;
         }
     }
     if (!radio || !usb) return false;

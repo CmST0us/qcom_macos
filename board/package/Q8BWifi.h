@@ -4,27 +4,15 @@
 // See ../UNIXNU-LICENSE.
 #pragma once
 
+#include "Q8BWifiRequest.h"
 #include "Q8BWifiWire.h"
 
 class WTLWireless;
 
 namespace Q8BWifi {
-constexpr unsigned long Set = 0x802869c8UL;
-constexpr unsigned long Get = 0xc02869c9UL;
-
-struct Request {
-    char name[16];
-    int32_t type;
-    int32_t value;
-    uint32_t length;
-    uint32_t reserved;
-    uint64_t address;
-};
-static_assert(sizeof(Request) == 40 && offsetof(Request, address) == 32);
-
 enum {
     Ssid = 1, AuthType = 2, CurrentChannel = 4, Rate = 8, Bssid = 9,
-    Scan = 10, Result = 11, Capabilities = 12, State = 13, Phy = 14, OpMode = 15,
+    Scan = 10, Capabilities = 12, State = 13, Phy = 14, OpMode = 15,
     Rssi = 16, Power = 19, SupportedChannels = 27, Driver = 43, Hardware = 44,
     Country = 51, Mcs = 57, ScanMultiple = 86, CurrentNetwork = 103, ChannelsInfo = 207,
     HardwareChannels = 254,
@@ -51,6 +39,7 @@ union Reply {
 struct Query {
     int32_t type;
     int32_t pid;
+    Cursor *clientCursor;
     uint32_t capacity;
     bool set;
     bool cached;
@@ -63,19 +52,16 @@ struct Query {
     Reply reply; // SET 10/86 uses scan as bounded copy-in space only.
 };
 
-// Each system client walks the cache independently. Access is serialized
-// with the hardware scan and receive callbacks by the station work loop.
-struct Cursor {
-    int32_t pid;
-    uint32_t index;
-    uint64_t lastNs;
-};
-
 struct Frontend {
+    // BSD has no client object. Maintain the per-process fallback on the gate.
     Cursor readers[8];
-    Cursor &reader(int32_t pid, uint64_t nowNs);
+    Cursor &reader(const Query &query);
     int process(Query &query, const mtk_core_ops_v6 &ops, WTLWireless *device, const char country[3]);
 };
 } // namespace Q8BWifi
 
-int q8b_wifi_ioctl(WTLWireless *device, unsigned long command, void *data);
+// The caller validates kernelBuffer for Request::length bytes. SET only reads
+// this payload. GET reports bytes written in Request::length, or a scalar in
+// Request::value for zero capacity. Only BSD (nullptr) uses Request::address.
+int q8b_wifi_ioctl(WTLWireless *device, unsigned long command, void *data, void *kernelBuffer = nullptr,
+                   Q8BWifi::Cursor *clientCursor = nullptr);

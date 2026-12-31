@@ -43,11 +43,12 @@ enum pref_step { unlocked, lock_prefs, create_service, set_defaults, add_service
 
 static _Thread_local struct fixture {
     bool lan, port0_up, duplicate_tag, stale_index, invalid_link, same_source, dhcp_dns, wrong_dns, no_route;
-    bool other_transport, other_class, other_interface, link_down, no_ipv4, wrong_device, stale;
+    bool other_class, other_interface, link_down, no_ipv4, wrong_device, stale;
     bool expired, no_start, finite_lease, no_lease, no_dns, extra_service, extra_address;
     bool reject_scope, reject_bind, connect_error, bad_page, cancel_io;
     bool reconnect, truncated, tcp_dns, connecting;
     bool commission, admin_down, replace_during_lock, fail_refresh, no_gateway;
+    CFTypeRef transport_tag;
     enum service_config service;
     enum pref_step step, fail_once;
     unsigned calls[apply_prefs + 1];
@@ -180,7 +181,7 @@ static CFTypeRef property(io_registry_entry_t controller, CFStringRef key)
     unsigned index = controller - 100;
     bool target = index == (sim.lan ? sim.port1_index : wifi_index);
     if (CFEqual(key, CFSTR("Q8BTransport"))) {
-        if (target && sim.other_transport) return CFRetain(CFSTR("TC9563-10"));
+        if (target && sim.transport_tag) return CFRetain(sim.transport_tag);
         if (index == wifi_index) return CFRetain(CFSTR("MT7925-PCIe"));
         if (index == port0_index && !sim.duplicate_tag) return CFRetain(CFSTR("TC9563-0"));
         return CFRetain(CFSTR("TC9563-1"));
@@ -651,21 +652,34 @@ static void check_idle(struct fixture fixture, const char *stage)
     for (unsigned i = 0; i < sim.notes; ++i) assert(strstr(sim.logs[i], stage));
 }
 
+static void check_wifi_transport(CFStringRef tag)
+{
+    run((struct fixture){ .transport_tag = tag, .stop = 61000 }, "stage=online");
+    assert(sim.notes == 2 && sim.queries == 2 && sim.requests == 2 && sim.request_at[1] == 60000);
+    assert(sim.scoped == 4 && sim.bound == 4 && sim.scope == wifi_index);
+    check_idle((struct fixture){ .transport_tag = tag, .other_class = true }, "stage=interface");
+    check_idle((struct fixture){ .transport_tag = tag, .other_interface = true }, "stage=interface");
+    check_idle((struct fixture){ .transport_tag = tag, .link_down = true }, "stage=link");
+    assert(!sim.refreshes && !sim.leases);
+    check_idle((struct fixture){ .transport_tag = tag, .wrong_device = true }, "stage=dhcp");
+    assert(!sim.leases);
+}
+
 static void check_states(void)
 {
     assert(ethernet_name("en0") && ethernet_name("en123"));
     assert(!ethernet_name("en") && !ethernet_name("en1a") && !ethernet_name("utun1"));
     run((struct fixture){ .cancel = 1 }, NULL);
     assert(!sim.lookups);
-    check_idle((struct fixture){ .other_transport = true }, "stage=interface");
-    check_idle((struct fixture){ .other_class = true }, "stage=interface");
-    check_idle((struct fixture){ .other_interface = true }, "stage=interface");
-    check_idle((struct fixture){ .link_down = true }, "stage=link");
-    assert(!sim.refreshes && !sim.leases);
+    check_wifi_transport(CFSTR("MT7925-PCIe"));
+    check_wifi_transport(CFSTR("AX210-PCIe"));
+    check_idle((struct fixture){ .transport_tag = CFSTR("TC9563-10") }, "stage=interface");
+    check_idle((struct fixture){ .transport_tag = CFSTR("MT7925-PCIe-other") }, "stage=interface");
+    check_idle((struct fixture){ .transport_tag = CFSTR("AX210-PCIe-other") }, "stage=interface");
+    check_idle((struct fixture){ .transport_tag = CFSTR("AX211-PCIe") }, "stage=interface");
+    check_idle((struct fixture){ .transport_tag = kCFBooleanTrue }, "stage=interface");
     check_idle((struct fixture){ .no_ipv4 = true }, "stage=ipv4");
     assert(sim.refreshes == 3 && !sim.leases);
-    check_idle((struct fixture){ .wrong_device = true }, "stage=dhcp");
-    assert(!sim.leases);
     check_idle((struct fixture){ .stale = true }, "stage=dhcp");
     assert(!sim.leases);
     check_idle((struct fixture){ .no_lease = true }, "stage=dhcp");
@@ -695,7 +709,7 @@ static void check_candidates(void)
         pair.no_lease = true;
         check_idle(pair, "stage=resolver dhcp=1 ipv4=1");
         assert(sim.early_leases && sim.leases == sim.early_leases && sim.refreshes == 3);
-        struct path best = { .port = mt7925 };
+        struct path best = { .port = wifi_port };
         assert(inspect(&best) == wait_resolver && !best.count);
         assert(best.source.s_addr == ip(i ? "10.10.10.4" : "10.10.10.5").s_addr);
     }
@@ -834,7 +848,8 @@ static void check_lan_discovery(void)
     assert(!sim.leases && !sim.sockets);
 
     const struct fixture missing[] = {
-        { .lan = true, .other_transport = true },
+        { .lan = true, .transport_tag = CFSTR("TC9563-10") },
+        { .lan = true, .transport_tag = CFSTR("AX210-PCIe") },
         { .lan = true, .other_class = true },
         { .lan = true, .other_interface = true },
         { .lan = true, .stale_index = true },
@@ -960,6 +975,22 @@ static bool noted(uint64_t at, const char *text)
     return false;
 }
 
+static void check_wifi_commission(void)
+{
+    sim = (struct fixture){ .transport_tag = CFSTR("AX210-PCIe"), .now = 7000, .stop = 188000 };
+    q8b_wifi_commission(&sim.cancel);
+    check_released();
+    assert(sim.now == 187000 && !sim.cancel && !sim.refreshes && !sim.calls[lock_prefs]);
+    assert(sim.requests == 3 && sim.queries == 3 && sim.bound == 6 && sim.scoped == 6);
+    assert(noted(7000, "stage=online") && noted(127000, "stage=online"));
+
+    sim = (struct fixture){ .no_lease = true, .stop = 66000 };
+    q8b_wifi_commission(&sim.cancel);
+    check_released();
+    assert(sim.cancel && sim.now == 66000 && !sim.refreshes && !sim.calls[lock_prefs] && !sim.sockets);
+    assert(noted(0, "stage=dhcp"));
+}
+
 static void check_lan_commission(void)
 {
     q8b_lan_commission(NULL);
@@ -1068,6 +1099,7 @@ int main(void)
     check_lan_probes();
     check_lan_poll_changes();
     check_lan_commission();
+    check_wifi_commission();
     check_lan_retries();
     check_parallel();
     CFRelease(lease_end);

@@ -12,6 +12,8 @@ extern "C" {
 // Sample on entry and 15 seconds after each report. cw=1 denotes a unique
 // transport match whose registry identity survived the entire observation.
 void q8b_radio_cw(const volatile sig_atomic_t *cancel, unsigned seconds);
+// On the NVMe commissioning image, repeat a successful scan on the same adapter.
+void q8b_wifi_scan_commission(const volatile sig_atomic_t *cancel, unsigned seconds);
 
 #ifdef __cplusplus
 }

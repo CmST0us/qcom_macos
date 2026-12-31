@@ -713,7 +713,7 @@ static int q8b_trial_client(const char *selector, const char *program) {
   return strcmp(name, program) ? EPERM : 0;
 }
 
-extern void q8b_console_lan_note(const char *row);
+extern void q8b_console_network_note(const char *row);
 
 // Keep video reports out of the radio helper's PID-bound event stream.
 static int q8b_trial_note(struct sysctl_req *req, bool video) {
@@ -732,7 +732,7 @@ static int q8b_trial_note(struct sysctl_req *req, bool video) {
   } else if (strncmp(row, "[q8b-btusb] ", 12) && strncmp(row, "[q8b-net] ", 10) &&
       strncmp(row, "[q8b-lan] port=", 15) &&
       strncmp(row, "[q8b-bt] ", 9)) return EINVAL;
-  if (!video && !strncmp(row, "[q8b-lan] port=", 15)) q8b_console_lan_note(row);
+  if (!video) q8b_console_network_note(row);
   // A preceding driver can leave an unterminated or multi-line printk.
   // Record the same uptime clock on a fresh physical line in one call.
   extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);

@@ -25,6 +25,8 @@ extern "C" volatile uint32_t q8b_iris_frames[4], vt_paravirt_stage, vt_paravirt_
 #endif
 #ifdef Q8B_BUILD_RADIO
 extern "C" unsigned q8b_radio_status(char *, unsigned);
+extern "C" unsigned q8b_wifi_status(char *, unsigned);
+extern "C" unsigned q8b_wifi_client_status(char *, unsigned);
 extern "C" unsigned q8b_lan_status(char *, unsigned);
 extern "C" unsigned q8b_lan_stop_status(char *, unsigned);
 extern "C" bool q8b_radio_join(const uint8_t *, unsigned);
@@ -180,7 +182,7 @@ bool line(const char *message, bool shutdown = false) {
 #ifdef Q8B_BUILD_RADIO
 #ifdef Q8B_BOOT_BENCH
 // The helper runs independently of UART frame transfers. Keep the latest
-// complete report for each port until the console owns the wire again.
+// complete report per source until the console owns the wire again.
 struct ConsoleReport {
     bool busy;
     char text[256];
@@ -199,10 +201,14 @@ struct ConsoleReport {
         if (copy[0]) line(copy);
     }
 };
-ConsoleReport lanReports[2], loginReport;
+ConsoleReport lanReports[2], loginReport, wifiConnection, wifiService, wifiCache, wifiScans[2];
 
-void sendLanReports() {
+void sendNetworkReports() {
     for (auto &report : lanReports) report.send();
+    wifiCache.send();
+    wifiService.send();
+    for (auto &report : wifiScans) report.send();
+    wifiConnection.send();
 }
 #endif
 
@@ -563,7 +569,9 @@ void console(void *, wait_result_t) {
                 if (!failures && q8b_lan_status(message, sizeof message)) line(message);
 #ifdef Q8B_BOOT_BENCH
                 if (!failures && commissioning) {
-                    sendLanReports();
+                    if (q8b_wifi_status(message, sizeof message)) line(message);
+                    if (q8b_wifi_client_status(message, sizeof message)) line(message);
+                    sendNetworkReports();
                     loginReport.send();
                 }
 #endif
@@ -625,10 +633,21 @@ extern "C" void q8b_nvme_early_message(const char *message) {
 
 // BootDiagExport has already checked the reporting process, printable bytes
 // and row length. Never do serial I/O from a sysctl handler.
-extern "C" void q8b_console_lan_note(const char *row) {
+extern "C" void q8b_console_network_note(const char *row) {
 #if defined(Q8B_BOOT_BENCH) && defined(Q8B_BUILD_RADIO)
+    if (!commissioning) return;
+    // Do not relay arbitrary helper output or free-form diagnostics.
+    if (!strncmp(row, "[q8b-net] ", 10)) {
+        const char *field = row + 10;
+        if (!strncmp(field, "cw=", 3)) wifiCache.update(row);
+        else if (!strncmp(field, "service=", 8)) wifiService.update(row);
+        else if (!strncmp(field, "scan=1 ", 7)) wifiScans[0].update(row);
+        else if (!strncmp(field, "scan=2 ", 7)) wifiScans[1].update(row);
+        else if (!strncmp(field, "stage=", 6)) wifiConnection.update(row);
+        return;
+    }
     constexpr char prefix[] = "[q8b-lan] port=";
-    if (!commissioning || strncmp(row, prefix, sizeof prefix - 1)) return;
+    if (strncmp(row, prefix, sizeof prefix - 1)) return;
     const unsigned port = row[sizeof prefix - 1] - '0';
     if (port > 1 || row[sizeof prefix] != ' ') return;
     lanReports[port].update(row);

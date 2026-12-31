@@ -21,6 +21,7 @@ static struct fixture {
     volatile sig_atomic_t cancel;
     bool late, off, unavailable, empty, replaced, throw_once;
     bool inactive, throw_active;
+    CFTypeRef transport_tag;
     enum stall_point stall;
     enum sc_failure failure;
     unsigned calls, objects, ids, reads, scans, notes;
@@ -191,7 +192,8 @@ static CFTypeRef transport(io_service_t service, const char *plane, CFStringRef 
 {
     assert(!strcmp(plane, kIOServicePlane) && CFEqual(key, CFSTR("Q8BTransport")));
     assert(!allocator && options == (kIORegistryIterateParents | kIORegistryIterateRecursively));
-    return CFRetain(service == 17 ? CFSTR("MT7925-PCIe") : CFSTR("MT7925-PCIe-other"));
+    CFTypeRef tag = service == 17 ? sim.transport_tag : CFSTR("MT7925-PCIe-other");
+    return tag ? CFRetain(tag) : NULL;
 }
 
 static kern_return_t registry_id(io_service_t service, uint64_t *value)
@@ -309,12 +311,38 @@ static OfflineInterface *port(NSString *name)
 static void reset(NSArray *interfaces)
 {
     assert(!sim.objects);
-    sim = (struct fixture){ .now = 90 * NSEC_PER_SEC };
+    sim = (struct fixture){ .now = 90 * NSEC_PER_SEC, .transport_tag = CFSTR("MT7925-PCIe") };
     ports = interfaces;
     services = @[];
     after_sample = nil;
     during_services = nil;
     scan_reply = nil;
+}
+
+static void check_wifi_transport(CFStringRef tag)
+{
+    OfflineInterface *radio = port(@"en17");
+    reset(@[radio]);
+    sim.transport_tag = tag;
+    q8b_radio_cw(&sim.cancel, 106);
+    assert(sim.notes == 3 && sim.scans == 1 && sim.reads == 7 && sim.ids == 9);
+    assert(sim.service_notes == 1);
+    assert(strstr(sim.lines[0], "cw=1 ") && !strcmp(sim.lines[0], sim.lines[2]));
+
+    reset(@[radio]);
+    sim.transport_tag = tag;
+    q8b_wifi_scan_commission(&sim.cancel, 121);
+    assert(sim.scans == 2 && sim.notes == 5 && sim.service_notes == 1);
+    assert(!strcmp(sim.lines[1], "[q8b-net] scan=1 rc=0 count=3"));
+    assert(!strcmp(sim.lines[3], "[q8b-net] scan=2 rc=0 count=3"));
+
+    reset(@[radio]);
+    sim.transport_tag = tag;
+    sim.replaced = true;
+    q8b_radio_cw(&sim.cancel, 91);
+    assert(!sim.active_reads && !sim.service_notes);
+    assert(!sim.scans && sim.reads == 3 && strstr(sim.lines[0], "cw=0 enum_ok=1 interfaces=1 matches=1 "
+                                                 "power=0 channels_ok=0 channels=0 cache_ok=0 cached=0"));
 }
 
 static void check_reply(NSSet *(^reply)(NSError **), long rc, unsigned count)
@@ -456,23 +484,24 @@ int main(void)
         assert(sim.scans == 1 && sim.notes == 3 && strstr(sim.lines[0], "cw=0 enum_ok=0 "));
         assert(!strcmp(sim.lines[2], "[q8b-net] scan=1 rc=0 count=3"));
 
-        reset(@[radio]);
-        q8b_radio_cw(&sim.cancel, 106);
-        assert(sim.notes == 3 && sim.scans == 1 && sim.reads == 7 && sim.ids == 9);
-        assert(sim.service_notes == 1);
-        assert(strstr(sim.lines[0], "cw=1 ") && !strcmp(sim.lines[0], sim.lines[2]));
+        check_wifi_transport(CFSTR("MT7925-PCIe"));
+        check_wifi_transport(CFSTR("AX210-PCIe"));
+        const CFTypeRef rejected[] = {
+            CFSTR("MT7925-PCIe-other"), CFSTR("AX210-PCIe-other"), CFSTR("AX211-PCIe"),
+            CFSTR("TC9563-0"), kCFBooleanTrue, NULL
+        };
+        for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; ++i) {
+            reset(@[radio]);
+            sim.transport_tag = rejected[i];
+            q8b_radio_cw(&sim.cancel, 91);
+            assert(!sim.ids && !sim.reads && !sim.scans && !sim.active_reads && !sim.service_notes);
+            assert(sim.notes == 1 && strstr(sim.lines[0], "cw=0 enum_ok=1 interfaces=1 matches=0 power=0"));
+        }
 
         reset(@[radio, radio]);
         q8b_radio_cw(&sim.cancel, 91);
         assert(!sim.active_reads && !sim.service_notes);
         assert(!sim.reads && !sim.scans && strstr(sim.lines[0], "cw=0 enum_ok=1 interfaces=2 matches=2 power=0"));
-
-        reset(@[radio]);
-        sim.replaced = true;
-        q8b_radio_cw(&sim.cancel, 91);
-        assert(!sim.active_reads && !sim.service_notes);
-        assert(!sim.scans && sim.reads == 3 && strstr(sim.lines[0], "cw=0 enum_ok=1 interfaces=1 matches=1 "
-                                                     "power=0 channels_ok=0 channels=0 cache_ok=0 cached=0"));
 
         reset(@[radio]);
         sim.off = sim.unavailable = true;

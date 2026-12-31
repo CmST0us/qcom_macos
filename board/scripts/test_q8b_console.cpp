@@ -67,6 +67,8 @@ void stopGpu() {
 }
 
 extern "C" unsigned q8b_radio_status(char *out, unsigned cap) { return snprintf(out, cap, "%s", radio); }
+extern "C" unsigned q8b_wifi_status(char *, unsigned) { return 0; }
+extern "C" unsigned q8b_wifi_client_status(char *, unsigned) { return 0; }
 extern "C" unsigned q8b_lan_stop_status(char *out, unsigned cap) {
     return scenario == "lan" ? snprintf(out, cap, "%s", lan) : 0;
 }
@@ -213,15 +215,22 @@ static void residentBoot() {
     wire.clear();
     const char *online = "[q8b-lan] port=1 stage=online";
     const char *offline = "[q8b-lan] port=0 stage=link";
-    q8b_console_lan_note("[q8b-lan] port=1 stage=dhcp");
-    q8b_console_lan_note(offline);
-    q8b_console_lan_note(online);
-    q8b_console_lan_note("[q8b-lan] port=10 stage=link");
-    q8b_console_lan_note("[q8b-net] stage=online");
+    q8b_console_network_note("[q8b-lan] port=1 stage=dhcp");
+    q8b_console_network_note(offline);
+    q8b_console_network_note(online);
+    q8b_console_network_note("[q8b-lan] port=10 stage=link");
+    q8b_console_network_note("[q8b-net] diag=origin");
+    q8b_console_network_note("[q8b-net] scan=10 rc=0 count=0");
+    const char *first = "[q8b-net] scan=1 rc=0 count=12";
+    const char *second = "[q8b-net] scan=2 rc=0 count=14";
+    const char *connected = "[q8b-net] stage=online dhcp=1 ipv4=1 dns=1 http=200 content=1 tx=106 rx=144 online=1";
+    q8b_console_network_note(first);
+    q8b_console_network_note(second);
+    q8b_console_network_note(connected);
     assert(wire.empty());
-    sendLanReports();
-    sendLanReports();
-    assert(wire == row(offline) + row(online));
+    sendNetworkReports();
+    sendNetworkReports();
+    assert(wire == row(offline) + row(online) + row(first) + row(second) + row(connected));
     wire.clear();
     assert(!q8b_console_login_enabled());
     args["login-log"] = args["q8b-nvme"] = args["q8b-radio"] = 1;

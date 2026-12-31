@@ -155,6 +155,8 @@ Q8B 已用 `NativeAdrenoMetal` 在真机上运行 WindowServer、Finder 和计�
 
 ## 有线以太网、Wi-Fi 与蓝牙
 
+NVMe 装机版在 Intel AX210 上已通过控制中心列出热点、手动加入 WPA2 个人网络、CoreWLAN 主动扫描和冷启动自动重连。有线保持默认出口时，绑定无线接口的 DHCP、网关、HTTPS 和双向传输均有真机记录。使用 `./unixnu build nvme-audio-esp --backend host` 构建，见[原生 Wi-Fi 验收](./docs/ethernet-wifi-bluetooth.md#nvme-装机版原生-wi-fi)和[实测结果](./docs/milestones.md#ax210-原生扫描与自动加入)。
+
 第 174 轮在同一次 macOS 启动中通过 TC9563 端口 1 的千兆全双工联网、MT7925 的 5 GHz WPA2 联网和 BLE 双向读写。有线与 Wi-Fi 分别绑定本口完成 DHCP、DNS、HTTP 200 及正文校验。两口 DMA 有序排空，Metal 和 60 Hz 直扫通过。
 
 使用 `RADIO_TRIAL=1 GPU_MODE=4 DPU_MODE=3 USB_HOST=1` 启动一次性 RAM 试验。加 `LAN_PORT=1 WLAN_PROBE=1 BLE_PEER=1 WIFI_JOIN=prompt` 要求接线端口和无线联合通过。Wi-Fi 由宿主输入授权网络，系统管理进程可主动扫描。蓝牙由板端 USB HCI 助手连接宿主 CoreBluetooth 外设。系统蓝牙接管和 CoreWLAN 观测进展见 [有线与无线网络构建验收](./docs/ethernet-wifi-bluetooth.md)与[真机记录](./docs/milestones.md#有线与无线同机运行)。

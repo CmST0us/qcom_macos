@@ -12,7 +12,7 @@ static void layout(size_t size)
     uint8_t wire[kAssociation27]{};
     wire[0] = 1;
     wire[modern ? 8 : 6] = 1;
-    wire[modern ? 12 : 8] = 0x10;
+    wire[modern ? 12 : 8] = Wpa2Psk;
     NetworkSelection network{};
     network.ssidLength = 32;
     network.bssid[0] = 2;
@@ -26,7 +26,13 @@ static void layout(size_t size)
         memcpy(wire + (modern ? 16 : 12), &network, sizeof network);
         mtk_join_params params;
         memset(&params, 0xa5, sizeof params);
-        assert(decodeAssociation(wire, size, params) == expected);
+        AssociationFormat format{};
+        assert(decodeAssociation(wire, size, params, &format) == expected);
+        if (wire[0] == 1) {
+            assert(format.lower == wire[modern ? 8 : 6]);
+            assert(format.upper == wire[modern ? 12 : 8]);
+            assert(format.cipher == network.cipher);
+        }
         if (expected) {
             mtk_join_params empty{};
             assert(!memcmp(&params, &empty, sizeof empty));
@@ -70,6 +76,11 @@ static void layout(size_t size)
     check(EINVAL);
     network.keyVersion = 1;
     check(0);
+    wire[modern ? 12 : 8] = 0x10; // FT-PSK
+    check(EOPNOTSUPP);
+    wire[modern ? 12 : 8] = 4; // Enterprise
+    check(EOPNOTSUPP);
+    wire[modern ? 12 : 8] = Wpa2Psk;
     wire[modern ? 8 : 6] = 2;
     check(EOPNOTSUPP);
     wire[modern ? 8 : 6] = 0;
@@ -116,6 +127,19 @@ int main()
     assert(associationResult(status) == Failed);
     status.security = MTK_SEC_RSN;
     assert(associationResult(status) == Joined);
+    LinkUpdate update{};
+    status.bssid[0] = 2;
+    update.changed(true, true);
+    assert(!update.up && !update.result);
+    update.complete(status, true, true);
+    assert(update.up && update.result == Joined && update.modern && update.bssid[0] == 2);
+    update.changed(false, false);
+    assert(!update.up && update.result == Failed && !update.bssid[0]);
+    update = {};
+    update.changed(true, false);
+    assert(update.up && !update.result);
+    update.complete(status, true, false);
+    assert(update.up && !update.result && !update.bssid[0]);
     status.port_open = 0;
     assert(associationResult(status) == Failed);
     status.last_result = MTK_JOIN_PENDING;

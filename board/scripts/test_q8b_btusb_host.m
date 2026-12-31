@@ -452,6 +452,8 @@ int main(void)
         char repeated[] = "q8b-usb=1 q8b-radio=1 q8b-usb=0";
         char snapshot[] = "q8s=1 q8b-radio=1 q8b-usb=1";
         char native[] = "bt-transport-override=0 q8b-usb=1 q8b-wlan=1 q8b-radio=1 q8b-lan=1";
+        char resident[] = "q8b-commission=1 q8b-usb=1 q8b-wlan=1 q8b-radio=1 q8b-lan=1";
+        char duplicate[] = "q8b-usb=1 q8b-radio=1 q8b-commission=1 q8b-commission=1";
         char repeated_lan[] = "q8b-usb=1 q8b-radio=1 q8b-lan=1 q8b-lan=1";
         char invalid_lan[] = "q8b-usb=1 q8b-radio=1 q8b-lan=2";
         char unknown[] = "q8b-usb=1 q8b-radio=1 bt-transport-override=8";
@@ -461,6 +463,9 @@ int main(void)
         struct q8b_radio_options options;
         assert(q8b_radio_args(enabled, &options) && !options.system_bt && !options.wlan && !options.lan);
         assert(q8b_radio_args(native, &options) && options.system_bt && options.wlan && options.lan);
+        assert(!options.commissioning);
+        assert(q8b_radio_args(resident, &options) && options.commissioning && options.wlan && options.lan);
+        assert(!q8b_radio_args(duplicate, &options));
         assert(!q8b_radio_args(repeated_lan, &options) && !q8b_radio_args(invalid_lan, &options));
         assert(q8b_radio_args(automatic, &options) && options.system_bt && options.auto_usb && options.wmt_only);
         assert(q8b_radio_args(forced, &options) && options.system_bt && !options.auto_usb && options.wmt_only);

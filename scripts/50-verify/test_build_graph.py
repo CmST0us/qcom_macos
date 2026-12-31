@@ -93,6 +93,8 @@ class GraphTests(unittest.TestCase):
         recipes = Plan({"radio-runtime", "video-runtime"}, {"Q8B_DL_DIR": str(self.work)}).recipes
         for name in ("radio-runtime", "video-runtime"):
             self.assertIn(Path("board/scripts/q8b_ax210_fw.py"), recipes[name].inputs)
+            self.assertIn(Path("third_party/WTLWireless"), recipes[name].inputs)
+            self.assertIn(Path("third_party/pins.json"), recipes[name].inputs)
         resident = Path("build/adreno/native-runtime/resident-radio-h4")
         radio = recipes["radio-runtime"]
         outputs = [path for path in radio.outputs if path.parent == resident]
@@ -323,9 +325,23 @@ class MakeTests(unittest.TestCase):
         runtime = plan.recipes["radio-runtime"]
         self.assertIn(Path("build/adreno/native-runtime/commissioning-audio/kernel.macho.gpuaddon"),
                       runtime.outputs)
-        self.assertIn("radio-runtime", plan.recipes["nvme-audio-esp"].dependencies)
+        esp = plan.recipes["nvme-audio-esp"]
+        self.assertIn("radio-runtime", esp.dependencies)
+        self.assertIn(Path("scripts/lib/oneshot_bundle.py"), esp.inputs)
+        self.assertIn(Path("scripts/lib/display_log_decoder.py"), esp.inputs)
+        self.assertIn(Path("third_party/UniXNU/scripts/unixnu/devicetree.py"), esp.inputs)
         normal = Plan({"nvme-commissioning-esp"}, {}).recipes["commissioning-kernel"]
         self.assertNotIn("Q8B_BUILD_AUDIO", normal.environment)
+
+    def test_commissioning_tracks_shared_runtime_headers(self):
+        recipes = Plan({"nvme-audio-esp"}, {}).recipes
+        for name, source in (("mount-runtime", "board/runtime/apfs_boot_util.c"),
+                             ("commissioning-kernel", "board/package/BootDiagExport.c")):
+            for line in (ROOT / source).read_text().splitlines():
+                if line.startswith('#include "'):
+                    header = Path(os.path.normpath(Path(source).parent / line.split('"')[1]))
+                    if header.parent == Path("board/runtime"):
+                        self.assertIn(header, recipes[name].inputs)
 
     def test_nvme_commissioning_uses_only_the_existing_nvme_release(self):
         goal = "nvme-commissioning-esp"

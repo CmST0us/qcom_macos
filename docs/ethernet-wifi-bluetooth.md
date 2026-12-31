@@ -31,6 +31,38 @@ python3.13 -B scripts/40-deploy/resident-uart-console.py \
 | `port=1 stage=online` | 该端口持有有效租约，绑定本口的 DNS 和 HTTP 200 正文校验均通过。`primary=1` 另表明系统 IPv4 主接口匹配且有有效网关。 |
 | `stop=1 ready=3 idle=3 master=0` | 有序关机时两口 DMA 排空并关闭总线主控。 |
 
+## NVMe 装机版原生 Wi-Fi
+
+在 AX210 上用 macOS 控制中心展开「其他网络」，选择自己的 WPA2 个人网络。也可在「其他…」输入网络名，选择 WPA2 Personal 后加入。凭据由系统对话框接收，系统保存已知网络并负责自动加入。此路径覆盖 2.4 GHz 与 5 GHz 信道，真机连接样本为 5 GHz。MT7925 的原生菜单连接仍需换卡复测。
+
+同一装机镜像带 HDMI 音频和两种网卡的前端。使用上面的 NVMe 发布物作输入，运行以下命令构建和核对参数。
+
+```sh
+./unixnu build nvme-audio-esp --backend host
+mtype -i build/commissioning/nvme-audio-esp.img ::/EFI/Q8B/BOOT_ARGS.TXT
+```
+
+在写入该装机 EFI 的开发板冷启动时，按一次启动选用新的输出目录，采集前 3 分钟。使用普通发布镜像的 `nvme-update` 会替换装机 EFI。
+
+```sh
+python3.13 -IBu scripts/40-deploy/resident-uart-console.py \
+    --port "$Q8B_UART" --output out/reports/nvme-wifi/cold-start
+```
+
+装机助手在 `q8b-commission=1 q8b-wlan=1` 下按注册表身份确认唯一无线接口。在系统启动第 45 秒后通过 CoreWLAN 发起两次扫描，间隔至少 15 秒，最迟在第 165 秒结束采样。联网探测从助手启动起最多运行 180 秒，每次成功后约一分钟复查。无线接口沿用系统的网络服务和 DHCP 配置。DNS 和 HTTP 套接字同时绑定无线接口索引和源地址，验证完成后再次检查租约、地址与解析器。
+
+| 同一启动标签下的记录 | 核对事项 |
+| --- | --- |
+| `[q8b-wifi-client]` | `rows` 和 `end` 随非空列表交付增长，`errors=0`。每个 IOKit 连接独立枚举；GET 11 以 `EIO` 结束。 |
+| `[q8b-wlan]` | `assoc=1/656/0` 记录关联请求的次数、结构长度和返回值。`auth=1/8/6` 为实测格式，`event=1/0` 为成功结果及内核投递状态。断开请求单独更新 `op`。 |
+| `[q8b-radio]` | `state=5 result=0 link=1 port=1 ptk=1`，`eapol` 四项均非零，`tx` 和 `rx` 持续增长。 |
+| `[q8b-net] cw=1`、`scan=1`、`scan=2` | 检查系统接口、上电状态、缓存和主动扫描返回的网络数。多个 BSS 可以对应同一个网络。 |
+| `[q8b-net] stage=online` | 无线 DHCP、DNS、HTTP 200 和完整正文通过。有线端口的结果另见 `[q8b-lan]`。 |
+
+装机版在已有缓存时也发起第二次扫描。判断原生扫描时核对两条 `scan` 回执的 `rc=0` 和非零 `count`，同时观察驱动与客户端的 `rows`、`end` 增量。下文的 RAM 试验仅在第一次扫描后缓存仍为空时重试。两种网卡共用无线诊断格式，换卡时另用 UEFI Shell 的 `pci` 确认型号，AX210 对应 `8086:2725`。
+
+登录后可用 `networkQuality -I en0 -M 15 -c` 在已核对接口编号的 AX210 上复验双向传输。多网卡场景下，系统默认 DNS 可能属于有线网络。单独绑定 HTTP 连接时，应同时核对解析来源。详见[真机对照](./milestones.md#ax210-原生扫描与自动加入)。
+
 ## RAM 试验构建与启动
 
 使用完成 [图形台架配置](./desktop-graphics-session.md)与 [Adreno 图形准备](./adreno-metal-display.md)的主机。所有命令从项目根目录执行。宿主 macOS 使用 Xcode 工具链生成 arm64e 内核、Metal 和蓝牙组件，Docker 负责打包和 QEMU 预演。首次构建先用 `make fetch` 获取[版本清单](../third_party/pins.json)内的固定输入。

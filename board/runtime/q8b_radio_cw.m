@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Anonymous CoreWLAN observations and bounded scans for the Q8B radio trial.
 #include "q8b_radio_cw.h"
+#include "q8b_radio_transport.h"
 #import <Foundation/Foundation.h>
 #import <CoreWLAN/CoreWLAN.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -56,7 +57,7 @@ static uint64_t radio_id(NSString *name)
     uint64_t identity;
     CFTypeRef tag = IORegistryEntrySearchCFProperty(service, kIOServicePlane, CFSTR("Q8BTransport"),
         NULL, kIORegistryIterateRecursively | kIORegistryIterateParents);
-    bool matched = tag && CFEqual(tag, CFSTR("MT7925-PCIe")) &&
+    bool matched = q8b_is_wifi_transport(tag) &&
                    IORegistryEntryGetRegistryEntryID(service, &identity) == KERN_SUCCESS;
     if (tag) CFRelease(tag);
     IOObjectRelease(service);
@@ -206,7 +207,7 @@ static bool run_request(dispatch_semaphore_t done, const volatile sig_atomic_t *
     return wait_until(done, cancel, deadline, service) && !*cancel && uptime_ns() < deadline;
 }
 
-void q8b_radio_cw(const volatile sig_atomic_t *cancel, unsigned seconds)
+static void monitor_scans(const volatile sig_atomic_t *cancel, unsigned seconds, bool commissioning)
 {
     uint64_t deadline = (uint64_t)seconds * NSEC_PER_SEC;
     if (!cancel || *cancel || uptime_ns() >= deadline) return;
@@ -250,8 +251,9 @@ void q8b_radio_cw(const volatile sig_atomic_t *cancel, unsigned seconds)
                 }
             });
         }
-        bool retry = attempts == 1 && sample.identity == scanned_id && sample.cache_ok && !sample.cached;
-        if (sample.visible && sample.power && (!attempts || retry)) {
+        bool repeat = attempts == 1 && sample.identity == scanned_id &&
+                      (commissioning || (sample.cache_ok && !sample.cached));
+        if (sample.visible && sample.power && (!attempts || repeat)) {
             __block struct scan_result result;
             if (!run_request(done, cancel, deadline, &service, ^{
                 result = scan(sample.identity, stopped);
@@ -268,4 +270,14 @@ void q8b_radio_cw(const volatile sig_atomic_t *cancel, unsigned seconds)
         wait_until(done, cancel, MIN(deadline, uptime_ns() + 15 * NSEC_PER_SEC), &service);
     }
     atomic_store(&abandoned, true);
+}
+
+void q8b_radio_cw(const volatile sig_atomic_t *cancel, unsigned seconds)
+{
+    monitor_scans(cancel, seconds, false);
+}
+
+void q8b_wifi_scan_commission(const volatile sig_atomic_t *cancel, unsigned seconds)
+{
+    monitor_scans(cancel, seconds, true);
 }

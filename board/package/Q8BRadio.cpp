@@ -60,6 +60,19 @@ struct Sample {
     unsigned associated, authorized, protectedLink, m1, m2, m3, m4, tx, rx, ack, bad, mcu;
 };
 
+struct WifiSample {
+    unsigned kernelRequests, ioctlRequests, scanRequests, scanAccepted;
+    unsigned resultRequests, rows, ends, joinRequests;
+    int joinOp;
+    unsigned joinLength;
+    int joinRc;
+    unsigned associations, associationLength;
+    int associationRc;
+    Q8BWifi::AssociationFormat format;
+    unsigned notifiedResult;
+    int notificationRc;
+};
+
 WTLWireless *station;
 WTLWireless *ax210Owner;
 Q8BAx210::Core *ax210Station;
@@ -68,13 +81,14 @@ uint32_t ax210MmioLen;
 void *ax210Port;
 unsigned stage, active, stopping, finished;
 int error;
-bool linkWanted, linkSent;
+bool carrierUp;
 bool h4, nativeWifi;
 unsigned scanCompletions;
 unsigned powerCompletions;
 int managerPid;
 IOSimpleLock *sampleLock;
 Sample latest;
+WifiSample wifi;
 unsigned pendingLength;
 uint8_t pendingFrame[1514];
 
@@ -148,11 +162,6 @@ void ax210DeliverRx(void *, const uint8_t *ethFrame, uint32_t len) {
     q8b_wireless_receive(ax210Port, m);
 }
 
-void ax210OnLink(void *, bool up, uint64_t) {
-    if (!up) pendingLength = 0;
-    __atomic_store_n(&linkWanted, up, __ATOMIC_RELEASE);
-}
-
 void ax210OnScanDone(void *, int status, uint32_t) {
     if (!status) __atomic_add_fetch(&scanCompletions, 1u, __ATOMIC_RELEASE);
 }
@@ -203,13 +212,8 @@ struct JoinCommand {
     bool modern, leave;
     mtk_join_params params;
 };
-struct JoinNotice {
-    unsigned result;
-    bool modern;
-    uint8_t bssid[6];
-};
 Q8BWifi::JoinState association;
-JoinNotice notice;
+Q8BWifi::LinkUpdate linkUpdate;
 
 IOReturn joinOnGate(OSObject *owner, void *input, void *, void *, void *) {
     auto &request = *static_cast<JoinCommand *>(input);
@@ -217,7 +221,7 @@ IOReturn joinOnGate(OSObject *owner, void *input, void *, void *, void *) {
     if (association.busy(request.source, request.leave)) return kIOReturnBusy;
     if (request.leave && association.owner == JoinOwner::None) return kIOReturnSuccess;
     auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
-    const bool waiting = notice.result != 0;
+    const bool waiting = linkUpdate.result != 0;
     IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
     if (waiting) return kIOReturnBusy;
     IOReturn rc = kIOReturnSuccess;
@@ -242,10 +246,11 @@ int submitJoin(WTLWireless *device, JoinCommand &command) {
     return rc == kIOReturnBadArgument ? EINVAL : ENETDOWN;
 }
 
-int systemJoin(WTLWireless *device, const Q8BWifi::Request &request) {
+int systemJoin(WTLWireless *device, const Q8BWifi::Request &request, const void *kernelBuffer,
+               Q8BWifi::AssociationFormat &format) {
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
     if (!nativeWifi) return EOPNOTSUPP;
-    if (request.length && !request.address) return EFAULT;
+    if (!kernelBuffer && request.length && !request.address) return EFAULT;
     JoinCommand command{};
     command.source = JoinOwner::System;
     command.leave = request.type != Q8BWifi::Associate;
@@ -253,21 +258,40 @@ int systemJoin(WTLWireless *device, const Q8BWifi::Request &request) {
         command.modern = request.length == Q8BWifi::kAssociation27;
         if (!command.modern && request.length != Q8BWifi::kLegacyAssociation) return EINVAL;
         uint8_t wire[Q8BWifi::kAssociation27] = {};
-        int rc = copyin(request.address, wire, request.length);
-        if (!rc) rc = Q8BWifi::decodeAssociation(wire, request.length, command.params);
+        int rc = 0;
+        if (kernelBuffer) memcpy(wire, kernelBuffer, request.length);
+        else rc = copyin(request.address, wire, request.length);
+        if (!rc) rc = Q8BWifi::decodeAssociation(wire, request.length, command.params, &format);
         mtk_zero(wire, sizeof wire);
         if (rc) return rc;
     }
     return submitJoin(device, command);
 }
 
-// The gate produces a single terminal notification. A KEV post can
-// re-enter networking, so consume it on the worker after dropping the lock.
-void notifyJoin() {
+// Both callbacks run on the station gate. A successful join publishes its
+// link and completion together so the worker cannot split them across ticks.
+void stationLink(bool up) {
+    if (!up) pendingLength = 0;
     auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
-    JoinNotice result = notice;
+    linkUpdate.changed(up, association.pending);
     IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
-    if (!result.result) return;
+}
+
+void ax210OnLink(void *, bool up, uint64_t) {
+    stationLink(up);
+}
+
+void completeJoin(const mtk_status &status) {
+    auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
+    linkUpdate.complete(status, association.modern, nativeWifi);
+    IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
+    association.pending = false;
+}
+
+// A KEV post can re-enter networking. Drop the lock before posting and keep
+// the association reserved until success or the last bounded attempt.
+bool notifyJoin(const Q8BWifi::LinkUpdate &result) {
+    if (!result.result) return true;
     char name[16];
     int rc = q8b_wireless_name(name, sizeof name)
         ? q8b_wifi_association_event(name, result.result, result.bssid, result.modern)
@@ -275,12 +299,15 @@ void notifyJoin() {
     // Keep this generation reserved while the network stack handles KEV 9.
     // A new request can start only after the previous post has returned.
     static unsigned failures;
-    if (rc && ++failures < 3) return;
+    if (rc && ++failures < 3) return false;
     failures = 0;
-    flags = IOSimpleLockLockDisableInterrupt(sampleLock);
-    notice = {};
+    auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
+    wifi.notifiedResult = result.result;
+    wifi.notificationRc = rc;
+    linkUpdate.result = 0;
     IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
     q8b_network_log("[q8b-wlan] association=%u post=%d\n", result.result, rc);
+    return true;
 }
 
 void record(unsigned step, int rc = 0) {
@@ -290,17 +317,16 @@ void record(unsigned step, int rc = 0) {
 }
 
 void linkChanged(void *, int up, uint64_t) {
-    if (!up) pendingLength = 0;
-    __atomic_store_n(&linkWanted, up != 0, __ATOMIC_RELEASE);
+    stationLink(up != 0);
 }
 
 void scanDone(void *, int status, uint32_t) {
     if (!status) __atomic_add_fetch(&scanCompletions, 1u, __ATOMIC_RELEASE);
 }
 
-void notifyLink(WTLWireless *device, bool up) {
+bool notifyLink(WTLWireless *device, bool up) {
     char name[16];
-    if (!q8b_wireless_name(name, sizeof name)) return;
+    if (!q8b_wireless_name(name, sizeof name)) return false;
     mtk_status current{};
     uint32_t length = sizeof(current);
     IOReturn rc = kIOReturnNotReady;
@@ -310,9 +336,32 @@ void notifyLink(WTLWireless *device, bool up) {
         rc = device->getWorkLoop()->runAction(WTLWireless::gatedUserCall, device,
             reinterpret_cast<void *>(kMtkUcStatus), nullptr, &current, &length);
     }
-    if (rc || length != sizeof(current) || up != (current.link_up && current.port_open)) return;
+    if (rc || length != sizeof(current) || up != (current.link_up && current.port_open)) return false;
     const int post = q8b_wifi_link_event(name, up, current.rssi);
     q8b_network_log("[q8b-wlan] link=%u post=%d\n", unsigned(up), post);
+    return post == 0;
+}
+
+void publishLink(WTLWireless *device) {
+    auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
+    const auto update = linkUpdate;
+    IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
+    if (update.up != carrierUp) {
+        if (!q8b_ethernet_link(update.up)) return;
+        carrierUp = update.up;
+    }
+    if (!nativeWifi || !notifyJoin(update)) return;
+    // Never let a retry of KEV 9 overtake the carrier or fall behind KEV 4.
+    static bool announced;
+    static unsigned attempts;
+    if (announced == carrierUp) {
+        attempts = 0;
+        return;
+    }
+    if (notifyLink(device, carrierUp) || ++attempts == 3) {
+        announced = carrierUp;
+        attempts = 0;
+    }
 }
 
 void ax210TimerFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -322,21 +371,10 @@ void ax210TimerFired(OSObject *owner, IOTimerEventSource *sender) {
     ax210Station->tick();
 
     association.draining = ax210Station->isDisconnectPending();
-    uint32_t lastRes = ax210Station->lastJoinResult();
-    if (association.surveying(lastRes, ax210Station->wantMissingSince(), ax210Station->ticks()))
-        lastRes = MTK_JOIN_PENDING;
-    if (association.pending && lastRes != MTK_JOIN_PENDING) {
+    if (association.pending && ax210Station->lastJoinResult() != MTK_JOIN_PENDING) {
         mtk_status status{};
         ax210Station->coreStatus(&status);
-        JoinNotice completed{Q8BWifi::associationResult(status), association.modern, {}};
-        if (completed.result == Q8BWifi::Joined)
-            memcpy(completed.bssid, status.bssid, sizeof completed.bssid);
-        if (nativeWifi) {
-            auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
-            notice = completed;
-            IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
-        }
-        association.pending = false;
+        completeJoin(status);
     }
 
     if (ax210Station->isLinkUp() && ax210Station->isPortOpen() && ax210Station->isReady()) {
@@ -413,13 +451,7 @@ void worker(void *, wait_result_t) {
                         }
                     }
                 }
-                const bool up = __atomic_load_n(&linkWanted, __ATOMIC_ACQUIRE);
-                const bool changed = up != linkSent && q8b_ethernet_link(up);
-                if (nativeWifi && (changed || up == linkSent)) notifyJoin();
-                if (changed) {
-                    linkSent = up;
-                    notifyLink(device, up);
-                }
+                publishLink(device);
                 if (announced != __atomic_load_n(&scanCompletions, __ATOMIC_ACQUIRE)) {
                     ++announced;
                     char name[16];
@@ -587,15 +619,7 @@ void WTLWireless::radioTick() {
     if (association.pending && lastResult != MTK_JOIN_PENDING) {
         mtk_status status{};
         coreStatus(&status);
-        JoinNotice completed{Q8BWifi::associationResult(status), association.modern, {}};
-        if (completed.result == Q8BWifi::Joined)
-            memcpy(completed.bssid, status.bssid, sizeof completed.bssid);
-        if (nativeWifi) {
-            auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
-            notice = completed;
-            IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
-        }
-        association.pending = false;
+        completeJoin(status);
     }
     if (linkUp && portOpen && ifEnabled && !fwDead) {
         for (unsigned i = 0; i < 32; ++i) {
@@ -635,7 +659,7 @@ IOReturn WTLWireless::stopOnGate(OSObject *owner, void *, void *, void *, void *
         self->feScanDone = nullptr;
         association = {};
         auto flags = IOSimpleLockLockDisableInterrupt(sampleLock);
-        notice = {};
+        linkUpdate = {};
         IOSimpleLockUnlockEnableInterrupt(sampleLock, flags);
         pendingLength = 0;
     }
@@ -651,7 +675,7 @@ void WTLWireless::radioStop() {
     if (!workLoop) return;
     IOReturn result = workLoop->runAction(stopOnGate, this);
     if (result) result = workLoop->runAction(stopOnGate, this);
-    if (linkSent) q8b_ethernet_link(false);
+    if (carrierUp) q8b_ethernet_link(false);
     q8b_network_log("[q8b-radio] stopped=%u chip=%u dma=%u\n", result == kIOReturnSuccess, chipConfirmed, quiesced);
     if (__atomic_load_n(&stage, __ATOMIC_ACQUIRE) == 7) record(8, result ? -1 : 0);
 }
@@ -694,7 +718,8 @@ extern "C" void q8b_radio_init() {
     unsigned wlan = 0;
     nativeWifi = PE_parse_boot_argn("q8b-wlan", &wlan, sizeof wlan) && wlan == 1;
     h4 = PE_parse_boot_argn("bt-transport-override", &transport, sizeof(transport)) && transport == 1;
-    sampleLock = IOSimpleLockAlloc();
+    // Requests and console sampling can start before the station is published.
+    __atomic_store_n(&sampleLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
     thread_t thread = nullptr;
     if (sampleLock && kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
@@ -808,22 +833,17 @@ extern "C" int q8b_publish_bt_controller(uint64_t interfaceID) {
     return ENODEV;
 }
 
-extern "C" int q8b_wireless_request(unsigned long command, void *data) {
+// Only the entry point selects the buffer domain. Request fields are untrusted.
+static int wirelessRequest(unsigned long command, void *data, void *kernelBuffer, Q8BWifi::Cursor *cursor) {
     if (!data || (command != Q8BWifi::Get && command != Q8BWifi::Set)) return EINVAL;
     // The worker retains the station for this boot. Removal clears the
     // publication before stopOnGate cancels its work and quiesces DMA.
     auto *device = __atomic_load_n(&station, __ATOMIC_ACQUIRE);
     const auto &request = *static_cast<const Q8BWifi::Request *>(data);
     const int type = request.type;
-    if (command == Q8BWifi::Set && (type == Q8BWifi::Associate || type == Q8BWifi::Disassociate ||
-                                    type == Q8BWifi::Deauthenticate)) {
-        if (!device || __atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) return ENXIO;
-        int rc = systemJoin(device, request);
-        static unsigned actions;
-        if (__atomic_fetch_add(&actions, 1u, __ATOMIC_RELAXED) < 32)
-            q8b_network_log("[q8b-wlan] join_op=%d len=%u rc=%d pid=%d\n", type, request.length, rc, proc_selfpid());
-        return rc;
-    }
+    const bool join = command == Q8BWifi::Set && (type == Q8BWifi::Associate ||
+        type == Q8BWifi::Disassociate || type == Q8BWifi::Deauthenticate);
+    const bool result = command == Q8BWifi::Get && type == Q8BWifi::Result;
     const bool track = type == Q8BWifi::Power || type == Q8BWifi::Scan ||
         type == Q8BWifi::ScanMultiple || type == Q8BWifi::Result || type == 435 || type == 441;
     static unsigned entered, completed;
@@ -832,11 +852,50 @@ extern "C" int q8b_wireless_request(unsigned long command, void *data) {
         q8b_network_log("[q8b-wlan] enter=%u type=%d get=%u ready=%u\n", sequence, type, command == Q8BWifi::Get,
                         device != nullptr);
     const unsigned capacity = request.length;
-    const int rc = !device || __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ? ENXIO :
-        q8b_wifi_ioctl(device, command, data);
-    // Count completed copyouts to the system manager, not firmware cache
-    // entries. These totals contain neither network names nor addresses.
-    if (command == Q8BWifi::Get && type == Q8BWifi::Result) {
+    Q8BWifi::AssociationFormat format{};
+    int rc = ENXIO;
+    if (device && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
+        rc = join ? systemJoin(device, request, kernelBuffer, format) :
+                    q8b_wifi_ioctl(device, command, data, kernelBuffer, cursor);
+    }
+    // Count both transports, even before manager discovery. Keep the last
+    // association tuple together, outside the work loop and all buffer copies.
+    if (auto *lock = __atomic_load_n(&sampleLock, __ATOMIC_ACQUIRE)) {
+        auto flags = IOSimpleLockLockDisableInterrupt(lock);
+        if (kernelBuffer) ++wifi.kernelRequests;
+        else ++wifi.ioctlRequests;
+        if (join) {
+            ++wifi.joinRequests;
+            wifi.joinOp = type;
+            wifi.joinLength = capacity;
+            wifi.joinRc = rc;
+            // A failed join is commonly followed by a leave in the same
+            // heartbeat. Retain the association's status independently.
+            if (type == Q8BWifi::Associate) {
+                ++wifi.associations;
+                wifi.associationLength = capacity;
+                wifi.associationRc = rc;
+                wifi.format = format;
+            }
+        } else if (command == Q8BWifi::Set && (type == Q8BWifi::Scan || type == Q8BWifi::ScanMultiple)) {
+            ++wifi.scanRequests;
+            if (!rc) ++wifi.scanAccepted;
+        } else if (result) {
+            ++wifi.resultRequests;
+            // GET11 also supports a short result with a complete fixed header.
+            if (!rc && request.length >= offsetof(Q8BWifi::ScanResult, elements)) ++wifi.rows;
+            if (rc == EIO) ++wifi.ends;
+        }
+        IOSimpleLockUnlockEnableInterrupt(lock, flags);
+    }
+    if (join) {
+        static unsigned actions;
+        if (__atomic_fetch_add(&actions, 1u, __ATOMIC_RELAXED) < 32)
+            q8b_network_log("[q8b-wlan] join_op=%d len=%u rc=%d pid=%d\n", type, capacity, rc, proc_selfpid());
+        return rc;
+    }
+    // Keep the manager's full-size result trace separate from the totals.
+    if (result) {
         static unsigned delivered, ends;
         const int manager = __atomic_load_n(&managerPid, __ATOMIC_ACQUIRE);
         if (manager > 1 && proc_selfpid() == manager) {
@@ -875,6 +934,35 @@ extern "C" int q8b_wireless_request(unsigned long command, void *data) {
                             __atomic_load_n(&entered, __ATOMIC_RELAXED) - done);
     }
     return rc;
+}
+
+extern "C" int q8b_wireless_request(unsigned long command, void *data) {
+    return wirelessRequest(command, data, nullptr, nullptr);
+}
+
+extern "C" int q8b_wireless_kernel_request(unsigned long command, void *data, void *kernelBuffer,
+                                           Q8BWifi::Cursor *cursor) {
+    if (!kernelBuffer || !cursor) return EINVAL;
+    return wirelessRequest(command, data, kernelBuffer, cursor);
+}
+
+extern "C" unsigned q8b_wifi_status(char *row, unsigned cap) {
+    auto *lock = __atomic_load_n(&sampleLock, __ATOMIC_ACQUIRE);
+    if (!row || !cap || !lock || !nativeWifi) return 0;
+    auto flags = IOSimpleLockLockDisableInterrupt(lock);
+    const WifiSample s = wifi;
+    const unsigned done = __atomic_load_n(&scanCompletions, __ATOMIC_ACQUIRE);
+    const unsigned link = latest.associated, port = latest.authorized;
+    IOSimpleLockUnlockEnableInterrupt(lock, flags);
+    const int n = snprintf(row, cap, "[q8b-wlan] kernel=%u ioctl=%u scan_req=%u scan_ok=%u scan_done=%u "
+                           "get11=%u rows=%u end=%u joins=%u op=%d len=%u rc=%d link=%u port=%u "
+                           "assoc=%u/%u/%d auth=%u/%u/%u event=%u/%d",
+                           s.kernelRequests, s.ioctlRequests, s.scanRequests, s.scanAccepted, done,
+                           s.resultRequests, s.rows, s.ends,
+                           s.joinRequests, s.joinOp, s.joinLength, s.joinRc, link, port,
+                           s.associations, s.associationLength, s.associationRc,
+                           s.format.lower, s.format.upper, s.format.cipher, s.notifiedResult, s.notificationRc);
+    return n > 0 && static_cast<unsigned>(n) < cap ? unsigned(n) : 0;
 }
 
 extern "C" bool q8b_radio_join(const uint8_t *data, unsigned size) {

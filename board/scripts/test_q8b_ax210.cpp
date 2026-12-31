@@ -3,6 +3,7 @@
 // PNVM/NVM/MVM init, UMAC scan, WPA2-PSK 4-way handshake, CCMP TX/RX,
 // replay protection, and clean DMA teardown.
 #include "../package/Q8BAx210Core.h"
+#include "../package/Q8BWifiJoin.h"
 #include "MtkCrypto.h"
 
 #include <cassert>
@@ -184,6 +185,9 @@ struct FakeAx210 {
     std::vector<std::vector<uint8_t>> txAirData;
     bool linkUpNotified = false;
     uint32_t scanDoneCount = 0;
+    Ax210ScanReqUmacV14 lastScan{};
+    bool omitChannel11 = false;
+    bool suppressBeacons = false;
     bool rlcV2Seen = false;
     bool tlcV4Seen = false;
     bool authRx = false;
@@ -263,7 +267,8 @@ struct FakeAx210 {
         pushRxPacket(0x80, 0, 0, kCmdReplyRxMpdu, pay.data(), static_cast<uint32_t>(pay.size()));
     }
 
-    void injectBeacon(const uint8_t bssid[6], const char *ssid, uint8_t ch, int8_t rssi, bool wpa2) {
+    void injectBeacon(const uint8_t bssid[6], const std::string &ssid, uint8_t ch, int8_t rssi, bool wpa2) {
+        if (suppressBeacons) return;
         std::vector<uint8_t> f(36, 0);
         f[0] = 0x80; // Beacon
         memset(f.data() + 4, 0xff, 6);
@@ -272,8 +277,8 @@ struct FakeAx210 {
         wr16(f.data() + 32, 100); // Beacon interval
         wr16(f.data() + 34, wpa2 ? 0x0411u : 0x0401u);
         f.push_back(0);
-        f.push_back(static_cast<uint8_t>(std::strlen(ssid)));
-        f.insert(f.end(), ssid, ssid + std::strlen(ssid));
+        f.push_back(static_cast<uint8_t>(ssid.size()));
+        f.insert(f.end(), ssid.begin(), ssid.end());
         f.push_back(3); f.push_back(1); f.push_back(ch);
         if (wpa2) {
             f.insert(f.end(), apRsnIe, apRsnIe + sizeof(apRsnIe));
@@ -416,9 +421,13 @@ struct FakeAx210 {
             for (uint32_t i = 0; i < 11; ++i) ch[i] = kNvmChanValid | kNvmChanActive | kNvmChan40Mhz;
             for (uint32_t i = kNum2gChannels; i < kNum2gChannels + 8; ++i)
                 ch[i] = kNvmChanValid | kNvmChanActive | kNvmChan40Mhz | kNvmChan80Mhz;
+            ch[0] &= ~kNvmChanActive;                // Passive channel 1
+            ch[kNum2gChannels + 4] |= kNvmChanDfs;  // DFS channel 52
+            if (omitChannel11) ch[10] = 0;
             pushRxPacket(0, slot, hdr.group_id, hdr.opcode, rsp.data(), static_cast<uint32_t>(rsp.size()));
         } else if (hdr.group_id == kGrpLong && hdr.opcode == kCmdScanReqUmac) {
             assert(payLen == sizeof(Ax210ScanReqUmacV14));
+            memcpy(&lastScan, pay, sizeof(lastScan));
             pushRxPacket(0, slot, hdr.group_id, hdr.opcode, nullptr, 0);
             // Emit 2 beacons (one 2.4 GHz open, one 5 GHz WPA2-PSK VHT80) + scan complete
             const uint8_t openBssid[6] = {0xaa, 0xbb, 0xcc, 0x00, 0x00, 0x02};
@@ -835,13 +844,155 @@ void testRealOrSyntheticBlobs(std::vector<uint8_t> &ucode, std::vector<uint8_t> 
     }
 }
 
-void runFullDriverTest() {
+mtk_status expectJoinResult(Core &core, uint32_t result, unsigned association) {
+    mtk_status status{};
+    assert(Core::kOps.v5.v4.v3.v2.get_status(&core, &status) == 0);
+    // GET 21 reads the status snapshot. The KEV 9 producer checks the core first.
+    assert(status.last_result == result);
+    assert(core.lastJoinResult() == result);
+    assert(Q8BWifi::associationResult(status) == association);
+    return status;
+}
+
+void expectScan(const Core &core, const FakeAx210 &hw, const char *target = nullptr, uint8_t onlyChannel = 0) {
+    const auto &req = hw.lastScan;
+    assert(bool(req.general_params.flags & kScanGenV2ForcePassive) == !target);
+    const auto &direct = req.probe_params.direct_scan[0];
+    if (target) {
+        assert(direct.len == std::strlen(target) && !memcmp(direct.ssid, target, direct.len));
+    } else {
+        assert(!req.probe_params.short_ssid_num && !req.probe_params.bssid_num);
+        assert(req.probe_params.preq.buf[24] == 0 && req.probe_params.preq.buf[25] == 0);
+        const Ax210SsidIe empty{};
+        for (const auto &entry : req.probe_params.direct_scan) assert(!memcmp(&entry, &empty, sizeof(entry)));
+    }
+
+    mtk_chan domain[64]{};
+    const uint32_t n = core.coreChannels2(domain, 64);
+    const auto &cp = req.channel_params;
+    unsigned count = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto &ch = domain[i];
+        if (onlyChannel && ch.chan != onlyChannel) continue;
+        assert(count < cp.count);
+        const auto &dst = cp.channel_config[count++];
+        assert(dst.channel_num == ch.chan && dst.band == (ch.band == MTK_CHAN_2G ? kPhyBand24 : kPhyBand5));
+        if (ch.chan == 1) assert(ch.flags == MTK_CHAN_F_PASSIVE);
+        if (ch.chan == 52) assert(ch.flags & MTK_CHAN_F_DFS);
+        const bool restricted = ch.flags & (MTK_CHAN_F_PASSIVE | MTK_CHAN_F_DFS);
+        assert(dst.flags == (target && !restricted ? 1u : 0u));
+    }
+    assert(count && count == cp.count);
+}
+
+void runScan(Core &core, FakeAx210 &hw, Q8BWifi::ScanRequest *request) {
+    const auto scans = hw.scanDoneCount;
+    assert(core.wifiScan(false, request) == 0);
+    for (unsigned i = 0; i < 300 && hw.scanDoneCount == scans; ++i) core.tick();
+    assert(hw.scanDoneCount == scans + 1);
+}
+
+void testHiddenBeacon(Core &core, FakeAx210 &hw) {
+    mtk_bss_info before{}, after{};
+    assert(core.coreGetBss(1, &before) == 0 && before.ssid_len);
+    hw.injectBeacon(before.bssid, std::string(before.ssid_len, '\0'), before.channel, -51, true);
+    core.tick();
+    assert(core.coreGetBss(1, &after) == 0 && after.rssi == -51);
+    assert(after.ssid_len == before.ssid_len && !memcmp(after.ssid, before.ssid, before.ssid_len));
+
+    // A leading zero alone is valid in a length-delimited name.
+    assert(core.coreGetBss(0, &before) == 0);
+    std::string binary(sizeof(before.ssid), '\0');
+    binary.back() = 1;
+    hw.injectBeacon(before.bssid, binary, before.channel, -50, false);
+    core.tick();
+    assert(core.coreGetBss(0, &after) == 0 && after.ssid_len == binary.size());
+    assert(!memcmp(after.ssid, binary.data(), binary.size()));
+}
+
+void testCandidateTimeout(Core &core, FakeAx210 &hw, uint32_t result = MTK_JOIN_NOT_FOUND) {
+    constexpr unsigned surveyTicks = 20000;
+    const auto scans = hw.scanDoneCount;
+    core.tick();
+    assert(core.wantMissingSince() == core.ticks());
+    for (unsigned elapsed = 0; elapsed < surveyTicks; ++elapsed) {
+        expectJoinResult(core, MTK_JOIN_PENDING, Q8BWifi::Pending);
+        // The deadline must hold even if a scan prevents another cmPick().
+        if (elapsed + 1 == surveyTicks) assert(core.coreScan() == 0);
+        core.tick();
+    }
+    auto status = expectJoinResult(core, result, Q8BWifi::Failed);
+    assert(status.scanning && status.want_active && !status.joins);
+    assert(hw.scanDoneCount > scans);
+    for (unsigned i = 0; i < 300; ++i) core.tick();
+    status = expectJoinResult(core, result, Q8BWifi::Failed);
+    assert(!status.scanning);
+    assert(core.coreDisconnect() == 0);
+    core.tick();
+    expectJoinResult(core, MTK_JOIN_CANCELLED, Q8BWifi::Failed);
+}
+
+void testCandidateFilters(Core &core, FakeAx210 &hw, const char *ssid) {
+    mtk_join_params target{};
+    target.version = MTK_USER_API_VERSION;
+    target.ssid_len = static_cast<uint8_t>(std::strlen(ssid));
+    memcpy(target.ssid, ssid, target.ssid_len);
+    memcpy(target.bssid, hw.apBssid, sizeof(target.bssid));
+    target.key_type = MTK_KEY_NONE;
+    assert(core.coreJoin(&target) == 0);
+    testCandidateTimeout(core, hw, MTK_JOIN_SECURITY);
+
+    // The same name at another BSSID cannot establish a security mismatch.
+    target.bssid[5] ^= 1;
+    assert(core.coreJoin(&target) == 0);
+    testCandidateTimeout(core, hw);
+
+    // Even an otherwise joinable exact match is outside this domain on 13.
+    hw.injectBeacon(target.bssid, ssid, 13, -30, false);
+    assert(core.coreJoin(&target) == 0);
+    testCandidateTimeout(core, hw);
+}
+
+void testCandidateRescan(Core &core, FakeAx210 &hw, const char *ssid) {
+    core.tick();
+    assert(core.wantMissingSince() == core.ticks());
+
+    Q8BWifi::ScanRequest request{};
+    request.count = request.copied = 1;
+    request.entries[0] = {1, 52, 0x10};
+    runScan(core, hw, &request);
+    assert(request.selected == 1);
+    expectScan(core, hw, nullptr, 52);
+
+    // Drop the selected channel between selection and submission, forcing
+    // the fallback list to use the new domain and its probe restrictions.
+    request.entries[0] = {1, 11, 0x8};
+    hw.omitChannel11 = true;
+    assert(core.coreSetCountry("ZZ") == 0);
+    runScan(core, hw, &request);
+    assert(request.selected == 1);
+    expectScan(core, hw, ssid);
+
+    const auto scans = hw.scanDoneCount;
+    hw.suppressBeacons = false;
+    for (unsigned i = 0; i < 6000 && hw.scanDoneCount == scans; ++i) {
+        expectJoinResult(core, MTK_JOIN_PENDING, Q8BWifi::Pending);
+        core.tick();
+    }
+    assert(hw.scanDoneCount == scans + 1 && !core.wantMissingSince());
+    expectScan(core, hw, ssid);
+    const auto status = expectJoinResult(core, MTK_JOIN_PENDING, Q8BWifi::Pending);
+    assert(status.state == MTK_ST_JOINING && status.joins == 1);
+}
+
+void runFullDriverTest(bool delayedCandidate) {
     std::vector<uint8_t> ucode, pnvm;
     uint32_t sku[3]{};
     uint16_t rfType = 0x000du;
     testRealOrSyntheticBlobs(ucode, pnvm, sku, rfType);
 
     FakeAx210 hw;
+    hw.suppressBeacons = delayedCandidate;
     memcpy(hw.skuId, sku, sizeof(sku));
     hw.csrHwRfId = static_cast<uint32_t>(rfType) << 12;
     mtk_rsn_ie_psk(hw.apRsnIe, 4);
@@ -894,7 +1045,12 @@ void runFullDriverTest() {
     assert(hw.scanDoneCount == 1);
     mtk_status st{};
     assert(Core::kOps.v5.v4.v3.v2.get_status(core, &st) == 0);
-    assert(st.bss_count == 2);
+    assert(st.bss_count == (delayedCandidate ? 0u : 2u));
+    expectScan(*core, hw);
+    if (!delayedCandidate) {
+        testHiddenBeacon(*core, hw);
+        testCandidateFilters(*core, hw, ssid);
+    }
 
     // Join WPA2-PSK AP
     mtk_join_params jp{};
@@ -903,7 +1059,12 @@ void runFullDriverTest() {
     jp.key_type = MTK_KEY_PMK;
     memcpy(jp.ssid, ssid, jp.ssid_len);
     memcpy(jp.pmk, hw.pmk, 32);
+    if (delayedCandidate) {
+        assert(Core::kOps.v5.v4.v3.v2.join(core, &jp) == 0);
+        testCandidateTimeout(*core, hw);
+    }
     assert(Core::kOps.v5.v4.v3.v2.join(core, &jp) == 0);
+    if (delayedCandidate) testCandidateRescan(*core, hw, ssid);
 
     for (int t = 0; t < 200; ++t) core->tick();
     assert(hw.authRx && hw.assocRx && hw.rlcV2Seen && hw.tlcV4Seen);
@@ -911,6 +1072,20 @@ void runFullDriverTest() {
     assert(memcmp(hw.installedPtk, hw.ptk + 32, 16) == 0);
     assert(memcmp(hw.installedGtk, hw.gtk, 16) == 0);
     assert(core->isLinkUp() && core->isPortOpen() && hw.linkUpNotified);
+    expectJoinResult(*core, MTK_JOIN_OK, Q8BWifi::Joined);
+
+    // A saved connection target must not narrow a user's background scan.
+    runScan(*core, hw, nullptr);
+    expectScan(*core, hw);
+    Q8BWifi::ScanRequest request{};
+    request.count = request.copied = 3;
+    request.entries[0] = {1, 6, 0x8};
+    request.entries[1] = {1, 36, 0x8}; // Wrong band
+    request.entries[2] = {1, 13, 0x8}; // Outside the domain
+    runScan(*core, hw, &request);
+    assert(request.selected == 1);
+    expectScan(*core, hw, nullptr, 6);
+    expectJoinResult(*core, MTK_JOIN_OK, Q8BWifi::Joined);
 
     // Check negotiated rate from TLC_MNG_UPDATE_NOTIF
     mtk_rate_info ri{};
@@ -969,6 +1144,24 @@ void runFullDriverTest() {
     Core::kOps.v5.v4.v3.v2.get_status(core, &st);
     assert(st.rx_pn_replays == 1);
 
+    if (delayedCandidate) {
+        // Lose the established link with no matching entry in the test cache.
+        // The manager can retry, but the completed request must stay terminal.
+        for (uint32_t i = 0; i < st.bss_count; ++i) bssStorage[i].ssidLen = 0;
+        Ax210MissedBeaconsNotif lost{};
+        lost.consec_missed_beacons_since_last_rx = 21;
+        hw.pushRxPacket(0x80, 0, kGrpLegacy, kCmdMissedBeaconsNotif, &lost, sizeof(lost));
+        core->tick();
+        st = expectJoinResult(*core, MTK_JOIN_NOT_FOUND, Q8BWifi::Failed);
+        assert(st.rejoins == 1 && st.want_active && !st.link_up && !hw.linkUpNotified);
+        for (unsigned i = 0; i < 6000 && !hw.linkUpNotified; ++i) {
+            core->tick();
+            assert(core->lastJoinResult() != MTK_JOIN_PENDING);
+        }
+        st = expectJoinResult(*core, MTK_JOIN_OK, Q8BWifi::Joined);
+        assert(st.joins == 2 && hw.linkUpNotified);
+    }
+
     // Clean shutdown: verify deauth, teardown, RX DMA stop, bus master off, zero DMA leaks!
     assert(core->stop("test shutdown"));
     assert(core->isQuiesced());
@@ -984,7 +1177,8 @@ void runFullDriverTest() {
 } // namespace
 
 int main() {
-    runFullDriverTest();
+    runFullDriverTest(false);
+    runFullDriverTest(true);
     std::puts("PASS Q8B Intel AX210 Gen3 boot, PNVM/NVM/MVM, UMAC scan, WPA2-PSK 4-way, CCMP TX/RX, replay & quiesce");
     return 0;
 }

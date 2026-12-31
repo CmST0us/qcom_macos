@@ -13,6 +13,13 @@
 namespace Q8BWifi {
 constexpr int Associate = 20, AssociationResult = 21, Disassociate = 22, Deauthenticate = 29;
 constexpr size_t kLegacyAssociation = 592, kAssociation27 = 656;
+// apple80211_authtype_upper (OpenIntelWireless, apple80211_var.h).
+// 26C5035r sends 1/8/6 on both manual join and auto-join. Bit 4 is FT-PSK.
+constexpr uint32_t Wpa2Psk = 1u << 3;
+
+struct AssociationFormat {
+    uint32_t lower, upper, cipher;
+};
 
 struct NetworkSelection {
     uint32_t ssidLength;
@@ -26,9 +33,11 @@ static_assert(sizeof(NetworkSelection) == 124 && offsetof(NetworkSelection, key)
 // Accept only the two known request sizes. The trailing bytes are not
 // needed to join. Decode before entering the work loop, then erase both
 // the caller-owned wire buffer and the short-lived station parameters.
-inline int decodeAssociation(const uint8_t *wire, size_t length, mtk_join_params &params)
+inline int decodeAssociation(const uint8_t *wire, size_t length, mtk_join_params &params,
+                             AssociationFormat *format = nullptr)
 {
     mtk_zero(&params, sizeof params);
+    if (format) *format = {};
     if (!wire || (length != kLegacyAssociation && length != kAssociation27)) return EINVAL;
     uint32_t version = 0;
     memcpy(&version, wire, sizeof version);
@@ -38,13 +47,14 @@ inline int decodeAssociation(const uint8_t *wire, size_t length, mtk_join_params
     const size_t width = modern ? sizeof(uint32_t) : sizeof(uint16_t);
     memcpy(&lower, wire + (modern ? 8 : 6), width);
     memcpy(&upper, wire + (modern ? 12 : 8), width);
-    // Never reinterpret a key for a different security scheme as a PMK.
-    if (lower > 1 || upper != 0x10) return EOPNOTSUPP;
     NetworkSelection network;
     memcpy(&network, wire + (modern ? 16 : 12), sizeof network);
+    if (format) *format = {lower, upper, network.cipher};
     int rc = 0;
-    if (network.keyVersion > 1 || !network.ssidLength || network.ssidLength > sizeof network.ssid ||
-        (network.bssid[0] & 1) || network.keyLength > sizeof network.key) {
+    if (lower > 1 || upper != Wpa2Psk) {
+        rc = EOPNOTSUPP;
+    } else if (network.keyVersion > 1 || !network.ssidLength || network.ssidLength > sizeof network.ssid ||
+               (network.bssid[0] & 1) || network.keyLength > sizeof network.key) {
         rc = EINVAL;
     } else if (network.cipher == 6 && network.keyLength == sizeof params.pmk) {
         memcpy(params.pmk, network.key, sizeof params.pmk);
@@ -111,4 +121,29 @@ inline unsigned associationResult(const mtk_status &status)
         status.last_result == MTK_JOIN_HANDSHAKE_TIMEOUT) return TimedOut;
     return Failed;
 }
+
+// The gate updates this snapshot under the same lock the worker uses to
+// copy it. Unsolicited reconnections have a link edge but no SET 20 owner.
+struct LinkUpdate {
+    bool up, modern;
+    unsigned result;
+    uint8_t bssid[6];
+
+    void changed(bool connected, bool pending) {
+        if (connected && pending) return;
+        up = connected;
+        if (!up && result == Joined) {
+            result = Failed;
+            memset(bssid, 0, sizeof bssid);
+        }
+    }
+
+    void complete(const mtk_status &status, bool currentLayout, bool native) {
+        up = status.link_up && status.port_open;
+        modern = currentLayout;
+        result = native ? associationResult(status) : 0;
+        if (result == Joined) memcpy(bssid, status.bssid, sizeof bssid);
+        else memset(bssid, 0, sizeof bssid);
+    }
+};
 } // namespace Q8BWifi

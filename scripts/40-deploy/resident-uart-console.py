@@ -125,6 +125,114 @@ def lan_evidence(data):
     return report["stage"] != "path_changed" or report["probes"] > 0
 
 
+def radio_evidence(text):
+    # _status verifies a successful trial. A resident sample can also report
+    # failed initialization (stages 2/3), a failed scan submission or shutdown.
+    row = radio._fields(text, radio._RADIO)
+    m1, m2, m3, m4 = row["eapol"]
+    return (row["stage"] in range(9) and -(1 << 31) <= row["rc"] < 1 << 31
+            and row["bss"] <= min(128, row["beacon"]) and row["result"] <= 14
+            and (row["ch"] in radio._CHANNELS or (not row["ch"] and not row["state"]))
+            and row["state"] <= 5 and (not row["state"] or row["joins"] > 0)
+            and row["link"] == (row["state"] in (4, 5)) and row["port"] == (row["state"] == 5)
+            and row["ptk"] <= row["link"] and m2 <= m1 and m4 <= m3)
+
+
+def signed_code(text, bits=32):
+    value = int(text)
+    limit = 1 << (bits - 1)
+    if str(value) != text or not -limit <= value < limit:
+        raise ValueError("无线返回码格式或范围错误")
+    return value
+
+
+def wlan_evidence(text):
+    summary, _, details = text.partition(" assoc=")
+    row = radio._fields(summary, "kernel ioctl scan_req scan_ok scan_done get11 rows end joins op len rc link port")
+    assoc, _, details = details.partition(" auth=")
+    auth, _, event = details.partition(" event=")
+    count, length, rc = assoc.split("/")
+    count, length, rc = radio._count(count), radio._count(length), signed_code(rc)
+    lower, upper, cipher = map(radio._count, auth.split("/"))
+    result, post = event.split("/")
+    result, post = radio._count(result), signed_code(post)
+
+    # scan_done includes autonomous scans. Only compare requests counted
+    # together under the driver's sample lock.
+    if (row["scan_ok"] > row["scan_req"] or row["rows"] + row["end"] > row["get11"]
+            or row["scan_req"] + row["get11"] + row["joins"] > row["kernel"] + row["ioctl"]
+            or not row["port"] <= row["link"] <= 1 or not -(1 << 31) <= row["rc"] < 1 << 31
+            or result not in (0, 1, 2, 9, 21) or (not result and post)):
+        return False
+    # A leave can follow a failed association before the next heartbeat.
+    # Its op/len/rc replace only the last request, not the association tuple.
+    if count > row["joins"] or (not count and (length or rc or lower or upper or cipher)):
+        return False
+    # An invalid request length is itself useful evidence. It fails before
+    # the driver can populate the three format counters.
+    if count and length not in (592, 656) and (not rc or lower or upper or cipher):
+        return False
+    if not row["joins"]:
+        return not (row["op"] or row["len"] or row["rc"])
+    if row["op"] == 20:
+        return count > 0 and (length, rc) == (row["len"], row["rc"])
+    return row["op"] in (22, 29) and count < row["joins"]
+
+
+def wifi_client_evidence(text):
+    row = radio._fields(text, "open clients methods rows end errors")
+    return (row["clients"] <= row["open"] and (not row["methods"] or row["clients"] > 0)
+            and row["rows"] + row["end"] + row["errors"] <= row["methods"])
+
+
+def net_evidence(text):
+    if text.startswith("stage="):
+        # The replay verifier checks both the complete online probe and the
+        # fixed failure stages, including their flags and timeout semantics.
+        radio._network([(0, "[q8b-net] " + text)])
+        return True
+    if text.startswith("service="):
+        row = radio._fields(text, "service active sc_ok ieee enabled")
+        return (row["service"] == 1 and row["active"] <= 1 and row["sc_ok"] <= 1
+                and row["enabled"] <= row["ieee"] and (not row["ieee"] or row["sc_ok"] == 1))
+    if text.startswith("scan="):
+        # NSError.code is printed as a signed long on arm64.
+        match = re.fullmatch(r"scan=[12] rc=(-?[0-9]+) count=([0-9]+)", text)
+        if not match:
+            return False
+        rc, count = signed_code(match[1], 64), radio._count(match[2])
+        return not rc or not count
+    if not text.startswith("cw="):
+        return False
+    row = radio._fields(text, "cw enum_ok interfaces matches power channels_ok channels cache_ok cached")
+    return (all(row[key] <= 1 for key in ("cw", "enum_ok", "power", "channels_ok", "cache_ok"))
+            and row["matches"] <= row["interfaces"] and (not row["interfaces"] or row["enum_ok"] == 1)
+            and (not row["cw"] or row["matches"] == 1)
+            and (row["cw"] == 1 or not (row["power"] or row["channels_ok"] or row["cache_ok"]))
+            and (not row["channels"] or row["channels_ok"] == 1)
+            and (not row["cached"] or row["cache_ok"] == 1))
+
+
+WIRELESS_REPORTS = {
+    b"[q8b-radio]": radio_evidence,
+    b"[q8b-wlan]": wlan_evidence,
+    b"[q8b-wifi-client]": wifi_client_evidence,
+    b"[q8b-net]": net_evidence,
+}
+
+
+def wireless_evidence(body):
+    """Validate one complete anonymous heartbeat before recording any of it."""
+    name, _, data = body.partition(b" ")
+    validate = WIRELESS_REPORTS.get(name)
+    if not validate or len(body) >= 512 or not data.isascii():
+        return False
+    try:
+        return validate(data.decode("ascii"))
+    except ValueError:
+        return False
+
+
 def telemetry(data, allowed, pattern):
     """Only known counters may reach the terminal or the on-disk receipt."""
     fields = {}
@@ -386,6 +494,9 @@ class Console:
         if body.startswith(LAN_PREFIX):
             if lan_evidence(body[len(LAN_PREFIX):]):
                 self.record(row)
+            return
+        if wireless_evidence(body):
+            self.record(row)
             return
         ack = ACK.fullmatch(body)
         if ack and int(ack[1]) == self.pending:

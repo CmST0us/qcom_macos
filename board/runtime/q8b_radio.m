@@ -98,6 +98,42 @@ static uint64_t uptime(void)
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_SEC;
 }
 
+static void *commission_wifi(void *unused)
+{
+    (void)unused;
+    @autoreleasepool {
+        q8b_wifi_commission(&stop_requested);
+    }
+    return NULL;
+}
+
+static void *commission_scans(void *unused)
+{
+    (void)unused;
+    @autoreleasepool {
+        // Let the system perform its own first scan, auto-join and DHCP.
+        while (!stop_requested && uptime() < 45) usleep(100000);
+        q8b_wifi_scan_commission(&stop_requested, 165);
+    }
+    return NULL;
+}
+
+static int commission_networks(struct q8b_radio_options options)
+{
+    signal(SIGTERM, stop);
+    signal(SIGINT, stop);
+    bool wifi = options.wlan && options.commissioning;
+    pthread_t connection, observer;
+    int net_rc = wifi ? pthread_create(&connection, NULL, commission_wifi, NULL) : 0;
+    int scan_rc = wifi ? pthread_create(&observer, NULL, commission_scans, NULL) : 0;
+    if (net_rc) q8b_radio_note("[q8b-net] thread=%d", net_rc);
+    if (scan_rc) q8b_radio_note("[q8b-net] cw_thread=%d", scan_rc);
+    if (options.lan) q8b_lan_commission(&stop_requested);
+    if (wifi && !scan_rc) pthread_join(observer, NULL);
+    if (wifi && !net_rc) pthread_join(connection, NULL);
+    return net_rc || scan_rc ? 2 : 0;
+}
+
 static int usb_bluetooth(unsigned seconds, struct q8b_radio_options options)
 {
     if (options.wmt_only || options.h4) {
@@ -334,15 +370,7 @@ int main(int argc, char **argv)
             return preload(options.auto_usb);
         if (argc == 2 && !strcmp(argv[1], "--relay") && options.h4 && (resident_nvme || uptime() < 30))
             return h4_bluetooth(resident_nvme ? 0 : seconds) ? 3 : 0;
-        if (resident_nvme) {
-            if (argc != 1) return 64;
-            if (options.lan) {
-                signal(SIGTERM, stop);
-                signal(SIGINT, stop);
-                q8b_lan_commission(&stop_requested);
-            }
-            return 0;
-        }
+        if (resident_nvme) return argc == 1 ? commission_networks(options) : 64;
         return argc == 1 ? run(seconds, options) : 64;
     }
 }

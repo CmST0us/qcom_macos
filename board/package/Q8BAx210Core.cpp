@@ -29,6 +29,7 @@ constexpr uint32_t kHandshakeTimeoutTicks = 10000;
 constexpr uint32_t kM4FreeWaitTicks = 100;
 constexpr uint32_t kCmRescanTicks = 5000;
 constexpr uint32_t kCmRescanSlowTicks = 15000;
+constexpr uint32_t kCmSurveyTicks = 20000;
 constexpr uint32_t kCmdDeadAfter = 3;
 
 constexpr uint8_t kSnap[6] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00};
@@ -1237,13 +1238,14 @@ void Core::handleBeaconOrProbe(const uint8_t *f, uint32_t flen, int8_t rssi, uin
     if (flen < 36) return;
     if ((f[10] & 1u) || memcmp(f + 10, f + 16, 6) != 0) return;
 
+    constexpr uint8_t hiddenSsid[32] = {};
     char ssid[33] = {};
     uint8_t ssidLen = 0;
     uint8_t ch = 0;
     uint8_t dtimCount = 0, dtimPeriod = 1;
     const uint8_t *ie = f + 36, *end = f + flen;
     while (ie + 2 <= end && ie + 2 + ie[1] <= end) {
-        if (ie[0] == 0 && ie[1] <= 32) {
+        if (ie[0] == 0 && ie[1] <= sizeof(hiddenSsid) && memcmp(ie + 2, hiddenSsid, ie[1]) != 0) {
             memcpy(ssid, ie + 2, ie[1]);
             ssidLen = ie[1];
             ssid[ssidLen] = 0;
@@ -1560,9 +1562,7 @@ int Core::scanStart() {
     req.ooc_priority = kScanPriorityExt6;
 
     auto &gp = req.general_params;
-    uint16_t genFlags = kScanGenV2PassAll | kScanGenV2NtfyIterComplete | kScanGenV2AdaptiveDwell;
-    if (!wantActive_) genFlags |= kScanGenV2ForcePassive;
-    gp.flags = genFlags;
+    gp.flags = kScanGenV2PassAll | kScanGenV2NtfyIterComplete | kScanGenV2AdaptiveDwell;
     gp.scan_start_mac_id = 0;
     gp.active_dwell[0] = gp.active_dwell[1] = 10;
     gp.passive_dwell[0] = gp.passive_dwell[1] = 110;
@@ -1579,44 +1579,45 @@ int Core::scanStart() {
 
     fillProbeReq(req.probe_params.preq);
 
-    uint32_t chanFlags = 0;
-    if (wantActive_ && wantSsidLen_ > 0 && wantSsidLen_ <= 32) {
-        req.probe_params.direct_scan[0].id = 0;
-        req.probe_params.direct_scan[0].len = wantSsidLen_;
-        memcpy(req.probe_params.direct_scan[0].ssid, wantSsid_, wantSsidLen_);
-        chanFlags |= 1u;
-    }
-
     auto &cp = req.channel_params;
     cp.flags = kScanChannelFlagOrder;
     cp.n_aps_override[0] = 10;
     cp.n_aps_override[1] = 2;
 
     if (!scanEverDone_) scanNext_ = {};
-    uint8_t count = 0;
+    // The saved target stays active after association. Probe only while
+    // looking for a missing candidate, and only on unrestricted channels.
+    const bool seekTarget = wantActive_ && !bgscan && wantMissingSince_ &&
+                            wantSsidLen_ && wantSsidLen_ <= sizeof(wantSsid_);
+    bool directed = false;
     const uint32_t maxCh = fw_.nScanChannels < 67 ? fw_.nScanChannels : 67;
-    for (uint32_t i = 0; i < nRegChans_ && count < maxCh; ++i) {
-        const RegChan &rc = regChans_[i];
-        if (scanNext_.count && !scanNext_.contains(rc.ch)) continue;
-        auto &dst = cp.channel_config[count++];
-        dst.flags = chanFlags;
-        dst.channel_num = rc.ch;
-        dst.band = (rc.band == MTK_CHAN_2G) ? kPhyBand24 : kPhyBand5;
-        dst.iter_count = 1;
-        dst.iter_interval = 0;
-    }
-    if (!count) {
-        for (uint32_t i = 0; i < nRegChans_ && count < maxCh; ++i) {
+    const auto fillChannels = [&] {
+        for (uint32_t i = 0; i < nRegChans_ && cp.count < maxCh; ++i) {
             const RegChan &rc = regChans_[i];
-            auto &dst = cp.channel_config[count++];
-            dst.flags = chanFlags;
+            if (scanNext_.count && !scanNext_.contains(rc.ch)) continue;
+            auto &dst = cp.channel_config[cp.count++];
+            if (seekTarget && !(rc.flags & (MTK_CHAN_F_PASSIVE | MTK_CHAN_F_DFS))) {
+                dst.flags = 1u; // Select direct_scan[0].
+                directed = true;
+            }
             dst.channel_num = rc.ch;
             dst.band = (rc.band == MTK_CHAN_2G) ? kPhyBand24 : kPhyBand5;
             dst.iter_count = 1;
             dst.iter_interval = 0;
         }
+    };
+    fillChannels();
+    if (!cp.count) {
+        scanNext_ = {};
+        fillChannels();
     }
-    cp.count = count;
+    if (directed) {
+        auto &target = req.probe_params.direct_scan[0];
+        target.len = wantSsidLen_;
+        memcpy(target.ssid, wantSsid_, wantSsidLen_);
+    } else {
+        gp.flags |= kScanGenV2ForcePassive;
+    }
 
     if (scanCovered_.count) scanCovered_.merge(scanNext_);
     else scanCovered_ = scanNext_;
@@ -2442,15 +2443,20 @@ void Core::joinService() {
     }
 }
 
-int Core::cmPick() const {
+int Core::cmPick(bool &targetSeen) const {
+    targetSeen = false;
     if (!wantActive_) return -1;
     const bool anyBssid = (memcmp(wantBssid_, kZeroMac, 6) == 0);
+    uint8_t domain[64];
+    const uint32_t n = coreChannels(domain, sizeof(domain));
     int best = -1;
     int bestScore = -10000;
     for (int i = 0; i < nBss_; ++i) {
         const BssEntry &b = bss_[i];
         if (b.ssidLen != wantSsidLen_ || memcmp(b.ssid, wantSsid_, wantSsidLen_) != 0) continue;
         if (!anyBssid && memcmp(b.bssid, wantBssid_, 6) != 0) continue;
+        if (!memchr(domain, b.ch, n)) continue;
+        targetSeen = true;
         if (!bssJoinable(b, wantHasPmk_)) continue;
         const int sc = bssScore(b);
         if (best < 0 || sc > bestScore) {
@@ -2481,24 +2487,21 @@ void Core::cmService() {
     if (!cmKick_ && ticks_ < cmNextAt_) return;
     cmKick_ = false;
 
-    const int idx = cmPick();
+    bool targetSeen;
+    const int idx = cmPick(targetSeen);
     if (idx >= 0) {
         wantMissingSince_ = 0;
         joinStart(idx);
         return;
     }
 
-    // Target SSID not in cache yet: trigger rescan and report NOT_FOUND/SECURITY.
+    // A cache miss is provisional for an explicit join. Keep GET 21 and KEV 9
+    // pending through the rescan and the subsequent joinStart(). Autonomous
+    // retries have no outstanding request and still report the miss directly.
     if (!wantMissingSince_) wantMissingSince_ = ticks_ ? ticks_ : 1;
-    bool wrongSec = false;
-    for (int i = 0; i < nBss_; ++i) {
-        if (bss_[i].ssidLen == wantSsidLen_ && memcmp(bss_[i].ssid, wantSsid_, wantSsidLen_) == 0) {
-            wrongSec = true;
-            break;
-        }
-    }
-    lastResult_ = wrongSec ? MTK_JOIN_SECURITY : MTK_JOIN_NOT_FOUND;
-    const uint32_t interval = (ticks_ - wantMissingSince_ < 20000) ? kCmRescanTicks : kCmRescanSlowTicks;
+    wantMissingResult_ = targetSeen ? MTK_JOIN_SECURITY : MTK_JOIN_NOT_FOUND;
+    if (lastResult_ != MTK_JOIN_PENDING) lastResult_ = wantMissingResult_;
+    const uint32_t interval = (ticks_ - wantMissingSince_ < kCmSurveyTicks) ? kCmRescanTicks : kCmRescanSlowTicks;
     if (ticks_ - cmLastScanAt_ >= interval) scanWanted_ = true;
     cmNextAt_ = ticks_ + 500;
 }
@@ -2670,6 +2673,9 @@ void Core::secRandom(void *ctx, uint8_t *buf, size_t n) {
 void Core::tick() {
     if (!ready_ || quiesced_) return;
     ++ticks_;
+    // The deadline also applies while cmService is waiting for a scan or backoff.
+    if (lastResult_ == MTK_JOIN_PENDING && wantMissingSince_ && ticks_ - wantMissingSince_ >= kCmSurveyTicks)
+        lastResult_ = wantMissingResult_;
     pollHardware();
     if (fwDead_) return;
     if (ticks_ % 1000 == 0) bssAge();

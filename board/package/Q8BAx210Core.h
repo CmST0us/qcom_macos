@@ -234,7 +234,7 @@ private:
     void joinFail(uint32_t result);
     void joinTeardown(bool sendDeauth, uint16_t reason);
     void joinService();
-    int cmPick() const;
+    int cmPick(bool &targetSeen) const;
     void cmService();
 
     // WPA2-PSK supplicant glue
@@ -478,6 +478,7 @@ private:
     uint32_t cmNextAt_ = 0;
     uint32_t cmLastScanAt_ = 0;
     uint32_t wantMissingSince_ = 0;
+    uint32_t wantMissingResult_ = MTK_JOIN_NOT_FOUND;
     uint32_t cmFails_ = 0;
 
     // WPA2-PSK supplicant state

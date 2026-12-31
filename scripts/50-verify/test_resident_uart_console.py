@@ -23,6 +23,16 @@ LAN_STOP = "[q8b-lan] stop=1 ready=3 idle=3 master=0"
 LAN_SERVICE = "[q8b-lan] port=1 service=missing up=0 running=0 result=0"
 LAN_ONLINE = ("[q8b-lan] port=1 stage=online iface=1 link=1 dhcp=1 ipv4=1 bound=1 dns=1 "
               "http=200 content=1 tx=106 rx=107 timeout=0 online=1 probes=2 errors=0")
+RADIO = ("[q8b-radio] stage=7 rc=0 scans=157 fail=0 bss=23 beacon=300 events=42 joins=1 state=5 "
+         "result=0 ch=36 link=1 port=1 ptk=1 eapol=1/1/1/1 tx=12 rx=15 freed=10 bad=0 mcu=0")
+WLAN = ("[q8b-wlan] kernel=48 ioctl=2 scan_req=4 scan_ok=3 scan_done=157 get11=26 rows=23 end=2 "
+        "joins=1 op=20 len=656 rc=0 link=1 port=1 assoc=1/656/0 auth=1/8/6 event=1/0")
+WIFI_CLIENT = "[q8b-wifi-client] open=3 clients=2 methods=48 rows=23 end=2 errors=1"
+CW = "[q8b-net] cw=1 enum_ok=1 interfaces=2 matches=1 power=1 channels_ok=1 channels=38 cache_ok=1 cached=23"
+SCAN = "[q8b-net] scan=1 rc=0 count=23"
+SERVICE = "[q8b-net] service=1 active=1 sc_ok=1 ieee=2 enabled=1"
+NET_DNS = "[q8b-net] stage=dns dhcp=1 ipv4=1 dns=0 timeout=1 online=0"
+NET_ONLINE = "[q8b-net] stage=online dhcp=1 ipv4=1 dns=1 http=200 content=1 tx=106 rx=374 online=1"
 
 
 def row(body, tag=TAG):
@@ -320,6 +330,108 @@ class ResidentUartConsoleTests(unittest.TestCase):
         self.assertEqual(len(self.packets), 1)
         self.assertEqual(self.text.count("账户已锁定"), 1)
         self.assertNotIn("key a", self.text + self.log)
+
+    def test_wireless_driver_heartbeats_and_failures(self):
+        idle = ("[q8b-radio] stage=0 rc=0 scans=0 fail=0 bss=0 beacon=0 events=0 joins=0 state=0 "
+                "result=0 ch=0 link=0 port=0 ptk=0 eapol=0/0/0/0 tx=0 rx=0 freed=0 bad=0 mcu=0")
+        reports = [idle.replace("stage=0 rc=0", f"stage={stage} rc={rc}") for stage, rc in
+                   enumerate((0, 0, -4, -1, 0, -3, -2147483648))]
+        reports.extend([
+            idle.replace("stage=0", "stage=7").replace("fail=0", "fail=1").replace("mcu=0", "mcu=1"),
+            idle.replace("stage=0", "stage=7").replace("result=0", "result=14"),
+            RADIO.replace("state=5 result=0", "state=4 result=1").replace("port=1 ptk=1", "port=0 ptk=0"),
+            "[q8b-wlan] kernel=0 ioctl=2 scan_req=2 scan_ok=0 scan_done=3 get11=0 rows=0 end=0 "
+            "joins=0 op=0 len=0 rc=0 link=0 port=0 assoc=0/0/0 auth=0/0/0 event=0/0",
+            "[q8b-wifi-client] open=1 clients=0 methods=0 rows=0 end=0 errors=0",
+            "[q8b-wlan] kernel=7 ioctl=1 scan_req=1 scan_ok=1 scan_done=1 get11=3 rows=1 end=1 "
+            "joins=2 op=22 len=0 rc=0 link=0 port=0 assoc=1/592/-2147483648 auth=0/16/10 event=9/2147483647",
+            "[q8b-wlan] kernel=1 ioctl=0 scan_req=0 scan_ok=0 scan_done=0 get11=0 rows=0 end=0 "
+            "joins=1 op=20 len=12 rc=22 link=0 port=0 assoc=1/12/22 auth=0/0/0 event=0/0",
+            WLAN.replace("link=1 port=1", "link=0 port=0").replace("event=1/0", "event=21/-1"),
+            RADIO, LAN_LIVE, WLAN, WIFI_CLIENT, LAN_ONLINE,
+            RADIO.replace("stage=7 rc=0", "stage=8 rc=-1").replace("bad=0", "bad=4294967295"),
+        ])
+        wire = b"".join(map(row, reports))
+        self.replay(live(7) + wire[:31], wire[31:-1], wire[-1:], "quit\n")
+        self.assertEqual(self.log, (live(7) + wire).decode().replace("\r\n", "\n"))
+        self.assertEqual(self.text, self.log + "Resident quit\n")
+        self.assertFalse(self.packets)
+
+    def test_wireless_corewlan_and_network_stages(self):
+        reports = [
+            "[q8b-net] cw=0 enum_ok=0 interfaces=0 matches=0 power=0 channels_ok=0 channels=0 cache_ok=0 cached=0",
+            "[q8b-net] cw=0 enum_ok=1 interfaces=1 matches=1 power=0 channels_ok=0 channels=0 cache_ok=0 cached=0",
+            "[q8b-net] cw=0 enum_ok=1 interfaces=2 matches=2 power=0 channels_ok=0 channels=0 cache_ok=0 cached=0",
+            "[q8b-net] service=1 active=0 sc_ok=0 ieee=0 enabled=0",
+            CW.replace("cached=23", "cached=0"), "[q8b-net] scan=1 rc=-1 count=0",
+            "[q8b-net] scan=2 rc=-9223372036854775808 count=0", "[q8b-net] scan=1 rc=9223372036854775807 count=0",
+            SCAN, SERVICE, CW, SCAN.replace("scan=1", "scan=2"), NET_DNS,
+        ]
+        for stage, dhcp, ipv4, dns in (
+            ("interface", 0, 0, 0), ("link", 0, 0, 0), ("ipv4", 0, 0, 0), ("dhcp", 0, 1, 0),
+            ("resolver", 1, 1, 0), ("path_changed", 1, 1, 0), ("dns", 1, 1, 0), ("http", 1, 1, 1),
+            ("content", 1, 1, 1),
+        ):
+            reports.append(f"[q8b-net] stage={stage} dhcp={dhcp} ipv4={ipv4} dns={dns} timeout=0 online=0")
+        reports.extend((NET_DNS.replace("stage=dns", "stage=http").replace("dns=0", "dns=1"),
+                        NET_ONLINE, NET_ONLINE.replace("374", "85"), NET_ONLINE.replace("374", "8192")))
+        wire = b"".join(map(row, reports))
+        self.replay(live(), wire, "quit\n")
+        self.assertEqual(self.log, (live() + wire).decode().replace("\r\n", "\n"))
+        self.assertEqual(self.text, self.log + "Resident quit\n")
+        self.assertFalse(self.packets)
+
+    def test_wireless_rejects_partial_extra_and_private_fields(self):
+        bad = [row("[q8b-radio] stage=7 rc=0"), row("[q8b-wlan] get=1 type=11 len=0 rc=0 pid=1"),
+               row("[q8b-net] diag=private"), row("[q8b-net] cw_thread=1"), row("[q8b-helper] pid=1 " + CW)]
+        for report in (RADIO, WLAN, WIFI_CLIENT, CW, SCAN, SERVICE, NET_DNS, NET_ONLINE):
+            prefix, first, rest = report.split(" ", 2)
+            bad.extend((row(report + " private=1"), row(report + " " + first), row(report.rsplit(" ", 1)[0]),
+                        row(f"{prefix} {rest} {first}"), row(f"{prefix} {first}  {rest}"),
+                        row(f"{prefix} {first}\t{rest}"), row(report + " "), row(report + "\0private"),
+                        row(report).replace(first.encode(), b"\xff"), row(report.replace(first, "payload=private"))))
+        self.replay(live(), b"".join(bad), "quit\n")
+        self.assertEqual(self.log, live().decode().replace("\r\n", "\n"))
+        self.assertEqual(self.text, self.log + "Resident quit\n")
+
+    def test_wireless_rejects_out_of_range_and_inconsistent_counters(self):
+        changes = {
+            RADIO: (("stage=7", "stage=9"), ("stage=7", "stage=private"), ("rc=0", "rc=-2147483649"),
+                    ("scans=157", "scans=4294967296"), ("fail=0", "fail=-1"), ("bss=23", "bss=129"),
+                    ("beacon=300", "beacon=22"), ("result=0", "result=15"), ("state=5", "state=6"),
+                    ("ch=36", "ch=35"), ("link=1", "link=0"), ("port=1", "port=2"), ("ptk=1", "ptk=2"),
+                    ("1/1/1/1", "1/1/1"), ("1/1/1/1", "1/1/1/2"), ("1/1/1/1", "1/1/4294967296/0")),
+            WLAN: (("kernel=48", "kernel=1"), ("scan_ok=3", "scan_ok=5"), ("rows=23", "rows=25"),
+                   ("op=20", "op=21"), ("len=656", "len=-1"), ("rc=0", "rc=2147483648"), ("link=1", "link=0"),
+                   ("assoc=1/656/0", "assoc=2/656/0"), ("656", "12"), ("1/656/0", "1/656"), ("1/656/0", "1/656/-0"),
+                   ("1/8/6", "1/8/6/0"), ("1/8/6", "1/4294967296/6"), ("event=1/0", "event=3/0"),
+                   ("event=1/0", "event=0/1"), ("event=1/0", "event=2/-2147483649")),
+            WIFI_CLIENT: (("open=3", "open=1"), ("methods=48", "methods=25"), ("rows=23", "rows=023"),
+                          ("end=2", "end=+2"), ("errors=1", "errors=4294967296")),
+            CW: (("cw=1", "cw=0"), ("matches=1", "matches=2"), ("enum_ok=1", "enum_ok=0"),
+                 ("power=1", "power=2"), ("channels_ok=1", "channels_ok=0"), ("cache_ok=1", "cache_ok=0")),
+            SCAN: (("scan=1", "scan=3"), ("rc=0", "rc=-1"), ("rc=0", "rc=-0"), ("count=23", "count=4294967296")),
+            SERVICE: (("service=1", "service=0"), ("sc_ok=1", "sc_ok=0"), ("enabled=1", "enabled=3")),
+            NET_DNS: (("stage=dns", "stage=private"), ("stage=dns", "stage=resolver"), ("online=0", "online=1"),
+                      ("ipv4=1", "ipv4=0"), ("timeout=1", "timeout=2")),
+            NET_ONLINE: (("dhcp=1", "dhcp=0"), ("http=200", "http=302"), ("content=1", "content=0"),
+                         ("tx=106", "tx=105"), ("rx=374", "rx=84"), ("rx=374", "rx=8193"), ("online=1", "online=0")),
+        }
+        bad = [report.replace(old, new) for report, pairs in changes.items() for old, new in pairs]
+        bad.extend(f"[q8b-net] scan=2 rc={rc} count=0" for rc in ("-9223372036854775809", "9223372036854775808"))
+        self.replay(live(), b"".join(map(row, bad)), "quit\n")
+        self.assertEqual(self.log, live().decode().replace("\r\n", "\n"))
+        self.assertEqual(self.text, self.log + "Resident quit\n")
+
+    def test_wireless_is_passive_and_bound_to_the_current_boot(self):
+        self.replay(row(RADIO, OTHER), row(RECEIPT), row(WLAN), "key a\n", live(5), 7,
+                    (row(WIFI_CLIENT), "key b\n"), frame(0, payload=b"\n" + row(SCAN)),
+                    row(NET_ONLINE, OTHER))
+        expected = row(RECEIPT) + row(WLAN) + live(5) + row(WIFI_CLIENT)
+        self.assertEqual(self.log, expected.decode().replace("\r\n", "\n"))
+        self.assertNotIn(OTHER, self.text)
+        self.assertIn("tag-changed", self.text)
+        self.assertFalse(self.packets)
 
     def test_lan_live_phy_and_stop_records(self):
         rows = [

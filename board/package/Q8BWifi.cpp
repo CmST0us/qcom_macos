@@ -42,21 +42,24 @@ static int prepareScan(Query &query, uint64_t address, CopyIn read)
     return 0;
 }
 
-Cursor &Frontend::reader(int32_t pid, uint64_t nowNs)
+Cursor &Frontend::reader(const Query &query)
 {
-    Cursor *slot = readers;
-    for (auto &entry : readers) {
-        if (entry.pid == pid) {
-            slot = &entry;
-            break;
+    Cursor *slot = query.clientCursor;
+    if (!slot) {
+        slot = readers;
+        for (auto &entry : readers) {
+            if (entry.pid == query.pid) {
+                slot = &entry;
+                break;
+            }
+            if (entry.lastNs < slot->lastNs) slot = &entry;
         }
-        if (entry.lastNs < slot->lastNs) slot = &entry;
     }
-    if (slot->pid != pid || nowNs - slot->lastNs > 5000000000ULL) {
-        slot->pid = pid;
+    if (slot->pid != query.pid || query.nowNs - slot->lastNs > 5000000000ULL) {
+        slot->pid = query.pid;
         slot->index = 0;
     }
-    slot->lastNs = nowNs;
+    slot->lastNs = query.nowNs;
     return *slot;
 }
 
@@ -96,6 +99,7 @@ static int channels(Query &query, const mtk_core_ops_v6 &ops, void *device)
         ++list.count;
     }
     if (!list.count) return ENOENT;
+    if (query.capacity < offsetof(ChannelList, entries) + list.count * sizeof(Channel)) return EINVAL;
     query.length = sizeof(list);
     return 0;
 }
@@ -156,13 +160,13 @@ int Frontend::process(Query &query, const mtk_core_ops_v6 &ops, WTLWireless *dev
 {
     const auto &core = ops.v5.v4.v3;
     if (query.set) {
-        // This RAM trial owns the active radio until shutdown. A power-off
+        // The driver owns the active radio until shutdown. A power-off
         // request must leave the actual link and the GET19 report coherent.
         if (query.type == Power) return query.powerOn ? 0 : EBUSY;
         if (query.type == InfraEnumerated) return query.capacity == 1 ? 0 : EINVAL;
         if (query.type != Scan && query.type != ScanMultiple) return EOPNOTSUPP;
         if (device->wifiScan(query.cached, &query.reply.scan)) return ENETDOWN;
-        reader(query.pid, query.nowNs).index = 0;
+        reader(query).index = 0;
         return 0;
     }
     mtk_status status{};
@@ -201,7 +205,7 @@ int Frontend::process(Query &query, const mtk_core_ops_v6 &ops, WTLWireless *dev
     case AuthType:
         words[0] = 1;
         words[1] = 1;
-        words[2] = status.link_up && status.security == MTK_SEC_RSN ? 0x10 : 0;
+        words[2] = status.link_up && status.security == MTK_SEC_RSN ? Wpa2Psk : 0;
         query.length = 16;
         return 0;
     case Capabilities: {
@@ -243,7 +247,7 @@ int Frontend::process(Query &query, const mtk_core_ops_v6 &ops, WTLWireless *dev
         // A current-network lookup never starts a list enumeration and
         // must not evict another client's cursor when all slots are used.
         Cursor unused{};
-        Cursor &cursor = query.type == Result ? reader(query.pid, query.nowNs) : unused;
+        Cursor &cursor = query.type == Result ? reader(query) : unused;
         return network(query, core, device, status, cursor);
     }
     case CurrentChannel: {
@@ -322,11 +326,8 @@ int WTLWireless::wifiScan(bool cached, Q8BWifi::ScanRequest *request)
     return 0;
 }
 
-#ifndef Q8B_WIFI_TEST
 namespace {
-Q8BWifi::Frontend frontend;
-
-int prepare(Q8BWifi::Query &query, const Q8BWifi::Request &request)
+int prepare(Q8BWifi::Query &query, const Q8BWifi::Request &request, const void *kernelBuffer)
 {
     using namespace Q8BWifi;
     // Only a privileged network manager can initiate a scan or obtain
@@ -334,38 +335,58 @@ int prepare(Q8BWifi::Query &query, const Q8BWifi::Request &request)
     if ((query.set || query.type == Ssid || query.type == Bssid || query.type == Result ||
          query.type == CurrentNetwork) && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
     if (!query.set) return 0;
+
+    // With a kernel payload, prepareScan's addresses are offsets from zero.
+    // Neither payload pointer leaves this thread for the station work loop.
+    const uint64_t base = kernelBuffer ? 0 : request.address;
+    auto read = [&](uint64_t at, void *out, size_t size) -> int {
+        if (!kernelBuffer) return copyin(at, out, size);
+        if (at > query.capacity || size > query.capacity - at) return EFAULT;
+        memcpy(out, static_cast<const uint8_t *>(kernelBuffer) + at, size);
+        return 0;
+    };
     if (query.type == InfraEnumerated) {
         // The infrastructure-enumerated notification has a one-byte
         // payload on this build. It does not change RF power or join state.
         uint8_t value;
         if (query.capacity != sizeof value) return EINVAL;
-        return copyin(request.address, &value, sizeof value) ? EFAULT : 0;
+        return read(base, &value, sizeof value) ? EFAULT : 0;
     }
     if (query.type == Power) {
         uint32_t fields[3];
         if (query.capacity < sizeof(fields)) return EINVAL;
-        if (copyin(request.address, fields, sizeof(fields))) return EFAULT;
+        if (read(base, fields, sizeof(fields))) return EFAULT;
         if (fields[0] != 1 || fields[1] != 1 || fields[2] > 1) return EINVAL;
         query.powerOn = fields[2] != 0;
         return 0;
     }
     if (query.type != Scan && query.type != ScanMultiple) return EOPNOTSUPP;
-    return prepareScan(query, request.address, copyin);
+    return prepareScan(query, base, read);
 }
 
-int finish(const Q8BWifi::Query &query, Q8BWifi::Request &request)
+int finish(const Q8BWifi::Query &query, Q8BWifi::Request &request, void *kernelBuffer)
 {
     if (!query.length) {
-        if (!query.set) request.value = static_cast<int32_t>(query.value);
+        if (kernelBuffer && query.bytes) request.length = 0;
+        else if (!query.set) request.value = static_cast<int32_t>(query.value);
         return 0;
     }
     if (!query.capacity || query.length > sizeof(query.reply)) return EINVAL;
     const uint32_t size = query.capacity < query.length ? query.capacity : query.length;
+    if (kernelBuffer) {
+        // The user client forwards exactly this many initialized bytes.
+        memcpy(kernelBuffer, &query.reply, size);
+        request.length = size;
+        return 0;
+    }
     const int rc = copyout(&query.reply, request.address, size);
     if (!rc && query.bytes) request.length = query.length;
     return rc;
 }
 } // namespace
+
+#ifndef Q8B_WIFI_TEST
+static Q8BWifi::Frontend frontend;
 
 IOReturn WTLWireless::wifiOnGate(OSObject *owner, void *context, void *, void *, void *)
 {
@@ -385,26 +406,29 @@ IOReturn WTLWireless::wifiOnGate(OSObject *owner, void *context, void *, void *,
     query.error = frontend.process(query, kOpsV6, self, self->country);
     return kIOReturnSuccess;
 }
+#endif
 
-int q8b_wifi_ioctl(WTLWireless *device, unsigned long command, void *data)
+int q8b_wifi_ioctl(WTLWireless *device, unsigned long command, void *data, void *kernelBuffer,
+                   Q8BWifi::Cursor *clientCursor)
 {
     using namespace Q8BWifi;
     if (!data || (command != Set && command != Get)) return EINVAL;
     auto &request = *static_cast<Request *>(data);
     request.reserved = 0;
-    if (request.length && !request.address) return EFAULT;
+    if (!kernelBuffer && request.length && !request.address) return EFAULT;
     auto *query = IONewZero(Query, 1);
     if (!query) return ENOMEM;
     query->type = request.type;
     query->pid = proc_selfpid();
+    query->clientCursor = clientCursor;
     query->capacity = request.length;
     query->set = command == Set;
-    int rc = prepare(*query, request);
+    int rc = prepare(*query, request, kernelBuffer);
     if (!rc) {
         const IOReturn result = device->getWorkLoop()->runAction(WTLWireless::wifiOnGate, device, query);
         rc = result ? ENETDOWN : query->error;
     }
-    if (!rc) rc = finish(*query, request);
+    if (!rc) rc = finish(*query, request, kernelBuffer);
     if (query->set && (query->type == Power || query->type == Scan || query->type == ScanMultiple)) {
         static unsigned actions;
         if (__atomic_fetch_add(&actions, 1u, __ATOMIC_RELAXED) < 64)
@@ -438,4 +462,3 @@ int q8b_wifi_ioctl(WTLWireless *device, unsigned long command, void *data)
     IODelete(query, Query, 1);
     return rc;
 }
-#endif

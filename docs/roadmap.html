@@ -492,17 +492,18 @@ const evidence = {
   lan: {
     title: "NVMe 装机版登录前自动连接千兆有线网络", kind: "真机通过",
     fact: "TC9563 端口 1 在同一镜像两次 UEFI 冷启动后自动获得租约并成为 IPv4 主接口。六次绑定 DNS 和 HTTP 正文检查均通过，Wi-Fi 未关联。",
-    gap: "现有证据来自 NVMe 无线装机版。还需验证日常发布镜像、端口 0 接线及长时间双向吞吐。",
+    gap: "AX210 同时在线的两轮冷启动中，端口 1 有千兆链路和租约，独立联网检查停在 DNS。待核对解析响应、日常发布镜像、端口 0 接线及长时间双向吞吐。",
     refs: ["构建与串口验收|./ethernet-wifi-bluetooth.md","有线服务|../board/runtime/q8b_radio_net.c","驱动|../board/package/Q8BLan.cpp","实测记录|./milestones.md#nvme-常驻系统登录前有线联网"],
     command: 'python3.13 -B scripts/40-deploy/resident-uart-console.py --port "$Q8B_UART" --output out/reports/nvme-wired',
     result: "0f385e6c 和 0f385e6d 分别完成 2 次和 4 次在线检查。每次均为 primary=1、http=200、content=1、errors=0。"
   },
   wifi: {
-    title: "Wi-Fi 数据与系统选网有差距", kind: "已复现问题",
-    fact: "第 174 轮宿主授权关联后完成 5 GHz WPA2、DHCP、DNS、HTTP 和 BLE 双向读写。相同记录里 CoreWLAN 两次主动扫描均返回 0 个网络，第 205 轮亦如此。",
-    gap: "需要验证系统设置展示网络、自主加入、记忆、切换和断线回连。历史 full 目标通过与 corewlan 目标失败可以同时成立。",
-    refs: ["联网和回放 35、73–96|./ethernet-wifi-bluetooth.md","Wi-Fi 观测|../board/runtime/q8b_radio_cw.m","第 174 轮 737|./milestones.md"],
-    command: "make radio-verify CAPTURE_TAG=m3b-84894d7e RADIO_GOAL=full BLE_PEER=1\nmake radio-verify CAPTURE_TAG=m3b-84894d7e RADIO_GOAL=corewlan", result: "full 通过 · corewlan 失败，主动扫描无结果。"
+    title: "AX210 原生扫描、连接和登录前自动重连", kind: "部分验证",
+    fact: "NVMe 装机版从控制中心加入 5 GHz WPA2 个人网络。手动连接后验证了无线网关、独立 DNS 和 HTTPS。两轮登录前各完成两次 CoreWLAN 主动扫描和三次无线 DHCP、DNS、HTTP 200 正文校验。",
+    gap: "待复验 MT7925 原生选网、忘记后重新加入、拔掉网线的浏览和五次有线无线切换。默认 DNS 随出口切换、正式发布镜像和账户锁定需单独复核。",
+    refs: ["构建与回放|./ethernet-wifi-bluetooth.md#nvme-装机版原生-wi-fi","Wi-Fi 观测|../board/runtime/q8b_radio_cw.m","真机记录|./milestones.md#ax210-原生扫描与自动加入"],
+    command: "./unixnu build nvme-audio-esp --backend host\npython3.13 -B board/scripts/test_q8b_radio.py",
+    result: "0f35b9ab 手动连接信道 64，en0 单次下行约 17.8 Mb/s、上行约 25.3 Mb/s。0f35b9ac 冷启自动连接信道 161。0f38c0bc 和 0f32135b 自动连接信道 64，四次主动扫描各返回 6 项，缓存峰值分别为 27 和 31 条。"
   },
   bt: {
     title: "蓝牙控制器上电，外设待配对", kind: "部分验证",
@@ -632,7 +633,7 @@ task("NET-3", "断线与持续传输", "NET-2 APP-2", "lan wifi",
   "持续 2 小时双向传输，样本哈希一致，无驱动卡死或反复重置。",
   "依赖的内网服务、VPN 和网络切换分别留有成功记录。"]);
 task("NET-4", "系统 Wi-Fi", "NET-2 ID-2", "wifi lan",
-  "让 MT7925 在常驻系统注册无线服务，打通 CoreWLAN 扫描、系统选网、凭据保管和自动回连。", [
+  "在 AX210 和 MT7925 常驻系统上复核 CoreWLAN 扫描、系统选网、凭据保管和自动回连。", [
   "系统设置可见目标网络，连续 2 次主动扫描和缓存结果非空。",
   "由系统自主完成加入、忘记和重连；断开网线可浏览 HTTPS，重启后自动恢复。",
   "有线与无线切换 5 次，默认路由、DNS 和应用连接均可恢复。"]);
@@ -752,10 +753,11 @@ const startingNotes = {
   "FS-1":"SN530 上 0f2e0caa → 0f2e0cac → 0f3e4c78 跨断电复核通过。原样本、改名后文件和高偏移内容均匹配，删除结果保留。",
   "FS-4":"SN530 经 ASM1182 已通过 10 次冷启、EFI 更新、密码登录、1 小时 236 轮文件比对及 448 GiB 偏移复核。温度采样在返回 UEFI 后进行。直连拓扑和负载中温度仍待实测。",
   "ID-1":"b8fc8de 装机诊断版离线建账成功。0f6b32f0 → 0f6b32f1 在同一 APFS 卷上手动密码登录，Secure Token 已启用。",
-  "NET-1":"NVMe 装机版两次 UEFI 冷启动均通过 TC9563 端口 1 自动联网、默认 IPv4 出口和绑定探测。日常发布镜像待复核。"
+  "NET-1":"NVMe 装机版两次 UEFI 冷启动均通过 TC9563 端口 1 自动联网、默认 IPv4 出口和绑定探测。双网并用时的有线 DNS 与日常发布镜像待复核。",
+  "NET-4":"AX210 已在控制中心加入 WPA2，三次冷启动自动重连。后两轮登录前共四次主动扫描、六次无线绑定联网成功。待复测忘记后加入、断开网线浏览、切换和 MT7925。"
 };
 const blank = t => ({
-  status:({"OS-1":"doing","OS-2":"review","OS-3":"review","FS-1":"review","FS-4":"doing","ID-1":"review","NET-1":"review"})[t.id] || "todo",
+  status:({"OS-1":"doing","OS-2":"review","OS-3":"review","FS-1":"review","FS-4":"doing","ID-1":"review","NET-1":"review","NET-4":"doing"})[t.id] || "todo",
   owner:"", due:"", note:startingNotes[t.id]||"",
   round:firstRound.includes(t.id),
   checks:t.checks.map((_,i) => t.id==="FS-1" || (t.id==="FS-4" && (i===1 || i===2)) ||

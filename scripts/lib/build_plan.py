@@ -225,7 +225,9 @@ class Plan(Workspace):
                           IPSW / "141-22233-021.dmg"),
                  tools=("hdiutil", "diskutil", "fsck_apfs", "newfs_apfs", "mkbom", "ditto"))
         self.add("mount-runtime", ["bash", "scripts/30-storage/build-mount-runtime.sh"], files(MOUNT, SIDECARS),
-                 sources=("board/runtime/apfs_boot_util.c", UNIXNU / "scripts", *files(IPSW, TRUST)),
+                 sources=(*files("board/runtime", ("apfs_boot_util.c", "q8b_login_trial.h",
+                                                   "q8b_radio_trial.h", "q8b_snapshot_marker.h")),
+                          UNIXNU / "scripts", *files(IPSW, TRUST)),
                  tools=("xcrun", "codesign", "python3"))
         self.add("test-ramblock-store", ["bash", "scripts/20-kernel/prepare-ramblock.sh"],
                  ["build/data-boot/RamBlock"], sources=(UNIXNU / "drivers/RamBlock", "board/patches/ramblock",
@@ -243,6 +245,7 @@ class Plan(Workspace):
         source = ("scripts/20-kernel/prepare_unixnu.py", "scripts/20-kernel/kernel-workspace.sh",
                   *files("board", ("board.toml", "configs", "drivers", "dts", "feeds.toml", "package",
                                    "patches", "scripts", "soc-sc8280xp", "unixnu.lock")),
+                  "board/runtime/q8b_snapshot_marker.h", "board/runtime/q8b_motion_report.h",
                   "third_party/pins.json", "third_party/UniXNU-sheng/drivers", "third_party/UniXNU-sheng/scripts",
                   "third_party/UniXNU-sheng/patches", "third_party/UniXNU-sheng/package", "third_party/UniXNU-sm8550-common",
                   *files(UNIXNU, ("drivers", "profiles", "scripts", "patches", "kits", "unixnu", "out/feeds",
@@ -327,7 +330,8 @@ class Plan(Workspace):
                 variants = ("auth",) if turnip else ("", "auth", "motion")
                 if name in ("radio-runtime", "video-runtime"):
                     args.append("--radio")
-                    sources.extend(("third_party/QcaBluetooth", "board/package/Q8BBtAddress.h",
+                    sources.extend(("third_party/WTLWireless", "third_party/pins.json",
+                                    "third_party/QcaBluetooth", "board/package/Q8BBtAddress.h",
                                     "board/scripts/q8b_radio.py", "board/scripts/q8b_ax210_fw.py",
                                     IPSW / "141-22233-021.dmg", *bluetooth))
                     sources.extend(("board/package/ShengAudioAbi.h", "board/package/Q8BAudioRing.h",
@@ -358,7 +362,8 @@ class Plan(Workspace):
         self.graphics_flags = flags
         config = ["--config", t.config]
         native = t.profile == "adreno-metal"
-        common = ("scripts/lib/ufs_layout.py", "scripts/lib/artifact_publish.py", "scripts/lib/resident_package_policy.py")
+        common = ("scripts/lib/ufs_layout.py", "scripts/lib/artifact_publish.py",
+                  "scripts/lib/resident_package_policy.py", "scripts/lib/display_log_decoder.py")
         if not native:
             common += ("scripts/lib/apfs_seed_layout.py", UNIXNU / "drivers/DarwinBoot/Test/packed_ramdisk.py")
         payload = [*common, "scripts/lib/stage_payload.py", UNIXNU / "scripts", "board/dts", "board/board.toml",
@@ -445,7 +450,8 @@ class Plan(Workspace):
                                     "--radio", "--login-log", "--audio"],
                  ["build/commissioning/nvme-audio-esp.img"],
                  needs=("commissioning-kernel", "radio-runtime", "nvme-installer", *nvme_upstream),
-                 sources=(*self.esp_validation, *nvme_inputs),
+                 sources=(*self.esp_validation, *nvme_inputs, "scripts/lib/oneshot_bundle.py",
+                          UNIXNU / "scripts/unixnu/devicetree.py"),
                  tools=("mcopy", "mdir"))
         media = f"macos-system-{IMAGE_SHA256}.simg"
         kit = files(self.kit, ("Q8B-Install.zip", "SHA256SUMS", media + ".xz", media + ".json"))
