@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,67 @@ class GraphTests(unittest.TestCase):
         self.assertFalse(self.runner.calls)
         self.run_tasks(replace(self.first, command=("new",)), self.last)
         self.assertEqual(self.runner.calls, ["compile", "link"])
+
+    def test_resident_h4_is_required_only_by_radio_runtime(self):
+        recipes = Plan({"radio-runtime", "video-runtime"}, {"Q8B_DL_DIR": str(self.work)}).recipes
+        for name in ("radio-runtime", "video-runtime"):
+            self.assertIn(Path("board/scripts/q8b_ax210_fw.py"), recipes[name].inputs)
+        resident = Path("build/adreno/native-runtime/resident-radio-h4")
+        radio = recipes["radio-runtime"]
+        outputs = [path for path in radio.outputs if path.parent == resident]
+        self.assertCountEqual([path.name for path in outputs],
+                              ["kernel.macho.gpuaddon", "kernel.macho.trustcache", "original.trustcache"])
+        self.assertNotIn(resident, {path.parent for path in recipes["video-runtime"].outputs})
+
+        task = replace(radio, dependencies=(), inputs=(), outputs=tuple(self.work / path.name for path in outputs))
+        self.run_tasks(task)
+        self.run_tasks(task)
+        self.assertFalse(self.runner.calls)
+        for path in task.outputs:
+            with self.subTest(missing=path.name):
+                path.unlink()
+                self.run_tasks(task)
+                self.assertEqual(self.runner.calls, ["radio-runtime"])
+
+    def test_optional_ax210_pairs_invalidate_their_consumers(self):
+        firmware = self.work / "q8b-ax210"
+        env = {"Q8B_CONFIG": RESIDENT, "Q8B_DL_DIR": str(self.work)}
+        blobs = runpy.run_path(str(ROOT / "board/scripts/q8b_ax210_fw.py"))["AX210_BLOBS"]
+        wifi = [firmware / blobs[key][0] for key in ("ucode", "pnvm")]
+        bluetooth = [firmware / blobs[key][0] for key in ("bt_sfi", "bt_ddc")]
+        kernels = ["radio-kernel", "video-kernel", "commissioning-kernel"]
+        runtimes = ["radio-runtime", "video-runtime"]
+
+        def rebuild():
+            recipes = Plan({"commissioning-kernel", "radio-runtime", "video-runtime"}, env).recipes
+            tasks = []
+            for name in kernels + runtimes:
+                recipe = recipes[name]
+                inputs = tuple(path for path in recipe.inputs if (ROOT / path).parent == firmware)
+                tasks.append(replace(recipe, dependencies=(), inputs=inputs, outputs=(self.work / name,)))
+            self.run_tasks(*tasks)
+            return self.runner.calls
+
+        self.assertEqual(rebuild(), kernels + runtimes)
+        self.assertEqual(rebuild(), [])
+        firmware.mkdir()
+        wifi[0].write_bytes(b"wifi")
+        bluetooth[0].write_bytes(b"bluetooth")
+        self.assertEqual(rebuild(), [])
+        wifi[1].write_bytes(b"pnvm")
+        self.assertEqual(rebuild(), kernels)
+        bluetooth[1].write_bytes(b"ddc")
+        self.assertEqual(rebuild(), runtimes)
+        env.update(Q8B_DL_DIR=str(self.work / "other"), Q8B_AX210_FIRMWARE=str(firmware))
+        self.assertEqual(rebuild(), [])
+        wifi[0].write_bytes(b"edit")
+        self.assertEqual(rebuild(), kernels)
+        bluetooth[1].write_bytes(b"new")
+        self.assertEqual(rebuild(), runtimes)
+        wifi[1].unlink()
+        bluetooth[0].unlink()
+        self.assertEqual(rebuild(), kernels + runtimes)
+        self.assertEqual(rebuild(), [])
 
     def test_why_does_not_create_cache_and_detects_broken_receipts(self):
         self.run_tasks(explain=True)

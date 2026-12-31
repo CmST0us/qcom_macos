@@ -92,15 +92,19 @@ class RadioTests(unittest.TestCase):
         cls.h4_files, cls.h4_cache = cls.radio_h4_fixture(cls.files, cls.cache)
 
     @classmethod
-    def radio_fixture(cls, marker):
+    def radio_fixture(cls, marker, *, resident=False):
         helper, cache = diagnostic_fixture("org.unixnu.q8b.radio", PROGRAM, login=False,
                                            payload=b"--preload\0/dev/q8b-bth4\0system=auto\0--relay\0" + marker)
         # Append just the signed radio helper to the sorted fifth trust module.
-        fifth, = struct.unpack_from("<I", cls.auth_cache, 20)
-        records = [record for record, in struct.iter_unpack("24s", cls.auth_cache[fifth + 24:])]
+        files, base = cls.auth, cls.auth_cache
+        if resident:
+            files, base = hardware_fixture(4, resident=True,
+                                           mount_payload=VBLANK_HELPER + b"WindowServer,bluetoothd\0--relay\0")
+        fifth, = struct.unpack_from("<I", base, 20)
+        records = [record for record, in struct.iter_unpack("24s", base[fifth + 24:])]
         records.append(cache[-24:])
-        trust = cls.auth_cache[:fifth + 20] + struct.pack("<I", len(records)) + b"".join(sorted(records))
-        return {**cls.auth, **helper}, trust
+        trust = base[:fifth + 20] + struct.pack("<I", len(records)) + b"".join(sorted(records))
+        return {**files, **helper}, trust
 
     @classmethod
     def radio_h4_fixture(cls, base_files, base_cache):
@@ -512,6 +516,23 @@ class RadioTests(unittest.TestCase):
         self.stage_runtime("radio-h4")
         with self.assertRaisesRegex(SystemExit, "radio-h4"):
             self.pack(bt="probe")
+
+    def test_resident_wired_service_requires_matching_signed_helper(self):
+        options = dict(gpu_mode=4, resident=True, radio=True, bt="h4", lan=True, dpu_mode=3,
+                       commissioning_lan=True)
+        def payload(marker):
+            files, trust = self.radio_h4_fixture(*self.radio_fixture(marker, resident=True))
+            return addon_fixture(self.root / "addon", files, renderer=False), trust
+
+        old, old_trust = payload(b"[q8b-lan] port=")
+        current, trust = payload(b"[q8b-lan] port=%u service=")
+        self.assertEqual(len(runtime.validate_sidecars(current, trust, **options)), 11)
+        with self.assertRaisesRegex(SystemExit, "Ethernet service"):
+            runtime.validate_sidecars(old, old_trust, **options)
+        with self.assertRaisesRegex(SystemExit, "trust module"):
+            runtime.validate_sidecars(current, old_trust, **options)
+        with self.assertRaises(SystemExit):
+            runtime.validate_sidecars(current, trust, gpu_mode=4, resident=True)
 
     def test_radio_h4_requires_signed_userland_and_union_mounts(self):
         def validate(files, cache=self.h4_cache, **changes):

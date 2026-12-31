@@ -47,6 +47,10 @@ def prepare(work):
     bt = firmware_assembly(work, bluetooth=True)
     ax210_bt = ax210_firmware_assembly(work, bluetooth=True, elf=not MACOS, allow_missing=True)
     if not MACOS:
+        # MtkCoreApi only passes opaque packet pointers through callbacks.
+        # Keep this declaration inside the offline fixture's include tree.
+        (core / "sys").mkdir()
+        (core / "sys/kernel_types.h").write_text("#pragma once\ntypedef struct mbuf *mbuf_t;\n")
         # ELF uses .rodata and C symbols without the Mach-O leading underscore.
         lines = wifi.read_text().splitlines()
         lines[0] = ".section .rodata"

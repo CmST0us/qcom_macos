@@ -27,7 +27,7 @@ bool masterOff;
 Q8BLanBridge bridge;
 // Publish only decimated observations. UART never touches PCIe or a ring.
 struct Sample {
-    unsigned speed;
+    unsigned speed, carrier;
     uint64_t tx, rx;
 };
 Sample latest[2];
@@ -99,6 +99,7 @@ struct Port {
             q8b_network_log("[q8b-lan] mac=%u ready=1\n", index);
         }
         const int speed = phy.link();
+        __atomic_store_n(&latest[index].carrier, speed < 0 ? 0u : unsigned(speed), __ATOMIC_RELEASE);
         if (speed < 0) return false;
         // Carrier can precede the BSD enable by tens of seconds. Leave
         // both DMA engines idle until the stack can actually accept frames.
@@ -245,13 +246,15 @@ extern "C" unsigned q8b_lan_status(char *out, unsigned capacity) {
     const char *state = current == Finished ? (failure ? failure : "done") : mask ? "poll" : "init";
     Sample sample[2];
     for (unsigned i = 0; i < 2; ++i) {
+        sample[i].carrier = __atomic_load_n(&latest[i].carrier, __ATOMIC_ACQUIRE);
         sample[i].speed = __atomic_load_n(&latest[i].speed, __ATOMIC_ACQUIRE);
         sample[i].tx = __atomic_load_n(&latest[i].tx, __ATOMIC_RELAXED);
         sample[i].rx = __atomic_load_n(&latest[i].rx, __ATOMIC_RELAXED);
     }
     const int length = snprintf(out, capacity,
-        "[q8b-lan] live=%s mask=%u p0=%u/%llu/%llu p1=%u/%llu/%llu", state, mask,
-        sample[0].speed, sample[0].tx, sample[0].rx, sample[1].speed, sample[1].tx, sample[1].rx);
+        "[q8b-lan] live=%s mask=%u p0=%u/%llu/%llu p1=%u/%llu/%llu phy=%u/%u", state, mask,
+        sample[0].speed, sample[0].tx, sample[0].rx, sample[1].speed, sample[1].tx, sample[1].rx,
+        sample[0].carrier, sample[1].carrier);
     return length > 0 && unsigned(length) < capacity ? unsigned(length) : 0;
 }
 

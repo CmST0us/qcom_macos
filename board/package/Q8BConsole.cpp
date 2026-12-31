@@ -155,6 +155,27 @@ bool line(const char *message, bool shutdown = false) {
 }
 
 #ifdef Q8B_BUILD_RADIO
+#ifdef Q8B_BOOT_BENCH
+// The helper runs independently of UART frame transfers. Keep the latest
+// complete report for each port until the console owns the wire again.
+struct LanReport {
+    bool busy;
+    char text[256];
+};
+LanReport lanReports[2];
+
+void sendLanReports() {
+    for (auto &report : lanReports) {
+        if (__atomic_test_and_set(&report.busy, __ATOMIC_ACQUIRE)) continue;
+        char text[sizeof report.text];
+        memcpy(text, report.text, sizeof text);
+        report.text[0] = 0;
+        __atomic_clear(&report.busy, __ATOMIC_RELEASE);
+        if (text[0]) line(text);
+    }
+}
+#endif
+
 bool sendRadioStatus(bool stopOnly) {
     static bool radioStopSent;
     if (radioStopSent) return true;
@@ -497,6 +518,9 @@ void console(void *, wait_result_t) {
 #ifdef Q8B_BUILD_RADIO
                 if (!failures) sendRadioStatus(false);
                 if (!failures && q8b_lan_status(message, sizeof message)) line(message);
+#ifdef Q8B_BOOT_BENCH
+                if (!failures && commissioning) sendLanReports();
+#endif
 #endif
 #ifdef Q8B_BUILD_ADRENO
                 if (!failures && q8b_gpu_status(message, sizeof message)) line(message);
@@ -548,6 +572,23 @@ extern "C" void q8b_nvme_early_message(const char *message) {
     __atomic_clear(&earlyOutputBusy, __ATOMIC_RELEASE);
 }
 #endif
+
+// BootDiagExport has already checked the reporting process, printable bytes
+// and row length. Never do serial I/O from a sysctl handler.
+extern "C" void q8b_console_lan_note(const char *row) {
+#if defined(Q8B_BOOT_BENCH) && defined(Q8B_BUILD_RADIO)
+    constexpr char prefix[] = "[q8b-lan] port=";
+    if (!commissioning || strncmp(row, prefix, sizeof prefix - 1)) return;
+    const unsigned port = row[sizeof prefix - 1] - '0';
+    if (port > 1 || row[sizeof prefix] != ' ') return;
+    auto &report = lanReports[port];
+    if (__atomic_test_and_set(&report.busy, __ATOMIC_ACQUIRE)) return;
+    snprintf(report.text, sizeof report.text, "%s", row);
+    __atomic_clear(&report.busy, __ATOMIC_RELEASE);
+#else
+    (void)row;
+#endif
+}
 
 // USB always uses the console worker. A missing console has a bounded wait.
 extern "C" void q8b_usb_point(unsigned point) {

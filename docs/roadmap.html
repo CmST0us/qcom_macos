@@ -375,7 +375,7 @@ dialog .eBody { font-size:12px }
     <div class="endgate" id="finish"></div>
     <div class="split">
       <article class="summarybox"><h3>持久化验证到了哪一步</h3><p>在 Q8B 上离线创建管理员，写入文件并同步。断电重启后输入密码进入 Finder，核对校验值、属主和权限。100 GiB 偏移读写和更新前后全分区摘要已在模拟盘验证。</p></article>
-      <article class="summarybox"><h3>为什么先走有线</h3><p>千兆口在限时试验中已联网，常驻启动仍缺独立入口。先打通网线、单屏和 USB 键鼠；需要无线、蓝牙或 4K 时，可将它们加入验收。</p></article>
+      <article class="summarybox"><h3>为什么先走有线</h3><p>NVMe 装机版已在登录前自动连接千兆有线网络。接下来用日常发布镜像复测，再验收浏览器 HTTPS 和断线重连。</p></article>
     </div>
   </section>
   <section id="listPanel" aria-label="任务清单" hidden>
@@ -490,11 +490,12 @@ const evidence = {
     refs: ["GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","空白卷首装|../scripts/40-deploy/os-install.py","KeyStore FV 服务|../board/package/Q8BKeyStoreEvents.cpp","GPT v2 改密实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_q8b_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
   },
   lan: {
-    title: "网线能通，常驻配置还缺入口", kind: "代码限制",
-    fact: "第 205 轮 TC9563 端口 1 协商 1000 Mbps，完成两次绑定接口的 DHCP、DNS、HTTP 正文验证，丢弃 0。端口 0 在历史联合测试时无载波。",
-    gap: "常驻检查拒绝无线与 LAN 试验开关。当前有线启动依赖 Q8BRadio 的限时 RAM 路径，ethernet=1 本身不能证明真实网口工作。应给有线独立生命周期。",
-    refs: ["常驻参数 109、169–183|../scripts/lib/resident_package_policy.py","驱动启动 198、261、414–441|../board/package/Q8BRadio.cpp","LAN 217–230|../board/package/Q8BLan.cpp","硬件记录 737、753、832|./milestones.md"],
-    command: "make lan-verify CAPTURE_TAG=m3b-397edd77 LAN_PORT=1", result: "PASS · RAM 环境，端口 1，1000 Mbps，2 次探测。"
+    title: "NVMe 装机版登录前自动连接千兆有线网络", kind: "真机通过",
+    fact: "TC9563 端口 1 在同一镜像两次 UEFI 冷启动后自动获得租约并成为 IPv4 主接口。六次绑定 DNS 和 HTTP 正文检查均通过，Wi-Fi 未关联。",
+    gap: "现有证据来自 NVMe 无线装机版。还需验证日常发布镜像、端口 0 接线及长时间双向吞吐。",
+    refs: ["构建与串口验收|./ethernet-wifi-bluetooth.md","有线服务|../board/runtime/q8b_radio_net.c","驱动|../board/package/Q8BLan.cpp","实测记录|./milestones.md#nvme-常驻系统登录前有线联网"],
+    command: 'python3.13 -B scripts/40-deploy/resident-uart-console.py --port "$Q8B_UART" --output out/reports/nvme-wired',
+    result: "0f385e6c 和 0f385e6d 分别完成 2 次和 4 次在线检查。每次均为 primary=1、http=200、content=1、errors=0。"
   },
   wifi: {
     title: "Wi-Fi 数据与系统选网有差距", kind: "已复现问题",
@@ -750,14 +751,15 @@ const startingNotes = {
   "OS-2":"0f6b32f0 与 0f6b32f1 回执配对通过。还需断开调试连接做 10 次实体键鼠冷启登录。",
   "FS-1":"SN530 上 0f2e0caa → 0f2e0cac → 0f3e4c78 跨断电复核通过。原样本、改名后文件和高偏移内容均匹配，删除结果保留。",
   "FS-4":"SN530 经 ASM1182 已通过 10 次冷启、EFI 更新、密码登录、1 小时 236 轮文件比对及 448 GiB 偏移复核。温度采样在返回 UEFI 后进行。直连拓扑和负载中温度仍待实测。",
-  "ID-1":"b8fc8de 装机诊断版离线建账成功。0f6b32f0 → 0f6b32f1 在同一 APFS 卷上手动密码登录，Secure Token 已启用。"
+  "ID-1":"b8fc8de 装机诊断版离线建账成功。0f6b32f0 → 0f6b32f1 在同一 APFS 卷上手动密码登录，Secure Token 已启用。",
+  "NET-1":"NVMe 装机版两次 UEFI 冷启动均通过 TC9563 端口 1 自动联网、默认 IPv4 出口和绑定探测。日常发布镜像待复核。"
 };
 const blank = t => ({
-  status:({"OS-1":"doing","OS-2":"review","OS-3":"review","FS-1":"review","FS-4":"doing","ID-1":"review"})[t.id] || "todo",
+  status:({"OS-1":"doing","OS-2":"review","OS-3":"review","FS-1":"review","FS-4":"doing","ID-1":"review","NET-1":"review"})[t.id] || "todo",
   owner:"", due:"", note:startingNotes[t.id]||"",
   round:firstRound.includes(t.id),
   checks:t.checks.map((_,i) => t.id==="FS-1" || (t.id==="FS-4" && (i===1 || i===2)) ||
-    (t.id==="OS-1" && i===1) || (t.id==="ID-1" && i>0))
+    (t.id==="OS-1" && i===1) || (t.id==="ID-1" && i>0) || (t.id==="NET-1" && i<2))
 });
 function initial() {
   return {format, baseline, edition:"default", changed:"", extras:["FS-4"], scenario:"",

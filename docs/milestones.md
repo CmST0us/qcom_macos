@@ -1180,6 +1180,25 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 **离线验证。** `python3.13 -B board/scripts/test_q8b_radio.py` 全部通过（含基于真实 `.ucode`/`.pnvm` 的 [AX210 Gen3 单测](../board/scripts/test_q8b_ax210.cpp)：峰值 DMA 2,992 KiB / 稳态 2,144 KiB、UMAC 扫描、WPA2-PSK 四次握手、CCMP 收发与防重放、零泄漏停机；[Intel 蓝牙单测](../board/scripts/test_q8b_btusb_intel.c) 与 [PCIe4 单测](../board/scripts/test_q8b_pcie.cpp) L1 交权用例；arm64e 交叉链接与 27 个内核目标文件）。`make -j1 Q8B_BACKEND=host verify-repo` 全项通过（含卫生检查、全部 Python/C/C++/UEFI 单测与 20 个 TLA+ 模型）。
 
+## NVMe 常驻系统登录前有线联网
+
+2026-12-31，上海时间。Q8B 装有 AX210 与 J3 SN530，网线接 TC9563 端口 1，端口 0 空置。沿用已完成建账的 APFS Data。装机镜像的构建与串口字段见[有线网络说明](./ethernet-wifi-bluetooth.md#nvme-常驻系统的有线网络)。
+
+**故障定位。** 原无线装机包漏传 `q8b-lan=1`，还删除了注册显示设备所需的 `offline-legacy-register=1`。手动补回后，`0f47206a` 的 SHLOG001 已记录双口 MAC 注册、`en1` 和 `en2` 挂接，以及 `port 1 link 1000 Mb/s`。同轮 `p1=0/0/0` 记录的是 BSD 启用后的 MAC 工作速率和收发计数。UEFI 在同一口取得 DHCP 租约，网关 ICMP 回应 3/3。早期 RAM 试验有独立网络助手，NVMe 版的常规 launchd 入口却提前退出，持久化网络位置也缺少两口的以太网服务。
+
+**修复。** [装机打包器](../scripts/30-storage/build-commissioning-esp.py)保留显示与有线开关，核验有线驱动、签名助手和 TrustCache。静态参数 936 字节，含固件追加字段 1011 字节。[启动助手](../board/runtime/q8b_radio.m)在登录前按物理端口确认 BSD 名称和索引。[网络配置](../board/runtime/q8b_radio_net.c)在偏好锁内检查当前网络位置，补齐缺失的默认服务。系统已有手动地址与停用配置受离线回归用例覆盖。串口单独报告 PHY、MAC、配置结果和联网检查。
+
+| 启动代号 | 观察结果 |
+| --- | --- |
+| `0f29ba1e` | 两口均报告 `service=created up=0 running=0 result=0`。端口 1 从物理千兆、MAC 未启用转为工作千兆，约 3 秒后记录首个在线结果。两次检查均通过，关机时 `stop=1 ready=3 idle=3 master=0`。 |
+| `0f29ba1f` | 有序重启后直接在线，端口 1 四次检查全部成功。助手 180 秒检查窗口结束后，端口 1 继续收发。 |
+| `0f385e6c` | 更新助手后从 UEFI 冷启动，端口 1 以 1000 Mb/s 工作。两次绑定检查均报告 `online=1 errors=0 primary=1`。重启时两口排空并关闭总线主控。 |
+| `0f385e6d` | 同一镜像再次经 UEFI 冷启动。端口 1 自动上线，四次检查均为 `online=1 errors=0 primary=1`，端口 0 保留 DHCP 服务且无载波。 |
+
+两次 UEFI TCP4 更新各检查 2165 条记录，含两份 GPT 和完整 SHNGROOT，分别写入并回读 112 MiB 和 32 MiB 的 EFI 差异块。两次均返回 `Q8B result 0`，APFS 首块复核通过。后一次更新增加系统 IPv4 主接口与网关观测，修正 DHCP 刷新失败重试及临近检查结束时的等待预算。
+
+最终装机镜像 SHA-256 为 `554bb1a7bacf0075390b87f6f0844eb7a3598533c960e0afc4fc2c169c757f96`。两轮均用 UEFI `reset -c`，登录前由 macOS 完成 DHCP、绑定 DNS、HTTP 200 和正文校验。六次检查的 IPv4 主接口均匹配端口 1，网关有效。AX210 处于扫描状态，`link=0 port=0`。1000 Mb/s 是协商速率。端口 0 接线、持续吞吐、浏览器 HTTPS 和普通发布镜像仍需分别验收。
+
 ## 后续适配顺序
 
 第 208 轮之后的工作以 [Q8B 主力机路线图](./roadmap.html) 编排。表中保留早期阶段的实测边界，路线图将跨阶段工作按交付域归属，并给出同版常驻验收条件。

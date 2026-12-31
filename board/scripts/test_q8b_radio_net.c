@@ -37,7 +37,9 @@ enum io_phase { no_block, dns_read, http_connect, http_write, http_read };
 enum path_update {
     stable, replace_address, replace_dns, replace_name, replace_index, alternate_dns, drop_link, lose_dns
 };
-enum { wifi_index = 19, port0_index = 3 };
+enum { wifi_index = 19, port0_index = 3, max_notes = 40 };
+enum service_config { missing_service, disabled_service, manual_ipv4, no_ipv4_protocol, disabled_ipv4, dhcp_ipv4 };
+enum pref_step { unlocked, lock_prefs, create_service, set_defaults, add_service, commit_prefs, apply_prefs };
 
 static _Thread_local struct fixture {
     bool lan, port0_up, duplicate_tag, stale_index, invalid_link, same_source, dhcp_dns, wrong_dns, no_route;
@@ -45,16 +47,20 @@ static _Thread_local struct fixture {
     bool expired, no_start, finite_lease, no_lease, no_dns, extra_service, extra_address;
     bool reject_scope, reject_bind, connect_error, bad_page, cancel_io;
     bool reconnect, truncated, tcp_dns, connecting;
+    bool commission, admin_down, replace_during_lock, fail_refresh, no_gateway;
+    enum service_config service;
+    enum pref_step step, fail_once;
+    unsigned calls[apply_prefs + 1];
     enum io_phase block;
     enum path_update change;
     unsigned sockets, closes, scoped, bound, connects, completions, queries, requests;
     unsigned lookups, frees, objects, refreshes, leases, early_leases, options;
     unsigned port1_index, scope, port0_scopes;
     size_t sent, received;
-    uint64_t now, stop, change_at, ready_at, stalled_port0_at, request_at[16], note_at[16];
+    uint64_t now, stop, change_at, ready_at, stalled_port0_at, request_at[16], note_at[max_notes];
     sig_atomic_t cancel;
     uint8_t query[NS_PACKETSZ];
-    char logs[16][241];
+    char logs[max_notes][241];
     unsigned notes;
 } sim;
 
@@ -126,6 +132,7 @@ static int interfaces(struct ifaddrs **out)
     list[1] = entry("en1", &spare, &list[2]);
     list[2] = entry(wired_name, &port1, &list[3]);
     list[3] = entry(wired_name, &wired, &list[4]);
+    if (sim.admin_down) list[2].ifa_flags = list[3].ifa_flags = 0;
     list[4] = entry("en17", &radio, sim.extra_address ? &list[5] : &list[6]);
     list[5] = entry("en17", &alias, &list[6]);
     list[6] = entry("en17", &source, NULL);
@@ -209,6 +216,12 @@ static CFDictionaryRef state_for(CFStringRef key)
 {
     CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
                                                          &kCFTypeDictionaryValueCallBacks);
+    if (CFEqual(key, CFSTR("State:/Network/Global/IPv4"))) {
+        assert(sim.commission);
+        CFDictionarySetValue(d, kSCDynamicStorePropNetPrimaryInterface, CFSTR("en0"));
+        if (!sim.no_gateway) CFDictionarySetValue(d, kSCPropNetIPv4Router, CFSTR("10.10.10.1"));
+        return d;
+    }
     bool wired = CFStringHasPrefix(key, CFSTR("State:/Network/Service/wired/"));
     bool spare = CFStringHasPrefix(key, CFSTR("State:/Network/Service/spare/"));
     bool early = CFStringHasPrefix(key, CFSTR("State:/Network/Service/early/"));
@@ -284,10 +297,67 @@ static CFDataRef option_for(CFDictionaryRef lease, UInt8 code)
     return CFDictionaryGetValue(lease, CFSTR("dns"));
 }
 
+// Preferences are local CF objects. List the disabled spare first to
+// exercise matching by BSD name even when the target service is missing.
+static CFArrayRef current_services(SCNetworkSetRef set)
+{
+    assert(sim.step == lock_prefs && CFEqual(set, CFSTR("current")));
+    if (sim.replace_during_lock) sim.port1_index = 4;
+    return array(CFSTR("en1"), sim.service == missing_service ? NULL : CFSTR("en0"));
+}
+
+static SCNetworkProtocolRef copy_protocol(SCNetworkServiceRef service, CFStringRef type)
+{
+    assert(CFEqual(service, CFSTR("en0")) && CFEqual(type, kSCNetworkProtocolTypeIPv4));
+    if (sim.service == no_ipv4_protocol) return NULL;
+    CFMutableDictionaryRef config = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                              &kCFTypeDictionaryValueCallBacks);
+    CFStringRef method = sim.service == manual_ipv4 ? kSCValNetIPv4ConfigMethodManual : kSCValNetIPv4ConfigMethodDHCP;
+    CFDictionarySetValue(config, kSCPropNetIPv4ConfigMethod, method);
+    return (SCNetworkProtocolRef)config;
+}
+
+// Only a commit survives unlocking. Applying the committed service brings
+// the simulated port online on the next poll.
+static Boolean preference_call(enum pref_step step)
+{
+    assert(sim.commission && step == sim.step + 1);
+    ++sim.calls[step];
+    if (step == sim.fail_once && sim.calls[step] == 1) return false;
+    sim.step = step;
+    if (step == commit_prefs) sim.service = dhcp_ipv4;
+    if (step == apply_prefs) sim.admin_down = sim.link_down = false;
+    return true;
+}
+
+static SCNetworkServiceRef create_wired(SCPreferencesRef prefs, SCNetworkInterfaceRef interface)
+{
+    assert(CFEqual(prefs, CFSTR("prefs")) && CFEqual(interface, CFSTR("en0")));
+    assert(sim.service == missing_service);
+    if (!preference_call(create_service)) return NULL;
+    return (SCNetworkServiceRef)CFRetain(interface);
+}
+
+static Boolean unlock_preferences(SCPreferencesRef prefs)
+{
+    assert(CFEqual(prefs, CFSTR("prefs")) && sim.step != unlocked);
+    sim.step = unlocked;
+    return true;
+}
+
 static int refresh(SCNetworkInterfaceRef interface)
 {
     assert(CFEqual((CFStringRef)interface, sim.lan ? CFSTR("en0") : CFSTR("en17")));
-    assert(!sim.link_down && sim.now == 5000 + 30000 * sim.refreshes);
+    if (sim.commission) {
+        assert(sim.service == dhcp_ipv4 && sim.step == unlocked);
+        if (sim.fail_refresh && !sim.refreshes) {
+            ++sim.refreshes;
+            return 0;
+        }
+        sim.admin_down = sim.link_down = sim.no_ipv4 = false;
+    } else {
+        assert(!sim.link_down && sim.now == 5000 + 30000 * sim.refreshes);
+    }
     ++sim.refreshes;
     return 1;
 }
@@ -488,6 +558,8 @@ static ssize_t read_packet(int fd, void *data, size_t capacity)
 #define if_nametoindex bsd_index
 #define SCDynamicStoreCreate(...) ((SCDynamicStoreRef)CFRetain(CFSTR("store")))
 #define SCDynamicStoreCopyKeyList(...) services()
+#define SCDynamicStoreKeyCreateNetworkServiceEntity(a, domain, service, entity) \
+    CFStringCreateWithFormat(a, NULL, CFSTR("%@/Network/Service/%@/%@"), domain, service, entity)
 #define SCDynamicStoreCopyValue(store, key) ((void)(store), state_for(key))
 #define SCDynamicStoreCopyDHCPInfo(store, service) lease_for(service)
 #define DHCPInfoGetLeaseStartTime(lease) (sim.no_start ? NULL : lease_date)
@@ -496,7 +568,24 @@ static ssize_t read_packet(int fd, void *data, size_t capacity)
 #define CFAbsoluteTimeGetCurrent() (sim.now / 1000.0)
 #define SCNetworkInterfaceCopyAll() (sim.lan ? array(CFSTR("en1"), CFSTR("en0")) : array(CFSTR("en0"), CFSTR("en17")))
 #define SCNetworkInterfaceGetBSDName(i) ((CFStringRef)(i))
+#define SCNetworkInterfaceGetInterfaceType(i) kSCNetworkInterfaceTypeEthernet
 #define SCNetworkInterfaceForceConfigurationRefresh refresh
+#define SCPreferencesCreate(a, name, id) ((SCPreferencesRef)CFRetain(CFSTR("prefs")))
+#define SCPreferencesLock(prefs, wait) (assert(!(wait)), preference_call(lock_prefs))
+#define SCPreferencesUnlock unlock_preferences
+#define SCNetworkSetCopyCurrent(prefs) ((SCNetworkSetRef)CFRetain(CFSTR("current")))
+#define SCNetworkSetCopyServices current_services
+#define SCNetworkServiceGetInterface(s) ((SCNetworkInterfaceRef)(s))
+#define SCNetworkServiceGetEnabled(s) (CFEqual(s, CFSTR("en0")) && sim.service != disabled_service)
+#define SCNetworkServiceCopyProtocol copy_protocol
+#define SCNetworkProtocolGetConfiguration(p) ((CFDictionaryRef)(p))
+#define SCNetworkProtocolGetEnabled(p) (sim.service != disabled_ipv4)
+#define SCNetworkServiceCreate create_wired
+#define SCNetworkServiceEstablishDefaultConfiguration(s) preference_call(set_defaults)
+#define SCNetworkSetAddService(set, s) preference_call(add_service)
+#define SCPreferencesCommitChanges(prefs) preference_call(commit_prefs)
+#define SCPreferencesApplyChanges(prefs) preference_call(apply_prefs)
+#define SCError() kSCStatusFailed
 #define clock_gettime_nsec_np(id) (sim.now * 1000000)
 #define poll(pfd, count, ms) advance(pfd, ms)
 #define socket open_socket
@@ -512,7 +601,7 @@ static ssize_t read_packet(int fd, void *data, size_t capacity)
 
 void q8b_radio_note(const char *fmt, ...)
 {
-    assert(sim.notes < 16);
+    assert(sim.notes < max_notes);
     sim.note_at[sim.notes] = sim.now;
     char *line = sim.logs[sim.notes++];
     va_list args;
@@ -523,7 +612,9 @@ void q8b_radio_note(const char *fmt, ...)
     assert(strspn(line, "[]-_ abcdefghijklmnopqrstuvwxyz0123456789=") == (size_t)n);
     assert(!strstr(line, "en0") && !strstr(line, "en1") && !strstr(line, "en2") && !strstr(line, "radio") &&
            !strstr(line, "wired") && !strstr(line, "spare") && !strstr(line, "captive"));
-    if (strstr(line, "stage=online ")) {
+    if (strstr(line, " service=")) {
+        assert(sim.commission && strstr(line, " result=") && !strstr(line, "stage="));
+    } else if (strstr(line, "stage=online ")) {
         if (sim.lan) assert(strstr(line, "iface=1 link=1 dhcp=1 ipv4=1 bound=1 dns=1 http=200 content=1 tx="));
         else assert(strstr(line, "dhcp=1 ipv4=1 dns=1 http=200 content=1 tx="));
         assert(strstr(line, " rx=") && strstr(line, "online=1"));
@@ -533,14 +624,19 @@ void q8b_radio_note(const char *fmt, ...)
     }
 }
 
+static void check_released(void)
+{
+    assert(sim.sockets == sim.closes && sim.scoped == sim.sockets && !sim.connecting);
+    assert(sim.lookups == sim.frees && !sim.objects && sim.step == unlocked);
+}
+
 static void run(struct fixture fixture, const char *stage)
 {
     sim = fixture;
     if (!sim.stop) sim.stop = 1000;
     if (sim.lan) q8b_lan_net(&sim.cancel);
     else q8b_radio_net(&sim.cancel);
-    assert(sim.sockets == sim.closes && sim.scoped == sim.sockets && !sim.connecting);
-    assert(sim.lookups == sim.frees && !sim.objects);
+    check_released();
     assert(sim.cancel && sim.now <= sim.stop + 100);
     if (!fixture.cancel && !sim.cancel_io) assert(sim.now >= sim.stop);
     if (stage) assert(sim.notes && strstr(sim.logs[0], stage));
@@ -845,6 +941,94 @@ static void check_lan_poll_changes(void)
     assert(strstr(sim.logs[2], "stage=content") && strstr(sim.logs[2], "probes=2 errors=2"));
 }
 
+static void commission(struct fixture fixture)
+{
+    sim = fixture;
+    sim.lan = sim.commission = true;
+    // The watchdog must remain armed past the job's own three-minute limit.
+    if (!sim.stop) sim.stop = sim.now + 181000;
+    q8b_lan_commission(&sim.cancel);
+    check_released();
+    if (fixture.stop) assert(sim.cancel && sim.now == fixture.stop);
+    else assert(!sim.cancel && sim.now == fixture.now + 180000);
+}
+
+static bool noted(uint64_t at, const char *text)
+{
+    for (unsigned i = 0; i < sim.notes; ++i)
+        if (sim.note_at[i] == at && strstr(sim.logs[i], text)) return true;
+    return false;
+}
+
+static void check_lan_commission(void)
+{
+    q8b_lan_commission(NULL);
+    commission((struct fixture){ .admin_down = true, .link_down = true, .stop = 19900 });
+    assert(!sim.calls[lock_prefs] && !sim.refreshes && !sim.sockets);
+
+    // A new device may acquire the same BSD name while preferences are read.
+    commission((struct fixture){ .link_down = true, .replace_during_lock = true, .stop = 21000 });
+    assert(noted(20000, "port=1 service=unavailable") && !sim.calls[create_service] && !sim.refreshes);
+
+    // A live link without a lease would normally trigger periodic DHCP refreshes.
+    const enum service_config preserve[] = { disabled_service, manual_ipv4, no_ipv4_protocol, disabled_ipv4 };
+    for (size_t i = 0; i < sizeof preserve / sizeof preserve[0]; ++i) {
+        commission((struct fixture){ .service = preserve[i], .no_lease = true, .stop = 66000 });
+        assert(noted(20000, preserve[i] == disabled_service ? "port=1 service=disabled" : "port=1 service=manual"));
+        assert(noted(20000, "port=0 service=disabled"));
+        assert(sim.service == preserve[i] && sim.calls[lock_prefs] == 2);
+        assert(!sim.calls[create_service] && !sim.refreshes && !sim.sockets);
+    }
+
+    commission((struct fixture){ .admin_down = true, .link_down = true });
+    assert(noted(20000, "port=1 service=created up=0 running=0 result=0"));
+    assert(noted(21000, "port=1 stage=online") && sim.requests == 4);
+    assert(sim.service == dhcp_ipv4 && !sim.refreshes && !sim.port0_scopes);
+    for (enum pref_step step = create_service; step <= apply_prefs; ++step) assert(sim.calls[step] == 1);
+
+    commission((struct fixture){ .service = dhcp_ipv4, .admin_down = true, .link_down = true, .stop = 22000 });
+    assert(noted(20000, "port=1 service=refresh up=0 running=0 result=0"));
+    assert(sim.refreshes == 1 && !sim.calls[create_service] && noted(21000, "port=1 stage=online"));
+    commission((struct fixture){ .service = dhcp_ipv4, .no_ipv4 = true, .stop = 28000 });
+    assert(noted(20000, "port=1 service=dhcp up=1 running=1 result=0"));
+    assert(sim.refreshes == 1 && !sim.calls[create_service] && noted(27000, "port=1 stage=online"));
+
+    // Start after boot with both ports online to check the relative deadline.
+    commission((struct fixture){ .port0_up = true, .now = 4500 });
+    assert(noted(4500, "primary=1") && noted(4500, "primary=0"));
+    assert(!sim.calls[lock_prefs] && !sim.refreshes && sim.requests == 8 && sim.queries == 8);
+    assert(sim.port0_scopes == 8 && sim.request_at[7] == 4500 + 3 * lan_recheck_ms);
+    commission((struct fixture){ .no_gateway = true, .stop = 1000 });
+    assert(noted(0, "primary=0") && !noted(0, "primary=1"));
+    // A second jack coming up just before exit must share the original budget.
+    commission((struct fixture){ .stalled_port0_at = 179000 });
+    assert(sim.port0_scopes && sim.now == 180000);
+}
+
+static void check_lan_retries(void)
+{
+    commission((struct fixture){ .service = dhcp_ipv4, .admin_down = true, .link_down = true,
+                                 .fail_refresh = true, .stop = 32000 });
+    assert(noted(20000, "port=1 service=failed") && noted(30000, "port=1 service=refresh"));
+    assert(sim.refreshes == 2 && noted(31000, "port=1 stage=online"));
+    for (enum pref_step fail = lock_prefs; fail <= apply_prefs; ++fail) {
+        commission((struct fixture){ .admin_down = true, .link_down = true, .fail_once = fail, .stop = 32000 });
+        assert(noted(20000, fail == lock_prefs ? "port=1 service=unavailable" : "port=1 service=failed"));
+        assert(noted(20000, "up=0 running=0 result=1001"));
+        assert(noted(20000, "port=0 service=disabled") && sim.calls[lock_prefs] == 3);
+        // An apply failure leaves a committed service for the retry to find.
+        if (fail == apply_prefs) {
+            assert(sim.calls[create_service] == 1 && sim.calls[commit_prefs] == 1);
+            assert(noted(30000, "port=1 service=refresh") && sim.refreshes == 1);
+        } else {
+            assert(noted(30000, "port=1 service=created") && !sim.refreshes);
+            assert(sim.calls[create_service] == (fail == lock_prefs ? 1u : 2u));
+        }
+        assert(sim.calls[apply_prefs] == 1 && sim.service == dhcp_ipv4);
+        assert(noted(31000, "port=1 stage=online") && sim.requests == 1);
+    }
+}
+
 static void *parallel_lan(void *unused)
 {
     (void)unused;
@@ -883,6 +1067,8 @@ int main(void)
     check_lan_discovery();
     check_lan_probes();
     check_lan_poll_changes();
+    check_lan_commission();
+    check_lan_retries();
     check_parallel();
     CFRelease(lease_end);
     CFRelease(lease_date);

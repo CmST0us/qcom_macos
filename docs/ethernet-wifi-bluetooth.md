@@ -2,7 +2,36 @@
 
 在 16 GiB Radxa Dragon Q8B、macOS 27.3 `26C5035r` 上，板载 TC9563 双网口连接 PCIe3a。M.2 E-Key 槽位的无线网卡（支持 MediaTek MT7925 与 Intel AX210 双卡自动识别）Wi-Fi 连接 PCIe4，蓝牙连接 USB MP。硬件地址见[实测清单](./hardware-inventory.md)，试验标签和结果见[里程碑](./milestones.md#mt7925-无线与蓝牙适配)与[Intel AX210 适配记录](./milestones.md#intel-ax210-wi-fi-6e-与蓝牙-53-适配)。
 
-## 构建与启动
+## NVMe 常驻系统的有线网络
+
+在已有 [NVMe 发布物](../README.md#j3-nvme-系统盘) 的主机上构建带 AX210、MT7925 和板载 TC9563 的装机诊断镜像。运行目录为仓库根。
+
+```sh
+./unixnu build commissioning-kernel radio-runtime --backend host
+python3.13 -B scripts/30-storage/build-commissioning-esp.py \
+    --release out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu-nvme --nvme --radio
+```
+
+该路径生成 `build/commissioning/nvme-radio-esp.img`。普通 `nvme-update` 选用正式发布目录的 `esp.img`。核对目标镜像时，用 `mtype -i build/commissioning/nvme-radio-esp.img ::/EFI/Q8B/BOOT_ARGS.TXT` 检查 `q8b-radio=1`、`q8b-lan=1` 和 `offline-legacy-register=1`。
+
+登录前，系统启动 [q8b-radio](../board/runtime/q8b_radio.m)。[有线助手](../board/runtime/q8b_radio_net.c) 按 `Q8BTransport` 和接口索引识别两口，先给系统 20 秒恢复当前网络位置。缺少服务时，它在偏好锁内复核设备并建立默认以太网服务。已有的手动配置和停用状态按原设置处理。系统负责后续 DHCP 和链路变化，助手的联网检查窗口为 180 秒。
+
+```sh
+python3.13 -B scripts/40-deploy/resident-uart-console.py \
+    --port "$Q8B_UART" --output out/reports/nvme-wired
+```
+
+按一次启动的标签读取 `boot.log`。以下字段来自 [驱动](../board/package/Q8BLan.cpp) 和助手，均可在登录前观测。
+
+| 观测 | 含义 |
+| --- | --- |
+| `mask=3 phy=0/1000` | 两个端口完成初始化，端口 1 的物理层已协商千兆，端口 0 无载波。 |
+| `p1=0/0/0` | MAC 当前生效速率、发送完成帧数、接收帧数均为零。若物理层为千兆，继续检查 BSD 接口及网络服务。 |
+| `service=created up=0 running=0 result=0` | 采样时接口尚未启用，助手已提交并应用新服务。下次启动可直接上线。 |
+| `port=1 stage=online` | 该端口持有有效租约，绑定本口的 DNS 和 HTTP 200 正文校验均通过。`primary=1` 另表明系统 IPv4 主接口匹配且有有效网关。 |
+| `stop=1 ready=3 idle=3 master=0` | 有序关机时两口 DMA 排空并关闭总线主控。 |
+
+## RAM 试验构建与启动
 
 使用完成 [图形台架配置](./desktop-graphics-session.md)与 [Adreno 图形准备](./adreno-metal-display.md)的主机。所有命令从项目根目录执行。宿主 macOS 使用 Xcode 工具链生成 arm64e 内核、Metal 和蓝牙组件，Docker 负责打包和 QEMU 预演。首次构建先用 `make fetch` 获取[版本清单](../third_party/pins.json)内的固定输入。
 

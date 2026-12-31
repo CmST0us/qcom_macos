@@ -43,6 +43,7 @@ struct path {
     enum transport port;
     char name[IFNAMSIZ];
     unsigned index;
+    unsigned flags;
     struct in_addr source;
     struct in_addr servers[max_servers];
     unsigned count;
@@ -228,6 +229,7 @@ static enum stage inspect(struct path *path)
         }
         strlcpy(path->name, it->ifa_name, sizeof path->name);
         path->index = index;
+        path->flags = it->ifa_flags;
         result = state;
     }
     if (result == wait_ipv4) {
@@ -252,22 +254,100 @@ static enum stage inspect(struct path *path)
     return result;
 }
 
-static void refresh_dhcp(const struct path *path)
+static SCNetworkInterfaceRef copy_interface(const struct path *path)
 {
     CFArrayRef interfaces = SCNetworkInterfaceCopyAll();
-    if (!interfaces) return;
+    if (!interfaces) return NULL;
+    SCNetworkInterfaceRef found = NULL;
     for (CFIndex i = 0; i < CFArrayGetCount(interfaces); ++i) {
         SCNetworkInterfaceRef interface = CFArrayGetValueAtIndex(interfaces, i);
         CFStringRef name = SCNetworkInterfaceGetBSDName(interface);
         char buf[IFNAMSIZ];
         if (name && CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingASCII) &&
             strcmp(buf, path->name) == 0 && if_nametoindex(buf) == path->index &&
-            port_state(buf, path->port) == wait_ipv4) {
-            SCNetworkInterfaceForceConfigurationRefresh(interface);
+            port_state(buf, path->port) != wait_interface) {
+            found = (SCNetworkInterfaceRef)CFRetain(interface);
             break;
         }
     }
     CFRelease(interfaces);
+    return found;
+}
+
+static void refresh_dhcp(const struct path *path)
+{
+    SCNetworkInterfaceRef interface = copy_interface(path);
+    if (!interface) return;
+    if (port_state(path->name, path->port) == wait_ipv4)
+        SCNetworkInterfaceForceConfigurationRefresh(interface);
+    CFRelease(interface);
+}
+
+// A previously configured Data volume can predate the two onboard controllers.
+// Match the current set by device, even for a disabled or manually configured service.
+static const char *wired_service(CFArrayRef services, CFStringRef name)
+{
+    for (CFIndex i = 0; i < CFArrayGetCount(services); ++i) {
+        SCNetworkServiceRef service = CFArrayGetValueAtIndex(services, i);
+        SCNetworkInterfaceRef interface = SCNetworkServiceGetInterface(service);
+        CFStringRef device = interface ? SCNetworkInterfaceGetBSDName(interface) : NULL;
+        if (!device || !CFEqual(name, device)) continue;
+        if (!SCNetworkServiceGetEnabled(service)) return "disabled";
+        SCNetworkProtocolRef ipv4 = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeIPv4);
+        if (!ipv4) return "manual";
+        CFDictionaryRef config = SCNetworkProtocolGetConfiguration(ipv4);
+        CFStringRef method = field(config, kSCPropNetIPv4ConfigMethod, CFStringGetTypeID());
+        bool dhcp = SCNetworkProtocolGetEnabled(ipv4) && method &&
+                    CFEqual(method, kSCValNetIPv4ConfigMethodDHCP);
+        CFRelease(ipv4);
+        return dhcp ? "dhcp" : "manual";
+    }
+    return "missing";
+}
+
+static const char *configure_wired(const struct path *path, int *error)
+{
+    const char *state = "unavailable";
+    SCNetworkInterfaceRef interface = copy_interface(path);
+    if (!interface) return state;
+    CFStringRef type = SCNetworkInterfaceGetInterfaceType(interface);
+    SCPreferencesRef prefs = NULL;
+    SCNetworkSetRef set = NULL;
+    CFArrayRef services = NULL;
+    bool locked = false;
+    if (!type || !CFEqual(type, kSCNetworkInterfaceTypeEthernet)) goto out;
+    prefs = SCPreferencesCreate(NULL, CFSTR("q8b-radio"), NULL);
+    if (!prefs || !(locked = SCPreferencesLock(prefs, false))) goto out;
+    set = SCNetworkSetCopyCurrent(prefs);
+    if (!set || !(services = SCNetworkSetCopyServices(set))) goto out;
+    if (if_nametoindex(path->name) != path->index ||
+        port_state(path->name, path->port) == wait_interface) goto out;
+    state = wired_service(services, SCNetworkInterfaceGetBSDName(interface));
+    if (!strcmp(state, "missing")) {
+        SCNetworkServiceRef service = SCNetworkServiceCreate(prefs, interface);
+        bool ok = service && SCNetworkServiceEstablishDefaultConfiguration(service) &&
+                  SCNetworkSetAddService(set, service) && SCPreferencesCommitChanges(prefs) &&
+                  SCPreferencesApplyChanges(prefs);
+        if (!ok) *error = SCError();
+        if (service) CFRelease(service);
+        state = ok ? "created" : "failed";
+    }
+out:
+    if (!strcmp(state, "unavailable")) *error = SCError();
+    if (services) CFRelease(services);
+    if (set) CFRelease(set);
+    if (locked) SCPreferencesUnlock(prefs);
+    if (prefs) CFRelease(prefs);
+    if (!strcmp(state, "dhcp") && !(path->flags & IFF_UP)) {
+        if (SCNetworkInterfaceForceConfigurationRefresh(interface)) {
+            state = "refresh";
+        } else {
+            *error = SCError();
+            state = "failed";
+        }
+    }
+    CFRelease(interface);
+    return state;
 }
 
 // Network waits share an absolute deadline, including partial I/O and EINTR.
@@ -275,6 +355,13 @@ struct deadline {
     const volatile sig_atomic_t *cancel;
     uint64_t end;
 };
+
+static struct deadline within(struct deadline session, unsigned milliseconds)
+{
+    uint64_t end = now_ms() + milliseconds;
+    if (end < session.end) session.end = end;
+    return session;
+}
 
 struct transaction {
     const struct path *path;
@@ -529,17 +616,17 @@ static bool same_path(const struct path *a, const struct path *b)
            !memcmp(a->servers, b->servers, a->count * sizeof a->servers[0]);
 }
 
-static enum stage probe(struct transaction *io, unsigned attempt, const volatile sig_atomic_t *cancel)
+static enum stage probe(struct transaction *io, unsigned attempt, struct deadline session)
 {
     const struct path *path = io->path;
-    for (unsigned i = 0; i < path->count && !*cancel; ++i) {
+    for (unsigned i = 0; i < path->count && !*session.cancel && now_ms() < session.end; ++i) {
         struct in_addr peer;
-        struct deadline limit = { cancel, now_ms() + dns_ms };
+        struct deadline limit = within(session, dns_ms);
         if (!resolve(io, path->servers[i], attempt, &peer, limit)) {
             io->timeout = now_ms() >= limit.end;
             continue;
         }
-        limit.end = now_ms() + http_ms;
+        limit = within(session, http_ms);
         enum stage result = http_probe(io, peer, limit);
         io->timeout = result == probe_http && now_ms() >= limit.end;
         return result;
@@ -553,6 +640,8 @@ struct monitor {
     uint64_t next_probe, next_refresh, next_note;
     unsigned attempt, probes, errors;
     enum stage last;
+    uint64_t configure_at;
+    bool skip_refresh;
 };
 
 static const char *const stages[] = {
@@ -560,27 +649,67 @@ static const char *const stages[] = {
     "dns", "http", "content", "online"
 };
 
-static void note_lan(const struct monitor *watch, enum stage state, const struct transaction *io)
+// The bound HTTP probe proves reachability on this jack. Check separately
+// which interface configd selected for ordinary IPv4 traffic.
+static bool primary_ipv4(const struct path *path)
+{
+    SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("q8b-radio"), NULL, NULL);
+    if (!store) return false;
+    CFDictionaryRef global = SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/IPv4"));
+    CFStringRef name = field(global, kSCDynamicStorePropNetPrimaryInterface, CFStringGetTypeID());
+    CFStringRef router = field(global, kSCPropNetIPv4Router, CFStringGetTypeID());
+    char device[IFNAMSIZ], gateway[INET_ADDRSTRLEN];
+    struct in_addr address;
+    bool selected = name && router &&
+            CFStringGetCString(name, device, sizeof device, kCFStringEncodingASCII) &&
+            !strcmp(device, path->name) && if_nametoindex(device) == path->index &&
+            CFStringGetCString(router, gateway, sizeof gateway, kCFStringEncodingASCII) &&
+            inet_pton(AF_INET, gateway, &address) == 1 && unicast(address);
+    if (global) CFRelease(global);
+    CFRelease(store);
+    return selected;
+}
+
+static void note_lan(const struct monitor *watch, enum stage state, const struct transaction *io,
+                     bool commissioning)
 {
     bool success = state == online;
+    const char *route = "";
+    if (commissioning && success)
+        route = primary_ipv4(io->path) ? " primary=1" : " primary=0";
     q8b_radio_note("[q8b-lan] port=%u stage=%s iface=%d link=%d dhcp=%d ipv4=%d bound=%d dns=%d "
-                   "http=%d content=%d tx=%zu rx=%zu timeout=%d online=%d probes=%u errors=%u",
+                   "http=%d content=%d tx=%zu rx=%zu timeout=%d online=%d probes=%u errors=%u%s",
                    (unsigned)watch->port, stages[state], state >= wait_link, state >= wait_ipv4,
                    state >= wait_resolver, state >= wait_dhcp, io->bound, state >= probe_http,
                    success ? 200 : 0, success, success ? sizeof request - 1 : 0,
-                   success ? io->received : 0, io->timeout, success, watch->probes, watch->errors);
+                   success ? io->received : 0, io->timeout, success, watch->probes, watch->errors, route);
 }
 
 // Return true to retry a replacement path immediately. Each port owns its
 // lease, success interval, failure backoff and counters, even on a shared LAN.
-static bool sample(struct monitor *watch, const volatile sig_atomic_t *cancel)
+static bool sample(struct monitor *watch, struct deadline session)
 {
+    const volatile sig_atomic_t *cancel = session.cancel;
     struct path path = { .port = watch->port };
     enum stage state = inspect(&path);
-    if (*cancel) return false;
+    if (*cancel || now_ms() >= session.end) return false;
     uint64_t now = now_ms();
     struct transaction io = { .path = &path };
-    if (state == wait_ipv4 || state == wait_dhcp || state == wait_resolver) {
+    if (watch->configure_at && now >= watch->configure_at && state >= wait_link && state < probe_dns) {
+        int error = 0;
+        const char *service = configure_wired(&path, &error);
+        q8b_radio_note("[q8b-lan] port=%u service=%s up=%u running=%u result=%d",
+                       (unsigned)watch->port, service, !!(path.flags & IFF_UP),
+                       !!(path.flags & IFF_RUNNING), error);
+        watch->configure_at = (!strcmp(service, "unavailable") || !strcmp(service, "failed"))
+                              ? now + 10000 : 0;
+        watch->skip_refresh = !strcmp(service, "disabled") || !strcmp(service, "manual");
+        watch->next_note = now + 5000;
+        watch->last = state;
+        return false;
+    }
+    if (!watch->skip_refresh && !watch->configure_at &&
+        (state == wait_ipv4 || state == wait_dhcp || state == wait_resolver)) {
         if (!watch->next_refresh) watch->next_refresh = now + 5000;
         if (now >= watch->next_refresh) {
             refresh_dhcp(&path);
@@ -601,8 +730,8 @@ static bool sample(struct monitor *watch, const volatile sig_atomic_t *cancel)
     bool probed = state == probe_dns;
     if (probed) {
         if (now < watch->next_probe) return false;
-        state = probe(&io, watch->attempt, cancel);
-        if (*cancel) return false;
+        state = probe(&io, watch->attempt, session);
+        if (*cancel || now_ms() >= session.end) return false;
         // Re-check the link and lease before attributing bytes to a path.
         struct path current = { .port = watch->port };
         enum stage after = inspect(&current);
@@ -630,7 +759,7 @@ static bool sample(struct monitor *watch, const volatile sig_atomic_t *cancel)
     bool changed = state != watch->last;
     if (changed || now >= watch->next_note || state == online || (probed && watch->port != mt7925)) {
         if (watch->port != mt7925) {
-            note_lan(watch, state, &io);
+            note_lan(watch, state, &io, session.end != UINT64_MAX);
         } else if (state == online) {
             q8b_radio_note("[q8b-net] stage=online dhcp=1 ipv4=1 dns=1 http=200 content=1 tx=%zu rx=%zu online=1",
                            sizeof request - 1, io.received);
@@ -645,25 +774,39 @@ static bool sample(struct monitor *watch, const volatile sig_atomic_t *cancel)
     return state == path_changed && changed;
 }
 
-static void monitor_ports(struct monitor *ports, size_t count, const volatile sig_atomic_t *cancel)
+static void monitor_ports(struct monitor *ports, size_t count, const volatile sig_atomic_t *cancel,
+                          uint64_t until)
 {
-    while (cancel && !*cancel) {
+    const struct deadline session = { cancel, until };
+    while (cancel && !*cancel && now_ms() < until) {
         bool retry = false;
-        for (size_t i = 0; i < count && !*cancel; ++i) {
-            if (sample(&ports[i], cancel)) retry = true;
+        for (size_t i = 0; i < count && !*cancel && now_ms() < until; ++i) {
+            if (sample(&ports[i], session)) retry = true;
         }
-        if (!retry) wait_for(-1, 0, (struct deadline){ cancel, now_ms() + 1000 });
+        if (!retry) wait_for(-1, 0, within(session, 1000));
     }
 }
 
 void q8b_radio_net(const volatile sig_atomic_t *cancel)
 {
     struct monitor radio = { .port = mt7925 };
-    monitor_ports(&radio, 1, cancel);
+    monitor_ports(&radio, 1, cancel, UINT64_MAX);
 }
 
 void q8b_lan_net(const volatile sig_atomic_t *cancel)
 {
     struct monitor ports[] = { { .port = tc9563_1 }, { .port = tc9563_0 } };
-    monitor_ports(ports, sizeof ports / sizeof ports[0], cancel);
+    monitor_ports(ports, sizeof ports / sizeof ports[0], cancel, UINT64_MAX);
+}
+
+void q8b_lan_commission(const volatile sig_atomic_t *cancel)
+{
+    // Let configd finish restoring the active location first. Once installed,
+    // the network service owns DHCP and link changes, including after this job exits.
+    uint64_t start = now_ms();
+    struct monitor ports[] = {
+        { .port = tc9563_1, .configure_at = start + 20000 },
+        { .port = tc9563_0, .configure_at = start + 20000 }
+    };
+    monitor_ports(ports, sizeof ports / sizeof ports[0], cancel, start + 180000);
 }

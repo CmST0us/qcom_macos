@@ -232,6 +232,13 @@ class Plan(Workspace):
                  "board/scripts/test_q8b_ram_trial.cpp", "third_party/lz4/lib", "scripts/lib/artifact_publish.py"),
                  tools=("cc", "c++", "patch"), backend="host" if "os-release" in self.goals else self.backend)
 
+    def ax210_inputs(self, names):
+        # q8b_ax210_fw.py embeds a complete pair or emits stubs for both files.
+        override = self.env.get("Q8B_AX210_FIRMWARE")
+        directory = local_path(override) if override else self.dl / "q8b-ax210"
+        pair = files(directory, names)
+        return pair if all(path.is_file() for path in pair) else ()
+
     def kernels(self):
         source = ("scripts/20-kernel/prepare_unixnu.py", "scripts/20-kernel/kernel-workspace.sh",
                   *files("board", ("board.toml", "configs", "drivers", "dts", "feeds.toml", "package",
@@ -246,6 +253,7 @@ class Plan(Workspace):
                  sources=source, needs=("xnu-headers", "test-ramblock-store"), tools=("clang", "xcrun", "dtc", "make"))
         self.add("xnu-headers", [self.python, "-I", "-B", "scripts/20-kernel/prepare_unixnu.py"],
                  [self.dl / "q8b-xnu-headers"])
+        wifi = self.ax210_inputs(("iwlwifi-ty-a0-gf-a0-72.ucode", "iwlwifi-ty-a0-gf-a0.pnvm"))
         for kind in ("data", "adreno", "radio", "video", "commissioning"):
             gpu = kind != "data"
             radio = kind in ("radio", "video", "commissioning")
@@ -256,7 +264,7 @@ class Plan(Workspace):
             if gpu:
                 inputs.extend(files(self.dl / "q8b-adreno", ("a660_gmu.bin", "a660_sqe.fw", "qcdxkmsuc8280.mbn")))
             if radio:
-                inputs.extend(("third_party/WTLWireless", "third_party/QcaBluetooth"))
+                inputs.extend(("third_party/WTLWireless", "third_party/QcaBluetooth", *wifi))
             if video:
                 inputs.extend(("third_party/QcomIris", self.dl / "q8b-video/vpu20_p4_gen2_s6.mbn"))
             family = "data-boot" if not gpu else "commissioning" if kind == "commissioning" else "adreno"
@@ -295,6 +303,7 @@ class Plan(Workspace):
                  sources=("board/runtime/q8b_shader_memory.h", "board/runtime/q8b-lavapipe.patch",
                           "third_party/xnulinux/gpu/xnu-cpu-metal/patches/mesa"), tools=(*tools, "cmake"))
         runtime = [self.python, "-B", "scripts/30-storage/build-graphics-runtime.py"]
+        bluetooth = self.ax210_inputs(("ibt-0041-0041.sfi", "ibt-0041-0041.ddc"))
         for name in ("adreno-runtime", "cpu-metal-runtime", "radio-runtime", "video-runtime"):
             args = runtime.copy()
             sources = ["board/runtime", "board/package/Q8BLoginLog.h", "board/package/Q8BBootLogSummary.h",
@@ -312,8 +321,9 @@ class Plan(Workspace):
                 if name in ("radio-runtime", "video-runtime"):
                     args.append("--radio")
                     sources.extend(("third_party/QcaBluetooth", "board/package/Q8BBtAddress.h",
-                                    "board/scripts/q8b_radio.py", IPSW / "141-22233-021.dmg"))
-                    variants = ("radio", "radio-h4")
+                                    "board/scripts/q8b_radio.py", "board/scripts/q8b_ax210_fw.py",
+                                    IPSW / "141-22233-021.dmg", *bluetooth))
+                    variants = ("radio", "radio-h4", "resident-radio-h4")
                 if name == "video-runtime":
                     args.append("--video")
                     variants = tuple(prefix + suffix for prefix in ("video", "video-radio", "video-radio-h4")

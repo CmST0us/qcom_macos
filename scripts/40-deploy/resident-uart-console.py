@@ -14,6 +14,8 @@ import zlib
 
 TRIAL_UART = runpy.run_path(str(Path(__file__).with_name("trial-uart-console.py")))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import mt7925_radio_verify as radio  # noqa: E402
+import tc9563_lan_verify as lan  # noqa: E402
 from setup_assistant_guide import SetupGuide  # noqa: E402
 TIMEOUT = TRIAL_UART["REQUEST_TIMEOUT"]
 MAX_SEQ = (1 << 32) - 1
@@ -30,6 +32,64 @@ UI_KEYS = set(b"ws login setup finder dock systemui render chooser usb uerr udev
               b"createerr geterr acctdone acctstatus".split())
 STOP_KEYS = set(b"mode stage stop ack irq reply power rsc reset gxstop retain drained errors last rc "
                 b"detail base flip copy err pin vb".split())
+LAN_PREFIX = b"[q8b-lan] "
+# Q8BLan.cpp also reports the fixed failure strings from Q8BLanPcie and Q8BLanLink.
+LAN_STATES = {
+    "init", "poll", "done", "link-lost", "master", "ports", "bridge",
+    "maps", "port-maps", "link", "root", "ecam", "upstream", "downstream", "root-bar", "atu", "decode", "tamap",
+    "fabric", "GDSC", "core clocks", "TLMM mapping", "TLMM owner", "PERST/CLKREQ/WAKE", "REF/RCHNG",
+    "PHY reset", "PCS", "PCS status", "QMP assert", "QMP release", "QMP power", "PIPE votes", "QMP start",
+    "19.2/100 MHz", "core reset/PARF", "TC9563 rails/RESX", "DBI setup", "pre-PERST clocks", "PERST release",
+    "training", "mapping", "TCSR x2 split", "BCR", "PARF clocks", "PARF state", "ambiguous LTSSM",
+    "firmware RC/PHY", "firmware blocker", "decoder restore", "firmware DBI/link",
+}
+LAN_RATE = r"(?:0|10|100|1000|2500)"
+LAN_PORT_STATS = rf"{LAN_RATE}/{lan._COUNTER}/{lan._COUNTER}"
+LAN_LIVE = re.compile(
+    rf"live=([^=]+) mask=([0-3]) p0={LAN_PORT_STATS} p1={LAN_PORT_STATS}(?: phy={LAN_RATE}/{LAN_RATE})?")
+LAN_STOP = re.compile(r"stop=([01]) ready=([0-3]) idle=([0-3]) master=(0|unknown)")
+LAN_SERVICE = re.compile(
+    r"port=[01] service=(?:missing|created|dhcp|manual|disabled|unavailable|failed|refresh) "
+    r"up=[01] running=[01] result=(0|-?[1-9][0-9]{0,9})")
+
+
+def lan_evidence(data):
+    """Accept only complete driver or helper records safe to print verbatim."""
+    if len(data) > 255 or not data.isascii():
+        return False
+    text = data.decode("ascii")
+    live = LAN_LIVE.fullmatch(text)
+    if live:
+        state, mask, *counts = live.groups()
+        if state not in LAN_STATES or (state == "poll" and mask == "0") or (state == "init" and mask != "0"):
+            return False
+        return all(int(count) < 1 << 64 for count in counts)
+    stop = LAN_STOP.fullmatch(text)
+    if stop:
+        success, ready, idle, master = stop.groups()
+        if int(idle) & ~int(ready):
+            return False
+        return success == "0" or (ready != "0" and ready == idle and master == "0")
+    service = LAN_SERVICE.fullmatch(text)
+    if service:
+        return -(1 << 31) <= int(service[1]) < 1 << 31
+
+    # Use the replay verifier's note_lan schema. UART can skip samples between
+    # heartbeats, so only check the counters within this report.
+    payload, separator, primary = text.partition(" primary=")
+    try:
+        report = radio._fields(payload, lan._REPORT)
+        lan._check_report(report)
+    except ValueError:
+        return False
+    if separator and (primary not in ("0", "1") or report["stage"] != "online"):
+        return False
+    if report["port"] not in (0, 1) or report["errors"] + report["online"] > report["probes"]:
+        return False
+    if report["stage"] in ("dns", "http", "content"):
+        return report["errors"] > 0
+    # A path can change during a probe or after an earlier success.
+    return report["stage"] != "path_changed" or report["probes"] > 0
 
 
 def telemetry(data, allowed, pattern):
@@ -226,6 +286,10 @@ class Console:
             self.record(row)
             return "gpu-stop" if body.endswith(b"55") else "gpu-failed"
         if not self.tag:
+            return
+        if body.startswith(LAN_PREFIX):
+            if lan_evidence(body[len(LAN_PREFIX):]):
+                self.record(row)
             return
         ack = ACK.fullmatch(body)
         if ack and int(ack[1]) == self.pending:

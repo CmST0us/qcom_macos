@@ -20,7 +20,6 @@ NVME_SUFFIX = RELEASE["policy"].NVME_SUFFIX
 NVME_MARKERS = (b"Q8B NVMe layout v3", b"q8b-nvme\0", b"q8b-nsid\0", b"[q8b-nvme-pcie] ASM1182")
 RESIDENT_RADIO_RUNTIME = ROOT / "build/adreno/native-runtime/resident-radio-h4"
 DEFAULT_LEGACY_ARGS = (
-    b" offline-legacy-register=1 ",
     b" offline-legacy-phase=4 ",
     b" offline-legacy-gop=1 ",
     b" offline-legacy-cpu-present=1 ",
@@ -42,6 +41,13 @@ def commissioning_args(boot_args, *, nvme, radio=False):
         if b"vmm-hide=WindowServer " not in args:
             raise ValueError("NVMe 正式参数缺少 vmm-hide=WindowServer")
         args = args.replace(b"vmm-hide=WindowServer ", b"vmm-hide=WindowServer,bluetoothd ", 1)
+        # bsd_init gates the display probe before driver defaults take effect.
+        for option in (b"offline-legacy-register", b"q8b-lan"):
+            selected = [word for word in args.split() if word.partition(b"=")[0] == option]
+            if not selected:
+                args += b" " + option + b"=1"
+            elif selected != [option + b"=1"]:
+                raise ValueError(f"装机参数冲突或重复: {option.decode()}")
         args += b" q8b-radio=1 q8b-wlan=1 bt-transport-override=1 no-lc=1 awdl=1 log-wifi=1"
     args += b" q8b-commission=1 log-sys=1"
     if nvme:
@@ -118,12 +124,14 @@ def build(release, *, nvme=False, radio=False):
         raise ValueError("装机内核缺少 NVMe 或 PCIe 支持")
     radio_updates = []
     if radio:
-        RELEASE["policy"].validate_radio_kernel(kernel, wlan=True, h4=True)
+        RELEASE["policy"].validate_radio_kernel(kernel, wlan=True, h4=True, lan=True)
         if b"AX210-PCIe" not in kernel:
             raise ValueError("装机内核缺少 AX210-PCIe 无线驱动")
         addon = (RESIDENT_RADIO_RUNTIME / "kernel.macho.gpuaddon").read_bytes()
         trust = (RESIDENT_RADIO_RUNTIME / "kernel.macho.trustcache").read_bytes()
         orig_trust = (RESIDENT_RADIO_RUNTIME / "original.trustcache").read_bytes()
+        RELEASE["policy"].validate_sidecars(addon, trust, resident=True, gpu_mode=4, dpu_mode=3,
+                                           radio=True, bt="h4", lan=True, commissioning_lan=True)
         if hashlib.sha256(orig_trust).hexdigest() != info["native_graphics"]["original_trustcache_sha256"]:
             raise ValueError("常驻无线运行时的 original.trustcache 与发布包不符")
         radio_updates = [("kernel.macho.gpuaddon", addon), ("kernel.macho.trustcache", trust)]

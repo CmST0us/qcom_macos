@@ -157,6 +157,16 @@ class AdrenoEspTests(unittest.TestCase):
             bench.build(self.image.parent, nvme=True)
         self.assertEqual(esp.sha256_file(output), previous)
 
+    def test_radio_keeps_display_probe_and_ethernet(self):
+        base = "q8b-nvme=1 offline-legacy-register=1 vmm-hide=WindowServer vsync=60"
+        for suffix in ("", " q8b-lan=1"):
+            args = bench.commissioning_args(base + suffix, nvme=True, radio=True)
+            for option in (b"offline-legacy-register=1", b"q8b-lan=1", b"q8b-radio=1"):
+                self.assertEqual(args.split().count(option), 1)
+        for conflict in (" q8b-lan=0", " q8b-lan=1 q8b-lan=1", " offline-legacy-register=0"):
+            with self.assertRaisesRegex(ValueError, "冲突或重复"):
+                bench.commissioning_args(base + conflict, nvme=True, radio=True)
+
     def test_nvme_commissioning_reserves_clock_namespace_attempt_and_nul(self):
         base = "q8b-nvme=1 offline-legacy-validate=1 ".ljust(943, "a")
         args = bench.commissioning_args(base, nvme=True)

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// RAM-trial helper. Give the USB transport one owner and independently
-// verify routing through the on-card Wi-Fi interface after DHCP completes.
+// The early H4 relay owns USB. The launchd job checks networking separately.
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -335,7 +334,15 @@ int main(int argc, char **argv)
             return preload(options.auto_usb);
         if (argc == 2 && !strcmp(argv[1], "--relay") && options.h4 && (resident_nvme || uptime() < 30))
             return h4_bluetooth(resident_nvme ? 0 : seconds) ? 3 : 0;
-        if (resident_nvme) return 0;
+        if (resident_nvme) {
+            if (argc != 1) return 64;
+            if (options.lan) {
+                signal(SIGTERM, stop);
+                signal(SIGINT, stop);
+                q8b_lan_commission(&stop_requested);
+            }
+            return 0;
+        }
         return argc == 1 ? run(seconds, options) : 64;
     }
 }

@@ -18,6 +18,11 @@ TAG = "q8b-0000abcd"
 OTHER = "q8b-0000abce"
 RECEIPT = "QBH1 attempt=0x123456780000abcd ready=20 rounds=21 observed=15 data=2 hdr=0 uptime=42"
 FRESH = RECEIPT.replace("data=2 hdr=0", "data=3 hdr=1")
+LAN_LIVE = "[q8b-lan] live=poll mask=3 p0=0/0/0 p1=0/0/0"
+LAN_STOP = "[q8b-lan] stop=1 ready=3 idle=3 master=0"
+LAN_SERVICE = "[q8b-lan] port=1 service=missing up=0 running=0 result=0"
+LAN_ONLINE = ("[q8b-lan] port=1 stage=online iface=1 link=1 dhcp=1 ipv4=1 bound=1 dns=1 "
+              "http=200 content=1 tx=106 rx=107 timeout=0 online=1 probes=2 errors=0")
 
 
 def row(body, tag=TAG):
@@ -198,6 +203,97 @@ class ResidentUartConsoleTests(unittest.TestCase):
         self.assertEqual(len(self.packets), 1)
         for token in ("private", "91234", "key z", "click 1329 700", "1329"):
             self.assertNotIn(token, self.text + self.log)
+
+    def test_lan_live_phy_and_stop_records(self):
+        rows = [
+            LAN_LIVE.replace("poll mask=3", "init mask=0"),
+            LAN_LIVE,
+            LAN_LIVE + " phy=0/1000",
+            "[q8b-lan] live=poll mask=3 p0=10/1/2 p1=2500/4294967296/18446744073709551615 phy=100/2500",
+            LAN_LIVE.replace("poll mask=3", "firmware DBI/link mask=0"),
+            "[q8b-lan] stop=0 ready=3 idle=2 master=unknown",
+            LAN_STOP,
+        ]
+        wire = b"".join(map(row, rows))
+        self.replay(live(7) + wire[:31], wire[31:-1], wire[-1:] + row("GPU point=55"))
+        self.assertEqual(self.log, (live(7) + wire + row("GPU point=55")).decode().replace("\r\n", "\n"))
+        self.assertIn(wire.decode().replace("\r\n", "\n"), self.text)
+        self.assertEqual(self.rc, 0)
+
+    def test_lan_services_and_probe_stages(self):
+        services = ("missing", "created", "dhcp", "manual", "disabled", "unavailable", "failed", "refresh")
+        rows = [LAN_SERVICE.replace("missing", service) for service in services]
+        rows.extend(("[q8b-lan] port=0 service=failed up=1 running=0 result=-2147483648",
+                     "[q8b-lan] port=1 service=refresh up=1 running=1 result=2147483647"))
+        # Fields follow note_lan's wire order, including DHCP before IPv4.
+        stages = [
+            ("interface", 0, 0, 0, 0, 0, 0), ("link", 1, 0, 0, 0, 0, 0),
+            ("ipv4", 1, 1, 0, 0, 0, 0), ("dhcp", 1, 1, 0, 1, 0, 0),
+            ("resolver", 1, 1, 1, 1, 0, 0), ("path_changed", 1, 1, 1, 1, 0, 0),
+            ("dns", 1, 1, 1, 1, 1, 0), ("http", 1, 1, 1, 1, 1, 1),
+            ("content", 1, 1, 1, 1, 1, 1),
+        ]
+        for stage, iface, link, dhcp, ipv4, bound, dns in stages:
+            rows.append(f"[q8b-lan] port=0 stage={stage} iface={iface} link={link} dhcp={dhcp} ipv4={ipv4} "
+                        f"bound={bound} dns={dns} http=0 content=0 tx=0 rx=0 timeout={int(stage == 'dns')} "
+                        "online=0 probes=1 errors=1")
+        rows.extend((LAN_ONLINE, LAN_ONLINE + " primary=0", LAN_ONLINE + " primary=1"))
+        wire = b"".join(map(row, rows))
+        self.replay(live() + wire, "quit\n")
+        self.assertEqual(self.log, (live() + wire).decode().replace("\r\n", "\n"))
+        self.assertIn(wire.decode().replace("\r\n", "\n"), self.text)
+        self.assertFalse(self.packets)
+
+    def test_lan_counters_allow_skipped_heartbeats_and_path_changes(self):
+        waiting = ("[q8b-lan] port=1 stage=resolver iface=1 link=1 dhcp=1 ipv4=1 bound=0 dns=0 "
+                   "http=0 content=0 tx=0 rx=0 timeout=0 online=0 probes=0 errors=0")
+        dns = waiting.replace("resolver", "dns")
+        changed = waiting.replace("resolver", "path_changed")
+        recovered = changed.replace("probes=0", "probes=2")
+        # A failed probe increments both counters. A change between probes increments neither.
+        failure = dns.replace("probes=0 errors=0", "probes=5 errors=2")
+        self.replay(live(), row(waiting), row(dns), row(changed), row(LAN_ONLINE), row(recovered),
+                    row(failure), "quit\n")
+        expected = [waiting, LAN_ONLINE, recovered, failure]
+        self.assertEqual(self.log.splitlines()[1:], [f"Q8B {TAG} {body}" for body in expected])
+
+    def test_lan_rejects_private_malformed_and_inconsistent_records(self):
+        bad = [
+            LAN_LIVE.replace("poll", "private"), LAN_LIVE.replace("mask=3", "mask=4"),
+            LAN_LIVE.replace("mask=3", "mask=0"), LAN_LIVE.replace("poll", "init"),
+            LAN_LIVE.replace("p0=0", "p0=42"), LAN_LIVE.replace("p1=0/0/0", "p1=0/18446744073709551616/0"),
+            LAN_LIVE + " phy=0/1000 phy=0/1000", LAN_LIVE + " phy=1000", LAN_LIVE + " phy=0/999",
+            LAN_STOP.replace("idle=3", "idle=1"), LAN_STOP.replace("master=0", "master=private"),
+            "[q8b-lan] stop=0 ready=1 idle=2 master=unknown",
+            LAN_SERVICE.replace("missing", "private"), LAN_SERVICE.replace("up=0", "up=2"),
+            LAN_SERVICE.replace("running=0", "running=-1"), LAN_SERVICE.replace("port=1", "port=2"),
+            LAN_SERVICE.replace("result=0", "result=-2147483649"), LAN_SERVICE.replace("result=0", "result=2147483648"),
+            LAN_SERVICE.replace("result=0", "result=0x10"), LAN_SERVICE + " result=1",
+            LAN_ONLINE.replace("online iface", "private iface"), LAN_ONLINE.replace("port=1", "port=2"),
+            LAN_ONLINE.replace("dhcp=1", "dhcp=0"), LAN_ONLINE.replace("dns=1", "dns=1 dns=1"),
+            LAN_ONLINE.replace("http=200", "http=302"), LAN_ONLINE.replace("tx=106", "tx=105"),
+            LAN_ONLINE.replace("rx=107", "rx=8193"), LAN_ONLINE.replace("timeout=0", "timeout=1"),
+            LAN_ONLINE.replace("probes=2", "probes=0"), LAN_ONLINE.replace("bound=1 ", ""),
+            LAN_ONLINE.replace("probes=2", "probes=4294967296"), LAN_ONLINE.replace("errors=0", "errors=3"),
+            LAN_ONLINE + " primary=2", LAN_ONLINE + " primary=1 primary=1", LAN_SERVICE + " primary=0",
+        ]
+        bad.extend(line + " ssid=private" for line in (LAN_LIVE, LAN_STOP, LAN_SERVICE, LAN_ONLINE))
+        self.replay(live(), b"".join(map(row, bad)) + row(LAN_SERVICE).replace(b"missing", b"\xff"), "quit\n")
+        self.assertNotIn("[q8b-lan]", self.log + self.text)
+        self.assertNotIn("private", self.log + self.text)
+        self.assertEqual(self.rc, 0)
+
+    def test_lan_is_passive_and_bound_to_the_current_boot(self):
+        self.replay(row(LAN_LIVE, OTHER), row(RECEIPT), row(LAN_SERVICE), "restart\n",
+                    live(37), "key a\n", row(LAN_ONLINE), "key b\n", row("ACK 38 OK"),
+                    7, (row(LAN_LIVE), "key c\n"), live(38), "key d\n", row("ACK 39 OK"),
+                    frame(0, payload=b"\n" + row(LAN_STOP)), (row(LAN_STOP, OTHER), "key e\n"))
+        self.assertEqual([(seq, data[2]) for seq, data in self.packets], [(38, 4), (39, 7)])
+        for marker in (LAN_SERVICE, LAN_ONLINE, LAN_LIVE):
+            self.assertEqual(self.log.count(marker), 1)
+        self.assertNotIn(LAN_STOP, self.log)
+        self.assertNotIn(OTHER, self.text + self.log)
+        self.assertIn("tag-changed", self.text)
 
     def test_deadlines_and_short_writes(self):
         self.replay(live(), 7, "key a\n", live(), "key b\n", 7, "key c\n",

@@ -805,7 +805,7 @@ def _check_adreno_binaries(files, entries, gpu_mode):
 def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=False, auth=False, motion=False,
                       radio=False, usb_bt=False, trial_flags=None, require_renderer=False, gpu_mode=0, resident=False,
                       dpu_mode=0, bt="probe", lan=False, video=False, video_4k60=False,
-                      video_hdr10=False) -> set[bytes]:
+                      video_hdr10=False, commissioning_lan=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
     if type(video_4k60) is not bool or (video_4k60 and not video):
@@ -826,7 +826,13 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     h4_userland = radio and bt == "h4"
     entries = {}
     files = addon_files(addon, diagnostics=entries, renderer=require_renderer, gpu_mode=gpu_mode)
-    validate_gpu_addon(files, gpu_mode, resident=resident, motion=motion, radio=radio, h4=h4_userland, video=video)
+    if commissioning_lan:
+        if not (resident and gpu_mode == 4 and h4_userland and lan) or motion or video or usb_bt:
+            raise SystemExit("NVMe wired commissioning requires the resident radio H4 profile")
+        if files != NATIVE_FILES.keys() | RADIO_FILES | RADIO_H4_FILES.keys():
+            raise SystemExit("Unexpected NVMe wired commissioning payload")
+    else:
+        validate_gpu_addon(files, gpu_mode, resident=resident, motion=motion, radio=radio, h4=h4_userland, video=video)
     probes = []
     if gpu_mode in ADRENO_FILES:
         _check_mount_helper(entries, trust, dpu_mode=dpu_mode, usb_bt=usb_bt,
@@ -865,6 +871,8 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
                 raise SystemExit(f"Rebuild radio-runtime for BT_MODE={bt} in the signed radio helper")
             if lan and b"[q8b-lan] port=" not in signed:
                 raise SystemExit("LAN_PROBE=1 requires [q8b-lan] port= in the signed radio-runtime radio helper")
+            if commissioning_lan and b"[q8b-lan] port=%u service=" not in signed:
+                raise SystemExit("Rebuild radio-runtime with NVMe Ethernet service support")
         helpers.append(_check_diagnostic(entries, RADIO_JOB, RADIO_PROGRAM))
     if h4_userland:
         probes.extend(_check_radio_h4(entries))

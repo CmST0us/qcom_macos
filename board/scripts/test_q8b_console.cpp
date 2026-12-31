@@ -201,6 +201,18 @@ static void residentBoot() {
     assert(q8b_console_receipt("QBH1 test") && wire == row("QBH1 test"));
     assert(takeUart());
     wire.clear();
+    const char *online = "[q8b-lan] port=1 stage=online";
+    const char *offline = "[q8b-lan] port=0 stage=link";
+    q8b_console_lan_note("[q8b-lan] port=1 stage=dhcp");
+    q8b_console_lan_note(offline);
+    q8b_console_lan_note(online);
+    q8b_console_lan_note("[q8b-lan] port=10 stage=link");
+    q8b_console_lan_note("[q8b-net] stage=online");
+    assert(wire.empty());
+    sendLanReports();
+    sendLanReports();
+    assert(wire == row(offline) + row(online));
+    wire.clear();
     auto send = [](unsigned seq, unsigned opcode, bool stale = false, bool bad = false) {
         Command request = {{'Q','8','I','1'}, {}, seq, {uint8_t(opcode), 1}, 0};
         memcpy(request.tag, stale ? "11223344" : tag + 4, 8);
