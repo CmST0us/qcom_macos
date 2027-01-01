@@ -2,7 +2,6 @@
 from contextlib import contextmanager
 import ctypes
 import errno
-import fcntl
 import os
 from pathlib import Path
 import re
@@ -177,6 +176,7 @@ def publication(output, *, commit_last, keep_media=False, optional=()):
 
 @contextmanager
 def media_writer(output):
+    import fcntl
     # Keep the writer lock on a stable inode across directory swaps.
     parent = output.resolve().parent
     parent.mkdir(parents=True, exist_ok=True)

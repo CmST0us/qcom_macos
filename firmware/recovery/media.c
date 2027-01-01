@@ -1,0 +1,422 @@
+/* Offline installer and boot-area repair. The source is always the file
+ * system that loaded Recovery. Paths and target ranges are computed locally. */
+#include "transaction.h"
+#include "runtime.h"
+
+#define TRY(call) do { EFI_STATUS code_ = (call); if (code_) return code_; } while (0)
+#define REQUIRE(condition) do { if (!(condition)) return EFI_INVALID_PARAMETER; } while (0)
+
+enum { SYSTEM_PARTS = (Q8B_ROOT_BLOCKS - 1) / NVME_PLAN_CHUNK_BLOCKS + 1,
+       BOOT_PARTS = 64, PARTS_PER_FILE = 128, FULL_MEDIA = 1, BOARD_MEDIA = 2 };
+
+/* On-disk metadata, little endian, matching scripts/lib/recovery_media.py.
+ * Digest tables describe bytes only. There are no externally supplied disk
+ * addresses except relative 4 KiB ranges inside the blank Data partition. */
+struct media_header {
+    UINT8 magic[8];
+    UINT32 layout, flags;
+    UINT64 system_bytes, boot_bytes, data_blocks;
+    UINT32 count, data_bytes;
+    UINT8 system_index[32], boot_index[32], data_index[32], checksum[32];
+};
+struct data_extent {
+    UINT64 start;
+    UINT32 bytes, reserved;
+    UINT8 sha[32];
+};
+_Static_assert(sizeof(struct media_header) == 176, "Recovery media header");
+_Static_assert(sizeof(struct data_extent) == 48, "Recovery extent");
+_Static_assert(NVME_CHUNK * PARTS_PER_FILE == 1U << 30, "1 GiB files");
+
+static struct recovery_gpt gpt;
+static struct q8b_recovery_transaction transaction;
+static UINT8 saved_nxsb[NVME_PLAN_BLOCK];
+static struct media_header manifest;
+static UINT8 system_index[SYSTEM_PARTS][32], boot_index[BOOT_PARTS][32];
+static struct data_extent extents[NVME_PART_MAX];
+static UINT64 changed;
+static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *console;
+
+static EFI_STATUS source_open(EFI_BOOT_SERVICES *bs, EFI_HANDLE image,
+                              EFI_HANDLE target, EFI_FILE_PROTOCOL **folder) {
+    EFI_LOADED_IMAGE_PROTOCOL *loader = NULL;
+    TRY(bs->HandleProtocol(image, (EFI_GUID *)&gEfiLoadedImageProtocolGuid, (void **)&loader));
+    REQUIRE(loader && loader->DeviceHandle);
+    if (target) {
+        struct boot_log_partition source, dest;
+        REQUIRE(boot_log_device(bs, loader->DeviceHandle, &source) && boot_log_device(bs, target, &dest));
+        if (source.parent_bytes == dest.parent_bytes && boot_log_equal(source.path, dest.path, dest.parent_bytes))
+            return EFI_UNSUPPORTED;
+    }
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    TRY(bs->HandleProtocol(loader->DeviceHandle, (EFI_GUID *)&gEfiSimpleFileSystemProtocolGuid, (void **)&fs));
+    REQUIRE(fs && fs->OpenVolume);
+    TRY(fs->OpenVolume(fs, &root));
+    EFI_STATUS status = root->Open(root, folder, u"Q8B", EFI_FILE_MODE_READ, 0);
+    root->Close(root);
+    return status;
+}
+
+static EFI_STATUS source_file(EFI_FILE_PROTOCOL *folder, CHAR16 *name, UINT64 bytes, EFI_FILE_PROTOCOL **out) {
+    EFI_FILE_PROTOCOL *file = NULL;
+    TRY(folder->Open(folder, &file, name, EFI_FILE_MODE_READ, 0));
+    union { EFI_FILE_INFO info; UINT8 space[256]; } details;
+    UINTN size = sizeof(details);
+    EFI_STATUS status = file->GetInfo(file, (EFI_GUID *)&gEfiFileInfoGuid, &size, &details);
+    if (status || size < offsetof(EFI_FILE_INFO, FileName) || size > sizeof(details) ||
+        (details.info.Attribute & EFI_FILE_DIRECTORY) || details.info.FileSize != bytes) {
+        file->Close(file);
+        return status ? status : EFI_INVALID_PARAMETER;
+    }
+    *out = file;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS exact(EFI_FILE_PROTOCOL *file, void *buffer, UINTN bytes) {
+    UINTN size = bytes;
+    TRY(file->Read(file, &size, buffer));
+    return size == bytes ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
+static EFI_STATUS read_table(EFI_FILE_PROTOCOL *dir, CHAR16 *name, void *buffer, UINTN size,
+                             const UINT8 *digest) {
+    EFI_FILE_PROTOCOL *file = NULL;
+    TRY(source_file(dir, name, size, &file));
+    EFI_STATUS status = exact(file, buffer, size);
+    file->Close(file);
+    if (!status && digest && !recovery_digest_is(buffer, size, digest)) return EFI_DEVICE_ERROR;
+    return status;
+}
+
+static EFI_STATUS header(EFI_FILE_PROTOCOL *dir, struct media_header *m) {
+    TRY(read_table(dir, u"MEDIA.BIN", m, sizeof(*m), NULL));
+    REQUIRE(boot_log_equal(m->magic, "Q8BMED01", 8) && m->layout == 3 &&
+            recovery_digest_is(m, offsetof(struct media_header, checksum), m->checksum));
+    REQUIRE(m->system_bytes == (UINT64)Q8B_ROOT_BLOCKS * NVME_PLAN_BLOCK &&
+            m->boot_bytes == (UINT64)q8b_full[Q8B_EFI].blocks_4k * NVME_PLAN_BLOCK &&
+            m->boot_bytes == BOOT_PARTS * NVME_CHUNK);
+#ifndef Q8B_NVME_EMULATION
+    /* Release identity: SHA-256 of the 8 MiB digest table for the pinned
+     * SHNGROOT. Check-only media intentionally omit the large payload. */
+    static const UINT8 expected[32] = Q8B_RECOVERY_SYSTEM_INDEX;
+    REQUIRE(boot_log_equal(m->system_index, expected, 32));
+#endif
+    if (m->flags == FULL_MEDIA) {
+        REQUIRE(m->data_blocks && m->data_blocks <= UINT32_MAX && m->count >= 2 &&
+                m->count <= NVME_PART_MAX && m->data_bytes >= 2 * NVME_PLAN_BLOCK);
+    } else {
+        REQUIRE((!m->flags || m->flags == BOARD_MEDIA) && !m->data_blocks && !m->count && !m->data_bytes);
+    }
+    return EFI_SUCCESS;
+}
+
+static UINT64 transaction_lba(const struct q8b_recovery_disk *disk) {
+    return Q8B_RECOVERY_TXN_BLOCK * (NVME_PLAN_BLOCK / disk->sector);
+}
+
+static EFI_STATUS resume_job(const struct q8b_recovery_disk *disk, const struct recovery_io *io,
+                             int remember) {
+    TRY(io->transfer(transaction_lba(disk), NVME_PLAN_BLOCK, io->readback, 0));
+    const struct q8b_recovery_transaction *job = (const void *)io->readback;
+    REQUIRE(recovery_ready(job, disk, io->identity, &gpt, manifest.system_index, manifest.boot_index));
+    if (remember) __builtin_memcpy(&transaction, job, sizeof(transaction));
+    else REQUIRE(boot_log_equal(&transaction, job, sizeof(transaction)));
+    TRY(io->transfer(gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK, io->readback, 0));
+    REQUIRE(nvme_nxsb_valid(io->readback, disk->data_blocks) &&
+            recovery_digest_is(io->readback, NVME_PLAN_BLOCK, transaction.nxsb));
+    if (remember) __builtin_memcpy(saved_nxsb, io->readback, NVME_PLAN_BLOCK);
+    return EFI_SUCCESS;
+}
+
+int recovery_has_files(EFI_BOOT_SERVICES *bs, EFI_HANDLE image, const struct q8b_recovery_disk *disk,
+                       const struct recovery_io *io) {
+    EFI_FILE_PROTOCOL *dir = NULL;
+    if (!disk || source_open(bs, image, io->target, &dir)) return 0;
+    EFI_STATUS status = header(dir, &manifest);
+    dir->Close(dir);
+    if (status) return 0;
+    if (manifest.flags == BOARD_MEDIA && recovery_known_controller(io->identity)) {
+        if (recovery_gpt_build(bs, disk, &gpt)) return 0;
+        return resume_job(disk, io, 1) ? 3 : 4;
+    }
+    return manifest.flags == FULL_MEDIA && manifest.data_blocks == disk->data_blocks ? 1 : 2;
+}
+
+static EFI_STATUS check_gpt(const struct recovery_io *io) {
+    TRY(io->transfer(0, gpt.primary_bytes, io->readback, 0));
+    if (!boot_log_equal(gpt.primary, io->readback, gpt.primary_bytes)) return EFI_DEVICE_ERROR;
+    TRY(io->transfer(gpt.backup_lba, gpt.backup_bytes, io->readback, 0));
+    return boot_log_equal(gpt.backup, io->readback, gpt.backup_bytes) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
+static EFI_STATUS check_data(const struct recovery_io *io, UINT64 blocks, int save) {
+    TRY(io->transfer(gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK, io->readback, 0));
+    REQUIRE(nvme_nxsb_valid(io->readback, blocks));
+    if (save) __builtin_memcpy(saved_nxsb, io->readback, NVME_PLAN_BLOCK);
+    else if (!boot_log_equal(saved_nxsb, io->readback, NVME_PLAN_BLOCK)) return EFI_DEVICE_ERROR;
+    return EFI_SUCCESS;
+}
+
+int recovery_installed(EFI_BOOT_SERVICES *bs, const struct q8b_recovery_disk *disk,
+                       const struct recovery_io *io) {
+    return !recovery_gpt_build(bs, disk, &gpt) && !check_gpt(io) && !check_data(io, disk->data_blocks, 1);
+}
+
+static EFI_STATUS write_checked(const struct recovery_io *io, UINT64 lba, UINT32 bytes) {
+    TRY(io->transfer(lba, bytes, io->readback, 0));
+    if (boot_log_equal(io->buffer, io->readback, bytes)) return EFI_SUCCESS;
+    TRY(io->transfer(lba, bytes, io->buffer, 1));
+    TRY(io->flush());
+    TRY(io->transfer(lba, bytes, io->readback, 0));
+    if (!boot_log_equal(io->buffer, io->readback, bytes)) return EFI_DEVICE_ERROR;
+    changed += bytes;
+    return EFI_SUCCESS;
+}
+
+enum operation { VERIFY_SOURCE, COMPARE_TARGET, APPLY };
+
+static EFI_STATUS image_part(const struct recovery_io *io, EFI_FILE_PROTOCOL *file,
+                             UINT64 lba, UINT32 size, const UINT8 *digest, enum operation op) {
+#if defined(Q8B_NVME_EMULATION) && defined(Q8B_RECOVERY_ZERO_FIXTURE)
+    /* Only the sparse QEMU fixture has independently verified zero holes
+     * on both devices. Production reads and validates every byte. */
+    static const UINT8 zero_chunk[32] = {
+        0x2d,0xae,0xb1,0xf3,0x60,0x95,0xb4,0x4b,0x31,0x84,0x10,0xb3,0xf4,0xe8,0xb5,0xd9,
+        0x89,0xdc,0xc7,0xbb,0x02,0x3d,0x14,0x26,0xc4,0x92,0xda,0xb0,0xa3,0x05,0x3e,0x74
+    };
+    if (size == NVME_CHUNK && boot_log_equal(zero_chunk, digest, sizeof(zero_chunk))) {
+        if (!file) return EFI_SUCCESS;
+        UINT64 position;
+        TRY(file->GetPosition(file, &position));
+        return file->SetPosition(file, position + size);
+    }
+#endif
+    if (op == COMPARE_TARGET) {
+        TRY(io->transfer(lba, size, io->readback, 0));
+        return recovery_digest_is(io->readback, size, digest) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+    }
+    TRY(exact(file, io->buffer, size));
+    if (!recovery_digest_is(io->buffer, size, digest)) return EFI_DEVICE_ERROR;
+    return op == APPLY ? write_checked(io, lba, size) : EFI_SUCCESS;
+}
+
+static EFI_STATUS image_range(const struct recovery_io *io, EFI_FILE_PROTOCOL *dir, UINT32 sector,
+                              unsigned slot, enum operation op) {
+    const int boot = slot == Q8B_EFI;
+    UINT64 remaining = boot ? manifest.boot_bytes : manifest.system_bytes;
+    UINT64 lba = gpt.edges[slot];
+    const UINT8 (*index)[32] = boot ? boot_index : system_index;
+    for (unsigned i = 0; remaining; i++) {
+        const UINT32 limit = NVME_CHUNK * PARTS_PER_FILE;
+        UINT32 bytes = remaining > limit ? limit : (UINT32)remaining;
+        EFI_FILE_PROTOCOL *file = NULL;
+        if (op != COMPARE_TARGET) {
+            CHAR16 name[] = u"SYSTEM00.BIN";
+            name[6] = u"0123456789ABCDEF"[i >> 4];
+            name[7] = u"0123456789ABCDEF"[i & 15];
+            TRY(source_file(dir, boot ? u"BOOT.IMG" : name, bytes, &file));
+        }
+        EFI_STATUS result = EFI_SUCCESS;
+        while (bytes) {
+            UINT32 size = bytes > NVME_CHUNK ? NVME_CHUNK : bytes;
+            result = image_part(io, file, lba, size, *index++, op);
+            if (result) break;
+            bytes -= size;
+            remaining -= size;
+            lba += size / sector;
+        }
+        if (file) file->Close(file);
+        if (result) return result;
+        console->OutputString(console, u".");
+    }
+    console->OutputString(console, u"\r\n");
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS validate_extents(EFI_FILE_PROTOCOL *dir) {
+    TRY(read_table(dir, u"DATA.IDX", extents, manifest.count * sizeof(*extents), manifest.data_index));
+    UINT64 next = 0, bytes = 0;
+    for (UINTN i = 0; i < manifest.count; ++i) {
+        const struct data_extent *item = extents + i;
+        REQUIRE(!item->reserved && item->bytes && item->bytes <= NVME_CHUNK && !(item->bytes % NVME_PLAN_BLOCK));
+        const UINT64 length = item->bytes / NVME_PLAN_BLOCK;
+        REQUIRE(item->start >= next && item->start < manifest.data_blocks &&
+                length <= manifest.data_blocks - item->start);
+        next = item->start + length;
+        bytes += item->bytes;
+    }
+    REQUIRE(bytes == manifest.data_bytes && !extents[0].start && extents[0].bytes == NVME_PLAN_BLOCK);
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS data_pass(const struct recovery_io *io, EFI_FILE_PROTOCOL *file,
+                            UINT32 sector, enum operation op) {
+    UINT8 *buffer = io->buffer;
+    for (UINTN i = 0; i < manifest.count; ++i) {
+        const struct data_extent *item = extents + i;
+        TRY(exact(file, buffer, item->bytes));
+        REQUIRE(recovery_digest_is(buffer, item->bytes, item->sha));
+        if (!i) {
+            REQUIRE(nvme_nxsb_valid(buffer, manifest.data_blocks));
+            __builtin_memcpy(saved_nxsb, buffer, NVME_PLAN_BLOCK);
+            continue;
+        }
+        if (op == APPLY) {
+            const UINT64 lba = gpt.edges[Q8B_DATA] + item->start * (NVME_PLAN_BLOCK / sector);
+            TRY(write_checked(io, lba, item->bytes));
+        }
+    }
+    if (op == APPLY) {
+        __builtin_memcpy(buffer, saved_nxsb, NVME_PLAN_BLOCK);
+        TRY(write_checked(io, gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK));
+    }
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS blank_data(const struct recovery_io *io, EFI_FILE_PROTOCOL *dir,
+                             UINT32 sector, enum operation op) {
+    EFI_FILE_PROTOCOL *file = NULL;
+    TRY(source_file(dir, u"DATA.BIN", manifest.data_bytes, &file));
+    EFI_STATUS status = data_pass(io, file, sector, op);
+    file->Close(file);
+    return status;
+}
+
+/* A fresh target may contain earlier filesystems. Only the ERASE operation
+ * authorizes clearing their contents. The RAM installer rechecks every block
+ * before it can issue the first filesystem write. */
+static EFI_STATUS prepare_data(const struct recovery_io *io, const struct q8b_recovery_disk *disk,
+                               UINT64 attempt) {
+    const UINT64 scale = NVME_PLAN_BLOCK / disk->sector;
+    __builtin_memset(io->buffer, 0, NVME_CHUNK);
+    console->OutputString(console, u"Recovery: clearing Data (one dot per GiB)\r\n");
+    for (UINT64 start = 0; start < disk->data_blocks; start += NVME_PLAN_CHUNK_BLOCKS) {
+        UINT64 count = disk->data_blocks - start;
+        if (count > NVME_PLAN_CHUNK_BLOCKS) count = NVME_PLAN_CHUNK_BLOCKS;
+        TRY(write_checked(io, gpt.edges[Q8B_DATA] + start * scale, (UINT32)count * NVME_PLAN_BLOCK));
+        if (!((start + count) % (PARTS_PER_FILE * NVME_PLAN_CHUNK_BLOCKS)))
+            console->OutputString(console, u".");
+    }
+    TRY(io->revalidate(disk));
+    recovery_prepare(&transaction, disk, io->identity, attempt, manifest.system_index, manifest.boot_index);
+    __builtin_memcpy(io->buffer, &transaction, sizeof(transaction));
+    TRY(write_checked(io, transaction_lba(disk), sizeof(transaction)));
+    TRY(io->revalidate(disk));
+    console->OutputString(console, u"\r\nRecovery: creating APFS on this board. Keep the USB disk attached.\r\n"
+                                   u"After restart, choose Finish to publish the boot files.\r\n");
+    return recovery_runtime_boot(disk->nsid, attempt);
+}
+
+static EFI_STATUS execute(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, UINT32 mode,
+                          const struct q8b_recovery_disk *disk, const struct recovery_io *io, EFI_FILE_PROTOCOL *dir) {
+    const int install = mode == Q8B_RECOVERY_INSTALL;
+    const int lab = mode == Q8B_RECOVERY_LAB;
+    const int finish = mode == Q8B_RECOVERY_FINISH;
+    const int onboard = manifest.flags == BOARD_MEDIA;
+    const UINT32 sector = disk->sector;
+    UINT64 attempt = 0;
+    REQUIRE(install || lab || finish || mode == Q8B_RECOVERY_REPAIR || mode == Q8B_RECOVERY_CHECK);
+    if (lab || finish) REQUIRE(onboard);
+    struct media_header current;
+    TRY(header(dir, &current));
+    REQUIRE(boot_log_equal(&manifest, &current, sizeof(current)));
+    TRY(read_table(dir, u"SYSTEM.IDX", system_index, sizeof(system_index), manifest.system_index));
+    TRY(read_table(dir, u"BOOT.IDX", boot_index, sizeof(boot_index), manifest.boot_index));
+    if (finish) {
+        TRY(resume_job(disk, io, 0));
+    } else if (!install) {
+        TRY(check_gpt(io));
+        TRY(check_data(io, disk->data_blocks, 1));
+    } else if (!onboard) {
+        REQUIRE(manifest.flags == FULL_MEDIA && manifest.data_blocks == disk->data_blocks);
+        TRY(validate_extents(dir));
+        TRY(blank_data(io, dir, sector, VERIFY_SOURCE));
+    }
+    if (onboard && (install || lab)) {
+        REQUIRE(recovery_known_controller(io->identity));
+        TRY(recovery_runtime_load(system, image, manifest.data_index));
+        if (install) {
+            REQUIRE(system->BootServices->GetNextMonotonicCount);
+            TRY(system->BootServices->GetNextMonotonicCount(&attempt));
+            if (!attempt) TRY(system->BootServices->GetNextMonotonicCount(&attempt));
+            REQUIRE(attempt);
+        }
+    }
+    console->OutputString(console, u"Recovery: checking boot files and System\r\n");
+    TRY(image_range(io, dir, sector, Q8B_EFI, VERIFY_SOURCE));
+    TRY(image_range(io, dir, sector, Q8B_SYSTEM, install ? VERIFY_SOURCE : COMPARE_TARGET));
+    TRY(io->revalidate(disk));
+    if (lab) {
+        TRY(check_gpt(io));
+        TRY(check_data(io, disk->data_blocks, 0));
+        console->OutputString(console, u"Recovery: RAM-only APFS trial. Internal disk is read-only.\r\n");
+        return recovery_runtime_boot(disk->nsid, 0);
+    }
+    if (mode == Q8B_RECOVERY_CHECK) {
+        TRY(image_range(io, dir, sector, Q8B_EFI, COMPARE_TARGET));
+        TRY(check_gpt(io));
+        return check_data(io, disk->data_blocks, 0);
+    }
+    if (install) {
+        if (onboard) {
+            /* An old ESP must not start a partially prepared system. */
+            __builtin_memset(io->buffer, 0, NVME_PLAN_BLOCK);
+            TRY(write_checked(io, gpt.edges[Q8B_EFI], NVME_PLAN_BLOCK));
+        }
+        console->OutputString(console, u"Recovery: installing System\r\n");
+        TRY(image_range(io, dir, sector, Q8B_SYSTEM, APPLY));
+        TRY(io->revalidate(disk));
+        __builtin_memset(io->buffer, 0, NVME_PLAN_BLOCK);
+        TRY(write_checked(io, 16 * (NVME_PLAN_BLOCK / sector), NVME_PLAN_BLOCK));
+        TRY(write_checked(io, gpt.edges[Q8B_LOG], NVME_PLAN_BLOCK));
+        if (onboard) return prepare_data(io, disk, attempt);
+        TRY(write_checked(io, gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK));
+        console->OutputString(console, u"Recovery: preparing Data\r\n");
+        TRY(blank_data(io, dir, sector, APPLY));
+    }
+    TRY(check_data(io, disk->data_blocks, 0));
+    TRY(io->revalidate(disk));
+    if (finish) TRY(resume_job(disk, io, 0));
+    console->OutputString(console, u"Recovery: publishing EFI\r\n");
+    TRY(image_range(io, dir, sector, Q8B_EFI, APPLY));
+    if (install || finish) {
+        TRY(io->revalidate(disk));
+        if (finish) TRY(resume_job(disk, io, 0));
+        __builtin_memcpy(io->buffer, gpt.backup, gpt.backup_bytes);
+        TRY(write_checked(io, gpt.backup_lba, gpt.backup_bytes));
+        __builtin_memcpy(io->buffer, gpt.primary, gpt.primary_bytes);
+        TRY(write_checked(io, 0, gpt.primary_bytes));
+    }
+    TRY(check_gpt(io));
+    if (finish) {
+        TRY(check_data(io, disk->data_blocks, 0));
+        __builtin_memset(io->buffer, 0, NVME_PLAN_BLOCK);
+        TRY(write_checked(io, transaction_lba(disk), NVME_PLAN_BLOCK));
+    }
+    return check_data(io, disk->data_blocks, 0);
+}
+
+EFI_STATUS recovery_local(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, UINT32 mode,
+                          const struct q8b_recovery_disk *disk, const struct recovery_io *io) {
+    EFI_BOOT_SERVICES *bs = system->BootServices;
+    EFI_FILE_PROTOCOL *dir = NULL;
+    console = system->ConOut;
+    changed = 0;
+    TRY(recovery_gpt_build(bs, disk, &gpt));
+    TRY(source_open(bs, image, io->target, &dir));
+    EFI_STATUS status = execute(system, image, mode, disk, io, dir);
+    recovery_runtime_close();
+    dir->Close(dir);
+    CHAR16 message[32];
+    UINTN n = 32;
+    message[--n] = 0;
+    do {
+        message[--n] = '0' + changed % 10;
+        changed /= 10;
+    } while (changed);
+    console->OutputString(console, u"Recovery: verified writes (bytes) ");
+    console->OutputString(console, message + n);
+    console->OutputString(console, status ? u"\r\nRecovery: stopped\r\n" : u"\r\nRecovery: complete\r\n");
+    return status;
+}

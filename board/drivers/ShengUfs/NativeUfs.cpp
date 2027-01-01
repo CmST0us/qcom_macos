@@ -42,6 +42,14 @@ extern "C" {
 #include <pexpert/pexpert.h>
 #include <kern/debug.h>
 #include "../../package/Q8BNvmeHost.h"
+#if __has_include(<Q8BRecoveryBuild.h>)
+#include <Q8BRecoveryBuild.h>
+#include "../../package/Q8BRecoveryProgress.h"
+#include <IOKit/IOUserClient.h>
+#if !NATIVE_VERIFIED_BLOCK || !NATIVE_UFS_SOURCE_API
+#error Recovery requires VerifiedRoot and the source storage runtime
+#endif
+#endif
 #include "GccUfs.h"
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
@@ -94,10 +102,29 @@ class NativeUfs : public IOService {
 public:
   IOService *probe (IOService *provider, SInt32 *score) override;
   bool start (IOService *provider) override;
+#if __has_include(<Q8BRecoveryBuild.h>)
+  IOReturn setProperties (OSObject *properties) override;
+#endif
   void stop (IOService *provider) override;
 };
 
 OSDefineMetaClassAndStructors (NativeUfs, IOService)
+
+#if __has_include(<Q8BRecoveryBuild.h>)
+IOReturn NativeUfs::setProperties (OSObject *properties)
+{
+  if (IOUserClient::clientHasPrivilege (current_task (), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+    return kIOReturnNotPrivileged;
+  auto *request = OSDynamicCast (OSDictionary, properties);
+  if (!request || request->getCount () != 1) return kIOReturnBadArgument;
+  auto *number = OSDynamicCast (OSNumber, request->getObject ("Q8BRecoveryProgress"));
+  if (!number || number->numberOfBits () != 64) return kIOReturnBadArgument;
+  const uint64_t event = number->unsigned64BitValue ();
+  if ((event >> 32) >= Q8B_RECOVERY_STAGE_COUNT) return kIOReturnBadArgument;
+  q8b_recovery_uart (q8b_recovery_stages[event >> 32], static_cast<uint32_t> (event));
+  return kIOReturnSuccess;
+}
+#endif
 
 static uint32_t read32 (uintptr_t base, unsigned offset)
 {
@@ -1683,6 +1710,12 @@ static bool startNvmeRoot (const char **why)
     *why = "NVMe namespace differs from the EFI boot disk";
     return false;
   }
+#if __has_include(<Q8BRecoveryBuild.h>)
+  if (nsid == UINT32_MAX) {
+    *why = "Recovery rejected broadcast namespace";
+    return false;
+  }
+#endif
   // The shared write-window lock does not require a UFS slot pool.
   gSlotLock = IOLockAlloc ();
   if (!gSlotLock) {
@@ -2032,6 +2065,14 @@ static bool snapshotSelected ()
 
 static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
 {
+#if __has_include(<Q8BRecoveryBuild.h>)
+  if (!gNvme.active () || !layout.q8bV3 || layout.userdataFirst != q8bV3::kSystem.first ||
+      layout.userdataLast != q8bV3::kSystem.last || storeMode () || snapshotSelected () ||
+      reserveBlocks () != kLogReserveBlocks) {
+    *why = "Recovery requires NVMe System and volatile Data";
+    return false;
+  }
+#else
   uint64_t apfs = 0;
   PE_parse_boot_argn ("q8b-apfs", &apfs, sizeof (apfs));
   if (apfs != (layout.q8bV3 ? 1U : 0U)) {
@@ -2042,6 +2083,7 @@ static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
     *why = "Q8B LUN 0 capacity or block size mismatch";
     return false;
   }
+#endif
   if (!gStoreGptLock) gStoreGptLock = IOLockAlloc ();
   if (!gStoreGptLock) {
     *why = "GPT check lock allocation failed";
@@ -2224,10 +2266,69 @@ static bool validApfsSuperblock (const uint8_t *block)
   return le32 (block) == first && le32 (block + 4) == second;
 }
 
+#if __has_include(<Q8BRecoveryBuild.h>)
+namespace {
+namespace q8bRecovery {
+// The boot RAM disk keeps the persistent-store API disabled. Only the
+// separately registered target can claim this attempt, once per boot.
+static bool claimed;
+
+static bool blankHeader (uint8_t *block)
+{
+  return hostRead4k (0, q8bV3::kData.first, 1, block) == kIOReturnSuccess && allZero (block, q8bV3::kBlockBytes);
+}
+
+// Called with the device gate held after observing zeroes over the entire
+// target. Serialize the last identity check with every physical writer.
+static bool enableWrites (uint8_t *block)
+{
+  IOLockLock (gStoreGptLock);
+  const bool ok = !gHostPanic && !gNvme.writeProtected () && !gLogOpen && !hostSnapshotMode () &&
+                  blankHeader (block) && unchanged (block) &&
+                  hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ());
+  IOLockUnlock (gStoreGptLock);
+  return ok;
+}
+
+// Both gates are held, all stages have returned, and the Data window is
+// already closed. Only this operation may update the fixed guard page.
+static bool confirm (uint8_t *block)
+{
+  if (gHostPanic || gStoreOpen || gLogOpen || hostSnapshotMode () || gNvme.writeProtected () ||
+      hostRead4k (0, q8bV3::kData.first, 1, block) != kIOReturnSuccess || !validApfsSuperblock (block)) return false;
+  uint8_t nxsb[32];
+  digest (block, q8bV3::kBlockBytes, nxsb);
+  if (!unchanged (block)) return false;
+
+  // The aligned transfer stage has room for the exact record and readback.
+  static_assert (kDataMax >= 2 * sizeof (prepared), "Recovery confirmation scratch");
+  memcpy (block, &prepared, sizeof (prepared));
+  auto *ready = reinterpret_cast<q8b_recovery_transaction *> (block);
+  ready->phase = Q8B_RECOVERY_READY;
+  memcpy (ready->nxsb, nxsb, sizeof (nxsb));
+  digest (ready, offsetof (q8b_recovery_transaction, checksum), ready->checksum);
+  uint8_t *readback = block + sizeof (prepared);
+  return !gHostPanic && gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush () &&
+         hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, readback) == kIOReturnSuccess &&
+         !memcmp (ready, readback, sizeof (prepared));
+}
+} // namespace q8bRecovery
+}
+#endif
+
 static const char *openNativeApfs (uint8_t *block)
 {
   if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gStoreGeometry.q8bV3 ||
       !rootStorageReady () || gHost.poisoned || gHostPanic) return "no verified Q8B layout";
+#if __has_include(<Q8BRecoveryBuild.h>)
+  if (!gNvme.active () || !q8bRecovery::boot.attempt || storeMode () || !gStoreGptLock) return "no Recovery install";
+  IOLockLock (gStoreGptLock);
+  const bool ok = !q8bRecovery::claimed && !gStoreOpen && !gStoreRegionBlocks && !gLogOpen && !hostSnapshotMode () &&
+                  q8bRecovery::unchanged (block) && q8bRecovery::blankHeader (block);
+  if (ok) q8bRecovery::claimed = true;
+  IOLockUnlock (gStoreGptLock);
+  return ok ? nullptr : "Recovery target changed, claimed or nonempty";
+#else
   uint64_t ram = 0;
   PE_parse_boot_argn ("q8b-ram", &ram, sizeof (ram));
   if (ram || snapshotSelected () || hostSnapshotMode () || storeMode () != 2 ||
@@ -2249,6 +2350,7 @@ static const char *openNativeApfs (uint8_t *block)
   native_data_persist_pages = gStoreRegionBlocks;
   native_data_persist_header = 0;
   return nullptr;
+#endif
 }
 
 // The device has stopped admitting requests and drained its in-flight I/O.
@@ -2263,11 +2365,13 @@ static void closeNativeApfs ()
   IOLockUnlock (gSlotLock);
 }
 
+#if !__has_include(<Q8BRecoveryBuild.h>)
 static void nativeApfsError (uint32_t state)
 {
   __atomic_fetch_add (&native_data_persist_errors, 1, __ATOMIC_RELAXED);
   __atomic_store_n (&native_data_persist_state, state, __ATOMIC_RELEASE);
 }
+#endif
 
 // The staging area belongs to this request. Every store address is relative
 // to macos-data, including the container superblock at relative LBA zero.
@@ -2285,14 +2389,25 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
     const uint32_t bytes = chunk * q8bV3::kBlockBytes;
     if (write) {
       if (buffer->readBytes (done, stage, bytes) != bytes) return kIOReturnIOError;
+#if __has_include(<Q8BRecoveryBuild.h>)
+      if (hostWrite4k (0, q8bV3::kData.first + block, chunk, stage, fua) != kIOReturnSuccess) return kIOReturnIOError;
+#else
       const int written = fua ? native_ufs_store_write (block, chunk, stage) :
                                 native_ufs_store_write_cached (block, chunk, stage);
       if (!written) return kIOReturnIOError;
       __atomic_fetch_add (&native_data_persist_writes, chunk, __ATOMIC_RELAXED);
+#endif
     } else {
+#if __has_include(<Q8BRecoveryBuild.h>)
+      if (hostRead4k (0, q8bV3::kData.first + block, chunk, stage) != kIOReturnSuccess ||
+          (!__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) && !q8bRecovery::allZero (stage, bytes))) return kIOReturnIOError;
+#else
       if (!native_ufs_store_read (block, chunk, stage)) return kIOReturnIOError;
+#endif
       if (buffer->writeBytes (done, stage, bytes) != bytes) return kIOReturnIOError;
+#if !__has_include(<Q8BRecoveryBuild.h>)
       __atomic_fetch_add (&native_data_persist_loaded, chunk, __ATOMIC_RELAXED);
+#endif
     }
     done += bytes;
     block += chunk;
@@ -2676,6 +2791,9 @@ extern "C" int native_ufs_log_panic (void)
 static unsigned checkStoreGpt (uint8_t *block, bool snapshot)
 {
   if (gNvme.active ()) {
+#if __has_include(<Q8BRecoveryBuild.h>)
+    if (q8bRecovery::boot.attempt) return !snapshot && gStoreGeometry.q8bV3 && q8bRecovery::unchanged (block) ? 0 : 8;
+#endif
     if (snapshot || !gStoreGeometry.q8bV3 || !q8bV3::readNvmeGpt (block)) return 8;
     const uint8_t *header = block + gNvme.sectorBytes;
     if (le32 (header + 16) != gStoreGeometry.headerCrc || le32 (header + 88) != gStoreGeometry.entriesCrc) return 3;
@@ -3681,6 +3799,13 @@ bool NativeUfs::start (IOService *provider)
   uint64_t nvme = 0;
   if (PE_parse_boot_argn ("q8b-nvme", &nvme, sizeof (nvme)) && nvme && (nvme != 1 || probe || rootMode != 1))
     return false;
+#if __has_include(<Q8BRecoveryBuild.h>)
+  uint64_t recovery = 0;
+  if (nvme != 1 || !PE_parse_boot_argn ("q8b-recovery", &recovery, sizeof (recovery)) ||
+      !q8bRecovery::bootArguments (PE_boot_args (), recovery, q8bRecovery::boot)) return false;
+#else
+  if (PE_parse_boot_argn ("q8b-recovery", nullptr, 0) || PE_parse_boot_argn ("q8b-job", nullptr, 0)) return false;
+#endif
   native_ufs_probe_requested = probe != 0;
   // Default: match for observability only, never touch the controller. Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.

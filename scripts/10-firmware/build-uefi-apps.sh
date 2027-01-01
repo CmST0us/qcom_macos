@@ -7,6 +7,7 @@ LLD="$(detect_lld_link)" || die "未找到 lld-link (brew install lld)"
 OUT_FW="$BUILD_DIR/firmware"
 LZ4="$THIRD_PARTY_DIR/lz4/lib"
 INSTALLER="$FIRMWARE_DIR/installer"
+RECOVERY="$FIRMWARE_DIR/recovery"
 SHA_DIR="$UNIXNU_DIR/drivers/Adreno740"
 emulation=0
 mkdir -p "$BUILD_DIR"
@@ -26,12 +27,18 @@ build_efi() {
   fi
   log "编译 UEFI 应用: $name ($# sources)"
   for src in "$@"; do
-    obj="$work/${name}_$(basename "${src%.*}").o"
+    obj="$work/${name}_${#objs[@]}_$(basename "${src%.*}").o"
     flags=("${common[@]}")
     if [[ "$src" == *.cpp ]]; then
       flags+=(-fno-rtti -fno-exceptions -I"$INSTALLER/freestanding" -I"$SHA_DIR")
     fi
-    if [ "$src" = "$INSTALLER/nvme_install.c" ]; then
+    if [[ "$name" == Q8BRecovery* ]]; then
+      flags+=(-DQ8B_RECOVERY)
+      if [ "$emulation" = 1 ] && [ "${Q8B_RECOVERY_FULL_TEST:-0}" != 1 ]; then
+        flags+=(-DQ8B_RECOVERY_ZERO_FIXTURE)
+      fi
+    fi
+    if [ "$src" = "$INSTALLER/nvme_install.c" ] || [ "$src" = "$RECOVERY/media.c" ]; then
       flags+=(-Wno-unused-function)
       if [ "$emulation" = 1 ]; then
         flags+=(-DQ8B_NVME_EMULATION)
@@ -86,6 +93,57 @@ build_boot_apps() {
 }
 
 case "${1:-}" in
+  --recovery-lab)
+    cd "$REPO_ROOT"
+    "${Q8B_PYTHON:-python3.13}" -I -B - "$work/lab.S" <<'PY'
+import json
+import runpy
+import sys
+from pathlib import Path
+sys.path.insert(0, "scripts/lib")
+from recovery_media import RUNTIME_ENTRY
+from nvme_install import _check_inputs
+
+folder = Path("build/recovery/runtime")
+inputs = {}
+runtime = runpy.run_path("scripts/30-storage/build-recovery-media.py")["read_runtime"](folder, inputs)
+receipt = json.loads((folder / "runtime.json").read_bytes())["files"]
+with Path(sys.argv[1]).open("x", encoding="ascii") as out:
+    print('.section .rdata,"dr"\n.balign 16\n.global q8b_lab_start\nq8b_lab_start:', file=out)
+    for name in runtime:
+        info = receipt[name]
+        record = RUNTIME_ENTRY.pack(info["bytes"], bytes.fromhex(info["sha256"]))
+        print(".byte " + ",".join(map(str, record)), file=out)
+    for path in runtime.values():
+        print(f'.incbin "{path.as_posix()}"', file=out)
+    print(".global q8b_lab_end\nq8b_lab_end:", file=out)
+_check_inputs(inputs)
+PY
+    build_efi Q8BApfsLab "$RECOVERY/lab.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c" \
+      "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" "$work/lab.S"
+    shift
+    ;;
+  --ufs-inventory)
+    build_efi Q8BUfsInventory "$RECOVERY/test_ufs_probe.c"
+    shift
+    ;;
+  --recovery|--qemu-recovery|--recovery-test)
+    app=Q8BRecovery
+    if [ "$1" != --recovery ]; then
+      emulation=1
+      app=Q8BRecoveryTest
+    fi
+    [ -f "$SHA_DIR/NativeAdrenoSha256.cpp" ] || die "缺少锁定的 UniXNU 源码，请运行 ./unixnu fetch"
+    build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
+      "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
+      "$RECOVERY/menu.c" "$RECOVERY/media.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c"
+    if [ "$1" = --qemu-recovery ]; then
+      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-recovery.py" "$work/$app.efi"
+      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-provision.py" "$work/$app.efi"
+      exit 0
+    fi
+    shift
+    ;;
   --nvme-installer|--qemu-nvme-installer)
     if [ "$1" = --qemu-nvme-installer ]; then
       emulation=1

@@ -1,0 +1,589 @@
+/* Host-only UEFI consoles. No block, network or reset services are installed. */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "menu.h"
+#include "menu_efi.h"
+#include "../fastboot/fb_uefi_ext.h"
+
+#define PLAN "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF"
+#define ADDRESSES "10.0.2.15\r10.0.2.2\r"
+#define NETWORK ADDRESSES PLAN "\r"
+#define ERASE "J3\rERASE\rY\r"
+
+static const struct q8b_recovery_disk disk = {
+    .nsid = 7, .sector = 512, .sectors = 134217728, .data_blocks = 12338688,
+    .fingerprint = {0x12, 0xab, [31] = 0xcd}, .installed = 1, .model = u"NVMe Test Drive 64   "
+};
+
+struct pointer_sample {
+    int x, y, down;
+};
+
+static struct {
+    const char *keys;
+    size_t remaining, outputs, fail_output, length;
+    char text[16384];
+    int wait, fail_wait, clears, fail_clear;
+    int mouse, tablet, allocated, no_buffer, frames, fail_frame, patches;
+    struct pointer_sample events[64];
+    unsigned next, total;
+    struct q8b_recovery_choice choice;
+} f;
+static unsigned cases;
+
+static EFI_STATUS read_key(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *in, EFI_INPUT_KEY *key) {
+    assert(in);
+    if (f.wait || f.next < f.total) return EFI_NOT_READY;
+    if (!f.remaining) return EFI_DEVICE_ERROR;
+    unsigned char ch = *f.keys++;
+    --f.remaining;
+    if (ch == 1 || ch == 2 || ch == SCAN_ESC) key->ScanCode = ch;
+    else key->UnicodeChar = ch;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS wait_key(UINTN count, EFI_EVENT *event, UINTN *index) {
+    assert(count == 1 && *event == &f && f.wait);
+    f.wait = 0;
+    *index = 0;
+    return f.fail_wait ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+
+static EFI_STATUS stall(UINTN delay) {
+    assert(delay && f.wait);
+    f.wait = 0;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS clear_screen(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out) {
+    assert(out);
+    return ++f.clears == f.fail_clear ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+
+static EFI_STATUS output(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out, CHAR16 *text) {
+    assert(out && text);
+    if (++f.outputs == f.fail_output) return EFI_DEVICE_ERROR;
+    while (*text) {
+        assert(*text < 128 && f.length + 1 < sizeof(f.text));
+        f.text[f.length++] = (char)*text++;
+    }
+    f.text[f.length] = 0;
+    return EFI_SUCCESS;
+}
+
+static EFI_SIMPLE_TEXT_INPUT_PROTOCOL in = {.ReadKeyStroke = read_key, .WaitForKey = &f};
+static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL out = {.OutputString = output, .ClearScreen = clear_screen};
+static EFI_BOOT_SERVICES services = {.WaitForEvent = wait_key, .Stall = stall};
+static EFI_SYSTEM_TABLE table = {.ConIn = &in, .ConOut = &out, .BootServices = &services};
+
+static void setup(const char *keys) {
+    memset(&f, 0, sizeof(f));
+    f.keys = keys;
+    f.remaining = strlen(keys);
+    memset(&f.choice, 0xa5, sizeof(f.choice));
+}
+
+static void expect(const struct q8b_recovery_disk *target, int local, int mode) {
+    ++cases;
+    int valid = q8b_recovery_menu(&table, target, local, &f.choice);
+    assert(!f.allocated);
+    assert(valid == (mode >= 0));
+    if (valid) assert(!f.remaining && f.next == f.total);
+    assert(f.choice.mode == (mode < 0 ? Q8B_RECOVERY_EXIT : (UINT32)mode));
+    if (mode != Q8B_RECOVERY_TCP_INSTALL && mode != Q8B_RECOVERY_TCP_UPDATE) {
+        assert(!f.choice.local_ip[0] && !f.choice.peer_ip[0] && !f.choice.digest[0]);
+    }
+}
+
+static void run(const char *keys, int mode) {
+    setup(keys);
+    expect(&disk, 1, mode);
+}
+
+static void test_menu(void) {
+    run("\r", Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "Q8B Recovery") && strstr(f.text, "> [1] Re-probe"));
+    assert(strstr(f.text, "J3 NVMe    NSID 7    134217728 sectors x 512 B"));
+    assert(strstr(f.text, "Model      NVMe Test Drive 64\r\n"));
+    assert(strstr(f.text, "Capacity   64.00 GiB (68719476736 bytes)"));
+    assert(strstr(f.text, "Est. Data  47.06 GiB (50539266048 bytes)"));
+    assert(strstr(f.text, "Data LBA   35440640 - 134150143 (inclusive)"));
+    assert(strstr(f.text, "Disk ID    12ab0000000000000000000000000000000000000000000000000000000000cd"));
+    assert(strstr(f.text, "Q8B installation detected") && strstr(f.text, "Offline FAT"));
+    run("\002\r", Q8B_RECOVERY_CHECK);
+    assert(f.clears == 2 && strstr(f.text, "> [2] Offline check (read-only)"));
+    run("\001\r", Q8B_RECOVERY_EXIT);
+    run("\027", Q8B_RECOVERY_EXIT);   /* EFI scan code 0x17. */
+    run("\033", Q8B_RECOVERY_EXIT);   /* Serial Escape. */
+    run("0\n", Q8B_RECOVERY_EXIT);
+    run("39\r", Q8B_RECOVERY_PROBE);
+
+    setup("23456\002\r");
+    expect(NULL, 1, Q8B_RECOVERY_EXIT);
+    assert(strstr(f.text, "No verified J3") && !strstr(f.text, "[2]") && !strstr(f.text, "[5]"));
+    setup("3\r");
+    expect(&disk, 0, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "Offline files missing") && !strstr(f.text, "[3]"));
+    assert(strstr(f.text, "[5] Wired install") && strstr(f.text, "[6] Wired update"));
+
+    struct q8b_recovery_disk fresh = disk;
+    fresh.installed = 0;
+    fresh.sector = 4096;
+    fresh.sectors = 1ULL << 32;
+    fresh.data_blocks = fresh.sectors - 4430080 - 8448;
+    setup("46\r");
+    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "No verified Q8B installation") && !strstr(f.text, "[4]") &&
+           !strstr(f.text, "[6]") && strstr(f.text, "4294967296 sectors x 4096 B"));
+    assert(strstr(f.text, "16384.00 GiB") && strstr(f.text, "17574005833728 bytes"));
+    assert(strstr(f.text, "Data LBA   4430080 - 4294958847 (inclusive)"));
+    setup("3\r" ERASE);
+    expect(&fresh, 1, Q8B_RECOVERY_INSTALL);
+    fresh.sectors = UINT64_MAX;
+    setup("3\r");
+    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    fresh = disk;
+    memset(fresh.fingerprint, 0, sizeof(fresh.fingerprint));
+    setup("5\r");
+    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    fresh = disk;
+    fresh.data_blocks = fresh.sectors / 8 - 1;
+    setup("8\r");
+    expect(&fresh, 4, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "No verified J3"));
+    fresh = disk;
+    memcpy(fresh.model, u"A\r\n[8] \x0080", sizeof(u"A\r\n[8] \x0080"));
+    setup("\r");
+    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "Model      A???8? ?") && !strstr(f.text, "[8]"));
+    for (unsigned i = 0; i < 41; ++i) fresh.model[i] = 'X';
+    setup("\r");
+    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "Model      XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\r\n"));
+    fresh.model[0] = 0;
+    setup("\r");
+    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "Model unavailable"));
+    fresh.sectors = UINT64_MAX / fresh.sector;
+    fresh.nsid = UINT32_MAX - 1;
+    setup("\r");
+    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "17179869183.99 GiB (18446744073709551104 bytes)"));
+}
+
+static void test_efi_rescue(void) {
+    setup("3\r");
+    expect(&disk, 2, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "EFI rescue") && strstr(f.text, "matching Data image"));
+    assert(!strstr(f.text, "[3]") && !strstr(f.text, "Offline install") && !strstr(f.text, "Type ERASE"));
+    setup("2\r");
+    expect(&disk, 2, Q8B_RECOVERY_CHECK);
+    setup("\002\002\rJ3\rEFI\r"); /* Down from Check skips the unavailable install. */
+    expect(&disk, 2, Q8B_RECOVERY_REPAIR);
+    assert(strstr(f.text, "> [4] Offline repair") && !strstr(f.text, "[3]"));
+    setup("5\r" NETWORK ERASE);
+    expect(&disk, 2, Q8B_RECOVERY_TCP_INSTALL);
+    setup("6\r" NETWORK "J3\rEFI\r");
+    expect(&disk, 2, Q8B_RECOVERY_TCP_UPDATE);
+
+    struct q8b_recovery_disk fresh = disk;
+    fresh.installed = 0;
+    setup("2\r");
+    expect(&fresh, 2, Q8B_RECOVERY_CHECK);
+    assert(!strstr(f.text, "[3]") && !strstr(f.text, "[4]") && !strstr(f.text, "[6]"));
+    assert(strstr(f.text, "[5] Wired install"));
+    setup("23456\002\r");
+    expect(NULL, 2, Q8B_RECOVERY_EXIT);
+    assert(!strstr(f.text, "[2]") && !strstr(f.text, "[5]"));
+}
+
+static void test_onboard(void) {
+    struct q8b_recovery_disk fresh = disk;
+    fresh.installed = 0;
+    setup("2\r");
+    expect(&fresh, 3, Q8B_RECOVERY_CHECK);
+    assert(strstr(f.text, "on-board APFS") && strstr(f.text, "[3] Offline install") &&
+           !strstr(f.text, "[4]") && !strstr(f.text, "[7]") && !strstr(f.text, "[8]"));
+    setup("3\r" ERASE);
+    expect(&fresh, 3, Q8B_RECOVERY_INSTALL);
+    setup("7\r");
+    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    setup("4\rJ3\rEFI\r");
+    expect(&disk, 3, Q8B_RECOVERY_REPAIR);
+    assert(strstr(f.text, "[2] Offline check") && strstr(f.text, "[3] Offline install") &&
+           strstr(f.text, "[7] RAM volume lab") && !strstr(f.text, "[8]"));
+    setup("7\r\nj3\r\nlab\r");
+    expect(&disk, 3, Q8B_RECOVERY_LAB);
+    assert(strstr(f.text, "J3 stays read-only") && strstr(f.text, "Type LAB > ") &&
+           !strstr(f.text, "Type ERASE") && !strstr(f.text, "Type EFI"));
+    setup("7\rJ3\rEFI\r0\r");
+    expect(&disk, 3, Q8B_RECOVERY_EXIT);
+    setup("7\rJ3\r\0332\r");
+    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    for (int local = 0; local <= 2; ++local) {
+        setup("78\r");
+        expect(&disk, local, Q8B_RECOVERY_PROBE);
+        assert(!strstr(f.text, "[7]") && !strstr(f.text, "[8]"));
+    }
+    for (int local = 3; local <= 4; ++local) {
+        setup("2345678\002\r");
+        expect(NULL, local, Q8B_RECOVERY_EXIT);
+        assert(strstr(f.text, "No verified J3") && !strstr(f.text, "[7]") && !strstr(f.text, "[8]"));
+    }
+
+    setup("8\r\nj3\r\nfinish\r");
+    expect(&fresh, 4, Q8B_RECOVERY_FINISH);
+    assert(strstr(f.text, "Data ready") && strstr(f.text, "Type FINISH > ") &&
+           strstr(f.text, "publish both GPTs and the log") && strstr(f.text, "System and Data will be preserved"));
+    setup("34567\r");
+    expect(&disk, 4, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "[2] Offline check") && strstr(f.text, "[8] Finish installation") &&
+           !strstr(f.text, "[3]") && !strstr(f.text, "[4]") && !strstr(f.text, "[5]") &&
+           !strstr(f.text, "[6]") && !strstr(f.text, "[7]") && !strstr(f.text, "TCP4"));
+    setup("\002\002\rJ3\rFINISH\r");
+    expect(&disk, 4, Q8B_RECOVERY_FINISH);
+    setup("8\rJ3\rFINISH!\r0\r");
+    expect(&disk, 4, Q8B_RECOVERY_EXIT);
+    setup("8\rJ3\r\r0\r");
+    expect(&disk, 4, Q8B_RECOVERY_EXIT);
+    setup("8\rJ3\rERASE\r2\r");
+    expect(&disk, 4, Q8B_RECOVERY_CHECK);
+    setup("8\rJ3\rFINIS\0330\r");
+    expect(&disk, 4, Q8B_RECOVERY_EXIT);
+}
+
+static void test_approval(void) {
+    run("3\r" ERASE, Q8B_RECOVERY_INSTALL);
+    const char *warning = strstr(f.text, "destroys all partitions");
+    const char *select = strstr(f.text, "Type J3");
+    const char *approve = strstr(f.text, "Type ERASE");
+    const char *final = strstr(f.text, "[y/N]");
+    assert(warning && select && approve && final && warning < select && select < approve && approve < final);
+    run("3\r\nj3\r\nerase\r\ny\r", Q8B_RECOVERY_INSTALL);
+    run("4\rj3\refi\r", Q8B_RECOVERY_REPAIR);
+    assert(strstr(f.text, "Only EFI will be rewritten") && !strstr(f.text, "Type ERASE"));
+    run("3\r\033\r", Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "Cancelled. No changes made."));
+    run("3\rJ3\r\0270\r", Q8B_RECOVERY_EXIT);
+    run("3\rJ3\r\027\n", Q8B_RECOVERY_PROBE);
+    run("3\rJ3\rERASE\r\0332\r", Q8B_RECOVERY_CHECK);
+    run("3\rJ2\r0\r", Q8B_RECOVERY_EXIT);
+    run("3\rJ3\rERASE!\r0\r", Q8B_RECOVERY_EXIT);
+    run("3\rJ3\rERASE\r\r0\r", Q8B_RECOVERY_EXIT);
+    run("3\rJ3\rERASE\rN\r0\r", Q8B_RECOVERY_EXIT);
+    run("4\rJ3\rERASE\r0\r", Q8B_RECOVERY_EXIT);
+    assert(strstr(f.text, "Not confirmed. No changes made."));
+}
+
+static void test_wired(void) {
+    setup("5\r" NETWORK ERASE);
+    expect(&disk, 0, Q8B_RECOVERY_TCP_INSTALL);
+    assert(!memcmp(f.choice.local_ip, u"10.0.2.15", sizeof(u"10.0.2.15")));
+    assert(!memcmp(f.choice.peer_ip, u"10.0.2.2", sizeof(u"10.0.2.2")));
+    assert(!memcmp(f.choice.digest, u"" PLAN, sizeof(f.choice.digest)));
+    assert(strstr(f.text, "10.0.2.2 -> 10.0.2.15") && strstr(f.text, "Plan       " PLAN));
+    run("6\n10.0.2.16\b5\n10.0.2.3\1772\n" PLAN "\nj3\nefi\n", Q8B_RECOVERY_TCP_UPDATE);
+    assert(strstr(f.text, "10.0.2.2 -> 10.0.2.15") && strstr(f.text, "Confirm EFI only"));
+    run("5\r10.0.2.256\r0\r", Q8B_RECOVERY_EXIT);
+    run("5\r192.168.100.1000\r0\r", Q8B_RECOVERY_EXIT);
+    run("5\r10.0.2.15\r10.0.2.15\r0\r", Q8B_RECOVERY_EXIT);
+    run("6\r" ADDRESSES "abc\r0\r", Q8B_RECOVERY_EXIT);
+    run("6\r" ADDRESSES PLAN "\bg\r0\r", Q8B_RECOVERY_EXIT);
+    run("6\r" ADDRESSES PLAN "f\r0\r", Q8B_RECOVERY_EXIT);
+    assert(strstr(f.text, "64-digit hexadecimal"));
+    run("5\r" NETWORK "J3\rERASE\r\0334\rJ3\rEFI\r", Q8B_RECOVERY_REPAIR);
+    run("6\r" ADDRESSES "\0330\r", Q8B_RECOVERY_EXIT);
+}
+
+static void test_console_failures(void) {
+    setup("\r");
+    f.wait = 1;
+    expect(&disk, 1, Q8B_RECOVERY_PROBE);
+    assert(!f.wait);
+    setup("\r");
+    f.wait = f.fail_wait = 1;
+    expect(&disk, 1, -1);
+    setup("3\r" ERASE);
+    f.fail_clear = 3; /* Confirmation screen. */
+    expect(&disk, 1, -1);
+    in.WaitForKey = NULL;
+    out.ClearScreen = NULL;
+    setup("2\r");
+    f.wait = 1;
+    expect(&disk, 1, Q8B_RECOVERY_CHECK);
+    assert(!f.wait);
+    in.WaitForKey = &f;
+    out.ClearScreen = clear_screen;
+    table.ConIn = NULL;
+    run("3\r" ERASE, -1);
+    table.ConIn = &in;
+    table.ConOut = NULL;
+    run("3\r" ERASE, -1);
+    table.ConOut = &out;
+    assert(!q8b_recovery_menu(&table, &disk, 1, NULL));
+}
+
+/* A BLT-only display and a padded direct framebuffer share the same surface. */
+static UINT32 video[480][644];
+static EFI_GRAPHICS_OUTPUT_MODE_INFORMATION info;
+static EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE mode;
+static EFI_GRAPHICS_OUTPUT_PROTOCOL gop;
+
+static EFI_STATUS allocate(EFI_MEMORY_TYPE type, UINTN size, void **buffer) {
+    assert(type == EfiLoaderData && !f.allocated);
+    if (f.no_buffer) return EFI_OUT_OF_RESOURCES;
+    *buffer = malloc(size);
+    assert(*buffer);
+    f.allocated = 1;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS release(void *buffer) {
+    assert(buffer && f.allocated);
+    free(buffer);
+    f.allocated = 0;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS blt(EFI_GRAPHICS_OUTPUT_PROTOCOL *display, UINT32 *pixels, UINT32 op,
+                      UINTN sx, UINTN sy, UINTN x, UINTN y, UINTN w, UINTN h, UINTN delta) {
+    assert(display == &gop && op == MENU_BLT_BUFFER_TO_VIDEO && !sx && !sy);
+    assert(x + w <= info.HorizontalResolution && y + h <= info.VerticalResolution);
+    assert(delta >= w * sizeof(UINT32) && !(delta % sizeof(UINT32)));
+    if (w == info.HorizontalResolution && h == info.VerticalResolution) {
+        if (++f.frames == f.fail_frame) return EFI_DEVICE_ERROR;
+    } else {
+        ++f.patches;
+    }
+    for (UINTN row = 0; row < h; ++row)
+        memcpy(&video[y + row][x], pixels + row * delta / sizeof(UINT32), w * sizeof(UINT32));
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS movement(struct menu_pointer *mouse, struct menu_pointer_state *state) {
+    assert(mouse && f.mouse);
+    if (f.next == f.total) return EFI_NOT_READY;
+    struct pointer_sample prior = f.next ? f.events[f.next - 1] : (struct pointer_sample){320, 240, 0};
+    struct pointer_sample sample = f.events[f.next++];
+    state->x = sample.x - prior.x;
+    state->y = sample.y - prior.y;
+    state->left = sample.down;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS touch(struct menu_absolute *tablet, struct menu_absolute_state *state) {
+    assert(tablet && f.tablet);
+    if (f.next == f.total) return EFI_NOT_READY;
+    struct pointer_sample sample = f.events[f.next++];
+    state->x = tablet->mode->min_x + sample.x;
+    state->y = tablet->mode->min_y + sample.y;
+    state->buttons = sample.down;
+    return EFI_SUCCESS;
+}
+
+static struct menu_pointer mouse = {.get_state = movement, .wait = &mouse};
+static struct menu_absolute_mode bounds = {.min_x = 10, .min_y = 20, .max_x = 649, .max_y = 499};
+static struct menu_absolute tablet = {.get_state = touch, .wait = &tablet, .mode = &bounds};
+
+static EFI_STATUS locate(EFI_GUID *id, void *registration, void **protocol) {
+    assert(!registration);
+    if (guid_eq(id, &gEfiGraphicsOutputProtocolGuid)) *protocol = &gop;
+    else if (guid_eq(id, &menu_pointer_guid) && f.mouse) *protocol = &mouse;
+    else if (guid_eq(id, &menu_absolute_guid) && f.tablet) *protocol = &tablet;
+    else return EFI_NOT_FOUND;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS wait_input(UINTN count, EFI_EVENT *events, UINTN *index) {
+    assert(count == (UINTN)(!!table.ConIn + f.mouse + f.tablet));
+    if (table.ConIn && f.next == f.total && f.remaining) {
+        *index = 0;
+        return EFI_SUCCESS;
+    }
+    if (f.next == f.total) return EFI_DEVICE_ERROR;
+    *index = !!table.ConIn;
+    assert(events[*index] == (f.mouse ? (void *)&mouse : (void *)&tablet));
+    return EFI_SUCCESS;
+}
+
+static void graphics(const char *keys) {
+    setup(keys ? keys : "");
+    table.ConIn = keys ? &in : NULL;
+    services.AllocatePool = allocate;
+    services.FreePool = release;
+    services.LocateProtocol = locate;
+    services.WaitForEvent = wait_input;
+    memset(video, 0xcd, sizeof(video));
+    info = (EFI_GRAPHICS_OUTPUT_MODE_INFORMATION){
+        .HorizontalResolution = 640, .VerticalResolution = 480, .PixelFormat = 3, .PixelsPerScanLine = 644
+    };
+    mode = (EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE){.Info = &info, .SizeOfInfo = sizeof(info)};
+    gop = (EFI_GRAPHICS_OUTPUT_PROTOCOL){.Blt = blt, .Mode = &mode};
+}
+
+static void point(int x, int y, int down) {
+    assert(f.total < sizeof(f.events) / sizeof(f.events[0]));
+    f.events[f.total++] = (struct pointer_sample){2 * x, 2 * y, down};
+}
+
+static void click(int x, int y) {
+    point(x, y, 1);
+    point(x, y, 0);
+}
+
+static void test_graphics(void) {
+    EFI_BOOT_SERVICES saved = services;
+    graphics("3\r" ERASE);
+    expect(&disk, 1, Q8B_RECOVERY_INSTALL);
+    assert(f.frames > 10 && !f.patches && video[0][0] != 0xcdcdcdcd);
+    graphics("6\r" NETWORK "J3\rEFI\r");
+    info.HorizontalResolution = 320;
+    info.VerticalResolution = 240;
+    expect(&disk, 1, Q8B_RECOVERY_TCP_UPDATE);
+    assert(f.frames > 64 && video[239][319] != 0xcdcdcdcd && video[239][320] == 0xcdcdcdcd);
+    graphics("2\r");
+    info.HorizontalResolution = 319;
+    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    assert(!f.frames);
+    graphics("2\r");
+    f.no_buffer = 1;
+    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    assert(!f.frames);
+    graphics("2\r");
+    f.fail_frame = 1;
+    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    assert(f.frames == 1);
+    graphics("8\rJ3\rFINISH\r");
+    f.fail_frame = 6;
+    expect(&disk, 4, -1);
+    graphics(NULL);
+    expect(&disk, 4, -1);
+    assert(f.frames == 1 && strstr(f.text, "needs a keyboard"));
+
+    UINT32 bgr = 0;
+    for (unsigned format = 0; format <= 1; ++format) {
+        graphics("\r");
+        gop.Blt = NULL;
+        info.PixelFormat = format;
+        mode.FrameBufferBase = (uintptr_t)video;
+        mode.FrameBufferSize = sizeof(video);
+        expect(&disk, 3, Q8B_RECOVERY_PROBE);
+        for (unsigned y = 0; y < 480; ++y)
+            for (unsigned x = 640; x < 644; ++x) assert(video[y][x] == 0xcdcdcdcd);
+        assert(video[0][0] != 0xcdcdcdcd);
+        if (!format) bgr = video[0][0];
+        else assert(video[0][0] == ((bgr >> 16) | (bgr & 0xff00) | ((bgr & 255) << 16)));
+    }
+    graphics("2\r");
+    gop.Blt = NULL;
+    info.PixelFormat = 1;
+    mode.FrameBufferBase = (uintptr_t)video;
+    mode.FrameBufferSize = sizeof(video) - 1;
+    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    assert(video[0][0] == 0xcdcdcdcd);
+
+    struct menu_pointer_mode resolution = {.resolution_x = 4, .resolution_y = 4, .left = 1};
+    mouse.mode = &resolution;
+    graphics(NULL);
+    f.mouse = 1;
+    click(54, 116);  /* Offline check */
+    click(259, 228);
+    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    assert(f.frames == 2 && f.patches > 2);
+    mouse.mode = NULL;
+    graphics("\r");
+    f.mouse = 1;
+    point(54, 129, 1);  /* A drag off Install and back cancels the click. */
+    point(319, 239, 1);
+    point(54, 129, 0);
+    expect(&disk, 3, Q8B_RECOVERY_PROBE);
+    graphics(NULL);
+    f.mouse = 1;
+    click(54, 129);
+    click(259, 228);
+    click(259, 228);  /* Empty J3 is rejected. */
+    click(259, 228);
+    expect(&disk, 3, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "Not confirmed.") && !strstr(f.text, "Type ERASE"));
+    graphics(NULL);
+    f.mouse = 1;
+    click(54, 129);
+    click(259, 228);
+    click(32, 228);  /* Esc */
+    click(32, 228);
+    expect(&disk, 3, Q8B_RECOVERY_EXIT);
+    assert(strstr(f.text, "Cancelled."));
+    graphics(NULL);
+    f.tablet = 1;
+    click(54, 154);  /* Finish */
+    click(259, 228);
+    click(216, 193); /* J */
+    click(76, 163);  /* 3 */
+    click(259, 228);
+    click(132, 193); /* F */
+    click(230, 178); /* I */
+    click(216, 208); /* N */
+    click(230, 178); /* I */
+    click(76, 193);  /* S */
+    click(188, 193); /* H */
+    click(259, 228);
+    expect(&disk, 4, Q8B_RECOVERY_FINISH);
+    assert(strstr(f.text, "Type J3 > J3") && strstr(f.text, "Type FINISH > FINISH"));
+    graphics(NULL);
+    f.tablet = 1;
+    click(54, 131);  /* Exit on a machine without a target. */
+    click(259, 228);
+    expect(NULL, 3, Q8B_RECOVERY_EXIT);
+    graphics(NULL);
+    f.mouse = 1;
+    click(54, 129);
+    click(259, 228);
+    point(216, 193, 1);  /* Interrupted before release. */
+    expect(&disk, 3, -1);
+    assert(!strstr(f.text, "Type J3 > J"));
+    graphics("8\rJ3\rFINISH\r");
+    f.fail_clear = 4;  /* Closing the graphical confirmation page. */
+    expect(&disk, 4, -1);
+    services = saved;
+    table.ConIn = &in;
+}
+
+/* Every prefix of a write flow and every failed output, including the
+ * final echo, must leave the caller with a cleared non-writing choice. */
+static void interrupted(const char *keys, int local, int mode) {
+    setup(keys);
+    expect(&disk, local, mode);
+    size_t outputs = f.outputs;
+    for (size_t i = 0; i < strlen(keys); ++i) {
+        setup(keys);
+        f.remaining = i;
+        expect(&disk, local, -1);
+    }
+    for (size_t i = 1; i <= outputs; ++i) {
+        setup(keys);
+        f.fail_output = i;
+        expect(&disk, local, -1);
+    }
+}
+
+int main(void) {
+    test_menu();
+    test_efi_rescue();
+    test_onboard();
+    test_approval();
+    test_wired();
+    test_console_failures();
+    test_graphics();
+    interrupted("3\r" ERASE, 1, Q8B_RECOVERY_INSTALL);
+    interrupted("3\r" ERASE, 3, Q8B_RECOVERY_INSTALL);
+    interrupted("4\rJ3\rEFI\r", 1, Q8B_RECOVERY_REPAIR);
+    interrupted("5\r" NETWORK ERASE, 1, Q8B_RECOVERY_TCP_INSTALL);
+    interrupted("6\r" NETWORK "J3\rEFI\r", 1, Q8B_RECOVERY_TCP_UPDATE);
+    interrupted("7\rJ3\rLAB\r", 3, Q8B_RECOVERY_LAB);
+    interrupted("8\rJ3\rFINISH\r", 4, Q8B_RECOVERY_FINISH);
+    printf("test_menu: %u cases passed\n", cases);
+    return 0;
+}

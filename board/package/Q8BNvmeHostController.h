@@ -58,7 +58,7 @@ POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
-#include <stdint.h>
+#include "Q8BNvmeHost.h"
 
 namespace q8b_nvme {
 constexpr uint32_t kCap = 0x00;    // 64 bit
@@ -124,7 +124,7 @@ struct Geometry {
 };
 
 // Identify Controller and SMART / Health Information, NVM Express 1.4.
-// Kelvin throughout. No serial, model string, or namespace data leaves the host.
+// Kelvin throughout. Diagnostics omit the serial, model string and namespace data.
 struct Health {
     uint16_t warningK, criticalK, minimumK, maximumK;
     int powerState = -1, apst = -1;
@@ -221,6 +221,9 @@ class Controller {
     uint64_t pa = 0;
     Queue queues[2]{};
     Geometry disk{};
+#ifdef Q8B_NVME_RECOVERY
+    uint8_t recoverySn[20]{};
+#endif
     uint32_t depth = 0;
     uint32_t stride = 0;
     uint32_t pageBytes = 0;
@@ -269,11 +272,18 @@ class Controller {
         return false;
     }
 
+    void retire() {
+        online = false;
+#ifdef Q8B_NVME_RECOVERY
+        __builtin_memset(recoverySn, 0, sizeof(recoverySn));
+#endif
+    }
+
     bool commandFailed(const char *error, unsigned qid, const Command &cmd, uint32_t csts,
                        const char *stage, uint64_t elapsed, uint32_t result = 0, uint32_t source = 0) {
         // A late completion may still DMA into this window. Never issue a
         // retry, reset the queues, rebind the namespace or reuse the pages.
-        online = false;
+        retire();
 #ifdef Q8B_BOOT_BENCH
         io->captureLink(csts, true);
 #endif
@@ -384,6 +394,10 @@ class Controller {
     bool discover() {
         const uint8_t *page = dma + kData;
         if (!identify(1, 0)) return false;
+#ifdef Q8B_NVME_RECOVERY
+        // The next Identify reuses this page. EFI hashes bytes 4..23 verbatim.
+        __builtin_memcpy(recoverySn, page + 4, sizeof(recoverySn));
+#endif
         const uint32_t nn = get32(page + 516);
         const uint32_t mdts = page[77];
         health.warningK = get16(page + 266);
@@ -643,7 +657,10 @@ public:
         write64(kAsq, pa + kAdminSq);
         write64(kAcq, pa + kAdminCq);
         io->write32(kCc, kCcEnable | (mps << 7) | (6u << 16) | (4u << 20));
-        if (!waitReady(true, timeoutUs) || !discover() || !createQueues()) return false;
+        if (!waitReady(true, timeoutUs) || !discover() || !createQueues()) {
+            retire();
+            return false;
+        }
         online = true;
         configureThermal();
 #ifdef Q8B_BOOT_BENCH
@@ -666,6 +683,20 @@ public:
     bool ready() const { return online; }
     const Geometry &geometry() const { return disk; }
     uint32_t commandBlocks() const { return maxUnits; }
+
+#ifdef Q8B_NVME_RECOVERY
+    bool recoverySerial(uint8_t serial[20]) const {
+        if (!online || !serial) return false;
+        // Match nvme_probe_controller: require one printable non-space byte.
+        for (uint8_t byte : recoverySn) {
+            if (byte > ' ' && byte < 0x7f) {
+                __builtin_memcpy(serial, recoverySn, sizeof(recoverySn));
+                return true;
+            }
+        }
+        return false;
+    }
+#endif
 
     void observe() {
 #ifndef Q8B_BOOT_BENCH
@@ -707,7 +738,7 @@ public:
     bool shutdown(uint64_t deadline) {
         shutdownDeadline = deadline;
         if (!flush()) return false;
-        online = false;
+        retire();
         Command sq{};
         sq.opcode = kAdminDeleteSq;
         sq.cdw10 = 1;

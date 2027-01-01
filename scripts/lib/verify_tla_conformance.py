@@ -19,12 +19,15 @@ from unittest.mock import patch
 from uuid import UUID
 from xml.etree import ElementTree as ET
 
+from verify_recovery_install import check_recovery_install
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPECS_DIR = REPO_ROOT / "specs" / "tla"
 SPECS = (
     "UfsPartitionSafety",
     "UfsOwnershipHandoff",
     "NvmeBootStorage",
+    "RecoveryInstall",
     "BootPipelineLifecycle",
     "FastbootProtocol",
     "UsbFastbootLifecycle",
@@ -699,7 +702,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             "!boot_log_equal(part.path, esp->path,", "boot_log_namespace(", "media->nvme_path = node->SubType == 0x17",
             "!boot_log_j3(esp->path, node)", "!media->nsid || media->nsid == UINT32_MAX",
             "if (media->automatic) media->nvme = media->nvme_path;", "if (media->nvme != media->nvme_path)",
-            "return 0;", "boot_log_check_layout(", "nvme ? &nvme_guid : &ufs_guid")
+            "return 0;", "boot_log_check_layout(", "nvme ? &q8b_nvme_disk_guid : &q8b_ufs_disk_guid")
     ordered(reader, "boot_log_media_status(", "now->MediaId != original->MediaId", "return BOOT_LOG_MEDIA_CHANGED;",
             "boot_log_disk_read(", "disk->ReadBlocks(disk, original->MediaId", "boot_log_media_status(disk->Media, original)",
             "boot_log_same_parent(", "!boot_log_equal(path, node,", "boot_log_read_disk(",
@@ -1004,6 +1007,7 @@ def main() -> int:
     errs = run_tlc_specs(specs)
     paths = [str(REPO_ROOT / "scripts" / folder) for folder in ("lib", "40-deploy")]
     for name, check in (("UfsPartitionSafety", check_ufs_plan), ("NvmeBootStorage", check_nvme_plan),
+                        ("RecoveryInstall", check_recovery_install),
                         ("PersistentDataBoot", check_data_boot),
                         ("NativeApfsIO", check_native_io), ("BootPipelineLifecycle", check_apfs_payload)):
         if name not in specs:

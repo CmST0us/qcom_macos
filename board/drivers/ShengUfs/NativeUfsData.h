@@ -5,6 +5,11 @@
 
 // SourceStorage holds the startup reference for the lifetime of this boot.
 static IOService *gNativeApfsDevice;
+#if __has_include(<Q8BRecoveryBuild.h>)
+class NativeUfsData;
+static NativeUfsData *gRecoveryDevice;
+extern "C" void q8b_recovery_shutdown (void);
+#endif
 
 extern "C" int native_q8b_apfs_active (void)
 {
@@ -29,7 +34,15 @@ class NativeUfsData : public IOBlockStorageDevice {
   unsigned flushers = 0;
   bool online = false;
   bool forceUnitAccess = false;
-  IOReturn flush (bool stopping);
+  enum class Flush { Sync, Stop, Complete };
+  IOReturn flush (Flush purpose);
+#if __has_include(<Q8BRecoveryBuild.h>)
+  q8bRecovery::BlankScan scan;
+  bool failed = false;
+  friend void q8b_recovery_shutdown (void);
+  // RAM Data owns the normal persistence counters and mount callbacks.
+  void nativeApfsError (uint32_t) { failed = true; }
+#endif
 public:
   bool start (IOService *provider) override;
   void stop (IOService *provider) override;
@@ -53,11 +66,14 @@ public:
   IOReturn reportWriteProtection (bool *value) override { *value = gNvme.writeProtected (); return kIOReturnSuccess; }
   IOReturn getWriteCacheState (bool *value) override { *value = !forceUnitAccess; return kIOReturnSuccess; }
   IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
-  IOReturn doSynchronizeCache () override { return flush (false); }
+  IOReturn doSynchronizeCache () override { return flush (Flush::Sync); }
   IOReturn doSynchronize (UInt64 block, UInt64 count, IOOptionBits) override {
     if (block >= q8bV3::dataBlocks () || count > q8bV3::dataBlocks () - block) return kIOReturnBadArgument;
-    return flush (false);
+    return flush (Flush::Sync);
   }
+#if __has_include(<Q8BRecoveryBuild.h>)
+  IOReturn setProperties (OSObject *properties) override;
+#endif
   IOReturn doAsyncReadWrite (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
 };
 OSDefineMetaClassAndStructors (NativeUfsData, IOBlockStorageDevice)
@@ -75,6 +91,11 @@ bool NativeUfsData::start (IOService *provider)
     }
   }
   const char *failure = allocated ? openNativeApfs (stages[0]) : "Data resources unavailable";
+#if __has_include(<Q8BRecoveryBuild.h>)
+  if (!failure && (!setProperty ("Q8BRecoveryFirstBlock", q8bV3::kData.first, 64) ||
+                   !setProperty ("Q8BRecoveryBlockCount", q8bV3::dataBlocks (), 64) ||
+                   !setProperty ("Q8BRecoveryInitialize", kOSBooleanTrue))) failure = "Recovery grant publication";
+#endif
   if (failure) {
     IOLog ("Q8B native APFS Data refused: %s\n", failure);
     nativeApfsError (4);
@@ -93,9 +114,13 @@ bool NativeUfsData::start (IOService *provider)
   IOLockLock (gate);
   const bool published = online && !isInactive () && (getState () & kIOServiceRegisteredState);
   if (published) {
+#if __has_include(<Q8BRecoveryBuild.h>)
+    __atomic_store_n (&gRecoveryDevice, this, __ATOMIC_RELEASE);
+#else
     // Matching may already have issued I/O. Keep any failure it reported.
     if (!native_data_persist_errors) __atomic_store_n (&native_data_persist_state, 2, __ATOMIC_RELEASE);
     __atomic_store_n (&gNativeApfsDevice, static_cast<IOService *> (this), __ATOMIC_RELEASE);
+#endif
   }
   IOLockUnlock (gate);
   if (!published) {
@@ -123,6 +148,19 @@ IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 blo
     return kIOReturnNotReady;
   }
   const unsigned index = static_cast<unsigned> (__builtin_ctz (available));
+#if __has_include(<Q8BRecoveryBuild.h>)
+  if (buffer->getDirection () == kIODirectionOut && !gStoreOpen && !failed) {
+    if (!scan.complete ()) {
+      IOLockUnlock (gate);
+      return kIOReturnNotPermitted;
+    }
+    if (!q8bRecovery::enableWrites (stages[index])) failed = true;
+  }
+  if (failed) {
+    IOLockUnlock (gate);
+    return kIOReturnIOError;
+  }
+#endif
   available &= ~(1U << index);
   IOLockUnlock (gate);
 
@@ -131,6 +169,9 @@ IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 blo
   const IOReturn status = nativeApfsTransfer (buffer, block, count, fua, stages[index], done);
   IOLockLock (gate);
   if (status != kIOReturnSuccess) nativeApfsError (5);
+#if __has_include(<Q8BRecoveryBuild.h>)
+  else if (!gStoreOpen && buffer->getDirection () == kIODirectionIn) scan.observe (block, count);
+#endif
   available |= 1U << index;
   IOLockWakeup (gate, &available, !flushers);
   IOLockUnlock (gate);
@@ -138,10 +179,32 @@ IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 blo
   return kIOReturnSuccess;
 }
 
-IOReturn NativeUfsData::flush (bool stopping)
+#if __has_include(<Q8BRecoveryBuild.h>)
+IOReturn NativeUfsData::setProperties (OSObject *properties)
+{
+  if (IOUserClient::clientHasPrivilege (current_task (), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+    return kIOReturnNotPrivileged;
+  auto *request = OSDynamicCast (OSDictionary, properties);
+  if (!request || request->getCount () != 1) return kIOReturnBadArgument;
+  auto *job = OSDynamicCast (OSNumber, request->getObject ("Q8BRecoveryComplete"));
+  if (!job || job->numberOfBits () != 64 || !q8bRecovery::boot.attempt ||
+      job->unsigned64BitValue () != q8bRecovery::boot.attempt) return kIOReturnNotPermitted;
+  return flush (Flush::Complete);
+}
+#endif
+
+IOReturn NativeUfsData::flush (Flush purpose)
 {
   if (!gate) return kIOReturnNotReady;
+  const bool stopping = purpose != Flush::Sync;
   IOLockLock (gate);
+#if __has_include(<Q8BRecoveryBuild.h>)
+  if (purpose == Flush::Complete && (!online || isInactive () ||
+      __atomic_load_n (&gRecoveryDevice, __ATOMIC_ACQUIRE) != this)) {
+    IOLockUnlock (gate);
+    return kIOReturnNotReady;
+  }
+#endif
   ++flushers;
   while (online && available != allocated) IOLockSleep (gate, &available, THREAD_UNINT);
   --flushers;
@@ -151,8 +214,12 @@ IOReturn NativeUfsData::flush (bool stopping)
     // and, on stop, window closure with their final admission check.
     const bool serialize = gNvme.active () && !gHostPanic;
     if (serialize) IOLockLock (gStoreGptLock);
+#if __has_include(<Q8BRecoveryBuild.h>)
+    if (serialize && !gHostPanic && gNvme.flush ()) {
+#else
     if (!gHostPanic && native_ufs_store_sync ()) {
       __atomic_fetch_add (&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
+#endif
       status = kIOReturnSuccess;
     } else {
       nativeApfsError (5);
@@ -160,22 +227,50 @@ IOReturn NativeUfsData::flush (bool stopping)
     }
     if (stopping) {
       __atomic_store_n (&online, false, __ATOMIC_RELEASE);
+#if __has_include(<Q8BRecoveryBuild.h>)
+      const bool writable = gStoreOpen;
+      __atomic_store_n (&gRecoveryDevice, static_cast<NativeUfsData *> (nullptr), __ATOMIC_RELEASE);
+#else
       __atomic_store_n (&gNativeApfsDevice, static_cast<IOService *> (nullptr), __ATOMIC_RELEASE);
       if (native_data_persist_state == 2) __atomic_store_n (&native_data_persist_state, 0, __ATOMIC_RELEASE);
+#endif
       closeNativeApfs ();
+#if __has_include(<Q8BRecoveryBuild.h>)
+      if (purpose == Flush::Complete && (!writable || failed || isInactive () || !q8bRecovery::confirm (stages[0])))
+        status = kIOReturnIOError;
+#endif
     }
     if (serialize) IOLockUnlock (gStoreGptLock);
   }
   IOLockWakeup (gate, &available, false);
   IOLockUnlock (gate);
+#if __has_include(<Q8BRecoveryBuild.h>)
+  if (stopping) removeProperty ("Q8BRecoveryInitialize");
+#endif
   return status;
 }
 
 void NativeUfsData::stop (IOService *provider)
 {
-  flush (true);
+  flush (Flush::Stop);
   IOBlockStorageDevice::stop (provider);
 }
+
+#if __has_include(<Q8BRecoveryBuild.h>)
+// Called from the RAM disk's clean reboot and power-off hook. Stop never
+// synthesizes a completion receipt. A concurrent confirmation owns the GPT
+// lock through its last readback, even after unpublishing the target.
+extern "C" void q8b_recovery_shutdown (void)
+{
+  if (gHostPanic || !gNvme.active () || !__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE)) return;
+  NativeUfsData *disk = __atomic_load_n (&gRecoveryDevice, __ATOMIC_ACQUIRE);
+  if (disk && disk->flush (NativeUfsData::Flush::Stop) == kIOReturnIOError) return;
+  IOLockLock (gStoreGptLock);
+  // The GPT-only trial and a sealed target also need a final controller flush.
+  if (!gHostPanic && !gStoreOpen && !gLogOpen && gNvme.flush ()) q8b_nvme_arm_shutdown ();
+  IOLockUnlock (gStoreGptLock);
+}
+#endif
 
 // Reboot must drain outstanding Data commands through the same barrier
 // as filesystem sync. A stopped device has already drained its commands.

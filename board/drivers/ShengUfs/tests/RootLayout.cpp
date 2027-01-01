@@ -54,6 +54,22 @@ static void expect(const std::function<void()> &change,bool gpt,uint32_t status,
 }
 int main(int argc,char **argv) {
   assert(rootCrc32(reinterpret_cast<const uint8_t *>("123456789"),9)==0xcbf43926);
+  // The shared Recovery and GPT geometry check must reject underflow and
+  // overflow before accessing either the transaction page or the disk tail.
+  for (uint32_t sector : {512U, 4096U}) {
+    const uint64_t scale = 4096 / sector;
+    gNvme.sectorBytes = sector;
+    gNvme.readSectors = [](uint64_t, uint32_t, void *) { assert(false); return false; };
+    gNvme.sectorCount = (q8bV3::kData.first + q8bV3::kLogBlocks + 512) * scale - 1;
+    assert(!q8bV3::readNvmeTables(gScratch));
+    ++gNvme.sectorCount;
+    assert(q8bV3::validNvmeGeometry() && q8bV3::dataBlocks() == 256);
+    gNvme.sectorCount = ((UINT64_C(1) << 32) + 256) * scale;
+    assert(!q8bV3::readNvmeTables(gScratch));
+    gNvme.sectorCount = UINT64_MAX;
+    assert(!q8bV3::readNvmeTables(gScratch));
+  }
+  gNvme = {};
   expect([]{},true,0);
   expect([]{header[16]^=1;},false,0,false);
   expect([]{entries[16]^=1;},false,0,false);

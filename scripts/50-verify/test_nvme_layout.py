@@ -9,6 +9,7 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from nvme_layout import NvmeLayout  # noqa: E402
+from nvme_tcp import target  # noqa: E402
 from ufs_layout import BLOCK, EARLY_LOG, FULL  # noqa: E402
 
 
@@ -50,7 +51,8 @@ class NvmeLayoutTests(unittest.TestCase):
 
     def test_native_headers_tables_and_physical_tail(self):
         for sector in (512, 4096):
-            for count in ((1 << 32) - 1, 1 << 32, (1 << 32) + 1, (1 << 36) + 13):
+            maximum = ((16 << 40) + MIB) // sector - 1
+            for count in ((1 << 32) - 1, 1 << 32, (1 << 32) + 1, maximum):
                 with self.subTest(sector=sector, count=count):
                     layout = NvmeLayout(sector, count)
                     primary, backup = layout.gpt()
@@ -61,6 +63,7 @@ class NvmeLayoutTests(unittest.TestCase):
                     self.assertEqual(EARLY_LOG * BLOCK, 64 * 1024)
                     self.assertLessEqual(len(primary), EARLY_LOG * BLOCK)
                     last = count - 1
+                    self.assertEqual(layout.backup_header_native_lba, last)
                     self.assertEqual(primary[446:454], b"\x00\x00\x02\x00\xee\xff\xff\xff")
                     self.assertEqual(struct.unpack_from("<II", primary, 454), (1, min(last, 0xffffffff)))
                     self.assertEqual(primary[462:510], bytes(48))
@@ -94,12 +97,32 @@ class NvmeLayoutTests(unittest.TestCase):
         for sector in (512, 4096):
             minimum = 17_339 * MIB // sector
             overflow = (1 << 64) // sector
-            for count in (None, True, -1, 0, float(minimum), str(minimum), minimum - 1, overflow):
+            for count in (None, True, -1, 0, float(minimum), str(minimum), minimum - 1):
                 with self.subTest(sector=sector, count=count), self.assertRaises(ValueError):
                     NvmeLayout(sector, count)
             self.assertEqual(NvmeLayout(sector, minimum).data_bytes, MIB)
-            largest = NvmeLayout(sector, overflow - 1)
-            largest.validate_gpt(*largest.gpt())
+            with self.assertRaisesRegex(ValueError, "XNU"):
+                NvmeLayout(sector, overflow - 1)
+            for count in (overflow, overflow + 1, 1 << 64):
+                with self.subTest(sector=sector, count=count), self.assertRaisesRegex(ValueError, "overflow"):
+                    NvmeLayout(sector, count)
+
+    def test_tcp_target_obeys_xnu_aligned_limit_before_planning(self):
+        identity = bytes(range(32))
+        for sector in (512, 4096):
+            limit = (16 << 40) // sector
+            per_mib = MIB // sector
+            for count in (limit, limit + 1, limit + per_mib - 1):
+                with self.subTest(sector=sector, count=count):
+                    layout, actual = target("192.0.2.15", f"{sector}:{count}:{identity.hex()}")
+                    self.assertEqual(actual, identity)
+                    self.assertEqual(layout.aligned_end_4k, 1 << 32)
+                    self.assertEqual((layout.log_first, layout.data_pages), (4_294_958_848, 4_290_528_768))
+                    self.assertEqual(layout.backup_header_native_lba, count - 1)
+                    layout.validate_gpt(*layout.gpt())
+            for count in (limit + per_mib, limit + per_mib + 1, limit * 2):
+                with self.subTest(sector=sector, count=count), self.assertRaisesRegex(ValueError, "XNU"):
+                    target("192.0.2.15", f"{sector}:{count}:{identity.hex()}")
 
     def test_ufs_identity_and_limits_stay_distinct(self):
         for sector in (512, 4096):
@@ -114,7 +137,7 @@ class NvmeLayoutTests(unittest.TestCase):
 
     def test_stale_tail_and_mixed_copies(self):
         for sector in (512, 4096):
-            layout = NvmeLayout(sector, (1 << 33) + 1)
+            layout = NvmeLayout(sector, (4 << 40) // sector + 1)
             other = NvmeLayout(sector, layout.sector_count + 1)
             self.assertEqual(layout.partitions(), other.partitions())
             primary, backup = layout.gpt()
@@ -126,7 +149,7 @@ class NvmeLayoutTests(unittest.TestCase):
 
     def test_readback_damage(self):
         for sector in (512, 4096):
-            layout = NvmeLayout(sector, (1 << 33) + 7)
+            layout = NvmeLayout(sector, (4 << 40) // sector + 7)
             for copy, offset, reason in (
                     (0, 450, "geometry"), (0, 462, "geometry"), (0, 510, "geometry"),
                     (0, sector + 16, "header CRC"), (1, TABLE_BYTES + 16, "header CRC"),
@@ -140,7 +163,7 @@ class NvmeLayoutTests(unittest.TestCase):
 
     def test_resealed_wrong_geometry_identity_or_extra_partition(self):
         for sector in (512, 4096):
-            layout = NvmeLayout(sector, (1 << 33) + 7)
+            layout = NvmeLayout(sector, (4 << 40) // sector + 7)
             # Mutate both copies, including role type, GUID, extent, flags, name and unused slots.
             for region, offsets in (("header", (0, 8, 20, 24, 32, 40, 48, 56, 72)),
                                     ("table", (0, 144, 288, 296, 432, 440, 512, TABLE_BYTES - 1))):

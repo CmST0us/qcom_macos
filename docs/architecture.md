@@ -4,6 +4,10 @@
 
 ## 从目标到交付件
 
+**独立维护链路。** [启动与恢复](./recovery.md)用 [构建图](../scripts/lib/build_plan.py)组合相互独立的 UEFI 维护入口、系统内容读取器和板端制卷环境。离线发布先完全展开系统并生成同版摘要索引。最小联网介质仅含接收端。修复盘携带索引与启动镜像。完整安装盘增加 System 和临时 RAM 运行环境，按选中命名空间的实际几何创建个人卷。RAM 工作区与用户分区分别由 NativeRamBlock 和 NativeUfsData 管理。
+
+[跨重启事务](../board/package/Q8BRecoveryTransaction.h)占用 System 保护区最后一页。固件先确认来源与目标分离，检查完整介质和目标指纹后执行准备。独立内核验证安装代号、控制器、命名空间、双 GPT 原状和边界。制卷工具完成只读复核且设备封闭后，内核发布绑定新容器头的回执。重启后由 [Recovery](../firmware/recovery/media.c) 验证回执并发布 EFI 和分区表。普通内核不编译制卷授权入口。
+
 - [命令行](../scripts/lib/build_cli.py) 基于脚本位置定位仓库。`target select [NAME] [--storage ufs|nvme]` 通过[配置校验](../scripts/lib/board_config.py)后原子保存板型和单盘偏好。原有单行记录默认使用 UFS。选板和存储可各自修改，`--target` 与 `--storage` 临时覆盖选择。`target show --json` 提供 `config`、`settings` 和 `storage`。
 - [Make 入口](../mk/build.mk) 把整组目标交给[参数适配器](../scripts/00-env/build.py)，将 `Q8B_STORAGE`、`BUILD_TARGETS`、`BUILD_FORMAT`、`FLASH_ARGS` 和 `make -n` 转换成相同的 Python 调用。[安装参数](../scripts/lib/install_options.py)校验通道和目标组合。`unixnu install` 和 `unixnu update` 只从本次命令行接收写入许可和设备参数，默认本地预演。
 - [组件计划](../scripts/lib/build_plan.py) 将 `os-release`、`verify-release`、`commissioning-esp` 和 `qemu-boot-health` 展开到所选介质，`both` 合并两条依赖链。设备操作只允许一种介质。正式板型统一为 [q8b_macos27_adreno](../configs/q8b_macos27_adreno_defconfig)，UFS 打包时由 `ufs_config` 补入固定 LUN 0 几何，J3 安装时由 SSD 实际容量和逻辑扇区得出布局。

@@ -134,7 +134,6 @@ static enum usb_request consume_usb_flag(EFI_FILE_PROTOCOL *root, LOGBUF *lb) {
     return st == EFI_NOT_FOUND ? USB_CONSUMED : USB_BLOCKED;
 }
 
-#define EFI_FILE_DIRECTORY 0x10
 
 static int check_usb_assets(EFI_FILE_PROTOCOL *root, LOGBUF *lb) {
     static const CHAR16 *const paths[] = {

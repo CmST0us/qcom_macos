@@ -147,17 +147,33 @@ static bool matches (const uint8_t *header, const uint8_t *entries)
   return matchesEntries (entries, 1, kLog.first);
 }
 
+static bool validNvmeGeometry ()
+{
+  const uint32_t sector = gNvme.sectorBytes;
+  return (sector == 512 || sector == kBlockBytes) && gNvme.readSectors &&
+         gNvme.sectorCount <= UINT64_MAX / sector && gNvme.alignedBlocks () > kData.first + kLogBlocks + 256 &&
+         gNvme.alignedBlocks () <= (UINT64_C (1) << 32);
+}
+
 // Identify Namespace supplies the only trusted read addresses. In particular,
 // the last sector of a 512-byte namespace need not end on a 4 KiB boundary.
+static bool readNvmeTables (uint8_t *scratch)
+{
+  if (!validNvmeGeometry ()) return false;
+  const uint32_t sector = gNvme.sectorBytes;
+  const uint32_t tableSectors = kTableBytes / sector;
+  return gNvme.readSectors (0, tableSectors + 2, scratch) &&
+         gNvme.readSectors (gNvme.sectorCount - 1 - tableSectors, tableSectors + 1,
+                            scratch + kTableBytes + 2 * sector);
+}
+
 static bool readNvmeGpt (uint8_t *scratch)
 {
   static constexpr uint8_t diskId[16] = {
     0xe9, 0xa0, 0x84, 0x0e, 0x4e, 0x93, 0xd8, 0x4f, 0xbc, 0x73, 0x96, 0xb7, 0xc0, 0x83, 0x38, 0xac
   };
+  if (!readNvmeTables (scratch)) return false;
   const uint32_t sector = gNvme.sectorBytes;
-  if ((sector != 512 && sector != kBlockBytes) || !gNvme.readSectors ||
-      gNvme.sectorCount > UINT64_MAX / sector || gNvme.alignedBlocks () <= kData.first + kLogBlocks + 256 ||
-      gNvme.alignedBlocks () > (UINT64_C (1) << 32)) return false;
   const uint32_t scale = kBlockBytes / sector;
   const uint32_t tableSectors = kTableBytes / sector;
   const uint64_t last = gNvme.sectorCount - 1;
@@ -165,8 +181,6 @@ static bool readNvmeGpt (uint8_t *scratch)
   uint8_t *entries = header + sector;
   uint8_t *backup = entries + kTableBytes;
   uint8_t *other = backup + kTableBytes;
-  if (!gNvme.readSectors (0, tableSectors + 2, scratch) ||
-      !gNvme.readSectors (last - tableSectors, tableSectors + 1, backup)) return false;
   if (scratch[510] != 0x55 || scratch[511] != 0xaa || scratch[450] != 0xee ||
       le32 (scratch + 454) != 1 || le32 (scratch + 458) != (last > UINT32_MAX ? UINT32_MAX : last))
     return false;
@@ -203,6 +217,10 @@ static bool mirrorMatches (const uint8_t *header, uint8_t *entries)
 }
 } // namespace q8bV3
 
+#if __has_include(<Q8BRecoveryBuild.h>)
+#include "Q8BRecoveryStorage.h"
+#endif
+
 // Validate the LUN 0 GPT before reading SHNGROOT. A damaged split layout must never
 // fall back to the legacy partition search. The manifest has its own status below.
 static bool findRootPartition (RootLayout *layout, const char **why)
@@ -210,6 +228,20 @@ static bool findRootPartition (RootLayout *layout, const char **why)
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
   if (gNvme.active ()) {
+#if __has_include(<Q8BRecoveryBuild.h>)
+    // An approved install binds the original tables as opaque bytes. Until
+    // EFI publishes the new layout no partition address may come from them.
+    if (q8bRecovery::boot.attempt) {
+      if (!q8bRecovery::prepare (gScratch)) {
+        *why = "Recovery transaction, disk identity or original GPT";
+        return false;
+      }
+      layout->q8bV3 = true;
+      layout->userdataFirst = q8bV3::kSystem.first;
+      layout->userdataLast = q8bV3::kSystem.last;
+      return true;
+    }
+#endif
     if (!q8bV3::readNvmeGpt (gScratch)) {
       *why = "NVMe primary/backup GPT or namespace geometry";
       return false;

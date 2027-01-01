@@ -892,6 +892,24 @@ function closure(roots, neighbours) {
 }
 const upstream = roots => closure(roots, id => index.get(id).needs);
 const labels = {proven:"已验证", done:"已验收", ready:"可开始", working:"进行中", pending:"待前置", review:"待复核", unsupported:"不支持"};
+// 工程记录随代码提交。手动排期、核验结果和笔记继续沿用本地计划。
+const engineering = {
+  "usb-boot": ["QEMU", "EDK II 从外部 FAT 默认入口冷启，已覆盖无盘、双盘和单盘。Q8B 原厂固件本轮仅枚举到内置 SSD，待插入实体 U 盘复验。", "../scripts/50-verify/verify-qemu-recovery.py"],
+  "recovery-menu": ["QEMU", "17 次外部冷启覆盖目标选择、取消、首装和修复。图形、键盘、指针和串口共用菜单状态机。", "../firmware/recovery/test_menu.c"],
+  "apfs-lab": ["真机", "Q8B 从内盘临时 EFI 启动恢复内核。两次隔离制卷返回 65,536 和 131,328 块，均通过 fsck 和只读重挂，完成后正常重启。", "./milestones.md#板端-apfs-隔离制卷"],
+  "template": ["真机", "26C5035r 完整模板已在 256 MiB、513 MiB 文件后端核对目录、属主、权限、链接、ACL、扩展属性和摘要。", "../board/runtime/q8b_recovery_data.c"],
+  "manifest": ["宿主", "发行清单绑定系统、启动镜像、固件及七个恢复组件的长度和摘要。板端制卷介质无需预制个人卷。", "../scripts/lib/recovery_media.py"],
+  "chunks": ["宿主", "正式 XZ 已展开到离线 FAT32 镜像。17 个系统文件共 2,099 片，摘要表 67,168 字节。", "../scripts/lib/recovery_content.py"],
+  "portable-kit": ["Linux", "仅挂载交付目录，在只读、离线 Linux 容器通过 SN530 首装与更新预演，分别核验 2,176 和 2,165 条记录。", "../scripts/lib/recovery_kit.py"],
+  "data-window": ["QEMU", "恢复内核将 RAM Data 与目标分开。板端授权绑定控制器、命名空间、几何和安装代号，跨重启用模拟回执验证。", "../board/drivers/ShengUfs/Q8BRecoveryStorage.h"],
+  "local-install": ["QEMU", "36 次冷启覆盖 512 B 和 4Kn 的准备、模拟制卷回执、发布与中断续接。28 个拒绝场景的实际写入量均为零。", "../scripts/50-verify/verify-qemu-provision.py"],
+  "repair": ["QEMU", "两种扇区的损坏 EFI 已重建，合成盘各写入 8 MiB，保留 Data。目标 System 损坏时拒写。", "../scripts/50-verify/verify-qemu-recovery.py"],
+  "media-tool": ["宿主", "Windows、Linux 和 macOS 共用制盘工具。模拟设备已覆盖身份变化、扩容、短写、刷新和回读异常。", "../scripts/lib/recovery_usb.py"],
+  "slot-migration": ["宿主", "两个 192 MiB 槽和两个独立状态簇可放入 512 MiB ESP。实测正式载荷与模拟管理器的 FAT32 簇链和空间。", "../scripts/lib/boot_slot_media.py"],
+  "candidate": ["宿主", "双状态页、候选试启次数、写入中断和双回执均有独立测试。", "../firmware/loader/test_boot_slots.c"],
+  "geometry": ["宿主", "共用布局按实盘容量计算 GPT 与 Data。原 UFS 的 GPT 和 XML 逐字节兼容。", "../scripts/lib/storage_geometry.py"],
+  "transaction": ["模型", "TLC 已探索 13,410 个不同状态。模型覆盖中断、重试和 Data 写入范围。", "../specs/tla/RecoveryInstall.tla"]
+};
 const key = "q8b-storage-plan-v1";
 function freshPlan() {
   return { format: key, planned: ["usb-boot", "apfs-lab"], records: {} };
@@ -985,6 +1003,7 @@ function taskState(task) {
   const entry = plan.records[task.id];
   if (entry?.accepted) return entry.outcome === "unavailable" ? "unsupported" : "done";
   if (checksPassed(task,entry)) return "review";
+  if (engineering[task.id]) return "working";
   if (!ready(task)) return "pending";
   return entry?.checks.length || entry?.outcome ? "working" : "ready";
 }
@@ -1459,6 +1478,14 @@ function basis(group) {
 function progress(done,total) {
   return `<div class="progress-bar" aria-hidden="true"><i style="width:${total ? 100*done/total : 0}%"></i></div>`;
 }
+function engineeringNote(id) {
+  const evidence = engineering[id];
+  if (!evidence) return "";
+  const [where, message, source] = evidence;
+  return `<h3>工程进展<small>${where} · 2027-01-01</small></h3>
+    <p class="callout">${message}</p>
+    <div class="sources"><a href="${source}" target="_blank" rel="noopener">查看实现${icon("open")}</a></div>`;
+}
 function groupDetails(id) {
   const group = groups[id];
   const list = visibleMembers(id);
@@ -1504,6 +1531,7 @@ function taskDetails(id) {
       ${task.verified ? "" : action("toggle",planned ? "移出本轮" : "加入本轮",planned ? "minus" : "plus", !planned)}
       ${action("locate","图中定位","locate")}
     </div>
+    ${engineeringNote(id)}
     <h3>${task.verified ? "已有实测" : "验收条件"}<small>${task.verified ? "项目记录" : checked + " / " + task.checks.length}</small></h3>
     <div class="block">${checks}</div>${choices}
     ${task.verified ? "" : `<p class="callout">${why}</p>
@@ -1523,7 +1551,7 @@ function planDetails() {
   const waiting = plan.planned.filter(id => !ready(index.get(id))).length;
   const checked = plan.planned.filter(id => accepted(id)).length;
   return `<h2>本轮计划</h2>
-    <p class="summary">建议先并行验证外部冷启与隔离制卷，随后在空白 SN530 上汇合。</p>
+    <p class="summary">已有 ${Object.keys(engineering).length} 项任务记录工程进展。点击任务查看实测环境和待验条件。</p>
     <h3>本轮任务<small>${checked} / ${plan.planned.length} 项已验收</small></h3>
     ${progress(checked,plan.planned.length)}
     ${picks || '<p class="small">在任务详情中点击「加入本轮」即可安排。</p>'}

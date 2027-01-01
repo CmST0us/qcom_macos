@@ -20,7 +20,12 @@ else
     extra=(--data-ramdisk "$seed" --trust-cache "$BUILD_DIR/data-boot/runtime/original.trustcache")
 fi
 out="$BUILD_DIR/data-boot/unixnu"
-if [ "${Q8B_BUILD_ADRENO:-0}" = 1 ]; then
+if [ "${Q8B_RECOVERY_BUILD:-0}" = 1 ]; then
+    [[ -n "$seed" && "${Q8B_BUILD_ADRENO:-0}" = 0 && "${Q8B_BOOT_BENCH:-0}" = 0 ]] ||
+        die "Recovery 只使用独立 RAM Data 内核"
+    out="$BUILD_DIR/recovery/unixnu"
+    export CPATH="$BOARD_DIR/package/Recovery"
+elif [ "${Q8B_BUILD_ADRENO:-0}" = 1 ]; then
     out="$BUILD_DIR/adreno/unixnu"
     if [ "${Q8B_BOOT_BENCH:-0}" = 1 ]; then out="$BUILD_DIR/commissioning/unixnu"; fi
     export Q8B_ADRENO_FIRMWARE="$Q8B_DL_DIR/q8b-adreno"
@@ -33,7 +38,7 @@ opts=(-D "$BOARD_DIR" --out "$out" --local-module "driver:RamBlock=$provider")
     --kernelcache "$IPSW_DIR/kernelcache.decompressed" ${extra[@]+"${extra[@]}"}
 python3 - "$UNIXNU_DIR" "$work" "$seed" <<'PY'
 from pathlib import Path
-import hashlib, json, sys
+import hashlib, json, os, sys
 tree, work = map(Path, sys.argv[1:3])
 directory = work / 'kernel'
 mapping = json.loads((directory / 'kernel.map.json').read_text())
@@ -61,4 +66,10 @@ for path in [work / '.config', work / 'tree/build/xnu/owner-data-volume.h', work
     if volume.encode() not in path.read_bytes():
         raise SystemExit(f"Data UUID mismatch in {path.name}")
 print(f"Q8B kernel Data UUID {volume}")
+if os.environ.get("Q8B_RECOVERY_BUILD") == "1":
+    image = (directory / "kernel.macho").read_bytes()
+    for marker in (b"q8b-recovery", b"Q8BRecoveryInitialize", b"Q8BRecoveryComplete",
+                   b"writable RAM Data online", b"[q8b-nvme-pcie]"):
+        if marker not in image:
+            raise SystemExit(f"Recovery kernel lacks {marker!r}")
 PY

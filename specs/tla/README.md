@@ -1,6 +1,6 @@
 # TLA+ 完备性校验规约说明
 
-TLA+ 用于**设计期完备性校验**。TLC 穷举下列 20 个有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
+TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达状态，检查不变量、动作顺序、死锁和给定假设下的活性。实际枚举、传输、重启、恢复及桌面交互需要真机证据。原有 UEFI `Q8BFastboot.efi` 直接解析磁盘 GPT，执行块对齐与容量校验。
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
@@ -89,6 +89,10 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 20 个有限模型的
 - `Update` 从盘上读取主备 GPT v3 和完整的 4096 B NXSB，校验容器头、块大小与容量。系统全部匹配后只写 ESP，最后复核双表并逐字节比对操作前读到的 NXSB。允许已安装卷拥有自己的容器身份和事务号，同次操作中的任一变化均使更新验收失败。更新路径无需打开首装 Data 镜像。
 
 `Use` 覆盖三种布局的主机与运行时访问。双系统开发路径要求操作前备份，按 `bps=512` 挂载 ESP，进入运行阶段前卸载并解除 loop 绑定。双系统保护 Ubuntu 和主备 GPT，三种布局都保护 SPI-NOR、XBL 和 UEFI。
+
+## 跨重启安装与恢复
+
+[RecoveryInstall](./RecoveryInstall.tla) 与 [TLC 配置](./RecoveryInstall.cfg) 覆盖介质选择、授权、内容核验、Data 初始化、EFI 和双 GPT 发布、故障停止与重试。[实现对照](../../scripts/lib/verify_recovery_install.py) 检查 EFI、制卷工具和分区脚本使用的一致边界。故意削弱写入或发布顺序的反例见[回归测试](../../scripts/50-verify/test_recovery_install_tla.py)。独立 EFI 启动与真实写入量另用 [QEMU](../../scripts/50-verify/verify-qemu-provision.py) 检查。
 
 ## 独立 NVMe 启动与持久化
 

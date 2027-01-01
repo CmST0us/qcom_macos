@@ -1408,3 +1408,16 @@ QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘�
 | Adreno 原生驱动 | [Adreno 690 原生 Metal 与 DPU 零拷贝直扫](./adreno-metal-display.md) 已在真机上运行。后续扩展显示模式、频率管理与睡眠恢复。 | 对照 GPU 着色结果和屏幕输出，分别实测显示模式切换、热插拔及睡眠后的再次提交。 |
 
 串口与 UFS 诊断通道保留到原生驱动能独立排障。硬件加速用同一组 Core Animation 场景同软件输出比对。TLA+ 用于设计期复核所有权、错误恢复和发布顺序。
+
+## 板端 APFS 隔离制卷
+
+2027-01-01，原厂 UEFI 6.0.260818，Q8B 16 GiB，J3 的 WD PC SN530 为 1,000,215,216 个 512 B 扇区。固件未枚举到外置盘。通过有线 Fastboot 临时放入 [Q8BApfsLab.efi](../firmware/recovery/lab.c)，从现有 ESP 手工执行。实验程序只读取 J3 的 GPT、日志与 System，用独立恢复内核提供 RAM Data。
+
+首轮只有 NVMe 就绪及重启记录。第二轮用恢复专用只发串口把 [launchd 制卷工具](../board/runtime/q8b_recovery_data.c) 的步骤和块数送到宿主。EFI 为 165,451,264 字节，SHA-256 为 `8513afe449915522f95a4f2163e6118df8546f71f0b1374ebd5e1d6929d44cff`，内核为 `829dd22c6d07d24d21e8efce898163a5dfb04dc53e7f82cd8ff549ecf32c7277`。
+
+| 文件后端 | 4 KiB 块数 | 校验 |
+|---|---:|---|
+| 256 MiB | 65,536 | 原生格式化、模板恢复、卸载、检查点、fsck、只读重挂、逐项核对和卸载通过 |
+| 513 MiB | 131,328 | 同一套检查通过 |
+
+两次均从只读 System 的 `System/Library/Templates/Data` 取完整目录树，校验权限、属主、ACL、链接和扩展属性，固定模板摘要为 `1c69340c75ca59a9912b96ac16112bdd37a7f602ce4b6844c22a946531f509c3`。串口依次返回 `verified value=65536`、`verified value=131328`、`complete value=2` 和 `restart value=1`，随后重新进入 UEFI Shell。现场摘要保存在 `out/reports/recovery-apfs-lab.log`。这轮的制卷对象均为 RAM 内的文件。外部介质和实盘安装分别记录。

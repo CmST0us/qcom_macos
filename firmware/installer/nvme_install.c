@@ -2,6 +2,9 @@
  * local discovery only. Only the local console can select a deployment plan. */
 #include "nvme_install.h"
 #include "nvme_tcp.h"
+#ifdef Q8B_RECOVERY
+#include "../recovery/storage.h"
+#endif
 
 #define TRY(call) do { EFI_STATUS status_ = (call); if (status_) return status_; } while (0)
 #define REQUIRE(condition) do { if (!(condition)) return EFI_INVALID_PARAMETER; } while (0)
@@ -11,6 +14,12 @@ static EFI_SYSTEM_TABLE *system_table;
 static EFI_BOOT_SERVICES *bs;
 static EFI_BLOCK_IO_PROTOCOL *disk;
 static EFI_BLOCK_IO_MEDIA media;
+static EFI_HANDLE target_handle;
+static UINT32 target_nsid;
+#ifdef Q8B_RECOVERY
+static struct recovery_identity current_identity;
+static CHAR16 target_model[41];
+#endif
 static UINT8 *incoming, *readback;
 static UINT64 data_pages, data_lba, written;
 static UINT8 fingerprint[32], approved[32], data_header[NVME_PLAN_BLOCK];
@@ -128,6 +137,8 @@ static EFI_STATUS identify(void) {
     }
     bs->FreePool(handles);
     if (found != 1) return EFI_NOT_FOUND;
+    target_handle = target.handle;
+    target_nsid = nsid;
     TRY(bs->HandleProtocol(target.handle, (EFI_GUID *)&gEfiBlockIoProtocolGuid, (void **)&disk));
     REQUIRE(disk && disk->Media && disk->ReadBlocks && disk->WriteBlocks && disk->FlushBlocks);
     media = *disk->Media;
@@ -137,7 +148,7 @@ static EFI_STATUS identify(void) {
     UINT64 sectors = media.LastBlock + 1;
     UINT64 full_mib = sectors / ((1 << 20) / sector);
     UINT64 first = q8b_full[Q8B_DATA].first_4k;
-    REQUIRE(full_mib > first / 256 + 33);
+    REQUIRE(full_mib > first / 256 + 33 && full_mib <= (1ULL << 24));
     data_pages = (full_mib - 33) * 256 - first;
     data_lba = first * (4096 / sector);
     REQUIRE(data_pages <= UINT32_MAX);
@@ -154,7 +165,13 @@ static EFI_STATUS identify(void) {
     identity.sector = sector;
     identity.nsid = nsid;
     UINT16 temperature = 0;
+#ifdef Q8B_RECOVERY
+    EFI_STATUS status = nvme_probe_info(bs, &target, identity.serial, &temperature, target_model);
+    memset(&current_identity, 0, sizeof(current_identity));
+    if (!status) nvme_digest(identity.serial, sizeof(identity.serial), current_identity.controller);
+#else
     EFI_STATUS status = nvme_probe_controller(bs, &target, identity.serial, &temperature);
+#endif
     if (status) {
         /* A namespace without EUI-64 needs a successful Identify Controller. */
         UINT64 eui;
@@ -169,6 +186,10 @@ static EFI_STATUS identify(void) {
     nvme_digest(readback, backup + sector, identity.primary);
     TRY(blocks(sectors - backup / sector, backup, readback, 0));
     nvme_digest(readback, backup, identity.backup);
+#ifdef Q8B_RECOVERY
+    memcpy(current_identity.primary, identity.primary, 32);
+    memcpy(current_identity.backup, identity.backup, 32);
+#endif
     nvme_digest(&identity, sizeof(identity), fingerprint);
     memset(&identity, 0, sizeof(identity));
     print(u"Q8B J3 NSID ");
@@ -304,6 +325,21 @@ static EFI_STATUS transfer(UINT32 mode) {
     return nvme_tcp_send(&written, sizeof(written));
 }
 
+static EFI_STATUS wired(UINT32 mode, const CHAR16 *source, const CHAR16 *peer, const CHAR16 *digest) {
+    EFI_IPv4_ADDRESS local, remote;
+    REQUIRE(nvme_address(source, &local) && nvme_address(peer, &remote) &&
+            !boot_log_equal(&local, &remote, sizeof(local)) && nvme_parse_hash(digest, approved));
+    TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
+    print(mode == NVME_PLAN_INSTALL ? u"Q8B install " : u"Q8B update ");
+    hex_digest(approved);
+    print(u"\r\n");
+    EFI_STATUS result = nvme_tcp_open(system_table, local, remote);
+    if (!result) result = transfer(mode);
+    nvme_tcp_close();
+    return result;
+}
+
+#ifndef Q8B_RECOVERY
 /* UEFI Shell 2.x EFI_SHELL_PARAMETERS_PROTOCOL, first two fields. */
 static EFI_GUID shell_guid = {
     0x752f3136, 0x4e16, 0x4fdc, {0xa2, 0x2a, 0xe5, 0xf4, 0x68, 0x12, 0xf4, 0xca}
@@ -332,18 +368,57 @@ static EFI_STATUS run(EFI_HANDLE image) {
     if (word(args[1], u"install")) mode = NVME_PLAN_INSTALL;
     else if (word(args[1], u"update")) mode = NVME_PLAN_UPDATE;
     else return EFI_INVALID_PARAMETER;
-    EFI_IPv4_ADDRESS local, remote;
-    REQUIRE(nvme_address(args[2], &local) && nvme_address(args[3], &remote) &&
-            !boot_log_equal(&local, &remote, sizeof(local)) && nvme_parse_hash(args[4], approved));
-    TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
-    print(mode == NVME_PLAN_INSTALL ? u"Q8B install " : u"Q8B update ");
-    hex_digest(approved);
-    print(u"\r\n");
-    EFI_STATUS result = nvme_tcp_open(system_table, local, remote);
-    if (!result) result = transfer(mode);
-    nvme_tcp_close();
-    return result;
+    return wired(mode, args[2], args[3], args[4]);
 }
+#else
+static EFI_STATUS flush_disk(void) {
+    return same_disk() ? disk->FlushBlocks(disk) : BOOT_LOG_MEDIA_CHANGED;
+}
+
+static EFI_STATUS revalidate(const struct q8b_recovery_disk *selected) {
+    EFI_HANDLE old = target_handle;
+    UINT32 generation = media.MediaId;
+    TRY(identify());
+    if (old != target_handle || generation != media.MediaId || selected->nsid != target_nsid ||
+        selected->sector != media.BlockSize || selected->sectors != media.LastBlock + 1 ||
+        selected->data_blocks != data_pages || !boot_log_equal(selected->fingerprint, fingerprint, 32))
+        return BOOT_LOG_MEDIA_CHANGED;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS run(EFI_HANDLE image) {
+    TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
+    print(u"Q8B Recovery started\r\n");
+    for (;;) {
+        struct q8b_recovery_disk selected = {0};
+        struct q8b_recovery_choice choice;
+        EFI_STATUS status = identify();
+        const struct recovery_identity initial = current_identity;
+        struct recovery_io io = {target_handle, incoming, readback, blocks, flush_disk, revalidate, &initial};
+        if (!status) {
+            selected.nsid = target_nsid;
+            selected.sector = media.BlockSize;
+            selected.sectors = media.LastBlock + 1;
+            selected.data_blocks = data_pages;
+            memcpy(selected.fingerprint, fingerprint, 32);
+            memcpy(selected.model, target_model, sizeof(target_model));
+            selected.installed = recovery_installed(bs, &selected, &io);
+        }
+        if (!q8b_recovery_menu(system_table, status ? NULL : &selected,
+                               recovery_has_files(bs, image, status ? NULL : &selected, &io), &choice))
+            return EFI_DEVICE_ERROR;
+        if (choice.mode == Q8B_RECOVERY_EXIT) return EFI_SUCCESS;
+        if (choice.mode == Q8B_RECOVERY_PROBE) continue;
+        if (status) return status;
+        TRY(revalidate(&selected));
+        if (choice.mode == Q8B_RECOVERY_TCP_INSTALL || choice.mode == Q8B_RECOVERY_TCP_UPDATE) {
+            UINT32 mode = choice.mode == Q8B_RECOVERY_TCP_INSTALL ? NVME_PLAN_INSTALL : NVME_PLAN_UPDATE;
+            return wired(mode, choice.local_ip, choice.peer_ip, choice.digest);
+        }
+        return recovery_local(system_table, image, choice.mode, &selected, &io);
+    }
+}
+#endif
 
 EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     system_table = system;

@@ -12,6 +12,16 @@
 #include <kern/thread.h>
 #include "BootTime.h"
 
+#if __has_include(<Q8BRecoveryBuild.h>)
+#include <Q8BRecoveryBuild.h>
+#include "Q8BNvmeHost.h"
+#if __has_include(<Q8BNativeData.h>)
+#error Recovery requires the RAM Data provider
+#endif
+extern "C" volatile uint32_t native_ram_block_ready;
+extern "C" volatile uint64_t native_ram_block_bytes;
+#endif
+
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void source_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 extern "C" void source_storage_ufs_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");
@@ -71,6 +81,9 @@ extern "C" void q8b_storage_services(unsigned events)
 
 static void startup_mark(const char *stage)
 {
+#if __has_include(<Q8BRecoveryBuild.h>)
+    q8b_recovery_uart(stage, native_ufs_root_step);
+#endif
     if (!startup_probe_enabled) return;
     printf("SourceStorage: startup %s\n", stage);
     boot_log_checkpoint(stage);
@@ -301,17 +314,8 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     return storageParent;
 }
 
-static void start_data_disk(IOService *provider)
+static void start_data_disk(IOService *provider, const char *name)
 {
-#if __has_include(<Q8BNativeData.h>)
-    const char *name = "NativeUfsData";
-#else
-    IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
-    const bool seed = map && (map->getProperty("PackedRAMDisk") || map->getProperty("RAMDisk"));
-    OSSafeReleaseNULL(map);
-    if (!seed) return;
-    const char *name = "NativeRamBlock";
-#endif
     IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName(name));
     if (!disk) panic("SourceStorage: cannot allocate %s", name);
     const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" :
@@ -390,7 +394,24 @@ extern "C" void native_source_storage_start(void)
               native_ufs_root_failure ? native_ufs_root_failure : "no reason recorded");
     printf("SourceStorage: %s started through public IOStorageFamily interface\n", transport);
     startup_mark("data-start");
-    start_data_disk(nativeApfs ? storageDriver : provider);
+#if __has_include(<Q8BNativeData.h>)
+    start_data_disk(storageDriver, "NativeUfsData");
+#else
+    IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+    const bool seed = map && (map->getProperty("PackedRAMDisk") || map->getProperty("RAMDisk"));
+    OSSafeReleaseNULL(map);
+    if (seed) start_data_disk(provider, "NativeRamBlock");
+#if __has_include(<Q8BRecoveryBuild.h>)
+    // NativeUfs has already authenticated the boot mode and verified System.
+    // Only the RAM disk supplies the boot volume. The auxiliary disk is a
+    // child of the selected NVMe transport and has its own admission checks.
+    uint64_t recovery = 0;
+    if (!seed || !native_ram_block_ready || native_ram_block_bytes != (10ULL << 30) ||
+        !PE_parse_boot_argn("q8b-recovery", &recovery, sizeof(recovery)) || (recovery != 1 && recovery != 2))
+        panic("SourceStorage: Recovery RAM Data unavailable");
+    if (recovery == 1) start_data_disk(storageDriver, "NativeUfsData");
+#endif
+#endif
     if (&sheng_software_aes_probe) sheng_software_aes_probe();
     if (&native_keystore_probe) native_keystore_probe();
     // The selected log area exists from here on. The writer only runs with log=1.

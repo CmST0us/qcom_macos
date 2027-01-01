@@ -71,6 +71,7 @@ static EFI_STATUS root_open(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out,
     if (volume->adt.length && same_path(path, Q8B_KERNEL_PATH u".adt")) entry = &volume->adt;
     if (volume->trust.length && same_path(path, Q8B_KERNEL_PATH u".trustcache")) entry = &volume->trust;
     if (volume->addon.length && same_path(path, Q8B_KERNEL_PATH u".gpuaddon")) entry = &volume->addon;
+    if (volume->vroot.length && same_path(path, Q8B_KERNEL_PATH u".vroot")) entry = &volume->vroot;
     if (entry) {
         if (!entry->data || entry->opened) return EFI_NOT_READY;
         entry->opened = 1;
@@ -79,6 +80,7 @@ static EFI_STATUS root_open(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out,
         return EFI_SUCCESS;
     }
     /* Never fall back to a similarly named installed kernel on a FAT volume. */
+    if (!volume->esp_root) return EFI_NOT_FOUND;
     static const CHAR16 *const sidecars[] = {
         Q8B_KERNEL_PATH u".adt", Q8B_KERNEL_PATH u".trustcache",
         Q8B_KERNEL_PATH u".gpuaddon", Q8B_KERNEL_PATH u".vroot"
@@ -101,9 +103,11 @@ static EFI_STATUS open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs, EFI_FILE_PROT
     struct kernel_volume *volume = OWNER(fs, fs);
     if (!root) return EFI_INVALID_PARAMETER;
     if (volume->esp_root) return EFI_NOT_READY;
-    EFI_STATUS st = volume->esp->OpenVolume(volume->esp, &volume->esp_root);
-    if (st != EFI_SUCCESS) return st;
-    if (!volume->esp_root) return EFI_DEVICE_ERROR;
+    if (volume->esp) {
+        EFI_STATUS st = volume->esp->OpenVolume(volume->esp, &volume->esp_root);
+        if (st != EFI_SUCCESS) return st;
+        if (!volume->esp_root) return EFI_DEVICE_ERROR;
+    }
     *root = &volume->root;
     return EFI_SUCCESS;
 }
@@ -123,12 +127,15 @@ EFI_STATUS kernel_volume_install(struct kernel_volume *volume) {
     init_file(volume, &volume->adt, u"kernel.macho.adt");
     init_file(volume, &volume->trust, u"kernel.macho.trustcache");
     init_file(volume, &volume->addon, u"kernel.macho.gpuaddon");
+    init_file(volume, &volume->vroot, u"kernel.macho.vroot");
     return volume->bs->InstallProtocolInterface(&volume->handle,
             (EFI_GUID *)&gEfiSimpleFileSystemProtocolGuid, 0, &volume->fs);
 }
 
 void kernel_volume_close(struct kernel_volume *volume) {
-    struct kernel_file *entries[] = { &volume->kernel, &volume->adt, &volume->trust, &volume->addon };
+    struct kernel_file *entries[] = {
+        &volume->kernel, &volume->adt, &volume->trust, &volume->addon, &volume->vroot
+    };
     for (UINTN i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
         if (entries[i]->data) volume->bs->FreePool(entries[i]->data);
         entries[i]->data = NULL;

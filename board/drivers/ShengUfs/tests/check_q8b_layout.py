@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Run the kernel's GPT, Data and log paths on in-memory UFS and NVMe devices."""
 from pathlib import Path
+from hashlib import sha256
 import os
 import shutil
 import struct
@@ -154,6 +155,32 @@ def superblock(*, oid=1, xid=23, kind=0x80000001, subtype=0, magic=b"NXSB", size
     return bytes(page)
 
 
+def check_recovery(work, compiler, crypto, package):
+    binary = work / "Q8BRecovery"
+    subprocess.run([*compiler, "-pthread", "-I", package / "Recovery", TESTS / "Q8BRecovery.cpp",
+                    *crypto, "-o", binary], check=True, timeout=60)
+    for sector, nsid in ((512, 7), (4096, 0xfffffffe)):
+        # A single MiB of Data plus an unaligned physical tail. Construct the
+        # records independently of the kernel's C++ structs and checksum code.
+        disk = NvmeLayout(sector, (17339 << 20) // sector + 3)
+        assert disk.data_pages == 256
+        primary, backup = disk.gpt()
+        nx = superblock(blocks=disk.data_pages)
+        serial = b"TEST NVME".ljust(20)
+        fields = struct.pack("<4QII", 0xfedcba9876543210, disk.sector_count, disk.store_first,
+                             disk.data_pages, sector, nsid)
+        hashes = b"".join(sha256(data).digest() for data in (serial, bytes(len(primary)), bytes(len(backup))))
+        system = bytes.fromhex("043253b8efad44296ed65cfe0b53cdc0a0363c82f80e0376470b35d08ef67178")
+        indexes = system + sha256(b"boot index").digest()
+        records = []
+        for phase, digest in ((1, bytes(32)), (2, sha256(nx).digest())):
+            body = struct.pack("<8sII", b"Q8BREC01", 1, phase) + fields + hashes + indexes + digest + bytes(3816)
+            assert len(body) == 4064
+            records.append(body + sha256(body).digest())
+        subprocess.run([binary], input=b"".join([*records, serial, primary, backup, nx]), check=True, timeout=30)
+    print("PASS: Recovery RAM Data isolation, blank scan, NVMe transaction and orderly shutdown", flush=True)
+
+
 def main():
     primary, backup = FULL.gpt()
     original = primary[BLOCK:] + backup
@@ -215,6 +242,7 @@ def main():
         print("PASS: NVMe GPT write protection, APFS Data and previous boot logs on 512 B and 4Kn", flush=True)
         print(f"PASS: Q8B GPT v3, {len(invalid)} malformed tables, {len(bad_nx)} invalid NXSBs, "
               "native APFS publication, volume lookup, direct I/O, log isolation and legacy layouts", flush=True)
+        check_recovery(work, compiler, crypto, package)
 
         # Exercise the separate development RAM module only in its own binary.
         ramblock = prepare_ramblock(work)

@@ -37,10 +37,17 @@
 +
    void attachStore() {
      if (!gate) return;
-@@ -392,4 +407,13 @@
+@@ -392,4 +407,20 @@
  OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
 
++#if __has_include(<Q8BRecoveryBuild.h>)
++extern "C" void q8b_recovery_shutdown(void);
++#endif
 +extern "C" void q8b_save_checkpoint(int poweroff) {
++#if __has_include(<Q8BRecoveryBuild.h>)
++  q8b_recovery_shutdown();
++  return;
++#endif
 +  if (poweroff) return; // Only an orderly reboot publishes the RAM checkpoint.
 +  NativeRamBlock *disk = __atomic_exchange_n(&checkpointDisk, nullptr, __ATOMIC_ACQ_REL);
 +  if (disk) {
@@ -51,7 +58,7 @@
 +
  bool NativeRamBlock::start(IOService *provider)
  {
-@@ -504,4 +528,41 @@
+@@ -504,4 +535,41 @@
      if (!published) return false;
      IOLog("[Q8B] RAM Data registered as Virtual Interface / RAM\n");
 +  }

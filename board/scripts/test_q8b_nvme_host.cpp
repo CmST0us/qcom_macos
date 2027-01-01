@@ -34,7 +34,7 @@ using namespace q8b_nvme;
 constexpr uint64_t dmaPa = 0x41000000;
 constexpr uintptr_t bar0 = 0x10000000;
 alignas(kCpuPage) uint8_t ram[kDmaBytes];
-uint32_t sector, mdts, writes, flushes, operations, binds;
+uint32_t sector, mdts, expectedNsid, writes, flushes, operations, binds;
 uint64_t sizeBytes, clockUs;
 bool prepared;
 thread_local bool panicMode;
@@ -133,7 +133,7 @@ uint32_t word(const uint8_t *data) {
 
 void inspectCommand(const uint8_t *sq) {
     const uint32_t opcode = sq[0];
-    assert(word(sq + 4) == 7);
+    assert(word(sq + 4) == expectedNsid);
     if (opcode == 0) {
         ++flushes;
         return;
@@ -336,12 +336,35 @@ struct Platform {
 #define Q8B_NVME_HOST_TEST
 #include "../package/Q8BNvmeHost.cpp"
 
+static void checkSerial(bool available) {
+    std::string expected = profile == "tail-serial" ? std::string(19, ' ') + '~' : "Q8BTEST";
+    expected.resize(20, ' ');
+#ifdef Q8B_NVME_RECOVERY
+    const auto before = operations;
+    uint8_t output[22];
+    std::memset(output, 0xa5, sizeof(output));
+    assert(!q8b_nvme_recovery_serial(nullptr));
+    assert(q8b_nvme_recovery_serial(output + 1) == available);
+    assert(output[0] == 0xa5 && output[21] == 0xa5 && operations == before);
+    if (available) assert(!std::memcmp(output + 1, expected.data(), 20));
+    else assert(std::all_of(output + 1, output + 21, [](uint8_t byte) { return byte == 0; }));
+    if (controller.ready()) return;
+#else
+    (void)available;
+#endif
+    // The ordinary host and retired or failed controllers retain no SN.
+    const auto *first = reinterpret_cast<const uint8_t *>(&controller);
+    const auto *last = first + sizeof(controller);
+    assert(std::search(first, last, expected.begin(), expected.end()) == last);
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 5);
+    assert(argc == 5 || argc == 6);
     sector = uint32_t(std::stoul(argv[1]));
     sizeBytes = std::stoull(argv[2]);
     mdts = uint32_t(std::stoul(argv[3]));
     const std::string scenario = argv[4];
+    expectedNsid = argc == 6 ? uint32_t(std::stoul(argv[5])) : 7;
     profile = scenario;
     emulateDrive = scenario == "sn530" || scenario == "other" || scenario == "reject" || scenario == "preconfigured";
     if (scenario == "preconfigured") {
@@ -351,6 +374,7 @@ int main(int argc, char **argv) {
     thermalValue = (354u << 16) | 356;
     uint32_t reported = 0, nsid = 0, commandBlocks = 0;
     uint64_t sectors = 0;
+    checkSerial(false);
     assert(!q8b_nvme_flush() && !q8b_nvme_start(nullptr, &sectors, &nsid, &commandBlocks));
     assert(!q8b_nvme_start(&reported, &sectors, &nsid, nullptr));
     panicMode = true;
@@ -360,13 +384,25 @@ int main(int argc, char **argv) {
     const bool started = q8b_nvme_start(&reported, &sectors, &nsid, &commandBlocks);
     if (scenario == "multiple" || scenario == "metadata" || scenario == "empty") {
         assert(!started && !reported && !sectors && !nsid && !commandBlocks && prepared);
+        checkSerial(false);
         const auto before = operations;
         assert(!q8b_nvme_start(&reported, &sectors, &nsid, &commandBlocks) && !q8b_nvme_flush());
         assert(before == operations && binds == 1);
         return 0;
     }
-    assert(started && reported == sector && sectors == sizeBytes / sector && nsid == 7);
+    assert(started && reported == sector && sectors == sizeBytes / sector && nsid == expectedNsid);
     assert(q8b_nvme_start(&reported, &sectors, &nsid, &commandBlocks) && binds == 1);
+    if (scenario == "blank-serial" || scenario == "invalid-serial" || scenario == "tail-serial") {
+        checkSerial(scenario == "tail-serial");
+        assert(!writes && !flushes);
+        // A RAM Data boot can drain and retire J3 without any target writes.
+        assert(q8b_nvme_flush());
+        q8b_nvme_arm_shutdown();
+        assert(q8b_nvme_shutdown() && shutdownSent && !writes);
+        checkSerial(false);
+        return 0;
+    }
+    checkSerial(true);
 #ifdef Q8B_BOOT_BENCH
     char status[512];
     assert(q8b_nvme_link_status(status, sizeof status) && std::strstr(status, "fault=0"));
@@ -412,6 +448,7 @@ int main(int argc, char **argv) {
     assert(!q8b_nvme_read(UINT64_MAX, 2, dst.data()));
     assert(!q8b_nvme_write(end - 1, 2, src.data()) && !q8b_nvme_read(end, 1, dst.data()));
     panicMode = true;
+    checkSerial(false);
     assert(!q8b_nvme_start(&reported, &sectors, &nsid, &commandBlocks) && !q8b_nvme_flush());
     assert(!q8b_nvme_write(0, 1, src.data()) && !q8b_nvme_read(0, 1, dst.data()));
     assert(!q8b_nvme_read_sectors(1, 1, dst.data()));
@@ -476,17 +513,20 @@ int main(int argc, char **argv) {
     a.join();
     b.join();
     c.join();
+    checkSerial(true);
     if (scenario == "log-slow" || emulateDrive) return 0;
     if (scenario.compare(0, 8, "shutdown") == 0) {
         const auto beforeShutdown = operations;
         assert(!q8b_nvme_shutdown());
         q8b_nvme_arm_shutdown();
+        checkSerial(false);
         panicMode = true;
         assert(!q8b_nvme_shutdown() && operations == beforeShutdown);
         panicMode = false;
         fault = scenario;
         const auto startedAt = clockUs;
         assert(q8b_nvme_shutdown() == (scenario == "shutdown"));
+        checkSerial(false);
         assert(clockUs - startedAt <= kShutdownBudgetUs + 1000);
         if (scenario == "shutdown-budget") assert(!shutdownSent && deleted == 1);
         else assert(shutdownSent);
@@ -525,6 +565,7 @@ int main(int argc, char **argv) {
     assert(std::all_of(dst.begin(), dst.end(), [](uint8_t value) { return value == 0xa5; }));
     const std::vector<uint8_t> saved(ram, ram + sizeof(ram));
     const auto stopped = operations;
+    checkSerial(false);
     q8b_nvme_arm_shutdown();
     assert(!q8b_nvme_shutdown() && !shutdownSent);
 #ifdef Q8B_BOOT_BENCH

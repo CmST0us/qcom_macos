@@ -125,6 +125,28 @@ struct Platform {
 extern "C" void q8b_nvme_early_message(const char *);
 #endif
 
+static void writeLine(const char *message, unsigned length) {
+    const auto *data = reinterpret_cast<const uint8_t *>(message);
+    for (unsigned offset = 0; offset < length;) {
+        const unsigned sent = q8b_uart_write(data + offset, length - offset);
+        if (!sent) break;
+        offset += sent;
+    }
+}
+
+#ifdef Q8B_NVME_RECOVERY
+extern "C" void q8b_recovery_uart(const char *stage, uint32_t value) {
+    // The port is initialized by q8b_nvme_start. No RX worker runs in Recovery.
+    // A panic can interrupt a regular progress report, so never wait for it.
+    static bool busy;
+    if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) return;
+    char line[256];
+    int n = snprintf(line, sizeof line, "\r\nQ8B_RECOVERY stage=%.190s value=%u\r\n", stage, value);
+    if (n > 0 && n < (int)sizeof line) writeLine(line, (unsigned)n);
+    __atomic_clear(&busy, __ATOMIC_RELEASE);
+}
+#endif
+
 extern "C" void q8b_nvme_log(const char *format, ...) {
     char message[256];
     va_list ap;
@@ -137,13 +159,8 @@ extern "C" void q8b_nvme_log(const char *format, ...) {
     q8b_nvme_early_message(message);
 #endif
     if (!startupTx) return;
-    const auto *data = reinterpret_cast<const uint8_t *>(message);
     const unsigned length = unsigned(n) < sizeof(message) ? unsigned(n) : sizeof(message) - 1;
-    for (unsigned offset = 0; offset < length;) {
-        const unsigned sent = q8b_uart_write(data + offset, length - offset);
-        if (!sent) break;
-        offset += sent;
-    }
+    writeLine(message, length);
 }
 #else
 #define q8b_nvme_log IOLog
@@ -239,6 +256,16 @@ extern "C" bool q8b_nvme_start(uint32_t *sectorBytes, uint64_t *sectorCount, uin
     return true;
 }
 
+#ifdef Q8B_NVME_RECOVERY
+extern "C" bool q8b_nvme_recovery_serial(uint8_t serial[20]) {
+    if (!serial) return false;
+    __builtin_memset(serial, 0, 20);
+    Request request;
+    return request.owned && !__atomic_load_n(&cleanReboot, __ATOMIC_ACQUIRE) &&
+           controller.recoverySerial(serial);
+}
+#endif
+
 extern "C" bool q8b_nvme_read_sectors(uint64_t first, uint32_t sectors, void *dst) {
     Request request;
     return request.owned && controller.readSectors(first, sectors, dst);
@@ -270,7 +297,9 @@ extern "C" void q8b_nvme_arm_shutdown(void) {
 }
 
 extern "C" bool q8b_nvme_shutdown(void) {
-    if (!canSleep() || !__atomic_exchange_n(&cleanReboot, false, __ATOMIC_ACQ_REL)) return false;
+    // Keep the arm latched so Recovery cannot read the SN between this
+    // check and retirement. The state transition admits exactly one caller.
+    if (!canSleep() || !__atomic_load_n(&cleanReboot, __ATOMIC_ACQUIRE)) return false;
     unsigned expected = Started;
     if (!__atomic_compare_exchange_n(&state, &expected, Retired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;

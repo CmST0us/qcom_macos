@@ -13,6 +13,15 @@ extern "C" {
 // The caller verifies the disk identity, GPT and permitted partition ranges.
 bool q8b_nvme_start(uint32_t *sectorBytes, uint64_t *sectorCount, uint32_t *nsid, uint32_t *commandBlocks);
 
+#if __has_include(<Q8BRecoveryBuild.h>) || (defined(Q8B_RECOVERY_BUILD) && Q8B_RECOVERY_BUILD == 1)
+#define Q8B_NVME_RECOVERY 1
+// Kernel-only fingerprint input. Hash all 20 Identify Controller SN bytes,
+// including padding, then clear the caller's copy. Failure clears the output.
+bool q8b_nvme_recovery_serial(uint8_t serial[20]);
+// TX-only status, including the panic path. Never touches storage.
+void q8b_recovery_uart(const char *stage, uint32_t value);
+#endif
+
 // GPT reads use native LBAs, including a partial final 4 KiB unit.
 bool q8b_nvme_read_sectors(uint64_t first, uint32_t sectors, void *dst);
 
@@ -23,8 +32,8 @@ bool q8b_nvme_read(uint64_t first4k, uint32_t count4k, void *dst);
 bool q8b_nvme_read_previous_log(uint64_t first4k, uint32_t count4k, void *dst);
 bool q8b_nvme_write(uint64_t first4k, uint32_t count4k, const void *src);
 bool q8b_nvme_flush(void);
-// The clean APFS reboot hook arms the final platform callback. Neither
-// normal I/O nor a panic may initiate controller shutdown.
+// Arm the final platform callback only after the clean reboot or power-off
+// hook has drained storage, including any Recovery target I/O.
 void q8b_nvme_arm_shutdown(void);
 bool q8b_nvme_shutdown(void);
 

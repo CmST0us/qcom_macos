@@ -15,12 +15,12 @@ struct kernel_file {
     int opened;
 };
 
-/* The ESP supplies VerifiedRoot. A board runtime may supply its own
- * matching ADT, signed addon and engineering trust module for one boot. */
+/* Missing sidecars come from the ESP when present. Recovery supplies every
+ * file in memory and leaves esp NULL. */
 struct kernel_volume {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL fs;
     EFI_FILE_PROTOCOL root;
-    struct kernel_file kernel, adt, trust, addon;
+    struct kernel_file kernel, adt, trust, addon, vroot;
     EFI_BOOT_SERVICES *bs;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *esp;
     EFI_FILE_PROTOCOL *esp_root;

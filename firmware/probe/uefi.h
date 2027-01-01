@@ -188,7 +188,7 @@ typedef struct {
     EFI_STATUS (*Exit)(EFI_HANDLE ImageHandle, EFI_STATUS ExitStatus, UINTN ExitDataSize, CHAR16 *ExitData);
     EFI_STATUS (*UnloadImage)(EFI_HANDLE ImageHandle);
     EFI_STATUS (*ExitBootServices)(EFI_HANDLE ImageHandle, UINTN MapKey);
-    void *GetNextMonotonicCount;
+    EFI_STATUS (*GetNextMonotonicCount)(UINT64 *Count);
     EFI_STATUS (*Stall)(UINTN Microseconds);
     EFI_STATUS (*SetWatchdogTimer)(UINTN Timeout, UINT64 WatchdogCode, UINTN DataSize, CHAR16 *WatchdogData);
     void *ConnectController;
@@ -240,6 +240,7 @@ typedef struct {
     void *Unload;
 } EFI_LOADED_IMAGE_PROTOCOL;
 
+#define EFI_FILE_DIRECTORY   0x10
 #define EFI_FILE_MODE_READ   0x0000000000000001ULL
 #define EFI_FILE_MODE_WRITE  0x0000000000000002ULL
 #define EFI_FILE_MODE_CREATE 0x8000000000000000ULL

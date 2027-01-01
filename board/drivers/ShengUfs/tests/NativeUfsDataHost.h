@@ -96,9 +96,28 @@ struct OSString : OSObject {
 };
 struct OSNumber : OSObject {
   uint64_t value = 0;
+  unsigned bits = 64;
+  unsigned numberOfBits () const { return bits; }
   uint64_t unsigned64BitValue () const { return value; }
   uint32_t unsigned32BitValue () const { return static_cast<uint32_t> (value); }
 };
+#if __has_include(<Q8BRecoveryBuild.h>)
+constexpr IOReturn kIOReturnNotPrivileged = 0xe00002c1, kIOReturnNotPermitted = 0xe00002e2;
+static bool administrator = true;
+static void *current_task () { return &administrator; }
+constexpr auto kIOClientPrivilegeAdministrator = "root";
+struct IOUserClient {
+  static IOReturn clientHasPrivilege (void *task, const char *privilege) {
+    assert (task == current_task () && !strcmp (privilege, "root"));
+    return administrator ? kIOReturnSuccess : kIOReturnNotPrivileged;
+  }
+};
+struct OSDictionary : OSObject {
+  std::map<std::string, OSObject *> entries;
+  size_t getCount () const { return entries.size (); }
+  OSObject *getObject (const char *key) { return entries.count (key) ? entries.at (key) : nullptr; }
+};
+#endif
 struct IORegistryEntry : OSObject {
   IORegistryEntry *parent = nullptr;
   std::string type;
@@ -108,6 +127,17 @@ struct IORegistryEntry : OSObject {
   bool metaCast (const char *name) const { return name == type || (media && !strcmp (name, "IOMedia")); }
   IORegistryEntry *copyParentEntry (unsigned) { return parent; }
   OSObject *copyProperty (const char *key) { return properties[key]; }
+#if __has_include(<Q8BRecoveryBuild.h>)
+  std::map<std::string, OSNumber> numbers;
+  bool setProperty (const char *key, OSObject *value) { properties[key] = value; return true; }
+  bool setProperty (const char *key, UInt64 value, unsigned bits) {
+    numbers[key].value = value;
+    numbers[key].bits = bits;
+    return setProperty (key, &numbers[key]);
+  }
+  void removeProperty (const char *key) { properties.erase (key); }
+  virtual IOReturn setProperties (OSObject *) { return kIOReturnUnsupported; }
+#endif
 };
 struct IORegistryIterator {
   std::vector<IORegistryEntry *> entries;

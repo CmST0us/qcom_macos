@@ -60,12 +60,20 @@ static int q8b_halt_restart(unsigned type) {
       return -1;
     case kPERestartCPU:
       if (g_reset_ok) {
+#ifdef Q8B_NVME_RECOVERY
+        q8b_recovery_uart("restart", type);
+#endif
         (void)q8b_nvme_shutdown();
         (void)q8b_psci(PsciSystemReset, 0);
       }
       return -1;
     case kPEPanicRestartCPU:
     case kPEPanicRestartCPUNoCallouts:
+#ifdef Q8B_NVME_RECOVERY
+      q8b_recovery_uart("panic", type);
+      if (&boot_progress_panic_text && boot_progress_panic_text[0])
+        q8b_recovery_uart(boot_progress_panic_text, type);
+#endif
       if (&boot_log_panic_flush) boot_log_panic_flush();
       if (&q8b_ufs_log_panic_dump) {
         q8b_ufs_log_panic_dump(&boot_progress_panic_text ? boot_progress_panic_text : NULL);

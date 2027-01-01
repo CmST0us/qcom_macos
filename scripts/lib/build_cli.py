@@ -233,6 +233,8 @@ def parse_args(argv):
   unixnu prepare --firmware-dir DIR --system-dir DIR
   unixnu plan --backend docker --json
   unixnu build --storage both --backend docker
+  unixnu build recovery-media
+  unixnu build recovery-rescue --release-dir DIR
   unixnu install --storage ufs --transport edl --dry-run
   unixnu update --storage nvme --dry-run
   unixnu nvme-probe""")
@@ -249,6 +251,9 @@ def parse_args(argv):
                                       epilog="--storage {ufs,nvme,both} 覆盖本次选择，缺省读取 target select 的偏好")
         command.add_argument("components", nargs="*", metavar="COMPONENT",
                              help="默认 os-release，常用 ufs-release、nvme-release、boot-image、verify-release")
+        command.add_argument("--recovery-data", metavar="SIMG", help="指定已校验的空白 APFS 卷，默认在板端制卷")
+        command.add_argument("--recovery-disk", metavar="SECTOR:COUNT", help="有线安装包匹配的原生扇区字节数和总数")
+        command.add_argument("--recovery-source", metavar="SOURCE", help="从独立 XZ、离线分段目录或救援索引读取系统")
         if name == "build":
             command.add_argument("-n", "--dry-run", action="store_true", help="只打印构建命令")
     for name, (_, help_text) in WORKSPACE_SCRIPTS.items():
@@ -328,6 +333,13 @@ def dispatch(argv, env):
             target(args.action, env.get("Q8B_CONFIG"), storage=env.get("Q8B_STORAGE"), machine=args.json)
     elif args.command in ("build", "plan", "why"):
         goals = set(args.components)
+        for field, allowed in (("data", {"recovery-media", "recovery-kit"}), ("disk", {"recovery-kit"}),
+                               ("source", {"recovery-media", "recovery-rescue"})):
+            value = getattr(args, "recovery_" + field)
+            if value is not None:
+                if not value or not goals & allowed:
+                    raise ValueError(f"--recovery-{field} requires {' or '.join(sorted(allowed))}")
+                env["Q8B_RECOVERY_" + field.upper()] = value
         if args.command == "build" and goals & DEVICE:
             raise ValueError("Device operations must run separately from build")
         view = None if args.command == "build" else args.command

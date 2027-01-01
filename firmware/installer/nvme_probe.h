@@ -173,10 +173,11 @@ static inline EFI_STATUS nvme_probe_read(EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL *pas
 
 /* Keep the 20-byte SN, including its padding, only in the caller's fingerprint
  * input. Clear the DMA copy even after a partial or failed Identify. */
-static inline EFI_STATUS nvme_probe_controller(EFI_BOOT_SERVICES *bs, const struct boot_log_partition *disk,
-                                               UINT8 serial[20], UINT16 *kelvin) {
+static inline EFI_STATUS nvme_probe_info(EFI_BOOT_SERVICES *bs, const struct boot_log_partition *disk,
+                                         UINT8 serial[20], UINT16 *kelvin, CHAR16 *model) {
     if (serial) nvme_probe_clear(serial, 20);
     if (kelvin) *kelvin = 0;
+    if (model) *model = 0;
     if (!bs || !disk || !serial || !kelvin || !bs->LocateHandleBuffer || !bs->HandleProtocol ||
         !bs->AllocatePool || !bs->FreePool) return EFI_INVALID_PARAMETER;
 
@@ -195,7 +196,18 @@ static inline EFI_STATUS nvme_probe_controller(EFI_BOOT_SERVICES *bs, const stru
         UINTN i = 0;
         while (i < 20 && (sn[i] <= ' ' || sn[i] >= 0x7f)) ++i;
         if (i == 20) status = EFI_DEVICE_ERROR;
-        else __builtin_memcpy(serial, sn, 20);
+        else {
+            __builtin_memcpy(serial, sn, 20);
+            if (model) {
+                UINTN count = 40;
+                while (count && data[24 + count - 1] <= ' ') --count;
+                for (UINTN j = 0; j < count; ++j) {
+                    UINT8 c = data[24 + j];
+                    model[j] = c >= ' ' && c <= '~' ? c : '?';
+                }
+                model[count] = 0;
+            }
+        }
     }
     nvme_probe_clear(data, NVME_PROBE_IDENTIFY_BYTES);
     if (status == EFI_SUCCESS && nvme_probe_read(pass, data, 1) == EFI_SUCCESS) {
@@ -204,6 +216,11 @@ static inline EFI_STATUS nvme_probe_controller(EFI_BOOT_SERVICES *bs, const stru
     }
     bs->FreePool(pool);
     return status;
+}
+
+static inline EFI_STATUS nvme_probe_controller(EFI_BOOT_SERVICES *bs, const struct boot_log_partition *disk,
+                                               UINT8 serial[20], UINT16 *kelvin) {
+    return nvme_probe_info(bs, disk, serial, kelvin, NULL);
 }
 
 #endif

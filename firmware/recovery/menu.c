@@ -1,0 +1,576 @@
+/* A single input and approval path drives both GOP and the redirected console. */
+#include "menu.h"
+#include "menu_graphics.h"
+#include "../installer/nvme_install.h"
+
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+enum { SCAN_UP = 0x01, SCAN_DOWN = 0x02 };
+enum { KEY_ERROR = -1, KEY_ESC = 27, KEY_UP = 0x10000, KEY_DOWN };
+
+struct console {
+    EFI_SYSTEM_TABLE *system;
+    EFI_SIMPLE_TEXT_INPUT_PROTOCOL *in;
+    struct menu_graphics graphics;
+    const struct q8b_recovery_disk *disk;
+    const struct q8b_recovery_choice *request;
+    CHAR16 model[41], nsid[11], geometry[48], capacity[48], data[48], range[48], id[65];
+    int local, drawn;
+    int failed, after_cr;
+    CHAR16 *notice;
+};
+
+static CHAR16 *const actions[] = {
+    [Q8B_RECOVERY_EXIT]        = u"Exit to firmware",
+    [Q8B_RECOVERY_PROBE]       = u"Re-probe J3 (read-only)",
+    [Q8B_RECOVERY_CHECK]       = u"Offline check (read-only)",
+    [Q8B_RECOVERY_INSTALL]     = u"Offline install (erase disk)",
+    [Q8B_RECOVERY_REPAIR]      = u"Offline repair (EFI only)",
+    [Q8B_RECOVERY_TCP_INSTALL] = u"Wired install (erase disk)",
+    [Q8B_RECOVERY_TCP_UPDATE]  = u"Wired update (EFI only)",
+    [Q8B_RECOVERY_LAB]         = u"RAM volume lab (J3 read-only)",
+    [Q8B_RECOVERY_FINISH]      = u"Finish installation (keep Data)"
+};
+
+static void show(struct console *ui, CHAR16 *text) {
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out = ui->system->ConOut;
+    if (!ui->failed && out->OutputString(out, text) != EFI_SUCCESS) ui->failed = 1;
+}
+
+static void screen(struct console *ui, CHAR16 *title) {
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out = ui->system->ConOut;
+    EFI_STATUS (*clear)(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *) = out->ClearScreen;
+    if (clear && clear(out) != EFI_SUCCESS) ui->failed = 1;
+    show(ui, u"\r\nQ8B Recovery  /  ");
+    show(ui, title);
+    show(ui, u"\r\n\r\n");
+}
+
+static CHAR16 *append(CHAR16 *dest, const CHAR16 *text) {
+    while (*text) *dest++ = *text++;
+    *dest = 0;
+    return dest;
+}
+
+static CHAR16 *decimal(CHAR16 *dest, UINT64 value) {
+    CHAR16 digits[21];
+    CHAR16 *end = digits + 20;
+    *end = 0;
+    do {
+        *--end = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    return append(dest, end);
+}
+
+/* At most 11 integral GiB digits and 20 byte digits, 48 units with NUL. */
+static void size_line(CHAR16 dest[48], UINT64 bytes) {
+    const UINT64 gib = 1ULL << 30;
+    UINT64 fraction = bytes % gib * 100 / gib;
+    CHAR16 *end = decimal(dest, bytes / gib);
+    end = append(end, fraction < 10 ? u".0" : u".");
+    end = decimal(end, fraction);
+    end = append(end, u" GiB (");
+    end = decimal(end, bytes);
+    append(end, u" bytes)");
+}
+
+static int valid_disk(const struct q8b_recovery_disk *disk) {
+    static const UINT8 empty[32] = {0};
+    return disk && disk->nsid && disk->nsid != UINT32_MAX &&
+           (disk->sector == 512 || disk->sector == NVME_PLAN_BLOCK) &&
+           disk->sectors <= UINT64_MAX / disk->sector &&
+           disk->data_blocks && disk->data_blocks <= UINT32_MAX &&
+           q8b_full[Q8B_DATA].first_4k + disk->data_blocks <= disk->sectors * disk->sector / NVME_PLAN_BLOCK &&
+           !boot_log_equal(disk->fingerprint, empty, sizeof(empty));
+}
+
+static void describe_disk(struct console *ui, const struct q8b_recovery_disk *disk) {
+    ui->disk = disk;
+    UINTN length = 0;
+    while (length < COUNT(ui->model) - 1 && disk->model[length]) {
+        CHAR16 ch = disk->model[length];
+        /* An Identify string must never inject console controls or action numbers. */
+        ui->model[length++] = ch >= ' ' && ch <= '~' && ch != '[' && ch != ']' ? ch : '?';
+    }
+    while (length && ui->model[length - 1] == ' ') --length;
+    ui->model[length] = 0;
+    if (!length) append(ui->model, u"Model unavailable");
+    decimal(ui->nsid, disk->nsid);
+    CHAR16 *end = decimal(ui->geometry, disk->sectors);
+    end = append(end, u" sectors x ");
+    end = decimal(end, disk->sector);
+    append(end, u" B");
+    size_line(ui->capacity, disk->sectors * disk->sector);
+    size_line(ui->data, disk->data_blocks * NVME_PLAN_BLOCK);
+    UINT64 scale = NVME_PLAN_BLOCK / disk->sector;
+    UINT64 first = q8b_full[Q8B_DATA].first_4k * scale;
+    end = decimal(ui->range, first);
+    end = append(end, u" - ");
+    end = decimal(end, first + disk->data_blocks * scale - 1);
+    append(end, u" (inclusive)");
+    for (unsigned i = 0; i < 32; ++i) {
+        ui->id[i * 2] = u"0123456789abcdef"[disk->fingerprint[i] >> 4];
+        ui->id[i * 2 + 1] = u"0123456789abcdef"[disk->fingerprint[i] & 15];
+    }
+    ui->id[64] = 0;
+}
+
+static void disk_info(struct console *ui, const struct q8b_recovery_disk *disk) {
+    if (!disk) {
+        show(ui, u"No verified J3 NVMe target. Check the drive and re-probe.\r\n");
+        return;
+    }
+    show(ui, u"J3 NVMe    NSID ");
+    show(ui, ui->nsid);
+    show(ui, u"    ");
+    show(ui, ui->geometry);
+    show(ui, u"\r\nModel      ");
+    show(ui, ui->model);
+    show(ui, u"\r\nCapacity   ");
+    show(ui, ui->capacity);
+    show(ui, u"\r\nEst. Data  ");
+    show(ui, ui->data);
+    show(ui, u"\r\nData LBA   ");
+    show(ui, ui->range);
+    show(ui, u"\r\nDisk ID    ");
+    show(ui, ui->id);
+    if (ui->local == 4) show(ui, u"\r\nStatus     Data ready, awaiting publication\r\n");
+    else show(ui, disk->installed > 0 ? u"\r\nStatus     Q8B installation detected\r\n"
+                                      : u"\r\nStatus     No verified Q8B installation\r\n");
+}
+
+static int wait_for_input(struct console *ui) {
+    EFI_BOOT_SERVICES *bs = ui->system->BootServices;
+    struct menu_graphics *g = &ui->graphics;
+    EFI_EVENT events[3];
+    UINTN count = 0, index;
+    if (ui->in) events[count++] = ui->in->WaitForKey;
+    if (g->mouse) events[count++] = g->mouse->wait;
+    if (g->tablet) events[count++] = g->tablet->wait;
+    if (!count || !bs) return 0;
+    for (UINTN i = 0; i < count; ++i) {
+        if (!events[i] || !bs->WaitForEvent)
+            return bs->Stall && bs->Stall(10000) == EFI_SUCCESS;
+    }
+    return bs->WaitForEvent(count, events, &index) == EFI_SUCCESS;
+}
+
+static int read_key(struct console *ui) {
+    struct menu_graphics *g = &ui->graphics;
+    if (!ui->failed && g->pixels) {
+        if (present(g)) {
+            ui->drawn = 1;
+        } else {
+            /* Only the initial frame may fall back to the text already on
+             * screen. Losing a live confirmation page cancels the request. */
+            if (ui->drawn || !ui->in) ui->failed = 1;
+            graphics_close(g, ui->system->BootServices);
+        }
+    }
+    while (!ui->failed) {
+        EFI_INPUT_KEY key = {0};
+        EFI_STATUS status = ui->in ? ui->in->ReadKeyStroke(ui->in, &key) : EFI_NOT_READY;
+        if (status == EFI_NOT_READY) {
+            int click = poll_pointer(g);
+            if (click < 0) break;
+            if (click) {
+                ui->after_cr = 0;
+                return click;
+            }
+            if (!wait_for_input(ui)) break;
+            continue;
+        }
+        if (status != EFI_SUCCESS) break;
+        if (key.ScanCode != SCAN_NULL) {
+            ui->after_cr = 0;
+            if (key.ScanCode != SCAN_ESC && key.ScanCode != SCAN_UP && key.ScanCode != SCAN_DOWN)
+                continue;
+            g->positioned = 0;
+            if (key.ScanCode == SCAN_ESC) return KEY_ESC;
+            return key.ScanCode == SCAN_UP ? KEY_UP : KEY_DOWN;
+        }
+        if (!key.UnicodeChar) continue;
+        /* A serial terminal can send CRLF for one Enter. */
+        int skip = ui->after_cr && key.UnicodeChar == '\n';
+        ui->after_cr = key.UnicodeChar == '\r';
+        if (skip) continue;
+        g->positioned = 0;
+        return ui->after_cr ? '\n' : key.UnicodeChar;
+    }
+    ui->failed = 1;
+    return KEY_ERROR;
+}
+
+static void draw_disk(struct console *ui) {
+    struct menu_graphics *g = &ui->graphics;
+    begin_frame(g);
+    lettering(g, 8, 3, INK, u"Q8B Recovery", 2, 12);
+    rectangle(g, 4, 22, g->columns - 8, 53, PANEL);
+    if (!ui->disk) {
+        label(g, 10, 33, CAUTION, u"No verified J3 NVMe target");
+        label(g, 10, 50, INK, u"Check the drive connection and re-probe J3.");
+        return;
+    }
+    int x = label(g, g->columns - 152, 8, ACCENT, u"J3 NVMe  NSID ");
+    label(g, x, 8, ACCENT, ui->nsid);
+    const CHAR16 *names[] = {u"Model", u"Capacity", u"Disk", u"Data", u"Data LBA"};
+    const CHAR16 *values[] = {ui->model, ui->capacity, ui->geometry, ui->data, ui->range};
+    for (unsigned i = 0; i < COUNT(names); ++i) {
+        int y = 25 + 10 * i;
+        label(g, 9, y, MUTED, names[i]);
+        label(g, 64, y, i == 0 ? ACCENT : INK, values[i]);
+    }
+}
+
+static void draw_controls(struct menu_graphics *g, int editing, int final) {
+    button(g, 4, 219, 80, 18, KEY_ESC, KEYCAP);
+    label(g, 11, 224, INK, editing ? u"Esc  Cancel" : u"Esc  Exit");
+    if (editing) {
+        button(g, g->columns / 2 - 50, 219, 80, 18, '\b', KEYCAP);
+        label(g, g->columns / 2 - 37, 224, INK, u"Backspace");
+    } else {
+        label(g, g->columns / 2 - 58, 224, MUTED, u"Up/Down or digit");
+    }
+    int x = g->columns - 107;
+    button(g, x, 219, 103, 18, '\n', final ? CAUTION : ACCENT);
+    label(g, x + 10, 224, BACKGROUND, final ? u"Enter  Confirm" : u"Enter  Next >");
+}
+
+static void draw_actions(struct console *ui, const int *enabled, UINT32 selected) {
+    static const struct {
+        UINT32 color;
+        const CHAR16 *risk, *detail, *effect, *next;
+    } info[] = {
+        [Q8B_RECOVERY_EXIT] = {ACCENT, u"Exit recovery", u"Leave J3 untouched.", u"", u"Return to firmware"},
+        [Q8B_RECOVERY_PROBE] = {ACCENT, u"Read only", u"Scan for a single", u"J3 NVMe drive.", u"Refresh disk details"},
+        [Q8B_RECOVERY_CHECK] = {ACCENT, u"Read only", u"Check GPT, EFI,", u"System and Data.", u"Verify installation"},
+        [Q8B_RECOVERY_INSTALL] = {DANGER, u"Erase all of J3", u"All partitions and", u"files will be lost.", u"Review and confirm"},
+        [Q8B_RECOVERY_REPAIR] = {CAUTION, u"Rewrite EFI", u"Keep GPT, System", u"and Data.", u"Review and confirm"},
+        [Q8B_RECOVERY_TCP_INSTALL] = {DANGER, u"Erase all of J3", u"All partitions and", u"files will be lost.", u"Enter IPs and plan"},
+        [Q8B_RECOVERY_TCP_UPDATE] = {CAUTION, u"Rewrite EFI", u"Keep GPT, System", u"and Data.", u"Enter IPs and plan"},
+        [Q8B_RECOVERY_LAB] = {ACCENT, u"J3 read only", u"Create a test APFS", u"volume in RAM.", u"Review and confirm"},
+        [Q8B_RECOVERY_FINISH] = {CAUTION, u"Keep System and Data", u"Rewrite EFI, publish", u"both GPTs and log.", u"Review and confirm"}
+    };
+    static const CHAR16 *const sources[] = {
+        u"Wired TCP4 (54572) | Offline files missing",
+        u"Offline FAT + wired TCP4 (54572)",
+        u"EFI rescue + wired TCP4 | No matching Data image",
+        u"Offline FAT (on-board APFS) + wired TCP4 (54572)",
+        u"Data ready on this J3. Select Finish to publish."
+    };
+    struct menu_graphics *g = &ui->graphics;
+    draw_disk(ui);
+    if (ui->disk) {
+        const CHAR16 *state = ui->disk->installed > 0 ? u"Q8B installation detected" : u"No verified Q8B installation";
+        label(g, 8, 77, INK, ui->local == 4 ? u"Matching installation in progress" : state);
+        label(g, g->columns - 98, 77, MUTED, u"ID");
+        lettering(g, g->columns - 80, 77, MUTED, ui->id, 1, 12);
+        label(g, 8, 87, ui->local == 4 ? CAUTION : MUTED,
+              sources[(unsigned)ui->local < COUNT(sources) ? ui->local : 0]);
+    }
+    int rows = 0;
+    for (unsigned i = 0; i < COUNT(actions); ++i) rows += enabled[i];
+    int step = smaller(23, 104 / rows);
+    int split = g->columns / 2, y = 97;
+    for (UINT32 i = 1; i <= COUNT(actions); ++i) {
+        UINT32 mode = i % COUNT(actions);
+        if (!enabled[mode]) continue;
+        int active = mode == selected;
+        button(g, 4, y, split - 7, step - 1, '0' + mode, active ? ACCENT : PANEL);
+        int baseline = y + (step - 8) / 2;
+        CHAR16 digit[] = {'0' + mode, 0};
+        label(g, 10, baseline, active ? BACKGROUND : info[mode].color, digit);
+        int length = 0;
+        while (actions[mode][length] && actions[mode][length] != '(') ++length;
+        lettering(g, 23, baseline, active ? BACKGROUND : INK, actions[mode], 1, length);
+        y += step;
+    }
+    rectangle(g, split + 3, 97, split - 7, 103, PANEL);
+    int left = split + 10;
+    label(g, left, 105, info[selected].color, info[selected].risk);
+    label(g, left, 121, INK, info[selected].detail);
+    label(g, left, 132, INK, info[selected].effect);
+    rectangle(g, left, 151, split - 21, 1, KEYCAP);
+    label(g, left, 162, MUTED, u"NEXT");
+    label(g, left, 176, INK, info[selected].next);
+    if (ui->notice) {
+        int length = 0;
+        while (ui->notice[length] && ui->notice[length] != '.') ++length;
+        lettering(g, 8, 206, CAUTION, ui->notice, 1, length + 1);
+    } else if (g->mouse || g->tablet) {
+        label(g, 8, 206, MUTED, u"Click an action, then click Next.");
+    }
+    draw_controls(g, 0, 0);
+}
+
+static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *disk, int local) {
+    int installed = disk && disk->installed > 0;
+    int offline = local >= 1 && local <= 4;
+    int pending = local == 4;
+    const int enabled[COUNT(actions)] = {
+        [Q8B_RECOVERY_EXIT] = 1,
+        [Q8B_RECOVERY_PROBE] = 1,
+        [Q8B_RECOVERY_CHECK] = disk && offline,
+        [Q8B_RECOVERY_INSTALL] = disk && (local == 1 || local == 3),
+        [Q8B_RECOVERY_REPAIR] = installed && offline && !pending,
+        [Q8B_RECOVERY_TCP_INSTALL] = disk && !pending,
+        [Q8B_RECOVERY_TCP_UPDATE] = installed && !pending,
+        [Q8B_RECOVERY_LAB] = installed && local == 3,
+        [Q8B_RECOVERY_FINISH] = disk && pending
+    };
+    UINT32 selected = Q8B_RECOVERY_PROBE;
+    for (;;) {
+        screen(ui, u"Choose an action");
+        disk_info(ui, disk);
+        if (pending) {
+            if (disk) show(ui, u"Source     Offline FAT | Data ready on this J3 for this release.\r\n"
+                                u"           Choose Finish to publish EFI, both GPTs and the log.\r\n\r\n");
+        } else if (local == 3) {
+            show(ui, u"Source     Offline FAT (on-board APFS) + wired TCP4 (54572)\r\n\r\n");
+        } else if (local == 2) {
+            show(ui, u"Source     Offline FAT (EFI rescue) + wired TCP4 (54572)\r\n"
+                     u"           No matching Data image on this media.\r\n\r\n");
+        } else {
+            show(ui, offline ? u"Source     Offline FAT + wired TCP4 (54572)\r\n\r\n"
+                             : u"Source     Wired TCP4 (54572) | Offline files missing\r\n\r\n");
+        }
+        for (UINT32 i = 1; i <= COUNT(actions); ++i) {
+            UINT32 mode = i % COUNT(actions);  /* Exit last. */
+            if (!enabled[mode]) continue;
+            show(ui, mode == selected ? u"  > [" : u"    [");
+            CHAR16 key[] = {'0' + mode, 0};
+            show(ui, key);
+            show(ui, u"] ");
+            show(ui, actions[mode]);
+            show(ui, u"\r\n");
+        }
+        show(ui, u"\r\n");
+        if (ui->notice) show(ui, ui->notice);
+        show(ui, u"Up/Down or number to select  |  Enter to continue  |  Esc to exit\r\n");
+        if (ui->graphics.pixels) draw_actions(ui, enabled, selected);
+        ui->notice = NULL;
+        int key = read_key(ui);
+        if (key == KEY_ERROR || key == KEY_ESC) return Q8B_RECOVERY_EXIT;
+        if (key == '\n') return selected;
+        if (key == KEY_UP || key == KEY_DOWN) {
+            UINT32 step = key == KEY_UP ? COUNT(actions) - 1 : 1;
+            do {
+                selected = (selected + step) % COUNT(actions);
+            } while (!enabled[selected]);
+        } else if (key >= '0' && key < '0' + (int)COUNT(actions) && enabled[key - '0']) {
+            selected = key - '0';
+        } else {
+            selected = Q8B_RECOVERY_PROBE;
+            ui->notice = u"Choose one of the listed actions.\r\n";
+        }
+    }
+}
+
+/* Mouse-only systems enter individual characters through the same line
+ * editor as serial and keyboard users. No control supplies a whole answer. */
+static void draw_keyboard(struct menu_graphics *g) {
+    static const CHAR16 *const rows[] = {u"1234567890.", u"QWERTYUIOP", u"ASDFGHJKL", u"ZXCVBNM"};
+    int width = (g->columns - 8) / 11;
+    for (unsigned row = 0; row < COUNT(rows); ++row) {
+        int count = 0;
+        while (rows[row][count]) ++count;
+        int left = (g->columns - count * width) / 2;
+        int y = 157 + 15 * row;
+        for (int col = 0; col < count; ++col) {
+            int x = left + col * width;
+            button(g, x, y, width - 2, 13, rows[row][col], KEYCAP);
+            lettering(g, x + (width - 7) / 2, y + 3, INK, rows[row] + col, 1, 1);
+        }
+    }
+}
+
+static void draw_input(struct console *ui, const CHAR16 *prompt, const CHAR16 *text,
+                       UINTN length, int invalid, int final) {
+    struct menu_graphics *g = &ui->graphics;
+    const struct q8b_recovery_choice *request = ui->request;
+    UINT32 mode = request->mode;
+    draw_disk(ui);
+    label(g, 8, 77, INK, actions[mode]);
+    if (mode == Q8B_RECOVERY_INSTALL || mode == Q8B_RECOVERY_TCP_INSTALL) {
+        label(g, 8, 87, DANGER, u"All J3 partitions and files will be lost forever.");
+        if (ui->local == 3 && mode == Q8B_RECOVERY_INSTALL) {
+            label(g, 8, 99, INK, u"Keep USB attached for on-board APFS creation.");
+            label(g, 8, 109, INK, u"After restart, choose Finish to publish EFI.");
+        }
+    } else if (mode == Q8B_RECOVERY_LAB) {
+        label(g, 8, 87, ACCENT, u"Create APFS in RAM. J3 stays read-only.");
+    } else if (mode == Q8B_RECOVERY_FINISH) {
+        label(g, 8, 87, CAUTION, u"Rewrite EFI and publish both GPTs and the log.");
+        label(g, 8, 99, INK, u"Keep System and the completed Data volume.");
+    } else {
+        label(g, 8, 87, CAUTION, u"Rewrite EFI only. Keep GPT, System and Data.");
+    }
+    if (mode == Q8B_RECOVERY_TCP_INSTALL || mode == Q8B_RECOVERY_TCP_UPDATE) {
+        if (request->digest[0] && text != request->digest) {
+            int x = label(g, 8, 97, MUTED, u"TCP4  ");
+            x = label(g, x, 97, INK, request->peer_ip);
+            x = label(g, x, 97, MUTED, u" -> ");
+            label(g, x, 97, INK, request->local_ip);
+            label(g, 8, 107, MUTED, u"SHA-256");
+            lettering(g, 62, 107, INK, request->digest, 1, 32);
+            label(g, 62, 116, INK, request->digest + 32);
+        } else {
+            label(g, 8, 100, MUTED, u"Use the board IP and the host's plan over TCP4.");
+        }
+    }
+    label(g, 8, 126, invalid ? DANGER : INK, invalid ? u"Invalid entry. Cancel to start again." : prompt);
+    rectangle(g, 4, 136, g->columns - 8, 19, PANEL);
+    int x = lettering(g, 8, 137, ACCENT, text, 1, 32);
+    if (length > 32) x = label(g, 8, 146, ACCENT, text + 32);
+    rectangle(g, x + 1, length > 32 ? 146 : 137, 1, 8, ACCENT);
+    if (g->mouse || g->tablet) draw_keyboard(g);
+    else label(g, 8, 171, MUTED, u"Type your answer, then press Enter. Esc cancels.");
+    draw_controls(g, 1, final);
+}
+
+static int read_line(struct console *ui, CHAR16 *prompt, CHAR16 *text, UINTN capacity, int final) {
+    show(ui, prompt);
+    UINTN length = 0;
+    int invalid = 0;
+    for (;;) {
+        text[length] = 0;
+        if (ui->graphics.pixels) draw_input(ui, prompt, text, length, invalid, final);
+        int key = read_key(ui);
+        if (key == KEY_ERROR) return 0;
+        if (key == KEY_ESC) {
+            ui->notice = u"Cancelled. No changes made.\r\n";
+            return 0;
+        }
+        if (key == '\n') {
+            show(ui, u"\r\n");
+            return !ui->failed && !invalid;
+        }
+        if (key == '\b' || key == 127) {
+            if (length) {
+                --length;
+                show(ui, u"\b \b");
+            }
+        } else if (key < ' ' || key > '~' || length + 1 >= capacity) {
+            /* Consume the rest of the line. Never accept a truncated approval. */
+            invalid = 1;
+        } else {
+            CHAR16 echo[] = {(CHAR16)key, 0};
+            text[length++] = echo[0];
+            show(ui, echo);
+        }
+    }
+}
+
+static int wired_source(struct console *ui, struct q8b_recovery_choice *request) {
+    EFI_IPv4_ADDRESS local, peer;
+    UINT8 digest[32];
+    screen(ui, actions[request->mode]);
+    show(ui, u"Use the configured board address and the host's plan. Esc cancels.\r\n\r\n");
+    ui->notice = u"Invalid board IPv4 address. No changes made.\r\n";
+    if (!read_line(ui, u"1/3  Board IPv4 > ", request->local_ip, COUNT(request->local_ip), 0) ||
+        !nvme_address(request->local_ip, &local)) return 0;
+    ui->notice = u"Enter a valid, different host IPv4 address. No changes made.\r\n";
+    if (!read_line(ui, u"2/3  Host IPv4 > ", request->peer_ip, COUNT(request->peer_ip), 0) ||
+        !nvme_address(request->peer_ip, &peer) || boot_log_equal(&local, &peer, sizeof(peer))) return 0;
+    ui->notice = u"Expected a 64-digit hexadecimal plan SHA-256. No changes made.\r\n";
+    return read_line(ui, u"3/3  Plan SHA-256 (64 hex digits)\r\n> ", request->digest,
+                     COUNT(request->digest), 0) && nvme_parse_hash(request->digest, digest);
+}
+
+static int confirm(struct console *ui, CHAR16 *prompt, const CHAR16 *expected, int final) {
+    CHAR16 reply[7];
+    ui->notice = u"Not confirmed. No changes made.\r\n";
+    if (!read_line(ui, prompt, reply, COUNT(reply), final)) return 0;
+    for (UINTN i = 0; ; ++i) {
+        CHAR16 ch = reply[i];
+        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+        if (ch != expected[i]) return 0;
+        if (!ch) return 1;
+    }
+}
+
+static int confirm_write(struct console *ui, const struct q8b_recovery_disk *disk,
+                         struct q8b_recovery_choice *request) {
+    int erase = request->mode == Q8B_RECOVERY_INSTALL || request->mode == Q8B_RECOVERY_TCP_INSTALL;
+    screen(ui, actions[request->mode]);
+    disk_info(ui, disk);
+    if (request->digest[0]) {
+        show(ui, u"TCP4       ");
+        show(ui, request->peer_ip);
+        show(ui, u" -> ");
+        show(ui, request->local_ip);
+        show(ui, u"\r\nPlan       ");
+        show(ui, request->digest);
+        show(ui, u"\r\n");
+    } else {
+        show(ui, u"Source     Offline FAT\r\n");
+    }
+    show(ui, u"\r\nEsc cancels at any step. Press Enter after each answer.\r\n");
+    if (ui->local == 3 && request->mode == Q8B_RECOVERY_INSTALL)
+        show(ui, u"Keep USB attached for on-board APFS. After restart, choose Finish.\r\n");
+    if (request->mode == Q8B_RECOVERY_LAB) {
+        show(ui, u"Create a test APFS volume in RAM. J3 stays read-only.\r\n\r\n");
+    } else if (request->mode == Q8B_RECOVERY_FINISH) {
+        show(ui, u"Data is ready. Rewrite EFI and publish both GPTs and the log.\r\n"
+                 u"System and Data will be preserved.\r\n\r\n");
+    } else {
+        show(ui, erase ? u"WARNING  Erasing J3 destroys all partitions, accounts and files.\r\n"
+                         u"GPT, EFI, System and Data will be replaced. This cannot be undone.\r\n\r\n"
+                       : u"Only EFI will be rewritten. GPT, System and Data will be preserved.\r\n\r\n");
+    }
+    if (!confirm(ui, u"1  Select target disk. Type J3 > ", u"J3", 0)) return 0;
+    if (request->mode == Q8B_RECOVERY_LAB)
+        return confirm(ui, u"2  Run the RAM volume lab. Type LAB > ", u"LAB", 1);
+    if (request->mode == Q8B_RECOVERY_FINISH)
+        return confirm(ui, u"2  Publish the installation. Type FINISH > ", u"FINISH", 1);
+    if (!erase) return confirm(ui, u"2  Confirm EFI only. Type EFI > ", u"EFI", 1);
+    if (!confirm(ui, u"2  Confirm loss of all data. Type ERASE > ", u"ERASE", 0)) return 0;
+    return confirm(ui, u"3  Erase J3 and install now? [y/N] > ", u"Y", 1);
+}
+
+int q8b_recovery_menu(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *target,
+                      int local, struct q8b_recovery_choice *choice) {
+    if (!choice) return 0;
+    *choice = (struct q8b_recovery_choice){0};
+    if (!system || !system->ConOut || !system->ConOut->OutputString) return 0;
+    EFI_SIMPLE_TEXT_INPUT_PROTOCOL *in = system->ConIn;
+    struct console ui = {.system = system, .in = in && in->ReadKeyStroke ? in : NULL, .local = local};
+    if (!valid_disk(target)) target = NULL;
+    if (target) describe_disk(&ui, target);
+    graphics_open(&ui.graphics, system);
+    if (!ui.in && !ui.graphics.mouse && !ui.graphics.tablet) {
+        show(&ui, u"Q8B Recovery needs a keyboard, serial input or a pointer with GOP.\r\n");
+        if (ui.graphics.pixels) {
+            draw_disk(&ui);
+            label(&ui.graphics, 8, 92, CAUTION, u"No input device detected.");
+            label(&ui.graphics, 8, 107, INK, u"Connect a keyboard or mouse and reopen Recovery.");
+            present(&ui.graphics);
+        }
+        ui.failed = 1;
+    }
+    struct q8b_recovery_choice request;
+    ui.request = &request;
+    while (!ui.failed) {
+        UINT32 mode = select_action(&ui, target, local);
+        if (ui.failed) break;
+        request = (struct q8b_recovery_choice){.mode = mode};
+        if (mode == Q8B_RECOVERY_TCP_INSTALL || mode == Q8B_RECOVERY_TCP_UPDATE) {
+            if (!wired_source(&ui, &request)) continue;
+        }
+        if (mode == Q8B_RECOVERY_INSTALL || mode == Q8B_RECOVERY_REPAIR ||
+            mode == Q8B_RECOVERY_TCP_INSTALL || mode == Q8B_RECOVERY_TCP_UPDATE ||
+            mode == Q8B_RECOVERY_LAB || mode == Q8B_RECOVERY_FINISH) {
+            if (!confirm_write(&ui, target, &request)) continue;
+        }
+        if (ui.drawn) {
+            EFI_STATUS (*clear)(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *) = system->ConOut->ClearScreen;
+            if (clear && clear(system->ConOut) != EFI_SUCCESS) break;
+        }
+        graphics_close(&ui.graphics, system->BootServices);
+        *choice = request;
+        return 1;
+    }
+    graphics_close(&ui.graphics, system->BootServices);
+    return 0;
+}

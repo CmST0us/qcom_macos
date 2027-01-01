@@ -303,20 +303,21 @@ _Static_assert(sizeof(struct boot_gpt_header) == 92, "GPT header");
 _Static_assert(sizeof(struct boot_gpt_entry) == 128, "GPT entry");
 enum { BOOT_GPT_BYTES = BOOT_LOG_GPT_ENTRIES * sizeof(struct boot_gpt_entry) };
 
+static const EFI_GUID q8b_nvme_disk_guid = {
+    0x0e84a0e9, 0x934e, 0x4fd8, {0xbc, 0x73, 0x96, 0xb7, 0xc0, 0x83, 0x38, 0xac}
+};
+static const EFI_GUID q8b_ufs_disk_guid = {
+    0x8a4e5138, 0x4200, 0x4d41, {0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32}
+};
+
 static int boot_log_check_layout(EFI_BOOT_SERVICES *bs, struct boot_gpt_header *gpt,
                                  const UINT8 *entries, UINT64 current, UINT64 alternate,
                                  UINT64 table, const UINT64 *edges, int nvme) {
-    static const EFI_GUID nvme_guid = {
-        0x0e84a0e9, 0x934e, 0x4fd8, {0xbc, 0x73, 0x96, 0xb7, 0xc0, 0x83, 0x38, 0xac}
-    };
-    static const EFI_GUID ufs_guid = {
-        0x8a4e5138, 0x4200, 0x4d41, {0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32}
-    };
     if (!boot_log_equal(gpt, "EFI PART", 8) || gpt->header.Revision != 0x10000 ||
         gpt->header.HeaderSize != sizeof(*gpt) || gpt->header.Reserved ||
         gpt->current != current || gpt->alternate != alternate || gpt->table != table ||
         gpt->first != edges[Q8B_EFI] || gpt->last != edges[Q8B_PARTITIONS] - 1 ||
-        !boot_log_equal(&gpt->disk, nvme ? &nvme_guid : &ufs_guid, sizeof(EFI_GUID)) ||
+        !boot_log_equal(&gpt->disk, nvme ? &q8b_nvme_disk_guid : &q8b_ufs_disk_guid, sizeof(EFI_GUID)) ||
         gpt->count != BOOT_LOG_GPT_ENTRIES || gpt->entry_bytes != sizeof(struct boot_gpt_entry))
         return 0;
 

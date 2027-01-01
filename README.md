@@ -6,6 +6,18 @@ Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 2
 
 ## 安装与更新
 
+### 独立 Recovery
+
+在 [安装与恢复路线图](./docs/storage-roadmap.html) 查看依赖和实测状态。ARM64 UEFI 从外部 FAT32 盘的默认入口进入维护菜单。一个完整镜像携带 macOS 27.3、正式启动文件、独立 XNU 和制卷工具。Q8B 使用目标 J3 NVMe 的实际容量创建 APFS，在设置助理中创建首个账户。
+
+```sh
+./unixnu build recovery-media --backend host
+./unixnu build recovery-minimal recovery-rescue --backend host
+./unixnu build qemu-recovery --backend host
+```
+
+完整盘、联网启动盘和同版本 EFI 修复盘分别位于 `out/recovery/install/`、`out/recovery/minimal/` 和 `out/recovery/rescue/`。先核对发布目录和可移动盘身份，再制作 U 盘。**首次安装会清空选中的 J3 磁盘**。准备、制盘、选择目标、重启后完成发布和故障恢复见[独立维护手册](./docs/recovery.md)。
+
 [安装与恢复路线图](./docs/storage-roadmap.html) 可直接在浏览器离线打开。选择交付目标查看前置任务，点击节点查看实测依据和验收条件，在「本轮计划」安排工作。当前可用的安装入口见下文。
 
 ### 选择存储介质

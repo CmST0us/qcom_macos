@@ -172,10 +172,24 @@ fi
 "$python" -B "$BOARD_DIR/scripts/test_q8b_video_media.py"
 "$python" -B "$BOARD_DIR/scripts/test_q8b_network_trace.py"
 "$python" -B "$BOARD_DIR/scripts/test_q8b_radio.py"
+"$python" -B "$BOARD_DIR/scripts/test_q8b_recovery_data.py"
 "$python" -B "$REPO_ROOT/firmware/loader/test_qfb_delta.py"
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/loader/test_boot_log_reader.c" \
   -o "$BUILD_DIR/cpu-metal/test-boot-reader"
 "$BUILD_DIR/cpu-metal/test-boot-reader"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/recovery/menu.c" \
+  "$REPO_ROOT/firmware/recovery/test_menu.c" -o "$BUILD_DIR/cpu-metal/test-recovery-menu"
+"$BUILD_DIR/cpu-metal/test-recovery-menu"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/recovery/runtime.c" \
+  "$REPO_ROOT/firmware/loader/kernel_volume.c" "$REPO_ROOT/firmware/recovery/test_runtime.c" \
+  -o "$BUILD_DIR/cpu-metal/test-recovery-runtime"
+"$BUILD_DIR/cpu-metal/test-recovery-runtime"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/recovery/test_ufs_probe.c" \
+  -o "$BUILD_DIR/cpu-metal/test-ufs-inventory"
+"$BUILD_DIR/cpu-metal/test-ufs-inventory"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/loader/boot_slots.c" \
+  "$REPO_ROOT/firmware/loader/test_boot_slots.c" -o "$BUILD_DIR/cpu-metal/test-boot-slots"
+"$BUILD_DIR/cpu-metal/test-boot-slots"
 for part in plan probe; do
   "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/installer/test_nvme_${part}.c" \
     -o "$BUILD_DIR/cpu-metal/test-nvme-$part"
@@ -192,6 +206,7 @@ done
 "$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_*.py'
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --check-only
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --nvme-installer --check-only
+bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --recovery --check-only
 
 log "5/5 TLA+ 模型穷举检验与代码静态一致性核验"
 bash "$SCRIPTS_DIR/50-verify/verify-tla.sh"

@@ -14,6 +14,8 @@ output.mkdir(parents=True, exist_ok=True)
 flags = ["-g0"]
 if os.getenv("Q8B_BOOT_BENCH") == "1":
     flags.append("-DQ8B_BOOT_BENCH=1")
+if os.getenv("Q8B_RECOVERY_BUILD") == "1":
+    flags.append("-DQ8B_RECOVERY_BUILD=1")
 with tempfile.TemporaryDirectory(dir=output) as directory:
     objects = []
     for name in ("Q8BNvmePcie", "Q8BNvmeHost"):
