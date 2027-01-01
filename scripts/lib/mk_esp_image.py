@@ -34,7 +34,7 @@ def validate_adreno_layout(cfg):
         expected = dict(Q8B_TARGET_NAME=RESIDENT_NAME, Q8B_FLASH_LAYOUT="standalone",
                         Q8B_BOOT_PROFILE="adreno-metal", Q8B_BOOT_MODE="auto",
                         Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0")
-        if cfg != expected:
+        if any(cfg.get(key) != value for key, value in expected.items()):
             raise SystemExit("The resident Adreno profile requires a standalone 512 MiB ESP and native APFS")
         return
     expected = dict(Q8B_BOOT_PROFILE="adreno-metal", Q8B_TARGET_NAME="q8b-macos27-edl-adreno",
@@ -76,6 +76,11 @@ def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0,
         raise SystemExit("Invalid Adreno auto boot flag or root policies")
     resident_package_policy.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode,
                                                video=video, legacy=legacy, nvme=nvme, auto=auto)
+    network = "q8b-radio=1" in args.split()
+    if network:
+        resident_package_policy.validate_radio_kernel(kernel, wlan=True, lan=True)
+        if b"AX210-PCIe" not in kernel:
+            raise SystemExit("Resident network requires the Intel AX210 driver")
     if (nvme or auto) and any(tag not in kernel for tag in resident_package_policy.NVME_MARKERS):
         raise SystemExit("Rebuild the kernel with the Q8B PCIe and NVMe drivers")
     resident_package_policy.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video, legacy=legacy)
@@ -92,8 +97,9 @@ def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0,
     else:
         if data_uuid is not None or "scratch-data.img" in payload:
             raise SystemExit("Native APFS Data rejects a volume UUID or ramdisk")
-        memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True)
-    count = resident_package_policy.validate_renderer(addon, trust, resident=True, gpu_mode=4, dpu_mode=dpu_mode)
+        memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True, network=network)
+    count = resident_package_policy.validate_renderer(addon, trust, resident=True, gpu_mode=4,
+                                                      dpu_mode=dpu_mode, network=network)
     resident_package_policy.validate_original_trust(trust, original_trust)
     graphics = {
         "gpu_mode": 4, "memory_mib": resident_package_policy.ADRENO_MEMORY_MIB, "addon_files": count,

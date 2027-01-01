@@ -21,25 +21,20 @@ ARM64 UEFI 从外部 FAT32 盘的默认入口进入维护菜单。完整盘携�
 
 ### 选择存储介质
 
-**USB-C 线刷（开发中）**。Q8B 从原厂 UEFI Shell 运行独立 EFI 后，已通过 USB 识别 ASM1182 后的 SN530，并成功接收 8 MiB 首块。整盘首装仍待拔掉串口后验证。[真机记录](./docs/milestones.md#原生-usb-ram-fastboot)
-
-主机使用 mtools 和 Android platform-tools。一次构建支持 J3 NVMe 和 UFS LUN 0。板上已经运行独立 EFI 时，先用 `ram-boot --attach` 握手并读取盘型、容量和扇区大小。以下命令里只有最后一条会清空目标盘。
+**USB-C 线刷到 UFS。** 将 Q8B 接入主机并进入原厂 EDL 9008。主机准备 mtools、Android platform-tools 和下文列出的构建输入。最后一条命令会重建 UFS LUN 0 的分区和 Data。
 
 ```sh
-./unixnu build cable-release --storage nvme
-./unixnu ram-boot --attach --storage nvme --yes
-./unixnu install --storage nvme --transport ram-fastboot --yes
+./unixnu build cable-release --storage ufs
+./unixnu install --storage ufs --transport cable --yes
 ```
 
-**从 9008 启动的条件**。`ram-fastboot` 加 `--ram-manifest` 走厂商 Sahara 内存引导，当前缺少 Q8B 对应的启动包。已有 UEFI 环境可以直接运行 `build/firmware/Q8BRamFastboot.efi`。`--transport cable` 由 Firehose 先写入引导分区，要求它能直接打开目标盘。当前 SN530 经 ASM1182 转接，两个版本均报 `50331650`。[桥接识盘记录](./docs/milestones.md#桥接-nvme-的-edl-探测)
+主机自动选择唯一的 9008 设备。Firehose 写入常驻 EFI 和 GPT，重启后同一任务的 USB Fastboot 接收 System。传输完成后继续供电，Recovery 会在板端快速格式化 APFS、恢复模板、自动完成安装并引导 macOS。看到设置助理后，用 HDMI 和实体键鼠建账。串口可留作只读日志。[UFS 实测](./docs/milestones.md#ufs-正式-usb-c-线刷) · [线刷流程与其他入口](./docs/storage-installation.md#usb-c-线刷)
 
-RAM Fastboot 在板端生成 GPT、写入 512 MiB EFI。主机等待同一任务的 USB Fastboot 重连，分片发送 System。板端自动执行 APFS 快速格式化、重启和 Finish。主机显示发送完毕后继续供电，直至出现 Apple 设置助理。线刷版按 F 进入日常救援，按 R 进入重装服务。[线刷流程](./docs/storage-installation.md#usb-c-线刷)
-
-UFS 和 J3 NVMe 共用 [Adreno 板型](./configs/q8b_macos27_adreno_defconfig)、XNU、SHNGROOT 和同一份常驻 `esp.img`。`--storage` 选择构建与安装所用的介质，`--transport` 选择写盘通道。每次开机，Q8BStart 沿 UEFI 实际加载 ESP 的设备路径核验父盘，绑定本次启动的系统卷、Data 和日志。
+UFS 和 J3 NVMe 共用 [Adreno 板型](./configs/radxa-q8b-macos_defconfig)、XNU、SHNGROOT 和同一份常驻 `esp.img`。`--storage` 选择构建与安装所用的介质，`--transport` 选择写盘通道。每次开机，Q8BStart 沿 UEFI 实际加载 ESP 的设备路径核验父盘，绑定本次启动的系统卷、Data 和日志。
 
 | 用途 | 在仓库根执行 |
 | --- | --- |
-| 保存 NVMe 偏好 | `./unixnu target select q8b_macos27_adreno --storage nvme` |
+| 保存 NVMe 偏好 | `./unixnu target select radxa-q8b-macos --storage nvme` |
 | 单独改为 UFS 并查看结果 | `./unixnu target select --storage ufs`，再运行 `./unixnu target show` |
 | 使用保存的偏好 | `./unixnu build --backend docker` |
 | 本次指定一种介质 | `./unixnu build --storage ufs --backend docker` 或 `./unixnu build --storage nvme --backend docker` |
@@ -48,7 +43,7 @@ UFS 和 J3 NVMe 共用 [Adreno 板型](./configs/q8b_macos27_adreno_defconfig)�
 | 核验两套发布物 | `./unixnu build verify-release --storage both --backend host` |
 | 查看依赖、介质及路径 | `./unixnu plan --storage both --json` |
 
-`--storage` 临时覆盖 `Q8B_STORAGE` 和保存的偏好。新检出和旧版单行选板文件默认使用 UFS。`ufs-release` 与 `nvme-release` 固定介质，`os-release` 跟随选择。双介质构建只生成一次通用 ESP，路径为 `./out/release/q8b-macos27-adreno-host-usb-dpu3-vpu/esp.img`，相邻的 `esp.json` 记录 `storage.transport=auto`。UFS 包复制这份镜像，NVMe 安装器直接读取它。
+`--storage` 临时覆盖 `Q8B_STORAGE` 和保存的偏好。新检出和旧版单行选板文件默认使用 UFS。`ufs-release` 与 `nvme-release` 固定介质，`os-release` 跟随选择。双介质构建只生成一次通用 ESP，路径为 `./out/release/radxa-q8b-macos/esp.img`，相邻的 `esp.json` 记录 `storage.transport=auto`。UFS 包复制这份镜像，NVMe 安装器直接读取它。
 
 `install` 和 `update` 每次只操作一种介质，默认做本地预演。`--yes` 允许写盘，**首装会重建目标盘上的分区及 Data，保留账户和文件请使用更新**。UFS 支持 EDL，NVMe 支持 UEFI TCP4 和待实板确认的 EDL。用 `--tcp` 传板端地址时自动选择 TCP，用 `--location` 指定 EDL 物理口。以下命令均可加 `--commands` 只展开调用。
 
@@ -153,13 +148,14 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 
 ## 构建
 
-在仓库根运行 `./unixnu --help`。入口使用 Python 3.9+ 标准库。完整构建在 Apple Silicon Mac 上执行，准备 Xcode 27 和 iPhoneOS SDK、Python 3.13、Python 3.12（NativeMetal）、LLVM、LLD、Ninja、rustup、dtc、mtools 和 Docker。首次准备需要联网。第一次构建 APFS 镜像时，制卷工具通过 sudo 保留系统目录属主和权限。
+工程分层约定见 [RULES.md](./RULES.md)。在仓库根运行 `./unixnu --help`。入口使用 Python 3.9+ 标准库。完整构建在 Apple Silicon Mac 上执行，准备 Xcode 27 和 iPhoneOS SDK、Python 3.13、Python 3.12（NativeMetal）、LLVM、LLD、Ninja、rustup、dtc、mtools 和 Docker。首次准备需要联网。第一次构建 APFS 镜像时，制卷工具通过 sudo 保留系统目录属主和权限。
 
-从干净检出开始，UFS 交付和 NVMe EDL 需要下表的十份原件。NVMe 有线安装只需其中九份，可省去 DDR Firehose。命令示例中 `../firmware` 和 `../system` 是两个原件目录，可替换为实际位置。
+从干净检出开始，UFS 交付和 NVMe EDL 需要下表的十二份原件。NVMe 有线安装只需其中十一份，可省去 DDR Firehose。命令示例中 `../firmware` 和 `../system` 是两个原件目录，可替换为实际位置。
 
 | 参数 | 目录内的相对路径 |
 | --- | --- |
 | `--firmware-dir` | [GPU](./docs/adreno-metal-display.md) 的 `q8b-adreno/a660_gmu.bin`、`q8b-adreno/a660_sqe.fw`、`q8b-adreno/qcdxkmsuc8280.mbn` |
+| | [Wi-Fi](./docs/ethernet-wifi-bluetooth.md) 的 `q8b-ax210/iwlwifi-ty-a0-gf-a0-72.ucode`、`q8b-ax210/iwlwifi-ty-a0-gf-a0.pnvm` |
 | | [视频](./docs/iris-video-codec.md) 的 `q8b-video/vpu20_p4_gen2_s6.mbn` |
 | | [USB 救援](#q8b-usb-fastboot)的 `q8b-usb/usb.efi`、`q8b-usb/usb.dtb` 和 EDL 的 `q8b-261015/prog_firehose_ddr.elf` |
 | `--system-dir` | `26C5035r` 的 OS、SystemOS 和 App 原盘 `141-22233-021.dmg`、`141-22145-021.dmg`、`141-22106-021.dmg` |
@@ -185,7 +181,7 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 | 需求 | 在仓库根运行 |
 | --- | --- |
 | 列出板级配置和构建目标 | `./unixnu target list`、`./unixnu components` |
-| 保存选板结果，查看当前配置 | `./unixnu target select q8b_macos27_adreno --storage nvme`、`./unixnu target show` |
+| 保存选板结果，查看当前配置 | `./unixnu target select radxa-q8b-macos --storage nvme`、`./unixnu target show` |
 | 用当前配置构建固件和 ESP | `./unixnu build firmware esp-image` |
 | 临时选择配置查看开发包计划 | `./unixnu plan release --target q8b_macos27_edl_cpu_metal` |
 | 查看正式版依赖、执行环境和文件 | `./unixnu plan --backend docker --json` |
@@ -195,7 +191,7 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 | 从已有正式包生成交付件 | `./unixnu build os-package --release-dir 发布目录 --install-dir 交付目录` |
 | 验证源码与 TLA+ 模型 | `./unixnu verify-repo --backend host`、`./unixnu verify-tla` |
 
-`target select` 将板名和可选的单盘偏好一起写入 `./.q8b-config`。板名可省略 `_defconfig`。`--target` 仅覆盖当前调用。旧版 Adreno 选板记录自动按 `q8b_macos27_adreno` 读取。`build release` 在正式板型下等价于 `build os-release`，开发配置保留对应的低层发布流程。`--backend` 优先于 `Q8B_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
+`target select` 将板名和可选的单盘偏好一起写入 `./.q8b-config`。板名可省略 `_defconfig`。`--target` 仅覆盖当前调用。旧版 Adreno 选板记录自动映射到 `radxa-q8b-macos`，已保存的存储偏好继续生效。`build release` 在正式板型下等价于 `build os-release`，开发配置保留对应的低层发布流程。`--backend` 优先于 `Q8B_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
 
 `plan` 和 `why` 默认查看 `os-release`，也接受多个组件。检查缓存时沿用构建时的后端和输出目录。`why` 会读取大镜像核对内容，遇到上游待构建时标记 `recheck after`。实际构建在上游完成后按产物摘要决定是否复用下游。修复报错后重跑原命令，`[reuse]` 表示已复核通过的组件。`./unixnu clean-build` 仅清除组件成功记录，可先加 `--dry-run` 查看范围。详见[构建与发布架构](./docs/architecture.md)。
 
@@ -227,9 +223,11 @@ Q8B 已用 `NativeAdrenoMetal` 在真机上运行 WindowServer、Finder 和计�
 
 **`GPU_MODE=4 DPU_MODE=3` 已在 Q8B 真机跑通 1920×1080 硬件 VBlank 和异步零拷贝翻页。** 第 132、133 轮用发布内核连续两次冷启动，运行全屏 Core Animation 测试。两轮预先固定的 24 秒内，每次刷新都对应新的 WindowServer 合成面和 INTF6 像素签名，均为 1,440/1,440，60.000 FPS。含起步的 26 秒动画均为 1,558/1,559，59.962 FPS。CPU 复制、GPU 中转和 GOP 回退均为零。同条件同步模式 `DPU_MODE=2` 约每秒锁存 20 个新面。详见[测试口径和复现命令](./docs/adreno-metal-display.md#1080p60-动画试验)及[逐轮实测](./docs/milestones.md#dpu-硬件-vblank-和异步翻页)。
 
-构建入口为 `make adreno-firmware ADB_SERIAL="$ADB_SERIAL"`、`make adreno-kernel` 和 `make GPU_MODE=4 adreno-runtime`。双系统开发板选择独立 RAM 试验。专用安装目标选择 `q8b_macos27_adreno_defconfig`。见 [Adreno Metal 构建、实机验证和适用范围](./docs/adreno-metal-display.md)。
+构建入口为 `make adreno-firmware ADB_SERIAL="$ADB_SERIAL"`、`make adreno-kernel` 和 `make GPU_MODE=4 adreno-runtime`。双系统开发板选择独立 RAM 试验。专用安装目标选择 `radxa-q8b-macos_defconfig`。见 [Adreno Metal 构建、实机验证和适用范围](./docs/adreno-metal-display.md)。
 
 ## 有线以太网、Wi-Fi 与蓝牙
+
+[正式板型](./configs/radxa-q8b-macos_defconfig) 将网络作为独立能力。UFS 和 NVMe 共用带 Wi-Fi 和双口以太网的 EFI。PCIe4 按实际网卡选择 Intel AX210 或 MediaTek MT7925，PCIe3a 上的 TC9563 独立注册双口。[网络接入](./docs/ethernet-wifi-bluetooth.md#正式系统的网络)
 
 NVMe 装机版在 Intel AX210 上已通过控制中心列出热点、手动加入 WPA2 个人网络、CoreWLAN 主动扫描和冷启动自动重连。有线保持默认出口时，绑定无线接口的 DHCP、网关、HTTPS 和双向传输均有真机记录。使用 `./unixnu build nvme-audio-esp --backend host` 构建，见[原生 Wi-Fi 验收](./docs/ethernet-wifi-bluetooth.md#nvme-装机版原生-wi-fi)和[实测结果](./docs/milestones.md#ax210-原生扫描与自动加入)。
 
@@ -271,7 +269,7 @@ fastboot -s Q8B-MACOS-01 reboot
 
 USB 模式提供 [ESP 文件目标](./firmware/fastboot/fb_proto.c)，例如 `fastboot -s Q8B-MACOS-01 flash bootargs ./build/stage/smp/BOOT_ARGS.TXT`。同目录临时文件完整写入、同步后才改名，更新前需留出足以容纳一份新文件的空间。整盘 EDL 包及原有 `flash-fastboot.sh` 面向独立分区布局。**双系统下不要用整盘包覆盖现有分区。**
 
-将 USB 环境纳入独立发布包可执行 `make Q8B_BACKEND=docker Q8B_USB_FASTBOOT=1 release`，输出目录带 `-usb` 后缀。默认使用工程内的相对软链引用 `userdata-root.img`，携带到别处时加 `Q8B_COPY_USERDATA=1`。独立布局启动时按 F、设置 `ENTER_FASTBOOT.FLAG` 或达到失败计数阈值，会优先尝试 USB，加载失败时回退到 TCP4。
+将 USB 环境纳入独立发布包可执行 `make Q8B_BACKEND=docker Q8B_USB_FASTBOOT=1 release`，正式 UFS 包位于 `out/release/radxa-q8b-macos-ufs/`。默认使用工程内的相对软链引用 `userdata-root.img`，携带到别处时加 `Q8B_COPY_USERDATA=1`。独立布局启动时按 F、设置 `ENTER_FASTBOOT.FLAG` 或达到失败计数阈值，会优先尝试 USB，加载失败时回退到 TCP4。
 
 ### 从 USB 临时启动 XNU
 
@@ -303,7 +301,7 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 ./unixnu build qemu-boot-health --storage both --backend docker
 ```
 
-两项 UFS 安装演练均先核验发布目录 `./out/release/q8b-macos27-adreno-host-usb-dpu3-vpu-ufs/`。可单跑 `./unixnu build verify-release --storage ufs --backend host` 核对 19 项摘要、实际 ESP 内容、救援组件、SHNGROOT 六项清单与 VerifiedRoot 策略、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/display_log_decoder.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
+两项 UFS 安装演练均先核验发布目录 `./out/release/radxa-q8b-macos-ufs/`。可单跑 `./unixnu build verify-release --storage ufs --backend host` 核对 19 项摘要、实际 ESP 内容、救援组件、SHNGROOT 六项清单与 VerifiedRoot 策略、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/display_log_decoder.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
 
 | 入口 | 实际操作 | 验收依据 |
 | --- | --- | --- |

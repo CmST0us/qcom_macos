@@ -22,11 +22,13 @@ from recovery_media import INDEX_BYTES, SYSTEM_INDEX_SHA256
 from ram_boot import check_application
 
 
-def prepare(esp, recovery, system, work, ram_efi):
+def prepare(esp, recovery, system, work, ram_efi=None):
     # The reset application already embeds the release's entire System index.
     # Extract it once instead of reading the 17.6 GB image before streaming.
-    inputs = {recovery: _revision(recovery), ram_efi: _revision(ram_efi)}
-    check_application(ram_efi)
+    inputs = {recovery: _revision(recovery)}
+    if ram_efi is not None:
+        inputs[ram_efi] = _revision(ram_efi)
+        check_application(ram_efi)
     with recovery.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as app:
         marker = b"Q8BCableIndexV01"
         start = app.find(marker)
@@ -47,7 +49,10 @@ def prepare(esp, recovery, system, work, ram_efi):
     session = secrets.token_hex(16)
     staged = work / "cable.img"
     shutil.copyfile(esp, staged)
-    for source, name in ((recovery, "CABLE.EFI"), (index, "CABLE.IDX"), (ram_efi, "RAMFB.EFI")):
+    files = [(recovery, "CABLE.EFI"), (index, "CABLE.IDX")]
+    if ram_efi is not None:
+        files.append((ram_efi, "RAMFB.EFI"))
+    for source, name in files:
         run_mtools(["mcopy", "-i", str(staged), str(source), f"::/EFI/Q8B/{name}"])
     run_mtools(["mcopy", "-i", str(staged), "-", "::/EFI/Q8B/CABLE.ID"], session.encode("ascii"))
     _check_inputs(inputs)
@@ -59,8 +64,9 @@ def main():
     parser.add_argument("--storage", required=True, choices=("nvme", "ufs"))
     for name in ("esp", "recovery", "system"):
         parser.add_argument("--" + name, required=True, type=Path)
-    parser.add_argument("--loader", type=Path, help="Bootstrap via Firehose instead of the RAM service")
-    parser.add_argument("--ram-efi", type=Path, required=True)
+    entry = parser.add_mutually_exclusive_group(required=True)
+    entry.add_argument("--loader", type=Path, help="Bootstrap via Firehose")
+    entry.add_argument("--ram-efi", type=Path, help="Bootstrap via RAM Fastboot")
     parser.add_argument("--ram-manifest", type=Path)
     parser.add_argument("--location")
     mode = parser.add_mutually_exclusive_group()

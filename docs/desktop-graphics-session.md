@@ -366,7 +366,7 @@ make dualboot-check ADB_SERIAL="$ADB_SERIAL"
 ```sh
 ./unixnu build commissioning-kernel radio-runtime --backend host
 python3.13 -B scripts/30-storage/build-commissioning-esp.py \
-    --release out/release/q8b-macos27-adreno-host-usb-dpu3-vpu --nvme --radio --login-log
+    --release out/release/radxa-q8b-macos --nvme --radio --login-log
 ```
 
 `login-log=1` 只在 NVMe 无线装机版启用。[观察器](../board/runtime/q8b_loginlog.m)在启动后第 30 至 600 秒内定期查询本轮统一日志的固定格式，按启动 UUID 原子发布数字摘要。串口行 `[q8b-login]` 的 `up` 是采样秒数，`status=0` 表示查询成功，`scanned` 为命中过滤条件的条数。`kinds` 是十六进制累计位图，每个[事件编号](../board/package/Q8BLoginLog.h)对应 `1ULL << kind`。`od`、`pam`、`account` 分别给出最近的目录验证、PAM 认证和账户检查公开错误码。零值可能表示系统未提供公开整数。桌面验收还需核对 Finder、Dock 及实际交互。

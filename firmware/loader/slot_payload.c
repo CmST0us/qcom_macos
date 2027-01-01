@@ -71,7 +71,9 @@ static int valid_args(struct slot_view *view) {
     static const char *const optional[] = {
         [DPU2] = "q8b-dpu=2", [DPU3] = "q8b-dpu=3", [HIDE] = "vmm-hide=WindowServer",
         [TRANSFER] = "offline-legacy-transfer=1", [VBLANK0] = "gop-hw-vblank=0",
-        [VBLANK1] = "gop-hw-vblank=1", "q8v=1", "native-ufs-probe=0",
+        [VBLANK1] = "gop-hw-vblank=1",
+        "q8b-radio=1", "q8b-wlan=1", "q8b-lan=1", "awdl=1",
+        "q8v=1", "native-ufs-probe=0",
         "-v", "debug=0x14e", "-enable_kprintf_spam", "kt_fixed_zones=120", "-no_slto_panic",
         "use_contiguous_hint=0", "timebase-hz=24000000", "acm_fastsim=1",
         "kernel_stack_pages=2", "offline-key-events=1"

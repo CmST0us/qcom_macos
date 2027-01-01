@@ -33,8 +33,10 @@ IPSW_FILES = {
 
 def board_files(transport="edl"):
     usb = runpy.run_path(str(SCRIPTS / "10-firmware/usb-fastboot.py"))["BLOBS"]
+    intel = runpy.run_path(str(ROOT / "board/scripts/q8b_ax210_fw.py"))["AX210_BLOBS"]
     files = {
         **{Path("q8b-adreno") / name: pin for name, (_, pin) in adreno_firmware.FIRMWARE.items()},
+        **{Path("q8b-ax210") / intel[k][0]: intel[k][1] for k in ("ucode", "pnvm")},
         Path("q8b-video") / iris_firmware.NAME: iris_firmware.SHA256,
         **{Path("q8b-usb") / name: pin for name, (_, pin) in usb.items()},
     }

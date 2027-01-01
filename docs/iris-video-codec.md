@@ -35,20 +35,20 @@ make Q8B_BACKEND=host video-runtime
 ```sh
 (
     set -e
-    export Q8B_CONFIG=q8b_macos27_adreno_defconfig
+    export Q8B_CONFIG=radxa-q8b-macos_defconfig
     export USB_HOST=1 Q8B_USB_FASTBOOT=1 DPU_MODE=3 VIDEO_CODEC=1
     make -j1 Q8B_BACKEND=docker Q8B_COPY_USERDATA=1 ufs-release
     make Q8B_BACKEND=docker qemu-smoke
     make Q8B_BACKEND=docker qemu-usb-boot
     make Q8B_BACKEND=docker qemu-fastboot
-    cd out/release/q8b-macos27-adreno-host-usb-dpu3-vpu-ufs
+    cd out/release/radxa-q8b-macos-ufs
     shasum -a 256 -c SHA256SUMS
     FLASH_CONFIRM=0 ./flash-edl.sh --dry-run
     FLASH_CONFIRM=0 ./flash-fastboot.sh --dry-run
 )
 ```
 
-常驻系统由 `AUTO_BOOT.FLAG` 引导，`q8v=1` 选择 VPU，`data-persist=2` 选择持久化 Data。正式 addon 只有 6 个文件，回环程序及其 LaunchDaemon 仅装入 RAM 试验。暂存、ESP、EDL 和 QEMU 按同一组开关选目录，依据实际 FAT 文件复核内核、引导参数和清单中的 `native_graphics.video`。QEMU 验证引导交接，视频硬件由下方实机试验验收。该包使用独占 LUN 0 的独立分区布局，双系统开发板使用限时 RAM 入口。
+常驻系统由 `AUTO_BOOT.FLAG` 引导，`q8v=1` 选择 VPU，`data-persist=2` 选择持久化 Data。正式 addon 包含常驻服务，回环程序及其 LaunchDaemon 仅装入 RAM 试验。暂存、ESP、EDL 和 QEMU 按同一组开关选目录，依据实际 FAT 文件复核内核、引导参数和清单中的 `native_graphics.video`。QEMU 验证引导交接，视频硬件由下方实机试验验收。该包使用独占 LUN 0 的独立分区布局，双系统开发板使用限时 RAM 入口。
 
 ## 真机验收
 

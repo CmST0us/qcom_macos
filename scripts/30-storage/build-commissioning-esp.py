@@ -57,13 +57,13 @@ def commissioning_args(boot_args, *, nvme, radio=False, login_log=False, audio=F
             raise ValueError("NVMe 正式参数缺少 vmm-hide=WindowServer")
         args = args.replace(b"vmm-hide=WindowServer ", b"vmm-hide=WindowServer,bluetoothd ", 1)
         # bsd_init gates the display probe before driver defaults take effect.
-        for option in (b"offline-legacy-register", b"q8b-lan"):
+        for option in (b"offline-legacy-register", b"q8b-lan", b"q8b-radio", b"q8b-wlan", b"awdl"):
             selected = [word for word in args.split() if word.partition(b"=")[0] == option]
             if not selected:
                 args += b" " + option + b"=1"
             elif selected != [option + b"=1"]:
                 raise ValueError(f"装机参数冲突或重复: {option.decode()}")
-        args += b" q8b-radio=1 q8b-wlan=1 bt-transport-override=1 no-lc=1 awdl=1 log-wifi=1"
+        args += b" bt-transport-override=1 no-lc=1 log-wifi=1"
     args += b" q8b-commission=1 log-sys=1"
     if login_log:
         args += b" login-log=1"
@@ -182,9 +182,9 @@ def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
         if payload["kernel.macho.vroot"] != vroot:
             raise ValueError("装机内核与发布包的根卷策略不匹配")
         if radio:
-            import oneshot_bundle
+            from stage_payload import radio_adt
 
-            radio_updates.append(("kernel.macho.adt", oneshot_bundle.radio_adt(
+            radio_updates.append(("kernel.macho.adt", radio_adt(
                 payload["kernel.macho.adt"], wlan=True, h4=True)))
         for name, content in (("kernel.macho", kernel), ("BOOT_ARGS.TXT", args), *radio_updates):
             esp.run_mtools(["mcopy", "-o", "-i", str(image), "-", f"::/EFI/Q8B/{name}"], content)

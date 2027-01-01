@@ -2,6 +2,12 @@
 
 在 16 GiB Radxa Dragon Q8B、macOS 27.3 `26C5035r` 上，板载 TC9563 双网口连接 PCIe3a。M.2 E-Key 槽位的无线网卡（支持 MediaTek MT7925 与 Intel AX210 双卡自动识别）Wi-Fi 连接 PCIe4，蓝牙连接 USB MP。硬件地址见[实测清单](./hardware-inventory.md)，试验标签和结果见[里程碑](./milestones.md#mt7925-无线与蓝牙适配)与[Intel AX210 适配记录](./milestones.md#intel-ax210-wi-fi-6e-与蓝牙-53-适配)。
 
+## 正式系统的网络
+
+[板型](../configs/radxa-q8b-macos_defconfig) 的 `Q8B_NETWORK=1` 同时启用无线和两路以太网。构建图把固件、网络服务和设备树节点一起装入通用 EFI。切换 UFS 与 J3 NVMe 时，启动盘选择只影响存储交接。实际卡型由 PCIe 枚举决定。无线卡缺席或初始化失败时，TC9563 继续启动。
+
+系统通过 `/arm-io/wlan` 发布无线接口。`airportd` 负责原生扫描和连接，`awdl=1` 使系统可以启动 `wifip2pd`。登录前，`q8b-network` 按实际接口和类型补齐当前网络位置中缺失的服务，尊重已有手动配置和停用状态。DHCP、已知网络、服务优先级由 macOS 管理。串口只读输出启动时的驱动和链路摘要。
+
 ## NVMe 常驻系统的有线网络
 
 在已有 [NVMe 发布物](../README.md#j3-nvme-系统盘) 的主机上构建带 AX210、MT7925 和板载 TC9563 的装机诊断镜像。运行目录为仓库根。
@@ -9,7 +15,7 @@
 ```sh
 ./unixnu build commissioning-kernel radio-runtime --backend host
 python3.13 -B scripts/30-storage/build-commissioning-esp.py \
-    --release out/release/q8b-macos27-adreno-host-usb-dpu3-vpu --nvme --radio
+    --release out/release/radxa-q8b-macos --nvme --radio
 ```
 
 该路径生成 `build/commissioning/nvme-radio-esp.img`。普通 `nvme-update` 选用正式发布目录的 `esp.img`。核对目标镜像时，用 `mtype -i build/commissioning/nvme-radio-esp.img ::/EFI/Q8B/BOOT_ARGS.TXT` 检查 `q8b-radio=1`、`q8b-lan=1` 和 `offline-legacy-register=1`。
@@ -170,7 +176,7 @@ make display-verify CAPTURE_TAG="$tag"
 | [PCIe4](../board/package/Q8BPcie.cpp) | 读取完整 64 位 PARF 地址，识别固件 ECAM 配置（含 L0 `0x111` 与 L1_IDLE `0x114`），保留可用的 QMP 校准后重建 DBI 与 iATU，按 VID/PID 自动识别 MT7925（`14c3:7925`，2 MiB BAR0）或 Intel AX210（`8086:2725`，16 KiB BAR0、关闭 ASPM 与 INTx）。 |
 | [Intel AX210 Gen3 核心](../board/package/Q8BAx210Core.cpp)、[固件解析](../board/package/Q8BAx210Fw.cpp)与[寄存器定义](../board/package/Q8BAx210Regs.h) | 在同一 4 MiB 低地址 DMA 池内以 16 KiB 对齐合并分配（峰值 2,992 KiB、稳态 2,144 KiB），完成 Gen3 Context Info、IML/LMAC/UMAC/Paging 加载、ALIVE、SKU 匹配 PNVM、NVM、MVM 初始化、UMAC v14 扫描、WPA2-PSK 四次握手、CCMP 加解密与防重放，并以 `mtk_core_ops_v6` 接入 `Q8BWifi`。 |
 | [低地址池](../board/patches/xnu-12377/q8b-radio-dma.patch)与 [DMA](../board/package/Q8BMtDma.cpp) | 在 4 GiB 以下保留连续 4 MiB，复核 256 个 16 KiB 页。MT7925 五组环使用 225 页，AX210 峰值 187 页、稳态 134 页。硬件空闲且总线主控已关闭后才回收环。 |
-| [无线驱动](../board/package/Q8BRadio.cpp)与 [Ethernet](../board/package/Q8BEthernet.cpp) | 启动阶段先为 TimeSync 发布稳定的板级地址，支持限时 RAM 试验与独立 NVMe 常驻双路径。按 PCIe4 探测结果调度 MT7925（`MT7925-PCIe`）或 AX210（`AX210-PCIe`），在工作循环中处理关联和收发，链路通知在循环外送出。 |
+| [无线驱动](../board/package/Q8BRadio.cpp)与 [Ethernet](../board/package/Q8BEthernet.cpp) | 启动阶段先为 TimeSync 发布稳定的板级地址，按网络配置启用，支持 UFS、NVMe 及限时 RAM 试验。按 PCIe4 探测结果调度 MT7925（`MT7925-PCIe`）或 AX210（`AX210-PCIe`），在工作循环中处理关联和收发，链路通知在循环外送出。 |
 | [网络验证](../board/runtime/q8b_radio_net.c) | 核对 `Q8BTransport=MT7925-PCIe` 和租约有效期，绑定实际接口和源地址查询 DNS，再校验 Apple 联网检测页。路由变化时丢弃过期结果。 |
 | [Wi-Fi 前端](../board/package/Q8BWifi.cpp)、[事件](../board/package/Q8BWifiEvents.cpp)与 [CoreWLAN](../board/runtime/q8b_radio_cw.m) | 处理 Apple80211 请求，动态上报当前硬件/驱动名（MT7925 / Intel AX210），按实际关联和扫描状态发布通知，记录系统扫描、缓存与网络服务状态。 |
 | [系统蓝牙](../board/runtime/q8b_bt_system.m)、[H4](../board/runtime/q8b_bt_h4.c)与 [BlueTool](../board/runtime/q8b_bluetool.c) | 从系统控制器、接口所有者和启动日志交叉确认接管。H4 路径通过[板级双端串口](../board/package/Q8BBtSerial.c)传递命令、事件和异步 ACL；`BlueTool` 读取 `kern.q8b_bt_h4_ready` 应答 `boot`/`init` 脚本，兼容 MT7925（`vendor=70`）与 Intel AX210（`vendor=2`）。 |

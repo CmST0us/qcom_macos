@@ -30,7 +30,7 @@ def replace_source(filename, marker, replacement):
 class InstallPlanTests(unittest.TestCase):
     def test_independent_image_and_v3_profile(self):
         tla.check_ufs_plan()
-        board = esp.parse_kv_config(ROOT / "configs/q8b_macos27_adreno_defconfig")
+        board = esp.parse_kv_config(ROOT / "configs" / board_config.RESIDENT)
         for key, value in (("Q8B_TARGET_NAME", "q8b-macos27-edl-adreno"), ("Q8B_STORAGE", "ufs"),
                            ("Q8B_FLASH_METHOD", "edl"), ("Q8B_UFS_LAYOUT", "3"), ("Q8B_WANT_DATA_RAMDISK", "1")):
             with self.subTest(key=key), patch.object(esp, "parse_kv_config", return_value={**board, key: value}):

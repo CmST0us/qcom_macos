@@ -90,11 +90,9 @@ bool benchBoot(uint64_t attempt) {
     if (!attempt || !matches("q8b-commission", 1) || !matches("data-persist", 2) ||
         !matches("q8b-apfs", 1) || !matches("data-fua", 1) ||
         !matches("q8b-usb", 1) || !matches("log-display", 1)) return false;
-    const bool nvme = matches("q8b-nvme", 1);
     const char *excluded[] = {"q8b-ram", "autoreset", "q8b-uart", "data-reset", "data-init-empty",
-                              "q8b-login-trace", "q8b-radio", "build-tag"};
+                              "q8b-login-trace", "build-tag"};
     for (const char *key : excluded) {
-        if (nvme && !strcmp(key, "q8b-radio")) continue;
         if (PE_parse_boot_argn(key, &unused, sizeof unused)) return false;
     }
     return true;
@@ -185,6 +183,24 @@ bool line(const char *message, bool shutdown = false) {
 }
 
 #ifdef Q8B_BUILD_RADIO
+// The log writer may retry QBH1. Sample the drivers only on the first TX turn.
+void sendNetworkReceipt() {
+    static bool attempted;
+    if (attempted) return;
+    attempted = true;
+    char row[512];
+    auto send = [&] {
+        char text[sizeof row + 8];
+        const int n = snprintf(text, sizeof text, "\r\nQ8B %s\r\n", row);
+        if (n > 0 && unsigned(n) < sizeof text)
+            sendBytes(reinterpret_cast<const uint8_t *>(text), unsigned(n), true);
+    };
+    unsigned radio = 0;
+    if (PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1 &&
+        q8b_radio_status(row, sizeof row)) send();
+    if (q8b_lan_status(row, sizeof row)) send();
+}
+
 #ifdef Q8B_BOOT_BENCH
 // The helper runs independently of UART frame transfers. Keep the latest
 // complete report per source until the console owns the wire again.
@@ -745,6 +761,9 @@ extern "C" int q8b_console_receipt(const char *message) {
     }
 #endif
     if (tag[0] || !q8b_uart_init_tx()) return 0;
+#ifdef Q8B_BUILD_RADIO
+    sendNetworkReceipt();
+#endif
     char text[256];
     int n = snprintf(text, sizeof text, "\r\nQ8B %s\r\n", message);
     return n > 0 && (unsigned)n < sizeof text && sendBytes((const uint8_t *)text, n, true);

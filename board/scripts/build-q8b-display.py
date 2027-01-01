@@ -18,7 +18,7 @@ from q8b_usb import build_usb
 BUILD = "26C5035r"
 adreno = os.getenv("Q8B_BUILD_ADRENO") == "1"
 graphics_flags = ["-DQ8B_BUILD_ADRENO=1"] if adreno else []
-radio = adreno and os.getenv("Q8B_BUILD_RADIO") == "1"
+radio = os.getenv("Q8B_BUILD_RADIO") == "1"
 video = adreno and os.getenv("Q8B_BUILD_VIDEO") == "1"
 audio = os.getenv("Q8B_BUILD_AUDIO") == "1"
 if audio:

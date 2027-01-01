@@ -138,6 +138,8 @@ class Release(unittest.TestCase):
             release_verify.install_plan(cfg, self.info)
         storage["transport"] = "auto"
         release_verify.install_plan(cfg, self.info)
+        self.info["target"] = "radxa-q8b-macos"
+        release_verify.install_plan(cfg, self.info)
         for key in tuple(storage):
             with self.subTest(missing=key), patch.dict(storage), self.assertRaises(ValueError):
                 del storage[key]
@@ -276,7 +278,7 @@ class Release(unittest.TestCase):
               patch.multiple(nvme, FULL=layout, IMAGE_SHA256=digest)):
             edl.build_bundle(args, bundle)
             release = release_verify.read_manifest(bundle)
-            self.assertEqual(release["target"], "q8b-macos27-adreno-host-usb-dpu3-vpu")
+            self.assertEqual(release["target"], "radxa-q8b-macos")
             self.assertEqual(release["sha256"]["esp.img"], self.info["sha256"])
             self.assertEqual(release["storage"], dict(self.info["storage"], **layout.store(),
                                                       os_sha256=self.roots[0][0].sha256))

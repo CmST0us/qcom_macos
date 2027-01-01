@@ -30,7 +30,7 @@ LZ4 = TOP / "third_party/lz4/lib"
 sys.path.insert(0, str(UNIXNU / "drivers/DarwinBoot/Test"))
 sys.path.insert(0, str(UNIXNU / "scripts"))
 import packed_ramdisk  # noqa: E402
-from unixnu import devicetree  # noqa: E402
+from stage_payload import radio_adt  # noqa: E402
 from unixnu.runtime import seed_uuid  # noqa: E402
 
 
@@ -80,65 +80,6 @@ def pack(stage, out, seconds, display=False, delta_base=None, session="persisten
     with pending_trial(out) as work:
         build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed,
                       first_install, snapshot, usb=usb, gpu=gpu, dpu=dpu, bt=bt, wlan=wlan, lan=lan)
-
-
-def bluetooth_options(tree):
-    """Configure external HCI discovery in the disposable DarwinBoot CHRP bank."""
-    chosen = [props for props, _ in tree[1] if props.get("name") == b"chosen\0"]
-    proxy = dict(devicetree.empty_nvram_proxy())
-    if len(chosen) != 1 or any(chosen[0].get(key) != value for key, value in proxy.items()):
-        raise SystemExit("BT_MODE=auto requires an empty volatile NVRAM proxy")
-    bank = bytearray(proxy["nvram-proxy-data"])
-    # The pinned UniXNU image starts its common partition at byte 32.
-    # XNU's CHRP v1 encodes a run of n zero bytes as 0xff n.
-    # There is no built-in Bluetooth part or previous selection in this RAM boot.
-    entries = (b"bluetoothHostControllerSwitchBehavior=always\0"
-               b"bluetoothInternalControllerInfo=\xff\x0e\0"
-               b"bluetoothExternalDongleFailed=\xff\x01\0")
-    if (len(bank) != 8192 or bank[36:48].rstrip(b"\0") != b"common" or
-            struct.unpack_from("<H", bank, 34)[0] != 129 or any(bank[48:2096])):
-        raise SystemExit("Unexpected CHRP common partition layout")
-    bank[48:48 + len(entries)] = entries
-    struct.pack_into("<I", bank, 16, zlib.adler32(bank[20:]))
-    chosen[0]["nvram-proxy-data"] = bytes(bank)
-
-
-def radio_adt(adt, *, wlan, h4, auto_usb=False):
-    """Describe only the MT7925 services exported by this one-shot kernel."""
-    if not (wlan or h4 or auto_usb):
-        return adt
-    if auto_usb and h4:
-        raise SystemExit("M6 automatic USB selection conflicts with H4")
-    from stage_payload import parse_adt_node
-
-    tree, end = parse_adt_node(adt)
-    buses = [node for node in tree[1] if node[0].get("name") == b"arm-io\0"]
-    if end != len(adt) or len(buses) != 1:
-        raise SystemExit("M6 radio requires a single arm-io bus in the staged device tree")
-    children = buses[0][1]
-    if any(props.get("name") in (b"wlan\0", b"bluetooth\0") for props, _ in children):
-        raise SystemExit("M6 radio found a conflicting arm-io radio node")
-
-    def encode(node):
-        props, nested = node
-        name = props["name"].removesuffix(b"\0").decode()
-        fields = [(key, value) for key, value in props.items() if key != "name"]
-        return devicetree.node(name, fields, [encode(child) for child in nested])
-
-    if encode(tree) != adt:
-        raise SystemExit("Cannot reproduce the staged device tree before adding radio nodes")
-    if auto_usb:
-        bluetooth_options(tree)
-    if wlan:
-        children.append(({"name": b"wlan\0", "compatible": b"mediatek,mt7925\0"}, []))
-    if h4:
-        # The host-facing serial endpoint defaults to 115200. The physical
-        # transport behind the existing USB hub still operates at USB speed.
-        children.append(({"name": b"bluetooth\0", "device_type": b"bluetooth\0",
-                          "compatible": b"mediatek,mt7925-bt\0",
-                          "transport-encoding": struct.pack("<I", 1),
-                          "transport-speed": struct.pack("<I", 115200)}, []))
-    return encode(tree)
 
 
 def build_payload(stage, work, seconds, display, delta_base, session, uart, trace, ram_seed, first_install=False,

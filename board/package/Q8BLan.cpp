@@ -3,6 +3,7 @@
 // One sleeping thread owns all MMIO. Only the IONetworkingFamily handoff
 // queues and the shutdown request cross threads.
 #include "Q8BLan.h"
+#include "Q8BEthernet.h"
 #include "Q8BLanInterface.h"
 #include "Q8BLanLink.h"
 #include "Q8BLanMac.h"
@@ -16,8 +17,6 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
-
-extern "C" bool q8b_wireless_address(uint8_t address[6]);
 
 namespace {
 enum Phase : unsigned { Off, Running, Stopping, Finished, Disabled };
@@ -68,7 +67,7 @@ struct Port {
 
     bool start(unsigned port) {
         index = port;
-        if (!q8b_wireless_address(address) || !allocate()) {
+        if (!q8b_board_address(address) || !allocate()) {
             IOLog("[q8b-lan] port-init=%u allocation failed\n", port);
             return false;
         }

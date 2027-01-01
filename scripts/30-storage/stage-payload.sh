@@ -18,7 +18,7 @@ while [ "$#" -gt 0 ]; do
       [[ -z "$dpu_mode" && "$2" = [023] ]] || die "独立包仅允许指定一次 --dpu 0、2 或 3"
       dpu_mode="$2"
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --trial-bootlog|--trial-account|--trial-auth|--usb-host|--video) EXTRA_ARGS+=("$1"); shift ;;
+    --trial-bootlog|--trial-account|--trial-auth|--usb-host|--video|--network) EXTRA_ARGS+=("$1"); shift ;;
     --kernel|--vroot|--unixnu-out)
       custom_kernel_paths=1
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;

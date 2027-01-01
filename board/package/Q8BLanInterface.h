@@ -5,7 +5,7 @@
 
 // Call on the transport worker with each ready TC9563 port's unicast MAC.
 // Port 0 and port 1 may be published in either order.
-// Retry publication while the original Q8BEthernet is waiting for en0.
+// Publication needs the networking family, independent of other BSD interfaces.
 // Repeating a successful publication with the same address is harmless.
 bool q8b_lan_publish(unsigned port, const uint8_t address[6]);
 

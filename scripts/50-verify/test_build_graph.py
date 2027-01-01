@@ -634,7 +634,7 @@ class MakeTests(unittest.TestCase):
         cli = subprocess.check_output([ROOT / "unixnu", "plan", goal, "--out-dir", "out/qa", "--json"],
                                       cwd=ROOT, env={"PATH": os.defpath}, text=True)
         self.assertEqual(plan, json.loads(cli))
-        release = "out/qa/release/q8b-macos27-adreno-host-usb-dpu3-vpu"
+        release = "out/qa/release/radxa-q8b-macos"
         self.assertEqual(plan["release"], release)
         self.assertEqual([row["name"] for row in plan["tasks"]], ["xnu-headers", "commissioning-kernel", goal])
         kernel, image = plan["tasks"][-2:]

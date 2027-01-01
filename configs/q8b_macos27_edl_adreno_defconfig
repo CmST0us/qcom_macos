@@ -1,4 +1,4 @@
-# Legacy UFS tooling only. Product builds use q8b_macos27_adreno_defconfig.
+# Legacy UFS tooling only. Product builds use radxa-q8b-macos_defconfig.
 Q8B_UFS_LAYOUT=3
 Q8B_TARGET_NAME=q8b-macos27-edl-adreno
 Q8B_FLASH_LAYOUT=standalone

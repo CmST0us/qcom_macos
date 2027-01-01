@@ -134,9 +134,9 @@ class AdrenoEspTests(unittest.TestCase):
         (self.stage / "manifest.json").write_text(json.dumps(self.manifest))
 
     def test_auto_fat_and_commissioning_copies_keep_one_selector_and_the_shared_stage(self):
-        config = ROOT / "configs/q8b_macos27_adreno_defconfig"
+        config = ROOT / "configs/radxa-q8b-macos_defconfig"
         self.assertEqual(esp.image_config(config, 3), dict(
-            Q8B_TARGET_NAME="q8b-macos27-adreno", Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto",
+            Q8B_TARGET_NAME="radxa-q8b-macos", Q8B_NETWORK="1", Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto",
             Q8B_BOOT_PROFILE="adreno-metal", Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0"))
         self.stage_with_nvme()
         meta = self.build_native_image(auto=True)

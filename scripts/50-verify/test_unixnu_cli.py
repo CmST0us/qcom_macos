@@ -12,7 +12,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CPU = "q8b_macos27_edl_cpu_metal"
-NATIVE = "q8b_macos27_adreno_defconfig"
+NATIVE = "radxa-q8b-macos_defconfig"
 
 
 class UnixnuTests(unittest.TestCase):
@@ -114,7 +114,7 @@ class UnixnuTests(unittest.TestCase):
                     q8b_make plan firmware
                     q8b_lunch --storage ufs >/dev/null
                     test "$Q8B_STORAGE" = ufs
-                    q8b_lunch q8b_macos27_adreno --storage nvme >/dev/null
+                    q8b_lunch radxa-q8b-macos --storage nvme >/dev/null
                     test "$Q8B_STORAGE" = nvme
                     q8b_make plan Q8B_STORAGE=ufs
                 """], cwd=self.caller, text=True, capture_output=True,
@@ -134,6 +134,9 @@ class UnixnuTests(unittest.TestCase):
         choice.write_text("q8b_macos27_edl_adreno_defconfig\n")
         previous = result("target", "show")
         self.assertEqual((previous["config"], previous["storage"]), (NATIVE, "ufs"))
+        choice.write_text("q8b_macos27_adreno_defconfig\nQ8B_STORAGE=nvme\n")
+        self.assertEqual(result("target", "show"), dict(previous, storage="nvme"))
+        self.assertEqual(result("target", "select", "q8b_macos27_adreno")["config"], NATIVE)
         self.assertNotIn("Q8B_FLASH_METHOD", previous["settings"])
         self.assertNotIn("Q8B_LUN0_TOTAL_SECTORS", previous["settings"])
         self.assertEqual(result("target", "select", "--storage", "nvme")["config"], NATIVE)
@@ -173,7 +176,10 @@ class UnixnuTests(unittest.TestCase):
             plans[storage] = plan
             self.assertEqual(plan["config"], "configs/" + NATIVE)
             self.assertEqual(plan["storage"], storage)
-            self.assertNotIn("edl", plan["target"])
+            self.assertEqual(plan["target"], "radxa-q8b-macos")
+            self.assertEqual(plan["esp"], "out/release/radxa-q8b-macos/esp.img")
+            stage = next(row for row in plan["tasks"] if row["name"] == "stage")
+            self.assertIn("--network", stage["command"])
             if storage != "both":
                 self.assertEqual(plan, json.loads(self.invoke("plan", storage + "-release",
                                                              "--backend", "docker", "--json")))
@@ -224,6 +230,7 @@ class UnixnuTests(unittest.TestCase):
         media = "external drive/system's image.simg.xz"
         args = ["--install-dir", "local kit"]
         install = self.invoke("os-install", *args, "--media", media)
+        self.assertEqual(install.splitlines()[0], "[target] radxa-q8b-macos  storage=ufs")
         self.assertEqual(json.loads(install.splitlines()[-1]), ["--install", "--dry-run", "--media", media])
         update = self.invoke("os-update", "--yes", "--location", "test-port", *args)
         self.assertEqual(json.loads(update.splitlines()[-1]), ["--update", "--yes", "--location", "test-port"])
@@ -301,8 +308,9 @@ class UnixnuTests(unittest.TestCase):
     def test_ram_boot_and_firehose_are_separate_install_paths(self):
         plan = json.loads(self.invoke("plan", "cable-release", "--storage", "both", "--json"))
         names = [row["name"] for row in plan["tasks"]]
-        for name in ("ram-fastboot", "usb-fastboot", "esp-image", "recovery-reset", "userdata"):
+        for name in ("usb-fastboot", "esp-image", "recovery-reset", "userdata"):
             self.assertEqual(names.count(name), 1)
+        self.assertNotIn("ram-fastboot", names)
         self.assertNotIn("apfs-data", names)
         for disk in ("nvme", "ufs"):
             flags = ("--storage", disk, "--commands")
@@ -311,12 +319,15 @@ class UnixnuTests(unittest.TestCase):
             self.assertIn("scripts/40-deploy/install-cable.py", direct)
             self.assertEqual(direct[direct.index("--storage") + 1], disk)
             self.assertIn("--dry-run", direct)
+            self.assertIn("--ram-efi", direct)
             self.assertNotIn("--loader", direct)
             self.assertNotIn("--ram-manifest", direct)
             launch = self.invoke("install", *flags, *ram, "--ram-manifest", "vendor/bsp.json", "--yes")
             self.assertIn("--ram-manifest vendor/bsp.json", launch)
             self.assertNotIn("--loader", launch)
-            self.assertIn("--loader", self.invoke("install", *flags, "--transport", "cable"))
+            cable = self.invoke("install", *flags, "--transport", "cable")
+            self.assertIn("--loader", cable)
+            self.assertNotIn("--ram-efi", cable)
             self.invoke("update", *flags, *ram, success=False)
             self.invoke("install", *flags, *ram, "--location", "other", success=False)
             self.invoke("install", *flags, "--transport", "cable", "--ram-manifest", "wrong", success=False)

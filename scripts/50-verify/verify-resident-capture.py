@@ -102,7 +102,7 @@ def preboot(files, layout, *, nsid=None):
     required = {"data-persist=2", "data-fua=1", f"log-reserve={layout.log_reserve_mib}",
                 "log=1", "log-display=1", "q8b-usb=1", "native-ufs-root=1", "native-ufs-coherent=0"}
     forbidden = {"q8b-boot", "q8b-nsid", "build-tag", "q8s", "q8b-ram", "data-reset", "passcode-reset", "autoreset",
-                 "q8b-uart", "q8b-login-trace", "q8b-radio", "armcpu-spi-ipi"}
+                 "q8b-uart", "q8b-login-trace", "armcpu-spi-ipi"}
     if nsid is not None and (layout is not FULL or not 0 < nsid < 0xffffffff):
         raise Invalid("Invalid NVMe namespace or Data layout")
     if layout is FULL:

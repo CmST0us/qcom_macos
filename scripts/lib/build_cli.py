@@ -144,7 +144,7 @@ def target(action, name=None, *, storage=None, machine=False, preview=False):
             path = config_path(RESIDENT if name == LEGACY_RESIDENT else name)
             settings = parse_kv_config(path)
             if storage == "nvme" and path.name != RESIDENT:
-                raise ValueError("NVMe requires unixnu target select q8b_macos27_adreno --storage nvme")
+                raise ValueError("NVMe requires unixnu target select radxa-q8b-macos --storage nvme")
             if not preview:
                 preference = f"Q8B_STORAGE={storage}\n" if storage else ""
                 replace_text(selection, path.name + "\n" + preference)
@@ -229,14 +229,13 @@ def parse_args(argv):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用命令
   unixnu target list
-  unixnu target select q8b_macos27_adreno --storage nvme
+  unixnu target select radxa-q8b-macos --storage nvme
   unixnu prepare --firmware-dir DIR --system-dir DIR
   unixnu plan --backend docker --json
   unixnu build --storage both --backend docker
   unixnu build recovery-media
-  unixnu build cable-release --storage nvme
-  unixnu ram-boot --ram-manifest BSP.json --dry-run
-  unixnu install --storage nvme --transport ram-fastboot --dry-run
+  unixnu build cable-release --storage ufs
+  unixnu install --storage ufs --transport cable --dry-run
   unixnu build recovery-rescue --release-dir DIR
   unixnu install --storage ufs --transport edl --dry-run
   unixnu update --storage nvme --dry-run

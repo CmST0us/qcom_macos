@@ -4,6 +4,7 @@
 
 #include "Q8BLanInterface.h"
 #ifndef Q8B_LAN_INTERFACE_TEST
+#include "Q8BEthernet.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <libkern/OSKextLib.h>
@@ -61,20 +62,6 @@ Port *findPort(unsigned index)
     return &ports[index];
 }
 
-// The older Ethernet or Wi-Fi front end supplies the TimeSync identity.
-// A matching BSD interface proves that the family is loaded and en0 taken.
-bool primaryReady()
-{
-    OSDictionary *match = IOBSDNameMatching("en0");
-    IOService *nic = match ? IOService::copyMatchingService(match) : nullptr;
-    IORegistryEntry *parent = nic ? nic->copyParentEntry(gIOServicePlane) : nullptr;
-    const bool found = parent && parent->metaCast("Q8BEthernet") && !nic->isInactive();
-    OSSafeReleaseNULL(parent);
-    OSSafeReleaseNULL(nic);
-    OSSafeReleaseNULL(match);
-    return found;
-}
-
 // This mutex serializes the two publications only. No data or link callback
 // takes it, including callbacks made synchronously by registerService().
 IOLock *publicationLock()
@@ -94,7 +81,7 @@ bool registerClass()
 {
     static bool constructed;
     if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return true;
-    if (constructed || !primaryReady()) return false;
+    if (constructed || !q8b_load_network_family()) return false;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) return false;
     constructed = true;

@@ -31,7 +31,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 原生 GPU 常驻自动启动的 12,256 MiB 窗口要求 `window-auto=0`，并与同容量试启动共用 [FIXED_WINDOW_ARGS](../../scripts/lib/display_log_decoder.py) 中的四项预算。每个键仅出现一次且值正确才算匹配。`RetryCoverage` 枚举 16 种内存预算组合和 32 种存储参数组合，再逐项注入不兼容的输入。`FixedWindowBudget` 要求内存和存储条件全部满足才能自动交权。小窗口与双系统沿用各自的打包规则。见[常驻参数校验](../../scripts/lib/resident_package_policy.py)和 [ESP 打包校验](../../scripts/lib/mk_esp_image.py)。
 
-[正式板配置](../../configs/q8b_macos27_adreno_defconfig) 指向 `q8b-macos27-adreno`。[UFS 打包器](../../scripts/lib/mk_edl_bundle.py) 从 [ufs_config](../../scripts/lib/board_config.py) 取得 LUN 0 几何。两种安装器使用同一份 ESP。打包器核对加载器的 ASCII 标识 `[Q8BStart] storage=auto`，将共享暂存区的参数复制到 FAT 镜像时加入唯一的 `q8b-disk=auto`。`esp.json` 的 `storage` 只含 `transport="auto"`、`data_mode="native-apfs"` 和 `kernel_sha256`。
+[正式板配置](../../configs/radxa-q8b-macos_defconfig) 指向 `radxa-q8b-macos`。[UFS 打包器](../../scripts/lib/mk_edl_bundle.py) 从 [ufs_config](../../scripts/lib/board_config.py) 取得 LUN 0 几何。两种安装器使用同一份 ESP。打包器核对加载器的 ASCII 标识 `[Q8BStart] storage=auto`，将共享暂存区的参数复制到 FAT 镜像时加入唯一的 `q8b-disk=auto`。`esp.json` 的 `storage` 只含 `transport="auto"`、`data_mode="native-apfs"` 和 `kernel_sha256`。
 
 `BootDiskBinding` 在常驻直启和 USB 临启失败回退时都从加载 ESP 的父设备路径匹配唯一句柄。正常场景让另一种盘先枚举。TLC 分别注入父盘缺失、同路径重复句柄、同布局异盘、异种盘、NSID 失配、布局错误、换盘、重复选择器、混入旧版 `q8b-nvme` 和预填 `q8b-nsid`。每次拒绝都进入 Fastboot，保留原计数和尝试 ID。
 

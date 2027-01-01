@@ -6,8 +6,8 @@ import shutil
 import sys
 
 import install_options
-from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT, RESIDENT, STORAGE,
-                          config_path, parse_kv_config, read_selection)
+from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT, PREVIOUS_RELEASE,
+                          RESIDENT, STORAGE, config_path, parse_kv_config, read_selection)
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
 from shngroot import IMAGE_SHA256
@@ -37,6 +37,7 @@ STORAGE_GOALS = {
 UFS_GOALS = BUNDLES | CONSUMERS | UFS_DEVICE | {"ufs-esp", "apfs-data"}
 NVME_GOALS = NVME_TARGETS | NVME_DEVICE | (RECOVERY_IMAGES - OFFLINE_RECOVERY) | {"nvme-installer", "qemu-nvme-installer"}
 ESP_PRODUCERS = BUNDLES | {"cable-release", "esp-image", "boot-image", "ufs-esp", "nvme-esp", "nvme-release", "qemu-smoke"}
+ESP_BUILD_GOALS = ESP_PRODUCERS | RECOVERY_IMAGES | {"qemu-ufs", "qemu-nvme"}
 UNIXNU = Path("third_party/UniXNU")
 PROFILE = "macos-27.3-26C5035r"
 WORK = Path("q8b") / PROFILE / "q8b_macos"
@@ -112,6 +113,8 @@ class Target:
     host: bool
     dpu: int
     video: bool
+    network: bool
+    full: bool
     copy: bool
     gpu: str
 
@@ -179,7 +182,7 @@ class Target:
         stage = release_target({"Q8B_TARGET_NAME": profile}, usb_host=host, usb_fastboot=False,
                                dpu_mode=dpu, video=video)
         return cls(path, profile, cfg["Q8B_BOOT_MODE"], stage, target, usb, host, dpu, video,
-                   full or values["Q8B_COPY_USERDATA"] == "1", gpu)
+                   cfg.get("Q8B_NETWORK") == "1", full, full or values["Q8B_COPY_USERDATA"] == "1", gpu)
 
 
 class Workspace:
@@ -187,7 +190,7 @@ class Workspace:
 
     def __init__(self, goals, env):
         selected, preference = read_selection()
-        config = env.get("Q8B_CONFIG") or selected
+        config = config_path(env.get("Q8B_CONFIG") or selected).name
         # A temporary development profile has its own UFS-only layout.
         if config != selected and config not in (RESIDENT, LEGACY_RESIDENT):
             preference = None
@@ -211,8 +214,19 @@ class Workspace:
         if self.storage != "ufs" and not self.universal:
             raise ValueError(f"NVMe requires Q8B_CONFIG={RESIDENT}")
         shared = self.out / "release" / self.target.name
+        if self.universal and not self.target.full:
+            # Keep development images separate from the product and from one another.
+            shared = shared.parent / "variants" / self.target.stage
         self.esp = (shared if self.universal else Path("build/images") / self.target.name) / "esp.img"
         self.ufs_release = shared.with_name(shared.name + "-ufs") if self.universal else shared
+        if self.universal and self.target.full and not self.goals & ESP_BUILD_GOALS:
+            # Only consumers may use a release built before the target was renamed.
+            previous = shared.with_name(PREVIOUS_RELEASE)
+            if not shared.exists() and (previous / "esp.img").is_file():
+                self.esp = previous / "esp.img"
+            previous_ufs = shared.with_name(PREVIOUS_RELEASE + "-ufs")
+            if not self.ufs_release.exists() and (previous_ufs / "build-info.json").is_file():
+                self.ufs_release = previous_ufs
         if not self.goals & BUNDLES and env.get("RESIDENT_RELEASE"):
             self.ufs_release = local_path(env["RESIDENT_RELEASE"])
         if env.get("Q8B_INPUT_RELEASE"):
@@ -345,7 +359,7 @@ class Plan(Workspace):
                  tools=("cc", "c++", "patch"), backend="host" if "ufs-release" in self.goals else self.backend)
 
     def ax210_inputs(self, names):
-        # q8b_ax210_fw.py embeds a complete pair or emits stubs for both files.
+        # Optional firmware is consumed as a matching pair.
         override = self.env.get("Q8B_AX210_FIRMWARE")
         directory = local_path(override) if override else self.dl / "q8b-ax210"
         pair = files(directory, names)
@@ -373,7 +387,7 @@ class Plan(Workspace):
                  [adsp], tools=("curl",))
         for kind in ("data", "adreno", "radio", "video", "commissioning", "recovery"):
             gpu = kind not in ("data", "recovery")
-            radio = kind in ("radio", "video", "commissioning")
+            radio = kind in ("radio", "video", "commissioning") or (kind == "adreno" and self.target.network)
             video = kind in ("video", "commissioning")
             full = kind == "commissioning" or (gpu and self.target.profile == "adreno-metal")
             inputs = list(source)
@@ -445,7 +459,7 @@ class Plan(Workspace):
                 driver = "turnip-driver" if turnip else "adreno-metal-bundle"
                 root = Path("build/adreno") / ("turnip-runtime" if turnip else "native-runtime")
                 args.extend(("--gpu", "3" if turnip else "4"))
-                variants = ("auth",) if turnip else ("", "auth", "motion")
+                variants = ("auth",) if turnip else ("", "network", "auth", "motion")
                 if name in ("radio-runtime", "video-runtime"):
                     args.append("--radio")
                     sources.extend(("third_party/WTLWireless", "third_party/pins.json",
@@ -494,6 +508,8 @@ class Plan(Workspace):
         if t.profile == "adreno-metal":
             deps.append("adreno-runtime")
             stage.extend(("--memory-mib", "12256"))
+        if t.network:
+            stage.append("--network")
         if t.profile == "cpu-metal":
             deps.append("cpu-metal-runtime")
         if self.seed:
@@ -730,7 +746,7 @@ class Plan(Workspace):
                  needs=upstream, backend=self.backend)
         nvme_install = [self.python, "-I", "-B", "scripts/40-deploy/install-nvme.py"]
         nvme_files = ["--esp", self.esp, "--system", ROOT_DISK / "userdata-root.img"]
-        builds_esp = not existing and self.goals & (ESP_PRODUCERS | RECOVERY_IMAGES | {"qemu-ufs", "qemu-nvme"})
+        builds_esp = not existing and self.goals & ESP_BUILD_GOALS
         nvme_upstream = ("esp-image",) if builds_esp else ()
         root_upstream = ("userdata",) if self.goals & (BUNDLES | {"nvme-release", "userdata"}) else ()
         self.add("verify-nvme-release", [*nvme_install, "update", *nvme_files, "--dry-run"],
@@ -782,10 +798,12 @@ class Plan(Workspace):
             if action in ("install", "update"):
                 self.transport, flags = install_options.resolve(self.storage, action, flags)
             if self.transport in ("cable", "ram-fastboot"):
-                bootstrap = ["--loader", self.dl / "q8b-261015" / LOADER] if self.transport == "cable" else []
+                if self.transport == "cable":
+                    bootstrap = ["--loader", self.dl / "q8b-261015" / LOADER]
+                else:
+                    bootstrap = ["--ram-efi", "build/firmware/Q8BRamFastboot.efi"]
                 self.add(device, [self.python, "-I", "-B", "scripts/40-deploy/install-cable.py",
                                   "--storage", self.storage, *nvme_files, *bootstrap,
-                                  "--ram-efi", "build/firmware/Q8BRamFastboot.efi",
                                   "--recovery", "build/firmware/Q8BResetData.efi", *flags])
             elif device in NVME_DEVICE:
                 loader = []
@@ -802,7 +820,7 @@ class Plan(Workspace):
             self.add("usb-boot-smoke", [*test, "--boot", env.get("ADB_SERIAL", "")])
 
     def aliases(self):
-        return {"cable-release": ("esp-image", "recovery-reset", "userdata", "ram-fastboot"),
+        return {"cable-release": ("esp-image", "recovery-reset", "userdata"),
                 "firmware": ("build-uefi", "build-darwinboot"), "kernel": (self.kernel(),),
                 # Ship the writer alongside each image. The ZIP itself is never read by the image builder.
                 **{name: ("recovery-writer", name) for name in ("recovery-minimal", "recovery-rescue", "recovery-media")},

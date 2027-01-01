@@ -404,10 +404,10 @@ static bool linear_display(void)
             value[i] = word;
         }
     }
-    const bool nvme_resident = !value[RAM] && !value[TIMER] && value[NVME] && !strcmp(value[NVME], "1") &&
-                               value[APFS] && !strcmp(value[APFS], "1") &&
-                               value[PERSIST] && !strcmp(value[PERSIST], "2");
-    if (value[RADIO] && ((!value[RAM] && !nvme_resident) || strcmp(value[RADIO], "1")))
+    // The loader removes q8b-disk=auto on UFS. Scanout is identical on both media.
+    if (value[NVME] && strcmp(value[NVME], "1") && strcmp(value[NVME], "0"))
+        return false;
+    if (value[RADIO] && strcmp(value[RADIO], "1"))
         return false;
     if (value[BT] && (!value[RADIO] || (strcmp(value[BT], "0") && strcmp(value[BT], "1"))))
         return false;

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Probe the radio and the two TC9563 ports from independent LaunchDaemon workers.
-#include "q8b_radio_net.h"
-#include "q8b_radio_transport.h"
+// Build the one-shot q8b-network helper or the q8b-radio diagnostic workers.
+#ifndef Q8B_NETWORK_SETUP
+#define Q8B_NETWORK_SETUP 0
+#endif
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOBSD.h>
@@ -10,35 +11,44 @@
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkController.h>
 #include <SystemConfiguration/SystemConfiguration.h>
-#include <SystemConfiguration/SCDynamicStoreCopyDHCPInfo.h>
-#include <arpa/inet.h>
-#include <arpa/nameser.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <sys/socket.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
-#include <net/if_media.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "q8b_radio_transport.h"
+
+#if Q8B_NETWORK_SETUP
+#define PREFERENCES_NAME CFSTR("q8b-network")
+#else
+#include "q8b_radio_net.h"
+#include <SystemConfiguration/SCDynamicStoreCopyDHCPInfo.h>
+#include <arpa/inet.h>
+#include <arpa/nameser.h>
+#include <fcntl.h>
+#include <net/if_media.h>
+#include <stdlib.h>
 
 extern void q8b_radio_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+#define PREFERENCES_NAME CFSTR("q8b-radio")
 #define PROBE_HOST "captive.apple.com"
 enum {
     max_servers = 3, poll_slice_ms = 100, dns_ms = 2000, http_ms = 5000,
-    commission_ms = 180000,
     recheck_ms = 60000,
     // The two LAN ports share a worker. Leave room for a full transaction
     // on the other jack before the normal one-minute recheck falls due.
     lan_recheck_ms = recheck_ms - max_servers * dns_ms - http_ms
 };
+#endif
+
+enum { restore_ms = 20000, commission_ms = 180000 };
 enum transport { tc9563_0 = 0, tc9563_1 = 1, wifi_port };
 
 struct path {
@@ -46,9 +56,11 @@ struct path {
     char name[IFNAMSIZ];
     unsigned index;
     unsigned flags;
+#if !Q8B_NETWORK_SETUP
     struct in_addr source;
     struct in_addr servers[max_servers];
     unsigned count;
+#endif
 };
 
 enum stage {
@@ -59,13 +71,6 @@ enum stage {
 static uint64_t now_ms(void)
 {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000;
-}
-
-static bool unicast(struct in_addr address)
-{
-    uint32_t ip = ntohl(address.s_addr);
-    return (ip >> 24) && !IN_LOOPBACK(ip) && !IN_LINKLOCAL(ip) &&
-           !IN_MULTICAST(ip) && !IN_BADCLASS(ip);
 }
 
 static bool ethernet_name(const char *name)
@@ -91,14 +96,17 @@ static enum stage port_state(const char *name, enum transport port)
 
     enum stage result = wait_interface;
     CFTypeRef transport = IORegistryEntryCreateCFProperty(controller, CFSTR("Q8BTransport"), NULL, 0);
-    static const CFStringRef lan_tags[] = {
-        [tc9563_0] = CFSTR("TC9563-0"), [tc9563_1] = CFSTR("TC9563-1")
-    };
     bool wireless = port == wifi_port;
-    bool matched = wireless ? q8b_is_wifi_transport(transport)
-                            : transport && CFEqual(transport, lan_tags[port]);
+    bool matched;
+    if (wireless) {
+        matched = q8b_is_wifi_transport(transport);
+    } else {
+        CFStringRef tag = port == tc9563_0 ? CFSTR("TC9563-0") : CFSTR("TC9563-1");
+        matched = transport && CFEqual(transport, tag);
+    }
     if (matched && IOObjectConformsTo(controller, wireless ? "Q8BEthernet" : kIOEthernetControllerClass)) {
         result = wait_link;
+#if !Q8B_NETWORK_SETUP
         CFTypeRef link = IORegistryEntryCreateCFProperty(controller, CFSTR(kIOLinkStatus), NULL, 0);
         int bits = 0;
         const int active = IFM_AVALID | IFM_ACTIVE;
@@ -106,9 +114,30 @@ static enum stage port_state(const char *name, enum transport port)
             CFNumberGetValue(link, kCFNumberIntType, &bits) && (bits & active) == active)
             result = wait_ipv4;
         if (link) CFRelease(link);
+#endif
     }
     if (transport) CFRelease(transport);
     IOObjectRelease(controller);
+    return result;
+}
+
+// The BSD unit number is assigned at boot. Reject ambiguous transport tags
+// and stale indices before looking up a service, even with the cable unplugged.
+static enum stage find_port(struct path *path, const struct ifaddrs *list)
+{
+    enum stage result = wait_interface;
+    for (const struct ifaddrs *it = list; it; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_LINK || !ethernet_name(it->ifa_name))
+            continue;
+        enum stage state = port_state(it->ifa_name, path->port);
+        if (state == wait_interface) continue;
+        unsigned index = ((const struct sockaddr_dl *)it->ifa_addr)->sdl_index;
+        if (path->index || !index || if_nametoindex(it->ifa_name) != index) return wait_interface;
+        strlcpy(path->name, it->ifa_name, sizeof path->name);
+        path->index = index;
+        path->flags = it->ifa_flags;
+        result = state;
+    }
     return result;
 }
 
@@ -117,6 +146,14 @@ static CFTypeRef field(CFDictionaryRef dict, CFStringRef key, CFTypeID type)
     if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) return NULL;
     CFTypeRef value = CFDictionaryGetValue(dict, key);
     return value && CFGetTypeID(value) == type ? value : NULL;
+}
+
+#if !Q8B_NETWORK_SETUP
+static bool unicast(struct in_addr address)
+{
+    uint32_t ip = ntohl(address.s_addr);
+    return (ip >> 24) && !IN_LOOPBACK(ip) && !IN_LINKLOCAL(ip) &&
+           !IN_MULTICAST(ip) && !IN_BADCLASS(ip);
 }
 
 static bool address_at(CFArrayRef addresses, CFIndex i, struct in_addr *out)
@@ -220,22 +257,7 @@ static enum stage inspect(struct path *path)
 {
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list) != 0) return wait_interface;
-    enum stage result = wait_interface;
-    for (const struct ifaddrs *it = list; it; it = it->ifa_next) {
-        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_LINK || !ethernet_name(it->ifa_name))
-            continue;
-        enum stage state = port_state(it->ifa_name, path->port);
-        if (state == wait_interface) continue;
-        unsigned index = ((const struct sockaddr_dl *)it->ifa_addr)->sdl_index;
-        if (path->index || !index || if_nametoindex(it->ifa_name) != index) {
-            result = wait_interface;
-            break;
-        }
-        strlcpy(path->name, it->ifa_name, sizeof path->name);
-        path->index = index;
-        path->flags = it->ifa_flags;
-        result = state;
-    }
+    enum stage result = find_port(path, list);
     if (result == wait_ipv4) {
         const unsigned up = IFF_UP | IFF_RUNNING;
         for (const struct ifaddrs *it = list; it; it = it->ifa_next) {
@@ -257,6 +279,13 @@ static enum stage inspect(struct path *path)
     freeifaddrs(list);
     return result;
 }
+#endif
+
+static bool same_interface(const struct path *path)
+{
+    return if_nametoindex(path->name) == path->index &&
+           port_state(path->name, path->port) != wait_interface;
+}
 
 static SCNetworkInterfaceRef copy_interface(const struct path *path)
 {
@@ -268,8 +297,7 @@ static SCNetworkInterfaceRef copy_interface(const struct path *path)
         CFStringRef name = SCNetworkInterfaceGetBSDName(interface);
         char buf[IFNAMSIZ];
         if (name && CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingASCII) &&
-            strcmp(buf, path->name) == 0 && if_nametoindex(buf) == path->index &&
-            port_state(buf, path->port) != wait_interface) {
+            strcmp(buf, path->name) == 0 && same_interface(path)) {
             found = (SCNetworkInterfaceRef)CFRetain(interface);
             break;
         }
@@ -278,6 +306,7 @@ static SCNetworkInterfaceRef copy_interface(const struct path *path)
     return found;
 }
 
+#if !Q8B_NETWORK_SETUP
 static void refresh_dhcp(const struct path *path)
 {
     SCNetworkInterfaceRef interface = copy_interface(path);
@@ -286,16 +315,21 @@ static void refresh_dhcp(const struct path *path)
         SCNetworkInterfaceForceConfigurationRefresh(interface);
     CFRelease(interface);
 }
+#endif
 
-// A previously configured Data volume can predate the two onboard controllers.
-// Match the current set by device, even for a disabled or manually configured service.
-static const char *wired_service(CFArrayRef services, CFStringRef name)
+// A migrated location may still describe Ethernet at the BSD unit now used
+// by native Wi-Fi. Check all services of the actual interface type before
+// allowing an interface-wide DHCP refresh.
+static const char *current_service(CFArrayRef services, CFStringRef name, CFStringRef type)
 {
+    const char *state = "missing";
     for (CFIndex i = 0; i < CFArrayGetCount(services); ++i) {
         SCNetworkServiceRef service = CFArrayGetValueAtIndex(services, i);
         SCNetworkInterfaceRef interface = SCNetworkServiceGetInterface(service);
         CFStringRef device = interface ? SCNetworkInterfaceGetBSDName(interface) : NULL;
         if (!device || !CFEqual(name, device)) continue;
+        CFStringRef service_type = SCNetworkInterfaceGetInterfaceType(interface);
+        if (!service_type || !CFEqual(type, service_type)) continue;
         if (!SCNetworkServiceGetEnabled(service)) return "disabled";
         SCNetworkProtocolRef ipv4 = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeIPv4);
         if (!ipv4) return "manual";
@@ -304,12 +338,13 @@ static const char *wired_service(CFArrayRef services, CFStringRef name)
         bool dhcp = SCNetworkProtocolGetEnabled(ipv4) && method &&
                     CFEqual(method, kSCValNetIPv4ConfigMethodDHCP);
         CFRelease(ipv4);
-        return dhcp ? "dhcp" : "manual";
+        if (!dhcp) return "manual";
+        state = "dhcp";
     }
-    return "missing";
+    return state;
 }
 
-static const char *configure_wired(const struct path *path, int *error)
+static const char *configure_service(const struct path *path, int *error, bool *apply_pending)
 {
     const char *state = "unavailable";
     SCNetworkInterfaceRef interface = copy_interface(path);
@@ -319,22 +354,34 @@ static const char *configure_wired(const struct path *path, int *error)
     SCNetworkSetRef set = NULL;
     CFArrayRef services = NULL;
     bool locked = false;
-    if (!type || !CFEqual(type, kSCNetworkInterfaceTypeEthernet)) goto out;
-    prefs = SCPreferencesCreate(NULL, CFSTR("q8b-radio"), NULL);
+    CFStringRef expected = path->port == wifi_port ? kSCNetworkInterfaceTypeIEEE80211
+                                                  : kSCNetworkInterfaceTypeEthernet;
+    if (!type || !CFEqual(type, expected)) goto out;
+    // Setup Assistant can own the lock or create the current location while
+    // interfaces register. Read a fresh snapshot only after acquiring the lock.
+    prefs = SCPreferencesCreate(NULL, PREFERENCES_NAME, NULL);
     if (!prefs || !(locked = SCPreferencesLock(prefs, false))) goto out;
     set = SCNetworkSetCopyCurrent(prefs);
     if (!set || !(services = SCNetworkSetCopyServices(set))) goto out;
-    if (if_nametoindex(path->name) != path->index ||
-        port_state(path->name, path->port) == wait_interface) goto out;
-    state = wired_service(services, SCNetworkInterfaceGetBSDName(interface));
+    if (!same_interface(path)) goto out;
+    state = current_service(services, SCNetworkInterfaceGetBSDName(interface), type);
     if (!strcmp(state, "missing")) {
         SCNetworkServiceRef service = SCNetworkServiceCreate(prefs, interface);
         bool ok = service && SCNetworkServiceEstablishDefaultConfiguration(service) &&
-                  SCNetworkSetAddService(set, service) && SCPreferencesCommitChanges(prefs) &&
-                  SCPreferencesApplyChanges(prefs);
+                  SCNetworkSetAddService(set, service) && SCPreferencesCommitChanges(prefs);
         if (!ok) *error = SCError();
         if (service) CFRelease(service);
         state = ok ? "created" : "failed";
+    }
+    // A failed apply can leave a committed service, including native Wi-Fi.
+    // Retry the notification against the current preferences without recreating it.
+    if (!strcmp(state, "created") || (apply_pending && *apply_pending && !strcmp(state, "dhcp"))) {
+        bool applied = SCPreferencesApplyChanges(prefs);
+        if (apply_pending) *apply_pending = !applied;
+        if (!applied) {
+            *error = SCError();
+            state = "failed";
+        }
     }
 out:
     if (!strcmp(state, "unavailable")) *error = SCError();
@@ -342,8 +389,10 @@ out:
     if (set) CFRelease(set);
     if (locked) SCPreferencesUnlock(prefs);
     if (prefs) CFRelease(prefs);
-    if (!strcmp(state, "dhcp") && !(path->flags & IFF_UP)) {
-        if (SCNetworkInterfaceForceConfigurationRefresh(interface)) {
+    if (path->port != wifi_port && !strcmp(state, "dhcp") && !(path->flags & IFF_UP)) {
+        if (!same_interface(path)) {
+            state = "unavailable";
+        } else if (SCNetworkInterfaceForceConfigurationRefresh(interface)) {
             state = "refresh";
         } else {
             *error = SCError();
@@ -354,6 +403,56 @@ out:
     return state;
 }
 
+static bool retry_service(const char *state)
+{
+    return !strcmp(state, "unavailable") || !strcmp(state, "failed");
+}
+
+#if Q8B_NETWORK_SETUP
+struct setup_port {
+    bool seen, done, apply_pending;
+};
+
+static void setup_service(enum transport port, struct setup_port *setup, const struct ifaddrs *list)
+{
+    if (setup->done) return;
+    struct path path = { .port = port };
+    if (find_port(&path, list) == wait_interface) return;
+    setup->seen = true;
+    int error = 0;
+    const char *state = configure_service(&path, &error, &setup->apply_pending);
+    setup->done = !retry_service(state);
+}
+
+int main(void)
+{
+    struct setup_port lan0 = {0}, lan1 = {0}, wifi = {0};
+    uint64_t start = now_ms();
+    uint64_t until = start + commission_ms;
+    uint64_t next = start;
+    for (;;) {
+        uint64_t now = now_ms();
+        if (now >= until) break;
+        if (now < next) {
+            if (poll(NULL, 0, (int)(next - now)) < 0 && errno != EINTR) return 1;
+            continue;
+        }
+
+        struct ifaddrs *list = NULL;
+        if (getifaddrs(&list) == 0) {
+            setup_service(tc9563_1, &lan1, list);
+            setup_service(tc9563_0, &lan0, list);
+            setup_service(wifi_port, &wifi, list);
+            freeifaddrs(list);
+            if (lan0.done && lan1.done && wifi.done) return 0;
+        }
+        next = now + 5000;
+        if (next > until) next = until;
+    }
+    // The E-Key slot is optional. Give a late AX210 the full registration window.
+    return lan0.done && lan1.done && !wifi.seen ? 0 : 1;
+}
+#else
 // Network waits share an absolute deadline, including partial I/O and EINTR.
 struct deadline {
     const volatile sig_atomic_t *cancel;
@@ -701,12 +800,11 @@ static bool sample(struct monitor *watch, struct deadline session)
     struct transaction io = { .path = &path };
     if (watch->configure_at && now >= watch->configure_at && state >= wait_link && state < probe_dns) {
         int error = 0;
-        const char *service = configure_wired(&path, &error);
+        const char *service = configure_service(&path, &error, NULL);
         q8b_radio_note("[q8b-lan] port=%u service=%s up=%u running=%u result=%d",
                        (unsigned)watch->port, service, !!(path.flags & IFF_UP),
                        !!(path.flags & IFF_RUNNING), error);
-        watch->configure_at = (!strcmp(service, "unavailable") || !strcmp(service, "failed"))
-                              ? now + 10000 : 0;
+        watch->configure_at = retry_service(service) ? now + 10000 : 0;
         watch->skip_refresh = !strcmp(service, "disabled") || !strcmp(service, "manual");
         watch->next_note = now + 5000;
         watch->last = state;
@@ -815,8 +913,9 @@ void q8b_lan_commission(const volatile sig_atomic_t *cancel)
     // the network service owns DHCP and link changes, including after this job exits.
     uint64_t start = now_ms();
     struct monitor ports[] = {
-        { .port = tc9563_1, .configure_at = start + 20000 },
-        { .port = tc9563_0, .configure_at = start + 20000 }
+        { .port = tc9563_1, .configure_at = start + restore_ms },
+        { .port = tc9563_0, .configure_at = start + restore_ms }
     };
     monitor_ports(ports, sizeof ports / sizeof ports[0], cancel, start + commission_ms);
 }
+#endif

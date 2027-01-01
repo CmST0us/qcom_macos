@@ -38,6 +38,7 @@ extern const uint32_t ax210_fw_ucode_len;
 extern const uint8_t ax210_fw_pnvm[];
 extern const uint32_t ax210_fw_pnvm_len;
 void q8b_radio_static_init() __asm__("__GLOBAL__sub_I_Q8BRadio.cpp");
+void q8b_radio_shutdown();
 void q8b_bt_serial_init();
 void q8b_bt_serial_stop();
 void q8b_bt_mark_ready();
@@ -415,9 +416,6 @@ void worker(void *, wait_result_t) {
             record(2, -2);
         } else if (device->start(provider)) {
             __atomic_store_n(&station, device, __ATOMIC_RELEASE);
-            // PCIe3a and PCIe4 share GCC vote words. Finish PCIe4 before
-            // starting the separate wired poller, even on a failed start.
-            q8b_lan_start();
             unsigned announced = 0, announcedPower = 0;
             int announcedManager = 0;
             bool available = false;
@@ -474,6 +472,7 @@ void worker(void *, wait_result_t) {
             device->radioStop();
         }
     }
+    // Failures before the PCIe4 probe still leave PCIe3a available.
     if (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) q8b_lan_start();
     __atomic_store_n(&finished, 1u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
@@ -507,6 +506,9 @@ int WTLWireless::drvOwn() {
 
 bool WTLWireless::start(IOService *provider) {
     if (!IOService::start(provider)) { record(2, -3); return false; }
+    // Join before probing the slot so shutdown also reaches the wired fallback.
+    PMinit();
+    provider->joinPMtree(this);
     workLoop = IOWorkLoop::workLoop();
     bss = IONewZero(MtkBss, MTK_BSS_CACHE);
     rxTid = IONewZero(MtkRxTid, 8);
@@ -517,6 +519,9 @@ bool WTLWireless::start(IOService *provider) {
     }
     record(4);
     mmio = reinterpret_cast<volatile uint8_t *>(q8b_pcie_wifi_start());
+    // PCIe3a and PCIe4 share GCC vote words. Once clock setup is over,
+    // wired ports can start even if the E-key slot is empty or firmware fails.
+    q8b_lan_start();
     if (!mmio) { record(4, -1); return false; }
     uint32_t vidDid = 0, subsys = 0, bar0Bytes = 0;
     q8b_pcie_wifi_info(&vidDid, &subsys, &bar0Bytes);
@@ -682,7 +687,7 @@ void WTLWireless::radioStop() {
 
 void WTLWireless::systemWillShutdown(IOOptionBits specifier) {
     if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff)
-        __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
+        q8b_radio_shutdown();
     IOService::systemWillShutdown(specifier);
 }
 
@@ -699,34 +704,27 @@ int q8b_ax210_wifi_scan(bool cached, Q8BWifi::ScanRequest *request) {
 }
 
 extern "C" void q8b_radio_init() {
-    unsigned mode = 0, ram = 0, persist = 1, usb = 0, seconds = 0, nvme = 0, apfs = 0;
-    if (!PE_parse_boot_argn("q8b-radio", &mode, sizeof(mode)) || mode != 1) return;
-    if (!PE_parse_boot_argn("q8b-usb", &usb, sizeof(usb)) || usb != 1) return;
-    const bool ramTrial =
-        PE_parse_boot_argn("q8b-ram", &ram, sizeof(ram)) && ram == 1 &&
-        PE_parse_boot_argn("data-persist", &persist, sizeof(persist)) && persist == 0 &&
-        PE_parse_boot_argn("autoreset", &seconds, sizeof(seconds)) && seconds >= 100 && seconds <= 1440;
-    const bool nvmeResident =
-        !PE_parse_boot_argn("q8b-ram", &ram, sizeof(ram)) &&
-        !PE_parse_boot_argn("autoreset", &seconds, sizeof(seconds)) &&
-        PE_parse_boot_argn("q8b-nvme", &nvme, sizeof(nvme)) && nvme == 1 &&
-        PE_parse_boot_argn("q8b-apfs", &apfs, sizeof(apfs)) && apfs == 1 &&
-        PE_parse_boot_argn("data-persist", &persist, sizeof(persist)) && persist == 2;
-    if (!ramTrial && !nvmeResident) return;
+    auto enabled = [](const char *key) {
+        unsigned value = 0;
+        return PE_parse_boot_argn(key, &value, sizeof value) && value == 1;
+    };
+    const bool radio = enabled("q8b-radio");
+    if (!radio && !enabled("q8b-lan")) return;
     if (__atomic_exchange_n(&active, 1u, __ATOMIC_ACQ_REL)) return;
-    unsigned transport = 0;
-    unsigned wlan = 0;
-    nativeWifi = PE_parse_boot_argn("q8b-wlan", &wlan, sizeof wlan) && wlan == 1;
-    h4 = PE_parse_boot_argn("bt-transport-override", &transport, sizeof(transport)) && transport == 1;
-    // Requests and console sampling can start before the station is published.
-    __atomic_store_n(&sampleLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
-    thread_t thread = nullptr;
-    if (sampleLock && kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
-        thread_deallocate(thread);
-    } else {
+    if (radio) {
+        nativeWifi = enabled("q8b-wlan");
+        h4 = enabled("bt-transport-override") && enabled("q8b-usb");
+        // Requests and console sampling can start before the station is published.
+        __atomic_store_n(&sampleLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
+        thread_t thread = nullptr;
+        if (sampleLock && kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
+            thread_deallocate(thread);
+            return;
+        }
         record(1, -1);
-        __atomic_store_n(&finished, 1u, __ATOMIC_RELEASE);
     }
+    q8b_lan_start();
+    __atomic_store_n(&finished, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" void q8b_radio_shutdown() {

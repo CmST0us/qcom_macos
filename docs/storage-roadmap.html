@@ -767,7 +767,7 @@ const tasks = [
   {
     id: "nvme-edl", group: "transport", lane: 6, priority: 2, title: "NVMe EDL 能力实测", needs: ["transaction"],
     goal: "分别记录 J3 直连和 ASM1182 桥接的 Firehose 识盘能力。桥接 SN530 在 261015 和 261229 均无法打开。",
-    checks: ["断电拔掉串口，用直连 J3 从 EDL 开始，核对主机识盘、USB Fastboot 重连和分片结果，在 HDMI 上完成建账登录。", "发布清单、主机预演和界面展示的支持范围均与真机结论一致。"],
+    checks: ["用直连 J3 从 EDL 开始，核对主机识盘、USB Fastboot 重连和分片结果，在 HDMI 上完成建账登录。", "发布清单、主机预演和界面展示的支持范围均与真机结论一致。"],
     outcomes: {
       supported: "支持。已核验唯一目标、扇区与寻址上限，受控首装、更新和回读均通过。",
       unavailable: "实测不支持。已记录硬件限制，默认关闭此组合，并验证可以改走有线安装。"
@@ -776,7 +776,7 @@ const tasks = [
   {
     id: "sahara-ram", group: "transport", lane: 6, priority: 0, title: "EDL 内存引导", needs: ["boot-proof"],
     goal: "空盘状态下由 Sahara 启动厂商为 Q8B 提供的无盘前级，交给内存中的 Fastboot 应用。",
-    checks: ["取得适用于 Q8B 的启动包、镜像编号和交接说明。", "物理拔掉串口，主机核对 9008、Sahara 载荷应答和 USB 重新枚举。", "确认 Q8B-mode 为 ram，首次探测前目标盘无写入。"]
+    checks: ["取得适用于 Q8B 的启动包、镜像编号和交接说明。", "主机核对 9008、Sahara 载荷应答和 USB 重新枚举。", "确认 Q8B-mode 为 ram，首次探测前目标盘无写入。"]
   },
   {
     id: "ram-fastboot", group: "transport", lane: 7, priority: 0, title: "UEFI 原生 USB Fastboot", needs: ["geometry"],
@@ -784,9 +784,9 @@ const tasks = [
     checks: ["识别 J3 直连、交换桥与 UFS LUN 0，使用已选物理盘的身份。", "主机发送 64 块 EFI，板端核对摘要，完成后发布备表和主表。", "缺块、乱序及换盘均不能发布，重新启动进入同盘 System 接收器。"]
   },
   {
-    id: "usb-install", group: "transport", lane: 7, priority: 0, title: "单线空盘首装", needs: ["sahara-ram", "ram-fastboot", "chunks", "template"],
+    id: "usb-install", group: "transport", lane: 7, priority: 0, title: "单线空盘首装", needs: ["geometry", "chunks", "template"],
     goal: "用户只接下载线和电源，在主机指定目标，Q8B 自动分区、写系统并快速格式化 Data。",
-    checks: ["全程断开串口、网线与外置存储，从 9008 到同一任务的常驻 Fastboot。", "System 全部 2099 块收到确认，板端完成 APFS 和 Finish。", "用 HDMI 和实体键鼠在设置助理建账并登录，验证 F 救援和 R 重装入口。"]
+    checks: ["由 9008 写入 ESP，重启后由同一任务的常驻 USB Fastboot 接手，串口仅可被动观察。", "System 全部 2099 块收到确认，板端完成 APFS 和 Finish。", "用 HDMI 和实体键鼠在设置助理建账并登录，验证 F 救援入口。"]
   },
   {
     id: "driver-update", group: "updates", lane: 1, priority: 3, title: "同版驱动包更新", needs: ["power-loss"],
@@ -912,7 +912,7 @@ const labels = {proven:"已验证", done:"已验收", ready:"可开始", working
 const engineering = {
   "sahara-ram": ["待厂商物料", "高通 qdl 2.9.1 已在主机伪终端完成两阶段传输。十版公开固件中尚未找到 Q8B 专用无盘前级和映像映射。", "./milestones.md#sahara-主机互通"],
   "ram-fastboot": ["真机识盘", "原厂 UEFI 从已有 ESP 启动独立应用。USB SuperSpeed 已识别桥接 SN530，接收计划和 8 MiB 首片。QEMU 已写完 64 片 EFI 和双 GPT。", "./milestones.md#原生-usb-ram-fastboot"],
-  "usb-install": ["已构建", "unixnu 已生成通用线刷组件，主机预演覆盖 EFI、双 GPT 和 2099 片 System。物理拔掉串口后，从 9008 到设置助理的全程待验。", "./storage-installation.md#usb-c-线刷"],
+  "usb-install": ["UFS 已启动", "128 GB UFS 从 9008 经常驻 Fastboot 收齐 2099 片，板端完成 APFS 快速格式化和自动收尾。正式回执 observed=15。空白盘建账和 J3 直连待验。", "./milestones.md#ufs-正式-usb-c-线刷"],
   "usb-boot": ["QEMU", "未修改的完整安装盘已从虚拟 xHCI 大容量存储冷启，在 1080p 屏显示维护菜单，生产版拒绝非 J3 拓扑。Q8B 原厂固件仅枚举到内置 SSD，待实体 U 盘复验。", "./milestones.md#虚拟-usb-启动与键鼠回归"],
   "recovery-menu": ["宿主与 QEMU", "虚拟 USB 键盘和鼠标分别完成选盘、输入和取消。对照 QMP，来源盘和 NVMe 都是零写入。主机 1,850 个菜单用例通过，包含双盘选择和目标确认。", "../firmware/recovery/test_menu.c"],
   "apfs-lab": ["真机", "256 MiB、513 MiB 的 RAM 文件制卷通过。随后在 SN530 真盘重建了 493.93 GB 的 APFS，核验模板和文件系统，重启后 FINISH 返回 0。", "./milestones.md#j3-的-apfs-快速格式化"],

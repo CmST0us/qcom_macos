@@ -306,11 +306,14 @@ static void residentBoot() {
         entry.second = prior;
     }
     for (const char *key : {"q8b-ram", "autoreset", "q8b-uart", "data-reset",
-                            "q8b-login-trace", "q8b-radio", "build-tag"}) {
+                            "q8b-login-trace", "build-tag"}) {
         args[key] = 1;
         assert(!configureConsole() && !tag[0]);
         args.erase(key);
     }
+    args["q8b-radio"] = 1;
+    assert(benchBoot(args["q8b-boot"]));
+    args.erase("q8b-radio");
     q8b_console_init();
     assert(commissioning && !networkAllowed && !strcmp(tag, "q8b-1234abcd"));
     q8b_nvme_early_message("late message");

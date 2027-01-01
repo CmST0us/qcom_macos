@@ -8,6 +8,10 @@
 extern "C" {
 #endif
 
+// Shared by the primary interface and the two TC9563 ports.
+bool q8b_load_network_family(void);
+bool q8b_board_address(uint8_t mac[6]);
+
 // Call from the transport worker after handshake, and with false on disconnect.
 // Retry if the controller is not ready. Carrier takes effect only while enabled.
 bool q8b_ethernet_link(bool up);

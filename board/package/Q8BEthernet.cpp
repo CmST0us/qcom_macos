@@ -585,19 +585,28 @@ bool familyClassAvailable(const char *className)
     return available;
 }
 
-void publishController()
+} // namespace
+
+bool q8b_load_network_family()
 {
     const OSReturn result = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
     if (result != kOSReturnSuccess && result != kOSKextReturnStartStopError) {
         IOLog("Q8BEthernet: family load failed (%#x)\n", result);
-        return;
+        return false;
     }
 
-    // The late initializer registers both subclasses, even on a UART boot.
     if (!familyClassAvailable(kIOEthernetControllerClass) || !familyClassAvailable(kIOEthernetInterfaceClass)) {
         IOLog("Q8BEthernet: Ethernet family classes unavailable (%#x)\n", result);
-        return;
+        return false;
     }
+    return true;
+}
+
+namespace {
+
+void publishController()
+{
+    if (!q8b_load_network_family()) return;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
         IOLog("Q8BEthernet: preModLoad failed\n");
@@ -633,12 +642,17 @@ void worker(void *, wait_result_t)
 
 } // namespace
 
-extern "C" bool q8b_wireless_address(uint8_t mac[6])
+bool q8b_board_address(uint8_t mac[6])
 {
     IOEthernetAddress address;
-    if (!wireless || !boardAddress(address)) return false;
+    if (!boardAddress(address)) return false;
     memcpy(mac, address.bytes, sizeof(address.bytes));
     return true;
+}
+
+extern "C" bool q8b_wireless_address(uint8_t mac[6])
+{
+    return wireless && q8b_board_address(mac);
 }
 
 extern "C" bool q8b_wireless_name(char *name, unsigned capacity)
@@ -692,14 +706,14 @@ extern "C" void q8b_wireless_release(void *context)
 
 extern "C" void q8b_ethernet_init(void)
 {
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("ethernet", &enabled, sizeof(enabled)) || enabled != 1) return;
+    unsigned enabled = 0, radio = 0;
+    const bool station = PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1;
+    if (!station && (!PE_parse_boot_argn("ethernet", &enabled, sizeof enabled) || enabled != 1)) return;
 
     // The late C++ constructors may run only once, even across concurrent calls.
     static bool scheduled = false;
     if (__atomic_exchange_n(&scheduled, true, __ATOMIC_RELAXED)) return;
-    unsigned radio = 0;
-    wireless = PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1;
+    wireless = station;
     if (wireless) lineRate = 54000000;
     unsigned wlan = 0;
     wifiFrontend = wireless && PE_parse_boot_argn("q8b-wlan", &wlan, sizeof wlan) && wlan == 1 &&

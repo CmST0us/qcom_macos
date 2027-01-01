@@ -8,15 +8,18 @@ from pathlib import Path
 from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL, LAYOUT_VERSION
 
 
-RESIDENT = "q8b_macos27_adreno_defconfig"
+RESIDENT_NAME = "radxa-q8b-macos"
+RESIDENT = RESIDENT_NAME + "_defconfig"
+PREVIOUS_RELEASE = "q8b-macos27-adreno-host-usb-dpu3-vpu"
 LEGACY_RESIDENT = "q8b_macos27_edl_adreno_defconfig"
-RESIDENT_NAME = "q8b-macos27-adreno"
 DEFAULT = RESIDENT
 STORAGE = ("ufs", "nvme")
 DEFAULT_STORAGE = "ufs"
 
 
 def config_path(name):
+    if name in (RESIDENT_NAME, "q8b_macos27_adreno_defconfig"):
+        name = RESIDENT
     if not re.fullmatch(r"[a-zA-Z0-9_-]+_defconfig", name):
         raise ValueError(f"Invalid Q8B_CONFIG: {name!r}")
     return Path("configs") / name
@@ -85,7 +88,7 @@ def _board_fields(layout: str, profile: str) -> dict[str, str]:
     return fields
 
 
-BOARD_KEYS = {"Q8B_TARGET_NAME", "Q8B_FLASH_LAYOUT", "Q8B_BOOT_PROFILE",
+BOARD_KEYS = {"Q8B_TARGET_NAME", "Q8B_FLASH_LAYOUT", "Q8B_BOOT_PROFILE", "Q8B_NETWORK",
               *_board_fields("standalone", "adreno-metal")}
 
 
@@ -150,7 +153,9 @@ def parse_kv_config(path: Path) -> dict[str, str]:
         fields = {"Q8B_BOOT_MODE": "auto", "Q8B_ESP_SIZE_MIB": "512", "Q8B_WANT_DATA_RAMDISK": "0"}
     else:
         fields = _board_fields(layout, profile)
-    unknown = cfg.keys() - selectors - fields.keys()
+    if cfg.get("Q8B_NETWORK", "0") not in ("0", "1"):
+        raise ValueError(f"{path}: Q8B_NETWORK must be 0 or 1")
+    unknown = cfg.keys() - selectors - fields.keys() - {"Q8B_NETWORK"}
     if unknown:
         raise ValueError(f"{path}: unknown keys for {profile}: {', '.join(sorted(unknown))}")
     # Compare canonical decimal strings directly so signs, padding and alternate

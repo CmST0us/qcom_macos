@@ -2,15 +2,16 @@
 
 ## USB-C 线刷
 
-`./unixnu build cable-release --storage both` 生成独立 ARM64 EFI、通用 ESP、原始 System 和内嵌分片索引的 Recovery。Mac 或 Linux 主机需要 mtools 和 Android platform-tools。首装只选择一块盘，`--storage nvme` 对应 J3，`--storage ufs` 对应 LUN 0。安装命令默认预演，**加 `--yes` 会覆盖所选盘的分区和全部用户数据**。正式的无串口、空盘实机全程仍待验收。
+在主机上运行 `./unixnu build cable-release --storage both`，生成通用 ESP、原始 System 和内嵌分片索引的 Recovery。需要 mtools 和 Android platform-tools。首装一次选择一块盘，`--storage ufs` 对应 LUN 0，`--storage nvme` 对应 J3。安装命令默认预演，**加 `--yes` 会重建选中盘的分区和 Data**。
 
-| 当前起点 | 使用的命令 | 必要条件 |
+| 当前起点 | 使用的命令 | 条件与实测 |
 | --- | --- | --- |
-| 原厂 EDL 9008，内存引导 | `./unixnu install --storage nvme --transport ram-fastboot --ram-manifest vendor/ram.json` | 厂商前级和镜像映射，目前缺失。路径为示意 |
-| 已运行 Q8BRamFastboot.efi | `./unixnu install --storage nvme --transport ram-fastboot` | 原厂 UEFI 已执行独立应用，或从线刷版 ESP 按 R 进入 |
-| 原厂 EDL 9008，先写 ESP | `./unixnu install --storage nvme --transport cable` | Firehose 可以打开目标存储。桥接 SN530 不满足 |
+| 原厂 EDL 9008，UFS | `./unixnu install --storage ufs --transport cable` | 128 GB UFS 完成 [System 传输、板端制卷和正式启动](./milestones.md#ufs-正式-usb-c-线刷) |
+| 原厂 EDL 9008，J3 | `./unixnu install --storage nvme --transport cable` | 需要 Firehose 能打开目标存储。直连盘待验，桥接 SN530 报 50331650 |
+| 已运行独立 EFI | `./unixnu install --storage nvme --transport ram-fastboot` | 另行构建 `ram-fastboot`，用于有独立 EFI 的开发环境 |
+| 厂商内存引导 | `./unixnu install --storage nvme --transport ram-fastboot --ram-manifest vendor/ram.json` | 仍缺厂商前级和镜像映射 |
 
-当前[真机记录](./milestones.md#原生-usb-ram-fastboot)覆盖从已有 ESP 启动独立 EFI、USB 识盘及在内存接收首片。对已有文件的设备，可在原厂 UEFI 的 Boot From File 选择 `EFI/Q8B/RAMFB.EFI`。全新空盘需要表中的 EDL 启动条件之一，或用外部介质启动独立 EFI。
+正式 USB-C 安装自动选择唯一的 9008 设备。`--location` 可指定 Mac 的 USB locationID 或 Linux 的 USB 端口，换口后按实际连接选择。主机传输结束后继续供电，等待板端收尾和自动启动。
 
 ### 厂商内存引导
 
@@ -30,15 +31,13 @@ Qualcomm 的 [qdl ks](https://github.com/qualcomm/qdl/blob/master/docs/kickstart
 
 ### USB 交接与写入顺序
 
-1. 主机在 ESP 副本加入 `CABLE.EFI`、`CABLE.IDX`、本次会话标识 `CABLE.ID` 和重装应用 `RAMFB.EFI`。RAM 模式使用高通 USB Device 协议，枚举为 `18d1:d00d`。主机确认 `Q8B-mode=ram`，发送 `oem select nvme` 或 `oem select ufs`，读取实际盘型和容量。手动列盘用 `fastboot oem storage-list`，等待时按 Q 退出。
-2. [板端应用](../firmware/fastboot/ram_install.c)复用 Recovery 的物理盘识别和 GPT v3 生成器。主机发送的 `q8b-plan` 含 `Q8BRAM01`、32 字节目标指纹和 64 个 EFI 分片摘要。每块 8 MiB，目标名从 `q8b-esp-00` 至 `q8b-esp-63`。首块暂存在 RAM。其余块写入并回读后，清理 System 保护区内的一页旧事务，写入首块、备 GPT、主 GPT。Firehose 模式由主机完成引导分区和双 GPT 发布。
+1. 主机在 ESP 副本加入 `CABLE.EFI`、`CABLE.IDX` 和本次会话标识 `CABLE.ID`。常驻 Fastboot 位于该镜像内。正式 `cable` 通道由 Firehose 识别目标盘，按实盘几何处理事务页、ESP 和主备 GPT。
+2. 可选的 `ram-fastboot` 通道另外包含 `RAMFB.EFI`，由[独立应用](../firmware/fastboot/ram_install.c)处理引导写入。主机识别 `18d1:d00d` 和 `Q8B-mode=ram`，发送选盘命令、含目标指纹的 `q8b-plan` 和 64 个 8 MiB EFI 分片。板端先暂存首片，写入其余分片后再提交首片和双 GPT。
 3. 重启后 Q8BStart 看到 IDX 就启动常驻 USB Fastboot，枚举为 `18d1:4ee0`。主机核对 `Q8B-mode=cable`、会话标识和存储类型，发送 2099 块，末块 4 MiB。板端逐块核对序号、长度和摘要，只向同盘 System 写入。最后同步后将 IDX 改名为 RDY。传输中 USB 路径改变时，主机重新识别设备，核对 EFI 阶段的盘指纹或 System 阶段的会话标识，从板端报告的 `Q8B-next` 继续。进度只在本次运行中有效。重新发起完整首装需要重新指定目标并确认覆盖。
 4. Q8BStart 看到 RDY 后从同盘启动 Recovery。板端快速创建 Data，重启后自动核对 READY 并完成 Finish。已消费的标志只允许收尾，清除后进入常驻系统。若在 PREPARED 时断电，自动流程停止，重新首装需再次明确清盘。
-5. 主机命令成功表示已发送 System 并请求重启。正式验收从断电状态开始，物理拔掉调试串口，全程通过 USB-C 线刷、HDMI 和实体键鼠操作。主机记录 9008、引导方式、Fastboot 重连和分片完成。板端自动制卷和重启，进入 Apple 设置助理，建账并登录桌面。
+5. 主机命令成功表示已发送 System 并请求重启。正式流程使用 USB-C、HDMI 和实体键鼠。串口仅供可选的被动观察。系统在板端启动设置助理，用户自行建账和登录。
 
-安装后，按 F 进入常驻文件救援，按 R 进入 USB 重装服务。也可在原厂 Boot From File 中选择 EFI 分区的 `EFI/Q8B/RAMFB.EFI`。独立应用与日常救援分别报告 `ram`、`rescue`，选择重装入口本身只等待主机操作。
-
-**安装中断**。如果主机退出后板端仍在等待 System，重新安装时可从原厂 UEFI 的 Boot From File 选择 `EFI/Q8B/RAMFB.EFI`，再用 `--transport ram-fastboot` 明确发起一次新安装。此时原盘须已完成 EFI 和双 GPT 的发布。尚未完成该步骤时，使用最初的引导入口。
+**救援和中断恢复。** 按 F 进入常驻 USB 文件救援。若安装中断并需要重新首装，进入原厂 EDL 并重新执行对应的首装命令。只有显式选择独立 EFI 的开发镜像才提供 R 和 `EFI/Q8B/RAMFB.EFI` 重装入口。
 
 **识盘失败**。若主机收到 `50331650`，说明已连上 Firehose，但它无法打开目标 NVMe。实测 SN530 经过 ASM1182 时，UEFI 可以读盘，Firehose 无法读取首扇区。瑞莎的 [NVMe 线刷说明](https://docs.radxa.com/dragon/q8b/getting-started/install-system/usb-system/usb-nvme)指定靠近 microSD 的 M.2 插槽。直连 J3 的结果待实测。保留交换桥时可使用已运行的 RAM Fastboot 或已有的 UEFI TCP4 安装路径。见[桥接实测](./milestones.md#桥接-nvme-的-edl-探测)。
 

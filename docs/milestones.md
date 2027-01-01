@@ -1357,7 +1357,7 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 ## UFS 与 NVMe 共用启动镜像
 
-2027 年 1 月 1 日，在同一个工作树运行 `./unixnu build os-release verify-release --storage both --backend docker`。两个发布目标使用[同一个板型](../configs/q8b_macos27_adreno_defconfig)。单独展开 UFS 有 14 个组件，NVMe 有 12 个，合并后共 15 个。宿主和 Docker 两种计划各有 11 个完全相同的共享组件。见[操作命令](../README.md#选择存储介质)和[启动盘识别](./architecture.md#同一个-esp-如何选盘)。
+2027 年 1 月 1 日，在同一个工作树运行 `./unixnu build os-release verify-release --storage both --backend docker`。两个发布目标使用[同一个板型](../configs/radxa-q8b-macos_defconfig)。单独展开 UFS 有 14 个组件，NVMe 有 12 个，合并后共 15 个。宿主和 Docker 两种计划各有 11 个完全相同的共享组件。见[操作命令](../README.md#选择存储介质)和[启动盘识别](./architecture.md#同一个-esp-如何选盘)。
 
 通用目录、UFS 底层包和 ZIP 中的 `esp.img` 逐份读取并计算 SHA-256，三者一致。正式启动参数共 946 个 ASCII 字节，静态磁盘选择器只有 `q8b-disk=auto`。另取更新前后的两份 ESP 交叉核验，发布检查正确拒绝版本不一致的组合。
 
@@ -1496,7 +1496,7 @@ QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘�
 
 同一接线下，原厂 UEFI 的 `pci` 与 `map` 都能看到 J3 经 ASM1182 下行端口 `02:03.0` 到达 `03:00.0` 的 WD 控制器，命名空间 1，四个 GPT 分区可见。已确认两条路径的识盘差异。交换桥是首要排查对象，直插同一 SSD 后的结果待实测。见[板级记录](./hardware-inventory.md#j3-nvme)。
 
-本次串口用于故障定位。正式线刷从断电并物理拔除串口开始，依靠 USB-C、主机进度与 HDMI 画面完成[独立安装验收](./storage-installation.md#usb-c-线刷)。
+本次串口用于故障定位。正式线刷允许串口只读记录，依靠 USB-C、主机进度与 HDMI 画面完成[独立安装验收](./storage-installation.md#usb-c-线刷)。
 
 ## 原生 USB RAM Fastboot
 
@@ -1518,4 +1518,19 @@ QEMU 使用 TCP 代替 USB，执行同一份[分区与写入逻辑](../firmware/
 
 用 Qualcomm qdl v2.9.1 源码构建的 `qdl ks` 通过本机伪终端完成两阶段传输。第一阶段请求 40 B 测试数据，第二阶段请求上述完整 EFI，分别采用 `READ_DATA` 和 `READ_DATA64`。两次均收到 `END_OF_IMAGE` 成功和 `DONE complete`。USB 枚举代号与请求编号由夹具生成，仅用于检查主机实现。
 
-高通的[分阶段示例](https://github.com/qualcomm/qdl/pull/300)由设备端前级请求后续映像。已核对[瑞莎公开目录](https://dl.radxa.com/dragon/q8b/images/)中 260523 至 261229 的十版压缩包清单，尚缺 Q8B / SC8280XP 专用的无盘启动前级、Sahara 映像编号与 UEFI 应用交接说明。实机从 9008 直接启动 RAM Fastboot 和[无串口整机线刷](./storage-installation.md#usb-交接与写入顺序)均待验证。
+高通的[分阶段示例](https://github.com/qualcomm/qdl/pull/300)由设备端前级请求后续映像。已核对[瑞莎公开目录](https://dl.radxa.com/dragon/q8b/images/)中 260523 至 261229 的十版压缩包清单，尚缺 Q8B / SC8280XP 专用的无盘启动前级、Sahara 映像编号与 UEFI 应用交接说明。实机从 9008 直接启动 RAM Fastboot 仍待验证。UFS 的正式线刷入口使用 Firehose 启动常驻接收器。
+
+## UFS 正式 USB-C 线刷
+
+2027-01-01，上海时间。原厂 UEFI 6.0.260818，UFS LUN 0 为 31,246,336 个 4 KiB 块，已有 GPT v3 和旧版 macOS。用 [cable 安装器](../scripts/40-deploy/install-cable.py)从 9008 重装。Firehose 写入通用 ESP，按实盘几何处理主备 GPT。正式镜像包含 USB Fastboot，FT232 仅监听日志。
+
+| 时刻 | 真机记录 |
+| --- | --- |
+| 22:17:46 | Q8BStart 从 ESP 启动 USB Fastboot，主机发送 System |
+| 22:22:12 | 2,099 个分片均获确认，合计 17,603,493,888 字节，接收器重启 |
+| 22:22:27 | Recovery 在启动盘创建 APFS，Data 分区 109,804,781,568 字节 |
+| 22:23:19 | 同盘 Recovery 再次启动并自动收尾 |
+| 22:23:34 | 正式引导器调用 DarwinBoot |
+| 22:24:07 | `QBH1 attempt=0x000000000f76612f ready=16 rounds=17 observed=15 data=2 hdr=0 uptime=32` |
+
+本轮回执覆盖系统初始化、Data、图形和 USB。此时的旧正式镜像仅带 `ethernet=1`，没有启用 PCIe 网卡。用户反馈 AX210 和 TC9563 均不可用。后续修复将网络能力与启动盘选择拆开。

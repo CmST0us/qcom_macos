@@ -18,7 +18,7 @@ using UInt64 = uint64_t;
 using IOMediumType = unsigned;
 using IOReturn = int;
 constexpr int kIOReturnSuccess = 0, kIOReturnError = -1, kIOReturnBadArgument = -2;
-constexpr int kOSReturnSuccess = 0, gIOServicePlane = 1, MBUF_DONTWAIT = 1;
+constexpr int kOSReturnSuccess = 0, MBUF_DONTWAIT = 1;
 constexpr unsigned kIONetworkFeatureNoBSDWait = 1, kIONetworkLinkValid = 1, kIONetworkLinkActive = 2;
 constexpr unsigned kIONetworkInterfaceRegisteredState = 1, kIONetworkInterfaceDisabledState = 4;
 constexpr unsigned kIOMediumOptionFullDuplex = 1u << 16, kIOMediumEthernetAuto = 0;
@@ -28,7 +28,7 @@ constexpr auto kIOPrimaryInterface = "IOPrimaryInterface";
 constexpr auto kIOBuiltin = "IOBuiltin";
 
 namespace model {
-bool en0, correctProvider, failPost, failLink, failCopy, failAlloc;
+bool familyReady, failPost, failLink, failCopy, failAlloc;
 unsigned constructors, pre, post;
 std::atomic<unsigned> objects{0}, packets{0};
 thread_local bool spinning;
@@ -155,21 +155,11 @@ struct IONetworkMedium : Object {
         return true;
     }
 };
-static OSDictionary *IOBSDNameMatching(const char *name)
-{
-    assert(!strcmp(name, "en0"));
-    return new OSDictionary;
-}
-struct IORegistryEntry : Object {
-    bool metaCast(const char *name) { return model::correctProvider && !strcmp(name, "Q8BEthernet"); }
-};
-struct IOService : IORegistryEntry {
+static bool q8b_load_network_family() { return model::familyReady; }
+struct IOService : Object {
     std::string tag, location;
     bool primary = true, builtin = false, registered = false;
     static IOService *getResourceService() { static IOService provider; return &provider; }
-    static IOService *copyMatchingService(OSDictionary *) { return model::en0 ? new IOService : nullptr; }
-    IORegistryEntry *copyParentEntry(int) { return new IORegistryEntry; }
-    bool isInactive() const { return false; }
     bool init(void *) { return true; }
     bool attach(IOService *) { retain(); return true; }
     void detach(IOService *) { release(); }
@@ -273,9 +263,8 @@ void publication()
     assert(!q8b_lan_publish(2, mac[0]) && !q8b_lan_publish(0, nullptr));
     assert(!q8b_lan_publish(1, zero) && !q8b_lan_publish(0, group));
     assert(!q8b_lan_link(0, 1000) && !q8b_lan_publish(1, mac[1]));
-    model::en0 = true;
     assert(!q8b_lan_publish(0, mac[0]) && !model::pre);
-    model::correctProvider = true;
+    model::familyReady = true;
     std::thread first([] { assert(q8b_lan_publish(0, mac[0])); });
     std::thread second([] { assert(q8b_lan_publish(1, mac[1])); });
     first.join();
@@ -431,7 +420,7 @@ int main(int argc, char **argv)
 {
     IOService::getResourceService();
     if (argc == 2 && !strcmp(argv[1], "post-failure")) {
-        model::en0 = model::correctProvider = model::failPost = true;
+        model::familyReady = model::failPost = true;
         assert(!q8b_lan_publish(0, mac[0]) && !q8b_lan_publish(1, mac[1]));
         assert(model::constructors == 1 && model::post == 1 && !model::packets);
     } else {

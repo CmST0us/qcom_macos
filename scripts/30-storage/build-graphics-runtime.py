@@ -18,7 +18,8 @@ from activation_diagnostics import IMAGE_UUID  # noqa: E402
 from resident_package_policy import (ACCOUNT_JOB, ACCOUNT_PROGRAM, AUDIO_BUNDLE, AUDIO_FACTORY, AUDIO_INFO,  # noqa: E402
                            BOOTLOG_JOB, BOOTLOG_PROGRAM,
                            LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM,
-                           MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, NVME_LOAD_ID, NVME_LOAD_PROGRAM,
+                           MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, NETWORK_JOB, NETWORK_PROGRAM,
+                           NVME_LOAD_ID, NVME_LOAD_PROGRAM,
                            RADIO_JOB, RADIO_PROGRAM, VIDEO_ARGUMENTS, VIDEO_JOB, VIDEO_PROGRAM)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
@@ -266,9 +267,14 @@ def package(work, host, gpu=0, *, radio=False, video=False):
         marker.write_bytes(b"1\n")
         marker.chmod(0o644)
         hashes = [cdhash(plugin)]
-        # Publish a resident runtime containing only the mount utility and
-        # signed native bundle. Trial observers are added to auth separately.
         write_runtime(work, GPU_OUTPUT[gpu], hashes, dest.parent)
+        if not radio and not video:
+            network = work / "network"
+            network.mkdir()
+            flags = ["-DQ8B_NETWORK_SETUP=1", "-framework", "IOKit", "-framework", "SystemConfiguration",
+                     "-framework", "CoreFoundation"]
+            helper = diagnostic_service(network, NETWORK_JOB, NETWORK_PROGRAM, "q8b_radio_net.c", flags)
+            write_runtime(network, GPU_OUTPUT[gpu] / "network", [*hashes, helper], dest.parent)
         write_variants(work, dest.parent, hashes, gpu, radio=radio, video=video)
         return
     with tarfile.open(source()) as release:

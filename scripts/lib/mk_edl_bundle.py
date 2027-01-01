@@ -535,6 +535,8 @@ def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False, nvme=
 
 def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode, video=False):
     target = cfg["Q8B_TARGET_NAME"]
+    if target == board_config.RESIDENT_NAME:
+        return target
     if usb_host:
         target += "-host"
     if usb_fastboot:

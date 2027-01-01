@@ -10,7 +10,7 @@
 
 - [命令行](../scripts/lib/build_cli.py) 基于脚本位置定位仓库。`target select [NAME] [--storage ufs|nvme]` 通过[配置校验](../scripts/lib/board_config.py)后原子保存板型和单盘偏好。原有单行记录默认使用 UFS。选板和存储可各自修改，`--target` 与 `--storage` 临时覆盖选择。`target show --json` 提供 `config`、`settings` 和 `storage`。
 - [Make 入口](../mk/build.mk) 把整组目标交给[参数适配器](../scripts/00-env/build.py)，将 `Q8B_STORAGE`、`BUILD_TARGETS`、`BUILD_FORMAT`、`FLASH_ARGS` 和 `make -n` 转换成相同的 Python 调用。[安装参数](../scripts/lib/install_options.py)校验通道和目标组合。`unixnu install` 和 `unixnu update` 只从本次命令行接收写入许可和设备参数，默认本地预演。
-- [组件计划](../scripts/lib/build_plan.py) 将 `os-release`、`verify-release`、`commissioning-esp` 和 `qemu-boot-health` 展开到所选介质，`both` 合并两条依赖链。设备操作只允许一种介质。正式板型统一为 [q8b_macos27_adreno](../configs/q8b_macos27_adreno_defconfig)，UFS 打包时由 `ufs_config` 补入固定 LUN 0 几何，J3 安装时由 SSD 实际容量和逻辑扇区得出布局。
+- [组件计划](../scripts/lib/build_plan.py) 将 `os-release`、`verify-release`、`commissioning-esp` 和 `qemu-boot-health` 展开到所选介质，`both` 合并两条依赖链。设备操作只允许一种介质。正式板型统一为 [radxa-q8b-macos](../configs/radxa-q8b-macos_defconfig)，UFS 打包时由 `ufs_config` 补入固定 LUN 0 几何，J3 安装时由 SSD 实际容量和逻辑扇区得出布局。
 - [执行器](../scripts/lib/build_runner.py) 按组件选择宿主或本地 Docker 镜像。Mac 负责需要 Xcode、签名与 APFS 的步骤。Docker 使用本次解析到的镜像 ID。缺少 Linux ARM64 交叉编译器的 Mac 也会在容器内构建 USB 救援程序。
 - [任务图](../scripts/lib/build_graph.py) 展开依赖、去重并核验每项产物。共享工作树的构建请求按项目锁串行执行，组件内部可并行编译。Make 同时指定发布与设备操作时，设备操作排在本次构建和验证之后。
 

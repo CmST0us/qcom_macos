@@ -65,6 +65,14 @@ MOTION_JOB = "org.unixnu.q8b.motion"
 MOTION_PROGRAM = "Library/PrivilegedHelperTools/q8b-motion"
 MOTION_FILES = {MOTION_PROGRAM.encode(), f"Library/LaunchAgents/{MOTION_JOB}.plist".encode()}
 RADIO_JOB = "org.unixnu.q8b.radio"
+NETWORK_JOB = "org.unixnu.q8b.network"
+NETWORK_PROGRAM = "Library/PrivilegedHelperTools/q8b-network"
+NETWORK_FILES = {
+    NETWORK_PROGRAM.encode(): 0o755,
+    f"Library/LaunchDaemons/{NETWORK_JOB}.plist".encode(): 0o644,
+}
+NETWORK_ARGS = ("q8b-radio=1", "q8b-wlan=1", "q8b-lan=1", "awdl=1")
+NETWORK_KEYS = {word.partition("=")[0] for word in NETWORK_ARGS}
 VIDEO_JOB = "org.unixnu.q8b.video"
 VIDEO_PROGRAM = "Library/PrivilegedHelperTools/q8b-video"
 VIDEO_FILES = {VIDEO_PROGRAM.encode(), f"Library/LaunchDaemons/{VIDEO_JOB}.plist".encode()}
@@ -140,6 +148,10 @@ SCANOUT_SELECTORS = {"q8b-dpu", "vmm-hide", "vsync", "dpu-scanout", "gop-hw-vbla
 RADIO_SELECTORS = {"q8b-radio", "q8b-wlan", "q8b-lan", "bt-transport-override", "q8b-wmt", "awdl", "no-lc"}
 RADIO_BT = {"probe": None, "usb": "usb", "load": "usb", "auto": "usb", "h4": "h4"}
 RADIO_PRELOAD = ("load", "auto")
+
+
+def resident_file_count(network):
+    return len(NATIVE_FILES) + (len(NETWORK_FILES) if network else 0)
 
 
 def parse_standalone_args(parser):
@@ -223,6 +235,9 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
                  "exc-name", "q8b-ram", "q8b-commission", "q8b-login-trace",
                  "login-log", "q8b-audio", "lab"} | RADIO_SELECTORS
+    forbidden -= NETWORK_KEYS
+    if any(word.partition("=")[0] in NETWORK_KEYS and word not in NETWORK_ARGS for word in words):
+        raise SystemExit("Invalid resident network option")
     if gpu_mode == 4 and not legacy:
         storage = f"q8b-apfs=1 log-reserve={FULL.log_reserve_mib}"
         forbidden.add("data-init-empty")
@@ -240,6 +255,7 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
         forbidden.update(("q8b-dpu", "vmm-hide"))
     if gpu_mode == 4:
         allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid", "q8b-dpu", "q8b-apfs", "q8b-nvme", "q8b-disk"}
+        allowed.update(NETWORK_KEYS)
         forbidden.update(key for key in keys if key.startswith("q8b-") and key not in allowed)
         forbidden.update(("serial", "q8s", "autoreset-clean", "boot-ui-trace", "boot-ui-focus3",
                           "diag-export", "exec-log", "storage-probe"))
@@ -455,7 +471,8 @@ def video_trial(trial, *, expect_4k60=None, expect_hdr10=None):
     return enabled
 
 
-def validate_gpu_addon(files, gpu, *, resident=False, motion=False, radio=False, h4=False, video=False):
+def validate_gpu_addon(files, gpu, *, resident=False, motion=False, radio=False, h4=False, video=False,
+                       network=False):
     if type(video) is not bool or (video and (gpu != 4 or resident or motion)):
         raise SystemExit("VIDEO_CODEC requires a native Metal RAM trial without motion")
     if motion and (gpu != 4 or resident):
@@ -470,6 +487,8 @@ def validate_gpu_addon(files, gpu, *, resident=False, motion=False, radio=False,
             raise SystemExit("Hardware Metal addon requires GPU_MODE=3 or 4")
         return
     expected = NATIVE_FILES.keys() if resident else ADRENO_AUTH_FILES[gpu]
+    if network:
+        expected = expected | NETWORK_FILES.keys()
     if motion:
         expected = expected | MOTION_FILES
     if video:
@@ -490,7 +509,7 @@ def addon_files(addon, *, diagnostics=None, renderer=False, gpu_mode=0) -> set[b
         raise SystemExit("M4 addon exceeds DarwinBoot bounds or lacks its header")
     names = set()
     components = ADRENO_FILES.get(gpu_mode, RENDER_FILES if renderer else {})
-    extra_modes = RADIO_H4_FILES | COMMISSIONING_AUDIO_FILES
+    extra_modes = RADIO_H4_FILES | COMMISSIONING_AUDIO_FILES | NETWORK_FILES
     selected = DIAGNOSTIC_FILES | extra_modes.keys()
     if gpu_mode in ADRENO_FILES:
         selected.update(components)
@@ -868,7 +887,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
                       radio=False, usb_bt=False, trial_flags=None, require_renderer=False, gpu_mode=0, resident=False,
                       dpu_mode=0, bt="probe", lan=False, video=False, video_4k60=False,
                       video_hdr10=False, commissioning_lan=False, commissioning_login=False,
-                      commissioning_audio=False) -> set[bytes]:
+                      commissioning_audio=False, network=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
     if type(video_4k60) is not bool or (video_4k60 and not video):
@@ -904,7 +923,8 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         if files != expected_files:
             raise SystemExit("Unexpected NVMe wired commissioning payload")
     else:
-        validate_gpu_addon(files, gpu_mode, resident=resident, motion=motion, radio=radio, h4=h4_userland, video=video)
+        validate_gpu_addon(files, gpu_mode, resident=resident, motion=motion, radio=radio, h4=h4_userland,
+                           video=video, network=network)
     probes = []
     if gpu_mode in ADRENO_FILES:
         _check_mount_helper(entries, trust, dpu_mode=dpu_mode, usb_bt=usb_bt,
@@ -913,6 +933,8 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     elif require_renderer:
         probes.append(_check_renderer(files, entries, activation=activation))
     helpers = []
+    if network:
+        helpers.append(_check_diagnostic(entries, NETWORK_JOB, NETWORK_PROGRAM))
     if activation:
         helpers.append(_check_diagnostic(entries, BOOTLOG_JOB, BOOTLOG_PROGRAM))
     if login or auth:
@@ -1001,19 +1023,19 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
 
 def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None, gpu_mode=0, resident=False,
                       dpu_mode=0, motion=False, radio=False, usb_bt=False, bt="probe", lan=False, video=False,
-                      video_4k60=False, video_hdr10=False) -> int:
+                      video_4k60=False, video_hdr10=False, network=False) -> int:
     """Check the selected graphics runtime and return the expected BootLog A files count."""
     files = validate_sidecars(addon, trust, auth=auth, trial_flags=trial_flags,
                               require_renderer=True, gpu_mode=gpu_mode, resident=resident, dpu_mode=dpu_mode,
                               motion=motion, radio=radio, usb_bt=usb_bt, bt=bt, lan=lan, video=video,
-                              video_4k60=video_4k60, video_hdr10=video_hdr10)
+                              video_4k60=video_4k60, video_hdr10=video_hdr10, network=network)
     return len(files)
 
 
-def validate_runtime(stage: Path, original_path: Path, *, gpu_mode=0, dpu_mode=0):
+def validate_runtime(stage: Path, original_path: Path, *, gpu_mode=0, dpu_mode=0, network=False):
     trust = (stage / "kernel.macho.trustcache").read_bytes()
     validate_renderer((stage / "kernel.macho.gpuaddon").read_bytes(), trust, gpu_mode=gpu_mode,
-                      resident=True, dpu_mode=dpu_mode)
+                      resident=True, dpu_mode=dpu_mode, network=network)
     original_trust = hashlib.sha256(original_path.read_bytes()).hexdigest()
     validate_original_trust(trust, original_trust)
     return original_trust

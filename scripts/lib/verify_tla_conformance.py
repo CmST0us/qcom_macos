@@ -146,10 +146,11 @@ def check_ufs_plan() -> None:
     from mk_esp_image import parse_kv_config, validate_adreno_layout
     from ufs_layout import BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, PACKAGE_FILES
 
-    if board_config.RESIDENT != "q8b_macos27_adreno_defconfig" or board_config.RESIDENT_NAME != "q8b-macos27-adreno":
+    if board_config.RESIDENT != "radxa-q8b-macos_defconfig" or board_config.RESIDENT_NAME != "radxa-q8b-macos":
         raise ValueError("The resident build must select the shared Adreno defconfig and target")
     board = parse_kv_config(REPO_ROOT / "configs" / board_config.RESIDENT)
-    if board != dict(Q8B_TARGET_NAME="q8b-macos27-adreno", Q8B_FLASH_LAYOUT="standalone",
+    layout = {key: value for key, value in board.items() if key != "Q8B_NETWORK"}
+    if layout != dict(Q8B_TARGET_NAME="radxa-q8b-macos", Q8B_FLASH_LAYOUT="standalone",
                      Q8B_BOOT_PROFILE="adreno-metal", Q8B_BOOT_MODE="auto",
                      Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0"):
         raise ValueError("Expected the storage-independent Adreno board profile")
@@ -712,7 +713,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             "resident_package_policy.validate_boot_args(args, usb_host=usb_host, gpu_mode=4,",
             "nvme=nvme, auto=auto", "if (nvme or auto) and any(tag not in kernel for tag in resident_package_policy.NVME_MARKERS)",
             'if data_uuid is not None or "scratch-data.img" in payload:', "raise SystemExit(",
-            "memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True)",
+            "memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True",
             "def adreno_stage_metadata(", "adreno_metadata(staged,", "adreno_stage_metadata(staged, manifest, usb_host=",
             "marker = AUTO_STORAGE_MARKER if auto", "if marker not in q8b_start.read_bytes():", "raise SystemExit(",
             "selector = resident_package_policy.AUTO_DISK_ARG if auto else resident_package_policy.NVME_ARG",

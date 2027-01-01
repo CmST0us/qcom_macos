@@ -162,9 +162,9 @@ void native_legacy_display_late_probe() {
     q8b_usb_init();
 #ifdef Q8B_BUILD_ADRENO
     q8b_gpu_init();
+#endif
 #ifdef Q8B_BUILD_RADIO
     q8b_radio_init();
-#endif
 #endif
     if (!panel || stage != 3) return;
     if (surfaceReady()) {

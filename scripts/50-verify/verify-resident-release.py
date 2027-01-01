@@ -93,12 +93,16 @@ def install_plan(cfg, info):
     ud_first = int(cfg["Q8B_USERDATA_FIRST_LBA"])
     ud_last = int(cfg["Q8B_USERDATA_LAST_LBA"])
     target = edl.release_target(cfg, usb_fastboot=True, **PROFILE)
+    if target == board_config.RESIDENT_NAME and info.get("target") == board_config.PREVIOUS_RELEASE:
+        target = board_config.PREVIOUS_RELEASE
     check_fields(info, "", target=target, layout="standalone", boot_mode="auto", boot_profile="adreno-metal",
                  usb_fastboot=True, userdata_linked=False, lun=0, sector_size=SECTOR, total_sectors=total)
     if "cpu_graphics" in info:
         raise ValueError("Adreno 独立包混入 cpu_graphics 配置")
-    check_fields(info["native_graphics"], "native_graphics.", gpu_mode=policy.RESIDENT_PROFILES["adreno-metal"], memory_mib=policy.ADRENO_MEMORY_MIB,
-                 addon_files=len(policy.NATIVE_FILES), **PROFILE)
+    graphics = info["native_graphics"]
+    network = "q8b-radio=1" in graphics.get("boot_args", "").split()
+    check_fields(graphics, "native_graphics.", gpu_mode=policy.RESIDENT_PROFILES["adreno-metal"],
+                 memory_mib=policy.ADRENO_MEMORY_MIB, addon_files=policy.resident_file_count(network), **PROFILE)
     if "layout_version" in info:
         check_fields(info, "", layout_version=LAYOUT_VERSION)
         if len(info["partitions"]) != len(FULL.partitions()):
