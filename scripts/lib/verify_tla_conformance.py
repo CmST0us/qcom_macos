@@ -20,6 +20,7 @@ from uuid import UUID
 from xml.etree import ElementTree as ET
 
 from verify_recovery_install import check_recovery_install
+from verify_storage_recovery import check_boot_slot_update, check_recovery_data_reset
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPECS_DIR = REPO_ROOT / "specs" / "tla"
@@ -28,6 +29,8 @@ SPECS = (
     "UfsOwnershipHandoff",
     "NvmeBootStorage",
     "RecoveryInstall",
+    "RecoveryDataReset",
+    "BootSlotUpdate",
     "BootPipelineLifecycle",
     "FastbootProtocol",
     "UsbFastbootLifecycle",
@@ -1008,6 +1011,8 @@ def main() -> int:
     paths = [str(REPO_ROOT / "scripts" / folder) for folder in ("lib", "40-deploy")]
     for name, check in (("UfsPartitionSafety", check_ufs_plan), ("NvmeBootStorage", check_nvme_plan),
                         ("RecoveryInstall", check_recovery_install),
+                        ("RecoveryDataReset", check_recovery_data_reset),
+                        ("BootSlotUpdate", check_boot_slot_update),
                         ("PersistentDataBoot", check_data_boot),
                         ("NativeApfsIO", check_native_io), ("BootPipelineLifecycle", check_apfs_payload)):
         if name not in specs:

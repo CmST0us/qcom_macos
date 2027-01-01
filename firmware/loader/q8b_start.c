@@ -4,6 +4,7 @@
 #include "boot_args.h"
 #include "kernel_volume.h"
 #include "boot_log_reader.h"
+#include "usb_rescue.h"
 #include "lz4.h"
 
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -103,7 +104,6 @@ static void write_named_log(EFI_FILE_PROTOCOL *root, const CHAR16 *path, LOGBUF 
 }
 
 static const CHAR16 usb_log_path[] = u"\\EFI\\Q8B\\USB_BOOT.LOG";
-static const CHAR16 usb_image_path[] = u"\\EFI\\Q8B\\usb.efi";
 static const CHAR16 tcp_image_path[] = u"\\EFI\\Q8B\\Q8BFastboot.efi";
 
 enum boot_disk { DISK_INVALID = -1, DISK_UFS, DISK_NVME, DISK_AUTO };
@@ -135,112 +135,27 @@ static enum usb_request consume_usb_flag(EFI_FILE_PROTOCOL *root, LOGBUF *lb) {
 }
 
 
-static int check_usb_assets(EFI_FILE_PROTOCOL *root, LOGBUF *lb) {
-    static const CHAR16 *const paths[] = {
-        usb_image_path, u"\\EFI\\Q8B\\usb.dtb", u"\\EFI\\Q8B\\usb.cpio.gz"
-    };
-    for (UINTN i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        EFI_FILE_PROTOCOL *f = NULL;
-        EFI_STATUS st = root->Open(root, &f, (CHAR16 *)paths[i], EFI_FILE_MODE_READ, 0);
-        lb_wstr(lb, paths[i]);
-        if (EFI_ERROR(st) || !f) {
-            log_status(lb, " Open", st);
-            return 0;
-        }
-        union { EFI_FILE_INFO info; UINT8 bytes[256]; } buf;
-        UINTN size = sizeof(buf);
-        st = f->GetInfo(f, (EFI_GUID *)&gEfiFileInfoGuid, &size, &buf);
-        f->Close(f);
-        if (st != EFI_SUCCESS || size < offsetof(EFI_FILE_INFO, FileName)) {
-            log_status(lb, " GetInfo", st);
-            return 0;
-        }
-        lb_str(lb, " size="); lb_dec(lb, buf.info.FileSize); lb_str(lb, "\r\n");
-        if (!buf.info.FileSize || (buf.info.Attribute & EFI_FILE_DIRECTORY)) return 0;
-    }
-    return 1;
-}
-
-#define MEDIA_FILEPATH_DP 0x04
-
-/* Append a FilePath node to the ESP's device path, replacing its final End node. */
-static EFI_STATUS esp_file_device_path(EFI_BOOT_SERVICES *bs, EFI_HANDLE device,
-                                       const CHAR16 *name, UINT16 name_bytes, EFI_DEVICE_PATH_PROTOCOL **out) {
-    struct boot_log_partition esp;
-    if (!boot_log_path(bs, device, &esp)) return EFI_UNSUPPORTED;
-    const EFI_DEVICE_PATH_PROTOCOL *node = dp_next_node(&esp.hd->Header);
-    const UINTN prefix = esp.parent_bytes + sizeof(*esp.hd);
-    const UINT16 file_len = sizeof(*node) + name_bytes;
-    const EFI_DEVICE_PATH_PROTOCOL file = {
-        MEDIA_DEVICE_PATH, MEDIA_FILEPATH_DP, { (UINT8)file_len, (UINT8)(file_len >> 8) }
-    };
-    UINT8 *path = NULL;
-    EFI_STATUS st = bs->AllocatePool(EfiLoaderData, prefix + file_len + sizeof(*node), (void **)&path);
-    if (EFI_ERROR(st)) return st;
-    if (!path) return EFI_DEVICE_ERROR;
-    memcpy(path, esp.path, prefix);
-    memcpy(path + prefix, &file, sizeof(file));
-    memcpy(path + prefix + sizeof(file), name, name_bytes);
-    memcpy(path + prefix + file_len, node, sizeof(*node));
-    *out = (EFI_DEVICE_PATH_PROTOCOL *)path;
-    return EFI_SUCCESS;
-}
-
 static void launch_usb_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE parent, EFI_HANDLE device,
                                 EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs, EFI_FILE_PROTOCOL **root,
                                 LOGBUF *lb, enum boot_disk target) {
-    static const CHAR16 base_options[] =
-        u"acpi=off clk_ignore_unused reboot=cold earlycon console=ttyMSM0,115200 panic=10 "
-        u"rdinit=/init dtb=\\EFI\\Q8B\\usb.dtb initrd=\\EFI\\Q8B\\usb.cpio.gz";
-    static const CHAR16 nvme_option[] = u" q8b-nvme=1";
-    CHAR16 options[(sizeof(base_options) + sizeof(nvme_option)) / sizeof(CHAR16) - 1];
     EFI_BOOT_SERVICES *bs = st->BootServices;
-    EFI_DEVICE_PATH_PROTOCOL *path = NULL;
-    EFI_HANDLE child = NULL;
-    EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
-    EFI_STATUS status;
-
     if (target != DISK_UFS && target != DISK_NVME) {
         lb_str(lb, "Invalid recovery namespace\r\n");
         goto failed;
     }
-    if (!check_usb_assets(*root, lb)) {
-        lb_str(lb, "USB assets incomplete\r\n");
-        goto failed;
+    struct usb_rescue rescue;
+    EFI_STATUS status = prepare_usb_rescue(bs, parent, device, *root, target == DISK_NVME, &rescue);
+    for (unsigned i = 0; i < USB_ASSET_COUNT; ++i) {
+        lb_wstr(lb, usb_asset_paths[i]);
+        lb_str(lb, " size="); lb_dec(lb, rescue.sizes[i]); lb_str(lb, "\r\n");
+        if (!rescue.sizes[i]) break;
     }
-    status = esp_file_device_path(bs, device, usb_image_path, sizeof(usb_image_path), &path);
-    log_status(lb, "FileDevicePath(usb.efi)", status);
-    if (status != EFI_SUCCESS) goto failed;
-
-    /* Let firmware load the large image directly from the same ESP as the DTB and initrd. */
-    status = bs->LoadImage(FALSE, parent, path, NULL, 0, &child);
-    bs->FreePool(path);
-    log_status(lb, "LoadImage(usb.efi)", status);
-    if (status != EFI_SUCCESS || !child) goto failed;
-
-    status = bs->HandleProtocol(child, (EFI_GUID *)&gEfiLoadedImageProtocolGuid, (void **)&loaded);
-    log_status(lb, "LoadedImage(usb.efi)", status);
-    if (status != EFI_SUCCESS || !loaded) goto failed;
-    if (loaded->DeviceHandle != device) {
-        lb_str(lb, "LoadedImage.DeviceHandle does not match ESP\r\n");
-        goto failed;
-    }
-    UINT32 option_bytes = sizeof(base_options);
-    memcpy(options, base_options, sizeof(base_options));
-    if (target == DISK_NVME) {
-        memcpy(options + sizeof(base_options) / sizeof(CHAR16) - 1, nvme_option, sizeof(nvme_option));
-        option_bytes = sizeof(options);
-    }
-    loaded->LoadOptions = options;
-    loaded->LoadOptionsSize = option_bytes;
-    lb_str(lb, "LoadOptions: "); lb_wstr(lb, options); lb_str(lb, "\r\nStartImage(usb.efi)\r\n");
+    log_status(lb, rescue.step, status);
+    if (status) goto failed;
+    lb_str(lb, "LoadOptions: "); lb_wstr(lb, rescue.options); lb_str(lb, "\r\nStartImage(usb.efi)\r\n");
     write_named_log(*root, usb_log_path, lb);
-    (*root)->Close(*root);
-    *root = NULL;
     con_puts(st, u"[Q8BStart] Launching USB Fastboot via usb.efi...\r\n");
-    status = bs->StartImage(child, NULL, NULL);
-    /* A successful Linux handoff never returns. Firmware unloads a returned EFI application. */
-    child = NULL;
+    status = start_usb_rescue(bs, root, rescue.child);
     log_status(lb, "StartImage(usb.efi) returned", status);
     status = sfs->OpenVolume(sfs, root);
     if (EFI_ERROR(status) || !*root) {
@@ -250,7 +165,6 @@ static void launch_usb_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE parent, EFI_HAN
     }
 
 failed:
-    if (child) bs->UnloadImage(child);
     lb_str(lb, "USB Fastboot failed\r\n");
     write_named_log(*root, usb_log_path, lb);
     con_puts(st, u"[Q8BStart] USB Fastboot failed, see USB_BOOT.LOG\r\n");
@@ -982,7 +896,9 @@ static void report_nvme(EFI_SYSTEM_TABLE *st, LOGBUF *lb, const struct boot_log_
     lb_str(lb, " stage="); lb_str(lb, media->stage);
     lb_str(lb, " status="); lb_hex(lb, status, 16);
     lb_str(lb, " ack="); lb_dec(lb, accepted); lb_str(lb, "\r\n");
-    CHAR16 line[192];
+    if (media->recovery_pending)
+        lb_str(lb, "Recovery pending. Reopen the original installer or Reset Data tool.\r\n");
+    CHAR16 line[256];
     UINTN i = 0;
     while (start < lb->len && i + 1 < sizeof(line) / sizeof(line[0])) line[i++] = lb->buf[start++];
     line[i] = 0;
@@ -1065,6 +981,7 @@ static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FI
         /* Report the original BOOT_ARGS.TXT length, before token replacement. */
         if (record_attempt || !media.verified)
             report_nvme(system, lb, &media, st, first, length, accepted);
+        if (media.recovery_pending) return "FASTBOOT_RECOVERY_PENDING";
         if (!media.verified) return "FASTBOOT_NVME_MEDIA";
     }
     if (!media.valid_esp || (media.automatic && !media.verified)) return "FASTBOOT_STORAGE_MEDIA";

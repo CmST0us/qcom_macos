@@ -620,7 +620,7 @@ const tasks = [
     checks: ["列出插槽、型号、容量、已有系统及预计 Data，只有明确选盘后才可继续。", "从外部启动维护程序与有线接收器，更新内盘 ESP 后仍能重新进入菜单。", "卷头损坏时进入检查与修复流程，普通启动和取消操作均无格式化行为。"]
   },
   {
-    id: "apfs-lab", group: "apfs", lane: 2, priority: 0, title: "隔离环境原生制卷", needs: ["account-proof"],
+    id: "apfs-lab", group: "apfs", lane: 2, verified: true, title: "隔离环境原生制卷", needs: ["account-proof"],
     goal: "以文件模拟空白 Data，让板端最小环境运行匹配版本的原生 APFS 工具。此任务与外部启动可同时开展。",
     checks: ["没有预装 Data 和宿主制卷工具时，能运行匹配版本的 newfs_apfs 和 fsck_apfs。", "选取两个不同长度的隔离后端，容器块数都与目标长度一致。", "完成检查、卸载与只读重挂，验证检查点和 APFS 容器头。"]
   },
@@ -901,18 +901,24 @@ const engineering = {
   "manifest": ["宿主", "发行清单绑定系统、启动镜像、固件及七个恢复组件的长度和摘要。板端制卷介质无需预制个人卷。", "../scripts/lib/recovery_media.py"],
   "chunks": ["宿主", "正式 XZ 已展开到离线 FAT32 镜像。17 个系统文件共 2,099 片，摘要表 67,168 字节。", "../scripts/lib/recovery_content.py"],
   "portable-kit": ["Linux", "仅挂载交付目录，在只读、离线 Linux 容器通过 SN530 首装与更新预演，分别核验 2,176 和 2,165 条记录。", "../scripts/lib/recovery_kit.py"],
-  "data-window": ["QEMU", "恢复内核将 RAM Data 与目标分开。板端授权绑定控制器、命名空间、几何和安装代号，跨重启用模拟回执验证。", "../board/drivers/ShengUfs/Q8BRecoveryStorage.h"],
-  "local-install": ["QEMU", "36 次冷启覆盖 512 B 和 4Kn 的准备、模拟制卷回执、发布与中断续接。28 个拒绝场景的实际写入量均为零。", "../scripts/50-verify/verify-qemu-provision.py"],
-  "repair": ["QEMU", "两种扇区的损坏 EFI 已重建，合成盘各写入 8 MiB，保留 Data。目标 System 损坏时拒写。", "../scripts/50-verify/verify-qemu-recovery.py"],
-  "media-tool": ["宿主", "Windows、Linux 和 macOS 共用制盘工具。模拟设备已覆盖身份变化、扩容、短写、刷新和回读异常。", "../scripts/lib/recovery_usb.py"],
-  "slot-migration": ["宿主", "两个 192 MiB 槽和两个独立状态簇可放入 512 MiB ESP。实测正式载荷与模拟管理器的 FAT32 簇链和空间。", "../scripts/lib/boot_slot_media.py"],
-  "candidate": ["宿主", "双状态页、候选试启次数、写入中断和双回执均有独立测试。", "../firmware/loader/test_boot_slots.c"],
+  "data-window": ["真机联调", "实板已验证 J3 双 GPT、NXSB 和 17 个 System 分段。正在对 493.93 GB 用户分区执行板端初始化。QEMU 的 31 次冷启覆盖重建、中断重试和错盘拒写。", "../board/drivers/ShengUfs/Q8BRecoveryStorage.h"],
+  "local-install": ["QEMU", "全尺寸安装盘已在 EDK II 逐片写入并回读 2,099 片正式 System。用真实 513 MiB APFS 样本模拟制卷交接，重启后发布 EFI 和双 GPT。实物 U 盘冷启待验。", "./milestones.md#全尺寸离线安装与引导修复"],
+  "repair": ["QEMU", "把模拟盘整个 512 MiB ESP 置零后，从全尺寸安装盘恢复，EFI 摘要与原件一致，System 和 APFS Data 全量比对通过。另测 512 B、4Kn 目标系统损坏时零写入。", "../scripts/50-verify/verify-qemu-release-media.py"],
+  "media-tool": ["宿主", "macOS 和只读离线 Linux 容器用同一制盘 ZIP 核验完整盘、修复盘和最小盘。模拟设备覆盖换盘、扩容、短写、刷新和回读异常。Windows 和实体写盘待验。", "../scripts/lib/recovery_usb.py"],
+  "slot-migration": ["宿主", "固定 FAT 目录时间后，同版独立双槽 ESP、安装盘和修复盘中的启动镜像逐字节一致，三份 192 MiB 更新载荷一致。实机迁移前还需外部救援和设备身份验证。", "../scripts/lib/boot_slot_media.py"],
+  "candidate": ["QEMU", "外部维护盘已将 B 槽写入并发布为候选，合计写入 192 MiB 和一个状态页。版本及摘要错配均零写入。", "../scripts/50-verify/verify-qemu-slot-update.py"],
+  "receipt": ["QEMU", "8 次冷启覆盖单回执、错误 boot_id 和两份匹配回执。模拟用户态回执后，候选 B 晋升并持续启动。", "../scripts/50-verify/verify-qemu-slots.py"],
+  "power-loss": ["QEMU", "三次试启动未确认后回到 A。已覆盖状态页撕裂、刷新失败和手动切换。实体断电与十次登录待验。", "../firmware/loader/boot_slots.c"],
+  "installer-ui": ["固件", "菜单支持键鼠、触控与串口。显式选择目标后确认擦盘、同版 EFI 修复、候选更新或回退。", "../firmware/recovery/menu.c"],
+  "driver-update": ["QEMU", "通过外部 Recovery 更新 B 槽、试启动、配对回执、手动回退再冷启 A。系统、活动槽和 Data 逐字节核对。", "../firmware/recovery/slot_media.c"],
+  "tcp": ["真机", "两张网卡均启用，首个口断链时已通过另一口传送 165 MB 维护程序。Fastboot 使用 5554，安装协议使用 54572。", "../firmware/fastboot/fb_tcp.c"],
+  "cli": ["构建", "unixnu 现可生成完整安装盘、修复盘、联网盘、制盘工具、单文件制卷工具和版本化双槽载荷。", "./recovery.md"],
   "geometry": ["宿主", "共用布局按实盘容量计算 GPT 与 Data。原 UFS 的 GPT 和 XML 逐字节兼容。", "../scripts/lib/storage_geometry.py"],
   "transaction": ["模型", "TLC 已探索 13,410 个不同状态。模型覆盖中断、重试和 Data 写入范围。", "../specs/tla/RecoveryInstall.tla"]
 };
 const key = "q8b-storage-plan-v1";
 function freshPlan() {
-  return { format: key, planned: ["usb-boot", "apfs-lab"], records: {} };
+  return { format: key, planned: ["usb-boot", "template"], records: {} };
 }
 const blank = () => ({checks: [], note: "", accepted: false});
 function accepted(id, source = plan) {
@@ -930,13 +936,15 @@ function readPlan(raw) {
       !data.records || typeof data.records !== "object" || Array.isArray(data.records)) {
     throw new Error("请选择此安装路线图导出的 JSON 计划。");
   }
-  const writable = id => index.has(id) && !index.get(id).verified;
-  if (new Set(data.planned).size !== data.planned.length || !data.planned.every(writable)) {
+  // A task can acquire project evidence after a user's plan was saved.
+  // Keep its notes and validation history while retiring it from the queue.
+  const known = id => index.has(id) && index.get(id).group !== "baseline";
+  if (new Set(data.planned).size !== data.planned.length || !data.planned.every(known)) {
     throw new Error("本轮含重复或未知任务。");
   }
-  const result = {format: key, planned: data.planned, records: {}};
+  const result = {format: key, planned: data.planned.filter(id => !index.get(id).verified), records: {}};
   for (const [id, entry] of Object.entries(data.records)) {
-    if (!writable(id) || !entry || typeof entry.note !== "string" || entry.note.length > 1200 ||
+    if (!known(id) || !entry || typeof entry.note !== "string" || entry.note.length > 1200 ||
         typeof entry.accepted !== "boolean" || !Array.isArray(entry.checks) ||
         !entry.checks.every(i => Number.isInteger(i) && i >= 0 && i < index.get(id).checks.length) ||
         new Set(entry.checks).size !== entry.checks.length) {
@@ -1484,7 +1492,7 @@ function engineeringNote(id) {
   const [where, message, source] = evidence;
   return `<h3>工程进展<small>${where} · 2027-01-01</small></h3>
     <p class="callout">${message}</p>
-    <div class="sources"><a href="${source}" target="_blank" rel="noopener">查看实现${icon("open")}</a></div>`;
+    <div class="sources"><a href="${source}" target="_blank" rel="noopener">查看依据${icon("open")}</a></div>`;
 }
 function groupDetails(id) {
   const group = groups[id];
@@ -1532,6 +1540,7 @@ function taskDetails(id) {
       ${action("locate","图中定位","locate")}
     </div>
     ${engineeringNote(id)}
+    ${task.verified && entry.note ? `<h3>原计划记录</h3><p class="callout">${escapeHTML(entry.note)}</p>` : ""}
     <h3>${task.verified ? "已有实测" : "验收条件"}<small>${task.verified ? "项目记录" : checked + " / " + task.checks.length}</small></h3>
     <div class="block">${checks}</div>${choices}
     ${task.verified ? "" : `<p class="callout">${why}</p>

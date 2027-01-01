@@ -92,7 +92,8 @@ bool NativeUfsData::start (IOService *provider)
   }
   const char *failure = allocated ? openNativeApfs (stages[0]) : "Data resources unavailable";
 #if __has_include(<Q8BRecoveryBuild.h>)
-  if (!failure && (!setProperty ("Q8BRecoveryFirstBlock", q8bV3::kData.first, 64) ||
+  if (!failure && (!setProperty ("autodiskmount", kOSBooleanFalse) ||
+                   !setProperty ("Q8BRecoveryFirstBlock", q8bV3::kData.first, 64) ||
                    !setProperty ("Q8BRecoveryBlockCount", q8bV3::dataBlocks (), 64) ||
                    !setProperty ("Q8BRecoveryInitialize", kOSBooleanTrue))) failure = "Recovery grant publication";
 #endif
@@ -186,10 +187,11 @@ IOReturn NativeUfsData::setProperties (OSObject *properties)
     return kIOReturnNotPrivileged;
   auto *request = OSDynamicCast (OSDictionary, properties);
   if (!request || request->getCount () != 1) return kIOReturnBadArgument;
-  auto *job = OSDynamicCast (OSNumber, request->getObject ("Q8BRecoveryComplete"));
+  const bool abort = request->getObject ("Q8BRecoveryAbort") != nullptr;
+  auto *job = OSDynamicCast (OSNumber, request->getObject (abort ? "Q8BRecoveryAbort" : "Q8BRecoveryComplete"));
   if (!job || job->numberOfBits () != 64 || !q8bRecovery::boot.attempt ||
       job->unsigned64BitValue () != q8bRecovery::boot.attempt) return kIOReturnNotPermitted;
-  return flush (Flush::Complete);
+  return flush (abort ? Flush::Stop : Flush::Complete);
 }
 #endif
 

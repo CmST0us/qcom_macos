@@ -8,8 +8,8 @@
 EFI_STATUS recovery_runtime_load(EFI_SYSTEM_TABLE *system, EFI_HANDLE image,
                                  const UINT8 index_digest[32]);
 
-/* All-in-one, read-only laboratory image for boards without a second disk. */
-EFI_STATUS recovery_lab_load(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, const UINT8 *payload, UINTN size);
+/* Preload all seven files from a self-contained image, without filesystem I/O. */
+EFI_STATUS recovery_embedded_load(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, const UINT8 *payload, UINTN size);
 
 /* One shot, using the unique J3 namespace identified by the caller.
  * A zero attempt selects the read-only trial.

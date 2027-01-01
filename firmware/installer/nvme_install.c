@@ -4,6 +4,10 @@
 #include "nvme_tcp.h"
 #ifdef Q8B_RECOVERY
 #include "../recovery/storage.h"
+#include "../recovery/runtime.h"
+#ifndef Q8B_RECOVERY_RESET
+#include "../loader/slot_manager.h"
+#endif
 #endif
 
 #define TRY(call) do { EFI_STATUS status_ = (call); if (status_) return status_; } while (0)
@@ -14,9 +18,9 @@ static EFI_SYSTEM_TABLE *system_table;
 static EFI_BOOT_SERVICES *bs;
 static EFI_BLOCK_IO_PROTOCOL *disk;
 static EFI_BLOCK_IO_MEDIA media;
+#ifdef Q8B_RECOVERY
 static EFI_HANDLE target_handle;
 static UINT32 target_nsid;
-#ifdef Q8B_RECOVERY
 static struct recovery_identity current_identity;
 static CHAR16 target_model[41];
 #endif
@@ -87,6 +91,14 @@ static int same_disk(void) {
 static EFI_STATUS blocks(UINT64 lba, UINT32 length, UINT8 *buffer, int writing) {
     REQUIRE(length && length <= NVME_CHUNK && length % media.BlockSize == 0 &&
             lba <= media.LastBlock && length / media.BlockSize <= media.LastBlock + 1 - lba);
+#ifdef Q8B_RECOVERY_RESET
+    if (writing) {
+        const UINT64 scale = NVME_PLAN_BLOCK / media.BlockSize;
+        const UINT64 end = data_lba + data_pages * scale;
+        REQUIRE((lba >= data_lba && lba < end && length / media.BlockSize <= end - lba) ||
+                (lba == data_lba - scale && length == NVME_PLAN_BLOCK));
+    }
+#endif
     while (length) {
         UINT32 bytes = length < IO_LIMIT ? length : IO_LIMIT;
         if (!same_disk()) return BOOT_LOG_MEDIA_CHANGED;
@@ -100,6 +112,15 @@ static EFI_STATUS blocks(UINT64 lba, UINT32 length, UINT8 *buffer, int writing) 
         lba += bytes / media.BlockSize;
     }
     return same_disk() ? EFI_SUCCESS : BOOT_LOG_MEDIA_CHANGED;
+}
+
+/* Legacy wired plans and prebuilt Data images do not own the Recovery
+ * transaction page. Publishing one over a pending job would strand it. */
+static EFI_STATUS pending_recovery(int *pending) {
+    const UINT64 lba = Q8B_RECOVERY_TXN_BLOCK * (NVME_PLAN_BLOCK / media.BlockSize);
+    TRY(blocks(lba, NVME_PLAN_BLOCK, readback, 0));
+    *pending = boot_log_equal(readback, Q8B_RECOVERY_MAGIC, sizeof(Q8B_RECOVERY_MAGIC) - 1);
+    return EFI_SUCCESS;
 }
 
 static EFI_STATUS read_part(const struct nvme_part *part) {
@@ -137,8 +158,10 @@ static EFI_STATUS identify(void) {
     }
     bs->FreePool(handles);
     if (found != 1) return EFI_NOT_FOUND;
+#ifdef Q8B_RECOVERY
     target_handle = target.handle;
     target_nsid = nsid;
+#endif
     TRY(bs->HandleProtocol(target.handle, (EFI_GUID *)&gEfiBlockIoProtocolGuid, (void **)&disk));
     REQUIRE(disk && disk->Media && disk->ReadBlocks && disk->WriteBlocks && disk->FlushBlocks);
     media = *disk->Media;
@@ -329,6 +352,12 @@ static EFI_STATUS wired(UINT32 mode, const CHAR16 *source, const CHAR16 *peer, c
     EFI_IPv4_ADDRESS local, remote;
     REQUIRE(nvme_address(source, &local) && nvme_address(peer, &remote) &&
             !boot_log_equal(&local, &remote, sizeof(local)) && nvme_parse_hash(digest, approved));
+    int pending;
+    TRY(pending_recovery(&pending));
+    if (pending) {
+        print(u"Recovery pending. Reopen the original installer or Reset Data tool.\r\n");
+        return EFI_NOT_READY;
+    }
     TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
     print(mode == NVME_PLAN_INSTALL ? u"Q8B install " : u"Q8B update ");
     hex_digest(approved);
@@ -386,15 +415,59 @@ static EFI_STATUS revalidate(const struct q8b_recovery_disk *selected) {
     return EFI_SUCCESS;
 }
 
+/* The SN530 starts fresh at each handoff. Firmware does not inherit XNU's
+ * power or temperature policy. Sample SMART between chunks, while the
+ * controller is idle. Throttle only the model qualified on this board. */
+static EFI_STATUS pace_data(UINT64 blocks_done) {
+    static const CHAR16 model[] = u"PC SN530 NVMe WDC ";
+    static UINT16 temperature;
+    if (!boot_log_equal(target_model, model, sizeof(model) - sizeof(CHAR16))) return EFI_SUCCESS;
+    const UINT64 gib = 1 << 18;
+    if (blocks_done % (gib / 2) == 0) {
+        struct boot_log_partition target;
+        if (!same_disk() || !boot_log_device(bs, target_handle, &target)) return BOOT_LOG_MEDIA_CHANGED;
+        for (unsigned turn = 0; ; ++turn) {
+            UINT8 serial[20] = {0};
+            EFI_STATUS status = nvme_probe_controller(bs, &target, serial, &temperature);
+            int valid = !status && matches(serial, sizeof(serial), current_identity.controller);
+            nvme_probe_clear(serial, sizeof(serial));
+            if (!valid) return BOOT_LOG_MEDIA_CHANGED;
+            if (!temperature) return EFI_DEVICE_ERROR;
+            if (!(blocks_done % (8 * gib)) || temperature >= 352) {
+                print(u"\r\nData GiB ");
+                number(blocks_done / gib);
+                print(u" SMART K ");
+                number(temperature);
+                print(u"\r\n");
+            }
+            if (temperature < 352) break;
+            if (turn == 60) return EFI_NOT_READY;
+            TRY(bs->Stall(5000000));
+        }
+    }
+    if (temperature >= 349) return bs->Stall(130000);
+    if (temperature >= 346) return bs->Stall(74000);
+    if (temperature >= 343) return bs->Stall(33000);
+    return EFI_SUCCESS;
+}
+
 static EFI_STATUS run(EFI_HANDLE image) {
     TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
     print(u"Q8B Recovery started\r\n");
+#ifndef Q8B_RECOVERY_RESET
+    print(q8b_slot_manager_machine_ready(system_table) ? u"Q8B A/B board identity present\r\n" :
+                                                       u"Q8B A/B board identity unavailable\r\n");
+#endif
     for (;;) {
         struct q8b_recovery_disk selected = {0};
         struct q8b_recovery_choice choice;
         EFI_STATUS status = identify();
+#ifndef Q8B_RECOVERY_RESET
+        if (!status) status = pending_recovery(&selected.recovery_pending);
+#endif
         const struct recovery_identity initial = current_identity;
-        struct recovery_io io = {target_handle, incoming, readback, blocks, flush_disk, revalidate, &initial};
+        struct recovery_io io = {target_handle, incoming, readback, blocks, flush_disk, revalidate,
+                                 &initial, pace_data};
         if (!status) {
             selected.nsid = target_nsid;
             selected.sector = media.BlockSize;
@@ -404,18 +477,31 @@ static EFI_STATUS run(EFI_HANDLE image) {
             memcpy(selected.model, target_model, sizeof(target_model));
             selected.installed = recovery_installed(bs, &selected, &io);
         }
-        if (!q8b_recovery_menu(system_table, status ? NULL : &selected,
-                               recovery_has_files(bs, image, status ? NULL : &selected, &io), &choice))
+#ifdef Q8B_RECOVERY_RESET
+        int local = status ? Q8B_RESET_BLOCKED : recovery_reset_probe(bs, image, &selected, &io);
+#else
+        int local = recovery_has_files(system_table, image, status ? NULL : &selected, &io);
+#endif
+        if (!q8b_recovery_menu(system_table, status ? NULL : &selected, local, &choice))
             return EFI_DEVICE_ERROR;
         if (choice.mode == Q8B_RECOVERY_EXIT) return EFI_SUCCESS;
         if (choice.mode == Q8B_RECOVERY_PROBE) continue;
         if (status) return status;
         TRY(revalidate(&selected));
+#ifdef Q8B_RECOVERY_RESET
+        EFI_STATUS result = recovery_reset_data(system_table, image, choice.mode, local, &selected, &io);
+        recovery_runtime_close();
+        return result;
+#else
         if (choice.mode == Q8B_RECOVERY_TCP_INSTALL || choice.mode == Q8B_RECOVERY_TCP_UPDATE) {
             UINT32 mode = choice.mode == Q8B_RECOVERY_TCP_INSTALL ? NVME_PLAN_INSTALL : NVME_PLAN_UPDATE;
             return wired(mode, choice.local_ip, choice.peer_ip, choice.digest);
         }
+        int pending;
+        TRY(pending_recovery(&pending));
+        if (pending != selected.recovery_pending) return BOOT_LOG_MEDIA_CHANGED;
         return recovery_local(system_table, image, choice.mode, &selected, &io);
+#endif
     }
 }
 #endif

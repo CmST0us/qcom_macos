@@ -64,8 +64,8 @@ static struct boot_log_fixture {
     UINT8 *pool;
     UINTN pool_bytes;
     UINT64 relative, absolute_4k;
-    EFI_STATUS locate_status, allocate_status, read_status;
-    unsigned reads, gpt_reads, change_after;
+    EFI_STATUS locate_status, allocate_status, read_status, guard_status;
+    unsigned reads, gpt_reads, change_after, guard_reads, phase;
     int nvme, automatic;
 } fixture;
 static UINT8 raw[4096];
@@ -215,7 +215,7 @@ static void reject_before_read(void) {
 }
 
 /* Construct the wire image independently of the loader's GPT structs.
- * Keep only the two GPT regions and the health block in memory. */
+ * Materialize only the two GPT regions, guard and health blocks. */
 enum { TABLE_BYTES = 128 * 128, MIB = 1 << 20 };
 static UINT8 primary[TABLE_BYTES + 4096], backup[TABLE_BYTES + 4096];
 
@@ -234,6 +234,16 @@ static EFI_STATUS read_namespace(EFI_BLOCK_IO_PROTOCOL *io, UINT32 id, UINT64 lb
     assert((uintptr_t)buffer % disk.media.IoAlign == 0);
     if (bytes == sizeof(raw)) {
         assert(fixture.gpt_reads == 2);
+        if (lba == 4430079ULL * (4096 / disk.media.BlockSize)) {
+            ++fixture.guard_reads;
+            assert(fixture.guard_reads == 1);
+            memset(buffer, 0xff, bytes);
+            if (fixture.phase) {
+                memcpy(buffer, "Q8BREC01", 8);
+                put32((UINT8 *)buffer + 12, fixture.phase);
+            }
+            return fixture.guard_status;
+        }
         EFI_STATUS status = read_blocks(io, id, lba, bytes, buffer);
         if (fixture.change_after == 3) disk.media.MediaId++;
         if (fixture.change_after == 4) esp.media.MediaId++;
@@ -387,6 +397,19 @@ static void test_auto_disk(UINT32 sector, int nvme) {
     assert(observed.valid_esp && observed.verified && observed.nvme == nvme);
     assert(observed.nsid == (nvme ? 7u : 0u) && observed.block_size == sector);
     assert(observed.last_lba == 31246336ULL * (4096 / sector) - 1);
+    assert(fixture.guard_reads == (unsigned)nvme && !observed.recovery_pending);
+    if (nvme) {
+        for (unsigned phase = 1; phase <= 3; ++phase) {
+            setup_auto(sector, nvme);
+            fixture.phase = phase;
+            assert(attempt() == EFI_NOT_READY && observed.recovery_pending && !observed.verified);
+            assert(fixture.guard_reads == 1 && !fixture.reads);
+        }
+        setup_auto(sector, nvme);
+        fixture.guard_status = EFI_TIMEOUT;
+        assert(attempt() == EFI_TIMEOUT && !observed.recovery_pending && !observed.verified);
+        assert(fixture.guard_reads == 1 && !fixture.reads);
+    }
     setup_auto(sector, nvme);
     fixture.count = 3; /* Firmware publishes only the ESP and the disk. */
     assert(attempt() == EFI_SUCCESS);

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "RootTestDigest.h"
+#include "../../../package/Q8BRecoveryTransaction.h"
 
 // Select the real mutex overloads from NativeUfsDataHost.h in the command
 // layer too. The single-threaded transport harness uses void * stubs.
@@ -612,7 +613,7 @@ static void testNvme ()
       return true;
     },
     [] (uint64_t lba, uint32_t count, void *out) {
-      assert ((lba == rootLba && count == 1) ||
+      assert (((lba == rootLba || lba == dataFirst - 1) && count == 1) ||
               (count && lba >= dataFirst && lba + count <= q8bV3::logFirst () + q8bV3::kLogBlocks));
       for (uint32_t i = 0; i < count; ++i) {
         if (lba + i == failLba) return false;
@@ -672,6 +673,13 @@ static void testNvme ()
   freshBoot ();
   testNvmeShutdown ();
   freshBoot ();
+  failLba = dataFirst - 1;
+  refuseData ();
+  freshBoot ();
+  memcpy (medium[dataFirst - 1].data (), "Q8BREC01", 8);
+  refuseData ();
+  freshBoot ();
+  medium[dataFirst - 1].fill (0xff);  // Older installers left unrelated bytes here.
   NativeUfsData disk;
   assert (disk.start (&provider) && native_q8b_apfs_active ());
   bool cached = true;

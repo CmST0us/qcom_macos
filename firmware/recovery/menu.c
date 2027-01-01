@@ -29,8 +29,13 @@ static CHAR16 *const actions[] = {
     [Q8B_RECOVERY_TCP_INSTALL] = u"Wired install (erase disk)",
     [Q8B_RECOVERY_TCP_UPDATE]  = u"Wired update (EFI only)",
     [Q8B_RECOVERY_LAB]         = u"RAM volume lab (J3 read-only)",
-    [Q8B_RECOVERY_FINISH]      = u"Finish installation (keep Data)"
+    [Q8B_RECOVERY_FINISH]      = u"Finish installation (keep Data)",
+    [Q8B_RECOVERY_RESET_DATA]  = u"Reset Data (erase all accounts)",
+    [Q8B_RECOVERY_UPDATE_SLOT] = u"Update inactive boot slot",
+    [Q8B_RECOVERY_REVERT_SLOT] = u"Restore previous boot slot"
 };
+static const char shortcuts[] = "0123456789UR";
+_Static_assert(COUNT(shortcuts) == COUNT(actions) + 1, "Recovery shortcuts");
 
 static void show(struct console *ui, CHAR16 *text) {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out = ui->system->ConOut;
@@ -138,6 +143,15 @@ static void disk_info(struct console *ui, const struct q8b_recovery_disk *disk) 
     if (ui->local == 4) show(ui, u"\r\nStatus     Data ready, awaiting publication\r\n");
     else show(ui, disk->installed > 0 ? u"\r\nStatus     Q8B installation detected\r\n"
                                       : u"\r\nStatus     No verified Q8B installation\r\n");
+    if (disk->active_release) {
+        CHAR16 release[21];
+        decimal(release, disk->active_release);
+        show(ui, u"Stable A/B ");
+        show(ui, release);
+        if (disk->trial_pending) show(ui, u"  (trial pending)");
+        if (disk->slot_degraded) show(ui, u"  (one valid state page)");
+        show(ui, u"\r\n");
+    }
 }
 
 static int wait_for_input(struct console *ui) {
@@ -250,14 +264,23 @@ static void draw_actions(struct console *ui, const int *enabled, UINT32 selected
         [Q8B_RECOVERY_TCP_INSTALL] = {DANGER, u"Erase all of J3", u"All partitions and", u"files will be lost.", u"Enter IPs and plan"},
         [Q8B_RECOVERY_TCP_UPDATE] = {CAUTION, u"Rewrite EFI", u"Keep GPT, System", u"and Data.", u"Enter IPs and plan"},
         [Q8B_RECOVERY_LAB] = {ACCENT, u"J3 read only", u"Create a test APFS", u"volume in RAM.", u"Review and confirm"},
-        [Q8B_RECOVERY_FINISH] = {CAUTION, u"Keep System and Data", u"Rewrite EFI, publish", u"both GPTs and log.", u"Review and confirm"}
+        [Q8B_RECOVERY_FINISH] = {CAUTION, u"Keep System and Data", u"Rewrite EFI, publish", u"both GPTs and log.", u"Review and confirm"},
+        [Q8B_RECOVERY_RESET_DATA] = {DANGER, u"Erase Data", u"All accounts and", u"files will be lost.", u"Review and confirm"},
+        [Q8B_RECOVERY_UPDATE_SLOT] = {ACCENT, u"Trial update", u"Keep the active slot", u"and all user data.", u"Review and confirm"},
+        [Q8B_RECOVERY_REVERT_SLOT] = {CAUTION, u"Switch versions", u"Restore the retained", u"boot components.", u"Review and confirm"}
     };
     static const CHAR16 *const sources[] = {
         u"Wired TCP4 (54572) | Offline files missing",
         u"Offline FAT + wired TCP4 (54572)",
         u"EFI rescue + wired TCP4 | No matching Data image",
         u"Offline FAT (on-board APFS) + wired TCP4 (54572)",
-        u"Data ready on this J3. Select Finish to publish."
+        u"Data ready on this J3. Select Finish to publish.",
+        u"Installed System | Reset Data only",
+        u"New Data ready. Select Finish to verify.",
+        u"Interrupted reset. Select Reset to start over.",
+        u"Reset unavailable. Check the disk and release.",
+        u"Invalid Recovery files. Check the installer.",
+        u"Board identity unavailable. Use single-slot media."
     };
     struct menu_graphics *g = &ui->graphics;
     draw_disk(ui);
@@ -266,8 +289,11 @@ static void draw_actions(struct console *ui, const int *enabled, UINT32 selected
         label(g, 8, 77, INK, ui->local == 4 ? u"Matching installation in progress" : state);
         label(g, g->columns - 98, 77, MUTED, u"ID");
         lettering(g, g->columns - 80, 77, MUTED, ui->id, 1, 12);
-        label(g, 8, 87, ui->local == 4 ? CAUTION : MUTED,
-              sources[(unsigned)ui->local < COUNT(sources) ? ui->local : 0]);
+        if (ui->disk->recovery_pending && ui->local != 4)
+            label(g, 8, 87, CAUTION, u"Unfinished job. Reopen the original recovery tool.");
+        else
+            label(g, 8, 87, ui->local == 4 ? CAUTION : MUTED,
+                  sources[(unsigned)ui->local < COUNT(sources) ? ui->local : 0]);
     }
     int rows = 0;
     for (unsigned i = 0; i < COUNT(actions); ++i) rows += enabled[i];
@@ -277,9 +303,9 @@ static void draw_actions(struct console *ui, const int *enabled, UINT32 selected
         UINT32 mode = i % COUNT(actions);
         if (!enabled[mode]) continue;
         int active = mode == selected;
-        button(g, 4, y, split - 7, step - 1, '0' + mode, active ? ACCENT : PANEL);
+        button(g, 4, y, split - 7, step - 1, shortcuts[mode], active ? ACCENT : PANEL);
         int baseline = y + (step - 8) / 2;
-        CHAR16 digit[] = {'0' + mode, 0};
+        CHAR16 digit[] = {shortcuts[mode], 0};
         label(g, 10, baseline, active ? BACKGROUND : info[mode].color, digit);
         int length = 0;
         while (actions[mode][length] && actions[mode][length] != '(') ++length;
@@ -289,8 +315,10 @@ static void draw_actions(struct console *ui, const int *enabled, UINT32 selected
     rectangle(g, split + 3, 97, split - 7, 103, PANEL);
     int left = split + 10;
     label(g, left, 105, info[selected].color, info[selected].risk);
-    label(g, left, 121, INK, info[selected].detail);
-    label(g, left, 132, INK, info[selected].effect);
+    int reset_ready = ui->local == Q8B_RESET_READY && selected == Q8B_RECOVERY_FINISH;
+    int reset_check = ui->local >= Q8B_RESET_ALLOWED && selected == Q8B_RECOVERY_CHECK;
+    label(g, left, 121, INK, reset_ready ? u"Verify the new" : reset_check ? u"Verify GPT, System" : info[selected].detail);
+    label(g, left, 132, INK, reset_ready ? u"APFS volume." : reset_check ? u"and Data." : info[selected].effect);
     rectangle(g, left, 151, split - 21, 1, KEYCAP);
     label(g, left, 162, MUTED, u"NEXT");
     label(g, left, 176, INK, info[selected].next);
@@ -307,25 +335,44 @@ static void draw_actions(struct console *ui, const int *enabled, UINT32 selected
 static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *disk, int local) {
     int installed = disk && disk->installed > 0;
     int offline = local >= 1 && local <= 4;
-    int pending = local == 4;
+    int internal = local >= Q8B_RESET_ALLOWED;
+    int pending = local == 4 || local == Q8B_RESET_READY;
+    int interrupted = disk && disk->recovery_pending && !pending;
+    int maintenance = installed && !pending && !interrupted;
     const int enabled[COUNT(actions)] = {
         [Q8B_RECOVERY_EXIT] = 1,
         [Q8B_RECOVERY_PROBE] = 1,
-        [Q8B_RECOVERY_CHECK] = disk && offline,
-        [Q8B_RECOVERY_INSTALL] = disk && (local == 1 || local == 3),
-        [Q8B_RECOVERY_REPAIR] = installed && offline && !pending,
-        [Q8B_RECOVERY_TCP_INSTALL] = disk && !pending,
-        [Q8B_RECOVERY_TCP_UPDATE] = installed && !pending,
-        [Q8B_RECOVERY_LAB] = installed && local == 3,
-        [Q8B_RECOVERY_FINISH] = disk && pending
+        [Q8B_RECOVERY_CHECK] = disk && !interrupted && (offline || local == Q8B_RESET_ALLOWED || local == Q8B_RESET_READY),
+        [Q8B_RECOVERY_INSTALL] = disk && (local == 3 || (local == 1 && !interrupted)),
+        [Q8B_RECOVERY_REPAIR] = maintenance && offline,
+        [Q8B_RECOVERY_TCP_INSTALL] = disk && !pending && !interrupted && !internal,
+        [Q8B_RECOVERY_TCP_UPDATE] = maintenance && !internal,
+        [Q8B_RECOVERY_LAB] = maintenance && local == 3,
+        [Q8B_RECOVERY_FINISH] = disk && pending,
+        [Q8B_RECOVERY_RESET_DATA] = disk && ((installed && local == Q8B_RESET_ALLOWED) || local == Q8B_RESET_RETRY),
+        [Q8B_RECOVERY_UPDATE_SLOT] = offline && maintenance && disk->update_release,
+        [Q8B_RECOVERY_REVERT_SLOT] = offline && maintenance && disk->previous_release
     };
     UINT32 selected = Q8B_RECOVERY_PROBE;
     for (;;) {
         screen(ui, u"Choose an action");
         disk_info(ui, disk);
-        if (pending) {
+        if (local == Q8B_MEDIA_INCOMPATIBLE) {
+            show(ui, u"A/B preflight failed. Check device identity or use single-slot media.\r\n\r\n");
+        } else if (local == Q8B_MEDIA_INVALID) {
+            show(ui, u"Invalid Recovery files. Verify the installation media.\r\n\r\n");
+        } else if (internal) {
+            show(ui, u"Source     Installed System | Data maintenance only\r\n");
+            if (local == Q8B_RESET_READY) show(ui, u"Data ready. Choose Finish to verify and close the reset.\r\n");
+            if (local == Q8B_RESET_RETRY) show(ui, u"Interrupted reset. A new reset erases Data again.\r\n");
+            if (local == Q8B_RESET_BLOCKED) show(ui, u"Reset unavailable. Check the target and release.\r\n");
+            show(ui, u"\r\n");
+        } else if (pending) {
             if (disk) show(ui, u"Source     Offline FAT | Data ready on this J3 for this release.\r\n"
                                 u"           Choose Finish to publish EFI, both GPTs and the log.\r\n\r\n");
+        } else if (interrupted) {
+            show(ui, u"Unfinished job. Reopen the original recovery tool.\r\n");
+            if (local == 3) show(ui, u"A new offline installation erases the entire J3 drive.\r\n");
         } else if (local == 3) {
             show(ui, u"Source     Offline FAT (on-board APFS) + wired TCP4 (54572)\r\n\r\n");
         } else if (local == 2) {
@@ -339,7 +386,7 @@ static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *
             UINT32 mode = i % COUNT(actions);  /* Exit last. */
             if (!enabled[mode]) continue;
             show(ui, mode == selected ? u"  > [" : u"    [");
-            CHAR16 key[] = {'0' + mode, 0};
+            CHAR16 key[] = {shortcuts[mode], 0};
             show(ui, key);
             show(ui, u"] ");
             show(ui, actions[mode]);
@@ -358,11 +405,17 @@ static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *
             do {
                 selected = (selected + step) % COUNT(actions);
             } while (!enabled[selected]);
-        } else if (key >= '0' && key < '0' + (int)COUNT(actions) && enabled[key - '0']) {
-            selected = key - '0';
         } else {
+            if (key >= 'a' && key <= 'z') key -= 'a' - 'A';
             selected = Q8B_RECOVERY_PROBE;
             ui->notice = u"Choose one of the listed actions.\r\n";
+            for (UINT32 i = 0; i < COUNT(actions); ++i) {
+                if (key == shortcuts[i] && enabled[i]) {
+                    selected = i;
+                    ui->notice = NULL;
+                    break;
+                }
+            }
         }
     }
 }
@@ -398,13 +451,29 @@ static void draw_input(struct console *ui, const CHAR16 *prompt, const CHAR16 *t
             label(g, 8, 99, INK, u"Keep USB attached for on-board APFS creation.");
             label(g, 8, 109, INK, u"After restart, choose Finish to publish EFI.");
         }
+    } else if (mode == Q8B_RECOVERY_UPDATE_SLOT || mode == Q8B_RECOVERY_REVERT_SLOT) {
+        CHAR16 version[21];
+        int update = mode == Q8B_RECOVERY_UPDATE_SLOT;
+        label(g, 8, 87, ACCENT, update ? u"Trial the new slot. Keep the active version." :
+                                         u"Activate the retained version.");
+        decimal(version, update ? ui->disk->update_release : ui->disk->previous_release);
+        label(g, 8, 100, MUTED, u"Boot version");
+        label(g, 92, 100, INK, version);
+    } else if (mode == Q8B_RECOVERY_RESET_DATA) {
+        label(g, 8, 87, DANGER, u"All accounts and user files will be erased.");
+        label(g, 8, 99, INK, u"Keep EFI, System and both partition tables.");
     } else if (mode == Q8B_RECOVERY_LAB) {
         label(g, 8, 87, ACCENT, u"Create APFS in RAM. J3 stays read-only.");
+    } else if (mode == Q8B_RECOVERY_FINISH && ui->local == Q8B_RESET_READY) {
+        label(g, 8, 87, CAUTION, u"Verify the new Data volume and close the reset.");
     } else if (mode == Q8B_RECOVERY_FINISH) {
         label(g, 8, 87, CAUTION, u"Rewrite EFI and publish both GPTs and the log.");
         label(g, 8, 99, INK, u"Keep System and the completed Data volume.");
     } else {
-        label(g, 8, 87, CAUTION, u"Rewrite EFI only. Keep GPT, System and Data.");
+        label(g, 8, 87, CAUTION, ui->disk->active_release ? u"Replace both boot slots and their history."
+                                                         : u"Rewrite EFI only. Keep GPT, System and Data.");
+        if (mode == Q8B_RECOVERY_REPAIR)
+            label(g, 8, 99, INK, ui->disk->slot_media ? u"Install a new A/B boot area." : u"Install single-slot boot files.");
     }
     if (mode == Q8B_RECOVERY_TCP_INSTALL || mode == Q8B_RECOVERY_TCP_UPDATE) {
         if (request->digest[0] && text != request->digest) {
@@ -504,12 +573,29 @@ static int confirm_write(struct console *ui, const struct q8b_recovery_disk *dis
         show(ui, request->digest);
         show(ui, u"\r\n");
     } else {
-        show(ui, u"Source     Offline FAT\r\n");
+        show(ui, ui->local >= Q8B_RESET_ALLOWED ? u"Source     Installed System\r\n" : u"Source     Offline FAT\r\n");
     }
     show(ui, u"\r\nEsc cancels at any step. Press Enter after each answer.\r\n");
     if (ui->local == 3 && request->mode == Q8B_RECOVERY_INSTALL)
         show(ui, u"Keep USB attached for on-board APFS. After restart, choose Finish.\r\n");
-    if (request->mode == Q8B_RECOVERY_LAB) {
+    if (request->mode == Q8B_RECOVERY_UPDATE_SLOT || request->mode == Q8B_RECOVERY_REVERT_SLOT) {
+        int update = request->mode == Q8B_RECOVERY_UPDATE_SLOT;
+        CHAR16 version[21];
+        show(ui, update ? u"Write the inactive boot slot. Retain the current version.\r\n" :
+                          u"Select the retained boot components. Keep all user files.\r\n");
+        show(ui, u"Boot version ");
+        decimal(version, disk->active_release);
+        show(ui, version);
+        show(ui, u" -> ");
+        decimal(version, update ? disk->update_release : disk->previous_release);
+        show(ui, version);
+        show(ui, u"\r\n\r\n");
+    } else if (request->mode == Q8B_RECOVERY_RESET_DATA) {
+        show(ui, u"WARNING  Erase all J3 Data accounts and files. This cannot be undone.\r\n"
+                 u"Keep EFI, System and both GPTs. Reopen this program after restart.\r\n\r\n");
+    } else if (request->mode == Q8B_RECOVERY_FINISH && ui->local == Q8B_RESET_READY) {
+        show(ui, u"Verify the new Data volume and clear only the reset record.\r\n\r\n");
+    } else if (request->mode == Q8B_RECOVERY_LAB) {
         show(ui, u"Create a test APFS volume in RAM. J3 stays read-only.\r\n\r\n");
     } else if (request->mode == Q8B_RECOVERY_FINISH) {
         show(ui, u"Data is ready. Rewrite EFI and publish both GPTs and the log.\r\n"
@@ -518,8 +604,20 @@ static int confirm_write(struct console *ui, const struct q8b_recovery_disk *dis
         show(ui, erase ? u"WARNING  Erasing J3 destroys all partitions, accounts and files.\r\n"
                          u"GPT, EFI, System and Data will be replaced. This cannot be undone.\r\n\r\n"
                        : u"Only EFI will be rewritten. GPT, System and Data will be preserved.\r\n\r\n");
+        if (!erase && disk->active_release)
+            show(ui, u"Both boot slots and all previous versions will be replaced.\r\n");
     }
+    if (request->mode == Q8B_RECOVERY_REPAIR || request->mode == Q8B_RECOVERY_INSTALL)
+        show(ui, disk->slot_media ? u"Boot layout: A/B\r\n" : u"Boot layout: single slot\r\n");
     if (!confirm(ui, u"1  Select target disk. Type J3 > ", u"J3", 0)) return 0;
+    if (request->mode == Q8B_RECOVERY_UPDATE_SLOT)
+        return confirm(ui, u"2  Stage boot update. Type UPDATE > ", u"UPDATE", 1);
+    if (request->mode == Q8B_RECOVERY_REVERT_SLOT)
+        return confirm(ui, u"2  Switch boot version. Type REVERT > ", u"REVERT", 1);
+    if (request->mode == Q8B_RECOVERY_RESET_DATA) {
+        if (!confirm(ui, u"2  Erase all accounts. Type RESET > ", u"RESET", 0)) return 0;
+        return confirm(ui, u"3  Erase Data now? [y/N] > ", u"Y", 1);
+    }
     if (request->mode == Q8B_RECOVERY_LAB)
         return confirm(ui, u"2  Run the RAM volume lab. Type LAB > ", u"LAB", 1);
     if (request->mode == Q8B_RECOVERY_FINISH)
@@ -560,7 +658,8 @@ int q8b_recovery_menu(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *
         }
         if (mode == Q8B_RECOVERY_INSTALL || mode == Q8B_RECOVERY_REPAIR ||
             mode == Q8B_RECOVERY_TCP_INSTALL || mode == Q8B_RECOVERY_TCP_UPDATE ||
-            mode == Q8B_RECOVERY_LAB || mode == Q8B_RECOVERY_FINISH) {
+            mode == Q8B_RECOVERY_LAB || mode == Q8B_RECOVERY_FINISH || mode == Q8B_RECOVERY_RESET_DATA ||
+            mode == Q8B_RECOVERY_UPDATE_SLOT || mode == Q8B_RECOVERY_REVERT_SLOT) {
             if (!confirm_write(&ui, target, &request)) continue;
         }
         if (ui.drawn) {

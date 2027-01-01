@@ -36,7 +36,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
         return EFI_UNSUPPORTED;
     }
     out->OutputString(out, u"Q8B Recovery: J3 verified, validating RAM payload\r\n");
-    status = recovery_lab_load(system, image, q8b_lab_start, (UINTN)q8b_lab_end - (UINTN)q8b_lab_start);
+    status = recovery_embedded_load(system, image, q8b_lab_start, (UINTN)q8b_lab_end - (UINTN)q8b_lab_start);
     if (status) {
         out->OutputString(out, u"Q8B Recovery: RAM payload preflight failed\r\n");
         return status;

@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,31 @@ def prepare_disk(disk, esp, layout):
     return primary, backup
 
 
+def verify_recovery_guard(disk, edk2, layout):
+    """A running installation must survive an automatic boot of an old ESP."""
+    offset = (layout.store_first - 1) * BLOCK
+    before = HEALTH["read_file"](disk, "BOOT_FAIL.CNT")
+    for phase in (1, 2):
+        for report in HEALTH["reports"](disk):
+            HEALTH["fat"](disk, "mdel", HEALTH["Q8B"] + report)
+        # Even a fragment with only the first sector intact must stop boot.
+        page = struct.pack("<8sII", b"Q8BREC01", 1, phase).ljust(BLOCK, b"\0")
+        disk.seek(offset)
+        disk.write(page)
+        disk.flush()
+        HEALTH["run_qemu"](disk, edk2, True, nvme=layout)
+        disk.seek(offset)
+        if disk.read(BLOCK) != page or HEALTH["read_file"](disk, "BOOT_FAIL.CNT") != before:
+            raise ValueError("Recovery guard or boot counter changed before FINISH")
+        report = HEALTH["read_file"](disk, HEALTH["USB"])
+        if b"USB Fastboot: FASTBOOT_RECOVERY_PENDING" not in report or b"stage=recovery" not in report:
+            raise ValueError("Pending recovery was not directed to rescue")
+    disk.seek(offset)
+    disk.write(bytes(BLOCK))
+    disk.flush()
+    print(f"[qemu-nvme] PASS {layout.sector_size} B PREPARED/READY preserved, no attempt charged", flush=True)
+
+
 def verify(disk, esp, edk2, layout):
     primary, backup = prepare_disk(disk, esp, layout)
     args = boot_args(disk)
@@ -61,6 +87,8 @@ def verify(disk, esp, edk2, layout):
         if disk.read(BLOCK) != receipt:
             raise ValueError("EFI changed the NVMe boot log")
         if len(attempts) == 1:
+            if layout.sector_count * layout.sector_size == CAPACITIES[0]:
+                verify_recovery_guard(disk, edk2, layout)
             receipt = HEALTH["health_block"](attempt, layout=layout)
             disk.seek(log_offset)
             disk.write(receipt)

@@ -15,6 +15,9 @@ BUILD_COMPONENTS := plan why defconfig clean-build firmware build-uefi build-dar
     install update ufs-install ufs-update \
     nvme-release nvme-esp nvme-commissioning-esp nvme-audio-esp adsp-firmware nvme-installer qemu-nvme qemu-nvme-installer \
     nvme-probe nvme-install nvme-update nvme-capture \
+    recovery recovery-kernel recovery-runtime recovery-writer recovery-minimal recovery-kit \
+    recovery-media recovery-rescue recovery-lab recovery-reset slot-manager boot-slots boot-update \
+    qemu-recovery qemu-reset qemu-slots qemu-slot-update \
     qemu-smoke qemu-fastboot qemu-usb-boot qemu-boot-health os-install os-update \
     flash-edl flash-fastboot flash-adb-dev usb-smoke usb-boot-smoke
 

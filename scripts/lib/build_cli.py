@@ -254,6 +254,7 @@ def parse_args(argv):
         command.add_argument("--recovery-data", metavar="SIMG", help="指定已校验的空白 APFS 卷，默认在板端制卷")
         command.add_argument("--recovery-disk", metavar="SECTOR:COUNT", help="有线安装包匹配的原生扇区字节数和总数")
         command.add_argument("--recovery-source", metavar="SOURCE", help="从独立 XZ、离线分段目录或救援索引读取系统")
+        command.add_argument("--boot-version", metavar="N", type=int, help="为 J3 同版双槽安装盘或更新包指定非零版本")
         if name == "build":
             command.add_argument("-n", "--dry-run", action="store_true", help="只打印构建命令")
     for name, (_, help_text) in WORKSPACE_SCRIPTS.items():
@@ -333,6 +334,12 @@ def dispatch(argv, env):
             target(args.action, env.get("Q8B_CONFIG"), storage=env.get("Q8B_STORAGE"), machine=args.json)
     elif args.command in ("build", "plan", "why"):
         goals = set(args.components)
+        if args.boot_version is not None:
+            if not 0 < args.boot_version < 1 << 64:
+                raise ValueError("--boot-version must be a positive uint64")
+            if not goals & {"boot-update", "boot-slots", "recovery-media", "recovery-rescue"}:
+                raise ValueError("--boot-version requires boot-update, boot-slots, recovery-media or recovery-rescue")
+            env["Q8B_BOOT_VERSION"] = str(args.boot_version)
         for field, allowed in (("data", {"recovery-media", "recovery-kit"}), ("disk", {"recovery-kit"}),
                                ("source", {"recovery-media", "recovery-rescue"})):
             value = getattr(args, "recovery_" + field)

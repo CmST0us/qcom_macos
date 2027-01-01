@@ -25,7 +25,9 @@ struct boot_log_header {
 enum {
     Q8BHealthInit = 1, Q8BHealthData = 2, Q8BHealthDisplay = 4, Q8BHealthUsb = 8,
     Q8BHealthAll = 15, Q8BHealthMagic = 0x31484251,  // QBH1
-    Q8BHealthOffset = 256, Q8BHealthSamples = 3
+    Q8BHealthOffset = 256, Q8BHealthSamples = 3,
+    // Independent checksum, outside the original 288-byte QBH1 record.
+    Q8BSlotReceiptOffset = 512, Q8BSlotReceiptMagic = 0x31524251  // QBR1
 };
 
 struct q8b_health_block {

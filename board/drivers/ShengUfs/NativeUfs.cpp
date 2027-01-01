@@ -42,6 +42,7 @@ extern "C" {
 #include <pexpert/pexpert.h>
 #include <kern/debug.h>
 #include "../../package/Q8BNvmeHost.h"
+#include "../../package/Q8BRecoveryTransaction.h"
 #if __has_include(<Q8BRecoveryBuild.h>)
 #include <Q8BRecoveryBuild.h>
 #include "../../package/Q8BRecoveryProgress.h"
@@ -2339,6 +2340,13 @@ static const char *openNativeApfs (uint8_t *block)
   // until every check has passed, including when the first block is blank.
   native_data_persist_gpt = native_ufs_store_gpt_check ();
   if (native_data_persist_gpt) return "GPT changed before NXSB";
+  // An older ESP can still enter XNU after Recovery restarts. Keep Data
+  // closed until FINISH has checked and cleared the transaction on disk.
+  if (gNvme.active ()) {
+    static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystem.last, "Recovery guard page");
+    if (hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, block) != kIOReturnSuccess) return "Recovery guard read failed";
+    if (!memcmp (block, Q8B_RECOVERY_MAGIC, sizeof (Q8B_RECOVERY_MAGIC) - 1)) return "Recovery pending";
+  }
   if (hostRead4k (0, q8bV3::kData.first, 1, block) != kIOReturnSuccess) return "NXSB read failed";
   if (!validApfsSuperblock (block)) return "invalid APFS superblock or capacity";
   native_data_persist_gpt_after = native_ufs_store_gpt_check ();

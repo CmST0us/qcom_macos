@@ -27,6 +27,10 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
 #include "Q8BSignIn.h"
 #include "Q8BLoginProgress.h"
 #include "Q8BBootHealth.h"
+#if __has_include(<Q8BNativeData.h>)
+#include <pexpert/device_tree.h>
+#include "Q8BSlotHealth.h"
+#endif
 #include <kern/misc_protos.h>
 #include <IOKit/IOLib.h>
 
@@ -188,7 +192,10 @@ extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
-#if !__has_include(<Q8BNativeData.h>)
+#if __has_include(<Q8BNativeData.h>)
+extern volatile uint64_t native_ufs_block_failures __attribute__((weak_import));
+extern unsigned q8b_display_generation(void);
+#else
 extern volatile uint64_t native_ram_block_resident_bytes __attribute__((weak_import));
 extern volatile uint64_t native_ram_block_writes __attribute__((weak_import));
 extern volatile uint64_t native_ram_block_failures __attribute__((weak_import));
@@ -1031,8 +1038,11 @@ static uint32_t log_gpu_on, log_display_on;
 // diag=1 (the writer sets these once): the slot's head line names it and the diagnostic export's time.
 static uint32_t log_diag_on, log_diag_export_at;
 // Only observe process transitions. Keep the UFS writer out of proc_iterate.
-enum { UiCount = 8 };
-static int q8b_ui_pids[UiCount];
+enum {
+  UiWindow, UiLogin, UiSetup, UiFinder, UiDock, UiSystem, UiRender, UiChooser,
+  UiCount, UiSecurityAgent = UiCount, UiUserSelector, UiTracked
+};
+static int q8b_ui_pids[UiTracked];
 static unsigned q8b_ui_execs, q8b_ui_exits;
 static unsigned q8b_ui_wait_status[UiCount];
 // The on-demand service can start and exit between two display snapshots.
@@ -1063,10 +1073,8 @@ static void init_health(void) {
     PE_parse_boot_argn("q8b-boot", &boot_health.attempt, sizeof boot_health.attempt);
 }
 
-static unsigned health_observations(unsigned window, unsigned page, unsigned state) {
-  unsigned observed = 0;
-  if (__atomic_load_n(&init_ready, __ATOMIC_ACQUIRE)) observed |= Q8BHealthInit;
-  if (__atomic_load_n(&data_mounted, __ATOMIC_ACQUIRE) &&
+static int health_store_ready(unsigned state) {
+  return __atomic_load_n(&data_mounted, __ATOMIC_ACQUIRE) &&
 #if !__has_include(<Q8BNativeData.h>)
       !native_ram_block_failures &&
 #endif
@@ -1074,11 +1082,69 @@ static unsigned health_observations(unsigned window, unsigned page, unsigned sta
       &native_data_persist_first_lba && &native_data_persist_pages && &native_data_persist_errors &&
       q8b_store_ready(state, native_data_persist_header, allow_fresh == 1, native_data_persist_gpt,
                       native_data_persist_gpt_after, native_data_persist_first_lba,
-                      native_data_persist_pages, native_data_persist_errors)) observed |= Q8BHealthData;
-  if (window > 1 && page > 1 && q8b_display_ready(window)) observed |= Q8BHealthDisplay;
+                      native_data_persist_pages, native_data_persist_errors);
+}
+
+static unsigned health_observations(unsigned frame, unsigned state) {
+  unsigned observed = 0;
+  if (__atomic_load_n(&init_ready, __ATOMIC_ACQUIRE)) observed |= Q8BHealthInit;
+  if (health_store_ready(state)) observed |= Q8BHealthData;
+  if (frame) observed |= Q8BHealthDisplay;
   if ((boot_health.required & Q8BHealthUsb) && q8b_usb_ready()) observed |= Q8BHealthUsb;
   return observed;
 }
+
+#if __has_include(<Q8BNativeData.h>)
+static struct q8b_slot_health slot_health;
+static unsigned slot_exec_frame, slot_session_execs;
+
+static void init_slot_health(const struct boot_log_header *log) {
+  DTEntry chosen = NULL;
+  const void *property = NULL;
+  unsigned size = 0, apfs = 0, fua = 0, recovery = 0;
+  if (!boot_health.attempt || boot_health.required != Q8BHealthAll ||
+      PE_parse_boot_argn("q8b-recovery", &recovery, sizeof recovery) ||
+      !PE_parse_boot_argn("q8b-apfs", &apfs, sizeof apfs) || apfs != 1 ||
+      !PE_parse_boot_argn("data-fua", &fua, sizeof fua) || fua != 1 ||
+      SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+      SecureDTGetProperty(chosen, Q8B_SLOT_PROPERTY, &property, &size) != kSuccess) return;
+  q8b_slot_health_start(&slot_health, property, size, boot_health.attempt, log);
+}
+
+// The native driver counts completed Data pages and successful Data barriers
+// separately from log writes. The Data extent must end at this log window.
+static int slot_writable(void) {
+  const uint64_t first = slot_health.receipt.binding.log_first_4k;
+  return slot_health.receipt.boot_id && &native_data_persist_state && native_data_persist_state == 2 &&
+      health_store_ready(2) && native_data_persist_first_lba < first &&
+      native_data_persist_pages == first - native_data_persist_first_lba &&
+      &native_data_persist_writes && __atomic_load_n(&native_data_persist_writes, __ATOMIC_ACQUIRE) &&
+      &native_data_persist_syncs && __atomic_load_n(&native_data_persist_syncs, __ATOMIC_ACQUIRE) &&
+      &native_ufs_block_failures && !__atomic_load_n(&native_ufs_block_failures, __ATOMIC_ACQUIRE);
+}
+
+// A new loginwindow can overlap its predecessor. Never combine its PID
+// with a login control or desktop process left over from the old session.
+static int slot_session_pid(unsigned index) {
+  const int pid = ui_pid(index);
+  return (__atomic_load_n(&slot_session_execs, __ATOMIC_ACQUIRE) & (1u << index)) ? pid : 0;
+}
+
+static void sample_slot_health(unsigned window, unsigned page, unsigned observed, unsigned frame) {
+  if (!slot_health.receipt.boot_id || slot_health.receipt.magic) return;
+  const struct q8b_slot_ui ui = {
+    .window = ui_pid(UiWindow), .login = ui_pid(UiLogin),
+    .setup = ui_pid(UiSetup), .chooser = ui_pid(UiChooser),
+    .agent = slot_session_pid(UiSecurityAgent), .selector = slot_session_pid(UiUserSelector),
+    .finder = slot_session_pid(UiFinder), .dock = slot_session_pid(UiDock),
+    .frame_at_exec = __atomic_load_n(&slot_exec_frame, __ATOMIC_ACQUIRE)
+  };
+  // Discard a sample if either owner changed during header I/O.
+  if (window != (unsigned)ui.window || page != (unsigned)ui.login) observed = 0;
+  q8b_slot_health_sample(&slot_health, (const struct q8b_health_block *)boot_log_buffer,
+                         &ui, observed, frame, slot_writable());
+}
+#endif
 
 // Mirror only the block that was actually synced. The next sample in RAM
 // can be a round ahead. Serial delivery never determines boot acceptance.
@@ -1136,7 +1202,6 @@ void q8b_live_memory(char *row, unsigned cap) {
            &vm_page_wire_count ? vm_page_wire_count / 64 : 0,
            (unsigned long long)ram_mib, (unsigned long long)failures);
 #if __has_include(<Q8BNativeData.h>)
-  extern volatile uint64_t native_ufs_block_failures __attribute__((weak_import));
   if (n > 0 && (unsigned)n < cap && &native_data_persist_writes &&
       &native_data_persist_errors && &native_ufs_block_failures) {
     // Bound the instant of this completed-page count. The separately
@@ -1191,18 +1256,32 @@ void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
     }
     return;
   }
-  const char *names[UiCount] = {"WindowServer", "loginwindow", "Setup Assistant",
-                                "Finder", "Dock", "SystemUIServer", "q8b-renderd", "Language Chooser"};
-  for (unsigned i = 0; i < UiCount; ++i) {
+  const char *names[] = {"WindowServer", "loginwindow", "Setup Assistant",
+                         "Finder", "Dock", "SystemUIServer", "q8b-renderd", "Language Chooser",
+#if __has_include(<Q8BNativeData.h>)
+                         [UiSecurityAgent] = "SecurityAgent", [UiUserSelector] = "UserSelector",
+#endif
+  };
+  for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
     // macOS reaps the old xpcproxy image *after* the target exec with the same PID.
     // The exiting image must match the observed service as well as its PID.
     if (strcmp(name, names[i])) continue;
     if (activated) {
-      __atomic_fetch_add(&q8b_ui_execs, 1u, __ATOMIC_RELAXED);
+#if __has_include(<Q8BNativeData.h>)
+      // A static sign-in screen is fine once the compositor has presented
+      // a frame since the login controls or desktop processes started.
+      if (i == UiWindow || i == UiLogin) {
+        __atomic_store_n(&slot_session_execs, 0u, __ATOMIC_RELEASE);
+      } else if (i == UiSecurityAgent || i == UiUserSelector || i == UiFinder || i == UiDock) {
+        __atomic_store_n(&slot_exec_frame, q8b_display_generation(), __ATOMIC_RELEASE);
+        __atomic_fetch_or(&slot_session_execs, 1u << i, __ATOMIC_RELEASE);
+      }
+#endif
+      if (i < UiCount) __atomic_fetch_add(&q8b_ui_execs, 1u, __ATOMIC_RELAXED);
       __atomic_store_n(&q8b_ui_pids[i], pid, __ATOMIC_RELEASE);
     } else {
-      __atomic_fetch_add(&q8b_ui_exits, 1u, __ATOMIC_RELAXED);
-      if (__atomic_compare_exchange_n(&q8b_ui_pids[i], &pid, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      if (i < UiCount) __atomic_fetch_add(&q8b_ui_exits, 1u, __ATOMIC_RELAXED);
+      if (__atomic_compare_exchange_n(&q8b_ui_pids[i], &pid, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) && i < UiCount)
         __atomic_store_n(&q8b_ui_wait_status[i], status, __ATOMIC_RELAXED);
     }
     break;
@@ -3713,6 +3792,9 @@ static void writer(void *arg, wait_result_t result) {
   const char *step_worst_where = "";
   uint32_t rounds_slow = 0;
   init_health();
+#if __has_include(<Q8BNativeData.h>)
+  init_slot_health(&h);
+#endif
   boot_log_live = &h;
   boot_log_state = 2;
   round_watch_start();
@@ -3839,12 +3921,13 @@ static void writer(void *arg, wait_result_t result) {
     uint32_t next_gpt = h.gpt_last;
     if (&native_ufs_store_gpt_check && !((h.rounds + 1) % 30)) next_gpt = native_ufs_store_gpt_check();
     if (boot_log_panicked) return;
-    const unsigned window = ui_pid(0);
-    unsigned page = ui_pid(2);
-    if (!page) page = ui_pid(7);
-    if (!page) page = ui_pid(1);
+    const unsigned window = ui_pid(UiWindow);
+    unsigned page = ui_pid(UiSetup);
+    if (!page) page = ui_pid(UiChooser);
+    if (!page) page = ui_pid(UiLogin);
     const unsigned data_state = &native_data_persist_state ? native_data_persist_state : 0;
-    const unsigned observed = health_observations(window, page, data_state);
+    const unsigned frame = window > 1 && page > 1 ? q8b_display_ready(window) : 0;
+    const unsigned observed = health_observations(frame, data_state);
     if (writer_lock) IOLockLock(writer_lock);
     h.uptime_s = now; h.rounds = ++boot_log_rounds; h.state = boot_log_state; h.gpt_last = next_gpt;
     if (boot_log_panicked) {if (writer_lock) IOLockUnlock(writer_lock); return;}
@@ -3854,12 +3937,19 @@ static void writer(void *arg, wait_result_t result) {
     if ((boot_health.required & Q8BHealthData) && !(observed & Q8BHealthData))
       boot_health.ready_round = 0;
     q8b_health_encode(boot_log_buffer, &h, &boot_health);
+#if __has_include(<Q8BNativeData.h>)
+    q8b_slot_health_encode(&slot_health, boot_log_buffer, ok && slot_writable());
+#endif
     LOG_AT("ufs header write");
     ok &= native_ufs_log_write(0, 1, boot_log_buffer);
     LOG_AT("ufs sync");
     ok &= native_ufs_log_sync();
     if (ok && !h.write_errors && !next_gpt)
       q8b_health_sample(&boot_health, h.rounds, observed, data_state, window, page);
+#if __has_include(<Q8BNativeData.h>)
+    if (!ok || h.write_errors || next_gpt) slot_health.receipt.boot_id = 0;
+    else sample_slot_health(window, page, observed, frame);
+#endif
     if (writer_lock) IOLockUnlock(writer_lock);
     if (ok) report_receipt((const struct q8b_health_block *)boot_log_buffer);
     if (ok) hci_committed = hci_next;
@@ -3928,8 +4018,14 @@ void boot_log_flush_now(void) {
     live->msg_bytes = (uint32_t)(head < cap ? head : cap);
     memset(flush_hdr_block, 0, LogBlock);
     q8b_health_encode(flush_hdr_block, live, &boot_health);
+#if __has_include(<Q8BNativeData.h>)
+    q8b_slot_health_encode(&slot_health, flush_hdr_block, ok && slot_writable());
+#endif
     ok &= native_ufs_log_write(0, 1, flush_hdr_block);
     ok &= native_ufs_log_sync();
+#if __has_include(<Q8BNativeData.h>)
+    if (!ok) slot_health.receipt.boot_id = 0;
+#endif
     (void)ok;
   }
   IOLockUnlock(writer_lock);

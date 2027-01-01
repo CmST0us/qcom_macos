@@ -48,7 +48,7 @@ def corrupt_first_chunk(client, plan):
     return {}
 
 
-def boot(work, efi, bios, layout, *, plan=None, corrupt=False):
+def boot(work, efi, bios, layout, *, plan=None, corrupt=False, pending=False):
     with socket.socket() as temp:
         temp.bind(("127.0.0.1", 0))
         port = temp.getsockname()[1]
@@ -58,7 +58,7 @@ def boot(work, efi, bios, layout, *, plan=None, corrupt=False):
         mode = "update" if nvme_stream.HEADER.unpack_from(plan.manifest)[1] == 2 else "install"
         command += f" {mode} {LOCAL} {HOST} {hashlib.sha256(plan.manifest).hexdigest()}"
     size = layout.sector_size
-    print(f"[qemu-nvme-installer] {size} B {mode} corrupt={corrupt}", flush=True)
+    print(f"[qemu-nvme-installer] {size} B {mode} corrupt={corrupt} pending={pending}", flush=True)
     startup = ["@echo -off", "fs0:", "connect -r",
                f"ifconfig -s eth0 static {LOCAL} 255.255.255.0 {HOST}", "ifconfig -l eth0",
                command, "reset -s", ""]
@@ -95,6 +95,8 @@ def boot(work, efi, bios, layout, *, plan=None, corrupt=False):
                     break
                 log.extend(chunk)
                 if plan and report is None and b"Q8B listening" in log:
+                    if pending:
+                        raise ValueError("Wired writer accepted a pending Recovery transaction")
                     with socket.create_connection(("127.0.0.1", port), timeout=180) as client:
                         if corrupt:
                             report = corrupt_first_chunk(client, plan)
@@ -118,6 +120,11 @@ def boot(work, efi, bios, layout, *, plan=None, corrupt=False):
     compact = text.replace("\r", "").replace("\n", "")
     match = re.search(r"--disk ((?:512|4096):[0-9]+:[a-f0-9]{64})", compact)
     expected = (1 << 63) + 2 if corrupt else 0  # EFI_INVALID_PARAMETER or EFI_SUCCESS
+    if pending:
+        expected = (1 << 63) + 6  # EFI_NOT_READY before opening TCP4
+        if "Recovery pending" not in text or "Q8B listening" in text:
+            raise ValueError("Missing Recovery conflict diagnostic")
+        report = {}
     if not match or re.findall(r"Q8B result (\d+)", text) != [str(expected)] or (plan and report is None):
         raise RuntimeError(f"Missing EFI acknowledgement: {text[-1500:]}")
     actual, identity = nvme_tcp.target(LOCAL, match[1])
@@ -183,6 +190,16 @@ def verify(work, efi, size):
     if installed == identity:
         raise ValueError("Probe did not notice the partition change")
     update = fixture(work, layout, installed, True)
+    offset = (layout.store_first - 1) * BLOCK
+    pending = b"Q8BREC01".ljust(BLOCK, b"\0")
+    with image.open("r+b", buffering=0) as disk:
+        disk.seek(offset)
+        disk.write(pending)
+        boot(work, efi, bios, layout, plan=update, pending=True)
+        if os.pread(disk.fileno(), BLOCK, offset) != pending or os.pread(disk.fileno(), BLOCK, ALIGN * BLOCK) != b"A" * BLOCK:
+            raise ValueError("Wired update touched a pending installation")
+        disk.seek(offset)
+        disk.write(bytes(BLOCK))
     _, last = boot(work, efi, bios, layout, plan=update)
     with image.open("rb") as disk:
         if (last["written"] != nvme_stream.CHUNK or

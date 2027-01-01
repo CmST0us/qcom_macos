@@ -159,7 +159,7 @@ EFI_STATUS recovery_runtime_load(EFI_SYSTEM_TABLE *system, EFI_HANDLE image,
     return status;
 }
 
-EFI_STATUS recovery_lab_load(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, const UINT8 *payload, UINTN size) {
+EFI_STATUS recovery_embedded_load(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, const UINT8 *payload, UINTN size) {
     recovery_runtime_close();
     struct runtime_record index[INPUT_COUNT];
     if (!system || !system->BootServices || !image || !payload || size <= sizeof(index))

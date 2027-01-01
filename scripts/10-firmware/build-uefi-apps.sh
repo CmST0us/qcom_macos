@@ -8,6 +8,8 @@ OUT_FW="$BUILD_DIR/firmware"
 LZ4="$THIRD_PARTY_DIR/lz4/lib"
 INSTALLER="$FIRMWARE_DIR/installer"
 RECOVERY="$FIRMWARE_DIR/recovery"
+LOADER="$FIRMWARE_DIR/loader"
+SLOTS=("$LOADER/slot_manager.c" "$LOADER/boot_slots.c" "$LOADER/slot_extents.c" "$LOADER/slot_payload.c")
 SHA_DIR="$UNIXNU_DIR/drivers/Adreno740"
 emulation=0
 mkdir -p "$BUILD_DIR"
@@ -32,7 +34,11 @@ build_efi() {
     if [[ "$src" == *.cpp ]]; then
       flags+=(-fno-rtti -fno-exceptions -I"$INSTALLER/freestanding" -I"$SHA_DIR")
     fi
-    if [[ "$name" == Q8BRecovery* ]]; then
+    if [[ "$name" == Q8BResetData* ]]; then flags+=(-DQ8B_RECOVERY_RESET); fi
+    if [ "$name" = Q8BFastbootTest ]; then flags+=(-DQ8B_FASTBOOT_QEMU_SLIRP=1); fi
+    if [[ "$src" == *.S ]]; then flags+=(-I"$work"); fi
+    if [ "$emulation" = 1 ] && [ "$src" = "$LOADER/slot_manager.c" ]; then flags+=(-DQ8B_NVME_EMULATION); fi
+    if [[ "$name" == Q8BRecovery* || "$name" == Q8BResetData* ]]; then
       flags+=(-DQ8B_RECOVERY)
       if [ "$emulation" = 1 ] && [ "${Q8B_RECOVERY_FULL_TEST:-0}" != 1 ]; then
         flags+=(-DQ8B_RECOVERY_ZERO_FIXTURE)
@@ -83,7 +89,11 @@ build_boot_apps() {
   build_efi "Q8BProbe" "$FIRMWARE_DIR/probe/q8b_probe.c"
   build_efi "Q8BUfsProbe" "$FIRMWARE_DIR/probe/q8b_ufs_probe.c"
   build_efi "Q8BRamTest" "$FIRMWARE_DIR/probe/q8b_ramtest.c"
-  build_efi "Q8BFastboot" \
+  build_tcp_fastboot Q8BFastboot
+}
+
+build_tcp_fastboot() {
+  build_efi "$1" \
     "$FIRMWARE_DIR/fastboot/q8b_fastboot.c" \
     "$FIRMWARE_DIR/fastboot/boot_image.c" \
     "$FIRMWARE_DIR/loader/kernel_volume.c" \
@@ -93,41 +103,56 @@ build_boot_apps() {
 }
 
 case "${1:-}" in
-  --recovery-lab)
+  --slot-manager|--qemu-slots)
+    app=Q8BSlotStart
+    if [ "$1" = --qemu-slots ]; then
+      emulation=1
+      app=Q8BSlotStartTest
+    fi
+    build_efi "$app" "$LOADER/slot_start.c" "${SLOTS[@]}" "$LOADER/kernel_volume.c" \
+      "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp"
+    if [ "$emulation" = 1 ]; then
+      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-slots.py" "$work/$app.efi"
+      exit 0
+    fi
+    shift
+    ;;
+  --qemu-fastboot)
+    build_tcp_fastboot Q8BFastbootTest
+    shift
+    ;;
+  --recovery-lab|--recovery-reset|--qemu-reset)
     cd "$REPO_ROOT"
-    "${Q8B_PYTHON:-python3.13}" -I -B - "$work/lab.S" <<'PY'
-import json
-import runpy
-import sys
-from pathlib import Path
-sys.path.insert(0, "scripts/lib")
-from recovery_media import RUNTIME_ENTRY
-from nvme_install import _check_inputs
-
-folder = Path("build/recovery/runtime")
-inputs = {}
-runtime = runpy.run_path("scripts/30-storage/build-recovery-media.py")["read_runtime"](folder, inputs)
-receipt = json.loads((folder / "runtime.json").read_bytes())["files"]
-with Path(sys.argv[1]).open("x", encoding="ascii") as out:
-    print('.section .rdata,"dr"\n.balign 16\n.global q8b_lab_start\nq8b_lab_start:', file=out)
-    for name in runtime:
-        info = receipt[name]
-        record = RUNTIME_ENTRY.pack(info["bytes"], bytes.fromhex(info["sha256"]))
-        print(".byte " + ",".join(map(str, record)), file=out)
-    for path in runtime.values():
-        print(f'.incbin "{path.as_posix()}"', file=out)
-    print(".global q8b_lab_end\nq8b_lab_end:", file=out)
-_check_inputs(inputs)
-PY
-    build_efi Q8BApfsLab "$RECOVERY/lab.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c" \
-      "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" "$work/lab.S"
+    python="${Q8B_PYTHON:-python3}"
+    embed=("$python" -I -B "$SCRIPTS_DIR/10-firmware/embed-recovery.py" "$work/embedded.S")
+    if [ "$1" = --recovery-lab ]; then
+      "${embed[@]}"
+      build_efi Q8BApfsLab "$RECOVERY/lab.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c" \
+        "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" "$work/embedded.S"
+    else
+      app=Q8BResetData
+      if [ "$1" = --qemu-reset ]; then
+        app=Q8BResetDataTest
+        emulation=1
+        "$python" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-reset.py" --prepare "$work/reset.bin"
+        "${embed[@]}" --fixture "$work/reset.bin"
+      else
+        "${embed[@]}" --system "$UNIXNU_WORK/userdata/userdata-root.img"
+      fi
+      build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
+        "$RECOVERY/menu.c" "$RECOVERY/media.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c" "$work/embedded.S"
+      if [ "$emulation" = 1 ] && [ "${2:-}" != --check-only ]; then
+        "$python" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-reset.py" "$work/$app.efi"
+        exit 0
+      fi
+    fi
     shift
     ;;
   --ufs-inventory)
     build_efi Q8BUfsInventory "$RECOVERY/test_ufs_probe.c"
     shift
     ;;
-  --recovery|--qemu-recovery|--recovery-test)
+  --recovery|--qemu-recovery|--recovery-test|--qemu-slot-update)
     app=Q8BRecovery
     if [ "$1" != --recovery ]; then
       emulation=1
@@ -136,10 +161,18 @@ PY
     [ -f "$SHA_DIR/NativeAdrenoSha256.cpp" ] || die "缺少锁定的 UniXNU 源码，请运行 ./unixnu fetch"
     build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
       "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
-      "$RECOVERY/menu.c" "$RECOVERY/media.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c"
+      "$RECOVERY/menu.c" "$RECOVERY/media.c" "$RECOVERY/runtime.c" "$LOADER/kernel_volume.c" \
+      "$RECOVERY/slot_media.c" "$RECOVERY/slot_update.c" "${SLOTS[@]}"
     if [ "$1" = --qemu-recovery ]; then
       "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-recovery.py" "$work/$app.efi"
       "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-provision.py" "$work/$app.efi"
+      exit 0
+    fi
+    if [ "$1" = --qemu-slot-update ]; then
+      build_efi Q8BSlotStartTest "$LOADER/slot_start.c" "${SLOTS[@]}" "$LOADER/kernel_volume.c" \
+        "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp"
+      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-slot-update.py" \
+        "$work/$app.efi" "$work/Q8BSlotStartTest.efi"
       exit 0
     fi
     shift

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -88,6 +89,192 @@ class GraphTests(unittest.TestCase):
         self.assertFalse(self.runner.calls)
         self.run_tasks(replace(self.first, command=("new",)), self.last)
         self.assertEqual(self.runner.calls, ["compile", "link"])
+
+    def test_boot_log_consumers_track_recovery_transactions(self):
+        recipes = Plan({"recovery-reset"}, {}).recipes
+        header = Path("board/package/Q8BRecoveryTransaction.h")
+        for name in ("build-uefi", "fastboot-test-efi", "nvme-installer", "usb-fastboot",
+                     "slot-manager", "recovery", "recovery-lab", "recovery-reset"):
+            with self.subTest(name=name):
+                self.assertIn(header, recipes[name].inputs)
+
+    def test_recovery_writer_repackages_changed_scripts_and_reuses_the_zip(self):
+        plan = Plan({"recovery-writer"}, {"Q8B_OUT_DIR": str(self.work), "Q8B_PYTHON": sys.executable})
+        writer, = plan.tasks
+        copies = {path: self.work / path.name for path in writer.inputs}
+        for path, copy in copies.items():
+            copy.write_bytes((ROOT / path).read_bytes())
+        command = tuple(str(copies.get(Path(arg), arg)) for arg in writer.command)
+        task = replace(writer, command=command, inputs=tuple(copies.values()))
+        engine = Engine(self.cache, Runner(plan))
+        with redirect_stdout(io.StringIO()):
+            engine.process([task])
+            for name in ("recovery_usb.py", "write-recovery-usb.py"):
+                self.assertEqual(engine.process([task])[task.name], [])
+                source = self.work / name
+                source.write_bytes(source.read_bytes() + b"\n# updated\n")
+                self.assertEqual(engine.process([task])[task.name], [f"inputs: {source}"])
+                with zipfile.ZipFile(task.outputs[0]) as archive:
+                    self.assertEqual(archive.read(name), source.read_bytes())
+
+    def test_boot_packages_read_only_the_esp_and_signed_policies(self):
+        for name in ("boot-update", "boot-slots"):
+            with self.subTest(name=name):
+                options = {"Q8B_BOOT_VERSION": "9"}
+                plan = Plan({name}, options)
+                self.assertIn("esp-image", plan.recipes[name].dependencies)
+                self.assertNotIn("userdata", [task.name for task in plan.tasks])
+                plan = Plan({name}, dict(options, Q8B_INPUT_RELEASE="saved"))
+                task = plan.recipes[name]
+                self.assertEqual(task.dependencies, ("slot-manager",) if name == "boot-slots" else ())
+                self.assertEqual("--manager" in task.command, name == "boot-slots")
+                self.assertEqual(task.command[task.command.index("--release") + 1], "9")
+                for path in ("saved/esp.img", "saved/esp.json", "scripts/30-storage/build-boot-update.py",
+                             "scripts/lib/boot_slot_media.py", "scripts/lib/recovery_fat.py",
+                             "scripts/lib/extract_raw_windows.py", "scripts/50-verify/verify-resident-release.py"):
+                    self.assertIn(Path(path), task.inputs)
+                self.assertNotIn("userdata-root.img", {path.name for path in task.inputs})
+                self.assertIn(Path("scripts/lib/recovery_usb.py"), task.inputs)
+                tools = {"mcopy", "mdir"}
+                if name == "boot-slots":
+                    tools.update(("mformat", "mmd", "mshowfat", "mattrib"))
+                self.assertCountEqual(task.tools, tools)
+
+    def test_recovery_usb_change_rechecks_all_slot_consumers(self):
+        consumers = ("boot-update", "boot-slots", "recovery-media", "recovery-rescue", "recovery-writer")
+        goals = {*consumers, "recovery-reset"}
+        plan = Plan(goals, {"Q8B_BOOT_VERSION": "7"})
+        usb = Path("scripts/lib/recovery_usb.py")
+        copy = self.work / usb.name
+        copy.write_bytes((ROOT / usb).read_bytes())
+        # Isolate the shared input, so a rebuilt ZIP or manager cannot mask a missing edge.
+        tasks = [replace(task, inputs=(copy,) if usb in task.inputs else (), dependencies=(),
+                         outputs=(self.work / task.name,), publish=()) for task in plan.tasks if task.name in goals]
+        self.run_tasks(*tasks)
+        self.run_tasks(*tasks)
+        self.assertFalse(self.runner.calls)
+        copy.write_bytes(copy.read_bytes() + b"\n# updated\n")
+        self.run_tasks(*tasks)
+        self.assertCountEqual(self.runner.calls, consumers)
+
+    def test_recovery_tracks_the_programs_used_by_each_mode(self):
+        goals = {"recovery-media", "recovery-rescue", "recovery-minimal", "recovery-reset"}
+        plan = Plan(goals, {"Q8B_BOOT_VERSION": "7"})
+        self.assertEqual([task.name for task in plan.tasks].count("recovery-writer"), 1)
+        usb = Path("scripts/lib/recovery_usb.py")
+        for name in ("recovery-media", "recovery-rescue"):
+            task = plan.recipes[name]
+            self.assertIn(usb, task.inputs)
+            self.assertIn(Path("scripts/lib/boot_slot_media.py"), task.inputs)
+            self.assertIn(Path("scripts/30-storage/build-recovery-kit.py"), task.inputs)
+            self.assertIn("slot-manager", task.dependencies)
+            self.assertEqual(task.command[task.command.index("--boot-version") + 1], "7")
+            self.assertCountEqual(task.tools, ("mcopy", "mdir", "mformat", "mmd", "mshowfat", "mattrib"))
+            plain = Plan({name}, {})
+            self.assertIn("recovery-writer", [item.name for item in plain.tasks])
+            self.assertNotIn("recovery-writer", plain.recipes[name].dependencies)
+            self.assertNotIn("slot-manager", plain.recipes[name].dependencies)
+            self.assertNotIn(Path("scripts/lib/boot_slot_media.py"), plain.recipes[name].inputs)
+            self.assertCountEqual(plain.recipes[name].tools, ("mcopy", "mdir"))
+        self.assertIn("recovery-runtime", plan.recipes["recovery-media"].dependencies)
+        self.assertNotIn("recovery-runtime", plan.recipes["recovery-rescue"].dependencies)
+        reset = plan.recipes["recovery-reset"]
+        self.assertCountEqual(reset.dependencies, ("recovery-runtime", "userdata"))
+        for path in ("scripts/10-firmware/embed-recovery.py", "scripts/30-storage/build-recovery-media.py",
+                     "scripts/lib/mk_edl_bundle.py", "scripts/lib/recovery_content.py"):
+            self.assertIn(Path(path), reset.inputs)
+        runtime = plan.recipes["recovery-runtime"]
+        self.assertIn(Path(runtime.command[0]), plan.recipes["recovery-kernel"].outputs)
+        for path in ("scripts/30-storage/build-graphics-runtime.py", "scripts/lib/display_log_decoder.py",
+                     "third_party/UniXNU/scripts", "third_party/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py",
+                     "third_party/UniXNU/profiles/arch/arm64e/profile.toml", "board/dts"):
+            self.assertIn(Path(path), runtime.inputs)
+        for name in ("recovery-minimal", "recovery-runtime", "recovery-reset"):
+            self.assertNotIn(usb, plan.recipes[name].inputs)
+
+    def test_recovery_preflight_uses_the_selected_data_and_system_producers(self):
+        data = "build/images/macos-data.simg"
+        plan = Plan({"recovery-media", "apfs-data", "nvme-commissioning-esp"}, {"Q8B_RECOVERY_DATA": data})
+        install = plan.recipes["recovery-media"]
+        self.assertIn("apfs-data", install.dependencies)
+        self.assertNotIn(Path(data), install.inputs)
+        self.assertNotIn("recovery-runtime", install.dependencies)
+        self.assertIn("esp-image", plan.recipes["nvme-commissioning-esp"].dependencies)
+        options = {"Q8B_INPUT_RELEASE": "saved"}
+        for goals in ({"recovery-rescue"}, {"recovery-rescue", "recovery-reset"}):
+            task = Plan(goals, options).recipes["recovery-rescue"]
+            system = Path(task.command[task.command.index("--system") + 1])
+            self.assertEqual("userdata" in task.dependencies, "recovery-reset" in goals)
+            self.assertEqual(system in task.inputs, "recovery-reset" not in goals)
+
+    def test_recovery_source_replaces_only_the_disk_raw_dependency(self):
+        for name, source in (("recovery-rescue", "saved/SYSTEM.IDX"), ("recovery-media", "segments"),
+                             ("recovery-media", "external.simg.xz")):
+            with self.subTest(name=name, source=source):
+                options = {"Q8B_INPUT_RELEASE": "saved", "Q8B_RECOVERY_SOURCE": source}
+                plan = Plan({name}, options)
+                task = plan.recipes[name]
+                self.assertTrue({"esp-image", "userdata"}.isdisjoint(t.name for t in plan.tasks))
+                self.assertNotIn("--system", task.command)
+                self.assertEqual(task.command[task.command.index("--source") + 1], source)
+                self.assertNotIn("userdata-root.img", {p.name for p in task.inputs})
+                for path in ("saved/esp.img", "saved/esp.json", source, "board/scripts/policies",
+                             "scripts/40-deploy/install-nvme.py", "scripts/50-verify/verify-resident-release.py"):
+                    self.assertIn(Path(path), task.inputs)
+
+        with self.assertRaisesRegex(ValueError, "recovery-rescue"):
+            Plan({"recovery-media"}, {"Q8B_RECOVERY_SOURCE": "saved/SYSTEM.IDX"})
+
+    def test_recovery_source_keeps_raw_inputs_for_wired_kit_and_reset(self):
+        options = {"Q8B_INPUT_RELEASE": "saved", "Q8B_RECOVERY_SOURCE": "external.simg.xz",
+                   "Q8B_RECOVERY_DATA": "blank.simg", "Q8B_RECOVERY_DISK": "512:1000215216"}
+        wired = Plan({"recovery-media", "recovery-kit"}, options).recipes["recovery-kit"]
+        self.assertIn("userdata-root.img", {p.name for p in wired.inputs})
+        plan = Plan({"recovery-media", "recovery-kit", "recovery-reset"}, options)
+        self.assertNotIn("userdata", plan.recipes["recovery-media"].dependencies)
+        for name in ("recovery-kit", "recovery-reset"):
+            self.assertIn("userdata", plan.recipes[name].dependencies)
+        wired = plan.recipes["recovery-kit"]
+        self.assertIn("--system", wired.command)
+        self.assertNotIn("--source", wired.command)
+
+    def test_recovery_source_uses_the_selected_xz_producer_or_both_external_files(self):
+        options = {"OS_INSTALL_DIR": str(self.work)}
+        package = Plan({"os-package"}, options).recipes["os-package"]
+        source = next(path for path in package.outputs if path.suffix == ".xz")
+        index = source.with_suffix(".json")
+        options["Q8B_RECOVERY_SOURCE"] = str(source)
+        for name in ("recovery-media", "recovery-rescue"):
+            for producer in ("os-package", "ufs-release"):
+                with self.subTest(name=name, producer=producer):
+                    plan = Plan({name, producer}, options)
+                    task = plan.recipes[name]
+                    self.assertIn("os-package", task.dependencies)
+                    self.assertNotIn("userdata", task.dependencies)
+                    self.assertNotIn("--system", task.command)
+                    self.assertTrue({source, index}.isdisjoint(task.inputs))
+                    self.assertEqual(task.command[task.command.index("--source") + 1], str(source))
+                    self.assertLess(plan.tasks.index(plan.recipes["os-package"]), plan.tasks.index(task))
+
+        external = Plan({"recovery-rescue"}, options).recipes["recovery-rescue"]
+        self.assertNotIn("os-package", external.dependencies)
+        self.assertNotIn("userdata", external.dependencies)
+        self.assertNotIn("--system", external.command)
+        self.assertIn(source, external.inputs)
+        self.assertIn(index, external.inputs)
+        other = dict(options, OS_INSTALL_DIR=str(self.work / "other"))
+        other_plan = Plan({"recovery-rescue", "os-package"}, other)
+        self.assertNotIn("os-package", other_plan.recipes["recovery-rescue"].dependencies)
+        inputs = tuple(path for path in external.inputs if path in (source, index))
+        task = replace(external, dependencies=(), inputs=inputs, outputs=(self.work / "image",))
+        source.write_bytes(b"packed")
+        index.write_bytes(b"one")
+        self.run_tasks(task)
+        self.run_tasks(task)
+        self.assertFalse(self.runner.calls)
+        index.write_bytes(b"two")
+        self.run_tasks(task)
+        self.assertEqual(self.runner.calls, ["recovery-rescue"])
 
     def test_resident_h4_is_required_only_by_radio_runtime(self):
         recipes = Plan({"radio-runtime", "video-runtime"}, {"Q8B_DL_DIR": str(self.work)}).recipes
@@ -435,6 +622,17 @@ class MakeTests(unittest.TestCase):
             argv, _ = Runner(plan).command(plan.tasks[-1], preview=True)
             self.assertEqual(argv[argv.index("--out") + 1], "/workspace/out/install/q8b-macos27")
             self.assertIn(f"{Path(directory).resolve()}:/workspace/out", argv)
+
+    def test_standalone_efi_recipes_fingerprint_the_resolved_host_llvm(self):
+        plan = Plan({"recovery"}, {"Q8B_BACKEND": "host"})
+        runner = Runner(plan)
+        with patch("shutil.which", return_value=None), patch("subprocess.check_output") as resolve:
+            for name in ("recovery", "slot-manager", "recovery-reset", "nvme-installer"):
+                with self.subTest(name=name):
+                    resolve.return_value = "local-clang\nlocal-lld-link\n"
+                    tools = runner.toolchain(plan.recipes[name], Digests())
+                    self.assertIn("local-clang", tools)
+                    self.assertIn("local-lld-link", tools)
 
     def test_kernel_receipt_tracks_the_target_sdk_separately_from_host_tools(self):
         plan = Plan({"video-kernel"}, {})

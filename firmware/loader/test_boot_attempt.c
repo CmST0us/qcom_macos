@@ -9,7 +9,7 @@
 static unsigned char log_block[4096];
 static EFI_STATUS read_result;
 static UINT64 log_first = 31237888;
-static int reject_disk, auto_nvme;
+static int reject_disk, auto_nvme, recovery_pending;
 static unsigned log_reads;
 static EFI_STATUS fixture_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, void *block, UINT64 *first,
                               struct boot_log_media *media) {
@@ -24,6 +24,11 @@ static EFI_STATUS fixture_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, void *bl
         media->last_lba = (log_first + 33 * 256) * (4096 / media->block_size) - 1;
         media->stage = reject_disk ? "backup" : "log";
         if (reject_disk) return EFI_UNSUPPORTED;
+        if (recovery_pending) {
+            media->stage = "recovery";
+            media->recovery_pending = 1;
+            return EFI_NOT_READY;
+        }
         media->verified = 1;
     }
     if (read_result != EFI_SUCCESS) return read_result;
@@ -139,7 +144,7 @@ static EFI_STATUS open_file(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out, CH
     return EFI_SUCCESS;
 }
 
-static char console[192];
+static char console[256];
 static char log_text[2048];
 static int clock_unavailable;
 static EFI_STATUS output_string(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out, CHAR16 *value) {
@@ -374,6 +379,10 @@ static void check_nvme(void) {
     boot_nvme("FASTBOOT_NVME_MEDIA", 0);
     assert(!length && strstr(console, "stage=backup"));
     reject_disk = 0;
+    recovery_pending = 1;
+    boot_nvme("FASTBOOT_RECOVERY_PENDING", 0);
+    assert(!length && strstr(console, "Recovery pending"));
+    recovery_pending = 0;
     boot_nvme(NULL, 1);
     for (unsigned i = 0; i < 10; i++) {
         receipt(saved.id, Q8BHealthAll);

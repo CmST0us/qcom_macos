@@ -27,6 +27,7 @@ PREBUILT_DATA = 1
 BOARD_DATA = 2
 RUNTIME_FILES = ("DARWIN.EFI", "KERNEL.BIN", "TREE.ADT", "ROOT.BIN", "TRUST.BIN", "ADDON.BIN", "SEED.DBR")
 RUNTIME_ENTRY = Struct("<Q32s")
+SLOT_INDEX = Struct("<8sQ32s32s")
 
 
 def _separate(output: Path, paths: Iterable[Path]) -> None:
@@ -55,14 +56,40 @@ def _extents(data, blocks, revision):
     return ranges
 
 
-def _boot(source, revision, digests):
+def _boot(source, revision, start, length, digests=None):
     with _open_input(source, revision) as stream:
-        for offset in range(0, BOOT_BYTES, CHUNK):
-            chunk = stream.read(min(CHUNK, BOOT_BYTES - offset))
-            if len(chunk) != min(CHUNK, BOOT_BYTES - offset):
+        stream.seek(start)
+        for offset in range(0, length, CHUNK):
+            size = min(CHUNK, length - offset)
+            chunk = stream.read(size)
+            if len(chunk) != size:
                 raise ValueError("Truncated boot image")
-            digests.extend(hashlib.sha256(chunk).digest())
+            if digests is not None:
+                digests.extend(hashlib.sha256(chunk).digest())
             yield chunk
+
+
+def _add_update(add_stream, pins, boot, revision, slots):
+    from boot_slot_media import SLOT_BYTES, SLOTS
+    from recovery_usb import check_slot
+
+    slot = slots["slot"]
+    start = slots["offsets"][SLOTS[0]]
+    if (slots["bytes"] != BOOT_BYTES or slot["bytes"] != SLOT_BYTES or type(start) is not int
+            or start % BLOCK or not 0 < start <= BOOT_BYTES - SLOT_BYTES):
+        raise ValueError("Invalid SLOT0.BIN extent")
+    with _open_input(boot, revision) as stream:
+        check_slot(stream, start, slot["release"])
+
+    def index():
+        if pins["Q8B/BOOT.IMG"] != slots["sha256"] or pins["Q8B/UPDATE.BIN"] != slot["sha256"]:
+            raise ValueError("Boot ESP or SLOT0.BIN differs from the verified slot image")
+        yield SLOT_INDEX.pack(b"Q8BUPD01", slot["release"], bytes.fromhex(slot["sha256"]),
+                              bytes.fromhex(pins["Q8B/BOOT.IDX"]))
+
+    # FAT chains cannot overlap. Stream the verified extent directly into its own chain.
+    add_stream("Q8B/UPDATE.BIN", SLOT_BYTES, partial(_boot, boot, revision, start, SLOT_BYTES))
+    add_stream("Q8B/SLOTS.IDX", SLOT_INDEX.size, index)
 
 
 def _data(source, revision, ranges, index):
@@ -87,12 +114,13 @@ def _system_file(chunks, start, length):
 def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
                data: Path | None = None, data_blocks: int = 0, expected_sha256: str = IMAGE_SHA256,
                repair_only: bool = False, runtime: dict[str, Path] | None = None,
-               verified_inputs: dict | None = None) -> dict:
+               verified_inputs: dict | None = None, slots: dict | None = None) -> dict:
     """Build a full disk or a smaller same-version repair disk.
 
     Consume the source once in insertion order, including the last generator
     resume that verifies the whole image. Publish the header last. All LBAs
     inside DATA.IDX are relative to the validated native Data partition.
+    For dual-slot media, boot and slots are the output and receipt of build_slot_esp.
     """
     if repair_only and (data is not None or runtime) or data is not None and runtime:
         raise ValueError("Choose one Recovery installation method")
@@ -104,21 +132,36 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
     _check_inputs(inputs)
     inputs[loader] = _revision(loader)
     inputs[boot] = _revision(boot, BOOT_BYTES)
+    with _open_input(loader, inputs[loader]) as stream:
+        pins = {LOADER: hashlib.file_digest(stream, "sha256").hexdigest()}
     boot_index = bytearray()
     data_index = bytearray()
     ranges = []
     data_bytes = 0
-    files = {LOADER: loader,
-             "Q8B/BOOT.IMG": StreamFile(BOOT_BYTES, partial(_boot, boot, inputs[boot], boot_index)),
-             "Q8B/BOOT.IDX": StreamFile(BOOT_BYTES // CHUNK * 32, lambda: (bytes(boot_index),))}
+    files = {LOADER: loader}
+
+    def add_stream(name, size, chunks):
+        def pinned():
+            digest = hashlib.sha256()
+            for chunk in chunks():
+                digest.update(chunk)
+                yield chunk
+            pins[name] = digest.hexdigest()
+
+        files[name] = StreamFile(size, pinned)
+
+    add_stream("Q8B/BOOT.IMG", BOOT_BYTES, partial(_boot, boot, inputs[boot], 0, BOOT_BYTES, boot_index))
+    add_stream("Q8B/BOOT.IDX", BOOT_BYTES // CHUNK * 32, lambda: (bytes(boot_index),))
+    if slots is not None:
+        _add_update(add_stream, pins, boot, inputs[boot], slots)
     flags = REPAIR
     if data is not None:
         flags = PREBUILT_DATA
         inputs[data] = _revision(data)
         ranges = _extents(data, data_blocks, inputs[data])
         data_bytes = sum(length for _, length, _ in ranges)
-        files["Q8B/DATA.BIN"] = StreamFile(data_bytes, partial(_data, data, inputs[data], ranges, data_index))
-        files["Q8B/DATA.IDX"] = StreamFile(len(ranges) * EXTENT.size, lambda: (bytes(data_index),))
+        add_stream("Q8B/DATA.BIN", data_bytes, partial(_data, data, inputs[data], ranges, data_index))
+        add_stream("Q8B/DATA.IDX", len(ranges) * EXTENT.size, lambda: (bytes(data_index),))
     if runtime:
         flags = BOARD_DATA
         if set(runtime) != set(RUNTIME_FILES):
@@ -133,7 +176,9 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
                 digest = hashlib.file_digest(stream, "sha256").digest()
             data_index.extend(RUNTIME_ENTRY.pack(length, digest))
             files["RUNTIME/" + name] = source
+            pins["RUNTIME/" + name] = digest.hex()
         files["RUNTIME/FILES.IDX"] = bytes(data_index)
+        pins["RUNTIME/FILES.IDX"] = hashlib.sha256(data_index).hexdigest()
 
     index_only = repair_only and system.name == INDEX
     if index_only:
@@ -156,6 +201,10 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
             for _ in chunks:
                 if not repair_only:
                     raise ValueError("Unconsumed bytes after last System segment")
+            # SystemReader already hashes each segment while verifying the complete System.
+            if not repair_only:
+                for entry in reader.manifest["segments"]:
+                    pins["Q8B/" + entry["path"]] = entry["sha256"]
             system_index = reader.digests
             yield system_index
 
@@ -169,17 +218,27 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
         digest = hashlib.sha256(system_index)
         if expected_sha256 == IMAGE_SHA256 and digest.hexdigest() != SYSTEM_INDEX_SHA256:
             raise ValueError("System index differs from the pinned firmware release")
-        prefix = HEADER.pack(b"Q8BMED01", LAYOUT_VERSION, flags, SYSTEM_BYTES, BOOT_BYTES,
+        pins["Q8B/" + INDEX] = digest.hexdigest()
+        if pins.keys() != files.keys() - {"Q8B/MEDIA.BIN"}:
+            raise ValueError("Incomplete Recovery payload pins")
+        slot_pin = bytes.fromhex(pins["Q8B/SLOTS.IDX"]) if slots is not None else b""
+        prefix = HEADER.pack(b"Q8BMED02" if slot_pin else b"Q8BMED01", LAYOUT_VERSION, flags, SYSTEM_BYTES, BOOT_BYTES,
                              data_blocks, len(ranges), data_bytes, digest.digest(),
                              hashlib.sha256(boot_index).digest(), hashlib.sha256(data_index).digest())
-        yield prefix + hashlib.sha256(prefix).digest()
+        # A missing slot index must never turn a dual-slot installation
+        # into a single-slot one and skip the firmware identity preflight.
+        yield prefix + hashlib.sha256(prefix + slot_pin).digest()
 
-    files["Q8B/MEDIA.BIN"] = StreamFile(HEADER.size + 32, header)
+    add_stream("Q8B/MEDIA.BIN", HEADER.size + 32, header)
     _separate(output, [*inputs, system])
     if not index_only:
         _separate(output, reader._inputs)
     try:
-        return write_image(output, files)
+        info = write_image(output, files)
+        info["pins"] = pins
+        if slots is not None:
+            info["boot_version"] = slots["slot"]["release"]
+        return info
     finally:
         if not index_only:
             chunks.close()

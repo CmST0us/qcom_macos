@@ -29,10 +29,12 @@ class BootSlotMedia(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         cls.addClassCleanup(work.cleanup)
         cls.root = Path(work.name)
-        # 复用正式打包流程和已签名的三份根策略，仅替换模拟 USB 内核与 DTB 的摘要。
+        # 正式 ESP 夹具已有 q8b-boot，双槽内核还需 q8b-slot。
         fixture = resident.Release()
         fixture.release = cls.root / "source"
-        cls.esp, pins = fixture.build_resident_esp("auto")
+        policy = resident.release_verify.policy
+        with patch.object(policy, "NVME_MARKERS", (*policy.NVME_MARKERS, b"q8b-slot\0")):
+            cls.esp, pins = fixture.build_resident_esp("auto")
         cls.enterClassContext(patch.dict(media.VERIFIER["USB_BLOBS"], pins))
         cls.manager = cls.root / "simulated-manager.efi"
         cls.manager.write_bytes(simulated_manager())
@@ -86,6 +88,18 @@ class BootSlotMedia(unittest.TestCase):
         with image.open("rb") as stream:
             bpb = stream.read(512)
             self.assertEqual(struct.unpack_from("<HBHB", bpb, 11), (512, 8, 32, 2))
+            # Independent media for the same release must carry identical
+            # BOOT.IDX bytes, even when assembled at different wall times.
+            stream.seek(32 * 512 + 2 * 1024 * 512)
+            entries = stream.read(4 * 4096)
+            ordinary = 0
+            for start in range(0, len(entries), 32):
+                if entries[start] in (0, 0xe5) or entries[start + 11] == 0x0f:
+                    continue
+                ordinary += 1
+                self.assertEqual(struct.unpack_from("<BHHH", entries, start + 13), (0, 0, 0x21, 0x21))
+                self.assertEqual(struct.unpack_from("<HH", entries, start + 22), (0, 0x21))
+            self.assertGreater(ordinary, len(expected))
             self.assertEqual(struct.unpack_from("<II", bpb, 32), (1 << 20, 1024))
             self.assertEqual([offsets[name] for name in media.SLOTS + media.STATES],
                              [1081344, 202407936, 403734528, 403738624])
@@ -186,6 +200,25 @@ int main(int argc, char **argv) {
             media.build_slot(self.esp, output, release=1)
         self.assertEqual(output.read_bytes(), b"original")
         self.assertEqual(list(self.out.iterdir()), [output])
+
+    def test_qbr1_rejection_preserves_previous_output(self):
+        parts = media._release(self.esp)
+        builders = ((media.build_slot, (self.esp,)), (media.build_slot_esp, (self.esp, self.manager)))
+        output = self.out / "previous"
+        output.write_bytes(b"previous")
+        # 在正式 ESP 校验后注入异常，槽头与组件摘要仍由打包器生成。
+        for name, invalid in (
+            ("kernel.macho", parts["kernel.macho"].replace(b"q8b-slot\0", b"old-slot\0")),
+            ("BOOT_ARGS.TXT", parts["BOOT_ARGS.TXT"].replace(b"data-fua=1", b"data-fua=0")),
+        ):
+            candidate = {**parts, name: invalid}
+            for build, inputs in builders:
+                with (self.subTest(component=name, builder=build.__name__),
+                      patch.object(media, "_release", return_value=candidate)):
+                    with self.assertRaisesRegex(ValueError, "QBR1"):
+                        build(*inputs, output, release=1)
+                    self.assertEqual(output.read_bytes(), b"previous")
+                    self.assertEqual(list(self.out.iterdir()), [output])
 
     def test_resealed_diagnostic_args_are_rejected(self):
         fixture = resident.Release()

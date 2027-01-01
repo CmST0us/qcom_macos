@@ -15,6 +15,7 @@ import mk_edl_bundle as edl
 from mk_esp_image import USB_RESCUE, run_mtools, sha256_file
 from nvme_install import _check_inputs, _digest, _revision
 import recovery_fat as fat
+import recovery_usb
 from shngroot import IMAGE_SHA256
 from ufs_layout import BLOCK, FULL
 
@@ -212,6 +213,28 @@ def _verify_allocation(image, layout):
     return offsets, (volume.clusters - used) * BLOCK
 
 
+def _stamp_directories(image, layout):
+    """Use the same 1980-01-01 dates as the outer Recovery FAT volume."""
+    volume, first, counts, _ = layout
+    with image.open("r+b") as stream:
+        for name in ("", "EFI", "EFI/BOOT", "EFI/Q8B"):
+            position = volume.offset(first[name]) - fat.MIB
+            stream.seek(position)
+            entries = bytearray(stream.read(counts[name] * BLOCK))
+            for start in range(0, len(entries), 32):
+                if not entries[start]:
+                    break
+                # VFAT uses these fields for characters and name checksums.
+                if entries[start] == 0xe5 or entries[start + 11] == 0x0f:
+                    continue
+                struct.pack_into("<BHHH", entries, start + 13, 0, 0, 0x21, 0x21)
+                struct.pack_into("<HH", entries, start + 22, 0, 0x21)
+            stream.seek(position)
+            stream.write(entries)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def _verify_fat(image, layout, public, page, slot):
     offsets, free = _verify_allocation(image, layout)
     with image.open("rb") as stream:
@@ -251,8 +274,7 @@ def _write_esp(image, slot, public, page):
     for name, data in {STATES[0]: page, STATES[1]: page, **public}.items():
         run_mtools(["mcopy", "-i", str(image), "-", "::/" + name], data)
     run_mtools(["mattrib", "-i", str(image), "+r", "::/" + FLAG])
-    with image.open("r+b") as stream:
-        os.fsync(stream.fileno())
+    _stamp_directories(image, layout)
     return _verify_fat(image, layout, public, page, slot)
 
 
@@ -271,6 +293,8 @@ def _build(esp, output, release, build, manager, test_binding):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".boot-slot-") as folder:
         staged = Path(folder) / "SLOT0.BIN"
         result = _write_slot(staged, _release(esp), release)
+        with staged.open("rb") as stream:
+            recovery_usb.check_slot(stream, 0, release)
         if loader is not None:
             page = _state(test_binding, release, bytes.fromhex(result["sha256"]))
             staged = Path(folder) / "esp.img"

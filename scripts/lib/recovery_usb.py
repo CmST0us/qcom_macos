@@ -47,6 +47,10 @@ SYSTEM_SHA = "35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199"
 SYSTEM_SIZE = 4_297_728 * BLOCK
 TEMPLATE_SHA = "1c69340c75ca59a9912b96ac16112bdd37a7f602ce4b6844c22a946531f509c3"
 RUNTIME = ("DARWIN.EFI", "KERNEL.BIN", "TREE.ADT", "ROOT.BIN", "TRUST.BIN", "ADDON.BIN", "SEED.DBR")
+SLOT_BYTES = 192 * MIB
+SLOT_INDEX = struct.Struct("<8sQ32s32s")
+SLOT_HEADER = struct.Struct("<8sIIQ32sII")
+SLOT_ENTRY = struct.Struct("<QQ32s")
 
 
 def _require(condition, reason):
@@ -122,7 +126,24 @@ def _manifest(raw, sums, size):
     if kind != "minimal":
         _require(data.get("system_sha256") == SYSTEM_SHA and data.get("system_index_sha256") == SYSTEM_INDEX,
                  "Wrong System release")
+    if "boot_version" in data:
+        version = data["boot_version"]
+        _require(kind != "minimal" and type(version) is int and 0 < version < 1 << 64 and "pins" in data,
+                 "Boot slots require a positive uint64 boot_version and payload pins")
+    if "pins" in data:
+        pins = data["pins"]
+        _require(isinstance(pins, dict) and all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+                                               for value in pins.values()), "Invalid payload pins")
     return data
+
+
+def _check_chain(stream, tables, first, count):
+    stop = first + count
+    for index in range(first, stop, 16384):
+        end = min(index + 16384, stop)
+        expected = struct.pack(f"<{end - index}I", *range(index + 1, end), 0x0fffffff if end == stop else end)
+        for table in tables:
+            _require(_read(stream, table + index * 4, len(expected)) == expected, "Invalid FAT chain")
 
 
 def _fat_files(stream, metadata):
@@ -180,6 +201,8 @@ def _fat_files(stream, metadata):
     offsets = metadata.get("offsets")
     _require(isinstance(offsets, dict) and all(type(value) is int for value in offsets.values())
              and offsets == {name: item[0] for name, item in files.items()}, "FAT offsets differ from release.json")
+    if "pins" in metadata:
+        _require(metadata["pins"].keys() == files.keys(), "Payload pins differ from FAT files")
     cursor = 2
     for table in (start, start + fat_size):
         _require(_read(stream, table, 8) == struct.pack("<II", 0x0ffffff8, 0x0fffffff),
@@ -187,15 +210,86 @@ def _fat_files(stream, metadata):
     for first, count in sorted(allocations):
         _require(first == cursor, "Overlapping or noncanonical FAT allocations")
         cursor += count
-        for index in range(first, cursor, 16384):
-            stop = min(index + 16384, cursor)
-            expected = struct.pack(f"<{stop - index}I", *range(index + 1, stop), 0x0fffffff if stop == cursor else stop)
-            for table in (start, start + fat_size):
-                _require(_read(stream, table + index * 4, len(expected)) == expected, "Invalid FAT chain")
+        _check_chain(stream, (start, start + fat_size), first, count)
     free = clusters - (cursor - 2)
     _require(struct.unpack_from("<II", boot, 1000) == (free, cursor if free else 0xffffffff),
              "FAT32 free space mismatch")
     return files
+
+
+def _slot0_offset(stream, boot):
+    """Follow EFI/Q8B/SLOT0.BIN inside the production FAT32 BOOT.IMG."""
+    bpb = _read(stream, boot, SECTOR)
+    _require(struct.unpack_from("<HBHB", bpb, 11) == (SECTOR, 8, 32, 2)
+             and struct.unpack_from("<IIHHI", bpb, 32) == (512 * MIB // SECTOR, 1024, 0, 0, 2)
+             and bpb[82:90] == b"FAT32   " and bpb[510:] == b"\x55\xaa"
+             and bpb == _read(stream, boot + 6 * SECTOR, SECTOR), "Invalid slot ESP geometry")
+    fat = boot + 32 * SECTOR
+    tables = (fat, fat + 1024 * SECTOR)
+    base = fat + 2048 * SECTOR
+    limit = (boot + 512 * MIB - base) // BLOCK + 2
+    cluster = 2
+    for name in (b"EFI        ", b"Q8B        ", b"SLOT0   BIN"):
+        _check_chain(stream, tables, cluster, 1)
+        directory = _read(stream, base + (cluster - 2) * BLOCK, BLOCK)
+        matches = []
+        for pos in range(0, BLOCK, 32):
+            if not directory[pos]:
+                break
+            short, attr, high, low, length = struct.unpack_from("<11sB8xH4xHI", directory, pos)
+            if short == name:
+                matches.append((high << 16 | low, attr, length))
+        _require(len(matches) == 1, "Missing or ambiguous SLOT0.BIN path")
+        cluster, attr, length = matches[0]
+        expected = (32, SLOT_BYTES) if name == b"SLOT0   BIN" else (16, 0)
+        _require((attr, length) == expected and 2 <= cluster <= limit - max(1, length // BLOCK),
+                 "Invalid SLOT0.BIN allocation")
+    _check_chain(stream, tables, cluster, SLOT_BYTES // BLOCK)
+    return base + (cluster - 2) * BLOCK
+
+
+def _check_trial_args(data):
+    # BootLog.c init_health and init_slot_health must both be reachable.
+    words = data.removesuffix(b"\n").split(b" ")
+    keys = {word.partition(b"=")[0] for word in words}
+    required = {b"q8b-disk=auto", b"log=1", b"log-display=1", b"q8b-usb=1",
+                b"q8b-apfs=1", b"data-persist=2", b"data-fua=1"}
+    forbidden = {b"q8b-recovery", b"q8b-ram", b"autoreset", b"q8b-boot"}
+    _require(required.issubset(words) and not keys & forbidden and len(words) == len(keys)
+             and all(re.fullmatch(rb"[!-~]+", word) for word in words), "Boot arguments disable QBR1")
+
+
+def check_slot(stream, start, release):
+    """Check Q8BSLOT1 contents, including the candidate kernel's QBR1 handoff."""
+    header = _read(stream, start, BLOCK)
+    limits = ((32, SLOT_BYTES), (8, 16 * MIB - 236), (32, 128 * MIB), (8, 16 * MIB),
+              (24, 64 * MIB), (1, 990), (64, 16 * MIB))
+    expected = (b"Q8BSLOT1", 1, BLOCK, release, bytes.fromhex(SYSTEM_SHA), len(limits), 0)
+    _require(type(release) is int and 0 < release < 1 << 64 and SLOT_HEADER.unpack_from(header) == expected
+             and not any(header[SLOT_HEADER.size + len(limits) * SLOT_ENTRY.size:]), "Invalid Q8BSLOT1 header")
+    cursor = BLOCK
+    missing = {b"q8b-boot\0", b"q8b-slot\0"}
+    tail = b""
+    for i, (minimum, maximum) in enumerate(limits):
+        offset, length, digest = SLOT_ENTRY.unpack_from(header, SLOT_HEADER.size + i * SLOT_ENTRY.size)
+        _require(offset == cursor and minimum <= length <= min(maximum, SLOT_BYTES - offset),
+                 "Invalid Q8BSLOT1 component extent")
+        actual = hashlib.sha256()
+        for pos in range(0, length, CHUNK):
+            chunk = _read(stream, start + offset + pos, min(CHUNK, length - pos))
+            actual.update(chunk)
+            if i == 0 and missing:
+                # Restrict both markers to the kernel, even across read boundaries.
+                window = tail + chunk
+                missing = {marker for marker in missing if marker not in window}
+                tail = window[-8:]
+            if i == 5:
+                _check_trial_args(chunk)
+        _require(actual.digest() == digest, "Q8BSLOT1 component checksum mismatch")
+        padding = -length % BLOCK
+        _require(not any(_read(stream, start + offset + length, padding)), "Invalid Q8BSLOT1 padding")
+        cursor += length + padding
+    _require(not missing, "Kernel lacks the QBR1 slot handoff")
 
 
 def _check_payload(stream, metadata, files):
@@ -227,6 +321,17 @@ def _check_payload(stream, metadata, files):
     boot_index = read("Q8B/BOOT.IDX", MIB)
     _require("Q8B/BOOT.IMG" in files and files["Q8B/BOOT.IMG"][1] == 512 * MIB
              and len(boot_index) == 64 * 32, "Invalid boot payload")
+    slot_pin = b""
+    if "boot_version" in metadata:
+        names.update(("Q8B/UPDATE.BIN", "Q8B/SLOTS.IDX"))
+        version = metadata["boot_version"]
+        _require("Q8B/UPDATE.BIN" in files and files["Q8B/UPDATE.BIN"][1] == SLOT_BYTES,
+                 "Missing or invalid UPDATE.BIN")
+        slot_index = SLOT_INDEX.pack(b"Q8BUPD01", version, bytes.fromhex(metadata["pins"]["Q8B/UPDATE.BIN"]),
+                                     hashlib.sha256(boot_index).digest())
+        _require(read("Q8B/SLOTS.IDX", SLOT_INDEX.size) == slot_index, "Invalid SLOTS.IDX")
+        slot_pin = hashlib.sha256(slot_index).digest()
+        check_slot(stream, files["Q8B/UPDATE.BIN"][0], version)
     extra = b""
     if mode == "prebuilt":
         names.update(("Q8B/DATA.BIN", "Q8B/DATA.IDX"))
@@ -248,12 +353,14 @@ def _check_payload(stream, metadata, files):
             extra += struct.pack("<Q32s", item["bytes"], bytes.fromhex(item["sha256"]))
         _require(extra == read("RUNTIME/FILES.IDX", MIB), "Runtime index mismatch")
     _require(set(files) == names, "Recovery contents differ from the declared mode")
-    prefix = struct.pack("<8sIIQQQII32s32s32s", b"Q8BMED01", 3, ("none", "prebuilt", "on-board").index(mode),
+    prefix = struct.pack("<8sIIQQQII32s32s32s", b"Q8BMED02" if slot_pin else b"Q8BMED01",
+                         3, ("none", "prebuilt", "on-board").index(mode),
                          SYSTEM_SIZE, 512 * MIB, metadata["data_bytes"] // BLOCK,
                          len(extra) // 48 if mode == "prebuilt" else 0, files.get("Q8B/DATA.BIN", (0, 0))[1],
                          bytes.fromhex(SYSTEM_INDEX), hashlib.sha256(boot_index).digest(),
                          hashlib.sha256(extra).digest())
-    _require(read("Q8B/MEDIA.BIN", MIB) == prefix + hashlib.sha256(prefix).digest(), "Wrong Recovery media header")
+    header = read("Q8B/MEDIA.BIN", MIB)
+    _require(header == prefix + hashlib.sha256(prefix + slot_pin).digest(), "Wrong Recovery media header")
 
 
 @dataclass(frozen=True)
@@ -286,12 +393,27 @@ def _hash_image(stream, metadata, files):
         pins["Q8B/SYSTEM"] = SYSTEM_SHA
     if "runtime" in metadata:
         pins.update({"RUNTIME/" + name: item["sha256"] for name, item in metadata["runtime"]["files"].items()})
+    for name, expected in metadata.get("pins", {}).items():
+        _require(name not in pins or pins[name] == expected, f"Conflicting checksum for {name}")
+        pins[name] = expected
+    if "boot_version" in metadata:
+        start = _slot0_offset(stream, files["Q8B/BOOT.IMG"][0])
+        files = {**files, "EFI/Q8B/SLOT0.BIN": (start, SLOT_BYTES)}
+        pins["EFI/Q8B/SLOT0.BIN"] = pins["Q8B/UPDATE.BIN"]
     hashes = {name: hashlib.sha256() for name in pins}
     ranges = []
     for name, (offset, length) in sorted(files.items(), key=lambda pair: pair[1]):
-        key = "Q8B/SYSTEM" if name.startswith("Q8B/SYSTEM") and name.endswith(".BIN") else name
-        if key in hashes:
-            ranges.append((offset, offset + length, hashes[key]))
+        if name in hashes:
+            ranges.append((offset, offset + length, hashes[name]))
+        if name.startswith("Q8B/SYSTEM") and name.endswith(".BIN"):
+            ranges.append((offset, offset + length, hashes["Q8B/SYSTEM"]))
+        if name == "Q8B/BOOT.IMG":
+            index = _read(stream, *files["Q8B/BOOT.IDX"])
+            for i, pos in enumerate(range(offset, offset + length, CHUNK)):
+                key = f"BOOT.IDX chunk {i}"
+                pins[key] = index[i * 32:(i + 1) * 32].hex()
+                hashes[key] = hashlib.sha256()
+                ranges.append((pos, pos + CHUNK, hashes[key]))
     for offset in range(PRIMARY, size - BACKUP, CHUNK):
         length = min(CHUNK, size - BACKUP - offset)
         data = _read(stream, offset, length)
@@ -736,10 +858,14 @@ def _write(device, disk, release):
         release.check()
 
 
+def _version(info):
+    return f"  boot_version={info['boot_version']}" if "boot_version" in info else ""
+
+
 def deploy(release, *, target=None, write=False, confirm_id=None, confirm_bytes=None):
     info = release.metadata
     print(f"Verified {IMAGE}  {info['kind']}  Data={info['data_mode']}  {info['bytes']} bytes  "
-          f"sha256={info['sha256']}", flush=True)
+          f"sha256={info['sha256']}{_version(info)}", flush=True)
     disks = inventory(release)
     if target is not None:
         disks = [disk for disk in disks if disk.name == target]
@@ -810,7 +936,7 @@ def main(argv=None):
     parser.add_argument("--confirm-id", help="Preview ID bound to the USB connection and image")
     parser.add_argument("--confirm-bytes", type=int, help="Exact USB capacity in bytes")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--package", type=Path, metavar="WRITER.zip", help="Package the standalone writer only")
+    mode.add_argument("--package", type=Path, metavar="WRITER.zip", help="Package the standalone writer in a ZIP or output directory")
     mode.add_argument("--verify-only", action="store_true", help="Verify all release files without device discovery")
     mode.add_argument("--dry-run", action="store_true", help="List or preview only (default)")
     mode.add_argument("--write", action="store_true", help="Destroy the selected disk's contents after confirmation")
@@ -824,11 +950,14 @@ def main(argv=None):
         parser.error("Choose packaging, release-only verification, or a USB target")
     try:
         if args.package:
-            _package(args.package)
+            target = args.package
+            if target.is_dir() and not target.is_symlink():
+                target = target / "Q8B-Recovery-USB.zip"
+            _package(target)
             return 0
         with open_release(args.release or Path(sys.argv[0]).resolve().parent) as release:
             if args.verify_only:
-                print(f"Verified {IMAGE}  sha256={release.metadata['sha256']}")
+                print(f"Verified {IMAGE}  sha256={release.metadata['sha256']}{_version(release.metadata)}")
             else:
                 deploy(release, target=args.target, write=args.write, confirm_id=args.confirm_id,
                        confirm_bytes=args.confirm_bytes)

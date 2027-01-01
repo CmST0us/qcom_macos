@@ -1,6 +1,62 @@
 #include "fb_tcp.h"
 
 #define FB_TCP_RX_BUF_SIZE 16384U
+#define FB_IP_POLLS 100U
+#define EFI_NO_MAPPING (EFI_ERROR_BIT | 17ULL)
+
+#ifndef Q8B_FASTBOOT_QEMU_SLIRP
+#define Q8B_FASTBOOT_QEMU_SLIRP 0
+#endif
+
+/* UEFI Simple Network Protocol. Only GetStatus and Mode are used here. */
+struct snp_mode {
+    UINT32 State, HwAddressSize, MediaHeaderSize, MaxPacketSize, NvRamSize, NvRamAccessSize;
+    UINT32 ReceiveFilterMask, ReceiveFilterSetting, MaxMCastFilterCount, MCastFilterCount;
+    EFI_MAC_ADDRESS MCastFilter[16], CurrentAddress, BroadcastAddress, PermanentAddress;
+    UINT8 IfType;
+    BOOLEAN MacAddressChangeable, MultipleTxSupported, MediaPresentSupported, MediaPresent;
+};
+
+struct snp {
+    UINT64 Revision;
+    void *Start, *Stop, *Initialize, *Reset, *Shutdown, *ReceiveFilters;
+    void *StationAddress, *Statistics, *MCastIpToMac, *NvData;
+    EFI_STATUS (*GetStatus)(struct snp *, UINT32 *, void **);
+    void *Transmit, *Receive;
+    EFI_EVENT WaitForPacket;
+    struct snp_mode *Mode;
+};
+
+_Static_assert(offsetof(struct snp, GetStatus) == 88, "UEFI SNP GetStatus offset");
+_Static_assert(offsetof(struct snp, Mode) == 120, "UEFI SNP Mode offset");
+_Static_assert(offsetof(struct snp_mode, MediaPresent) == 652, "UEFI SNP media offset");
+
+typedef EFI_STATUS (*locate_device_path_fn)(EFI_GUID *, EFI_DEVICE_PATH_PROTOCOL **, EFI_HANDLE *);
+
+enum nic_link { LINK_UP, LINK_UNKNOWN, LINK_DOWN };
+
+static enum nic_link link_state(EFI_BOOT_SERVICES *bs, EFI_HANDLE nic) {
+    struct snp *net = NULL;
+    EFI_GUID *guid = (EFI_GUID *)&gEfiSimpleNetworkProtocolGuid;
+    EFI_STATUS status = bs->HandleProtocol(nic, guid, (void **)&net);
+    if (EFI_ERROR(status) && bs->LocateDevicePath) {
+        /* A network service may be on a child of the physical SNP handle. */
+        locate_device_path_fn locate = (locate_device_path_fn)bs->LocateDevicePath;
+        EFI_DEVICE_PATH_PROTOCOL *path = NULL;
+        EFI_HANDLE parent = NULL;
+        status = bs->HandleProtocol(nic, (EFI_GUID *)&gEfiDevicePathProtocolGuid, (void **)&path);
+        if (EFI_ERROR(status) || !path || EFI_ERROR(locate(guid, &path, &parent)) || !parent)
+            return LINK_UNKNOWN;
+        status = bs->HandleProtocol(parent, guid, (void **)&net);
+    }
+    if (EFI_ERROR(status) || !net || !net->Mode || !net->Mode->MediaPresentSupported)
+        return LINK_UNKNOWN;
+
+    /* Refresh media without consuming interrupt status or recycled TX buffers. */
+    if (net->GetStatus) status = net->GetStatus(net, NULL, NULL);
+    if (!net->Mode->MediaPresent) return LINK_DOWN;
+    return EFI_ERROR(status) ? LINK_UNKNOWN : LINK_UP;
+}
 
 static void notify_flag(EFI_EVENT ev, void *ctx) {
     (void)ev;
@@ -16,72 +72,35 @@ static int ip_is_zero(EFI_IPv4_ADDRESS ip) {
     return ip.Addr[0] == 0 && ip.Addr[1] == 0 && ip.Addr[2] == 0 && ip.Addr[3] == 0;
 }
 
-static EFI_STATUS read_ip4_info(EFI_BOOT_SERVICES *bs, EFI_IP4_CONFIG2_PROTOCOL *cfg,
-                                EFI_IPv4_ADDRESS *out_ip) {
-    UINTN sz = 0;
-    EFI_STATUS st = cfg->GetData(cfg, Ip4Config2DataTypeInterfaceInfo, &sz, NULL);
-    if (st != EFI_BUFFER_TOO_SMALL || sz < sizeof(EFI_IP4_CONFIG2_INTERFACE_INFO)) {
-        return EFI_ERROR(st) ? st : EFI_NOT_FOUND;
-    }
-    EFI_IP4_CONFIG2_INTERFACE_INFO *info = NULL;
-    st = bs->AllocatePool(EfiLoaderData, sz, (void **)&info);
-    if (EFI_ERROR(st) || !info) return st;
-    st = cfg->GetData(cfg, Ip4Config2DataTypeInterfaceInfo, &sz, info);
-    if (!EFI_ERROR(st) && out_ip) {
-        *out_ip = info->StationAddress;
-    }
-    bs->FreePool(info);
-    return st;
-}
-
-static EFI_STATUS configure_nic_ip(EFI_BOOT_SERVICES *bs, EFI_HANDLE nic, EFI_IPv4_ADDRESS *out_ip) {
+static EFI_STATUS nic_address(EFI_BOOT_SERVICES *bs, EFI_HANDLE nic, EFI_IPv4_ADDRESS *out_ip) {
     EFI_IP4_CONFIG2_PROTOCOL *cfg = NULL;
     EFI_STATUS st = bs->HandleProtocol(nic, (EFI_GUID *)&gEfiIp4Config2ProtocolGuid, (void **)&cfg);
-    if (EFI_ERROR(st) || !cfg) return EFI_NOT_FOUND;
+    if (EFI_ERROR(st)) return st;
+    if (!cfg || !cfg->GetData) return EFI_NOT_FOUND;
 
-    EFI_IPv4_ADDRESS ip = {{0, 0, 0, 0}};
-    (void)read_ip4_info(bs, cfg, &ip);
-    if (!ip_is_zero(ip)) {
-        *out_ip = ip;
-        return EFI_SUCCESS;
-    }
+    UINTN sz = 0;
+    st = cfg->GetData(cfg, Ip4Config2DataTypeInterfaceInfo, &sz, NULL);
+    if (st != EFI_BUFFER_TOO_SMALL) return EFI_ERROR(st) ? st : EFI_DEVICE_ERROR;
+    if (sz < sizeof(EFI_IP4_CONFIG2_INTERFACE_INFO)) return EFI_DEVICE_ERROR;
+    EFI_IP4_CONFIG2_INTERFACE_INFO *info = NULL;
+    st = bs->AllocatePool(EfiLoaderData, sz, (void **)&info);
+    if (EFI_ERROR(st)) return st;
+    if (!info) return EFI_OUT_OF_RESOURCES;
+    st = cfg->GetData(cfg, Ip4Config2DataTypeInterfaceInfo, &sz, info);
+    if (!EFI_ERROR(st) && sz < sizeof(*info)) st = EFI_DEVICE_ERROR;
+    if (!EFI_ERROR(st)) *out_ip = info->StationAddress;
+    bs->FreePool(info);
+    if (EFI_ERROR(st) || !ip_is_zero(*out_ip)) return st;
 
-    /* Try DHCP first (~2s poll). */
-    EFI_IP4_CONFIG2_POLICY policy = Ip4Config2PolicyDhcp;
-    (void)cfg->SetData(cfg, Ip4Config2DataTypePolicy, sizeof(policy), &policy);
-    for (int i = 0; i < 20; i++) {
-        bs->Stall(100000);
-        (void)read_ip4_info(bs, cfg, &ip);
-        if (!ip_is_zero(ip)) {
-            *out_ip = ip;
-            return EFI_SUCCESS;
-        }
-    }
-
-    /* Fallback to static QEMU SLIRP address 10.0.2.15/24, gw 10.0.2.2. */
-    policy = Ip4Config2PolicyStatic;
-    st = cfg->SetData(cfg, Ip4Config2DataTypePolicy, sizeof(policy), &policy);
-    if (EFI_ERROR(st) && st != EFI_NOT_READY) return st;
-
-    EFI_IP4_CONFIG2_MANUAL_ADDRESS manual = {
-        .Address = {{10, 0, 2, 15}},
-        .SubnetMask = {{255, 255, 255, 0}},
-    };
-    st = cfg->SetData(cfg, Ip4Config2DataTypeManualAddress, sizeof(manual), &manual);
-    if (EFI_ERROR(st) && st != EFI_NOT_READY) return st;
-
-    EFI_IPv4_ADDRESS gw = {{10, 0, 2, 2}};
-    (void)cfg->SetData(cfg, Ip4Config2DataTypeGateway, sizeof(gw), &gw);
-
-    for (int i = 0; i < 10; i++) {
-        bs->Stall(50000);
-        (void)read_ip4_info(bs, cfg, &ip);
-        if (!ip_is_zero(ip)) {
-            *out_ip = ip;
-            return EFI_SUCCESS;
-        }
-    }
-    return EFI_TIMEOUT;
+    /* A policy change can discard manual addresses, routes and DNS servers.
+     * Wait for an existing DHCP policy only. */
+    EFI_IP4_CONFIG2_POLICY policy;
+    sz = sizeof(policy);
+    st = cfg->GetData(cfg, Ip4Config2DataTypePolicy, &sz, &policy);
+    if (EFI_ERROR(st)) return st;
+    if (sz != sizeof(policy)) return EFI_DEVICE_ERROR;
+    if (policy == Ip4Config2PolicyDhcp) return EFI_NOT_READY;
+    return policy == Ip4Config2PolicyStatic ? EFI_SUCCESS : EFI_UNSUPPORTED;
 }
 
 static EFI_STATUS arm_accept(fb_tcp_t *t) {
@@ -235,88 +254,136 @@ static int feed_stream(fb_tcp_t *t, const UINT8 *buf, UINTN len) {
     return 0;
 }
 
+static void release_listener(fb_tcp_t *t) {
+    if (t->listener) (void)t->listener->Configure(t->listener, NULL);
+    /* Accept can complete between the last poll and shutdown. */
+    if (t->accept_tok.NewChildHandle) {
+        (void)t->sb->DestroyChild(t->sb, t->accept_tok.NewChildHandle);
+        t->accept_tok.NewChildHandle = NULL;
+    }
+    if (t->listen_handle) (void)t->sb->DestroyChild(t->sb, t->listen_handle);
+    t->listener = NULL;
+    t->listen_handle = NULL;
+    t->sb = NULL;
+}
+
+static EFI_STATUS listen_on(fb_tcp_t *t, EFI_HANDLE nic, BOOLEAN single_nic) {
+    EFI_IPv4_ADDRESS ip;
+    EFI_STATUS status = nic_address(t->bs, nic, &ip);
+    if (EFI_ERROR(status)) return status;
+
+    EFI_TCP4_CONFIG_DATA cfg = {
+        .TimeToLive = 64,
+        .AccessPoint = {.UseDefaultAddress = TRUE, .StationPort = FB_TCP_PORT}
+    };
+    if (Q8B_FASTBOOT_QEMU_SLIRP && single_nic && ip_is_zero(ip)) {
+        /* The single-NIC QEMU smoke test forwards from the local SLIRP subnet.
+         * Scope the alias to this TCP4 child, never change IP4 Config2 policy. */
+        ip = (EFI_IPv4_ADDRESS){{10, 0, 2, 15}};
+        cfg.AccessPoint.UseDefaultAddress = FALSE;
+        cfg.AccessPoint.StationAddress = ip;
+        cfg.AccessPoint.SubnetMask = (EFI_IPv4_ADDRESS){{255, 255, 255, 0}};
+    }
+    if (!ip.Addr[0] || ip.Addr[0] == 127 || ip.Addr[0] >= 224) return EFI_NOT_FOUND;
+
+    EFI_SERVICE_BINDING_PROTOCOL *sb = NULL;
+    status = t->bs->HandleProtocol(nic, (EFI_GUID *)&gEfiTcp4SbProtocolGuid, (void **)&sb);
+    if (EFI_ERROR(status)) return status;
+    if (!sb) return EFI_NOT_FOUND;
+
+    EFI_HANDLE child = NULL;
+    status = sb->CreateChild(sb, &child);
+    if (EFI_ERROR(status)) return status;
+    if (!child) return EFI_DEVICE_ERROR;
+
+    EFI_TCP4_PROTOCOL *listener = NULL;
+    status = t->bs->HandleProtocol(child, (EFI_GUID *)&gEfiTcp4ProtocolGuid, (void **)&listener);
+    if (EFI_ERROR(status) || !listener) {
+        (void)sb->DestroyChild(sb, child);
+        return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
+    }
+
+    t->sb = sb;
+    t->listen_handle = child;
+    t->listener = listener;
+    status = listener->Configure(listener, &cfg);
+    if (!EFI_ERROR(status)) status = arm_accept(t);
+    if (EFI_ERROR(status)) {
+        release_listener(t);
+        return status;
+    }
+    t->ip = ip;
+    t->listening = 1;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS select_listener(fb_tcp_t *t, EFI_HANDLE *nics, UINTN count) {
+    EFI_STATUS last_error = EFI_NOT_FOUND;
+    /* Share one ten-second budget across any in-flight DHCP leases. Always
+     * try known live links first, then drivers without media detection. */
+    for (unsigned poll = 0; poll <= FB_IP_POLLS; ++poll) {
+        BOOLEAN pending = FALSE;
+        for (enum nic_link link = LINK_UP; link <= LINK_UNKNOWN; ++link) {
+            for (UINTN i = 0; i < count; ++i) {
+                if (!nics[i] || link_state(t->bs, nics[i]) != link) continue;
+                EFI_STATUS status = listen_on(t, nics[i], count == 1);
+                if (!EFI_ERROR(status)) return EFI_SUCCESS;
+                if (status == EFI_NOT_READY || status == EFI_NO_MAPPING || status == EFI_BUFFER_TOO_SMALL) {
+                    pending = TRUE;
+                    continue;
+                }
+                nics[i] = NULL;
+                if (status != EFI_NOT_FOUND) last_error = status;
+            }
+            /* An unknown link can still have a stale static address. */
+            if (pending && poll < FB_IP_POLLS) break;
+        }
+        if (!pending) return last_error;
+        if (poll < FB_IP_POLLS) t->bs->Stall(100000);
+    }
+    return EFI_TIMEOUT;
+}
+
 EFI_STATUS fb_tcp_start(fb_tcp_t *t, EFI_SYSTEM_TABLE *st, fb_ctx_t *fb) {
     zero_bytes(t, sizeof(*t));
     t->bs = st->BootServices;
     t->st = st;
-    t->fb = fb;
-
-    EFI_STATUS status = t->bs->AllocatePool(EfiLoaderData, FB_TCP_RX_BUF_SIZE, (void **)&t->rx_buf);
-    if (EFI_ERROR(status) || !t->rx_buf) return EFI_NOT_FOUND;
-
-    status = t->bs->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, notify_flag,
-                                (void *)&t->accept_done, &t->accept_tok.CompletionToken.Event);
-    if (EFI_ERROR(status)) return status;
-    status = t->bs->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, notify_flag,
-                                (void *)&t->rx_done, &t->rx_tok.CompletionToken.Event);
-    if (EFI_ERROR(status)) return status;
-    status = t->bs->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, notify_flag,
-                                (void *)&t->tx_done, &t->tx_tok.CompletionToken.Event);
-    if (EFI_ERROR(status)) return status;
-    status = t->bs->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, notify_flag,
-                                (void *)&t->close_done, &t->close_tok.CompletionToken.Event);
-    if (EFI_ERROR(status)) return status;
 
     EFI_HANDLE *handles = NULL;
-    UINTN nh = 0;
-    status = t->bs->LocateHandleBuffer(ByProtocol, (EFI_GUID *)&gEfiTcp4SbProtocolGuid,
-                                       NULL, &nh, &handles);
-    if (EFI_ERROR(status) || nh == 0 || !handles) return EFI_NOT_FOUND;
-
-    EFI_STATUS last_err = EFI_NOT_FOUND;
-    for (UINTN i = 0; i < nh; i++) {
-        EFI_IPv4_ADDRESS ip = {{0, 0, 0, 0}};
-        if (EFI_ERROR(configure_nic_ip(t->bs, handles[i], &ip))) {
-            continue;
-        }
-        EFI_SERVICE_BINDING_PROTOCOL *sb = NULL;
-        if (EFI_ERROR(t->bs->HandleProtocol(handles[i], (EFI_GUID *)&gEfiTcp4SbProtocolGuid,
-                                            (void **)&sb)) || !sb) {
-            continue;
-        }
-        EFI_HANDLE lh = NULL;
-        if (EFI_ERROR(sb->CreateChild(sb, &lh)) || !lh) continue;
-        EFI_TCP4_PROTOCOL *listener = NULL;
-        if (EFI_ERROR(t->bs->HandleProtocol(lh, (EFI_GUID *)&gEfiTcp4ProtocolGuid,
-                                            (void **)&listener)) || !listener) {
-            (void)sb->DestroyChild(sb, lh);
-            continue;
-        }
-
-        EFI_TCP4_CONFIG_DATA cfg;
-        zero_bytes(&cfg, sizeof(cfg));
-        cfg.TypeOfService = 0;
-        cfg.TimeToLive = 64;
-        cfg.AccessPoint.UseDefaultAddress = TRUE;
-        cfg.AccessPoint.StationPort = FB_TCP_PORT;
-        cfg.AccessPoint.ActiveFlag = FALSE;
-        cfg.ControlOption = NULL;
-
-        last_err = listener->Configure(listener, &cfg);
-        if (EFI_ERROR(last_err)) {
-            (void)sb->DestroyChild(sb, lh);
-            continue;
-        }
-
-        t->sb = sb;
-        t->listen_handle = lh;
-        t->listener = listener;
-        t->ip = ip;
-        t->listening = 1;
-        last_err = arm_accept(t);
-        if (!EFI_ERROR(last_err)) {
-            t->bs->FreePool(handles);
-            return EFI_SUCCESS;
-        }
-        (void)listener->Configure(listener, NULL);
-        (void)sb->DestroyChild(sb, lh);
-        t->sb = NULL;
-        t->listen_handle = NULL;
-        t->listener = NULL;
-        t->listening = 0;
+    UINTN count = 0;
+    EFI_STATUS status = t->bs->LocateHandleBuffer(ByProtocol, (EFI_GUID *)&gEfiTcp4SbProtocolGuid,
+                                                  NULL, &count, &handles);
+    if (EFI_ERROR(status)) return status;
+    if (!count || !handles) {
+        status = EFI_NOT_FOUND;
+        goto done;
     }
-    t->bs->FreePool(handles);
-    return last_err;
+
+    status = t->bs->AllocatePool(EfiLoaderData, FB_TCP_RX_BUF_SIZE, (void **)&t->rx_buf);
+    if (EFI_ERROR(status)) goto done;
+    if (!t->rx_buf) {
+        status = EFI_OUT_OF_RESOURCES;
+        goto done;
+    }
+    status = t->bs->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, notify_flag,
+                                (void *)&t->accept_done, &t->accept_tok.CompletionToken.Event);
+    if (EFI_ERROR(status)) goto done;
+    status = t->bs->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, notify_flag,
+                                (void *)&t->rx_done, &t->rx_tok.CompletionToken.Event);
+    if (EFI_ERROR(status)) goto done;
+    status = t->bs->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, notify_flag,
+                                (void *)&t->tx_done, &t->tx_tok.CompletionToken.Event);
+    if (EFI_ERROR(status)) goto done;
+    status = t->bs->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, notify_flag,
+                                (void *)&t->close_done, &t->close_tok.CompletionToken.Event);
+    if (EFI_ERROR(status)) goto done;
+
+    status = select_listener(t, handles, count);
+    if (!EFI_ERROR(status)) t->fb = fb;
+done:
+    if (handles) t->bs->FreePool(handles);
+    if (EFI_ERROR(status)) fb_tcp_stop(t);
+    return status;
 }
 
 void fb_tcp_poll(fb_tcp_t *t) {
@@ -339,6 +406,7 @@ void fb_tcp_poll(fb_tcp_t *t) {
                 return;
             }
             t->conn_handle = t->accept_tok.NewChildHandle;
+            t->accept_tok.NewChildHandle = NULL;
             t->conn = conn;
             t->connected = 1;
             t->hs_sent = 0;
@@ -389,17 +457,11 @@ void fb_tcp_poll(fb_tcp_t *t) {
 void fb_tcp_stop(fb_tcp_t *t) {
     t->listening = 0;
     close_conn(t);
-    if (t->listener) {
-        (void)t->listener->Configure(t->listener, NULL);
-        t->listener = NULL;
-    }
-    if (t->listen_handle && t->sb) {
-        (void)t->sb->DestroyChild(t->sb, t->listen_handle);
-        t->listen_handle = NULL;
-    }
+    release_listener(t);
     if (t->accept_tok.CompletionToken.Event) t->bs->CloseEvent(t->accept_tok.CompletionToken.Event);
     if (t->rx_tok.CompletionToken.Event) t->bs->CloseEvent(t->rx_tok.CompletionToken.Event);
     if (t->tx_tok.CompletionToken.Event) t->bs->CloseEvent(t->tx_tok.CompletionToken.Event);
     if (t->close_tok.CompletionToken.Event) t->bs->CloseEvent(t->close_tok.CompletionToken.Event);
-    if (t->rx_buf) { t->bs->FreePool(t->rx_buf); t->rx_buf = NULL; }
+    if (t->rx_buf) t->bs->FreePool(t->rx_buf);
+    zero_bytes(t, sizeof(*t));
 }

@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -40,6 +41,146 @@ def build(work):
         checked([*cc, *flags, "-target", target, SOURCE, "-o", out], work, env=env)
         assert target.split("-")[0] in checked(["file", out], work)
     print("PASS native build and arm64/arm64e cross-builds")
+    check_failures(work, cc, flags, env)
+
+
+def check_failures(work, cc, flags, env):
+    # Keep the real entry point, exclusive claim, install, cleanup and grant
+    # closure. Inject failures at the OS boundaries in a private translation unit.
+    source = SOURCE.read_text()
+    stubs = {
+        "recovery_kernel": "return true;",
+        "recovery_boot": "*attempt = UINT64_MAX; return !lab;",
+        "system_template": "return true;",
+        "lock_ram_data": 'return open(".", O_RDONLY | O_DIRECTORY);',
+        "start_console": "return dup(STDERR_FILENO);",
+        "finish_startup": "assert(result); return result;",
+        "discover_window": "s->provider = 17; return fault != MISMATCH;",
+        "prepare": "return EX_OK;",
+        "visit_tree": "assert(action == PREFLIGHT); *count = 1; return true;",
+        "check_device": """
+            assert(fresh);
+            int zero = open("zero.raw", O_RDONLY);
+            assert(zero >= 0 && blank_window(zero, 1 << 20));
+            close(zero);
+            if (fault == AFTER_SCAN) cancel(SIGTERM);
+            return true;
+        """,
+        "current_grant": "return !interrupted;",
+        "image_store": "assert(false); return IO_OBJECT_NULL;",
+    }
+    for name, body in stubs.items():
+        signature = rf"^static \w+ {name}\([^\n]*\)\n\{{\n"
+        source, count = re.subn(signature, lambda match: match[0] + body + "\n", source, flags=re.M)
+        assert count == 1, name
+
+    mocks = r"""
+#include <assert.h>
+static enum { MISMATCH, AFTER_SCAN, STUCK, REAPED, CANCEL, LATE, NORMAL } fault;
+static unsigned aborts, spawns, kills, polls;
+static uint64_t fake_time;
+
+static kern_return_t set_property(io_service_t provider, CFStringRef key, CFNumberRef value)
+{
+    int64_t attempt;
+    assert(provider == 17 && CFEqual(key, CFSTR("Q8BRecoveryAbort")));
+    assert(CFNumberGetValue(value, kCFNumberSInt64Type, &attempt) && (uint64_t)attempt == UINT64_MAX);
+    ++aborts;
+    return KERN_SUCCESS;
+}
+
+static int spawn_child(pid_t *pid)
+{
+    polls = kills = 0;
+    ++spawns;
+    *pid = 42;
+    return 0;
+}
+
+static pid_t poll_child(pid_t pid, int *status, int options)
+{
+    assert(pid == 42 && options == WNOHANG && ++polls < 32);
+    if (fault == CANCEL && !kills) {
+        interrupted = SIGTERM;
+        return 0;
+    }
+    if (!kills && (fault == STUCK || fault == REAPED || fault == LATE)) {
+        fake_time += 180 * NSEC_PER_SEC;
+        if (fault != LATE) return 0;
+    }
+    if (fault == STUCK) {
+        errno = EINTR;
+        return -1;
+    }
+    *status = 0;
+    return pid;
+}
+
+#define IORegistryEntrySetCFProperty set_property
+#define IOObjectRelease(object) ((void)(object))
+#define access(path, mode) 0
+#define statfs(path, fs) (assert(false), -1)
+#define posix_spawn(pid, path, files, attrs, args, env) ((void)(env), spawn_child(pid))
+#define waitpid poll_child
+#define kill(pid, sig) (assert((pid) == 42 && (sig) == SIGKILL), ++kills, (void)0)
+#define clock_gettime_nsec_np(clock) (assert((clock) == CLOCK_MONOTONIC), fake_time)
+#define usleep(us) ((void)(fake_time += (uint64_t)(us) * 1000))
+#define main recovery_main
+"""
+    marker = "static volatile sig_atomic_t interrupted;"
+    source = source.replace(marker, marker + "\n" + mocks)
+    source += r"""
+#undef main
+int main(void)
+{
+    char *startup[] = {"tool", "--startup", NULL};
+    char *manual[] = {"tool", "--provision", NULL};
+    fault = MISMATCH;
+    assert(recovery_main(2, startup) == EX_NOPERM && !aborts);
+    fault = AFTER_SCAN;
+    assert(recovery_main(2, startup) == EX_NOPERM && interrupted && aborts == 1 && !spawns);
+    interrupted = 0;
+    assert(recovery_main(2, startup) == EX_NOPERM && !interrupted && aborts == 1);
+    assert(recovery_main(2, manual) == EX_NOPERM && !interrupted && aborts == 1);
+    assert(!unlink(".q8b-recovery-started"));
+    fault = STUCK;
+    assert(recovery_main(2, manual) == EX_TEMPFAIL && aborts == 2 && spawns == 1 && kills == 1);
+    assert(fake_time == 181 * NSEC_PER_SEC);
+
+    char *format[] = {NEWFS, "-i", NULL};
+    struct session s = {0};
+    fault = LATE;
+    assert(!run_tool(&s, format, 180) && errno == ETIMEDOUT && !kills && release_data(&s));
+    fault = REAPED;
+    assert(!run_tool(&s, format, 180) && errno == ETIMEDOUT && kills == 1 && release_data(&s));
+    fault = CANCEL;
+    assert(!run_tool(&s, format, 180) && errno == EINTR && kills == 1 && release_data(&s));
+    unsigned before = spawns;
+    assert(!run_tool(&s, format, 180) && errno == EINTR && spawns == before);
+    fault = NORMAL;
+    s.request.image = "test.raw";
+    assert(run_tool(&s, (char *[]){HDIUTIL, "detach", NULL}, 90));
+    interrupted = 0;
+    s.request.image = NULL;
+    fault = STUCK;
+    assert(!run_tool(&s, format, 180) && errno == ETIMEDOUT && kills == 1);
+    before = spawns;
+    s.mounted = true;
+    assert(!release_data(&s));
+    assert(!run_tool(&s, format, 180) && errno == EBUSY && spawns == before);
+    s.mounted = false;
+    s.request.image = "test.raw";
+    s.attached = true;
+    assert(!release_data(&s));
+    puts("PASS claimed Data abort, interrupted blank scan, bounded kill and pending tool isolation");
+    return 0;
+}
+"""
+    (work / "faults.c").write_text(source)
+    with (work / "zero.raw").open("xb") as stream:
+        stream.truncate(1 << 20)
+    checked([*cc, *flags, "-I", SOURCE.parent, "faults.c", "-o", "faults"], work, env=env)
+    print(checked(["./faults"], work))
 
 
 def template(work):

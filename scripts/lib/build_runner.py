@@ -30,11 +30,12 @@ class Runner:
         if task.backend == "docker":
             return {"docker": self.container()}
         env = self.plan.env
+        uefi = "scripts/10-firmware/build-uefi-apps.sh" in task.command
         overrides = ["SOURCE_DATE_EPOCH"]
         if "xcrun" in task.tools or "cc" in task.tools:
             overrides.extend(("SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET",
                               "CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS"))
-        if task.name == "build-uefi":
+        if uefi:
             overrides.extend(("LLVM_CLANG", "LLD_LINK"))
         if task.name == "usb-fastboot":
             overrides.append("USB_CC")
@@ -49,11 +50,12 @@ class Runner:
                     self.sdks[sdk] = subprocess.check_output(
                         ["xcrun", "--sdk", sdk, "--show-sdk-build-version"], text=True).strip()
                 result[sdk] = self.sdks[sdk]
-        if task.name == "build-uefi":
-            # Match the Homebrew precedence of the firmware shell recipe.
+        if uefi:
+            # All EFI recipes resolve LLVM the same way, including Recovery
+            # and the slot manager built independently of the main loader.
             tools.extend(subprocess.check_output(
-                ["bash", "-c", "source scripts/lib/common.sh && detect_llvm_clang && detect_lld_link"],
-                text=True).splitlines())
+                ["bash", "-ec", "source scripts/lib/common.sh\ndetect_llvm_clang\ndetect_lld_link"],
+                env={**os.environ, **env}, text=True).splitlines())
         for key in overrides:
             if key in ("CC", "CXX", "LLVM_CLANG", "LLD_LINK", "USB_CC"):
                 tools.append(env.get(key))

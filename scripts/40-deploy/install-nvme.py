@@ -23,25 +23,37 @@ from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, FULL  # noqa: E402
 from ufs_sparse import CHUNK  # noqa: E402
 
 
-def verify_media(system, esp, *, full_hash):
-    """Reopen the FAT contents and bind the production kernel to the signed system windows."""
-    verifier = runpy.run_path(str(ROOT / "scripts/50-verify/verify-resident-release.py"))
+RELEASE_VERIFIER = str(ROOT / "scripts/50-verify/verify-resident-release.py")
+
+
+def verify_esp(esp, *, verifier=None):
+    """Bind the actual FAT and production kernel to the signed system windows."""
     from extract_raw_windows import inputs
     import shngroot
 
+    if verifier is None:
+        verifier = runpy.run_path(RELEASE_VERIFIER)
     receipt = esp.with_suffix(".json")
     size = FULL.efi_blocks * BLOCK
-    before = {system: _revision(system, FULL.root_blocks * BLOCK), esp: _revision(esp, size),
-              receipt: _revision(receipt)}
+    before = {esp: _revision(esp, size), receipt: _revision(receipt)}
     with _open_input(receipt, before[receipt]) as stream:
         info = json.load(stream, object_pairs_hook=unique_object)
     validate_esp_receipt(esp, info, size=size, usb_fastboot=True, nvme=True)
     _, windows, policies = inputs()
     expected, _ = shngroot.layout(windows)
-    if verifier["verify_root"](system) != expected or (full_hash and sha256_file(system) != IMAGE_SHA256):
-        raise ValueError("NVMe system does not match the release")
     if not verifier["verify_boot"](esp, info, size >> 20, root_policies=(windows, policies), nvme=True):
         raise ValueError("Missing NVMe boot health protocol")
+    _check_inputs(before)
+    return before, expected
+
+
+def verify_media(system, esp, *, full_hash):
+    before = {system: _revision(system, FULL.root_blocks * BLOCK)}
+    verifier = runpy.run_path(RELEASE_VERIFIER)
+    esp_inputs, expected = verify_esp(esp, verifier=verifier)
+    before.update(esp_inputs)
+    if verifier["verify_root"](system) != expected or (full_hash and sha256_file(system) != IMAGE_SHA256):
+        raise ValueError("NVMe system does not match the release")
     _check_inputs(before)
     return before
 

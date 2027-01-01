@@ -2,6 +2,7 @@
 #define Q8B_RECOVERY_MENU_H
 
 #include "../probe/uefi.h"
+#include "../loader/slot_extents.h"
 
 enum q8b_recovery_mode {
     Q8B_RECOVERY_EXIT,
@@ -12,15 +13,26 @@ enum q8b_recovery_mode {
     Q8B_RECOVERY_TCP_INSTALL,
     Q8B_RECOVERY_TCP_UPDATE,
     Q8B_RECOVERY_LAB = 7,
-    Q8B_RECOVERY_FINISH = 8
+    Q8B_RECOVERY_FINISH = 8,
+    Q8B_RECOVERY_RESET_DATA = 9,
+    Q8B_RECOVERY_UPDATE_SLOT,
+    Q8B_RECOVERY_REVERT_SLOT
 };
+
+/* Only the self-contained Data reset application uses these sources. */
+enum { Q8B_RESET_ALLOWED = 5, Q8B_RESET_READY, Q8B_RESET_RETRY, Q8B_RESET_BLOCKED };
+enum { Q8B_MEDIA_INVALID = 9, Q8B_MEDIA_INCOMPATIBLE };
 
 struct q8b_recovery_disk {
     UINT32 nsid, sector;
     UINT64 sectors, data_blocks;  /* Native sectors and 4 KiB Data blocks. */
     UINT8 fingerprint[32];
-    int installed;
+    int installed, recovery_pending;
+    int slot_media, trial_pending, slot_degraded;
     CHAR16 model[41];
+    UINT64 active_release, update_release, previous_release;
+    UINT8 update_sha[32], state_sha[32];
+    struct q8b_slot_extents slots;
 };
 
 struct q8b_recovery_choice {

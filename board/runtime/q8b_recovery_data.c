@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // First installation only. The file lab publishes a new raw image after a clean
-// read-only pass. A failed device run leaves the window for explicit recovery.
+// read-only pass. A failed device run revokes this boot's initialization grant.
 #define _DARWIN_C_SOURCE 1
 #include "q8b_recovery_data.h"
 #include "../package/Q8BRecoveryProgress.h"
@@ -31,6 +31,7 @@
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <sysexits.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TEMPLATE "/System/Library/Templates/Data"
@@ -99,8 +100,9 @@ static bool all_zero(const void *buf, size_t len)
 static bool blank_window(int fd, uint64_t bytes)
 {
     const size_t chunk = 1U << 20;
-    unsigned char *buf = malloc(chunk);
-    if (!buf) return false;
+    void *buffer = NULL;
+    if (posix_memalign(&buffer, Q8B_BLOCK, chunk)) return false;
+    unsigned char *buf = buffer;
     bool blank = true;
     for (uint64_t pos = 0; pos < bytes; pos += chunk) {
         size_t len = bytes - pos < chunk ? bytes - pos : chunk;
@@ -115,9 +117,11 @@ static bool blank_window(int fd, uint64_t bytes)
             blank = false;
             break;
         }
-        if ((pos + len) % (UINT64_C(8) << 30) == 0)
+        if ((pos + len) % (UINT64_C(8) << 30) == 0 || pos + len == bytes) {
+            progress("blank-window", (uint32_t)((pos + len) / Q8B_BLOCK));
             fprintf(stderr, "q8b-data stage=blank-window scanned=%" PRIu64 " bytes=%" PRIu64 "\n",
                     pos + len, bytes);
+        }
     }
     free(buf);
     return blank;
@@ -632,6 +636,7 @@ struct session {
     struct stat backing;
     io_service_t provider;
     uint64_t store_id, attempt;
+    pid_t tool_pid;
     bool attached, attach_succeeded, mounted, started, pinned;
 };
 
@@ -855,11 +860,34 @@ static bool find_volume(struct session *s, bool readonly)
     return ok;
 }
 
+// Only a terminal wait status proves the tool has stopped using the volume.
+static int wait_tool(struct session *s, int *status, uint64_t deadline, bool cancellable)
+{
+    for (;;) {
+        pid_t child = waitpid(s->tool_pid, status, WNOHANG);
+        if (child < 0 && errno != EINTR) return errno;
+        if (child == s->tool_pid && (WIFEXITED(*status) || WIFSIGNALED(*status))) s->tool_pid = 0;
+        if (cancellable && interrupted) return EINTR;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (now >= deadline) return ETIMEDOUT;
+        if (!s->tool_pid) return 0;
+        uint64_t remaining_us = (deadline - now + 999) / 1000;
+        usleep(remaining_us < 100000 ? (useconds_t)remaining_us : 100000);
+    }
+}
+
 static bool run_tool(struct session *s, char *const argv[], unsigned timeout)
 {
     char temp[PATH_MAX + 8];
     snprintf(temp, sizeof(temp), "TMPDIR=%s", s->work);
     char *const env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", temp, NULL};
+    // An interrupted image run can still detach its own, quiescent backing file.
+    bool detach = s->request.image && !strcmp(argv[0], HDIUTIL) && !strcmp(argv[1], "detach");
+    if (s->tool_pid || (interrupted && !detach)) {
+        errno = s->tool_pid ? EBUSY : EINTR;
+        return false;
+    }
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + timeout * NSEC_PER_SEC;
     pid_t pid;
     int error = posix_spawn(&pid, argv[0], NULL, NULL, argv, env);
     if (error) {
@@ -867,17 +895,16 @@ static bool run_tool(struct session *s, char *const argv[], unsigned timeout)
         return false;
     }
     int status;
-    for (unsigned i = 0;; ++i) {
-        pid_t child = waitpid(pid, &status, WNOHANG);
-        if (child == pid) break;
-        if (child < 0 && errno != EINTR) return false;
-        if (i == timeout * 10) {
+    s->tool_pid = pid;
+    error = wait_tool(s, &status, deadline, !detach);
+    if (error) {
+        if (s->tool_pid && (error == ETIMEDOUT || error == EINTR)) {
             kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            errno = ETIMEDOUT;
-            return false;
+            wait_tool(s, &status, clock_gettime_nsec_np(CLOCK_MONOTONIC) + NSEC_PER_SEC, false);
         }
-        usleep(100000);
+        if (s->tool_pid) fprintf(stderr, "tool=%s unreaped=%d\n", argv[0], pid);
+        errno = error;
+        return false;
     }
     if (WIFEXITED(status) && !WEXITSTATUS(status)) return true;
     fprintf(stderr, "tool=%s status=%d\n", argv[0], status);
@@ -936,12 +963,14 @@ static bool mount_matches(const struct session *s, bool readonly, bool ignore_ow
            !!(fs.f_flags & MNT_RDONLY) == readonly;
 }
 
+static bool volume_unmounted(const struct session *s);
+
 static bool mount_data(struct session *s, bool readonly)
 {
     if (s->request.image) {
         if (!attach_image(s, readonly ? READ_TREE : WRITE_TREE) || !find_volume(s, readonly)) return false;
     } else {
-        if (!find_volume(s, false)) return false;
+        if (!find_volume(s, false) || !volume_unmounted(s)) return false;
         char *opts = readonly ? "ro,nobrowse,owners" : "rw,nobrowse,owners";
         s->mounted = true;
         if (!run_tool(s, (char *[]){MOUNT, "-o", opts, s->volume, s->mount, NULL}, 90)) return false;
@@ -961,6 +990,7 @@ static bool volume_unmounted(const struct session *s)
 
 static bool release_data(struct session *s)
 {
+    if (s->tool_pid) return false;
     if (s->request.image) return detach_image(s);
     if (!s->mounted) return true;
     struct statfs fs;
@@ -1006,12 +1036,30 @@ static bool discard_index(struct session *s)
     return true;
 }
 
+// The raw character node avoids a 16 KiB buffer-cache read for every page
+// of a full-sized namespace. Never derive a new device from a guessed number.
+static int open_store(const struct session *s, bool raw)
+{
+    if (!raw) return open(s->store, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat block, character;
+    if (lstat(s->store, &block) || !S_ISBLK(block.st_mode)) return -1;
+    char path[80];
+    int n = snprintf(path, sizeof(path), _PATH_DEV "r%s", s->store + strlen(_PATH_DEV));
+    if (n <= 0 || n >= (int)sizeof(path)) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    if (!fstat(fd, &character) && S_ISCHR(character.st_mode) &&
+        minor(character.st_rdev) == minor(block.st_rdev)) return fd;
+    close(fd);
+    return -1;
+}
+
 static bool check_device(struct session *s, bool fresh)
 {
     io_service_t media = resolve_store(s, fresh, s->request.image && !fresh);
     if (!media) return false;
     IOObjectRelease(media);
-    int fd = open(s->store, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open_store(s, fresh && !s->request.image);
     if (fd < 0) return false;
     uint32_t sector;
     uint64_t sectors;
@@ -1200,6 +1248,7 @@ static io_service_t recovery_provider(void)
 
 static bool discover_window(struct session *s)
 {
+    const struct data_request requested = s->request;
     s->provider = recovery_provider();
     if (!s->provider) return false;
     io_service_t media = only_child(s->provider, "IOMedia");
@@ -1208,7 +1257,7 @@ static bool discover_window(struct session *s)
     struct data_request *r = &s->request;
     r->initialize = true;
     r->device = s->discovered;
-    r->work = RAM_DATA;
+    r->work = requested.initialize ? requested.work : RAM_DATA;
     bool ok = !IORegistryEntryCreateCFProperties(s->provider, &grant, NULL, 0) &&
               !IORegistryEntryCreateCFProperties(media, &props, NULL, 0) &&
               !IORegistryEntryGetRegistryEntryID(media, &r->registry_id) &&
@@ -1216,6 +1265,9 @@ static bool discover_window(struct session *s)
               integer(props, CFSTR("Size"), &r->bytes) &&
               string_value(props, CFSTR(kIOBSDNameKey), s->discovered, sizeof(s->discovered)) &&
               store_matches(s, media, true, false);
+    if (ok && requested.initialize)
+        ok = !strcmp(requested.device, r->device) && requested.registry_id == r->registry_id &&
+             requested.first == r->first && requested.bytes == r->bytes;
     if (props) CFRelease(props);
     if (grant) CFRelease(grant);
     IOObjectRelease(media);
@@ -1225,7 +1277,7 @@ static bool discover_window(struct session *s)
 static bool current_grant(const struct session *s)
 {
     uint64_t attempt;
-    if (interrupted || s->mounted || s->attached || !recovery_boot(false, &attempt) ||
+    if (interrupted || s->tool_pid || s->mounted || s->attached || !recovery_boot(false, &attempt) ||
         attempt != s->attempt) return false;
     io_service_t current = recovery_provider();
     if (!current) return false;
@@ -1238,16 +1290,17 @@ static bool current_grant(const struct session *s)
     return same;
 }
 
-static bool complete_job(struct session *s)
+static bool close_job(struct session *s, bool success)
 {
-    if (!current_grant(s) || !find_volume(s, false) || !volume_unmounted(s)) return false;
+    if (success && (!current_grant(s) || !find_volume(s, false) || !volume_unmounted(s))) return false;
 
     // Preserve all 64 attempt bits even when the high bit is set.
     CFNumberRef value = CFNumberCreate(NULL, kCFNumberSInt64Type, &s->attempt);
     if (!value) return false;
-    kern_return_t status = IORegistryEntrySetCFProperty(s->provider, CFSTR("Q8BRecoveryComplete"), value);
+    CFStringRef property = success ? CFSTR("Q8BRecoveryComplete") : CFSTR("Q8BRecoveryAbort");
+    kern_return_t status = IORegistryEntrySetCFProperty(s->provider, property, value);
     CFRelease(value);
-    if (status) fprintf(stderr, "Q8BRecoveryComplete status=0x%x\n", status);
+    if (status) fprintf(stderr, "Q8BRecovery close success=%d status=0x%x\n", success, status);
     return status == KERN_SUCCESS;
 }
 
@@ -1344,7 +1397,7 @@ static int run_data(struct session *s)
         fprintf(stderr, "q8b-data stage=cleanup retained=%s\n", s->work);
         return EX_TEMPFAIL;
     }
-    if (!result && s->provider && !complete_job(s)) {
+    if (!result && !s->request.image && (!s->provider || !close_job(s, true))) {
         fprintf(stderr, "q8b-data stage=complete error=%d action=recover\n", EX_IOERR);
         return EX_IOERR;
     }
@@ -1388,8 +1441,8 @@ static int run_lab(const char *parent_dir, const char *source)
     return result;
 }
 
-// Keep the claim on the volatile boot volume for the lifetime of this boot,
-// even after a failed run or a launchd restart.
+// All device entry points share the claim on the volatile boot volume, even
+// after a failed run or a launchd restart with an unreaped tool.
 static bool claim_startup(int ram, const char *mode)
 {
     int fd = openat(ram, ".q8b-recovery-started", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -1457,7 +1510,6 @@ int main(int argc, char **argv)
         }
         progress("startup", 0);
         lab = recovery_boot(true, &s.attempt);
-        provision = !lab;
     }
     if ((!startup || !lab) && !recovery_boot(lab, &s.attempt)) {
         progress("bootargs", EX_NOPERM);
@@ -1486,15 +1538,23 @@ int main(int argc, char **argv)
         progress("console", (uint32_t)errno);
         fprintf(stderr, "q8b-data stage=console errno=%d\n", errno);
         result = EX_UNAVAILABLE;
-    } else if (provision && !discover_window(&s)) {
+    } else if (!lab && !discover_window(&s)) {
         progress("discovery", EX_NOPERM);
         fprintf(stderr, "q8b-data stage=discovery error=%d\n", EX_NOPERM);
         result = EX_NOPERM;
-    } else if (startup && !claim_startup(lock, mode)) {
+    } else if ((startup || !lab) && !claim_startup(lock, mode)) {
         progress("startup-claim", (uint32_t)errno);
         fprintf(stderr, "q8b-data stage=startup-claim errno=%d\n", errno);
         result = EX_NOPERM;
-    } else result = lab ? run_lab(RAM_DATA, TEMPLATE) : run_data(&s);
+    } else if (lab) {
+        result = run_lab(RAM_DATA, TEMPLATE);
+    } else {
+        // Discovery can retain a provider even when the request mismatches.
+        // Only the holder of this boot's claim may abort the original attempt.
+        result = run_data(&s);
+        if (result && !close_job(&s, false))
+            fprintf(stderr, "q8b-data stage=abort error=%d action=recover\n", result);
+    }
     if (s.provider) IOObjectRelease(s.provider);
     close(lock);
     if (console >= 0) {

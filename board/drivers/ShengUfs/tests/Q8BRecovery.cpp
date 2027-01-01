@@ -252,6 +252,7 @@ static void start (NativeUfsData &disk)
   reset ();
   assert (root () && !native_ufs_store_gpt_check () && disk.start (&provider));
   assert (disk.properties.at ("Q8BRecoveryInitialize") == kOSBooleanTrue);
+  assert (disk.properties.at ("autodiskmount") == kOSBooleanFalse);
   assert (disk.numbers.at ("Q8BRecoveryFirstBlock").value == original.first);
   assert (disk.numbers.at ("Q8BRecoveryBlockCount").value == original.blocks);
   assert (!native_q8b_apfs_active () && !native_ufs_store_mode () && !native_data_persist_state);
@@ -283,6 +284,21 @@ static void testBlank ()
   primary.back () ^= 1;
   changed.stop (&provider);
   changed.free ();
+  NativeUfsData partial;
+  start (partial);
+  scan (partial);
+  assert (!transfer (partial, 0, 1, true) && gStoreOpen);
+  OSDictionary cancel;
+  OSNumber job;
+  job.bits = 64;
+  job.value = original.attempt ^ 1;
+  cancel.entries["Q8BRecoveryAbort"] = &job;
+  assert (partial.setProperties (&cancel) == kIOReturnNotPermitted && gStoreOpen);
+  job.value = original.attempt;
+  assert (partial.setProperties (&cancel) == kIOReturnSuccess);
+  assert (!gStoreOpen && !receipts && !partial.properties.count ("Q8BRecoveryInitialize"));
+  assert (transfer (partial, 1, 1, true) && complete (partial));
+  partial.free ();
 }
 
 static void testSeal ()

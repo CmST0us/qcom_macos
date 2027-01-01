@@ -17,14 +17,21 @@ struct recovery_io {
     EFI_STATUS (*flush)(void);
     EFI_STATUS (*revalidate)(const struct q8b_recovery_disk *selection);
     const struct recovery_identity *identity;
+    EFI_STATUS (*pace)(UINT64 completed_blocks);
 };
 
 void nvme_digest(const void *src, UINTN bytes, UINT8 out[32]);
 int recovery_installed(EFI_BOOT_SERVICES *bs, const struct q8b_recovery_disk *disk,
                        const struct recovery_io *io);
-int recovery_has_files(EFI_BOOT_SERVICES *bs, EFI_HANDLE image, const struct q8b_recovery_disk *disk,
+int recovery_has_files(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, struct q8b_recovery_disk *disk,
                        const struct recovery_io *io);
 EFI_STATUS recovery_local(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, UINT32 mode,
                           const struct q8b_recovery_disk *disk, const struct recovery_io *io);
+#ifdef Q8B_RECOVERY_RESET
+int recovery_reset_probe(EFI_BOOT_SERVICES *bs, EFI_HANDLE image, const struct q8b_recovery_disk *disk,
+                         const struct recovery_io *io);
+EFI_STATUS recovery_reset_data(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, UINT32 mode, int source,
+                               const struct q8b_recovery_disk *disk, const struct recovery_io *io);
+#endif
 
 #endif

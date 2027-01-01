@@ -2,6 +2,7 @@
 #define Q8B_BOOT_LOG_READER_H
 
 #include "../fastboot/fb_uefi_ext.h"
+#include "../../board/package/Q8BRecoveryTransaction.h"
 
 /* The release GPT and the native UFS reader both allow 128 entries. */
 enum { BOOT_LOG_GPT_ENTRIES = 128, Q8B_LUN_BLOCKS = 31246336, Q8B_ROOT_BLOCKS = 4297728 };
@@ -206,6 +207,7 @@ struct boot_log_media {
     UINT64 last_lba;             /* Physical namespace LBA, not a 4 KiB index. */
     const char *stage;
     int verified;
+    int recovery_pending;
 };
 
 /* The 260818 firmware prefixes its PCIe hierarchy with a VenHw node.
@@ -468,6 +470,19 @@ static EFI_STATUS boot_log_read_disk(EFI_BOOT_SERVICES *bs, const struct boot_lo
         if (status == EFI_SUCCESS &&
             !boot_log_check_layout(bs, header, data, last, 1, backup, edges, media->nvme))
             status = EFI_UNSUPPORTED;
+    }
+    if (status == EFI_SUCCESS && media->nvme) {
+        /* An existing ESP survives a Data reset. Mounting the new container
+         * before FINISH can change the checkpoint that READY sealed. Leave
+         * even a torn job to Recovery, and tolerate unrelated guard bytes
+         * from older installations which never initialized this page. */
+        media->stage = "recovery";
+        status = boot_log_disk_read(disk, &original, Q8B_RECOVERY_TXN_BLOCK * scale,
+                                    sizeof(struct q8b_recovery_transaction), data);
+        if (status == EFI_SUCCESS && boot_log_equal(data, Q8B_RECOVERY_MAGIC, sizeof(Q8B_RECOVERY_MAGIC) - 1)) {
+            media->recovery_pending = 1;
+            status = EFI_NOT_READY;
+        }
     }
     if (status == EFI_SUCCESS) {
         media->stage = "log";

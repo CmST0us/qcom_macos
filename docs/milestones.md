@@ -1421,3 +1421,15 @@ QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘�
 | 513 MiB | 131,328 | 同一套检查通过 |
 
 两次均从只读 System 的 `System/Library/Templates/Data` 取完整目录树，校验权限、属主、ACL、链接和扩展属性，固定模板摘要为 `1c69340c75ca59a9912b96ac16112bdd37a7f602ce4b6844c22a946531f509c3`。串口依次返回 `verified value=65536`、`verified value=131328`、`complete value=2` 和 `restart value=1`，随后重新进入 UEFI Shell。现场摘要保存在 `out/reports/recovery-apfs-lab.log`。这轮的制卷对象均为 RAM 内的文件。外部介质和实盘安装分别记录。
+
+## 全尺寸离线安装与引导修复
+
+2027-01-01，[全尺寸 QEMU 回归](../scripts/50-verify/verify-qemu-release-media.py)使用交付镜像的写时复制副本。保留正式 System、启动载荷与目录结构，用仿真 Recovery 和测试 DarwinBoot 接管硬件交接。测试固件关闭零片跳过优化，模拟盘预先污染全零片，并通过 QMP 复核实际写入量。
+
+| 步骤 | 首轮实测 |
+|---|---|
+| 写入和准备 | 2,099 片 SHNGROOT 全量校验，连同 Data 清零与事务页写入 18,141,429,760 字节。System SHA-256 为 `35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199` |
+| 跨重启交接 | 宿主写入 513 MiB APFS 样本并模拟 READY。再次从维护盘启动后写入 218,142,208 字节，核对 EFI、双 GPT 和已清除的事务页 |
+| 整区修复 | 清空完整 512 MiB ESP 后修复，实际写入 218,103,808 字节。EFI SHA-256 回到 `f71ff1bf5d7ab4b30bbcaaa3322c0fd6efddab8788eb3f049752d648757d198e`，System、Data 和保留区独立回读一致 |
+
+同版 `2027010101` 的独立双槽 ESP、完整盘和修复盘分别构建，三份启动镜像与三份更新载荷逐字节比对通过。两份 FAT 的一致性复核放在目录时间归一化和同步之后。macOS 宿主与无网络的只读 Linux 容器只挂载制盘 ZIP 和待验目录，三个目录分别通过 `--verify-only`。实体 USB 启动、板端原生制卷和双槽实机验收各自记录。

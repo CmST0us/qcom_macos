@@ -1,66 +1,156 @@
 # Q8B 独立安装与恢复
 
-原厂 SPI UEFI 从外部 GPT 盘的 FAT32 分区读取 `EFI/BOOT/BOOTAA64.EFI`。支持 J3 上唯一的 NVMe，块长可为 512 B 或 4096 B。UFS 目前只列出设备线索。实际验证范围见[路线图](./storage-roadmap.html)和[实测记录](./milestones.md#板端-apfs-隔离制卷)。
+本指南适用于 Radxa Dragon Q8B、macOS 27.3（`26C5035r`）和 GPT v3。Recovery 的写入目标是 **J3 上唯一可识别的 NVMe 命名空间**，原生扇区可为 512 B 或 4096 B。UFS 目前仅供探测。
+
+**2027-01-01 验收进度**　Q8B 已在 RAM 中用 256 MiB 和 513 MiB 两个文件完成原生 APFS 制卷、模板恢复、`fsck_apfs -n` 和只读重挂核验。SN530 的 493.93 GB Data 正在板端制卷。实体 U 盘从制盘、冷启到独立装机和修复的全流程，以及双槽试启动和断电回退，均待真机验收。见[实测记录](./milestones.md#板端-apfs-隔离制卷)和[安装与恢复路线图](./storage-roadmap.html)。
 
 ## 选择交付件
 
-| 构建目标 | 目录 | 用途 |
-|---|---|---|
-| `recovery-media` | `out/recovery/install` | 离线首装、检查和修复。完整系统和板端制卷环境，建议 32 GB 以上 U 盘 |
-| `recovery-rescue` | `out/recovery/rescue` | 同版本系统核验和重建 EFI。只携带启动镜像和系统摘要表 |
-| `recovery-minimal` | `out/recovery/minimal` | 单独启动有线接收端。主机提供匹配的完整套件 |
-| `recovery-kit` | `out/recovery/wired` | 绑定实际盘容量的有线过渡套件，含主机程序、EFI、System 和匹配的空白卷 |
+| 目的 | 领取的文件或目录 | 板端操作 |
+| --- | --- | --- |
+| 空盘首装或整盘重装 | `install/` 完整盘，建议用 32 GB 以上 U 盘 | `3` 擦除 J3。板端制卷后重启，再选 `8` |
+| 检查已有安装、恢复损坏的 EFI 系统分区（ESP） | 同版 `rescue/` 或 `install/` | `2` 只读检查，`4` 重建整个 ESP |
+| 同一 System 下更新或切回启动组件 | 已初始化双槽的 J3 和同版 `rescue/` 或 `install/` | `U` 需要介质携带另一 `boot_version`，`R` 使用盘内保留版 |
+| 保留单槽启动环境，清除全部账户与文件 | 同版 `Q8BResetData.efi`，放在目标 J3 的 ESP 上 | `9` 重置 Data，重启后重开同一文件选 `8` |
+| 通过有线网络安装或更新 | 板端用 `minimal/`，主机用匹配盘容量的整个 `wired/` 目录 | `5` 擦除 J3，`6` 更新整个 ESP |
 
-构建命令相对工程根。已有常驻交付目录时可加 `--release-dir` 复用。构建完整盘时可用 `--recovery-source` 指定配有同名 JSON 索引的系统 `.simg.xz`。构建机逐帧展开并验证，与原始 SHNGROOT 共用同一份摘要表。完整盘命令省略 `--recovery-data` 时自动加入板端制卷工具。
+先备份所需文件。**`3` 和 `5` 会替换 J3 的分区、System、Data 和 EFI，`9` 会清空 Data 中的所有账户和文件。** 需要保留个人文件时，按故障范围选检查、EFI 修复或双槽切换。
+
+## 制作和启动维护盘
+
+把 `Q8B-Recovery-USB.zip` 和所选的 `install/`、`rescue/` 或 `minimal/` 目录并排放在电脑上。每个镜像目录都应含 `Q8B-Recovery.img`、`release.json` 和 `SHA256SUMS`。从 ZIP 所在目录用 Python 3.9+ 直接运行 ZIP。以下以 `install` 为例，制作其他盘时同步替换每条命令的 `--release` 值。
+
+1. 先核对 `release.json` 的 `kind`、`system_build`、`data_mode`、`bytes` 和可选的 `boot_version`。运行离线校验，核对输出的镜像 SHA-256 和双槽版本号。
+
+   ```sh
+   python3 -I -B Q8B-Recovery-USB.zip --release install --verify-only
+   ```
+
+2. 接入容量至少为 `bytes` 的外接可移动 USB 整盘，卸载其所有分区，保留连接。工具要求 512 B 逻辑扇区、唯一设备身份和独占读写权限。macOS 通过磁盘工具和 IOKit 确认设备，Linux 需要可解析的本机块设备及 `diskseq`，Windows 需要 RAW 无分区盘。预览只列出符合条件的设备。
+
+   ```sh
+   python3 -I -B Q8B-Recovery-USB.zip --release install --dry-run
+   ```
+
+3. **写入会覆盖选中的 U 盘。** 对照型号、序列号和容量，将 `NAME`、`ID`、`BYTES` 分别换成本次预览中的整盘名、`id=` 值和整盘 `bytes=` 值。重新插拔或换镜像后重新预览。
+
+   ```sh
+   python3 -I -B Q8B-Recovery-USB.zip --release install --write --target NAME --confirm-id ID --confirm-bytes BYTES
+   ```
+
+4. 工具按实盘容量重算保护 MBR、备 GPT 位置与校验值，刷新并回读。看到 `Verified all written bytes and both GPTs` 后安全弹出，接到 Q8B 的 USB 主机端口。在原厂 UEFI 中选择外部盘的 ARM64 默认入口 `EFI/BOOT/BOOTAA64.EFI`。若只枚举到内置 SSD，先检查外部介质识别和启动入口。
+
+[维护菜单](../firmware/recovery/menu.c)只显示当前可用的操作。核对型号、NSID、扇区大小与总数、Disk ID、Data 容量和 LBA 范围。用键盘或串口输入快捷键后按回车，确认词逐项输入并各按一次回车。有图形和指针时可点选操作、Next 和屏幕键盘。确认中按 Esc 取消，主菜单按 `0` 或 Esc 退出，`1` 重新探测。无合格目标或目标有歧义时只可重探或退出。操作返回 UEFI 后，要继续维护就重新打开对应的 EFI。
+
+## 离线首装
+
+先核对 `install` 的 `data_mode`。以下流程适用于默认的 `on-board`，预制卷按本节末尾的分支操作。板端制卷需要识别 NVMe 控制器，离线文件必须来自启动 Recovery 的外部卷。
+
+1. 从完整盘启动，确认显示 `Offline FAT (on-board APFS)`。确认备份后选 `3`，输入 `J3` → `ERASE` → `Y`。固件先校验启动镜像、恢复环境和全部 System 来源。System 分成 17 个至多 1 GiB 的文件，按 8 MiB 分片校验，写入有差异的片段后刷新并回读。
+2. 保持供电和 U 盘连接。固件先使旧 ESP 失效，写入 System、清理日志头和整个 Data 范围，再在 System 保护区末页写入 `PREPARED`。看到 `clearing Data` 时每个点代表处理了 1 GiB。
+3. 独立 XNU 用 RAM Data 运行，将目标 Data 单独交给[制卷程序](../board/runtime/q8b_recovery_data.c)。对目标全范围核零后执行 `newfs_apfs`，从只读 System 恢复目录模板，卸载后检查 APFS 检查点并运行 `fsck_apfs -n`，再只读重挂核对内容、属主和权限。卸载并关闭写入后，内核把新容器首块摘要写进 `READY` 记录并请求重启。
+4. **再次从同一完整盘启动。** 看到 `Data ready` 时，`8` 是唯一写入选项。选 `8`，输入 `J3` → `FINISH`。[固件](../firmware/recovery/media.c)复核事务、盘身份、System、启动镜像及 APFS 容器首块（NXSB），依次发布 EFI、备 GPT、主 GPT，回读通过后清除事务记录。
+5. 等待 `Recovery: complete` 和 `Q8B result 0`。拔下维护盘，断电冷启 J3。用 Apple 设置助理创建首个账户，登录 Finder 后保存文件并记录属主和权限。正常关机再冷启，用原密码登录并核对文件、权限和 Data 容量。
+
+**预制卷分支**　若 `data_mode=prebuilt`，先比对 `data_bytes` 与目标 Data 字节数。匹配且确认可擦除 J3 后选 `3`，输入 `J3` → `ERASE` → `Y`。固件写入预制空白卷，最后写 NXSB，并在本次运行发布 EFI 和双 GPT。成功后直接执行第 5 步。容量不符时降为 EFI 修复模式。`rescue` 只携带启动内容和 System 摘要表，缺少离线首装所需的 System 分段与 Data 来源。
+
+## 检查、修复与双槽切换
+
+- **`2` 只读检查。** 外部盘核验来源启动文件、目标双 GPT、完整 System 和 NXSB。普通单槽逐片比对目标 ESP 与发布镜像，运行时新增的文件也可能引起差异。已绑定双槽时，比对槽和状态页之外的公共区域，核验状态页、稳定槽及已登记的候选或保留版。发布前的 `Data ready` 状态会单独复核来源、System、事务和新卷首块。个人文件需登录后核对。
+- **`4` 重建 ESP。** 仅在已识别安装且同版 System、双 GPT、NXSB 均通过时，选 `4`，输入 `J3` → `EFI`。固件用介质中的整个 `Q8B/BOOT.IMG` 恢复启动区，保留分区表、System 和 Data。核对单槽或双槽格式再确认，原 ESP 上的自定义文件、双槽状态和保留版都会被替换。有线 `6` 同样覆盖整个 ESP。
+- **`7` RAM 制卷实验。** 在已有安装上用 `on-board` 完整盘选 `7`，输入 `J3` → `LAB`。也可从原 J3 ESP 手动执行单文件 `Q8BApfsLab.efi`。两种入口均只读 J3，制卷对象均为 RAM 中的两个文件。
+
+### 双槽更新与回退
+
+双槽共用同一份 System 和 Data。首次从双槽 ESP 启动时，`Q8BSlotStart` 将 A 槽设为稳定版，初始化两份状态页并绑定板卡、磁盘、APFS 容器和本次安装。双槽安装及重建需要可识别的板卡和控制器身份。若出现 `A/B board identity unavailable`，先核对板卡身份，普通单槽可独立使用。
+
+1. 从带另一启动版本的完整盘或修复盘进入 Recovery，选 `U`。核对 `Boot version` 显示的当前值和目标值，输入 `J3` → `UPDATE`。固件校验同版 System、版本号和载荷摘要，写入并回读非活动槽后才登记候选。此操作会覆盖该槽原先保留的版本。看到 `inactive slot verified` 后移除维护盘，冷启 J3。
+2. 在 `Q8BSlotStart` 按回车或等待自动选择，观察 `trial` 或 `stable`。候选最多试启动三次，每次启动前扣减一次。下一次启动时，只有同一次启动的健康回执 `QBH1` 和就绪回执 `QBR1` 同时匹配本次安装、候选槽、版本和尝试代号，候选才转为稳定版。三次均未确认时，下次自动回到原稳定版。试用期间可按 `S` 放弃候选。按 `F` 从 ESP 的公共区域启动独立 USB Fastboot 救援，两份状态页均损坏时仍可使用这条入口。
+3. 新版转为稳定版后，要切回保留版，从外部维护盘选 `R`，核对目标版本并输入 `J3` → `REVERT`。看到 `previous version selected` 后冷启 J3。`R` 使用盘内另一槽已保留的启动组件。
+
+`U` 和 `R` 要求已有有效双槽绑定、状态页正常且没有待决候选。`U` 还要求介质提供与稳定版不同的版本，`R` 要求另一槽有可验证的保留版。菜单缺项时先检查是否已从 J3 完成首次启动、是否仍在试用，以及所选介质的版本。见[菜单探测](../firmware/recovery/slot_media.c)和[试启动判定](../firmware/loader/boot_slots.c)。
+
+## 单文件重置 Data
+
+适用于已有单槽 J3 安装、双 GPT 完好、System 匹配且原 NXSB 有效的情况。重置程序内嵌 System 摘要表和恢复环境，写入范围限于 Data 与相邻的 4 KiB 事务页。双槽绑定了 APFS 容器身份，检测到任一槽文件或状态文件时会拒绝重置。
+
+1. 将同版 `Q8BResetData.efi` 放在目标 J3 的第一个分区（ESP）根目录。通过 UEFI 文件选择器或进入对应的 UEFI Shell 卷后运行 `Q8BResetData.efi`。程序校验自身来源与目标同盘。先选 `2` 核验 GPT、System 和 Data 首块，返回 UEFI 后重新打开此文件。
+2. **确认清除全部账户和文件**，选 `9`，输入 `J3` → `RESET` → `Y`。程序先写 `PREPARED`，再清零整个 Data 分区并启动恢复内核制卷。等待写出 `READY` 并重启。
+3. **在普通系统挂载新卷前，主动回到原 J3 ESP，重新执行同一个 `Q8BResetData.efi`。** 新版 `Q8BStart` 和 `Q8BSlotStart` 识别到[未完成的 Recovery 事务](../firmware/loader/boot_log_reader.h)会拒绝启动普通系统。旧版 ESP 可能直接引导系统，重启时要手动进入 UEFI，避免提前挂载改变已封存的 NXSB。
+4. 看到 `Data ready` 后选 `8`，输入 `J3` → `FINISH`。程序复核 System、新卷和两份原 GPT，仅清除重置记录。确认 `Q8B result 0` 后冷启并重新建账。
+
+## 中断后如何恢复
+
+先记录最后的阶段、错误码、目标盘参数和所用发布版本。重新进入原维护入口，选 `1` 重探。外部首装绑定启动镜像索引，单文件重置绑定内嵌内容摘要，两种入口各自核对[跨重启记录](../firmware/recovery/transaction.h)。
+
+| 现场 | 操作 |
+| --- | --- |
+| 首装在清零或制卷时中断 | `PREPARED` 只表示已准备制卷。核对原完整盘和目标，确认尚未生成 `READY` 且可以再次擦除 J3 后才可重选 `3`。 |
+| 重置显示 `Interrupted reset` | 匹配的 `PREPARED` 允许重新选 `9` 并再次确认，整个 Data 会重新清零。 |
+| 引导器提示 `Recovery pending`，或首装在发布 EFI、GPT 时中断 | 回到原入口，看到 `Data ready` 后选 `8` 完成 `FINISH`。首装允许原双表、仅备表已发布或两表均已发布的状态。重置要求两表都与原记录一致。 |
+| 看到 `Unfinished job` | 找回上次发起事务的恢复程序和配套物料。普通更新、预制卷安装和整区修复会停止，防止覆盖恢复现场。完整板端制卷盘上的 `3` 会清除整盘重新安装。 |
+| 看到 `Invalid Recovery files` | 校验原始三文件目录，重新制作介质。双槽版的 `Q8BMED02` 将 `SLOTS.IDX` 摘要绑定到介质头，缺失或混用索引都会停止。 |
+| 看到 `A/B preflight failed` | 检查固件能否报告板卡身份、SSD 控制器身份和匹配的索引。需要单槽首装时选择省略 `--boot-version` 的完整盘。 |
+| 预期有 `8` 却未出现，或显示 `Reset unavailable`、校验失败 | 停止写入，核对介质、同一份 EFI、控制器、NSID、容量、GPT 和 NXSB。保留现场，禁止手工清除事务页或用擦盘代替续接。 |
+| 已完成安装，只有 ESP 损坏 | 从同版外部盘核对后用 `4`。System、分区表或 Data 首块损坏时先保全数据，EFI 修复只覆盖启动区。 |
+
+## 有线安装与更新
+
+把整个 `wired/` 目录复制到主机，保留 `Q8B-Recovery.zip`、`recovery.json`、`SHA256SUMS`、`Q8BRecovery.efi`、`esp.img`、`userdata-root.img` 和 `macos-data.simg`。从该目录运行下列命令。`verify` 核对发布清单、文件和空白卷。两条预演命令使用模拟 Disk ID，在本地生成并检查计划。
 
 ```sh
-./unixnu build recovery-media --backend host
-./unixnu build recovery-minimal recovery-rescue --backend host
-./unixnu build recovery-lab --backend host
-./unixnu build qemu-recovery --backend host
-```
-
-## 制作 U 盘
-
-分发所选目录中的 `Q8B-Recovery.img`、`release.json` 和 `SHA256SUMS`，配合独立制盘工具使用。开发者可从源码生成工具 ZIP。下例把工具放在交付目录旁边，后三条命令可以在只有 Python 和交付件的电脑执行。
-
-```sh
-python3 -I -B scripts/40-deploy/write-recovery-usb.py --package out/recovery/Q8B-Recovery-USB.zip
-cd out/recovery
-python3 -I -B Q8B-Recovery-USB.zip --release install --verify-only
-python3 -I -B Q8B-Recovery-USB.zip --release install --dry-run
-```
-
-**写入会覆盖选中的 U 盘。** 对照预览中的设备名、连接身份和容量，卸载分区后再次预览，用本次输出替换下面三个占位符。工具只接受独占的外接可移动 USB 整盘，要求 512 B 逻辑扇区。Windows 还要求 RAW 无分区介质。macOS 使用磁盘工具与 IOKit 共同识别，Linux 校验块设备、挂载和连接代次。需要已有原始设备读写权限。
-
-```sh
-python3 -I -B Q8B-Recovery-USB.zip --release install --write --target NAME --confirm-id ID --confirm-bytes BYTES
-```
-
-制盘程序先校验镜像、FAT 和载荷，写入时按实盘容量重算保护 MBR、备表位置与 CRC。运行结束会重新读取写入内容和主备 GPT。安全弹出后接到 Q8B 的 USB 主机端口，从原厂 UEFI 选择这张盘的 ARM64 启动入口。
-
-## 离线安装
-
-1. 查看型号、容量、命名空间和预计 Data 范围。无盘、双盘或容量不合格时只允许重探或退出。使用键盘、串口或可用的指针设备选择操作。
-2. **首次安装会清空 J3 上全部账户、文件和分区。** 选择 3，依次输入 `J3`、`ERASE`、`Y` 并分别回车。确认前可按 Esc 返回。系统分为 17 个 FAT 文件，每个文件至多 1 GiB。固件先核验整个来源，再逐片写入、刷新和回读。
-3. 保持 U 盘连接。固件核对控制器和双 GPT 的原始状态，在 System 末端保护区记录 PREPARED。独立 XNU 将恢复环境自身挂在 RAM Data，将目标盘的剩余 Data 暴露为独立设备。全范围核零完成后，原生程序执行 `newfs_apfs`、恢复对应版本的目录模板、卸载、`fsck_apfs -n` 和只读重挂验证。完整通过后封闭写窗口，写入 READY 并重启。
-4. 再次从同一 U 盘启动，确认目标后选 8，输入 `J3` 和 `FINISH`。固件核对上次安装标识、System、APFS 首块和启动版本，发布 EFI、备 GPT、主 GPT，回读完成后清除事务。已发布备表时可重新进入此步。
-5. 完成后拔下 U 盘，冷启动，在 Apple 设置助理创建本地账户。用同一账户再启动登录，验证持久化文件和权限。
-
-## 检查、修复和有线维护
-
-- 操作 1 重探，2 只读比对发布镜像与磁盘。7 在已安装系统上进行两次 RAM 文件制卷实验，确认词为 `J3`、`LAB`。单文件实验程序 `build/firmware/Q8BApfsLab.efi` 也可在原 J3 ESP 上手动执行。
-- 操作 4 使用同版外部介质重新写入 EFI，确认词为 `J3`、`EFI`。固件先比对双 GPT、System 和 Data 首块。System 不匹配或 Data 头无效时停止。此操作仅修复启动文件。
-- 操作 5 和 6 分别提供有线首装和有线更新。接收端监听 TCP4 端口 54572。主机须使用刚刚探测的 `--disk` 和板端 IP，地址经转换时显式提供 `--peer-ip`。按提示在板端确认计划摘要，等板端监听就绪再在主机继续。TCP Fastboot 使用独立的 5554 端口。
-
-以下有线套件构建示例对应 512 B × 1,000,215,216 的 SN530，需先准备匹配的原生 APFS 稀疏空白卷。复制整个 `wired` 目录后可独立预演。保留账户和文件时选择 `update`。
-
-```sh
-./unixnu build recovery-kit --recovery-disk 512:1000215216 --recovery-data build/recovery/blank-493929627648.simg
-cd out/recovery/wired
+python3 -I -B -S Q8B-Recovery.zip verify
 python3 -I -B -S Q8B-Recovery.zip install --dry-run
 python3 -I -B -S Q8B-Recovery.zip update --dry-run
-python3 -I -B -S Q8B-Recovery.zip update --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes
 ```
 
-若中途停电，重新进入维护盘并核对盘型和状态。只有匹配当前介质、设备身份和 APFS 首块的 READY 允许继续发布。PREPARED 表示尚未确认新卷；若重新执行首装，会再次清空目标。系统与 EFI 全量回读失败时保留现场，使用同版本介质重新检查。
+1. 按[有线网口设置](../README.md#j3-nvme-系统盘)配置 UEFI IPv4。从 `minimal` 启动，或将套件的 `Q8BRecovery.efi` 放到外部 FAT 卷的 `EFI/BOOT/BOOTAA64.EFI` 后启动。完整盘和修复盘也提供有线菜单。每次操作都重新探测，核对 `recovery.json` 的扇区大小、总数及 Data 容量。
+2. 将 `BOARD_IP` 换成板端 IPv4，`SIZE:COUNT:FINGERPRINT` 换成本次探测输出的完整 `--disk` 值。源地址经过转换时追加 `--peer-ip HOST_IP`，填写板端看到的主机 IPv4。按目的只执行一条写入命令。
+
+   | 目的 | 主机命令 | 主机确认 | 板端操作与确认 |
+   | --- | --- | --- | --- |
+   | 擦除 J3 首装 | `python3 -I -B -S Q8B-Recovery.zip install --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes` | `ERASE J3` | `5`，`J3` → `ERASE` → `Y` |
+   | 保留账户更新 EFI | `python3 -I -B -S Q8B-Recovery.zip update --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes` | `UPDATE EFI` | `6`，`J3` → `EFI` |
+
+3. 在主机核对 Disk ID 并输入确认词。选对应板端操作后，先按主机提示依次输入 Board IPv4、Host IPv4 和 64 位十六进制 Plan SHA-256，再输入表中的板端确认词。看到 `Q8B listening 54572` 后才在主机按回车。Recovery 使用 TCP4 54572，TCP Fastboot 使用 5554。
+4. 等待主机 `PASS  UEFI verified` 和板端 `Q8B result 0`，移除维护盘后冷启。有线首装使用预制卷，一次完成发布。若断线，板端可能仍在完成已确认的写入，先查看板端结果，再重新探测并生成计划。
+
+## 开发者构建与交付核验
+
+命令相对工程根。按[构建说明](../README.md#构建)准备同版原件与工具。以下两条构建命令按启动布局选一条，默认都发布到 `./out/recovery/install/` 和 `./out/recovery/rescue/`。保留多套交付件时用 `--out-dir` 指定不同输出根。
+
+```sh
+# 默认单槽
+./unixnu build recovery-media recovery-rescue --backend host
+
+# 同一 System 的双槽完整盘和修复盘
+./unixnu build recovery-media recovery-rescue --backend host --boot-version 2027010101
+```
+
+- [构建计划](../scripts/lib/build_plan.py)会为以上两种镜像和 `recovery-minimal` 自动构建 `recovery-writer`，输出 `./out/recovery/Q8B-Recovery-USB.zip`。单独取制盘工具时运行 `./unixnu build recovery-writer --backend host`。
+- 默认单槽清单省略 `boot_version`。显式传入 `--boot-version N` 时用非零无符号 64 位整数标识启动组件。完整盘和修复盘均内置双槽 `Q8B/BOOT.IMG`、`Q8B/SLOTS.IDX` 和 192 MiB 的 `Q8B/UPDATE.BIN`。发下一版时用新版本号构建 `recovery-rescue` 即可供 `U` 使用。
+- `--release-dir` 可复用含 `esp.img`、`esp.json` 的正式发布目录。已有同版系统分段目录或配有同名 `.simg.json` 索引的 `.simg.xz` 时，指定 `--recovery-source` 即可省去构建机上的原始 SHNGROOT。修复盘还可直接读取该版本的 `SYSTEM.IDX`。完整盘默认包含板端制卷环境，追加 `--recovery-data` 可改用匹配容量的预制空白卷。有线套件和单文件重置程序仍需原始 SHNGROOT。
+
+最小盘输出到 `./out/recovery/minimal/`。两个单文件程序分别输出到 `./build/firmware/Q8BApfsLab.efi` 和 `./build/firmware/Q8BResetData.efi`。单独生成的 `./out/recovery/slots/esp.img` 和 `./out/recovery/slots/UPDATE.BIN` 供开发者核对。用户制盘使用上面的三文件目录和制盘 ZIP。
+
+```sh
+./unixnu build recovery-minimal --backend host
+./unixnu build recovery-lab recovery-reset --backend host
+./unixnu build boot-slots boot-update --backend host --boot-version 2027010101
+```
+
+有线套件输出到 `./out/recovery/wired/`。以下示例仅适用于 1,000,215,216 个 512 B 扇区、Data 为 493,929,627,648 字节的 SN530。若已有该盘匹配的空白卷，直接执行第二条。新制卷在 macOS 上执行第一条，指定尚不存在的输出路径。
+
+```sh
+python3 -I -B ./scripts/30-storage/build-apfs-data.py --data-bytes 493929627648 --output ./build/recovery/blank-493929627648.simg
+./unixnu build recovery-kit --backend host --recovery-disk 512:1000215216 --recovery-data ./build/recovery/blank-493929627648.simg
+```
+
+### 验证范围
+
+| 检查 | 可以确认的内容 |
+| --- | --- |
+| [制盘 ZIP](../scripts/lib/recovery_usb.py) 的 `--verify-only` | 离线核验清单、镜像 SHA-256、双 GPT、FAT、ARM64 入口和对应模式的载荷。双槽另查索引、组件摘要及更新文件与槽 A 的一致性。当前 `2027010101` 完整盘为 18,546,163,712 字节，修复盘为 742,391,808 字节。最小盘为 538,968,064 字节。实际交付以随包清单为准。 |
+| [有线 ZIP](../scripts/lib/recovery_kit.py) 的 `verify` 与 `--dry-run` | 上述 SN530 套件首装和更新预演分别核对 2,176 和 2,165 条记录。真实盘身份、网络握手与实盘回读在板端连接后核验。 |
+| `./unixnu build qemu-recovery qemu-reset qemu-slots qemu-slot-update --backend host` | 用虚拟盘和模拟回执检查菜单、[跨重启发布](../scripts/50-verify/verify-qemu-provision.py)、[重置与重试](../scripts/50-verify/verify-qemu-reset.py)、[候选试启动](../scripts/50-verify/verify-qemu-slots.py)和[更新回退](../scripts/50-verify/verify-qemu-slot-update.py)。 |
+| Q8B 实机 | 分别记录外部介质冷启、板端真实制卷与 `FINISH`、拔盘后登录、跨冷启文件与权限、修复和双槽回退结果。启动回执与实际登录分别验收。 |

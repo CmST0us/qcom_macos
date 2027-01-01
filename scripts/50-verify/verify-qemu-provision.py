@@ -22,6 +22,7 @@ from ufs_layout import ALIGN, BLOCK, EARLY_LOG
 
 INSTALLED = (1, 2, 3, 4, 5, 6, 7, 0)
 PENDING = (1, 2, 8, 0)
+INTERRUPTED = (1, 3, 0)
 EFI_TIMEOUT = (1 << 63) | 18
 EFI_START = ALIGN * BLOCK
 TAIL = SYSTEM_BYTES % CHUNK
@@ -203,11 +204,11 @@ class Provision:
     def refuse_finish(self, reason, target=None):
         path, layout = target or self.target
         with self.boot((path, layout)) as ui:
-            screen = ui.menu(recovery.BLANK_DISK, "Offline FAT (on-board APFS)")
+            screen = ui.menu(INTERRUPTED, "Unfinished job")
             if f"{layout.sector_count} sectors x {layout.sector_size} B" not in screen:
                 raise ValueError(f"Wrong namespace geometry for {path.name}")
             ui.send("8")
-            ui.menu(recovery.BLANK_DISK, "Choose one of the listed actions.")
+            ui.menu(INTERRUPTED, "Choose one of the listed actions.")
             ui.send("0\r")
             ui.result()
         print(f"[qemu-provision] {self.layout.sector_size} B refused {reason}, zero writes", flush=True)
@@ -285,6 +286,13 @@ class Provision:
         write(self.path, self.txn, ready.page())
         self.faults(ready, nxsb)
         readback(self.path, self.txn, ready.page())
+        with self.boot() as ui:
+            ui.menu(PENDING, "Data ready")
+            ui.send("2\r")
+            ui.result(writes=0)
+        readback(self.path, self.txn, ready.page())
+        readback(self.path, 0, self.old_primary)
+        readback(self.path, self.backup_at, self.old_backup)
         self.reject_damaged_system()
         self.finish(expected, 2 * CHUNK + len(self.primary) + len(self.backup) + BLOCK)
 

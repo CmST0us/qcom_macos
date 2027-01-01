@@ -190,6 +190,28 @@ fi
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/loader/boot_slots.c" \
   "$REPO_ROOT/firmware/loader/test_boot_slots.c" -o "$BUILD_DIR/cpu-metal/test-boot-slots"
 "$BUILD_DIR/cpu-metal/test-boot-slots"
+"$python" -B "$BOARD_DIR/scripts/test_q8b_slot_health.py"
+loader="$REPO_ROOT/firmware/loader"
+recovery="$REPO_ROOT/firmware/recovery"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$loader/slot_extents.c" "$loader/test_slot_extents.c" \
+  -o "$BUILD_DIR/cpu-metal/test-slot-extents"
+"$BUILD_DIR/cpu-metal/test-slot-extents"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$loader/slot_payload.c" "$loader/test_slot_payload.c" \
+  "$loader/kernel_volume.c" -o "$BUILD_DIR/cpu-metal/test-slot-payload"
+"$BUILD_DIR/cpu-metal/test-slot-payload"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$recovery/slot_update.c" "$recovery/test_slot_update.c" \
+  "$loader/boot_slots.c" -o "$BUILD_DIR/cpu-metal/test-slot-update"
+"$BUILD_DIR/cpu-metal/test-slot-update"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$loader/slot_manager.c" "$loader/slot_start.c" \
+  "$loader/boot_slots.c" "$loader/slot_extents.c" "$loader/test_slot_manager.c" "$recovery/slot_update.c" \
+  -o "$BUILD_DIR/cpu-metal/test-slot-manager"
+"$BUILD_DIR/cpu-metal/test-slot-manager"
+for slirp in 0 1; do
+  "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -DQ8B_FASTBOOT_QEMU_SLIRP="$slirp" \
+    "$REPO_ROOT/firmware/fastboot/test_fb_tcp.c" "$REPO_ROOT/firmware/fastboot/fb_proto.c" \
+    -o "$BUILD_DIR/cpu-metal/test-fb-tcp"
+  "$BUILD_DIR/cpu-metal/test-fb-tcp"
+done
 for part in plan probe; do
   "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$REPO_ROOT/firmware/installer/test_nvme_${part}.c" \
     -o "$BUILD_DIR/cpu-metal/test-nvme-$part"
@@ -207,6 +229,9 @@ done
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --check-only
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --nvme-installer --check-only
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --recovery --check-only
+bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --slot-manager --check-only
+# Link the Data-only configuration without needing macOS release assets or a VM.
+Q8B_PYTHON="$python" bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --qemu-reset --check-only
 
 log "5/5 TLA+ 模型穷举检验与代码静态一致性核验"
 bash "$SCRIPTS_DIR/50-verify/verify-tla.sh"

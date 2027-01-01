@@ -15,12 +15,12 @@ require_cmd python3
 
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
 Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
-Q8B_FASTBOOT="$BUILD_DIR/firmware/Q8BFastboot.efi"
+Q8B_FASTBOOT="$BUILD_DIR/firmware/Q8BFastbootTest.efi"
 DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
 STAGE="$BUILD_DIR/stage/${1:-smp}"
 KERNEL=""
 [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
-[ -f "$Q8B_FASTBOOT" ] || die "缺少 $Q8B_FASTBOOT，请先运行 build-uefi"
+[ -f "$Q8B_FASTBOOT" ] || die "缺少 $Q8B_FASTBOOT，请先运行 ./unixnu build fastboot-test-efi"
 
 QEMU_DIR="$(mktemp -d "${TMPDIR:-$BUILD_DIR}/q8b-fastboot.XXXXXXXX")"
 trap 'rm -rf "$QEMU_DIR"' EXIT

@@ -1,0 +1,403 @@
+"""独立 Data 重建和 A/B 启动试用的 TLC 配置及源码约束。"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+
+MENU_STATE = (
+    "static UINT32 select_action(",
+    "int installed = disk && disk->installed > 0;",
+    "int offline = local >= 1 && local <= 4;",
+    "int pending = local == 4 || local == Q8B_RESET_READY;",
+    "int interrupted = disk && disk->recovery_pending && !pending;",
+    "int maintenance = installed && !pending && !interrupted;",
+)
+
+
+def _config(model: str, constants: dict[str, int], invariants: str, properties: str) -> None:
+    from verify_tla_conformance import SPECS_DIR
+
+    text = (SPECS_DIR / f"{model}.cfg").read_text(encoding="utf-8")
+    text = re.sub(r"\\\*[^\n]*|\(\*.*?\*\)", "", text, flags=re.S)
+    header, _, checks = text.partition("INVARIANTS")
+    safety, _, progress = checks.partition("PROPERTIES")
+    # Accept only the finite configuration. Extra constraints or disabling
+    # deadlocks could hide a path even with all the property names present.
+    declarations = ["SPECIFICATION", "Spec", "CONSTANTS"]
+    for name, value in constants.items():
+        declarations.extend((name, "=", str(value)))
+    if (header.split() != declarations or set(safety.split()) != set(invariants.split())
+            or set(progress.split()) != set(properties.split())):
+        raise ValueError(f"{model}.cfg must enable the release constants, invariants, progress and deadlock checks")
+
+
+def check_boot_slot_update() -> None:
+    from verify_tla_conformance import REPO_ROOT, source_order_checker
+
+    _config("BootSlotUpdate", dict(Trials=3, Samples=3),
+            "TypeOK TrialBudget CommitIsolation UserspaceReady RollbackSafety", "CommitOrder Resolves")
+    errors = []
+    ordered = source_order_checker("BootSlotUpdate", REPO_ROOT, errors)
+    slots = "firmware/loader/boot_slots.c"
+    ordered("firmware/installer/nvme_install.c", "static EFI_STATUS pending_recovery(",
+            "Q8B_RECOVERY_TXN_BLOCK * (NVME_PLAN_BLOCK / media.BlockSize)",
+            "TRY(blocks(lba, NVME_PLAN_BLOCK, readback, 0))",
+            "*pending = boot_log_equal(readback, Q8B_RECOVERY_MAGIC, sizeof(Q8B_RECOVERY_MAGIC) - 1)",
+            "pending_recovery(&selected.recovery_pending)", "q8b_recovery_menu(", "TRY(revalidate(&selected))",
+            "TRY(pending_recovery(&pending))",
+            "if (pending != selected.recovery_pending) return BOOT_LOG_MEDIA_CHANGED",
+            "return recovery_local(")
+    ordered("firmware/recovery/menu.c", *MENU_STATE,
+            "[Q8B_RECOVERY_UPDATE_SLOT] = offline && maintenance && disk->update_release",
+            "[Q8B_RECOVERY_REVERT_SLOT] = offline && maintenance && disk->previous_release",
+            "static int confirm_write(", "if (!confirm(ui,", 'u"J3", 0)) return 0;',
+            "if (request->mode == Q8B_RECOVERY_UPDATE_SLOT)", "return confirm(ui,", 'u"UPDATE", 1);',
+            "if (request->mode == Q8B_RECOVERY_REVERT_SLOT)", "return confirm(ui,", 'u"REVERT", 1);',
+            "mode == Q8B_RECOVERY_UPDATE_SLOT || mode == Q8B_RECOVERY_REVERT_SLOT",
+            "if (!confirm_write(&ui, target, &request)) continue", "*choice = request")
+    ordered("firmware/recovery/media.c", 'boot_log_equal(m->magic, "Q8BMED02", 8)',
+            "REQUIRE(recovery_slot_index_digest(dir, m->boot_index, sealed.checksum))",
+            "REQUIRE(recovery_digest_is(&sealed, sizeof(sealed), m->checksum))",
+            "disk->slot_media && recovery_boot_preflight(system, io, dir, manifest.boot_index, 1)",
+            "return Q8B_MEDIA_INCOMPATIBLE", "recovery_probe_slots(system, disk, io, dir, manifest.boot_index)",
+            "static EFI_STATUS execute(",
+            "if (disk->recovery_pending) REQUIRE(onboard && (install || finish || check_ready))",
+            "if (slots) REQUIRE(disk->active_release)",
+            "Q8B_EFI, shared ? VERIFY_SHARED : VERIFY_SOURCE",
+            "Q8B_SYSTEM, install ? VERIFY_SOURCE : COMPARE_TARGET", "TRY(io->revalidate(disk))",
+            "if (slots || (mode == Q8B_RECOVERY_CHECK && disk->active_release))", "TRY(check_gpt(io))",
+            "TRY(check_data(io, disk->data_blocks, 0))",
+            "TRY(recovery_use_slots(system, disk, io, dir, manifest.boot_index, mode))",
+            "TRY(check_gpt(io))", "return check_data(io, disk->data_blocks, 0);")
+    ordered("firmware/recovery/slot_media.c", "static EFI_STATUS open_slots(",
+            "!boot_log_same_parent(target.path, &part)", "if (esp)", "esp = NULL;", "if (!esp) return EFI_NOT_FOUND;",
+            "q8b_slot_manager_open_existing(system, esp, out)",
+            "static int read_index(", 'u"SLOTS.IDX", EFI_FILE_MODE_READ', 'boot_log_equal(index->magic, "Q8BUPD01", 8)',
+            "boot_log_equal(index->boot_index, boot_index, 32)", "void recovery_probe_slots(",
+            "nvme_digest(state, sizeof(*state), disk->state_sha)",
+            "state->candidate == Q8B_SLOT_NONE && !slots->degraded",
+            "disk->previous_release = state->payload[1 - state->stable].release",
+            "index.release != disk->active_release", "disk->update_release = index.release",
+            "__builtin_memcpy(disk->update_sha, index.payload, sizeof(index.payload))",
+            "static EFI_STATUS write_candidate(", "payload->release != request->disk->update_release",
+            "!boot_log_equal(payload->sha256, request->disk->update_sha, sizeof(payload->sha256))",
+            "request->io->revalidate(request->disk)", "if (status) return status;", "return q8b_slot_manager_write(",
+            "EFI_STATUS recovery_use_slots(", "open_slots(system, io, &manager)",
+            "nvme_digest(state, sizeof(*state), digest)",
+            "!boot_log_equal(digest, disk->state_sha, sizeof(digest))", "status = BOOT_LOG_MEDIA_CHANGED;",
+            "slots->degraded || state->candidate != Q8B_SLOT_NONE", "status = EFI_NOT_READY;",
+            "disk->previous_release == state->payload[1 - state->stable].release", "status = io->revalidate(disk)",
+            "if (!status) status = recovery_slot_revert(slots)", "!read_index(source, boot_index, &index)",
+            "index.release != disk->update_release",
+            "!boot_log_equal(index.payload, disk->update_sha, sizeof(index.payload))",
+            'u"UPDATE.BIN", EFI_FILE_MODE_READ',
+            "recovery_slot_update(system->BootServices, slots, file, write_candidate,")
+    ordered("firmware/recovery/slot_update.c", "static EFI_STATUS inactive_slot(",
+            "if (!q8b_slots_select(slots, NULL, 0, &choice))", "*target = 1 - (unsigned)choice.slot;",
+            "EFI_STATUS recovery_slot_update(", "slots->state.candidate != Q8B_SLOT_NONE",
+            "inactive_slot(slots, &payload, &target)", "if (!status) status = write(ctx, target,",
+            "if (status) return", "q8b_slots_stage(slots, target, &payload)", "EFI_STATUS recovery_slot_revert(",
+            "slots->state.candidate != Q8B_SLOT_NONE", "q8b_slots_revert(slots)")
+    ordered("firmware/loader/slot_manager.c", "static int disk_identity(", "!nvme_nxsb_valid(",
+            "__builtin_memcpy(identity.container, m->buffer + 72, sizeof identity.container)",
+            "nvme_digest(&identity, sizeof identity, binding->disk)", "static int probe(",
+            "status = boot_log_read_disk(", "if (status || !media.verified", "disk_identity(m, &parent, binding)",
+            "static int bound(", "boot_log_equal(&live, binding, sizeof live)",
+            "boot_log_equal(&extents, &m->extents, sizeof extents)", "static EFI_STATUS check_payloads(",
+            "include_retained || state->candidate == other", "!verify_slot(m, other, &state->payload[other])",
+            "return check_payloads(m, 1);", "EFI_STATUS q8b_slot_manager_write(",
+            "state->candidate != Q8B_SLOT_NONE || state->stable != 1 - slot",
+            "check_payloads(m, 0)", "write_esp(m, m->extents.payload[slot] + offset,",
+            "!flush_disk(m)", "compare_payload(m, slot, data) != IDENTICAL", "!bound(m, &m->binding)",
+            "q8b_slot_manager_boot(", ".health = &m->health, .ready = &m->ready",
+            "if (!q8b_slots_select(&m->slots, &ack, force_stable, &choice))", "q8b_slot_boot(")
+    ordered("firmware/loader/boot_slots.h", "Q8B_SLOT_TRIALS = 3,", "Q8B_SLOT_PAGE_BYTES = 4096")
+    ordered(slots, "READY_MAGIC = 0x31524251", "static int latest(",
+            "if (io->bound(io->ctx, binding) != 1) return 0", "if (io->read(io->ctx, i, page) != 1) return 0",
+            "!canonical(page) || !equal(&page->state.binding, binding, sizeof *binding)",
+            "page->state.generation == state->generation", "!equal(&page->state, state, sizeof *state)",
+            "page->state.generation > state->generation", "*degraded = valid == 1",
+            "return valid && io->bound(io->ctx, binding) == 1")
+    ordered(slots, "static int commit(", "next->generation <= slots->state.generation", "!unchanged(slots)",
+            "unsigned target = 1 - slots->current;", "io->write(io->ctx, target, &slots->scratch) != 1",
+            "io->flush(io->ctx, target) != 1", "io->bound(io->ctx, &next->binding) != 1",
+            "for (unsigned i = 0; i < 2; ++i)", "i == target ? next : &slots->state",
+            "io->read(io->ctx, i, page) != 1 || !canonical(page)", "page->crc != q8b_health_crc(",
+            "!equal(&page->state, expected, sizeof *expected)", "io->bound(io->ctx, &next->binding) != 1",
+            "slots->state = *next", "slots->current = target", "slots->opened = 1")
+    ordered(slots, "int q8b_slots_stage(", "slot != 1 - next.stable || next.candidate != Q8B_SLOT_NONE",
+            "!valid_payload(&next.binding, payload)", "next.candidate = slot;", "next.remaining = Q8B_SLOT_TRIALS;",
+            "verified(slots, next.stable, &next.payload[next.stable])",
+            "verified(slots, slot, &next.payload[slot]) && commit(slots, &next)")
+    ordered(slots, "static int confirmed(", "!state->attempt || !ack || !ack->ready || !ack->health",
+            "ready->magic == READY_MAGIC &&", "ready->crc == q8b_health_crc(",
+            "ready->boot_id == ack->health->log.boot_id &&",
+            "equal(&ready->binding, &state->binding, sizeof state->binding) &&",
+            "ready->boot.slot == state->candidate && ready->boot.attempt == state->attempt &&",
+            "equal(&ready->boot.payload, &state->payload[state->candidate], sizeof ready->boot.payload) &&",
+            "ack->health->data_state == 2 &&",
+            "q8b_health_matches(ack->health, state->binding.log_first_4k, state->attempt, Q8BHealthAll)")
+    ordered(slots, "static int charge(", "++id;", "ack->health->attempt == id", "ack->ready->boot.attempt == id",
+            "next->generation = id;", "next->attempt = id;", "--next->remaining;",
+            "static int resolve_candidate(", "!force_stable && !slots->degraded && verified(slots, pending,",
+            "if (usable && confirmed(next, ack))", "next->stable = pending;",
+            "else if (usable && next->remaining && charge(next, ack))", "return 1;",
+            "next->payload[pending] = (struct q8b_slot_payload){0}", "++next->generation;", "if (slots->degraded) {",
+            "if (next->generation > UINT64_MAX - 2) next->generation = UINT64_MAX;", "else next->generation += 2;",
+            "next->candidate = Q8B_SLOT_NONE;",
+            "next->attempt = 0;", "next->remaining = 0;")
+    ordered(slots, "int q8b_slots_select(", ".slot = Q8B_SLOT_NONE", "if (!begin(slots)) return 0",
+            "if (!verified(slots, next.stable, &next.payload[next.stable])) return 0",
+            "if (!resolve_candidate(slots, &next, ack, force_stable) || !commit(slots, &next)) return 0",
+            "next.candidate == Q8B_SLOT_NONE ? next.stable : next.candidate", "choice->slot = selected;",
+            "choice->attempt = next.attempt;", "choice->payload = next.payload[selected];",
+            "int q8b_slots_revert(", "next.candidate != Q8B_SLOT_NONE", "next.stable = 1 - next.stable;",
+            "verified(slots, next.stable, &next.payload[next.stable])", "commit(slots, &next)")
+
+    ordered("board/package/Q8BBootHealth.h", "Q8BHealthAll = 15,", "Q8BHealthSamples = 3,",
+            "Q8BSlotReceiptOffset = 512, Q8BSlotReceiptMagic = 0x31524251", "q8b_health_matches(",
+            "record->attempt != attempt", "record->crc != q8b_health_crc(", "log->first_lba != first_lba",
+            "log->write_errors", "record->ready_round < Q8BHealthSamples", "required == record->required")
+    ordered("board/package/Q8BSlotHealth.h", "q8b_slot_health_start(", "!property || size !=",
+            "boot->attempt != attempt", "binding->log_first_4k != log->first_lba",
+            "memcmp(binding->build, q8b_slot_build,", "slot->receipt.binding = *binding;",
+            "slot->receipt.boot = *boot;", "slot->receipt.boot_id = log->boot_id;",
+            "q8b_slot_health_matches(", "receipt->boot_id == record->log.boot_id && record->data_state == 2",
+            "q8b_health_matches(record, receipt->binding.log_first_4k, receipt->boot.attempt, Q8BHealthAll)",
+            "q8b_slot_ui_pair(", "first > 1 && second > 1 && first != second",
+            "q8b_slot_health_sample(", "!writable || observed != Q8BHealthAll || !q8b_slot_health_matches(",
+            "ui->window == ui->login || ui->setup || ui->chooser",
+            "!(q8b_slot_ui_pair(ui, ui->agent, ui->selector) || q8b_slot_ui_pair(ui, ui->finder, ui->dock))",
+            "frame <= ui->frame_at_exec", "slot->samples = 0;", "return;",
+            "slot->last_round + 1 != record->log.rounds || memcmp(&slot->ui, ui, sizeof *ui)",
+            "slot->samples = 0;", "if (++slot->samples == Q8BHealthSamples)",
+            "slot->receipt.magic = Q8BSlotReceiptMagic", "slot->receipt.crc = q8b_health_crc(",
+            "q8b_slot_health_encode(", "writable && slot->receipt.magic && record->log.rounds > slot->last_round",
+            "q8b_slot_health_matches(&slot->receipt, record)", "memcpy(target, &slot->receipt,", "memset(target, 0,")
+    ordered("board/package/BootLog.c", "init_slot_health(", "boot_health.required != Q8BHealthAll",
+            "Q8B_SLOT_PROPERTY", "q8b_slot_health_start(", "static int slot_writable(",
+            "native_data_persist_state == 2", "native_data_persist_writes", "native_data_persist_syncs",
+            "q8b_slot_health_sample(", "q8b_slot_health_encode(&slot_health, boot_log_buffer, ok && slot_writable())",
+            "native_ufs_log_write(0, 1, boot_log_buffer)", "native_ufs_log_sync()",
+            "if (!ok || h.write_errors || next_gpt) slot_health.receipt.boot_id = 0;",
+            "else sample_slot_health(window, page, observed, frame)")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+def _reset_calls(media: Path) -> None:
+    # The ordinary installer below this region deliberately writes EFI and
+    # both GPTs. Count all I/O sites here so an extra write cannot be masked
+    # by also retaining the expected calls in the correct order.
+    source = media.read_text(encoding="utf-8")
+    region = source.partition("static EFI_STATUS prepare_data(")[2].partition("static EFI_STATUS execute(")[0]
+    region = re.sub(r"/\*.*?\*/|//[^\n]*", "", region, flags=re.S)
+    calls = re.findall(r"\b(write_checked|io->transfer|image_range|prepare_data|blank_data|data_pass|"
+                       r"execute|recovery_local|WriteBlocks)\s*\(", region)
+    if calls != ["write_checked", "write_checked", "io->transfer", "image_range", "io->transfer",
+                 "write_checked", "write_checked", "prepare_data"]:
+        raise ValueError(f"RecoveryDataReset unexpected I/O in {media.name}: {calls}")
+
+
+def _guard_status(reader: Path) -> None:
+    # Extra assignments can erase a read error while preserving marker order.
+    source = reader.read_text(encoding="utf-8")
+    region = source.partition("static EFI_STATUS boot_log_read_disk(")[2].partition('media->stage = "log";')[0]
+    region = re.sub(r"/\*.*?\*/|//[^\n]*", "", region, flags=re.S)
+    guard = region.partition("Q8B_RECOVERY_TXN_BLOCK")[2]
+    changes = re.findall(r"\bstatus\s*=(?!=)\s*([^;]+);", guard)
+    if changes != ["EFI_NOT_READY"] or re.search(r"\bmedia->verified\s*=(?!=)", region):
+        raise ValueError("RecoveryDataReset must preserve guard errors and defer media verification to the log read")
+
+
+def check_recovery_data_reset() -> None:
+    from nvme_layout import NvmeLayout
+    from recovery_content import CHUNK
+    from ufs_layout import BLOCK, FULL
+    from verify_tla_conformance import REPO_ROOT, source_order_checker
+
+    # Same J3 capacity as RecoveryInstall, expressed in each native sector size.
+    for sector in (512, 4096):
+        disk = NvmeLayout(sector, 512_110_190_592 // sector)
+        _config("RecoveryDataReset", dict(SystemEnd=FULL.system_first + FULL.root_blocks,
+                                          TxnBlock=disk.store_first - 1, DataFirst=disk.store_first,
+                                          LogFirst=disk.log_first, ChunkPages=CHUNK // BLOCK),
+                "TypeOK WriteBoundary ExplicitConsent MediaBinding PreparedFirst ReadyOnly BootGuard",
+                "WriteOrder Resolves")
+
+    errors = []
+    ordered = source_order_checker("RecoveryDataReset", REPO_ROOT, errors)
+    media = "firmware/recovery/media.c"
+    _reset_calls(REPO_ROOT / media)
+    ordered("board/package/Q8BRecoveryTransaction.h", f"Q8B_RECOVERY_TXN_BLOCK UINT64_C({FULL.store_first - 1})",
+            'Q8B_RECOVERY_MAGIC "Q8BREC01"', "Q8B_RECOVERY_PREPARED 1u", "Q8B_RECOVERY_READY 2u",
+            "struct q8b_recovery_transaction {", "uint8_t magic[8];", f"sizeof(q8b_recovery_transaction) == {BLOCK}",
+            f"sizeof(struct q8b_recovery_transaction) == {BLOCK}")
+    reader = "firmware/loader/boot_log_reader.h"
+    _guard_status(REPO_ROOT / reader)
+    ordered(reader, "static EFI_STATUS boot_log_read_disk(",
+            "const UINT64 scale = 4096 / sector;", "boot_log_disk_read(disk, &original, 1, bytes, data)",
+            "!boot_log_check_layout(bs, buffer, data + sector, 1, last, 2, edges, media->nvme)",
+            "boot_log_disk_read(disk, &original, backup, bytes, data)",
+            "!boot_log_check_layout(bs, header, data, last, 1, backup, edges, media->nvme)",
+            "if (status == EFI_SUCCESS && media->nvme) {",
+            "status = boot_log_disk_read(disk, &original, Q8B_RECOVERY_TXN_BLOCK * scale,",
+            "sizeof(struct q8b_recovery_transaction), data);",
+            "if (status == EFI_SUCCESS && boot_log_equal(data, Q8B_RECOVERY_MAGIC, sizeof(Q8B_RECOVERY_MAGIC) - 1)) {",
+            "media->recovery_pending = 1;", "status = EFI_NOT_READY;",
+            'if (status == EFI_SUCCESS) {\n        media->stage = "log";',
+            "status = boot_log_disk_read(disk, &original, edges[Q8B_LOG], 4096, data);",
+            "media->verified = status != BOOT_LOG_NO_MEDIA && status != BOOT_LOG_MEDIA_CHANGED;",
+            "static inline EFI_STATUS read_boot_log(",
+            "*media = (struct boot_log_media){.automatic = media->automatic,",
+            "status = boot_log_read_disk(", "if (status != EFI_SUCCESS) return EFI_ERROR(status)")
+    ordered("firmware/loader/q8b_start.c", "static const char *begin_auto_boot(",
+            "st = read_boot_log(bs, esp, block, &first, &media);", "if (media.nvme || media.nvme_path)",
+            "if (media.recovery_pending)", 'return "FASTBOOT_RECOVERY_PENDING";',
+            'if (!media.verified) return "FASTBOOT_NVME_MEDIA";', "if (!store_attempt(root, &next))")
+    ordered("firmware/installer/nvme_plan.h", f"NVME_PLAN_BLOCK = {BLOCK},",
+            "NVME_PLAN_CHUNK_BLOCKS = NVME_CHUNK / NVME_PLAN_BLOCK")
+    ordered("firmware/recovery/layout.h", "table->edges[Q8B_LOG] = table->edges[Q8B_PARTITIONS] - log_size;",
+            "disk->data_blocks != (table->edges[Q8B_LOG] - table->edges[Q8B_DATA]) / scale")
+    ordered("firmware/installer/nvme_install.c", "static EFI_STATUS blocks(",
+            "REQUIRE(length && length <= NVME_CHUNK && length % media.BlockSize == 0", "#ifdef Q8B_RECOVERY_RESET",
+            "if (writing)", "scale = NVME_PLAN_BLOCK / media.BlockSize", "end = data_lba + data_pages * scale",
+            "lba >= data_lba && lba < end && length / media.BlockSize <= end - lba",
+            "lba == data_lba - scale && length == NVME_PLAN_BLOCK", "#endif",
+            "if (!same_disk()) return BOOT_LOG_MEDIA_CHANGED", "disk->WriteBlocks(disk, media.MediaId,",
+            "nvme_j3_namespace(&candidate, &nsid)", "if (found != 1) return EFI_NOT_FOUND",
+            "first = q8b_full[Q8B_DATA].first_4k", "data_pages = (full_mib - 33) * 256 - first;",
+            "data_lba = first * (4096 / sector);", "static EFI_STATUS revalidate(", "TRY(identify())",
+            "generation != media.MediaId", "selected->nsid != target_nsid",
+            "selected->sector != media.BlockSize", "selected->sectors != media.LastBlock + 1",
+            "selected->data_blocks != data_pages", "!boot_log_equal(selected->fingerprint, fingerprint, 32)",
+            "#ifdef Q8B_RECOVERY_RESET", "recovery_reset_probe(bs, image, &selected, &io)", "q8b_recovery_menu(",
+            "TRY(revalidate(&selected))", "#ifdef Q8B_RECOVERY_RESET",
+            "recovery_reset_data(system_table, image, choice.mode, local, &selected, &io)", "return result;", "#else")
+    ordered("firmware/recovery/menu.c", *MENU_STATE,
+            "[Q8B_RECOVERY_CHECK] = disk && !interrupted && "
+            "(offline || local == Q8B_RESET_ALLOWED || local == Q8B_RESET_READY)",
+            "[Q8B_RECOVERY_FINISH] = disk && pending",
+            "[Q8B_RECOVERY_RESET_DATA] = disk && ((installed && local == Q8B_RESET_ALLOWED) "
+            "|| local == Q8B_RESET_RETRY)",
+            "static int confirm(", "if (!read_line(ui, prompt, reply,", "if (ch != expected[i]) return 0;",
+            "static int confirm_write(", "if (!confirm(ui,", 'u"J3", 0)) return 0;',
+            "if (request->mode == Q8B_RECOVERY_RESET_DATA)", "if (!confirm(ui,", 'u"RESET", 0)) return 0;',
+            "return confirm(", 'u"Y", 1);', "if (request->mode == Q8B_RECOVERY_FINISH)",
+            "return confirm(", 'u"FINISH", 1);', "select_action(&ui, target, local)",
+            "mode == Q8B_RECOVERY_FINISH || mode == Q8B_RECOVERY_RESET_DATA",
+            "if (!confirm_write(&ui, target, &request)) continue", "*choice = request")
+    ordered("firmware/recovery/transaction.h", "job->phase = Q8B_RECOVERY_PREPARED;", "job->attempt = attempt;",
+            "job->nsid = disk->nsid;", "job->controller, id->controller", "job->primary, id->primary",
+            "job->backup, id->backup", "job->system_index, system_index", "job->boot_index, boot_index",
+            "recovery_ready(", "!recovery_known_controller(id) || !job->attempt",
+            "job->phase != Q8B_RECOVERY_READY", "job->sectors != disk->sectors", "job->sector != disk->sector",
+            "job->nsid != disk->nsid", "job->blocks != disk->data_blocks", "job->first != q8b_full[Q8B_DATA].first_4k",
+            "!boot_log_equal(job->controller, id->controller", "!boot_log_equal(job->system_index, system_index",
+            "!boot_log_equal(job->boot_index, boot_index", "!recovery_digest_is(job,")
+    ordered(media, "return Q8B_RECOVERY_TXN_BLOCK * (NVME_PLAN_BLOCK / disk->sector);", "static EFI_STATUS resume_job(",
+            "REQUIRE(recovery_ready(job, disk, io->identity, &gpt, manifest.system_index, manifest.boot_index))",
+            "#ifdef Q8B_RECOVERY_RESET", "REQUIRE(boot_log_equal(job->primary, io->identity->primary, 32) &&",
+            "boot_log_equal(job->backup, io->identity->backup, 32))", "#endif",
+            "else REQUIRE(boot_log_equal(&transaction, job, sizeof(transaction)))",
+            "nvme_nxsb_valid(io->readback, disk->data_blocks) &&",
+            "recovery_digest_is(io->readback, NVME_PLAN_BLOCK, transaction.nxsb)",
+            "static EFI_STATUS write_checked(", "TRY(io->transfer(lba, bytes, io->buffer, 1))", "TRY(io->flush())",
+            "TRY(io->transfer(lba, bytes, io->readback, 0))", "!boot_log_equal(io->buffer, io->readback, bytes)",
+            "static EFI_STATUS image_part(", "if (op == COMPARE_TARGET)",
+            "TRY(io->transfer(lba, size, io->readback, 0))", "return recovery_digest_is(io->readback, size, digest)",
+            "static EFI_STATUS prepare_data(", "scale = NVME_PLAN_BLOCK / disk->sector",
+            "__builtin_memset(io->buffer, 0, NVME_CHUNK)",
+            "start = 0; start < disk->data_blocks; start += NVME_PLAN_CHUNK_BLOCKS",
+            "count = disk->data_blocks - start",
+            "if (count > NVME_PLAN_CHUNK_BLOCKS) count = NVME_PLAN_CHUNK_BLOCKS",
+            "TRY(write_checked(io, gpt.edges[Q8B_DATA] + start * scale, (UINT32)count * NVME_PLAN_BLOCK))",
+            "TRY(io->revalidate(disk))", "recovery_prepare(&transaction, disk, io->identity, attempt,",
+            "TRY(write_checked(io, transaction_lba(disk), sizeof(transaction)))", "TRY(io->revalidate(disk))",
+            "return recovery_runtime_boot(disk->nsid, attempt);")
+    ordered(media, "return recovery_runtime_boot(disk->nsid, attempt);", "#ifdef Q8B_RECOVERY_RESET",
+            "static EFI_STATUS check_reset_esp(", r'u"\\EFI\\Q8B\\STATE0.BIN"', r'u"\\EFI\\Q8B\\STATE1.BIN"',
+            r'u"\\EFI\\Q8B\\SLOT0.BIN"', r'u"\\EFI\\Q8B\\SLOT1.BIN"', "i < sizeof(paths) / sizeof(*paths)",
+            "root->Open(root, &file, paths[i], EFI_FILE_MODE_READ, 0)", "if (found == EFI_NOT_FOUND) continue;",
+            "status = found ? found : EFI_UNSUPPORTED;", "break;", "return status ? status : close;",
+            "static EFI_STATUS reset_source(", "recovery_known_controller(io->identity)",
+            "boot_log_same_parent(whole.path, &esp)", "TRY(check_reset_esp(bs, loaded->DeviceHandle))",
+            "TRY(check_gpt(io))", "esp.hd->PartitionNumber == 1",
+            "esp.hd->PartitionStart == gpt.edges[Q8B_EFI]", "boot_log_equal(esp.hd->Signature,",
+            "#ifndef Q8B_NVME_EMULATION", "Q8B_RECOVERY_SYSTEM_INDEX",
+            "REQUIRE(boot_log_equal(manifest.system_index, expected, 32))", "#endif",
+            "nvme_digest(q8b_lab_start, bytes, manifest.boot_index)", "int recovery_reset_probe(",
+            "if (reset_source(bs, image, disk, io) ||",
+            "io->transfer(transaction_lba(disk), NVME_PLAN_BLOCK, io->readback, 0)",
+            "return Q8B_RESET_BLOCKED", "if (job->phase == Q8B_RECOVERY_READY)",
+            "return resume_job(disk, io, 1) ? Q8B_RESET_BLOCKED : Q8B_RESET_READY;",
+            "if (job->phase == Q8B_RECOVERY_PREPARED && job->attempt)",
+            "recovery_prepare(&transaction, disk, io->identity, job->attempt, "
+            "manifest.system_index, manifest.boot_index)",
+            "if (boot_log_equal(&transaction, job, sizeof(transaction))) return Q8B_RESET_RETRY;",
+            "__builtin_memset(&transaction, 0, sizeof(transaction))",
+            "if (!disk->installed || !boot_log_equal(&transaction, job, sizeof(transaction)))",
+            "return Q8B_RESET_BLOCKED;", "return Q8B_RESET_ALLOWED;")
+    ordered(media, "EFI_STATUS recovery_reset_data(",
+            "REQUIRE(source == Q8B_RESET_ALLOWED || source == Q8B_RESET_READY || source == Q8B_RESET_RETRY)",
+            "if (finish) REQUIRE(source == Q8B_RESET_READY)", "else if (check) REQUIRE(source != Q8B_RESET_RETRY)",
+            "else REQUIRE(mode == Q8B_RECOVERY_RESET_DATA && source != Q8B_RESET_READY)", "if (!finish && !check)",
+            "TRY(recovery_embedded_load(", "TRY(image_range(io, NULL, disk, Q8B_SYSTEM, COMPARE_TARGET))",
+            "TRY(io->revalidate(disk))", "TRY(check_gpt(io))",
+            "TRY(io->transfer(transaction_lba(disk), NVME_PLAN_BLOCK, io->readback, 0))",
+            "REQUIRE(boot_log_equal(io->readback, &transaction, sizeof(transaction)))",
+            "if (source != Q8B_RESET_RETRY) TRY(check_data(io, disk->data_blocks, 0))",
+            "if (check) return EFI_SUCCESS;", "if (finish)", "TRY(resume_job(disk, io, 0))",
+            "__builtin_memset(io->buffer, 0, NVME_PLAN_BLOCK)",
+            "TRY(write_checked(io, transaction_lba(disk), NVME_PLAN_BLOCK))",
+            "TRY(check_gpt(io))", "return check_data(io, disk->data_blocks, 0);", "GetNextMonotonicCount(&attempt)",
+            "REQUIRE(attempt)", "recovery_prepare(&transaction, disk, io->identity, attempt, "
+            "manifest.system_index, manifest.boot_index)",
+            "__builtin_memcpy(io->buffer, &transaction, sizeof(transaction))",
+            "TRY(write_checked(io, transaction_lba(disk), sizeof(transaction)))",
+            "return prepare_data(io, disk, attempt);",
+            "#endif", "static EFI_STATUS execute(")
+    ordered("board/runtime/q8b_recovery_data.c", "blank_window(fd, s->request.image ? Q8B_BLOCK : s->request.bytes)",
+            "static int install(", "!check_device(s, true)", 'NEWFS, "-b", "4096"', "RESTORE, &count",
+            "!check_device(s, false)", 'FSCK, "-n"', "!mount_data(s, true)", "!verify_template(s->source, s->mount)",
+            "!release_data(s)", "static bool close_job(", "!current_grant(s)", "!volume_unmounted(s)",
+            'success ? CFSTR("Q8BRecoveryComplete")', "static int run_data(", "result = install(s, &stage)",
+            "if (!result && !s->request.image && (!s->provider || !close_job(s, true)))")
+    ordered("board/drivers/ShengUfs/Q8BRecoveryStorage.h", "static bool prepare (",
+            "prepared.phase == Q8B_RECOVERY_PREPARED", "prepared.attempt == boot.attempt",
+            "matchesDigest (&prepared,", "matchesDisk (scratch)", "static bool unchanged (",
+            "!memcmp (scratch, &prepared, sizeof (prepared)) && matchesDisk (scratch)",
+            "bool complete () const", "used == 1 && !ranges[0].first && ranges[0].end == q8bV3::dataBlocks ()")
+    ordered("board/drivers/ShengUfs/NativeUfsData.h", "if (!scan.complete ())", "return kIOReturnNotPermitted;",
+            "if (!q8bRecovery::enableWrites (stages[index])) failed = true;", "if (failed)", "nativeApfsTransfer (",
+            "job->unsigned64BitValue () != q8bRecovery::boot.attempt",
+            "return flush (abort ? Flush::Stop : Flush::Complete)",
+            "while (online && available != allocated)", "gNvme.flush ()", "closeNativeApfs ();",
+            "purpose == Flush::Complete && (!writable || failed || isInactive () || !q8bRecovery::confirm (stages[0]))")
+    ordered("board/drivers/ShengUfs/NativeUfs.cpp", "static bool enableWrites (",
+            "blankHeader (block) && unchanged (block)", "hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())",
+            "static bool confirm (", "if (gHostPanic || gStoreOpen || gLogOpen", "!validApfsSuperblock (block)",
+            "if (!unchanged (block)) return false;", "ready->phase = Q8B_RECOVERY_READY;",
+            "memcpy (ready->nxsb, nxsb, sizeof (nxsb))", "digest (ready,",
+            "gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush ()",
+            "hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, readback) == kIOReturnSuccess",
+            "!memcmp (ready, readback, sizeof (prepared))",
+            "static const char *openNativeApfs (", "if (native_data_persist_gpt)", "if (gNvme.active ())",
+            "hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, block) != kIOReturnSuccess",
+            'if (!memcmp (block, Q8B_RECOVERY_MAGIC, sizeof (Q8B_RECOVERY_MAGIC) - 1)) return "Recovery pending";',
+            "hostRead4k (0, q8bV3::kData.first, 1, block)", "hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+if __name__ == "__main__":
+    from verify_tla_conformance import run_tlc_specs
+
+    check_boot_slot_update()
+    check_recovery_data_reset()
+    errors = run_tlc_specs(("BootSlotUpdate", "RecoveryDataReset"))
+    for error in errors:
+        print(error, file=sys.stderr)
+    raise SystemExit(bool(errors))
