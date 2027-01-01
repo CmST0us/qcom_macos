@@ -36,7 +36,7 @@ STORAGE_GOALS = {
 }
 UFS_GOALS = BUNDLES | CONSUMERS | UFS_DEVICE | {"ufs-esp", "apfs-data"}
 NVME_GOALS = NVME_TARGETS | NVME_DEVICE | (RECOVERY_IMAGES - OFFLINE_RECOVERY) | {"nvme-installer", "qemu-nvme-installer"}
-ESP_PRODUCERS = BUNDLES | {"esp-image", "boot-image", "ufs-esp", "nvme-esp", "nvme-release", "qemu-smoke"}
+ESP_PRODUCERS = BUNDLES | {"cable-release", "esp-image", "boot-image", "ufs-esp", "nvme-esp", "nvme-release", "qemu-smoke"}
 UNIXNU = Path("third_party/UniXNU")
 PROFILE = "macos-27.3-26C5035r"
 WORK = Path("q8b") / PROFILE / "q8b_macos"
@@ -117,9 +117,9 @@ class Target:
 
     @classmethod
     def resolve(cls, goals, env, name):
-        product = bool(goals & (NVME_TARGETS | NVME_DEVICE | RECOVERY_IMAGES | {"ufs-release", "ufs-esp", "boot-image"}))
+        product = bool(goals & (NVME_TARGETS | NVME_DEVICE | RECOVERY_IMAGES | {"ufs-release", "ufs-esp", "boot-image", "cable-release"}))
         consuming = bool(goals & (CONSUMERS | {"ufs-install", "ufs-update"})) and not goals & BUNDLES
-        standalone = bool(goals & (BUNDLES | NVME_TARGETS | RECOVERY_IMAGES | {"stage", "esp-image", "boot-image", "ufs-esp",
+        standalone = bool(goals & (BUNDLES | NVME_TARGETS | RECOVERY_IMAGES | {"stage", "esp-image", "boot-image", "cable-release", "ufs-esp",
                                              "qemu-smoke", "qemu-fastboot",
                                              "qemu-usb-boot", "usb-smoke", "usb-boot-smoke",
                                              "flash-edl", "flash-fastboot"}))
@@ -284,6 +284,12 @@ class Plan(Workspace):
                  backend=self.backend, tools=efi_tools)
         self.add("nvme-installer", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--nvme-installer"],
                  [fw / "Q8BNvmeInstall.efi"], sources=installer, backend=self.backend, tools=efi_tools)
+        self.add("ram-fastboot", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--ram-fastboot"],
+                 [fw / "Q8BRamFastboot.efi"], sources=(*installer, "firmware/fastboot", "firmware/recovery",
+                                                       "firmware/loader", "board/package/Q8BBootHealth.h"),
+                 backend=self.backend, tools=efi_tools)
+        self.add("qemu-ram-fastboot", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-ram-fastboot"],
+                 backend=self.backend, tools=(*efi_tools, "qemu-system-aarch64", "mcopy", "mformat"))
         self.add("slot-manager", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--slot-manager"],
                  [fw / "Q8BSlotStart.efi"], sources=(*installer, "firmware/loader", "board/package/Q8BBootHealth.h",
                                                     "firmware/fastboot/boot_payload.h"),
@@ -775,7 +781,13 @@ class Plan(Workspace):
             action = device.split("-")[-1]
             if action in ("install", "update"):
                 self.transport, flags = install_options.resolve(self.storage, action, flags)
-            if device in NVME_DEVICE:
+            if self.transport in ("cable", "ram-fastboot"):
+                bootstrap = ["--loader", self.dl / "q8b-261015" / LOADER] if self.transport == "cable" else []
+                self.add(device, [self.python, "-I", "-B", "scripts/40-deploy/install-cable.py",
+                                  "--storage", self.storage, *nvme_files, *bootstrap,
+                                  "--ram-efi", "build/firmware/Q8BRamFastboot.efi",
+                                  "--recovery", "build/firmware/Q8BResetData.efi", *flags])
+            elif device in NVME_DEVICE:
                 loader = []
                 if self.transport != "tcp" and "--dry-run" not in flags:
                     loader = ["--loader", self.dl / "q8b-261015" / LOADER]
@@ -790,7 +802,8 @@ class Plan(Workspace):
             self.add("usb-boot-smoke", [*test, "--boot", env.get("ADB_SERIAL", "")])
 
     def aliases(self):
-        return {"firmware": ("build-uefi", "build-darwinboot"), "kernel": (self.kernel(),),
+        return {"cable-release": ("esp-image", "recovery-reset", "userdata", "ram-fastboot"),
+                "firmware": ("build-uefi", "build-darwinboot"), "kernel": (self.kernel(),),
                 # Ship the writer alongside each image. The ZIP itself is never read by the image builder.
                 **{name: ("recovery-writer", name) for name in ("recovery-minimal", "recovery-rescue", "recovery-media")},
                 "boot-image": ("esp-image",), "ufs-esp": ("esp-image",), "nvme-esp": ("esp-image",),

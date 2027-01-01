@@ -198,7 +198,7 @@ def _reset_calls(media: Path) -> None:
     calls = re.findall(r"\b(write_checked|write_verified|io->transfer|image_range|image_part|prepare_data|blank_data|data_pass|"
                        r"execute|recovery_local|WriteBlocks)\s*\(", region)
     if calls != ["write_checked", "write_checked", "io->transfer", "image_range", "image_part", "io->transfer",
-                 "write_checked", "prepare_data"]:
+                 "write_checked", "prepare_data", "io->transfer"]:
         raise ValueError(f"RecoveryDataReset unexpected I/O in {media.name}: {calls}")
 
 
@@ -259,7 +259,11 @@ def check_recovery_data_reset() -> None:
             'if (nvme && !media.verified) return "FASTBOOT_NVME_MEDIA";', "if (!store_attempt(root, &next))")
     ordered("firmware/installer/nvme_plan.h", f"NVME_PLAN_BLOCK = {BLOCK},",
             "NVME_PLAN_CHUNK_BLOCKS = NVME_CHUNK / NVME_PLAN_BLOCK")
-    ordered("firmware/recovery/layout.h", "table->edges[Q8B_LOG] = table->edges[Q8B_PARTITIONS] - log_size;",
+    ordered("firmware/recovery/layout.h", "static inline EFI_STATUS recovery_write_verified(",
+            "io->transfer(lba, bytes, data, 1)", "if (!status) status = io->flush()",
+            "if (!status) status = io->transfer(lba, bytes, io->readback, 0)", "if (status) return status",
+            "boot_log_equal(data, io->readback, bytes) ? EFI_SUCCESS : EFI_DEVICE_ERROR",
+            "table->edges[Q8B_LOG] = table->edges[Q8B_PARTITIONS] - log_size;",
             "disk->data_blocks != (table->edges[Q8B_LOG] - table->edges[Q8B_DATA]) / scale")
     ordered("firmware/installer/nvme_install.c", "static EFI_STATUS blocks(",
             "REQUIRE(length && length <= NVME_CHUNK && length % media.BlockSize == 0", "#ifdef Q8B_RECOVERY_RESET",
@@ -303,8 +307,7 @@ def check_recovery_data_reset() -> None:
             "else REQUIRE(boot_log_equal(&transaction, job, sizeof(transaction)))",
             "nvme_nxsb_valid(io->readback, disk->data_blocks) &&",
             "recovery_digest_is(io->readback, NVME_PLAN_BLOCK, transaction.nxsb)",
-            "static EFI_STATUS write_verified(", "TRY(io->transfer(lba, bytes, io->buffer, 1))", "TRY(io->flush())",
-            "TRY(io->transfer(lba, bytes, io->readback, 0))", "!boot_log_equal(io->buffer, io->readback, bytes)",
+            "static EFI_STATUS write_verified(", "TRY(recovery_write_verified(io, lba, bytes, io->buffer))",
             "static EFI_STATUS write_checked(", "return write_verified(io, lba, bytes)",
             "static EFI_STATUS image_part(", "if (op == COMPARE_TARGET)",
             "TRY(io->transfer(lba, size, io->readback, 0))", "return recovery_digest_is(io->readback, size, digest)",

@@ -21,6 +21,20 @@ ARM64 UEFI 从外部 FAT32 盘的默认入口进入维护菜单。完整盘携�
 
 ### 选择存储介质
 
+**USB-C 线刷（开发中）**。Q8B 从原厂 UEFI Shell 运行独立 EFI 后，已通过 USB 识别 ASM1182 后的 SN530，并成功接收 8 MiB 首块。整盘首装仍待拔掉串口后验证。[真机记录](./docs/milestones.md#原生-usb-ram-fastboot)
+
+主机使用 mtools 和 Android platform-tools。一次构建支持 J3 NVMe 和 UFS LUN 0。板上已经运行独立 EFI 时，先用 `ram-boot --attach` 握手并读取盘型、容量和扇区大小。以下命令里只有最后一条会清空目标盘。
+
+```sh
+./unixnu build cable-release --storage nvme
+./unixnu ram-boot --attach --storage nvme --yes
+./unixnu install --storage nvme --transport ram-fastboot --yes
+```
+
+**从 9008 启动的条件**。`ram-fastboot` 加 `--ram-manifest` 走厂商 Sahara 内存引导，当前缺少 Q8B 对应的启动包。已有 UEFI 环境可以直接运行 `build/firmware/Q8BRamFastboot.efi`。`--transport cable` 由 Firehose 先写入引导分区，要求它能直接打开目标盘。当前 SN530 经 ASM1182 转接，两个版本均报 `50331650`。[桥接识盘记录](./docs/milestones.md#桥接-nvme-的-edl-探测)
+
+RAM Fastboot 在板端生成 GPT、写入 512 MiB EFI。主机等待同一任务的 USB Fastboot 重连，分片发送 System。板端自动执行 APFS 快速格式化、重启和 Finish。主机显示发送完毕后继续供电，直至出现 Apple 设置助理。线刷版按 F 进入日常救援，按 R 进入重装服务。[线刷流程](./docs/storage-installation.md#usb-c-线刷)
+
 UFS 和 J3 NVMe 共用 [Adreno 板型](./configs/q8b_macos27_adreno_defconfig)、XNU、SHNGROOT 和同一份常驻 `esp.img`。`--storage` 选择构建与安装所用的介质，`--transport` 选择写盘通道。每次开机，Q8BStart 沿 UEFI 实际加载 ESP 的设备路径核验父盘，绑定本次启动的系统卷、Data 和日志。
 
 | 用途 | 在仓库根执行 |
@@ -102,7 +116,7 @@ python3 -I -B Q8B-Install.zip --install --yes
 
 若局域网使用源地址转换，主机命令追加 `--peer-ip "$Q8B_PEER_IP"`，值为板端收到的源 IPv4 地址。主机仍按本地路由选址，板端核对转换后的地址。出现断线或校验失败时，先查看板端结果，再从只读探测开始重试原操作。板端收到最终提交确认后会独立完成 EFI 写入与回读。见[有线安装的提交顺序](./docs/architecture.md#j3-nvme-有线安装与引导)。
 
-**EDL 路径。** 当前 SN530 真机验收使用有线通道。EDL 的 NVMe 程序员支持仍待实板确认。将 `Q8B_USB_LOCATION` 设置为连接唯一目标板的下载口位置。先在 9008 模式只读探测，核对盘容量、扇区大小和身份，再按需首装。
+**EDL 路径。** 当前桥接的 SN530 已通过 UEFI TCP4 首装，直连 J3 的 EDL 线刷待实板验收。将 `Q8B_USB_LOCATION` 设置为连接唯一目标板的下载口位置。先在 9008 模式只读探测，核对盘容量、扇区大小和身份，再按需首装。
 
 ```sh
 ./unixnu nvme-probe --location "$Q8B_USB_LOCATION"

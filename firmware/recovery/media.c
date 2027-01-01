@@ -217,10 +217,7 @@ int recovery_installed(EFI_BOOT_SERVICES *bs, const struct q8b_recovery_disk *di
 }
 
 static EFI_STATUS write_verified(const struct recovery_io *io, UINT64 lba, UINT32 bytes) {
-    TRY(io->transfer(lba, bytes, io->buffer, 1));
-    TRY(io->flush());
-    TRY(io->transfer(lba, bytes, io->readback, 0));
-    if (!boot_log_equal(io->buffer, io->readback, bytes)) return EFI_DEVICE_ERROR;
+    TRY(recovery_write_verified(io, lba, bytes, io->buffer));
 #ifndef Q8B_RECOVERY_RESET
     changed += bytes;
 #endif
@@ -394,7 +391,8 @@ static EFI_STATUS prepare_data(const struct recovery_io *io, const struct q8b_re
     TRY(write_checked(io, gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK));
     TRY(io->revalidate(disk));
 #ifdef Q8B_RECOVERY_RESET
-    console->OutputString(console, u"\r\nRecovery: creating APFS. Reopen Reset Data after restart.\r\n");
+    console->OutputString(console, u"\r\nRecovery: creating APFS on the boot disk.\r\n");
+    if (disk->ufs) return recovery_runtime_boot_ufs(attempt);
 #else
     console->OutputString(console, u"\r\nRecovery: creating APFS on this board. Keep the USB disk attached.\r\n"
                                    u"After restart, choose Finish to publish the boot files.\r\n");
@@ -404,7 +402,7 @@ static EFI_STATUS prepare_data(const struct recovery_io *io, const struct q8b_re
 }
 
 #ifdef Q8B_RECOVERY_RESET
-/* The installed-disk utility never publishes the boot area or GPT. Both
+/* The installed-disk utility never publishes a boot image or GPT. Both
  * the executable and its inputs are already in RAM before the first write.
  * Use the embedded bundle identity in place of the external boot index so a
  * READY record cannot cross between a reset and an offline installation. */
@@ -528,6 +526,70 @@ EFI_STATUS recovery_reset_data(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, UINT3
     if (!attempt) TRY(bs->GetNextMonotonicCount(&attempt));
     REQUIRE(attempt);
     return prepare_data(io, disk, attempt);
+}
+
+/* Fastboot renames the complete binary digest table to CABLE.RDY after
+ * syncing System. Invert byte zero in place before retiring READY. Even if
+ * deletion fails, the remaining file can then authorize cleanup only. */
+static EFI_STATUS cable_index(EFI_FILE_PROTOCOL *file, UINT8 *buffer, int *consumed) {
+    _Static_assert(sizeof(system_index) < NVME_CHUNK, "Cable index fits transfer buffer");
+    TRY(file->SetPosition(file, 0));
+    UINTN bytes = sizeof(system_index) + 1;
+    TRY(file->Read(file, &bytes, buffer));
+    REQUIRE(bytes == sizeof(system_index));
+    *consumed = buffer[0] != system_index[0][0];
+    if (*consumed) buffer[0] ^= 0xff;
+    REQUIRE(boot_log_equal(buffer, system_index, sizeof(system_index)));
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS recovery_cable(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, EFI_FILE_PROTOCOL **marker,
+                          const struct q8b_recovery_disk *disk, const struct recovery_io *io) {
+    EFI_FILE_PROTOCOL *file = *marker;
+    REQUIRE(file && file->Read && file->Write && file->SetPosition && file->Flush && file->Delete);
+    REQUIRE(system->RuntimeServices && system->RuntimeServices->ResetSystem);
+    TRY(reset_source(system->BootServices, image, disk, io));
+    const UINT64 scale = NVME_PLAN_BLOCK / disk->sector;
+    REQUIRE(transaction_lba(disk) == gpt.edges[Q8B_DATA] - scale);
+    int consumed;
+    TRY(cable_index(file, io->buffer, &consumed));
+    TRY(io->revalidate(disk));
+    TRY(io->transfer(transaction_lba(disk), NVME_PLAN_BLOCK, io->readback, 0));
+    __builtin_memset(&transaction, 0, sizeof(transaction));
+    if (boot_log_equal(io->readback, &transaction, sizeof(transaction))) {
+        if (!consumed) {
+            /* The cable bootstrap cleared the guard. The old Data header has no authority.
+             * Reuse reset's confirmed retry path with an all-zero snapshot. */
+            EFI_STATUS close = file->Close(file);
+            *marker = NULL;
+            if (close) return close;
+            return recovery_reset_data(system, image, Q8B_RECOVERY_RESET_DATA, Q8B_RESET_RETRY, disk, io);
+        }
+        /* Power loss after FINISH cleared the guard but before deletion. */
+        TRY(check_gpt(io));
+        TRY(check_data(io, disk->data_blocks, 1));
+    } else {
+        /* A PREPARED or foreign transaction must never restart newfs. */
+        TRY(resume_job(disk, io, 1));
+        if (!consumed) {
+            UINT8 byte = system_index[0][0] ^ 0xff;
+            UINTN size = 1;
+            TRY(file->SetPosition(file, 0));
+            TRY(file->Write(file, &size, &byte));
+            REQUIRE(size == 1);
+            TRY(file->Flush(file));
+            TRY(io->flush());
+            TRY(cable_index(file, io->buffer, &consumed));
+            REQUIRE(consumed);
+        }
+        TRY(recovery_reset_data(system, image, Q8B_RECOVERY_FINISH, Q8B_RESET_READY, disk, io));
+    }
+    EFI_STATUS deleted = file->Delete(file);
+    *marker = NULL;
+    if (deleted) return deleted;
+    TRY(io->flush());
+    system->RuntimeServices->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+    return EFI_DEVICE_ERROR;
 }
 #endif
 

@@ -298,6 +298,32 @@ class UnixnuTests(unittest.TestCase):
                     ("--storage", "nvme", *edl, "--location", "other")):
             self.invoke("install", *bad, "--yes", "--commands", success=False)
 
+    def test_ram_boot_and_firehose_are_separate_install_paths(self):
+        plan = json.loads(self.invoke("plan", "cable-release", "--storage", "both", "--json"))
+        names = [row["name"] for row in plan["tasks"]]
+        for name in ("ram-fastboot", "usb-fastboot", "esp-image", "recovery-reset", "userdata"):
+            self.assertEqual(names.count(name), 1)
+        self.assertNotIn("apfs-data", names)
+        for disk in ("nvme", "ufs"):
+            flags = ("--storage", disk, "--commands")
+            ram = ("--transport", "ram-fastboot")
+            direct = shlex.split(self.invoke("install", *flags, *ram))
+            self.assertIn("scripts/40-deploy/install-cable.py", direct)
+            self.assertEqual(direct[direct.index("--storage") + 1], disk)
+            self.assertIn("--dry-run", direct)
+            self.assertNotIn("--loader", direct)
+            self.assertNotIn("--ram-manifest", direct)
+            launch = self.invoke("install", *flags, *ram, "--ram-manifest", "vendor/bsp.json", "--yes")
+            self.assertIn("--ram-manifest vendor/bsp.json", launch)
+            self.assertNotIn("--loader", launch)
+            self.assertIn("--loader", self.invoke("install", *flags, "--transport", "cable"))
+            self.invoke("update", *flags, *ram, success=False)
+            self.invoke("install", *flags, *ram, "--location", "other", success=False)
+            self.invoke("install", *flags, "--transport", "cable", "--ram-manifest", "wrong", success=False)
+        self.assertIn("Read-only", self.invoke("ram-boot", "--attach", "--storage", "nvme"))
+        self.invoke("ram-boot", "--attach", "--location", "other", success=False)
+        self.invoke("ram-boot", "--attach", "--storage", "both", success=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,6 +111,7 @@ static const NAMED_GUID kKnownGuids[] = {
     { "SerialIo",                 &gEfiSerialIoProtocolGuid },
     { "UsbfnIo",                  &gEfiUsbfnIoProtocolGuid },
     { "UsbDevice",                &gUsbDeviceProtocolGuid },
+    { "QcomUsbDevice",            &gQcomUsbDeviceProtocolGuid },
     { "AndroidFastbootTransport", &gAndroidFastbootTransportProtocolGuid },
     { "AndroidFastbootPlatform",  &gAndroidFastbootPlatformProtocolGuid },
     { "GblEfiFastboot",           &gGblEfiFastbootProtocolGuid },
@@ -576,6 +577,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     lb_str(&lb, "\r\n--- Fastboot & Transport Protocol Discovery ---\r\n");
     probe_proto_detail(BS, &lb, "UsbfnIo",                  &gEfiUsbfnIoProtocolGuid, 6);
     probe_proto_detail(BS, &lb, "UsbDevice",                &gUsbDeviceProtocolGuid, 2);
+    probe_proto_detail(BS, &lb, "QcomUsbDevice",            &gQcomUsbDeviceProtocolGuid, 0);
     probe_proto_detail(BS, &lb, "AndroidFastbootTransport", &gAndroidFastbootTransportProtocolGuid, 0);
     probe_proto_detail(BS, &lb, "AndroidFastbootPlatform",  &gAndroidFastbootPlatformProtocolGuid, 0);
     probe_proto_detail(BS, &lb, "GblEfiFastboot",           &gGblEfiFastbootProtocolGuid, 0);

@@ -12,13 +12,17 @@ class SingleValue(argparse.Action):
 
 
 def add_options(parser, action):
-    parser.add_argument("--transport", action=SingleValue, choices=("edl", "tcp"), help="选择 EDL 或 UEFI TCP4")
+    choices = ("edl", "tcp", "cable", "ram-fastboot") if action == "install" else ("edl", "tcp")
+    parser.add_argument("--transport", action=SingleValue, choices=choices,
+                        help="首装可用 cable 或 ram-fastboot，更新支持 EDL 或 UEFI TCP4")
     parser.add_argument("--location", action=SingleValue, help="EDL 下载口的 macOS USB locationID 或 Linux sysfs 端口")
     parser.add_argument("--tcp", "--board-ip", action=SingleValue, metavar="BOARD_IP", help="J3 安装器显示的板端 IPv4 地址")
     parser.add_argument("--peer-ip", action=SingleValue, help="地址转换时板端看到的发送主机 IPv4 地址")
     parser.add_argument("--disk", action=SingleValue, help="板端打印的 NVMe 扇区大小:扇区数:指纹")
     parser.add_argument("--media", action=SingleValue, help="UFS 安装包配套的系统 .simg.xz")
     if action == "install":
+        parser.add_argument("--ram-manifest", action=SingleValue, metavar="JSON",
+                            help="ram-fastboot 使用厂商 Sahara 引导包。省略时连接已运行的 Q8BRamFastboot")
         parser.add_argument("--data-image", action=SingleValue, help="与目标 NVMe 容量匹配的空白 APFS 稀疏镜像")
     write = parser.add_mutually_exclusive_group()
     write.add_argument("--yes", action="store_true", help="执行设备写入")
@@ -33,6 +37,21 @@ def resolve(storage, action, args):
     transport = args.transport or ("tcp" if storage == "nvme" and args.location is None else "edl")
     flags = ["--yes" if args.yes else "--dry-run"]
     data = getattr(args, "data_image", None)
+    manifest = getattr(args, "ram_manifest", None)
+    if manifest and transport != "ram-fastboot":
+        raise ValueError("--ram-manifest requires --transport ram-fastboot")
+    if transport in ("cable", "ram-fastboot"):
+        if action != "install" or storage not in ("nvme", "ufs"):
+            raise ValueError("Cable installation requires one target storage type")
+        if any(v is not None for v in (args.tcp, args.disk, args.peer_ip, data, args.media)):
+            raise ValueError("USB cable installation formats Data on board and uses USB endpoints only")
+        if manifest:
+            flags.extend(("--ram-manifest", manifest))
+        elif transport == "ram-fastboot" and args.location:
+            raise ValueError("--location selects an EDL port and requires --ram-manifest for ram-fastboot")
+        if args.location:
+            flags.extend(("--location", args.location))
+        return transport, flags
     if storage == "ufs":
         if transport != "edl" or any(v is not None for v in (args.tcp, args.disk, args.peer_ip, data)):
             raise ValueError("UFS requires EDL. Use --location and optionally --media")

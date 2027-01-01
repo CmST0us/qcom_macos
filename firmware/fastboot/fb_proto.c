@@ -136,7 +136,7 @@ int fb_is_esp_file_target(const char *name) {
 }
 
 static int fb_lookup_target(fb_ctx_t *ctx, const char *target, const char **out_type, uint64_t *out_size) {
-    if (fb_is_esp_file_target(target)) {
+    if (!ctx->ops.install_only && fb_is_esp_file_target(target)) {
         if (out_type) *out_type = "file";
         if (out_size) *out_size = 0;
         return 1;
@@ -211,11 +211,17 @@ static void fb_emit_part_cb(void *emit_ctx, const char *name, const char *type, 
 }
 
 static void fb_handle_getvar(fb_ctx_t *ctx, const char *var) {
-    char tmp[64];
+    char tmp[96] = {0};
+    char limit[16];
+    size_t used = 0;
+    fb_buf_hex(limit, sizeof(limit), &used,
+               ctx->ops.download_limit ? ctx->ops.download_limit : FB_MAX_DOWNLOAD_SIZE, 8);
     const char *ptype = NULL;
     uint64_t psize = 0;
 
-    if (fb_streq(var, "version")) {
+    if (ctx->ops.getvar && ctx->ops.getvar(ctx->user, var, tmp, sizeof(tmp))) {
+        fb_send_okay(ctx, tmp);
+    } else if (fb_streq(var, "version")) {
         fb_send_okay(ctx, "0.4");
     } else if (fb_streq(var, "version-bootloader")) {
         fb_send_okay(ctx, "Q8BFastboot-1.0");
@@ -226,14 +232,14 @@ static void fb_handle_getvar(fb_ctx_t *ctx, const char *var) {
     } else if (fb_streq(var, "serialno")) {
         fb_send_okay(ctx, "Q8B-MACOS-01");
     } else if (fb_streq(var, "max-download-size")) {
-        fb_send_okay(ctx, "0x24000000");
+        fb_send_okay(ctx, limit);
     } else if (fb_streq(var, "slot-count")) {
         fb_send_okay(ctx, "0");
     } else if (fb_streq(var, "unlocked")) {
         fb_send_okay(ctx, "yes");
     } else if (fb_streq(var, "secure")) {
         fb_send_okay(ctx, "no");
-    } else if (fb_starts_with(var, "is-logical:")) {
+    } else if (fb_starts_with(var, "is-logical:") || fb_starts_with(var, "has-slot:")) {
         fb_send_okay(ctx, "no");
     } else if (fb_starts_with(var, "partition-type:")) {
         if (fb_lookup_target(ctx, var + 15, &ptype, &psize)) {
@@ -254,14 +260,14 @@ static void fb_handle_getvar(fb_ctx_t *ctx, const char *var) {
         fb_emit_all_info(ctx, "product", "Q8B-SC8280XP");
         fb_emit_all_info(ctx, "is-userspace", ctx->ops.userspace ? "yes" : "no");
         fb_emit_all_info(ctx, "serialno", "Q8B-MACOS-01");
-        fb_emit_all_info(ctx, "max-download-size", "0x24000000");
+        fb_emit_all_info(ctx, "max-download-size", limit);
         fb_emit_all_info(ctx, "slot-count", "0");
         fb_emit_all_info(ctx, "unlocked", "yes");
         fb_emit_all_info(ctx, "secure", "no");
         if (ctx->ops.list_partitions) {
             ctx->ops.list_partitions(ctx->user, fb_emit_part_cb, ctx);
         }
-        for (size_t i = 0; kEspFileTargets[i].name; i++) {
+        for (size_t i = 0; !ctx->ops.install_only && kEspFileTargets[i].name; i++) {
             char key[64];
             size_t len = 0;
             key[0] = '\0';
@@ -270,6 +276,8 @@ static void fb_handle_getvar(fb_ctx_t *ctx, const char *var) {
             fb_emit_all_info(ctx, key, "file");
         }
         fb_send_okay(ctx, "");
+    } else if (ctx->ops.install_only || fb_starts_with(var, "Q8B-")) {
+        fb_send_fail(ctx, "unknown variable");
     } else {
         fb_send_okay(ctx, "");
     }
@@ -283,7 +291,7 @@ static void fb_handle_download(fb_ctx_t *ctx, const char *hex8) {
         fb_send_fail(ctx, "invalid download size");
         return;
     }
-    if (sz == 0 || sz > FB_MAX_DOWNLOAD_SIZE) {
+    if (sz == 0 || sz > FB_MAX_DOWNLOAD_SIZE || (ctx->ops.download_limit && sz > ctx->ops.download_limit)) {
         fb_send_fail(ctx, "download size out of range");
         return;
     }
@@ -345,6 +353,7 @@ static void fb_handle_flash(fb_ctx_t *ctx, const char *target) {
     char err[128];
     err[0] = '\0';
     int rc = ctx->ops.flash_target(ctx->user, target, ctx->dl_buf, ctx->dl_expected, err, sizeof(err));
+    if (ctx->ops.install_only) fb_proto_release_download(ctx);
     if (rc == 0) fb_send_okay(ctx, "");
     else fb_send_fail(ctx, err[0] ? err : "flash failed");
 }
@@ -363,7 +372,7 @@ static void fb_handle_erase(fb_ctx_t *ctx, const char *target) {
 
 static void fb_handle_oem(fb_ctx_t *ctx, const char *args) {
     while (*args == ' ') args++;
-    if (fb_streq(args, "help")) {
+    if (fb_streq(args, "help") && !ctx->ops.install_only) {
         fb_send_prefixed(ctx, "INFO", ctx->ops.userspace ? "oem status | oem clear-bootfail | oem help" :
                          "oem status | oem read-earlylog | oem clear-bootfail | oem help");
         fb_send_okay(ctx, "");
@@ -381,6 +390,10 @@ static void fb_handle_oem(fb_ctx_t *ctx, const char *args) {
 }
 
 static void fb_handle_boot(fb_ctx_t *ctx) {
+    if (ctx->ops.install_only) {
+        fb_send_fail(ctx, "installation only");
+        return;
+    }
     if (!ctx->dl_ready || !ctx->dl_buf || !ctx->dl_expected) {
         fb_send_fail(ctx, "no kernel downloaded");
         return;
@@ -408,6 +421,18 @@ void fb_proto_handle_packet(fb_ctx_t *ctx, const uint8_t *data, size_t len) {
     }
 
     char cmd[128];
+    if (ctx->ops.install_only) {
+        if (len >= sizeof(cmd)) {
+            fb_send_fail(ctx, "command too long");
+            return;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (data[i] < 32 || data[i] > 126) {
+                fb_send_fail(ctx, "invalid command");
+                return;
+            }
+        }
+    }
     size_t n = (len < sizeof(cmd) - 1) ? len : (sizeof(cmd) - 1);
     for (size_t i = 0; i < n; i++) cmd[i] = (char)data[i];
     cmd[n] = '\0';
@@ -429,6 +454,8 @@ void fb_proto_handle_packet(fb_ctx_t *ctx, const uint8_t *data, size_t len) {
     } else if (fb_streq(cmd, "continue")) {
         ctx->pending_action = FB_ACT_CONTINUE;
         fb_send_okay(ctx, "");
+    } else if (fb_streq(cmd, "reboot-bootloader") && ctx->ops.install_only) {
+        fb_send_fail(ctx, "use reboot after publishing ESP");
     } else if (fb_streq(cmd, "reboot-bootloader")) {
         ctx->pending_action = FB_ACT_REBOOT_BOOTLOADER;
         fb_send_okay(ctx, "");

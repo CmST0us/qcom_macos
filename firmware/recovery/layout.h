@@ -13,6 +13,16 @@ struct recovery_gpt {
     UINT64 backup_lba, edges[Q8B_PARTITIONS + 1];
 };
 
+/* The caller supplies an aligned source and the selected whole-device I/O. */
+static inline EFI_STATUS recovery_write_verified(const struct recovery_io *io, UINT64 lba,
+                                                 UINT32 bytes, UINT8 *data) {
+    EFI_STATUS status = io->transfer(lba, bytes, data, 1);
+    if (!status) status = io->flush();
+    if (!status) status = io->transfer(lba, bytes, io->readback, 0);
+    if (status) return status;
+    return boot_log_equal(data, io->readback, bytes) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
 static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct q8b_recovery_disk *disk,
                                              struct recovery_gpt *table) {
     if (!disk || (disk->sector != 512 && disk->sector != NVME_PLAN_BLOCK) ||

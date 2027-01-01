@@ -25,6 +25,17 @@ class FirehoseError(RuntimeError):
     """A transport failure. Never include device identifiers or raw tool output."""
 
 
+def _check_nvme_open(output):
+    # edl-ng can report an unavailable namespace before exiting, or continue
+    # with a guessed sector size. Surface the device error in either case.
+    if b"Failed to open the NVME Device slot 0 partition 0 error 50331650" in output:
+        raise FirehoseError(
+            "EDL connected, but Firehose could not open NVMe (50331650). "
+            "Check that the SSD is directly attached to J3 near microSD. "
+            "For an ASM1182 adapter use UEFI Recovery."
+        )
+
+
 def _run(args, timeout, *, pass_fds=()):
     try:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -33,6 +44,8 @@ def _run(args, timeout, *, pass_fds=()):
         raise FirehoseError("Q8B host command timed out") from None
     except OSError:
         raise FirehoseError("Cannot start Q8B host command") from None
+    if "Nvme" in args:
+        _check_nvme_open(result.stdout)
     if result.returncode:
         raise FirehoseError(f"Q8B host command failed (exit {result.returncode})")
     return result.stdout

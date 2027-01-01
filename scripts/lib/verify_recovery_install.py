@@ -101,10 +101,13 @@ def check_recovery_install() -> None:
             "!boot_log_equal(selected->fingerprint, fingerprint, 32)", "q8b_recovery_select_disk(",
             "q8b_recovery_menu(",
             "TRY(revalidate(&selected))", "return recovery_local(")
+    ordered("firmware/recovery/layout.h", "static inline EFI_STATUS recovery_write_verified(",
+            "io->transfer(lba, bytes, data, 1)", "if (!status) status = io->flush()",
+            "if (!status) status = io->transfer(lba, bytes, io->readback, 0)", "if (status) return status",
+            "boot_log_equal(data, io->readback, bytes) ? EFI_SUCCESS : EFI_DEVICE_ERROR")
     ordered("firmware/recovery/media.c", "boot_log_equal(source.path, dest.path, dest.parent_bytes)",
             "return EFI_UNSUPPORTED", "static EFI_STATUS write_verified(",
-            "TRY(io->transfer(lba, bytes, io->buffer, 1))", "TRY(io->flush())",
-            "TRY(io->transfer(lba, bytes, io->readback, 0))", "!boot_log_equal(io->buffer, io->readback, bytes)",
+            "TRY(recovery_write_verified(io, lba, bytes, io->buffer))",
             "static EFI_STATUS image_part(", "if (op == APPLY)", "TRY(io->transfer(lba, size, io->readback, 0))",
             "if (recovery_digest_is(io->readback, size, digest)) return skip_part(file, size)",
             "TRY(exact(file, io->buffer, size))", "!recovery_digest_is(io->buffer, size, digest)",

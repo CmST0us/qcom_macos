@@ -218,7 +218,9 @@ static int session(int control, int out, struct transport *usb) {
         .send = send_response,
         .alloc_download = allocate,
         .free_download = release,
-        .flash_target = usb->esp_ready ? flash_esp : NULL,
+        .target_info = usb->esp_ready ? cable_target : NULL,
+        .getvar = cable_variable,
+        .flash_target = usb->esp_ready ? flash_usb : NULL,
         .prepare_boot = usb->esp_ready ? prepare_boot : NULL,
         .oem_cmd = oem,
         .userspace = 1,
@@ -266,7 +268,12 @@ static int session(int control, int out, struct transport *usb) {
             break;
         }
         if (!n) continue;
-        fb_proto_handle_packet(&fb, buffer, (size_t)n);
+        int cable = !fb.expecting_data && n >= 10 && !memcmp(buffer, "flash:q8b-", 10);
+        if (cable && (n != 14 || memchr(buffer, 0, 14)))
+            send_response(usb, "FAILinvalid cable target", 24);
+        else
+            fb_proto_handle_packet(&fb, buffer, (size_t)n);
+        if (cable) fb_proto_release_download(&fb);
         if (fb.pending_action != FB_ACT_NONE) {
             result = fb.pending_action;
             break;

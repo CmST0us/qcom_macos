@@ -1489,3 +1489,33 @@ QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘�
 | 有序重启一次，恢复正式版 `0f3a2439` | 装机版退出时 `GPU point=55`。正式版 `ready=10 rounds=11 observed=15 data=2 hdr=0 uptime=20`。单向串口确认启动和挂载。 |
 
 正式内核 SHA-256 为 `4acf2f781dc2ea008febcf480516f793533d904edb576835fde20ac883ba4cfe`。脱敏回执和截图在本地 `out/reports/recovery-sn530-*`。本轮使用串口键鼠，实盘证据覆盖内置重置工具生成的新卷。外置 U 盘空盘安装、拔盘后冷启动密码登录及样本跨冷启回读仍待实测。
+
+## 桥接 NVMe 的 EDL 探测
+
+2027-01-01，上海时间。主机识别到唯一的 `05c6:9008`。在 Q8B 上分别加载 Radxa DDR Firehose 261015 和 261229，均收到 NVMe 配置 ACK。在两版的 slot 0 和 1 上读取 LUN 0 首扇区时均报 `50331650`，随后收到 NAK。edl-ng 显示的 512 B 来自其默认值。此次探测向 NVMe 写入 0 字节。
+
+同一接线下，原厂 UEFI 的 `pci` 与 `map` 都能看到 J3 经 ASM1182 下行端口 `02:03.0` 到达 `03:00.0` 的 WD 控制器，命名空间 1，四个 GPT 分区可见。已确认两条路径的识盘差异。交换桥是首要排查对象，直插同一 SSD 后的结果待实测。见[板级记录](./hardware-inventory.md#j3-nvme)。
+
+本次串口用于故障定位。正式线刷从断电并物理拔除串口开始，依靠 USB-C、主机进度与 HDMI 画面完成[独立安装验收](./storage-installation.md#usb-c-线刷)。
+
+## 原生 USB RAM Fastboot
+
+2027-01-01，上海时间。Q8B 拔除 UFS，保留 J3 的 ASM1182 和 WD PC SN530 512 GB。原厂 UEFI 6.0.260818 从已有 NVMe 的 ESP 加载 `EFI/Q8B/RAMFB.EFI`。本轮通过原有 TCP Fastboot 放入该应用，再从 UEFI Shell 启动，调试串口仍在场。这个入口依赖现有 ESP。
+
+| 环节 | 结果 |
+| --- | --- |
+| EFI | `Q8BRamFastboot.efi` 为 44,544 B，SHA-256 为 `dc538fe69b2312d3851c19cea430eb8098a4d2fe18e8408627d6f63593be74bf` |
+| USB | 原厂 USB Device 协议 GUID 为 `d9d9ce48-44b8-4f49-8e3e-2a3b927dc6c1`。板端报告 SuperSpeed，主机枚举 `18d1:d00d`，`Q8B-mode=ram` |
+| 实盘识别 | `fastboot oem storage-list` 和 `./unixnu ram-boot --attach --storage nvme --yes` 读到 1,000,215,216 个 512 B 扇区，按 GPT v3 计算 Data 为 493,929,627,648 B |
+| 内存传输 | 主机通过 `fastboot stage` 发送 8 MiB，板端回传的 SHA-256 与主机一致，为 `084e60a6154eb21825078c0984cd2b6596ff29fcdc20bd6a6ae9d59067c0100e` |
+| 安装交接 | 同一次 Fastboot 调用发送 `q8b-plan` 与 `q8b-esp-00`，得到 `receiving`、`Q8B-next=1`。首片只暂存在 RAM，重新选盘回到 `selected`、`Q8B-next=0`，目标指纹一致 |
+
+本轮实盘改动仅为在已有 ESP 放入启动应用。安装器尚未写入 GPT、System 或 Data。两版 Firehose 打开同一 NVMe 均报 `50331650`，原厂 UEFI 的 Block I/O 已能访问它。[USB 传输实现](../firmware/fastboot/fb_usb_efi.c)参考了[高通在 Q8B 上记录的重复 Connected 事件](https://github.com/qualcomm/fastboot.efi/pull/24)。
+
+QEMU 使用 TCP 代替 USB，执行同一份[分区与写入逻辑](../firmware/fastboot/ram_install.c)。已完成 64 片共 512 MiB 的 EFI 写入和主备 GPT 回读。错误的盘指纹、顺序与摘要均被拒绝，原事务页已清除，System 有效载荷、Data、日志均与预置样本一致。
+
+### Sahara 主机互通
+
+用 Qualcomm qdl v2.9.1 源码构建的 `qdl ks` 通过本机伪终端完成两阶段传输。第一阶段请求 40 B 测试数据，第二阶段请求上述完整 EFI，分别采用 `READ_DATA` 和 `READ_DATA64`。两次均收到 `END_OF_IMAGE` 成功和 `DONE complete`。USB 枚举代号与请求编号由夹具生成，仅用于检查主机实现。
+
+高通的[分阶段示例](https://github.com/qualcomm/qdl/pull/300)由设备端前级请求后续映像。已核对[瑞莎公开目录](https://dl.radxa.com/dragon/q8b/images/)中 260523 至 261229 的十版压缩包清单，尚缺 Q8B / SC8280XP 专用的无盘启动前级、Sahara 映像编号与 UEFI 应用交接说明。实机从 9008 直接启动 RAM Fastboot 和[无串口整机线刷](./storage-installation.md#usb-交接与写入顺序)均待验证。

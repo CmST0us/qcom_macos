@@ -31,6 +31,10 @@ typedef struct {
     int (*prepare_boot)(void *user, const uint8_t *data, size_t size,
                         fb_info_fn info, void *info_ctx, char *err, size_t err_cap);
     int userspace;
+    /* Optional installation backend. Its target_info is authoritative. */
+    int install_only;
+    size_t download_limit;
+    int (*getvar)(void *user, const char *name, char *value, size_t capacity);
 } fb_ops_t;
 
 typedef struct {

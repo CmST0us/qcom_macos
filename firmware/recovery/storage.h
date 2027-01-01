@@ -27,6 +27,8 @@ int recovery_has_files(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, struct q8b_re
 EFI_STATUS recovery_local(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, UINT32 mode,
                           const struct q8b_recovery_disk *disk, const struct recovery_io *io);
 #ifdef Q8B_RECOVERY_RESET
+EFI_STATUS recovery_cable(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, EFI_FILE_PROTOCOL **marker,
+                          const struct q8b_recovery_disk *disk, const struct recovery_io *io);
 int recovery_reset_probe(EFI_BOOT_SERVICES *bs, EFI_HANDLE image, const struct q8b_recovery_disk *disk,
                          const struct recovery_io *io);
 EFI_STATUS recovery_reset_data(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, UINT32 mode, int source,

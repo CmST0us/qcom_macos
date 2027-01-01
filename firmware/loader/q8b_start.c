@@ -105,6 +105,7 @@ static void write_named_log(EFI_FILE_PROTOCOL *root, const CHAR16 *path, LOGBUF 
 
 static const CHAR16 usb_log_path[] = u"\\EFI\\Q8B\\USB_BOOT.LOG";
 static const CHAR16 tcp_image_path[] = u"\\EFI\\Q8B\\Q8BFastboot.efi";
+static const CHAR16 ram_image_path[] = u"\\EFI\\Q8B\\RAMFB.EFI";
 
 enum boot_disk { DISK_INVALID = -1, DISK_UFS, DISK_NVME, DISK_AUTO };
 static enum boot_disk recovery_disk(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, EFI_FILE_PROTOCOL *root);
@@ -170,43 +171,47 @@ failed:
     con_puts(st, u"[Q8BStart] USB Fastboot failed, see USB_BOOT.LOG\r\n");
 }
 
-static int check_fastboot_hotkey(EFI_SYSTEM_TABLE *st) {
+enum rescue_key { KEY_NONE, KEY_FASTBOOT, KEY_RAM_INSTALL };
+
+static enum rescue_key check_fastboot_hotkey(EFI_SYSTEM_TABLE *st) {
     EFI_SIMPLE_TEXT_INPUT_PROTOCOL *con_in = (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *)st->ConIn;
     if (!con_in || !con_in->ReadKeyStroke) return 0;
     for (int i = 0; i < 10; i++) {
         EFI_INPUT_KEY key;
         if (!EFI_ERROR(con_in->ReadKeyStroke(con_in, &key))) {
-            if (key.UnicodeChar == 'f' || key.UnicodeChar == 'F') return 1;
+            if (key.UnicodeChar == 'f' || key.UnicodeChar == 'F') return KEY_FASTBOOT;
+            if (key.UnicodeChar == 'r' || key.UnicodeChar == 'R') return KEY_RAM_INSTALL;
         }
         st->BootServices->Stall(10000);
     }
     return 0;
 }
 
-static EFI_STATUS launch_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE ImageHandle, EFI_HANDLE device,
-                                  EFI_FILE_PROTOCOL **root_ptr, LOGBUF *lb, const char *reason) {
+static EFI_STATUS launch_esp_tool(EFI_SYSTEM_TABLE *st, EFI_HANDLE ImageHandle, EFI_HANDLE device,
+                                  EFI_FILE_PROTOCOL **root_ptr, LOGBUF *lb, const char *reason,
+                                  const CHAR16 *tool, UINT16 path_bytes) {
     EFI_BOOT_SERVICES *BS = st->BootServices;
     EFI_FILE_PROTOCOL *root = *root_ptr;
     void *fb_buf = NULL;
     UINTN fb_sz = 0;
     EFI_STATUS fst = EFI_NOT_FOUND;
     if (root) {
-        fst = read_file_all(BS, root, tcp_image_path, &fb_buf, &fb_sz);
+        fst = read_file_all(BS, root, tool, &fb_buf, &fb_sz);
         lb_str(lb, "BootMode: "); lb_str(lb, reason); lb_str(lb, "\r\n");
-        lb_str(lb, "Read Q8BFastboot.efi: status="); lb_hex(lb, fst, 16);
+        lb_str(lb, "Read ESP tool: status="); lb_hex(lb, fst, 16);
         lb_str(lb, " size="); lb_dec(lb, fb_sz); lb_str(lb, "\r\n");
         write_named_log(root, u"\\EFI\\Q8B\\XNU_PREBOOT.LOG", lb);
         root->Close(root);
         *root_ptr = NULL;
     }
     if (EFI_ERROR(fst) || !fb_buf || fb_sz == 0) {
-        con_puts(st, u"[Q8BStart] Q8BFastboot.efi missing or unreadable\r\n");
+        con_puts(st, u"[Q8BStart] ESP tool missing or unreadable\r\n");
         return EFI_NOT_FOUND;
     }
-    con_puts(st, u"[Q8BStart] Launching Q8BFastboot.efi...\r\n");
+    con_puts(st, u"[Q8BStart] Launching ESP tool...\r\n");
     EFI_HANDLE fb_handle = NULL;
     EFI_DEVICE_PATH_PROTOCOL *path = NULL;
-    fst = esp_file_device_path(BS, device, tcp_image_path, sizeof(tcp_image_path), &path);
+    fst = esp_file_device_path(BS, device, tool, path_bytes, &path);
     if (fst == EFI_SUCCESS) {
         fst = BS->LoadImage(FALSE, ImageHandle, path, fb_buf, fb_sz, &fb_handle);
         BS->FreePool(path);
@@ -236,7 +241,8 @@ static void enter_fastboot(EFI_SYSTEM_TABLE *st, EFI_HANDLE parent, EFI_HANDLE d
     }
     /* TCP Fastboot reads the static command line verbatim and defaults to
      * UFS. A returned NVMe rescue must go back to firmware instead. */
-    if (target == DISK_UFS) (void)launch_fastboot(st, parent, device, root, lb, reason);
+    if (target == DISK_UFS) (void)launch_esp_tool(st, parent, device, root, lb, reason,
+                                                      tcp_image_path, sizeof(tcp_image_path));
     if (*root) (*root)->Close(*root);
 }
 
@@ -1062,6 +1068,24 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     struct trial_inputs trial = {0};
 
     if (root) {
+        /* A cable install persists across cold starts. Only the Linux writer
+         * promotes IDX to RDY, after syncing the final System chunk. */
+        static const CHAR16 installer[] = u"\\EFI\\Q8B\\CABLE.EFI";
+        EFI_STATUS receiving = probe_file(root, u"\\EFI\\Q8B\\CABLE.IDX");
+        EFI_STATUS ready = probe_file(root, u"\\EFI\\Q8B\\CABLE.RDY");
+        if (receiving != EFI_NOT_FOUND || ready != EFI_NOT_FOUND) {
+            st = EFI_DEVICE_ERROR;
+            if (receiving == EFI_SUCCESS && ready == EFI_NOT_FOUND) {
+                enum boot_disk target = recovery_disk(BS, li->DeviceHandle, root);
+                launch_usb_fastboot(SystemTable, ImageHandle, li->DeviceHandle, sfs, &root, &lb, target);
+            } else if (receiving == EFI_NOT_FOUND && ready == EFI_SUCCESS) {
+                st = launch_esp_tool(SystemTable, ImageHandle, li->DeviceHandle, &root, &lb,
+                                     "CABLE_RECOVERY", installer, sizeof(installer));
+            }
+            if (root) root->Close(root);
+            BS->FreePool(raw);
+            return st;
+        }
         enum usb_request usb = consume_usb_flag(root, &lb);
         if (usb != USB_ABSENT) {
             if (usb == USB_CONSUMED) {
@@ -1132,7 +1156,14 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         fastboot_reason = "FASTBOOT_COUNTER_ARGS";
     }
     if (!fastboot_reason && auto_boot && root) {
-        if (check_fastboot_hotkey(SystemTable)) fastboot_reason = "FASTBOOT_KEY";
+        enum rescue_key key = check_fastboot_hotkey(SystemTable);
+        if (key == KEY_FASTBOOT) fastboot_reason = "FASTBOOT_KEY";
+        if (key == KEY_RAM_INSTALL && probe_file(root, ram_image_path) == EFI_SUCCESS) {
+            st = launch_esp_tool(SystemTable, ImageHandle, li->DeviceHandle, &root, &lb,
+                                 "RAM_FASTBOOT_KEY", ram_image_path, sizeof(ram_image_path));
+            BS->FreePool(raw);
+            return st;
+        }
     }
     if (!fastboot_reason && boot_xnu && root) {
         if (download.handle && auto_present)

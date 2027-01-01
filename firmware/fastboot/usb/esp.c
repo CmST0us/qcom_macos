@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "media.h"
+#include "../../loader/boot_log_reader.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -153,6 +154,76 @@ out:
     return part;
 }
 
+static int system_identity(int dir) {
+    int fd = openat(dir, "uevent", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    FILE *file = fdopen(fd, "r");
+    if (!file) {
+        close(fd);
+        return 0;
+    }
+    char line[256];
+    int name = 0, uuid = 0;
+    while (fgets(line, sizeof(line), file)) {
+        if (!strncmp(line, "PARTNAME=", 9))
+            name = name || strcmp(line, "PARTNAME=macos-system\n") ? -1 : 1;
+        if (!strncmp(line, "PARTUUID=", 9))
+            uuid = uuid || strcmp(line, "PARTUUID=e5d704f9-4d0c-5c18-9e4f-2a934a369d89\n") ? -1 : 1;
+    }
+    int valid = !ferror(file) && name == 1 && uuid == 1;
+    fclose(file);
+    return valid;
+}
+
+/* Resolve partition 2 relative to the actual loop backing partition.
+ * diskseq also rejects device-number reuse during hot removal. */
+int open_system_partition(int esp, enum esp_source source) {
+    struct stat st;
+    uint64_t sequence;
+    unsigned sector;
+    if (fstat(esp, &st) || !S_ISBLK(st.st_mode) ||
+        ioctl(esp, BLKGETDISKSEQ, &sequence) || !sequence ||
+        ioctl(esp, BLKSSZGET, &sector)) return -1;
+
+    char path[64], link[512];
+    snprintf(path, sizeof(path), "/sys/dev/block/%u:%u", major(st.st_rdev), minor(st.st_rdev));
+    ssize_t n = readlink(path, link, sizeof(link));
+    if (n <= 0 || n >= (ssize_t)sizeof(link)) return -1;
+    link[n] = 0;
+    char *base = strrchr(link, '/');
+    if (!base || link[n - 1] != '1') return -1;
+    base++;
+    if (source == ESP_UFS && (strcmp(base, "sda1") || sector != 4096)) return -1;
+    int esp_dir = open(path, DIR_FLAGS);
+    if (esp_dir < 0) return -1;
+    int target = -1, dir = -1;
+    if (!esp_identity(esp_dir, source) || !attr_is(esp_dir, "partition", "1") ||
+        !number_is(esp_dir, "start", q8b_full[Q8B_EFI].first_4k * 8ULL) ||
+        !block_matches(esp, esp_dir, sequence, sector, NVME_ESP_BYTES)) goto out;
+    if (source == ESP_UFS) {
+        char device[512];
+        ssize_t len = readlinkat(esp_dir, "../device", device, sizeof(device));
+        if (len < 2 || len >= (ssize_t)sizeof(device) ||
+            device[len - 2] != ':' || device[len - 1] != '0') goto out;
+    }
+    link[n - 1] = '2';
+    if (snprintf(path, sizeof(path), "../%s", base) >= (int)sizeof(path)) goto out;
+    dir = openat(esp_dir, path, DIR_FLAGS | O_NOFOLLOW);
+    const struct q8b_partition *system = &q8b_full[Q8B_SYSTEM];
+    if (dir < 0 || !attr_is(dir, "partition", "2") || !system_identity(dir) ||
+        !number_is(dir, "start", system->first_4k * 8ULL)) goto out;
+    if (snprintf(path, sizeof(path), "/dev/%s", base) >= (int)sizeof(path)) goto out;
+    target = open(path, O_WRONLY | O_EXCL | O_CLOEXEC | O_NOFOLLOW);
+    if (target >= 0 && !block_matches(target, dir, sequence, sector, system->blocks_4k * 4096ULL)) {
+        close(target);
+        target = -1;
+    }
+out:
+    if (dir >= 0) close(dir);
+    close(esp_dir);
+    return target;
+}
+
 /* Both media use 512-byte FAT sectors, including on 4 KiB devices. */
 enum esp_source mount_esp(void) {
     enum esp_source source = esp_selector("/proc/cmdline");
@@ -176,6 +247,7 @@ enum esp_source mount_esp(void) {
                            MS_NODEV | MS_NOEXEC | MS_NOSUID, "utf8=1");
         close(loop);
     }
+    if (result == 0) cable_init(block, source);
     close(block);
     return result == 0 ? source : ESP_UNAVAILABLE;
 }

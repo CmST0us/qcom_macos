@@ -234,6 +234,9 @@ def parse_args(argv):
   unixnu plan --backend docker --json
   unixnu build --storage both --backend docker
   unixnu build recovery-media
+  unixnu build cable-release --storage nvme
+  unixnu ram-boot --ram-manifest BSP.json --dry-run
+  unixnu install --storage nvme --transport ram-fastboot --dry-run
   unixnu build recovery-rescue --release-dir DIR
   unixnu install --storage ufs --transport edl --dry-run
   unixnu update --storage nvme --dry-run
@@ -267,6 +270,15 @@ def parse_args(argv):
     prepare.add_argument("--transport", choices=("edl", "tcp"), action=install_options.SingleValue,
                          help="EDL 准备 Firehose，NVMe 默认使用 TCP")
     commands.add_parser("ufs-layout", help="查看 UFS 分区布局")
+    boot = commands.add_parser("ram-boot", help="在内存启动或连接 USB Fastboot，可选只读识盘")
+    source = boot.add_mutually_exclusive_group(required=True)
+    source.add_argument("--ram-manifest", metavar="JSON", action=install_options.SingleValue,
+                        help="Q8B 厂商 flashless 启动清单")
+    source.add_argument("--attach", action="store_true", help="连接已启动的 Q8BRamFastboot.efi")
+    boot.add_argument("--location", action=install_options.SingleValue, help="EDL 下载口标识")
+    mode = boot.add_mutually_exclusive_group()
+    mode.add_argument("--yes", action="store_true", help="执行 RAM 引导并确认 USB 协议应答")
+    mode.add_argument("--dry-run", action="store_true", help="只核对本地映像和清单（默认）")
     for action, text in (("install", "首装并初始化全盘 Data"), ("update", "核验同版系统，保留 Data 更新 EFI")):
         for prefix in ("", "ufs-", "nvme-", "os-"):
             label = {"ufs-": "UFS", "nvme-": "NVMe"}.get(prefix, "--storage ufs|nvme")
@@ -353,6 +365,22 @@ def dispatch(argv, env):
         view = None if args.command == "build" else args.command
         run_graph(goals, env, view=view, output="json" if args.json else "text",
                   commands=args.commands or getattr(args, "dry_run", False))
+    elif args.command == "ram-boot":
+        from cable_fastboot import select_ram_disk, start_ram
+        if args.Q8B_STORAGE == "both" or (args.attach and args.location):
+            raise ValueError("Select at most one disk. --location applies to the EDL stage only")
+        manifest = Path(args.ram_manifest) if args.ram_manifest else None
+        efi = Path("build/firmware/Q8BRamFastboot.efi")
+        try:
+            with workspace_lock(ROOT):
+                client = start_ram(efi, manifest, location=args.location, dry_run=args.commands or not args.yes)
+                if args.Q8B_STORAGE:
+                    if client:
+                        select_ram_disk(client, args.Q8B_STORAGE)
+                    else:
+                        print(f"[plan] Read-only storage probe: {args.Q8B_STORAGE}")
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
     elif args.command in ("nvme-probe", "nvme-capture"):
         flags = []
         if args.location is not None:

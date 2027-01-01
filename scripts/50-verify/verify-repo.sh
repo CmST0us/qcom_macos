@@ -228,6 +228,7 @@ done
 "$python" -B -m unittest discover -s "$SCRIPTS_DIR/50-verify" -p 'test_*.py'
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --check-only
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --nvme-installer --check-only
+bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --ram-fastboot --check-only
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --recovery --check-only
 bash "$SCRIPTS_DIR/10-firmware/build-uefi-apps.sh" --slot-manager --check-only
 # Link the Data-only configuration without needing macOS release assets or a VM.

@@ -30,6 +30,7 @@ SPECS = (
     "NvmeBootStorage",
     "RecoveryInstall",
     "RecoveryDataReset",
+    "CableInstall",
     "BootSlotUpdate",
     "BootPipelineLifecycle",
     "FastbootProtocol",
@@ -447,6 +448,35 @@ def check_nvme_plan() -> None:
             "IOLockUnlock (gStoreGptLock)")
     ordered("board/package/BootLog.c", "native_ufs_log_open(&first, &blocks, &why)",
             "prev_log_copy(first, blocks, native_ufs_log_read,", "native_ufs_log_write(LogSlotFirst")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+def check_cable_install() -> None:
+    from cable_fastboot import CHUNK, ESP_COUNT, COUNT
+    from ufs_layout import FULL, BLOCK
+    config = (SPECS_DIR / "CableInstall.cfg").read_text().split()
+    if (config != ["SPECIFICATION", "Spec", "CONSTANTS", "EspParts", "=", str(ESP_COUNT),
+                   "SystemParts", "=", str(COUNT), "INVARIANT", "Safe"]
+            or FULL.efi_blocks * BLOCK != ESP_COUNT * CHUNK):
+        raise ValueError("CableInstall does not match the USB image geometry")
+    errors = []
+    ordered = source_order_checker("CableInstall", REPO_ROOT, errors)
+    ordered("firmware/fastboot/ram_install.c", f"ESP_CHUNKS = {ESP_COUNT}", "app->probe(ufs, &app->disk)",
+            "recovery_gpt_build(", "app->phase = SELECTED", "static EFI_STATUS publish(",
+            "io->revalidate(&app->disk)", "Q8B_RECOVERY_TXN_BLOCK * scale", "gpt->edges[Q8B_EFI]",
+            "gpt->backup_lba", "recovery_write_verified(io, 0, gpt->primary_bytes",
+            'boot_log_equal(plan->magic, "Q8BRAM01", 8)', "boot_log_equal(plan->disk, app->disk.fingerprint",
+            "app->phase = RECEIVING", "recovery_digest_is(data, size, app->plan.digest[app->next])",
+            "app->next == 1 && io->revalidate", "recovery_write_verified(io, lba, NVME_CHUNK",
+            "if (++app->next == ESP_CHUNKS)", "if (publish(app))", "app->phase = PUBLISHED")
+    ordered("firmware/fastboot/usb/cable.c", "Q8B_RECOVERY_SYSTEM_INDEX", "open_system_partition(esp, source)",
+            "if (!cable_target(", "memcmp(digest, hashes[next_chunk]", "write_chunk(data, size)",
+            "fsync(system_fd)", "rename(INDEX_PATH, READY_PATH)", "syncfs(index_fd)")
+    ordered("firmware/recovery/media.c", "EFI_STATUS recovery_cable(", "TRY(cable_index(",
+            "TRY(io->revalidate(disk))", "if (!consumed)", "Q8B_RESET_RETRY",
+            "TRY(resume_job(disk, io, 1))", "TRY(file->Flush(file))", "REQUIRE(consumed)",
+            "Q8B_RECOVERY_FINISH, Q8B_RESET_READY", "file->Delete(file)", "ResetSystem(EfiResetCold")
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -1016,6 +1046,7 @@ def main() -> int:
     for name, check in (("UfsPartitionSafety", check_ufs_plan), ("NvmeBootStorage", check_nvme_plan),
                         ("RecoveryInstall", check_recovery_install),
                         ("RecoveryDataReset", check_recovery_data_reset),
+                        ("CableInstall", check_cable_install),
                         ("BootSlotUpdate", check_boot_slot_update),
                         ("PersistentDataBoot", check_data_boot),
                         ("NativeApfsIO", check_native_io), ("BootPipelineLifecycle", check_apfs_payload)):

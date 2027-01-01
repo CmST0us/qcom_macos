@@ -9,6 +9,7 @@ LZ4="$THIRD_PARTY_DIR/lz4/lib"
 INSTALLER="$FIRMWARE_DIR/installer"
 RECOVERY="$FIRMWARE_DIR/recovery"
 LOADER="$FIRMWARE_DIR/loader"
+FASTBOOT="$FIRMWARE_DIR/fastboot"
 SLOTS=("$LOADER/slot_manager.c" "$LOADER/boot_slots.c" "$LOADER/slot_extents.c" "$LOADER/slot_payload.c")
 SHA_DIR="$UNIXNU_DIR/drivers/Adreno740"
 emulation=0
@@ -35,6 +36,10 @@ build_efi() {
       flags+=(-fno-rtti -fno-exceptions -I"$INSTALLER/freestanding" -I"$SHA_DIR")
     fi
     if [[ "$name" == Q8BResetData* ]]; then flags+=(-DQ8B_RECOVERY_RESET); fi
+    if [[ "$name" == Q8BRamFastboot* ]]; then
+      flags+=(-DQ8B_RECOVERY -DQ8B_RAM_FASTBOOT -Wno-unused-function)
+      if [ "$emulation" = 1 ]; then flags+=(-DQ8B_NVME_EMULATION -DQ8B_FASTBOOT_QEMU_SLIRP=1); fi
+    fi
     if [ "$name" = Q8BFastbootTest ]; then flags+=(-DQ8B_FASTBOOT_QEMU_SLIRP=1); fi
     if [[ "$src" == *.S ]]; then flags+=(-I"$work"); fi
     if [ "$emulation" = 1 ] && [ "$src" = "$LOADER/slot_manager.c" ]; then flags+=(-DQ8B_NVME_EMULATION); fi
@@ -103,6 +108,22 @@ build_tcp_fastboot() {
 }
 
 case "${1:-}" in
+  --ram-fastboot|--qemu-ram-fastboot)
+    app=Q8BRamFastboot
+    transport="$FASTBOOT/fb_usb_efi.c"
+    if [ "$1" = --qemu-ram-fastboot ]; then
+      app=Q8BRamFastbootTest
+      transport="$FASTBOOT/fb_tcp.c"
+      emulation=1
+    fi
+    build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
+      "$FASTBOOT/fb_proto.c" "$FASTBOOT/ram_install.c" "$transport"
+    if [ "$emulation" = 1 ]; then
+      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-ram-fastboot.py" "$work/$app.efi"
+      exit 0
+    fi
+    shift
+    ;;
   --slot-manager|--qemu-slots)
     app=Q8BSlotStart
     if [ "$1" = --qemu-slots ]; then

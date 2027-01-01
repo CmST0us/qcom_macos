@@ -95,7 +95,7 @@ class GraphTests(unittest.TestCase):
     def test_boot_log_consumers_track_recovery_transactions(self):
         recipes = Plan({"recovery-reset"}, {}).recipes
         header = Path("board/package/Q8BRecoveryTransaction.h")
-        for name in ("build-uefi", "fastboot-test-efi", "nvme-installer", "usb-fastboot",
+        for name in ("build-uefi", "fastboot-test-efi", "nvme-installer", "usb-fastboot", "ram-fastboot",
                      "slot-manager", "recovery", "recovery-lab", "recovery-reset"):
             with self.subTest(name=name):
                 self.assertIn(header, recipes[name].inputs)

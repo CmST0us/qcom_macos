@@ -39,7 +39,8 @@ int main(void) {
         perror("mount ESP");
     }
 
-    fprintf(stderr, "Q8B USB Fastboot pid=1 root=initramfs esp=%s\n", esp_ready ? "ok" : "missing");
+    fprintf(stderr, "Q8B USB Fastboot pid=1 root=initramfs esp=%s Q8B-CABLE-2\n",
+            esp_ready ? "ok" : "missing");
     /* BootNext=000A belongs exclusively to the dual-boot UFS installation. */
     if (source == ESP_UFS && access(ESP_MOUNT "/EFI/Q8B/AUTO_BOOT.FLAG", F_OK) &&
         mount_fs("efivarfs", EFIVARS))
@@ -47,6 +48,7 @@ int main(void) {
     if (esp_ready) fprintf(stderr, "%s\n", boot_route());
     if (mount_fs("configfs", "/sys/kernel/config") || usb_serve(esp_ready) < 0)
         perror("USB Fastboot");
+    cable_close();
     fprintf(stderr, "cold reboot\n");
     close(STDERR_FILENO);
     if (esp_ready) umount(ESP_MOUNT);

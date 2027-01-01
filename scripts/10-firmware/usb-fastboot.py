@@ -86,7 +86,8 @@ def build():
         subprocess.run([cc, "-std=gnu11", "-Os", "-static", "-s", "-Wall", "-Wextra", "-Werror",
                         "-ffunction-sections", "-Wl,--gc-sections", "-I", LZ4,
                         "-o", tmp / "init", "fb_proto.c", "boot_image.c", "usb/init.c",
-                        "usb/transport.c", "usb/esp.c", "usb/media.c", "usb/boot.c", LZ4 / "lz4.c", "-lz"],
+                        "usb/transport.c", "usb/esp.c", "usb/media.c", "usb/boot.c",
+                        "usb/cable.c", LZ4 / "lz4.c", "-lz", "-lcrypto"],
                        cwd=SOURCES, check=True)
         binary = (tmp / "init").read_bytes()
         (tmp / "usb.cpio.gz").write_bytes(initramfs(binary))

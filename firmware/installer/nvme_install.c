@@ -6,7 +6,9 @@
 #include "../recovery/storage.h"
 #include "../recovery/runtime.h"
 #include "../recovery/ufs_target.h"
-#ifndef Q8B_RECOVERY_RESET
+#ifdef Q8B_RAM_FASTBOOT
+#include "../fastboot/ram_install.h"
+#elif !defined(Q8B_RECOVERY_RESET)
 #include "../loader/slot_manager.h"
 #endif
 #endif
@@ -23,6 +25,9 @@ static EFI_BLOCK_IO_MEDIA media;
 static EFI_HANDLE target_handle;
 static UINT32 target_nsid;
 static int target_ufs;
+#ifdef Q8B_RECOVERY_RESET
+static struct boot_log_partition reset_esp;
+#endif
 static struct recovery_identity current_identity;
 static CHAR16 target_model[41];
 #endif
@@ -152,6 +157,10 @@ static EFI_STATUS identify(void) {
     for (UINTN i = 0; i < count; ++i) {
         struct boot_log_partition candidate;
         if (!boot_log_device(bs, handles[i], &candidate)) continue;
+#ifdef Q8B_RECOVERY_RESET
+        if (candidate.hd || candidate.parent_bytes != reset_esp.parent_bytes ||
+            !boot_log_same_parent(candidate.path, &reset_esp)) continue;
+#endif
 #ifdef Q8B_RECOVERY
         const int matches_target = target_ufs ? recovery_ufs_lun0(&candidate)
                                               : nvme_j3_namespace(&candidate, &nsid);
@@ -456,6 +465,33 @@ static EFI_STATUS probe_target(int ufs, struct q8b_recovery_disk *selected) {
     return EFI_SUCCESS;
 }
 
+#ifdef Q8B_RECOVERY_RESET
+static EFI_STATUS reset_target(EFI_HANDLE image, struct q8b_recovery_disk *selected,
+                               EFI_FILE_PROTOCOL **marker) {
+    EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
+    TRY(bs->HandleProtocol(image, (EFI_GUID *)&gEfiLoadedImageProtocolGuid, (void **)&loaded));
+    REQUIRE(loaded && loaded->DeviceHandle && boot_log_path(bs, loaded->DeviceHandle, &reset_esp));
+    struct boot_log_partition parent = reset_esp;
+    parent.hd = NULL;
+    TRY(probe_target(recovery_ufs_lun0(&parent), selected));
+
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    TRY(bs->HandleProtocol(loaded->DeviceHandle, (EFI_GUID *)&gEfiSimpleFileSystemProtocolGuid, (void **)&fs));
+    REQUIRE(fs && fs->OpenVolume);
+    EFI_FILE_PROTOCOL *root = NULL;
+    TRY(fs->OpenVolume(fs, &root));
+    EFI_STATUS status = root->Open(root, marker, u"\\EFI\\Q8B\\CABLE.RDY",
+                                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    EFI_STATUS close = root->Close(root);
+    if (status == EFI_NOT_FOUND && !selected->ufs) {
+        *marker = NULL;
+        return close;
+    }
+    return status ? status : close;
+}
+#endif
+
+#ifndef Q8B_RAM_FASTBOOT
 static EFI_STATUS run(EFI_HANDLE image, UINT32 *selected_mode, int *selected_source) {
     TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
     print(u"Q8B Recovery started\r\n");
@@ -469,9 +505,7 @@ static EFI_STATUS run(EFI_HANDLE image, UINT32 *selected_mode, int *selected_sou
 #ifndef Q8B_RECOVERY_RESET
         struct q8b_recovery_disk ufs = {0};
         EFI_STATUS ufs_status = probe_target(1, &ufs);
-#endif
         EFI_STATUS status = probe_target(0, &selected);
-#ifndef Q8B_RECOVERY_RESET
         if (!ufs_status) {
             int which = status ? 2 : q8b_recovery_select_disk(system_table, &selected, &ufs);
             if (which != 1 && which != 2) return EFI_SUCCESS;
@@ -484,10 +518,25 @@ static EFI_STATUS run(EFI_HANDLE image, UINT32 *selected_mode, int *selected_sou
             }
         }
         if (!status) status = pending_recovery(&selected.recovery_pending);
+#else
+        EFI_FILE_PROTOCOL *marker = NULL;
+        EFI_STATUS status = reset_target(image, &selected, &marker);
+        if (status) {
+            if (marker) marker->Close(marker);
+            return status;
+        }
 #endif
         const struct recovery_identity initial = current_identity;
         struct recovery_io io = {target_handle, incoming, readback, blocks, flush_disk, revalidate,
                                  &initial};
+#ifdef Q8B_RECOVERY_RESET
+        if (marker) {
+            status = recovery_cable(system_table, image, &marker, &selected, &io);
+            if (marker) marker->Close(marker);
+            recovery_runtime_close();
+            return status;
+        }
+#endif
         if (!status) selected.installed = recovery_installed(bs, &selected, &io);
 #ifdef Q8B_RECOVERY_RESET
         int local = status ? Q8B_RESET_BLOCKED : recovery_reset_probe(bs, image, &selected, &io);
@@ -520,6 +569,7 @@ static EFI_STATUS run(EFI_HANDLE image, UINT32 *selected_mode, int *selected_sou
     }
 }
 #endif
+#endif
 
 EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     system_table = system;
@@ -529,7 +579,13 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     TRY(bs->AllocatePages(AllocateAnyPages, EfiLoaderData, pages, &address));
     incoming = (UINT8 *)(uintptr_t)address;
     readback = incoming + NVME_CHUNK;
-#ifdef Q8B_RECOVERY
+#ifdef Q8B_RAM_FASTBOOT
+    const struct recovery_io io = {
+        .buffer = incoming, .readback = readback, .transfer = blocks,
+        .flush = flush_disk, .revalidate = revalidate, .identity = &current_identity,
+    };
+    EFI_STATUS result = ram_fastboot(system, &io, probe_target);
+#elif defined(Q8B_RECOVERY)
     UINT32 mode = Q8B_RECOVERY_EXIT;
     int local = 0;
     EFI_STATUS result = run(image, &mode, &local);
@@ -540,7 +596,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
         if (staged[i].data) bs->FreePages((UINTN)staged[i].data, staged[i].pages);
     }
     bs->FreePages(address, pages);
-#ifdef Q8B_RECOVERY
+#if defined(Q8B_RECOVERY) && !defined(Q8B_RAM_FASTBOOT)
     q8b_recovery_result(system, mode, local, result);
 #endif
     print(u"Q8B result ");
