@@ -18,13 +18,15 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts/lib"))
+import board_config  # noqa: E402
 import resident_package_policy as policy  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
 import mk_esp_image as esp  # noqa: E402
 import shngroot  # noqa: E402
-from ufs_layout import DATA_IMAGE, FULL, LAYOUT_VERSION, OVERLAY_FIELDS, PACKAGE_FILES  # noqa: E402
+from ufs_layout import DATA_IMAGE, FULL, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
 
-CONFIG = ROOT / "configs/q8b_macos27_edl_adreno_defconfig"
+CONFIG = ROOT / "configs" / board_config.RESIDENT
+LEGACY_CONFIG = ROOT / "configs" / board_config.LEGACY_RESIDENT
 PROFILE = dict(usb_host=True, dpu_mode=3, video=True)
 USB_BLOBS = runpy.run_path(str(ROOT / "scripts/10-firmware/usb-fastboot.py"))["BLOBS"]
 SECTOR = 4096
@@ -35,6 +37,7 @@ FILES = ("LICENSE.lz4", "gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawp
 
 
 FULL_FILES = PACKAGE_FILES
+unique_object = edl.unique_object
 
 
 def snapshot(release):
@@ -50,15 +53,10 @@ def snapshot(release):
     return result
 
 
-def unique_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("build-info.json 存在重复字段")
-    return obj
-
-
 def read_manifest(release):
     info = json.loads((release / "build-info.json").read_bytes(), object_pairs_hook=unique_object)
+    if not isinstance(info, dict) or not isinstance(info.get("storage"), dict):
+        raise ValueError("build-info.json 缺少有效的 storage 对象")
     hashes = info["sha256"]
     files = FULL_FILES if "layout_version" in info else FILES
     if (not isinstance(hashes, dict) or hashes.keys() != set(files)
@@ -87,6 +85,7 @@ class PlanXML(dict):
 
 def install_plan(cfg, info):
     # Never take the reference geometry or the amount written from the release itself.
+    cfg = board_config.ufs_config(cfg)
     total = int(cfg["Q8B_LUN0_TOTAL_SECTORS"])
     efi_first = int(cfg["Q8B_EFI_FIRST_LBA"])
     efi_last = int(cfg["Q8B_EFI_LAST_LBA"])
@@ -108,12 +107,14 @@ def install_plan(cfg, info):
             check_fields(part, expected["label"] + ".", **expected)
             if part.keys() != expected.keys():
                 raise ValueError("GPT v3 分区字段有误")
-        check_fields(info["storage"], "storage.", **FULL.store())
-        if OVERLAY_FIELDS.intersection(info["storage"]):
-            raise ValueError("原生 APFS 清单含有旧 Data 种子字段")
+        auto = edl.validate_native_storage(info["storage"], release=True)
+        if auto != (cfg["Q8B_TARGET_NAME"] == board_config.RESIDENT_NAME):
+            raise ValueError("build-info.json storage.transport 与发布目标不符")
         return edl.install_files()
 
     # Old releases remain verifiable as historical evidence, never as a native APFS update.
+    if "transport" in info["storage"] or cfg["Q8B_TARGET_NAME"] == board_config.RESIDENT_NAME:
+        raise ValueError("旧版 Data 发布包需要原 UFS 目标和存储清单")
     efi, userdata = info["partitions"]
     check_fields(efi, "efi.", label="efi", first_lba=efi_first, last_lba=efi_last, sectors=efi_sectors)
     check_fields(userdata, "userdata.", label="userdata", first_lba=ud_first, last_lba=ud_last,
@@ -203,25 +204,17 @@ def verify_vroot(root_policies, bundle, kernel):
 
 
 def verify_boot(image, info, mib, *, root_policies=None, nvme=False):
-    with image.open("rb") as stream:
-        bpb = stream.read(512)
-    if (bpb[82:90] != b"FAT32   " or bpb[510:512] != b"\x55\xaa"
-            or struct.unpack_from("<I", bpb, 32)[0] * 512 != mib << 20):
-        raise ValueError("esp.img FAT32 容量或签名不符")
-    meta = dict(info, mib=mib, bytes=mib << 20, sectors_4k=(mib << 20) // SECTOR)
-    payload = edl.validate_adreno_esp(image, meta, nvme=nvme, **PROFILE)
-
-    def read(name):
-        return esp.run_mtools(["mcopy", "-i", str(image), f"::/EFI/{name}", "-"], binary=True)
-
-    def read_efi(name, marker):
-        data = read(name)
-        # Match the PE32+ AArch64 check in build-uefi-apps.sh.
-        pe = int.from_bytes(data[60:64], "little")
-        if (not data.startswith(b"MZ") or pe < 64 or data[pe:pe + 6] != b"PE\0\0\x64\xaa"
-                or data[pe + 24:pe + 26] != b"\x0b\x02" or marker not in data):
-            raise ValueError(f"ESP {name} 的 AArch64 引导镜像或标识不符")
-        return data
+    """The consumer selects the disk. The receipt selects the static or automatic boot arguments."""
+    bundle = isinstance(info.get("sha256"), dict)
+    if nvme and bundle:
+        raise ValueError("NVMe 安装需要独立的 esp.json")
+    if not bundle or "layout_version" in info or "transport" in info["storage"]:
+        check_fields(info, "", layout_version=LAYOUT_VERSION)
+    geometry = dict(mib=mib, bytes=mib << 20, sectors_4k=(mib << 20) // SECTOR)
+    if not bundle:
+        check_fields(info, "ESP ", **geometry)
+    meta = dict(info, **geometry)
+    payload = edl.validate_adreno_esp(image, meta, nvme=nvme, release=bundle, **PROFILE)
 
     # Include hidden files as well. The firmware probes flags by path.
     listing = esp.run_mtools(["mdir", "-a", "-b", "-i", str(image), "::/EFI/Q8B/"])
@@ -230,13 +223,7 @@ def verify_boot(image, info, mib, *, root_policies=None, nvme=False):
         raise ValueError("发布包含已有启动计数 BOOT_FAIL.CNT")
     if [n for n in names if n.endswith(".FLAG") or n == "FBBOOT.LZ4"] != ["AUTO_BOOT.FLAG"]:
         raise ValueError("ESP 存在额外的单次启动请求")
-    start = read_efi("Q8B/Q8BStart.efi", "[Q8BStart]".encode("utf-16le"))
-    if nvme and b"[Q8BStart] NVMe nsid=" not in start:
-        raise ValueError("ESP 引导器缺少 NVMe 启动路径")
-    if nvme and read("Q8B/NVME-LICENSE.TXT") != (ROOT / "board/package/LICENSE.NvmeHost").read_bytes():
-        raise ValueError("NVMe 控制器许可声明不完整")
-    if read("BOOT/BOOTAA64.EFI") != start:
-        raise ValueError("BOOTAA64.EFI 与 Q8BStart.efi 不匹配")
+    start = edl.read_start(image, info["storage"].get("transport"))
     health = b"BootHealth: accepted" in start
     if info.get("layout_version") == LAYOUT_VERSION:
         log_guid = UUID(FULL.partitions()[-1]["guid"]).bytes_le
@@ -247,12 +234,12 @@ def verify_boot(image, info, mib, *, root_policies=None, nvme=False):
         verify_vroot(root_policies, payload["kernel.macho.vroot"], payload["kernel.macho"])
     if health != (b"q8b-boot\0" in payload["kernel.macho"]):
         raise ValueError("Q8BStart 与内核的启动回执协议不匹配")
-    read_efi("Q8B/Q8BFastboot.efi", "[Q8BFastboot]".encode("utf-16le"))
-    read_efi("UniXNU/Drivers/DarwinBoot.efi", b"DARWINBOOT")
+    edl.read_efi_app(image, "Q8B/Q8BFastboot.efi", "[Q8BFastboot]".encode("utf-16le"))
+    edl.read_efi_app(image, "UniXNU/Drivers/DarwinBoot.efi", b"DARWINBOOT")
     for name, (_, digest) in USB_BLOBS.items():
-        if hashlib.sha256(read(f"Q8B/{name}")).hexdigest() != digest:
+        if hashlib.sha256(edl.read_efi_file(image, f"Q8B/{name}")).hexdigest() != digest:
             raise ValueError(f"ESP {name} 与 USB Fastboot 锁定的 SHA-256 不符")
-    with gzip.GzipFile(fileobj=io.BytesIO(read("Q8B/usb.cpio.gz"))) as archive:
+    with gzip.GzipFile(fileobj=io.BytesIO(edl.read_efi_file(image, "Q8B/usb.cpio.gz"))) as archive:
         contents = archive.read((16 << 20) + 1)
         if len(contents) > 16 << 20 or not contents.startswith(b"070701"):
             raise ValueError("ESP USB Fastboot initramfs 缺少 newc 头")
@@ -263,8 +250,9 @@ def verify_boot(image, info, mib, *, root_policies=None, nvme=False):
 
 def verify_release(release):
     before = snapshot(release)
-    cfg = esp.image_config(CONFIG, PROFILE["dpu_mode"])
     info = read_manifest(release)
+    config = CONFIG if info["storage"].get("transport") == "auto" else LEGACY_CONFIG
+    cfg = esp.image_config(config, PROFILE["dpu_mode"])
     if not info["sha256"].keys() <= before.keys():
         raise ValueError("发布目录缺少清单中的文件")
     plan = install_plan(cfg, info)
@@ -287,9 +275,15 @@ def verify_release(release):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--release", required=True, type=Path, metavar="DIR")
+    parser.add_argument("--shared-esp", type=Path, help="双介质发布时核对 UFS 包与通用启动镜像")
     args = parser.parse_args(argv)
     try:
         info, health = verify_release(args.release)
+        if args.shared_esp is not None:
+            if (info["storage"].get("transport") != "auto"
+                    or not stat.S_ISREG(args.shared_esp.lstat().st_mode)
+                    or esp.sha256_file(args.shared_esp) != info["sha256"]["esp.img"]):
+                raise ValueError("UFS 包与通用 ESP 版本不同，请重新执行 unixnu build --storage both")
     except (Exception, SystemExit) as error:  # The packaging validators also report invalid inputs via SystemExit.
         print(f"[Release] FAIL  {error}", file=sys.stderr)
         return 1

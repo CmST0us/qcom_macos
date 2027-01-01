@@ -1,4 +1,4 @@
-# Dedicated GPT system, native APFS Data and health log. USERDATA spans the three slots.
+# Legacy UFS tooling only. Product builds use q8b_macos27_adreno_defconfig.
 Q8B_UFS_LAYOUT=3
 Q8B_TARGET_NAME=q8b-macos27-edl-adreno
 Q8B_FLASH_LAYOUT=standalone

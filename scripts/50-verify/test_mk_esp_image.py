@@ -17,6 +17,7 @@ from test_resident_package_policy import ROOT, UNIXNU, adreno_stage_fixture, leg
 from test_resident_release_verify import efi_fixture
 from mk_edl_bundle import validate_adreno_esp
 import mk_esp_image as esp
+import resident_package_policy as policy
 from ufs_layout import DATA_IMAGE, FULL
 
 with patch.object(sys, "path", [str(ROOT / "scripts/30-storage"), *sys.path]):
@@ -51,10 +52,13 @@ class AdrenoEspTests(unittest.TestCase):
         self.assertEqual(set(manifest["adt_memory_map"]), {"TrustCache", "RootPolicies", "GpuAddon"})
         esp.adreno_stage_metadata(payload, manifest, usb_host=True, dpu_mode=3, video=True)
 
-    def build_native_image(self, *, nvme=False):
-        config = ROOT / "configs/q8b_macos27_edl_adreno_defconfig"
+    def build_native_image(self, *, nvme=False, auto=False, rescue=True, capability=b"[Q8BStart] storage=auto",
+                           explicit=True):
+        config = ROOT / "configs" / (esp.RESIDENT if auto else esp.LEGACY_RESIDENT)
         start = ("[Q8BStart]".encode("utf-16le") + b"BootHealth: accepted [Q8BStart] NVMe nsid="
                  + UUID(FULL.partitions()[-1]["guid"]).bytes_le)
+        if auto:
+            start += capability
         firmware = {"Q8BStart.efi": efi_fixture(start), "DarwinBoot.efi": efi_fixture(b"DARWINBOOT"),
                     "Q8BFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
                     "usb.efi": b"recovery", "usb.dtb": b"board",
@@ -62,8 +66,12 @@ class AdrenoEspTests(unittest.TestCase):
         for name, data in firmware.items():
             (self.root / name).write_bytes(data)
         args = ["mk_esp_image.py", "--config", str(config), "--firmware-dir", str(self.root),
-                "--stage-dir", str(self.stage), "--usb-dir", str(self.root), "--usb-host", "--dpu", "3",
+                "--stage-dir", str(self.stage), "--usb-host", "--dpu", "3",
                 "--video", "--out", str(self.image)]
+        if rescue:
+            args.extend(("--usb-dir", str(self.root)))
+        if auto and explicit:
+            args.append("--auto-storage")
         if nvme:
             args.append("--nvme")
         # Limit the FAT32 fixture to 40 MiB while exercising the normal CLI and readback.
@@ -111,7 +119,7 @@ class AdrenoEspTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "根卷策略"):
                 bench.build(self.image.parent)
 
-    def test_nvme_commissioning_preserves_verified_release_and_ufs_output(self):
+    def stage_with_nvme(self):
         from extract_raw_windows import inputs
 
         _, windows, policies = inputs()
@@ -124,6 +132,129 @@ class AdrenoEspTests(unittest.TestCase):
             (self.stage / name).write_bytes(data)
             self.manifest["files"][name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         (self.stage / "manifest.json").write_text(json.dumps(self.manifest))
+
+    def test_auto_fat_and_commissioning_copies_keep_one_selector_and_the_shared_stage(self):
+        config = ROOT / "configs/q8b_macos27_adreno_defconfig"
+        self.assertEqual(esp.image_config(config, 3), dict(
+            Q8B_TARGET_NAME="q8b-macos27-adreno", Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto",
+            Q8B_BOOT_PROFILE="adreno-metal", Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0"))
+        self.stage_with_nvme()
+        meta = self.build_native_image(auto=True)
+        self.assertEqual(meta["storage"], dict(transport="auto", data_mode="native-apfs",
+                                               kernel_sha256=hashlib.sha256(self.payload["kernel.macho"]).hexdigest()))
+        self.assertIs(meta["usb_fastboot"], True)
+        args = self.payload["BOOT_ARGS.TXT"].rstrip() + b" q8b-disk=auto"
+        self.assertEqual(meta["native_graphics"]["boot_args"], args.decode("ascii"))
+        self.assertEqual(esp.read_adreno_esp(self.image, usb_fastboot=True),
+                         {**self.payload, "BOOT_ARGS.TXT": args + b"\n"})
+        self.assertEqual((self.stage / "BOOT_ARGS.TXT").read_bytes(), self.payload["BOOT_ARGS.TXT"])
+        self.assertEqual(json.loads((self.stage / "manifest.json").read_bytes()), self.manifest)
+        license_bytes = esp.run_mtools(["mcopy", "-i", str(self.image), "::/EFI/Q8B/NVME-LICENSE.TXT", "-"], binary=True)
+        self.assertEqual(license_bytes, (ROOT / "board/package/LICENSE.NvmeHost").read_bytes())
+
+        kernel = self.payload["kernel.macho"] + b"q8b-commission\0QBH1 attempt= RESTART ERR"
+        self.commissioning_kernel(kernel)
+        bench.build(self.image.parent, nvme=True)
+        info = dict(meta, sha256={"esp.img": meta["sha256"]}, storage={**meta["storage"], **FULL.store()})
+        with patch.dict(bench.RELEASE, verify_release=lambda release: (info, True)):
+            bench.build(self.image.parent)
+            self.commissioning_kernel(kernel.replace(b"q8b-nsid", b"missing"))
+            with self.assertRaisesRegex(ValueError, "NVMe 或 PCIe"):
+                bench.build(self.image.parent)
+        for image, nvme in ((bench.OUTPUT, False), (bench.OUT / "nvme-esp.img", True)):
+            copied = esp.read_adreno_esp(image, usb_fastboot=True)
+            self.assertEqual(copied["kernel.macho"], kernel)
+            self.assertIn(b" q8b-disk=auto q8b-commission=1 log-sys=1", copied["BOOT_ARGS.TXT"])
+            self.assertEqual(b"exec-log=1" in copied["BOOT_ARGS.TXT"].split(), not nvme)
+        self.assertEqual(esp.sha256_file(self.image), meta["sha256"])
+        self.assertEqual(json.loads(self.image.with_suffix(".json").read_bytes()), meta)
+
+    def test_neutral_board_defaults_to_a_universal_esp(self):
+        self.stage_with_nvme()
+        metadata = self.build_native_image(auto=True, explicit=False)
+        self.assertEqual(metadata["storage"]["transport"], "auto")
+        self.assertIn("q8b-disk=auto", metadata["native_graphics"]["boot_args"].split())
+        with self.assertRaisesRegex(SystemExit, "selects storage"):
+            self.build_native_image(auto=True, explicit=False, nvme=True)
+
+    def test_auto_requires_usb_rescue_ascii_capability_and_exact_license(self):
+        self.stage_with_nvme()
+        with self.assertRaisesRegex(SystemExit, "USB Fastboot"):
+            self.build_native_image(auto=True, rescue=False)
+        with self.assertRaisesRegex(SystemExit, "storage=auto"):
+            self.build_native_image(auto=True, capability="[Q8BStart] storage=auto".encode("utf-16le"))
+        with patch.object(sys, "stderr"), self.assertRaises(SystemExit) as conflict:
+            self.build_native_image(auto=True, nvme=True)
+        self.assertEqual(conflict.exception.code, 2)
+        run = esp.run_mtools
+
+        def corrupt_readback(command, *args, **kwargs):
+            if command[-2:] == [path, "-"]:
+                return b"truncated"
+            return run(command, *args, **kwargs)
+
+        for path, reason in (("::/EFI/Q8B/NVME-LICENSE.TXT", "LICENSE"), ("::/EFI/BOOT/BOOTAA64.EFI", "Q8BStart")):
+            with self.subTest(path=path), patch.object(esp, "run_mtools", side_effect=corrupt_readback):
+                with self.assertRaisesRegex(SystemExit, reason):
+                    self.build_native_image(auto=True)
+                self.assertFalse(self.image.exists())
+                self.assertFalse(self.image.with_suffix(".json").exists())
+
+    def test_auto_metadata_requires_both_storage_drivers(self):
+        self.stage_with_nvme()
+        payload = {**self.payload, "BOOT_ARGS.TXT": self.payload["BOOT_ARGS.TXT"].rstrip() + b" q8b-disk=auto\n"}
+        options = dict(usb_host=True, dpu_mode=3, video=True)
+        original = self.manifest["original_trustcache"]
+        for mode in ({}, dict(nvme=True), dict(nvme=True, auto=True), dict(legacy=True, auto=True)):
+            with self.subTest(mode=mode), self.assertRaises(SystemExit):
+                esp.adreno_metadata(payload, original, None, **options, **mode)
+        for marker in (b"Q8B UFS layout v3", b"Q8B native APFS Data", *policy.NVME_MARKERS):
+            stale = payload["kernel.macho"].replace(marker, b"missing")
+            with self.subTest(marker=marker), self.assertRaisesRegex(SystemExit, "kernel|NVMe"):
+                esp.adreno_metadata({**payload, "kernel.macho": stale}, original, None, auto=True, **options)
+
+    def test_auto_boot_args_validate_exact_selector_and_post_replacement_budget(self):
+        base = self.manifest["boot_args"]
+        options = dict(gpu_mode=4, usb_host=True, dpu_mode=3, video=True)
+        policy.validate_boot_args(base, **options)
+        policy.validate_boot_args(base + " q8b-nvme=1", nvme=True, **options)
+        probe = base.replace("-enable_kprintf_spam", "native-ufs-probe=0") + " q8b-disk=auto"
+        policy.validate_boot_args(probe, auto=True, **options)
+        with self.assertRaisesRegex(SystemExit, "probe"):
+            policy.validate_boot_args(probe.replace("native-ufs-probe=0", "native-ufs-probe=2"), auto=True, **options)
+        for selector in ("", "q8b-disk", "q8b-disk=ufs", "q8b-disk=auto=1", "q8b-nvme=1",
+                         "q8b-disk=auto q8b-disk=auto", "q8b-disk=auto q8b-nvme=0", "q8b-nvme=1 q8b-disk=auto",
+                         "q8b-disk=auto q8b-nsid=1", "q8b-disk=auto q8b-rtc=0", "q8b-disk=auto q8b-boot=1"):
+            with self.subTest(selector=selector), self.assertRaises(SystemExit):
+                policy.validate_boot_args(base + " " + selector, auto=True, **options)
+        limit = (base + " q8b-disk=auto x=").ljust(951, "a")
+        handoff = limit.replace("q8b-disk=auto", "q8b-nvme=1").encode("ascii")
+        self.assertEqual(len(handoff + policy.NVME_SUFFIX + b"\0"), 1024)
+        policy.validate_boot_args(limit, auto=True, **options)
+        with self.assertRaisesRegex(SystemExit, "NSID"):
+            policy.validate_boot_args(limit + "a", auto=True, **options)
+
+    def test_auto_diagnostic_and_audio_budgets_follow_the_nvme_handoff(self):
+        base = self.manifest["boot_args"] + " q8b-disk=auto"
+        login = dict(nvme=True, radio=True, login_log=True)
+        for options in (dict(nvme=False), dict(nvme=True), dict(nvme=True, radio=True), login, dict(login, audio=True)):
+            with self.subTest(options=options):
+                args = bench.commissioning_args(base, **options).removesuffix(b"\n")
+                selectors = [w for w in args.split() if w.partition(b"=")[0] in (b"q8b-disk", b"q8b-nvme", b"q8b-nsid")]
+                self.assertEqual(selectors, [b"q8b-disk=auto"])
+                self.assertEqual(b"q8b-audio=1" in args.split(), options.get("audio", False))
+                nvme = args.replace(b"q8b-disk=auto", b"q8b-nvme=1")
+                self.assertLessEqual(len(nvme + policy.NVME_SUFFIX + b"\0"), 1024)
+                if options["nvme"]:
+                    explicit = bench.commissioning_args(base.replace("q8b-disk=auto", "q8b-nvme=1"), **options)
+                    self.assertEqual(nvme + b"\n", explicit)
+        traced = bench.commissioning_args(base, **login).rstrip()
+        self.assertEqual(len(traced.replace(b"q8b-disk=auto", b"q8b-nvme=1") + policy.NVME_SUFFIX + b"\0"), 1024)
+        with self.assertRaisesRegex(ValueError, "NSID"):
+            bench.commissioning_args(base.replace(" q8b-disk=auto", "  q8b-disk=auto"), **login)
+
+    def test_nvme_commissioning_preserves_verified_release_and_ufs_output(self):
+        self.stage_with_nvme()
         meta = self.build_native_image(nvme=True)
         kernel = self.payload["kernel.macho"] + b"q8b-commission\0QBH1 attempt= RESTART ERR"
         self.commissioning_kernel(kernel)

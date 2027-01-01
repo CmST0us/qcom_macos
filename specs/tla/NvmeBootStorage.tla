@@ -59,7 +59,7 @@ Geometry ==
 Target == [bus |-> "NVMe", path |-> "J3", nsid |-> 1, media |-> "A",
            bps |-> sector, capacity |-> size]
 Peer == [Target EXCEPT !.path = "J4", !.media = "B"]
-Ufs == [Target EXCEPT !.bus = "UFS", !.path = "LUN0"]
+Ufs == [Target EXCEPT !.bus = "UFS", !.path = "LUN0", !.nsid = 0]
 Replacement == [Target EXCEPT !.media = "B"]
 Changes == {"Removed", "Swapped", "Ambiguous", "OtherNS", "UFS", "SPI", "BadSector", "Short"}
 \* Enumerate handle indices: two identical answers must not collapse into one.
@@ -103,7 +103,8 @@ BadExisting == {"UpdateWrongGPT", "UpdateWrongNXSB", "UpdateWrongSystem"}
 BeforeCommit == {"InstallDisconnected", "UpdateDisconnected", "UpdateInputsChanged"}
 Updating == fault \in BadExisting \cup {"Update", "UpdateDisconnected", "UpdateInputsChanged", "UpdateReadback"}
 Existing == InstallOps \ {"ESP"}
-BootFaults == {"CutAfterBackup", "WrongESP", "ExitFailed", "DisableTimeout",
+BootDenials == {"WrongESP", "UfsESP", "ExplicitUfs", "ConflictingSelectors", "PresetNsid"}
+BootFaults == BootDenials \cup {"CutAfterBackup", "ExitFailed", "DisableTimeout",
                "UpstreamFailed", "DownstreamFailed", "BridgeLost",
                "IdentifyChanged", "MixedGPT", "BadNXSB", "WrongRoot", "WrongData", "TwoVolumes"}
 GptChecks == [Data |-> "GptBeforeData", Log |-> "GptBeforeLog", QBH1 |-> "GptBeforeReceipt"]
@@ -135,7 +136,7 @@ ShutdownPrev == [Checkpoint |-> "QBH1", VolumeSync |-> "Checkpoint", Armed |-> "
                  DeleteCQ |-> "DeleteSQ", CheckSHN |-> "DeleteCQ", WaitSHST |-> "CheckSHN",
                  ShutdownComplete |-> "WaitSHST"]
 BadReceipts == {"StaleReceipt", "ForeignReceipt", "OldLogOffset"}
-Success == {"OK", "Dual", "WithUfs", "FirstPage", "Switch", "Update"} \cup BadReceipts
+Success == {"OK", "Dual", "WithUfs", "FirstPage", "Switch", "Update", "LegacyNvme"} \cup BadReceipts
 Switched == fault \in {"Switch", "UpstreamFailed", "DownstreamFailed", "BridgeLost", "Race"}
 Cases == Success \cup Changes \cup BadPlans \cup InstallOps \cup BootFaults \cup IoFaults \cup AdminOps
          \cup BadExisting \cup BeforeCommit \cup {"UpdateReadback"} \cup Reboots
@@ -195,7 +196,22 @@ Confirm ==
 PowerOn ==
   /\ phase = "PowerOn" /\ phase' = "UEFI" /\ ctrl' = Firmware
   /\ UNCHANGED <<verified, writeState>>
-EspParent == IF fault = "WrongESP" THEN Peer ELSE Device
+EspParent ==
+  CASE fault = "WrongESP" -> Peer
+    [] fault = "UfsESP" -> Ufs
+    [] OTHER -> Device
+\* Project BOOT_ARGS.TXT onto the storage keys. Legacy NVMe images already
+\* name their transport. Only firmware can supply the namespace to XNU.
+StorageArgs ==
+  CASE fault = "LegacyNvme" -> <<"q8b-nvme=1">>
+    [] fault = "ExplicitUfs" -> <<"q8b-nvme=0">>
+    [] fault = "ConflictingSelectors" -> <<"q8b-disk=auto", "q8b-nvme=1">>
+    [] fault = "PresetNsid" -> <<"q8b-disk=auto", "q8b-nsid=1">>
+    [] OTHER -> <<"q8b-disk=auto">>
+NvmeSelected ==
+  /\ StorageArgs \in {<<"q8b-disk=auto">>, <<"q8b-nvme=1">>}
+  /\ EspParent.bus = "NVMe" /\ EspParent.nsid # 0
+  /\ EspParent = Target
 ReceiptDisk == IF fault = "ForeignReceipt" THEN Peer ELSE cmd.disk
 ReceiptAttempt == IF fault = "StaleReceipt" THEN 1 ELSE 2
 ReceiptPage == IF fault = "OldLogOffset" THEN 31237888 ELSE LogFirst
@@ -205,7 +221,7 @@ ReadReceipt ==
        THEN "Accepted" ELSE "Ignored"
 Boot ==
   /\ phase = "UEFI"
-  /\ IF {"Primary", "Backup"} \subseteq verified /\ EspParent = Target
+  /\ IF {"Primary", "Backup"} \subseteq verified /\ NvmeSelected
      THEN /\ ack' = ReadReceipt /\ cmd' = Command("Counter", EspParent, Esp, FALSE)
           /\ phase' = "Exit" /\ UNCHANGED <<verified, ctrl, dataRings, durable>>
      ELSE Reject
@@ -379,6 +395,11 @@ ControllerSafety ==
   /\ (phase \in AdminOps => ctrl = Native /\ cmd.op = "Counter" /\ dataRings = 0)
   /\ (phase \in {"Mount", "Data", "Drain", "Flush", "Log", "QBH1", "ReadData", "Resumed"} => ctrl = Native)
 
+BootDiskBinding ==
+  /\ (fault \in BootDenials => cmd.op # "Counter" /\ ack = "None" /\ ctrl \in {Off, Firmware})
+  /\ (cmd.op = "Counter" => cmd.disk = Target /\ cmd.disk.nsid # 0)
+  /\ (ctrl.bound => cmd.disk = Target /\ fault \notin BootDenials \cup {"IdentifyChanged"})
+
 ShutdownSafety ==
   /\ (phase \in DOMAIN ShutdownPrev =>
        /\ fault \in Reboots /\ cmd.op = "QBH1" /\ ack = "None"
@@ -427,6 +448,7 @@ AccessOrder ==
             /\ Pinned /\ cmd'.disk = Device
             /\ CASE cmd'.op \in InstallOps -> phase = "Program" /\ ctrl = Off
                  [] cmd'.op = "Counter" -> phase = "UEFI" /\ ctrl.efi /\ verified = InstallOps
+                                            /\ cmd'.disk = EspParent /\ fault \notin BootDenials
                  [] OTHER -> phase = cmd'.op /\ ctrl = Native /\ RootParent = Target)
       /\ (verified' # verified => Pinned /\
            IF phase = "Existing" THEN Updating /\ verified' = Existing /\ fault \notin BadExisting
@@ -439,7 +461,8 @@ AccessOrder ==
             IF Switched THEN phase = "Downstream" /\ fault \notin {"DownstreamFailed", "BridgeLost"}
             ELSE phase = "Disable" /\ fault # "DisableTimeout")
       /\ (ctrl'.queues = "XNU" /\ ctrl.queues # "XNU" => phase = "Start" /\ ctrl = Off)
-      /\ (ctrl'.bound /\ ~ctrl.bound => phase = "Identify" /\ Identify = Target /\ Pinned)
+      /\ (ctrl'.bound /\ ~ctrl.bound =>
+           phase = "Identify" /\ cmd.op = "Counter" /\ Identify = cmd.disk /\ Identify = Target /\ Pinned)
       /\ (phase' # phase /\ phase' = "Thermal" => phase = "Identify")
       /\ (phase' # phase /\ phase' = "SMART" => phase = "Mount")
       /\ (phase \in AdminOps =>
@@ -470,6 +493,7 @@ Resolves ==
   /\ (phase = "Preflight") ~> (phase = Expected)
   /\ (phase = "Preflight" /\ fault \in InstallOps) ~> (phase = "Readback" /\ cmd.op = fault)
   /\ (phase = "Preflight" /\ fault = "CutAfterBackup") ~> (phase = "UEFI" /\ "Backup" \in verified)
+  /\ (phase = "Preflight" /\ fault \in BootDenials) ~> (phase = "UEFI" /\ verified = InstallOps)
   /\ (phase = "Preflight" /\ fault \in BeforeCommit) ~> (phase = "Confirm")
   /\ (phase = "Preflight" /\ fault = "UpdateReadback") ~> (phase = "Readback" /\ cmd.op = "ESP")
   /\ (phase = "Preflight" /\ fault \in AdminOps) ~> (phase = fault)

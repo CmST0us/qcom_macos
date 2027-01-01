@@ -6,6 +6,31 @@ Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 2
 
 ## 安装与更新
 
+### 选择存储介质
+
+UFS 和 J3 NVMe 共用 [Adreno 板型](./configs/q8b_macos27_adreno_defconfig)、XNU、SHNGROOT 和同一份常驻 `esp.img`。`--storage` 选择构建与安装所用的介质，`--transport` 选择写盘通道。每次开机，Q8BStart 沿 UEFI 实际加载 ESP 的设备路径核验父盘，绑定本次启动的系统卷、Data 和日志。
+
+| 用途 | 在仓库根执行 |
+| --- | --- |
+| 保存 NVMe 偏好 | `./unixnu target select q8b_macos27_adreno --storage nvme` |
+| 单独改为 UFS 并查看结果 | `./unixnu target select --storage ufs`，再运行 `./unixnu target show` |
+| 使用保存的偏好 | `./unixnu build --backend docker` |
+| 本次指定一种介质 | `./unixnu build --storage ufs --backend docker` 或 `./unixnu build --storage nvme --backend docker` |
+| 一次交付两种介质 | `./unixnu build --storage both --backend docker` |
+| 仅生成通用启动镜像 | `./unixnu build boot-image --backend docker` |
+| 核验两套发布物 | `./unixnu build verify-release --storage both --backend host` |
+| 查看依赖、介质及路径 | `./unixnu plan --storage both --json` |
+
+`--storage` 临时覆盖 `Q8B_STORAGE` 和保存的偏好。新检出和旧版单行选板文件默认使用 UFS。`ufs-release` 与 `nvme-release` 固定介质，`os-release` 跟随选择。双介质构建只生成一次通用 ESP，路径为 `./out/release/q8b-macos27-adreno-host-usb-dpu3-vpu/esp.img`，相邻的 `esp.json` 记录 `storage.transport=auto`。UFS 包复制这份镜像，NVMe 安装器直接读取它。
+
+`install` 和 `update` 每次只操作一种介质，默认做本地预演。`--yes` 允许写盘，**首装会重建目标盘上的分区及 Data，保留账户和文件请使用更新**。UFS 支持 EDL，NVMe 支持 UEFI TCP4 和待实板确认的 EDL。用 `--tcp` 传板端地址时自动选择 TCP，用 `--location` 指定 EDL 物理口。以下命令均可加 `--commands` 只展开调用。
+
+```sh
+./unixnu install --storage ufs --transport edl --dry-run
+./unixnu install --storage nvme --dry-run
+./unixnu update --storage nvme --transport tcp --board-ip "$Q8B_IP" --disk "$Q8B_DISK" --dry-run
+```
+
 ### 独占 UFS
 
 从同一份交付目录 `./out/install/q8b-macos27/` 取得下列文件。`Q8B-Install.zip` 在 macOS 或 Linux 上用 Python 3.9+ 直接运行，零 macOS APFS 宿主工具依赖。安装目标是包含 31,246,336 个 4096 字节块的 Q8B LUN 0。
@@ -42,13 +67,13 @@ python3 -I -B Q8B-Install.zip --install --yes
 **Q8B 已在拔除 UFS 后从 WD PC SN530 512 GB 独立启动 macOS。** 在靠近 microSD 的 J3 M.2 M Key 插槽使用 PCIe NVMe。原厂 SPI UEFI 从 SSD 的 EFI 分区启动。Q8BStart 根据启动路径取得命名空间，XNU 在同一盘读取系统、挂载 Data 并写入启动回执。实测 APFS 管理 493.93 GB。装机版连续 10 次断电上电均进入登录窗口，第 1 次和第 10 次手动密码登录 Finder 并校验文件。经有线网络更新到正式版后，冷启动健康回执通过。参见[板上实测拓扑](./docs/hardware-inventory.md#j3-nvme)和[真机记录](./docs/milestones.md#j3-nvme-独立启动)。
 
 ```sh
-./unixnu build nvme-release --backend docker
+./unixnu build --storage nvme --backend docker
 ./unixnu build qemu-nvme --backend docker
 ./unixnu build qemu-nvme-installer --backend host
-./unixnu nvme-install --dry-run
+./unixnu install --storage nvme --dry-run
 ```
 
-`nvme-release` 生成独立的 `*-nvme/esp.img` 和 `esp.json`、同版 SHNGROOT 原始系统镜像以及 `build/firmware/Q8BNvmeInstall.efi`。QEMU 引导和有线安装回归使用 512 B 和 4096 B 原生扇区的临时虚拟盘。主备 GPT 使用原生 LBA，系统和 Data 使用 4096 B 单位。实际 Data 容量由[布局计算](./scripts/lib/nvme_layout.py)得出。
+`nvme-release` 生成通用 ESP、同版 SHNGROOT 原始系统镜像以及 `build/firmware/Q8BNvmeInstall.efi`。QEMU 引导和有线安装回归使用 512 B 和 4096 B 原生扇区的临时虚拟盘。主备 GPT 使用原生 LBA，系统和 Data 使用 4096 B 单位。实际 Data 容量由[布局计算](./scripts/lib/nvme_layout.py)得出。
 
 **有线首装与更新。** 本板实测通过 UEFI TCP4 部署。准备一个 UEFI 能读取的 FAT 卷，可用另一块启动介质引导空 SSD 的安装。把安装器放在卷根目录，在 UEFI Shell 进入对应 `FSn:`。依次执行 `connect -r`、`ifconfig -l`，选择有链路的网口。需要 DHCP 时按实际网口执行 `ifconfig -s eth1 dhcp`，再用 `ifconfig -l eth1` 核对地址。主机和板卡应在同一可信网络，允许主机连接板端 TCP 54572。
 
@@ -58,9 +83,9 @@ python3 -I -B Q8B-Install.zip --install --yes
 
 | 操作 | 主机命令 |
 | --- | --- |
-| 首装预演 | `./unixnu nvme-install --tcp "$Q8B_IP" --disk "$Q8B_DISK" --dry-run` |
-| 首装并初始化 Data | `./unixnu nvme-install --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes` |
-| 保留账户和文件，更新 EFI | `./unixnu nvme-update --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes` |
+| 首装预演 | `./unixnu install --storage nvme --tcp "$Q8B_IP" --disk "$Q8B_DISK" --dry-run` |
+| 首装并初始化 Data | `./unixnu install --storage nvme --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes` |
+| 保留账户和文件，更新 EFI | `./unixnu update --storage nvme --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes` |
 
 若局域网使用源地址转换，主机命令追加 `--peer-ip "$Q8B_PEER_IP"`，值为板端收到的源 IPv4 地址。主机仍按本地路由选址，板端核对转换后的地址。出现断线或校验失败时，先查看板端结果，再从只读探测开始重试原操作。板端收到最终提交确认后会独立完成 EFI 写入与回读。见[有线安装的提交顺序](./docs/architecture.md#j3-nvme-有线安装与引导)。
 
@@ -68,10 +93,10 @@ python3 -I -B Q8B-Install.zip --install --yes
 
 ```sh
 ./unixnu nvme-probe --location "$Q8B_USB_LOCATION"
-./unixnu nvme-install --yes --location "$Q8B_USB_LOCATION"
+./unixnu install --storage nvme --transport edl --yes --location "$Q8B_USB_LOCATION"
 ```
 
-日常更新执行 `./unixnu nvme-update --yes --location "$Q8B_USB_LOCATION"`。安装器先核对双 GPT、APFS 首块和全部系统段，再写入 EFI。装机诊断镜像用 `./unixnu build nvme-commissioning-esp --backend docker` 单独生成到 `./build/commissioning/nvme-esp.img`。用 `./unixnu nvme-capture --location "$Q8B_USB_LOCATION" --output build/commissioning/nvme-first` 回读启动证据。
+日常更新执行 `./unixnu update --storage nvme --transport edl --yes --location "$Q8B_USB_LOCATION"`。安装器先核对双 GPT、APFS 首块和全部系统段，再写入 EFI。装机诊断镜像用 `./unixnu build commissioning-esp --storage nvme --backend docker` 单独生成到 `./build/commissioning/nvme-esp.img`。用 `./unixnu nvme-capture --location "$Q8B_USB_LOCATION" --output build/commissioning/nvme-first` 回读启动证据。
 
 联调板载 HDMI 声音和网络视频时，执行 `./unixnu build nvme-audio-esp --backend host`，在 `./build/commissioning/nvme-audio-esp.img` 取得带 CoreAudio、ADSP、DP2 和联网诊断的 EFI。系统在 DP2 开启且 DSP 确认收到探测数据后发布 `Q8B HDMI`。[真机回执与播放验证](./docs/milestones.md#nvme-装机版的-dp2-与-hdmi-音频)记录了设备名、非零样本与传输完成计数的判读方法。
 
@@ -103,7 +128,7 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 
 在仓库根运行 `./unixnu --help`。入口使用 Python 3.9+ 标准库。完整构建在 Apple Silicon Mac 上执行，准备 Xcode 27 和 iPhoneOS SDK、Python 3.13、Python 3.12（NativeMetal）、LLVM、LLD、Ninja、rustup、dtc、mtools 和 Docker。首次准备需要联网。第一次构建 APFS 镜像时，制卷工具通过 sudo 保留系统目录属主和权限。
 
-从干净检出开始，提供下表中的十份原件。命令示例中 `../firmware` 和 `../system` 是两个原件目录，可替换为实际位置。
+从干净检出开始，UFS 交付和 NVMe EDL 需要下表的十份原件。NVMe 有线安装只需其中九份，可省去 DDR Firehose。命令示例中 `../firmware` 和 `../system` 是两个原件目录，可替换为实际位置。
 
 | 参数 | 目录内的相对路径 |
 | --- | --- |
@@ -117,23 +142,23 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 ./unixnu docker build
 ./unixnu build --backend docker
 ./unixnu build verify-release --backend host
-./unixnu os-install --dry-run
+./unixnu install --dry-run
 ```
 
-`prepare` 获取锁定的源码、IPSW 小组件和 edl-ng，核对 SHA-256，导入缺失的原件并编译 DarwinBoot。已有原件按缓存内容校验。缺失时从指定目录导入，摘要不符时停止并报告文件。可以先加 `--dry-run` 查看路径。缓存齐全后可以直接执行 `./unixnu prepare`。仅准备顶层源码可用 `./unixnu fetch`。
+`prepare` 与构建共用存储偏好。`--storage nvme` 默认准备有线安装，`--transport edl` 额外核对 DDR Firehose 和 edl-ng。`--storage ufs` 和 `--storage both` 会准备 EDL 工具。脚本获取锁定的源码和 IPSW 小组件，核对 SHA-256，导入缺失的原件并编译 DarwinBoot。已有原件按缓存内容校验。缺失时从指定目录导入，摘要不符时停止并报告文件。可以先加 `--dry-run` 查看路径。缓存齐全后可以直接执行 `./unixnu prepare`。仅准备顶层源码可用 `./unixnu fetch`。
 
-`./unixnu build apfs-data` 直接使用锁定的 OS 镜像生成 `./build/images/macos-data.simg`，可供后续首装复用。内核通过 UFS 设备发现可写 APFS 卷。升级时可使用独立构建的新包，目标盘须满足上面的布局与系统条件。
+`./unixnu build apfs-data` 直接使用锁定的 OS 镜像生成 `./build/images/macos-data.simg`，可供后续首装复用。该镜像适用于固定容量 UFS。NVMe 在安装时按 SSD 实测容量制卷。升级时可使用独立构建的新包，目标盘须满足上面的布局与系统条件。
 
-`build` 默认构建 `os-release`，生成 `./out/install/q8b-macos27/` 下的 ZIP、XZ 和校验清单。该预设选定 Adreno、实体 USB、USB 救援、DPU 模式 3、VPU 和独立系统副本。macOS 宿主负责编译 XNU、签名图形组件、制作全分区 APFS 和系统镜像。选择 Docker 后，容器负责 UEFI 应用、救援环境、载荷、ESP、底层发布目录和安装介质。
+`build` 默认展开 `os-release`，按[存储选择](#选择存储介质)交付。该预设选定 Adreno、实体 USB、USB 救援、DPU 模式 3、VPU 和独立系统副本。macOS 宿主负责编译 XNU、签名图形组件、制作全分区 APFS 和系统镜像。选择 Docker 后，容器负责 UEFI 应用、救援环境、载荷、ESP、底层发布目录和安装介质。
 
-`./unixnu os-install` 和 `./unixnu os-update` 默认运行交付目录里的 ZIP 做本地预演。确认目标设备后，`./unixnu os-install --yes` 执行首装并初始化 Data，首次开机在板端建账。`./unixnu os-update --yes` 对兼容系统执行 EFI 更新。可用 `--location` 指定物理端口，`--media` 指定系统介质。
+`install` 和 `update` 共用存储偏好，可临时传入 `--storage`。自动化脚本可以用 `ufs-install`、`ufs-update`、`nvme-install` 和 `nvme-update` 固定介质。`os-install`、`os-update` 是通用命令的兼容别名。UFS 交付件位于 `./out/install/q8b-macos27/`，可用 `--media` 指定配套的 XZ。
 
 ### 选择组件与排查重建
 
 | 需求 | 在仓库根运行 |
 | --- | --- |
 | 列出板级配置和构建目标 | `./unixnu target list`、`./unixnu components` |
-| 保存选板结果，查看当前配置 | `./unixnu target select q8b_macos27_edl_adreno`、`./unixnu target show` |
+| 保存选板结果，查看当前配置 | `./unixnu target select q8b_macos27_adreno --storage nvme`、`./unixnu target show` |
 | 用当前配置构建固件和 ESP | `./unixnu build firmware esp-image` |
 | 临时选择配置查看开发包计划 | `./unixnu plan release --target q8b_macos27_edl_cpu_metal` |
 | 查看正式版依赖、执行环境和文件 | `./unixnu plan --backend docker --json` |
@@ -143,11 +168,11 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 | 从已有正式包生成交付件 | `./unixnu build os-package --release-dir 发布目录 --install-dir 交付目录` |
 | 验证源码与 TLA+ 模型 | `./unixnu verify-repo --backend host`、`./unixnu verify-tla` |
 
-`target select` 将通过校验的名称写入 `./.q8b-config`，`--target` 仅覆盖当前调用。名称可省略 `_defconfig`。`build release` 使用选定配置，`build os-release` 使用正式预设。`--backend` 优先于 `Q8B_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
+`target select` 将板名和可选的单盘偏好一起写入 `./.q8b-config`。板名可省略 `_defconfig`。`--target` 仅覆盖当前调用。旧版 Adreno 选板记录自动按 `q8b_macos27_adreno` 读取。`build release` 在正式板型下等价于 `build os-release`，开发配置保留对应的低层发布流程。`--backend` 优先于 `Q8B_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
 
 `plan` 和 `why` 默认查看 `os-release`，也接受多个组件。检查缓存时沿用构建时的后端和输出目录。`why` 会读取大镜像核对内容，遇到上游待构建时标记 `recheck after`。实际构建在上游完成后按产物摘要决定是否复用下游。修复报错后重跑原命令，`[reuse]` 表示已复核通过的组件。`./unixnu clean-build` 仅清除组件成功记录，可先加 `--dry-run` 查看范围。详见[构建与发布架构](./docs/architecture.md)。
 
-Bash 或 Zsh 中可选 `source ./envsetup.sh`，在任意目录使用 `unixnu` 及 `q8b_*`。原有 `make Q8B_BACKEND=docker os-release`、`make why firmware BUILD_FORMAT=json` 等命令共享 Python 构建图和成功记录。`make help` 列出专项台架工具。
+Bash 或 Zsh 中可选 `source ./envsetup.sh`，在任意目录使用 `unixnu` 及 `q8b_*`。原有 `make Q8B_BACKEND=docker Q8B_STORAGE=both os-release`、`make why firmware BUILD_FORMAT=json` 等命令共享 Python 构建图和成功记录。`make help` 列出专项台架工具。
 
 `./unixnu build userdata` 可单独运行 `os-release` 使用的 SHNGROOT v2 重建步骤。它复用已验证的镜像，缺少镜像时从 OS、SystemOS、App 及三份匹配的卷校验表生成。使用 `make policies` 可以单独重建校验表。整镜像与固定版本的 SHA-256 一致才进入打包。
 
@@ -175,7 +200,7 @@ Q8B 已用 `NativeAdrenoMetal` 在真机上运行 WindowServer、Finder 和计�
 
 **`GPU_MODE=4 DPU_MODE=3` 已在 Q8B 真机跑通 1920×1080 硬件 VBlank 和异步零拷贝翻页。** 第 132、133 轮用发布内核连续两次冷启动，运行全屏 Core Animation 测试。两轮预先固定的 24 秒内，每次刷新都对应新的 WindowServer 合成面和 INTF6 像素签名，均为 1,440/1,440，60.000 FPS。含起步的 26 秒动画均为 1,558/1,559，59.962 FPS。CPU 复制、GPU 中转和 GOP 回退均为零。同条件同步模式 `DPU_MODE=2` 约每秒锁存 20 个新面。详见[测试口径和复现命令](./docs/adreno-metal-display.md#1080p60-动画试验)及[逐轮实测](./docs/milestones.md#dpu-硬件-vblank-和异步翻页)。
 
-构建入口为 `make adreno-firmware ADB_SERIAL="$ADB_SERIAL"`、`make adreno-kernel` 和 `make GPU_MODE=4 adreno-runtime`。双系统开发板选择独立 RAM 试验。专用安装目标选择 `q8b_macos27_edl_adreno_defconfig`。见 [Adreno Metal 构建、实机验证和适用范围](./docs/adreno-metal-display.md)。
+构建入口为 `make adreno-firmware ADB_SERIAL="$ADB_SERIAL"`、`make adreno-kernel` 和 `make GPU_MODE=4 adreno-runtime`。双系统开发板选择独立 RAM 试验。专用安装目标选择 `q8b_macos27_adreno_defconfig`。见 [Adreno Metal 构建、实机验证和适用范围](./docs/adreno-metal-display.md)。
 
 ## 有线以太网、Wi-Fi 与蓝牙
 
@@ -246,17 +271,18 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 [主力机路线图](./docs/roadmap.html) 的专盘常驻发布包使用含 USB 主机、USB 救援、DPU 模式 3 和 VPU 的独立包。下列命令在仓库根执行，用 [Adreno 690 原生图形输入](./docs/adreno-metal-display.md) 和 [视频固件](./docs/iris-video-codec.md) 生成候选版本。可用 `RESIDENT_RELEASE=发布包相对目录` 指定待核验的版本。
 
 ```sh
-./unixnu build os-release qemu-smoke qemu-usb-boot qemu-fastboot --backend docker
+./unixnu build os-release qemu-smoke qemu-usb-boot qemu-fastboot --storage both --backend docker
 ./unixnu build rehearse-install --backend host
-./unixnu build qemu-boot-health --backend docker
+./unixnu build qemu-boot-health --storage both --backend docker
 ```
 
-两项演练均先执行 `verify-release`，默认读取 `./out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu/`。可单跑 `./unixnu build verify-release --backend host` 核对 19 项摘要、实际 ESP 内容、救援组件、SHNGROOT 六项清单与 VerifiedRoot 策略、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/display_log_decoder.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
+两项 UFS 安装演练均先核验发布目录 `./out/release/q8b-macos27-adreno-host-usb-dpu3-vpu-ufs/`。可单跑 `./unixnu build verify-release --storage ufs --backend host` 核对 19 项摘要、实际 ESP 内容、救援组件、SHNGROOT 六项清单与 VerifiedRoot 策略、双份 GPT、EDL 写入范围及脚本。12,256 MiB 常驻镜像必须带齐[固定内存窗口的压缩器预算](./scripts/lib/display_log_decoder.py)。旧镜像缺少这些参数会在 XNU 早期分配内核虚拟地址时触发 panic。记录本次构建的 ESP、内核与根镜像三个摘要。
 
 | 入口 | 实际操作 | 验收依据 |
 | --- | --- | --- |
 | [rehearse-install](./scripts/50-verify/rehearse-ufs-install.py) | 新建等容量稀疏文件，执行 7 条固定 LBA program，在稀疏盘内保存 ESP，翻转默认加载器首字节的一位并恢复 | 主备 GPT、两处日志头、APFS 有效区与 NXSB、ESP 和 SHNGROOT 回读通过。准备至少 18 GiB 临时空间。 |
-| [qemu-boot-health](./scripts/50-verify/verify-qemu-boot-health.py) | 同一份虚拟盘运行 16 个独立 QEMU 进程，使用包内真实 EFI 和模拟 XNU 回执 | 三次无回执后第 4 次进救援，恢复 ESP 后消费 10 份匹配回执，最后一次拒绝残留回执。 |
+| [qemu-ufs](./scripts/50-verify/verify-qemu-boot-health.py) | 同一份虚拟盘运行 16 个独立 QEMU 进程，使用包内真实 EFI 和模拟 XNU 回执 | 三次无回执后第 4 次进救援，恢复 ESP 后消费 10 份匹配回执，最后一次拒绝残留回执。 |
+| [qemu-nvme](./scripts/50-verify/verify-qemu-nvme.py) | 三种容量与两种扇区大小，每组冷启动三次 | 校验命名空间和交权参数，第二轮接受回执，第三轮拒绝重放。 |
 | [rehearse-esp-upgrade](./scripts/50-verify/rehearse-ufs-install.py) | 用两个完整发布包在稀疏盘安装 A，中断一次 ESP 写入、恢复 A，再完成 A → B → A | 每次完整切换回读 GPT、ESP、SHNGROOT，逐步复核含合成标记的整个 Data 窗口。 |
 
 用 `UPGRADE_BASELINE=旧版目录 ./unixnu build rehearse-esp-upgrade --backend host` 复现同布局的两版切换。将 `UPGRADE_BASELINE` 指向本机保留且通过当前核验的旧包 A，`RESIDENT_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的 GPT v3 几何和根镜像必须一致，已安装的 Data 保留原有容器身份。实际文件权限、用户设置和登录需要在专用盘逐版验收。

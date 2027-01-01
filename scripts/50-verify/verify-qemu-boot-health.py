@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在同一块临时 GPT 盘上冷启动已通过 verify-release 的常驻 EFI，模拟 XNU 健康回执。"""
+"""在固定 GPT 盘上冷启动常驻 ESP，模拟 XNU 健康回执与连续失败救援。"""
 import argparse
 import json
 import os
@@ -19,7 +19,10 @@ LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
 import mk_edl_bundle as edl  # noqa: E402
 from firmware_clock import clock_argument  # noqa: E402
-from resident_package_policy import validate_adreno_handoff  # noqa: E402
+from mk_esp_image import AUTO_STORAGE_MARKER, read_adreno_esp  # noqa: E402
+from resident_package_policy import (  # noqa: E402
+    AUTO_DISK_ARG, NVME_ARG, validate_adreno_handoff, validate_boot_args, validate_storage_args,
+)
 from ufs_layout import FULL  # noqa: E402
 
 SECTOR = 512
@@ -36,6 +39,15 @@ USB = "USB_BOOT.LOG"
 HANDOFF = b"DARWINBOOT: hand-off to the kernel"
 USB_START = b"[Q8BStart] Launching USB Fastboot"
 BOOT_TIMEOUT = 60
+
+
+def check_esp(esp, size):
+    esp.seek(0)
+    bpb = esp.read(SECTOR)
+    if (os.fstat(esp.fileno()).st_size != size or bpb[82:90] != b"FAT32   "
+            or bpb[510:] != b"\x55\xaa" or struct.unpack_from("<H", bpb, 11)[0] != SECTOR
+            or struct.unpack_from("<I", bpb, 32)[0] * SECTOR != size):
+        raise ValueError("Expected a 512 MiB FAT32 ESP with 512-byte sectors")
 
 
 def size_sparse_disk(disk, capacity):
@@ -135,6 +147,27 @@ def q8b_files(disk):
     return {line.rsplit("/", 1)[-1].upper() for line in listing}
 
 
+def boot_args(disk, *, nvme=False, full=True):
+    names = q8b_files(disk)
+    if "BOOT_FAIL.CNT" in names:
+        raise ValueError("Expected a fresh ESP without BOOT_FAIL.CNT")
+    image = f"{disk.name}@@{ESP_OFFSET}"
+    payload = read_adreno_esp(image, usb_fastboot="USB.EFI" in names)
+    if payload["AUTO_BOOT.FLAG"] != b"1" or not all(payload.values()):
+        raise ValueError("Invalid auto boot flag or empty kernel payload")
+    args = payload["BOOT_ARGS.TXT"].decode("ascii").rstrip("\r\n")
+    options = dict(word.split("=", 1) for word in args.split() if "=" in word)
+    auto = AUTO_DISK_ARG in args.split()
+    validate_boot_args(args, usb_host=True, gpu_mode=4, dpu_mode=int(options.get("q8b-dpu", 0)),
+                       video=options.get("q8v") == "1", legacy="scratch-data.img" in payload,
+                       auto=auto, nvme=nvme and not auto)
+    if auto:
+        if not full:
+            raise ValueError("Automatic storage requires the native APFS layout")
+        edl.read_start(image, "auto")
+    return args
+
+
 def reports(disk):
     return q8b_files(disk) & {PREBOOT, USB}
 
@@ -144,8 +177,8 @@ def detect_edk2():
                                     LIB / "common.sh"], text=True, timeout=10).strip()
 
 
-def run_qemu(disk, edk2, failsafe, *, nvme=None):
-    # Only the boot disk survives a cold boot. Each process gets fresh NVRAM and a pipe.
+def run_qemu(disk, edk2, failsafe, *, nvme=None, peer=None):
+    # The disk contents survive a cold boot. Each process gets fresh NVRAM and a pipe.
     nvram = Path(disk.name).with_name("vars.fd")
     with nvram.open("wb") as stream:
         stream.truncate(64 << 20)
@@ -156,7 +189,19 @@ def run_qemu(disk, edk2, failsafe, *, nvme=None):
         "-drive", f"if=pflash,format=raw,file={str(nvram).replace(',', ',,')}",
     ]
     image = str(disk.name).replace(",", ",,")
-    if nvme is None:
+    if peer is not None:
+        # Keep the PCI device order fixed. Only UEFI boot priority changes.
+        other = str(peer.name).replace(",", ",,")
+        fixed, ssd = (image, other) if nvme is None else (other, image)
+        command += [
+            "-nodefaults", "-serial", "stdio",
+            "-drive", f"if=none,id=fixed,format=raw,file={fixed}",
+            "-device", f"virtio-blk-pci,drive=fixed,bootindex={1 if nvme is None else 2}",
+            "-drive", f"if=none,id=ssd,format=raw,file={ssd}",
+            "-device", f"nvme,drive=ssd,serial=Q8BTEST,bootindex={2 if nvme is None else 1},"
+                       "logical_block_size=512,physical_block_size=512",
+        ]
+    elif nvme is None:
         command += ["-drive", f"if=virtio,format=raw,file={image}"]
     else:
         # One controller with its implicit namespace 1. QEMU NVMe CLI (GPL-2.0)
@@ -207,26 +252,66 @@ def run_qemu(disk, edk2, failsafe, *, nvme=None):
         validate_adreno_handoff(console.decode(errors="replace"))
 
 
+def storage_args(args, *, nvme):
+    # Split on literal spaces to preserve all spacing outside the selector.
+    words = args.split(" ")
+    if AUTO_DISK_ARG not in words:
+        # Old explicit NVMe captures may only have room for NSID and attempt.
+        # Check the actual suffix below, without reserving an unreported RTC.
+        selectors = [word for word in words if word.partition("=")[0] in
+                     ("q8b-disk", "q8b-nvme", "q8b-nsid", "q8b-rtc", "q8b-boot")]
+        if selectors != ([NVME_ARG] if nvme else []):
+            raise ValueError("Invalid static disk selector or firmware argument")
+        return args
+    validate_storage_args(args, auto=True)
+    index = words.index(AUTO_DISK_ARG)
+    if nvme:
+        words[index] = NVME_ARG
+    else:
+        del words[index]
+    return " ".join(words)
+
+
 def nvme_handoff_args(args, lines, nsid):
+    selected = storage_args(args, nvme=True)
     clocks = [line for line in lines if line.startswith("Q8B RTC:")]
-    if len(clocks) > 1 or any(word.partition("=")[0] == "q8b-rtc" for word in args.split()):
+    if len(clocks) > 1 or (selected != args and not clocks):
         raise ValueError("Invalid NVMe firmware time source")
-    # A pre-RTC image has neither a sample nor the runtime argument.
+    # Only explicit legacy images can predate the RTC report.
     stamp = clock_argument(clocks[0]) if clocks else ""
-    selected = args + stamp + f" q8b-nsid=0x{nsid:08x}"
+    selected += stamp + f" q8b-nsid=0x{nsid:08x}"
     if len(selected) + len(" q8b-boot=0x0000000000000000") >= 1024:
         raise ValueError("NVMe handoff exceeds the DarwinBoot argument buffer")
     return selected
 
 
-def boot(disk, edk2, args, attempts, count, *, accepted=False, nvme=None):
+def handoff_args(args, lines, *, nsid=None, failsafe=False):
+    markers = [line for line in lines if line.startswith("[Q8BStart] storage=")]
+    expected = [AUTO_STORAGE_MARKER.decode("ascii")] if AUTO_DISK_ARG in args.split() else []
+    if markers != expected:
+        raise ValueError("Storage report disagrees with BOOT_ARGS.TXT")
+    if nsid is None and any(line.startswith(("[Q8BStart] NVMe", "Q8B RTC:")) for line in lines):
+        raise ValueError("Unexpected NVMe report on a fixed disk")
+    if failsafe:
+        return None
+    if nsid is not None:
+        return nvme_handoff_args(args, lines, nsid)
+    return storage_args(args, nvme=False)
+
+
+def boot(disk, edk2, args, attempts, count, *, accepted=False, nvme=None, peer=None):
     # Remove both reports while QEMU is stopped, including any in the original ESP.
     for name in reports(disk):
         fat(disk, "mdel", Q8B + name)
     if reports(disk):
         raise ValueError("Stale EFI report survived deletion")
+    installed = read_file(disk, "BOOT_ARGS.TXT")
+    if installed.decode("ascii").rstrip("\r\n") != args:
+        raise ValueError("Unexpected BOOT_ARGS.TXT before boot")
     failsafe = count == 3
-    run_qemu(disk, edk2, failsafe, nvme=nvme)
+    run_qemu(disk, edk2, failsafe, nvme=nvme, peer=peer)
+    if read_file(disk, "BOOT_ARGS.TXT") != installed:
+        raise ValueError("EFI changed BOOT_ARGS.TXT")
     report = USB if failsafe else PREBOOT
     if reports(disk) != {report}:
         raise ValueError(f"Expected only a fresh {report}")
@@ -240,14 +325,17 @@ def boot(disk, edk2, args, attempts, count, *, accepted=False, nvme=None):
     expect("BOOT_FAIL.CNT", count)
     expect("BootHealth", "accepted" if accepted else None)
     if nvme is not None:
-        media = [line for line in lines if line.startswith("[Q8BStart] NVMe ")]
+        # report_nvme() records the static length before selecting the transport.
+        media = [line for line in lines if line.startswith("[Q8BStart] NVMe")]
         expected = (f"[Q8BStart] NVMe nsid=1 bps={nvme.sector_size} last={nvme.sector_count - 1} "
                     f"log4k={nvme.log_first} args={len(args)} stage=log status=0x0000000000000000 "
                     f"ack={int(accepted)}")
         if media != [expected]:
             raise ValueError(f"{report} expected {expected}, got {media}")
+    selected = handoff_args(args, lines, nsid=1 if nvme is not None else None, failsafe=failsafe)
     if failsafe:
         expect("USB Fastboot", "FASTBOOT_FAILSAFE")
+        expect("BootArgs", None)
         if read_attempt(read_file(disk, "BOOT_FAIL.CNT"), count) != attempts[-1]:
             raise ValueError("Failsafe changed the pending attempt")
         print("[qemu-boot-health] USB_BOOT.LOG  count=3  FASTBOOT_FAILSAFE", flush=True)
@@ -264,7 +352,6 @@ def boot(disk, edk2, args, attempts, count, *, accepted=False, nvme=None):
     if len(boot_args) != 1:
         raise ValueError("Expected one BootArgs line")
     match = re.fullmatch(r"BootArgs: (.+) q8b-boot=0x([0-9a-fA-F]{16})", boot_args[0])
-    selected = nvme_handoff_args(args, lines, 1) if nvme is not None else args
     if not match or match[1] != selected or int(match[2], 16) != attempt:
         raise ValueError("BootArgs and BOOT_FAIL.CNT disagree")
     attempts.append(attempt)
@@ -275,9 +362,11 @@ def boot(disk, edk2, args, attempts, count, *, accepted=False, nvme=None):
 
 def verify(disk, esp, edk2, *, full=True):
     size = os.fstat(esp.fileno()).st_size
+    if full:
+        check_esp(esp, FULL.efi_blocks * BLOCK)
     write_gpt(disk, size, full=full)
     restore_esp(disk, esp, size)
-    args = read_file(disk, "BOOT_ARGS.TXT").decode("ascii").rstrip("\r\n")
+    args = boot_args(disk, full=full)
     attempts = []
     for count in range(4):
         boot(disk, edk2, args, attempts, count)
@@ -300,17 +389,24 @@ def verify(disk, esp, edk2, *, full=True):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--release", type=Path, required=True, metavar="DIR")
-    image = parser.parse_args().release / "esp.img"
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--release", type=Path, metavar="DIR")
+    source.add_argument("--esp", type=Path, help="512 MiB FAT32 常驻 ESP")
+    parser.add_argument("--edk2", type=Path, help="AArch64 EDK II 只读固件，默认按 common.sh 探测")
+    args = parser.parse_args()
+    image = args.esp or args.release / "esp.img"
     try:
-        if not stat.S_ISREG(image.lstat().st_mode):
-            raise ValueError("Expected a regular esp.img")
-        edk2 = detect_edk2()
+        edk2 = (args.edk2 or Path(detect_edk2())).resolve()
+        if not stat.S_ISREG(image.lstat().st_mode) or not edk2.is_file():
+            raise ValueError("Expected regular ESP and EDK II firmware files")
+        full = True
+        if args.release:
+            manifest = json.loads(image.with_name("build-info.json").read_bytes())
+            full = manifest.get("layout_version") in (2, 3)
         with tempfile.TemporaryDirectory(prefix="qemu-boot-health-") as temp:
             with (Path(temp) / "disk.img").open("x+b") as disk, image.open("rb") as esp:
-                manifest = json.loads(image.with_name("build-info.json").read_bytes())
-                verify(disk, esp, edk2, full=manifest.get("layout_version") in (2, 3))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                verify(disk, esp, edk2, full=full)
+    except (OSError, ValueError, RuntimeError, SystemExit, subprocess.SubprocessError) as exc:
         print(f"[qemu-boot-health] FAIL  {exc}", file=sys.stderr)
         return 1
     print("[qemu-boot-health] PASS  16 cold boots, failsafe on #4, 10 simulated receipts accepted, stale receipt rejected")

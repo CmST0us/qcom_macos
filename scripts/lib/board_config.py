@@ -8,7 +8,12 @@ from pathlib import Path
 from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL, LAYOUT_VERSION
 
 
-DEFAULT = "q8b_macos27_edl_standalone_defconfig"
+RESIDENT = "q8b_macos27_adreno_defconfig"
+LEGACY_RESIDENT = "q8b_macos27_edl_adreno_defconfig"
+RESIDENT_NAME = "q8b-macos27-adreno"
+DEFAULT = RESIDENT
+STORAGE = ("ufs", "nvme")
+DEFAULT_STORAGE = "ufs"
 
 
 def config_path(name):
@@ -17,9 +22,28 @@ def config_path(name):
     return Path("configs") / name
 
 
-def selected_config(root=Path(".")):
+def read_selection(root=Path(".")):
+    """Read one snapshot. Original one-line selections have no disk preference."""
     selected = root / ".q8b-config"
-    return selected.read_text().rstrip("\n") if selected.exists() else DEFAULT
+    try:
+        lines = selected.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return DEFAULT, None
+    if not 1 <= len(lines) <= 2:
+        raise ValueError("Invalid .q8b-config: expected a defconfig and optional Q8B_STORAGE")
+    name = config_path(lines[0]).name
+    if name == LEGACY_RESIDENT:
+        name = RESIDENT
+    if len(lines) == 1:
+        return name, None
+    key, _, storage = lines[1].partition("=")
+    if key != "Q8B_STORAGE" or storage not in STORAGE:
+        raise ValueError("Invalid .q8b-config: Q8B_STORAGE must be ufs or nvme")
+    return name, storage
+
+
+def selected_config(root=Path(".")):
+    return read_selection(root)[0]
 
 
 # These names select existing release directories. Keep each bound to its role.
@@ -59,6 +83,20 @@ def _board_fields(layout: str, profile: str) -> dict[str, str]:
     if profile == "adreno-metal":
         fields["Q8B_UFS_LAYOUT"] = str(LAYOUT_VERSION)
     return fields
+
+
+BOARD_KEYS = {"Q8B_TARGET_NAME", "Q8B_FLASH_LAYOUT", "Q8B_BOOT_PROFILE",
+              *_board_fields("standalone", "adreno-metal")}
+
+
+def ufs_config(cfg):
+    """Only the LUN 0 packager and its verifier need the fixed UFS geometry."""
+    if cfg["Q8B_TARGET_NAME"] != RESIDENT_NAME:
+        return cfg
+    fields = _board_fields("standalone", "adreno-metal")
+    if any(key in cfg and cfg[key] != value for key, value in fields.items()):
+        raise ValueError("Board fields conflict with the Q8B UFS layout")
+    return {**fields, **cfg}
 
 
 def _read_assignments(path: Path) -> dict[str, str]:
@@ -102,11 +140,16 @@ def parse_kv_config(path: Path) -> dict[str, str]:
     expected_target = ROLE_TARGETS.get((layout, profile))
     if expected_target is None:
         raise ValueError(f"{path}: incompatible Q8B_FLASH_LAYOUT={layout} and Q8B_BOOT_PROFILE={profile}")
-    if target != expected_target and (target.lower() in ROLE_TARGETS.values() or profile == "adreno-metal"):
+    resident = profile == "adreno-metal" and target == RESIDENT_NAME
+    reserved = {*ROLE_TARGETS.values(), RESIDENT_NAME}
+    if not resident and target != expected_target and (target.lower() in reserved or profile == "adreno-metal"):
         raise ValueError(f"{path}: Q8B_TARGET_NAME conflicts with Q8B_FLASH_LAYOUT={layout} "
                          f"and Q8B_BOOT_PROFILE={profile}")
 
-    fields = _board_fields(layout, profile)
+    if resident:
+        fields = {"Q8B_BOOT_MODE": "auto", "Q8B_ESP_SIZE_MIB": "512", "Q8B_WANT_DATA_RAMDISK": "0"}
+    else:
+        fields = _board_fields(layout, profile)
     unknown = cfg.keys() - selectors - fields.keys()
     if unknown:
         raise ValueError(f"{path}: unknown keys for {profile}: {', '.join(sorted(unknown))}")
@@ -122,13 +165,14 @@ def parse_kv_config(path: Path) -> dict[str, str]:
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        raise SystemExit("Usage: board_config.py <defconfig> | --selected")
+        raise SystemExit("Usage: board_config.py <defconfig> | --selected | --storage")
     try:
-        if sys.argv[1] == "--selected":
+        if sys.argv[1] in ("--selected", "--storage"):
             root = Path(__file__).resolve().parents[2]
-            path = config_path(selected_config(root))
+            name, storage = read_selection(root)
+            path = config_path(name)
             parse_kv_config(root / path)
-            print(path.name)
+            print(path.name if sys.argv[1] == "--selected" else storage or DEFAULT_STORAGE)
             raise SystemExit(0)
         config = parse_kv_config(Path(sys.argv[1]))
     except (OSError, ValueError) as error:

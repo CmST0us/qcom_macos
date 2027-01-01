@@ -1,0 +1,7 @@
+# Resident board profile. Installation media and disk geometry are resolved separately.
+Q8B_TARGET_NAME=q8b-macos27-adreno
+Q8B_FLASH_LAYOUT=standalone
+Q8B_BOOT_MODE=auto
+Q8B_BOOT_PROFILE=adreno-metal
+Q8B_ESP_SIZE_MIB=512
+Q8B_WANT_DATA_RAMDISK=0

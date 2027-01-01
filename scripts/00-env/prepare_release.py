@@ -31,14 +31,16 @@ IPSW_FILES = {
 }
 
 
-def board_files():
+def board_files(transport="edl"):
     usb = runpy.run_path(str(SCRIPTS / "10-firmware/usb-fastboot.py"))["BLOBS"]
-    return {
+    files = {
         **{Path("q8b-adreno") / name: pin for name, (_, pin) in adreno_firmware.FIRMWARE.items()},
         Path("q8b-video") / iris_firmware.NAME: iris_firmware.SHA256,
         **{Path("q8b-usb") / name: pin for name, (_, pin) in usb.items()},
-        Path("q8b-261015") / LOADER: TOOL_PINS[LOADER],
     }
+    if transport == "edl":
+        files[Path("q8b-261015") / LOADER] = TOOL_PINS[LOADER]
+    return files
 
 
 def verify(path, expected):
@@ -137,14 +139,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--firmware-dir", required=True, type=Path)
     parser.add_argument("--system-dir", required=True, type=Path)
+    parser.add_argument("--transport", choices=("edl", "tcp"), default="edl")
     args = parser.parse_args()
     if sys.platform != "darwin" or sys.version_info < (3, 11):
         raise ValueError("请在 macOS 上使用 Python 3.11+ 运行准备命令，推荐 Q8B_PYTHON=python3.13")
     os.chdir(ROOT)
     downloads = Path(os.environ.get("Q8B_DL_DIR") or ROOT / "dl").resolve()
-    import_files(args.firmware_dir, downloads, board_files())
+    import_files(args.firmware_dir, downloads, board_files(args.transport))
     dependencies.prepare_dependencies()
-    prepare_edl()
+    if args.transport == "edl":
+        prepare_edl()
     # Import the pinned upstream Python modules only after source verification.
     sys.path.insert(0, str(ROOT / UNIXNU / "scripts"))
     from unixnu.util import Error
@@ -152,7 +156,7 @@ def main():
         prepare_system(args.system_dir)
     except Error as error:
         raise ValueError(str(error)) from error
-    print("[prepare] PASS  ./unixnu docker build  →  ./unixnu build --backend docker")
+    print(f"[prepare] PASS  transport={args.transport}")
 
 
 if __name__ == "__main__":

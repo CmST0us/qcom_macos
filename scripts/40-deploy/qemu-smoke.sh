@@ -211,8 +211,25 @@ PY
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QEMU_DIR/FBBOOT.LZ4" ::/EFI/Q8B/
 fi
 
-# Wrap ESP image in a valid 512B-sector GPT disk for QEMU virtio-blk
-python3 - "$ESP_IMG" "$DISK_IMG" "$VARS_FD" <<'PY'
+# The universal loader binds the ESP to its parent and verifies both GPTs.
+if [[ "$PROFILE" = adreno-metal && -n "$ESP_INPUT" ]]; then
+  python3 -B - "$ESP_IMG" "$DISK_IMG" "$VARS_FD" "$SCRIPTS_DIR/50-verify/verify-qemu-boot-health.py" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+
+health = runpy.run_path(sys.argv[4])
+source = Path(sys.argv[1])
+with source.open("rb") as esp, Path(sys.argv[2]).open("x+b") as disk:
+    size = source.stat().st_size
+    health["write_gpt"](disk, size)
+    health["restore_esp"](disk, esp, size)
+with Path(sys.argv[3]).open("xb") as nvram:
+    nvram.truncate(64 << 20)
+PY
+else
+  # Legacy and RAM trials need only a single 512B-sector GPT partition.
+  python3 - "$ESP_IMG" "$DISK_IMG" "$VARS_FD" <<'PY'
 import struct, uuid, zlib, sys
 from pathlib import Path
 
@@ -263,6 +280,7 @@ buf[(total_secs - 1) * 512:(total_secs - 1) * 512 + 92] = make_hdr(total_secs - 
 disk_path.write_bytes(buf)
 vars_path.write_bytes(bytes(64 * 1024 * 1024))
 PY
+fi
 
 log "启动 QEMU AAVMF 烟雾测试 (profile=$PROFILE, boot_mode=$BOOT_MODE, timeout=${TIMEOUT_S}s)"
 python3 -B - "$EDK2_CODE" "$VARS_FD" "$DISK_IMG" "$LOG_FILE" "$TIMEOUT_S" "$BOOT_MODE" "$BUILD_DIR" "$PROFILE" "$SCRIPTS_DIR/lib" <<'PY'
@@ -374,10 +392,12 @@ elif "q8b-boot=" in handoff:
     raise SystemExit("A one-shot boot received a resident attempt")
 validate_boot_args(handoff, gpu_mode=mode, dpu_mode=int(sys.argv[5]), video=sys.argv[6] == "1")
 if mode == 4:
+    import runpy
     from mk_esp_image import run_mtools
+    health = runpy.run_path(str(Path(sys.argv[1]).parent / "50-verify/verify-qemu-boot-health.py"))
     source = run_mtools(["mcopy", "-i", sys.argv[4], "::/EFI/Q8B/BOOT_ARGS.TXT", "-"])
-    if handoff != source.removesuffix("\n"):
-        raise SystemExit("M5 QEMU handoff differs from the resident ESP arguments")
+    if handoff != health["handoff_args"](source.removesuffix("\n"), lines):
+        raise SystemExit("QEMU handoff differs from the resolved resident ESP arguments")
 PY
 fi
 

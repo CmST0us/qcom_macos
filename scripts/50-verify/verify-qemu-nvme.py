@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""在单块虚拟 NVMe 上用常驻 ESP 冷启动，核对 DarwinBoot 交权和模拟 QBH1 回执。"""
+"""核对 NVMe 单盘冷启动、DarwinBoot 交权、模拟 QBH1 回执及双盘启动选择。"""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import runpy
 import signal
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -14,10 +14,8 @@ import tempfile
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from mk_esp_image import read_adreno_esp  # noqa: E402
 from nvme_layout import NvmeLayout  # noqa: E402
-from resident_package_policy import validate_boot_args  # noqa: E402
-from ufs_layout import BLOCK  # noqa: E402
+from ufs_layout import BLOCK, FULL  # noqa: E402
 
 HEALTH = runpy.run_path(str(Path(__file__).with_name("verify-qemu-boot-health.py")))
 # Include the board's SN530 and a disk whose log and backup GPT both
@@ -26,33 +24,13 @@ CAPACITIES = (512_110_190_592, 1_000_204_886_016, 4_000_787_030_016)
 SECTOR_SIZES = (512, 4096)
 
 
-def check_esp(esp, size):
-    esp.seek(0)
-    bpb = esp.read(512)
-    if (os.fstat(esp.fileno()).st_size != size or bpb[82:90] != b"FAT32   "
-            or bpb[510:] != b"\x55\xaa" or struct.unpack_from("<H", bpb, 11)[0] != 512
-            or struct.unpack_from("<I", bpb, 32)[0] * 512 != size):
-        raise ValueError("Expected a 512 MiB FAT32 ESP with 512-byte sectors")
-
-
 def boot_args(disk):
-    names = HEALTH["q8b_files"](disk)
-    if "BOOT_FAIL.CNT" in names:
-        raise ValueError("Expected a fresh ESP without BOOT_FAIL.CNT")
-    image = f"{disk.name}@@{HEALTH['ESP_OFFSET']}"
-    payload = read_adreno_esp(image, usb_fastboot="USB.EFI" in names)
-    if payload["AUTO_BOOT.FLAG"] != b"1" or not all(payload.values()):
-        raise ValueError("Invalid auto boot flag or empty kernel payload")
-    args = payload["BOOT_ARGS.TXT"].decode("ascii").rstrip("\r\n")
-    options = dict(word.split("=", 1) for word in args.split() if "=" in word)
-    validate_boot_args(args, usb_host=True, gpu_mode=4, dpu_mode=int(options.get("q8b-dpu", 0)),
-                       video=options.get("q8v") == "1", nvme=True)
-    return args
+    return HEALTH["boot_args"](disk, nvme=True)
 
 
-def verify(disk, esp, edk2, layout):
+def prepare_disk(disk, esp, layout):
     size = layout.efi_blocks * BLOCK
-    check_esp(esp, size)
+    HEALTH["check_esp"](esp, size)
     capacity = layout.sector_count * layout.sector_size
     HEALTH["size_sparse_disk"](disk, capacity)
     primary, backup = layout.gpt()
@@ -61,6 +39,11 @@ def verify(disk, esp, edk2, layout):
     disk.seek(0)
     disk.write(primary)
     HEALTH["restore_esp"](disk, esp, size)
+    return primary, backup
+
+
+def verify(disk, esp, edk2, layout):
+    primary, backup = prepare_disk(disk, esp, layout)
     args = boot_args(disk)
 
     attempts = []
@@ -84,9 +67,46 @@ def verify(disk, esp, edk2, layout):
             disk.flush()
 
 
+def boot_state(disk, layout):
+    """Hash the complete ESP and health block of the disk that should stay idle."""
+    disk.seek(HEALTH["ESP_OFFSET"])
+    digest = hashlib.sha256()
+    remaining = layout.efi_blocks * BLOCK
+    while remaining:
+        data = disk.read(min(remaining, 4 << 20))
+        if not data:
+            raise ValueError("Truncated peer ESP")
+        digest.update(data)
+        remaining -= len(data)
+    disk.seek(layout.log_first * BLOCK)
+    digest.update(disk.read(BLOCK))
+    return digest.digest()
+
+
+def verify_pair(esp, edk2):
+    # Both drives carry the same partition GUIDs and the same ESP, just as
+    # on Q8B. Only the loaded image's device path identifies the boot drive.
+    layout = NvmeLayout(512, CAPACITIES[0] // 512)
+    with tempfile.TemporaryDirectory(prefix="qemu-boot-pair-") as temp:
+        with (Path(temp) / "fixed.img").open("x+b") as fixed, (Path(temp) / "ssd.img").open("x+b") as ssd:
+            prepare_disk(ssd, esp, layout)
+            HEALTH["write_gpt"](fixed, FULL.efi_blocks * BLOCK)
+            HEALTH["restore_esp"](fixed, esp, FULL.efi_blocks * BLOCK)
+            args = boot_args(ssd)
+            if args != HEALTH["boot_args"](fixed) or boot_state(ssd, layout) != boot_state(fixed, FULL):
+                raise ValueError("Expected one universal ESP on both drives")
+            for disk, controller, peer, peer_layout in ((fixed, None, ssd, layout), (ssd, layout, fixed, FULL)):
+                before = boot_state(peer, peer_layout)
+                HEALTH["boot"](disk, edk2, args, [], 0, nvme=controller, peer=peer)
+                if boot_state(peer, peer_layout) != before:
+                    raise ValueError("Booting one drive changed its peer's ESP or health block")
+    print("[qemu-boot-pair] PASS  同一 ESP，双盘分别优先启动，另一盘的 ESP 及回执摘要一致", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--esp", type=Path, required=True, help="512 MiB FAT32 NVMe 常驻 ESP")
+    parser.add_argument("--esp", type=Path, required=True, help="512 MiB FAT32 常驻 ESP")
+    parser.add_argument("--with-ufs", action="store_true", help="同时挂载固定布局盘和 NVMe，交换启动顺序")
     parser.add_argument("--edk2", type=Path, help="AArch64 EDK II 只读固件，默认按 common.sh 探测")
     args = parser.parse_args()
     try:
@@ -94,6 +114,8 @@ def main():
         if not stat.S_ISREG(args.esp.lstat().st_mode) or not edk2.is_file():
             raise ValueError("Expected regular ESP and EDK II firmware files")
         with args.esp.open("rb") as esp:
+            if args.with_ufs:
+                verify_pair(esp, edk2)
             for capacity in CAPACITIES:
                 for sector in SECTOR_SIZES:
                     layout = NvmeLayout(sector, capacity // sector)

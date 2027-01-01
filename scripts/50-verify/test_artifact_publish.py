@@ -101,12 +101,14 @@ class PublicationTests(unittest.TestCase):
     def test_production_verifier_rejects_staged_bundle_before_exchange(self):
         self.bundle()
         old = snapshot(self.release)
-        config = edl.image_config(verifier.CONFIG, 3)
+        config = edl.image_config(verifier.LEGACY_CONFIG, 3)
         config["Q8B_EFI_LAST_LBA"] = config["Q8B_EFI_FIRST_LBA"]
         self.image.write_bytes(b"SHNGROOT".ljust(24, b"\0") + b"OS".ljust(BLOCK - 24, b"\0"))
-        storage = dict(data_pages=edl.FULL.data_pages, log_reserve_mib=edl.FULL.log_reserve_mib)
-        meta = dict(sha256=edl.sha256_file(self.esp), usb_fastboot=True, boot_mode="auto", fat_bps=512,
-                    flag_file="AUTO_BOOT.FLAG", has_data_ramdisk=False, native_graphics={}, storage=storage)
+        storage = edl.FULL.store()
+        meta = dict(image=self.esp.name, layout_version=edl.LAYOUT_VERSION, bytes=BLOCK, sectors_4k=1, mib=0,
+                    sha256=edl.sha256_file(self.esp), usb_fastboot=True, boot_mode="auto", fat_bps=512,
+                    flag_file="AUTO_BOOT.FLAG", has_data_ramdisk=False, native_graphics={},
+                    storage=dict(storage, kernel_sha256="a" * 64))
         self.esp.with_suffix(".json").write_text(json.dumps(meta))
 
         def reject(staged):
@@ -119,11 +121,10 @@ class PublicationTests(unittest.TestCase):
 
         with patch.object(edl, "image_config", return_value=config), patch.object(edl, "validate_adreno_esp"), \
                 patch.object(edl, "write_install_files", return_value=[]), patch.object(edl, "TOOL_PINS", {}), \
-                patch.object(edl, "FULL", root_blocks=1, data_pages=storage["data_pages"],
-                             log_reserve_mib=storage["log_reserve_mib"]) as layout, \
+                patch.object(edl, "FULL", root_blocks=1) as layout, \
                 patch.object(verifier, "verify_release", side_effect=reject), \
                 self.assertRaisesRegex(ValueError, "invalid staged release"):
-            layout.store.return_value = {}
+            layout.store.return_value = storage
             layout.partitions.return_value = []
             self.bundle("--usb-host", "--usb-fastboot", "--dpu", "3", "--video", "--data-image", str(self.image))
         self.assertEqual(snapshot(self.release), old)

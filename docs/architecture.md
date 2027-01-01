@@ -4,9 +4,9 @@
 
 ## 从目标到交付件
 
-- [命令行](../scripts/lib/build_cli.py) 基于脚本位置定位仓库。`target list` 枚举六种 defconfig，`target select` 通过[配置校验](../scripts/lib/board_config.py)后原子替换选择文件。`target show` 展示实际板级字段。`--target` 仅为当前调用选板。
-- [Make 入口](../mk/build.mk) 把整组目标交给[参数适配器](../scripts/00-env/build.py)，将 `BUILD_TARGETS`、`BUILD_FORMAT`、`FLASH_ARGS` 和 `make -n` 转换成相同的 Python 调用。`./unixnu os-install` 和 `./unixnu os-update` 只从本次命令行接收设备参数，默认执行安装器预演。
-- [组件计划](../scripts/lib/build_plan.py) 解析板型、后端、图形与救援选项，计算目录及配方。`release` 使用当前 defconfig。`os-release` 选择独占 UFS 正式版。冲突参数在启动编译器前返回错误。
+- [命令行](../scripts/lib/build_cli.py) 基于脚本位置定位仓库。`target select [NAME] [--storage ufs|nvme]` 通过[配置校验](../scripts/lib/board_config.py)后原子保存板型和单盘偏好。原有单行记录默认使用 UFS。选板和存储可各自修改，`--target` 与 `--storage` 临时覆盖选择。`target show --json` 提供 `config`、`settings` 和 `storage`。
+- [Make 入口](../mk/build.mk) 把整组目标交给[参数适配器](../scripts/00-env/build.py)，将 `Q8B_STORAGE`、`BUILD_TARGETS`、`BUILD_FORMAT`、`FLASH_ARGS` 和 `make -n` 转换成相同的 Python 调用。[安装参数](../scripts/lib/install_options.py)校验通道和目标组合。`unixnu install` 和 `unixnu update` 只从本次命令行接收写入许可和设备参数，默认本地预演。
+- [组件计划](../scripts/lib/build_plan.py) 将 `os-release`、`verify-release`、`commissioning-esp` 和 `qemu-boot-health` 展开到所选介质，`both` 合并两条依赖链。设备操作只允许一种介质。正式板型统一为 [q8b_macos27_adreno](../configs/q8b_macos27_adreno_defconfig)，UFS 打包时由 `ufs_config` 补入固定 LUN 0 几何，J3 安装时由 SSD 实际容量和逻辑扇区得出布局。
 - [执行器](../scripts/lib/build_runner.py) 按组件选择宿主或本地 Docker 镜像。Mac 负责需要 Xcode、签名与 APFS 的步骤。Docker 使用本次解析到的镜像 ID。缺少 Linux ARM64 交叉编译器的 Mac 也会在容器内构建 USB 救援程序。
 - [任务图](../scripts/lib/build_graph.py) 展开依赖、去重并核验每项产物。共享工作树的构建请求按项目锁串行执行，组件内部可并行编译。Make 同时指定发布与设备操作时，设备操作排在本次构建和验证之后。
 
@@ -17,21 +17,31 @@
 系统 Python 可能向子进程导出宿主的 `SDKROOT`。[板级内核编译器](../board/scripts/q8b_kernel_abi.py) 编译 `arm64e-apple-ios` 的 C 和 C++ 对象时显式选用 iPhoneOS SDK。内核构建记录同时纳入 macOS 与 iPhoneOS 的 SDK 构建版本，任一版本变化都会触发重新核验。
 
 ```text
-xnu-headers ────────── video-kernel ───┐
-mount-runtime ───────┐                 ├── stage ──┐
-adreno-metal-bundle ─┴─ adreno-runtime ┘           │
-build-uefi ────────────────────────────────────────┤
-build-darwinboot ──────────────────────────────────┼── esp-image ─┐
-usb-fastboot ──────────────────────────────────────┘              │
-userdata ────────────────────────────────────────────────────────┼── edl-bundle ── os-package
-apfs-data ───────────────────────────────────────────────────────┘
+xnu-headers ─────────── video-kernel ──┐
+mount-runtime ───────┐                 ├── stage ────┐
+adreno-metal-bundle ─┴─ adreno-runtime ┘             │
+build-uefi ──────────────────────────────────────────┤
+build-darwinboot ────────────────────────────────────┼── esp-image
+usb-fastboot ────────────────────────────────────────┘
+
+esp-image + userdata + apfs-data ── edl-bundle ── os-package  (ufs-release)
+esp-image + userdata + nvme-installer ──────────────────────  (nvme-release)
 ```
 
-`mount-runtime` 只运行一次。常驻载荷、FAT 镜像、整盘发布包和安装介质各有独立校验。独立调用 `verify-release`、`os-package` 可直接使用已有发布目录。安装命令只读取选定的 ZIP 和系统介质，刷写需要显式传入 `--yes`。
+`./unixnu build --storage both` 只运行一次 `mount-runtime`、内核编译、`stage`、`esp-image` 和 `userdata`。UFS 发布目录在通用目录名后追加 `-ufs`，其中的 `esp.img` 复制自通用目录并核对摘要。NVMe 直接复用通用目录和 SHNGROOT，另建独立的有线安装器。`plan --json` 的 `esp`、`releases` 和 `installers` 列出实际路径。显式 `--release-dir` 可指定单介质的已有发布目录。
+
+## 同一个 ESP 如何选盘
+
+1. [制镜像](../scripts/lib/mk_esp_image.py)在通用 FAT 副本的 `BOOT_ARGS.TXT` 写入唯一的 `q8b-disk=auto`，同时核验两种驱动、加载器能力和救援文件。`esp.json` 的 `storage` 记录自动选择、原生 APFS 和内核摘要。UFS 安装包的 `build-info.json` 另存完整分区几何和系统摘要。
+2. [Q8BStart](../firmware/loader/q8b_start.c) 从加载当前 ESP 的 UEFI 设备句柄出发。[父盘校验](../firmware/loader/boot_log_reader.h)检查完整路径、唯一父盘、主备 GPT 和同盘日志。路径冲突、错误的命名空间和损坏的布局进入救援。
+3. UFS 交权前移除自动选择器。NVMe 原位替换成 `q8b-nvme=1`，传递经核验的 NSID、时钟采样与启动代号。两条路径只改内存中的参数。[XNU 存储入口](../board/drivers/ShengUfs/NativeUfs.cpp)据此接管启动盘。
+4. `./unixnu build qemu-boot-health --storage both --backend docker` 在固定布局虚拟盘和六种 NVMe 几何上使用同一份 ESP，复核静态文件、动态交权与回执。双盘用例同时挂载相同分区 GUID 和 ESP 的两块盘，交换 UEFI 启动优先级，逐次核对另一块盘的 ESP 和日志头摘要。旧版静态 UFS 和显式 NVMe 交付件仍可分别核验。
+
+NVMe 的 Fastboot 救援使用 USB 并传递 NVMe 选择器。USB 救援返回时交还 UEFI，UFS 可继续使用 TCP Fastboot。J3 有线首装和更新使用独立的 `Q8BNvmeInstall.efi`。核验归档 UFS 整包还要求包内安装脚本与对应源码版本逐字节匹配。
 
 ## 原生 APFS Data
 
-[独占配置](../configs/q8b_macos27_edl_adreno_defconfig)选用 GPT v3，`macos-data` 使用标准 APFS 类型。分区第一个块就是容器的第一个块。容量由 [LUN 0 布局](../scripts/lib/ufs_layout.py)确定，系统镜像使用 SHNGROOT v2。
+UFS 和 NVMe 均选用 GPT v3，`macos-data` 使用标准 APFS 类型。分区第一个块就是容器的第一个块。容量由 [LUN 0 布局](../scripts/lib/ufs_layout.py)或 [J3 布局](../scripts/lib/nvme_layout.py)确定，系统镜像使用 SHNGROOT v2。
 
 1. [制卷工具](../scripts/30-storage/build-apfs-data.py)从锁定的 OS 卷读取初始目录。用 `mkbom` 列出可写文件、目录和原有链接，`ditto` 按清单直接填充按最终容量格式化的 APFS 容器。只读资源指向系统盘，签名包在目录边界建立链接。编码成 Android Sparse v1 后重新展开，校验文件树、执行 `fsck_apfs -n` 并只读挂载。
 2. [介质校验器](../scripts/lib/apfs_partition.py)检查块边界、CRC32、NXSB、检查点、对象映射和初始文件树。安装镜像完整覆盖检查点描述区，包括空槽，防止旧事务残留。稀疏空洞只用于可跳过的区域。
@@ -72,7 +82,7 @@ apfs-data ───────────────────────�
 
 限时 RAM 桌面可加 `AQUA_MOTION=1`，运行签名的 Aqua 动画并回读硬件记录。常驻包使用初装卷和生产组件。见[板级时序和实测方法](./adreno-metal-display.md#硬件-vblank-与异步翻页)与[形式化规约](../specs/tla/README.md#dpu-硬件-vblank-与异步翻页)。
 
-## 独立刷机包结构（`out/release/<target>/`）
+## 独占 UFS 刷机包结构（`out/release/<target>-ufs/`）
 
 - `gpt_main0.bin`（24 KiB，6×4K 扇区）与 `gpt_backup0.bin`（20 KiB，5×4K 扇区）：严格通过 IEEE CRC32 与 `RootLayout.h` 边界校验。
 - `esp.img`（512 MiB，FAT32 `bps=512`）：内置 `\EFI\BOOT\BOOTAA64.EFI`（`Q8BStart.efi`）、`DarwinBoot.efi`、`kernel.macho`、`.adt`、`.trustcache`、`.vroot`、`BOOT_ARGS.TXT` 与常驻 `AUTO_BOOT.FLAG`。

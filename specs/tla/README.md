@@ -6,8 +6,8 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 20 个有限模型的
 | --- | --- | --- |
 | [UfsPartitionSafety.tla](./UfsPartitionSafety.tla) · [TLC 配置](./UfsPartitionSafety.cfg) | 独占 LUN 0、稀疏首装与重试、仅更新 ESP、旧版独立和双系统写保护 | `PartitionSafety`、`MaximalData`、`LegacySafety`、`SpiNorBootloaderImmutable`、`DualBootUbuntuImmutable`、`EarlyLoggerBounded`、`RootImageImmutableAtRuntime`、`EspMountSectorSize512`、`LoopDetachedOnPowerCycle`、`BackupBeforeMutate`、`LogIsolation`、`AccessCoverage`、`DeploymentSafety`、`SparseSafety`、`UpdateIdentity`、`PublicationOrder` 及下表两项活性 |
 | [UfsOwnershipHandoff.tla](./UfsOwnershipHandoff.tla) | UFSHC `0x01d84000` 权属交接、`apps_smmu` 1 MiB `CB[0]` 旁路、`BootLog` 与 panic 导出时序 | `MutualExclusionOwner`、`QuiesceBeforeRebind`、`SmmuBypassPreserved`、`PanicFlushOrder`、`NoCrashdumpWarmReset`、`EventuallyPersistsOnPanic` |
-| [NvmeBootStorage.tla](./NvmeBootStorage.tla) · [TLC 配置](./NvmeBootStorage.cfg) | 独立 NVMe 首装、UEFI 与 XNU 同盘交接、可选管理命令、首错停机、APFS 持久化、正常关机通知及冷启健康回执 | `Geometry`、`Publication`、`ControllerSafety`、`ShutdownSafety`、`FirstError`、`WriteIsolation`、`Persistence`、`RaceCoverage`、`AccessOrder`、`Resolves` |
-| [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) | Docker/Host 构建、EDL 发布、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`FixedWindowBudget`、`NativeBootPolicy`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
+| [NvmeBootStorage.tla](./NvmeBootStorage.tla) · [TLC 配置](./NvmeBootStorage.cfg) | 独立 NVMe 首装、UEFI 与 XNU 同盘交接、可选管理命令、首错停机、APFS 持久化、正常关机通知及冷启健康回执 | `Geometry`、`Publication`、`ControllerSafety`、`BootDiskBinding`、`ShutdownSafety`、`FirstError`、`WriteIsolation`、`Persistence`、`RaceCoverage`、`AccessOrder`、`Resolves` |
+| [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) · [TLC 配置](./BootPipelineLifecycle.cfg) | Docker/Host 构建、通用 ESP 按父盘交权、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`FixedWindowBudget`、`NativeBootPolicy`、`BootDiskBinding`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
 | [FastbootProtocol.tla](./FastbootProtocol.tla) | UEFI Fastboot 传输与状态机（`Idle`→`HandshakeOK`→`Downloading`→`ReadyToFlash`→`Flashing`→`ActionPending`）、任意断连恢复、`boot` 不覆写 `kernel.macho`、仅用 `ColdReset` | `NoPartialFlashCommit`、`NoStaleDownloadAfterDisconnect`、`KernelGoodPreservedOnRamBoot`、`ColdResetOnly`、`AlwaysReturnsToIdleOrAction` |
 | [UsbFastbootLifecycle.tla](./UsbFastbootLifecycle.tla) · [TLC 配置](./UsbFastbootLifecycle.cfg) | Q8B 一次性 Linux EFI stub、FunctionFS 断开与重连、ESP 单文件替换、超时及重启 | `BootSelection`、`EntryOrder`、`OneShot`、`NoStaleDownload`、`CompleteFilesOnly`、`OnlyRenamePublishes` 及下表五项活性 |
 | [FastbootBootLifecycle.tla](./FastbootBootLifecycle.tla) · [TLC 配置](./FastbootBootLifecycle.cfg) | 独立 Linux initramfs 中的 USB `fastboot boot`、一次性发布、Q8BStart 消费、DarwinBoot 读取和运行失败恢复 | `DefaultsPreserved`、`CompleteDownload`、`OneShot`、`PublishOrder`、`LoaderOrder`、`VerifiedHandoff`、`FaultDisposition` 及下表五项活性 |
@@ -25,9 +25,15 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列 20 个有限模型的
 | [DualPortEthernet.tla](./DualPortEthernet.tla) · [TLC 配置](./DualPortEthernet.cfg) | TC9563 共享地址转换、双口独立运行与有线验收 | `DMAOwnership`、`Retention`、`Acceptance`、`DMAOrder`、`EvidenceOrder`、`Resolves` |
 | [IrisVideoCodec.tla](./IrisVideoCodec.tla) · [TLC 配置](./IrisVideoCodec.cfg) | Iris 乱序回调、HDR10 码流检查、逐帧验收、异常停机与 DMA 持有 | `Ownership`、`Order`、`HDR`、`Acceptance`、`Resolves` |
 
-## 常驻启动计数
+## 常驻 ESP 选盘与启动计数
 
-原生 GPU 常驻自动启动的 12,256 MiB 窗口要求 `window-auto=0`，并与同容量试启动共用 [FIXED_WINDOW_ARGS](../../scripts/lib/display_log_decoder.py) 中的四项预算。每个键仅出现一次且值正确才算匹配。`RetryCoverage` 分别枚举内存预算与存储参数的 16 种匹配组合，再逐项注入不兼容的输入。`FixedWindowBudget` 要求内存和存储条件全部满足才能自动交权。小窗口与双系统沿用各自的打包规则。见[常驻参数校验](../../scripts/lib/resident_package_policy.py)和 [ESP 打包校验](../../scripts/lib/mk_esp_image.py)。
+原生 GPU 常驻自动启动的 12,256 MiB 窗口要求 `window-auto=0`，并与同容量试启动共用 [FIXED_WINDOW_ARGS](../../scripts/lib/display_log_decoder.py) 中的四项预算。每个键仅出现一次且值正确才算匹配。`RetryCoverage` 枚举 16 种内存预算组合和 32 种存储参数组合，再逐项注入不兼容的输入。`FixedWindowBudget` 要求内存和存储条件全部满足才能自动交权。小窗口与双系统沿用各自的打包规则。见[常驻参数校验](../../scripts/lib/resident_package_policy.py)和 [ESP 打包校验](../../scripts/lib/mk_esp_image.py)。
+
+[正式板配置](../../configs/q8b_macos27_adreno_defconfig) 指向 `q8b-macos27-adreno`。[UFS 打包器](../../scripts/lib/mk_edl_bundle.py) 从 [ufs_config](../../scripts/lib/board_config.py) 取得 LUN 0 几何。两种安装器使用同一份 ESP。打包器核对加载器的 ASCII 标识 `[Q8BStart] storage=auto`，将共享暂存区的参数复制到 FAT 镜像时加入唯一的 `q8b-disk=auto`。`esp.json` 的 `storage` 只含 `transport="auto"`、`data_mode="native-apfs"` 和 `kernel_sha256`。
+
+`BootDiskBinding` 在常驻直启和 USB 临启失败回退时都从加载 ESP 的父设备路径匹配唯一句柄。正常场景让另一种盘先枚举。TLC 分别注入父盘缺失、同路径重复句柄、同布局异盘、异种盘、NSID 失配、布局错误、换盘、重复选择器、混入旧版 `q8b-nvme` 和预填 `q8b-nsid`。每次拒绝都进入 Fastboot，保留原计数和尝试 ID。
+
+选中 J3 时，模型用 NSID 7 检查 `q8b-nvme=1` 原位替换、RTC 采样成功时的追加顺序、命名空间和尝试 ID。选中 UFS LUN 0 时移除自动选择器，只追加尝试 ID。模型用两侧参数表示保留的原文，字符级分隔符处理由 [Q8BStart](../../firmware/loader/q8b_start.c) 与[加载器夹具](../../firmware/loader/test_boot_attempt.c)核对。重启和异常退出清空本轮交权参数。旧镜像的显式 NVMe 和默认 UFS 路径沿用各自的校验。
 
 `BootPipelineLifecycle` 用三个非零代号区分当前尝试、残留回执和新尝试。代号 0 表示临时启动或缺少有效绑定。健康条件由 [QBH1](../../board/package/Q8BBootHealth.h) 收敛为匹配、过期和无效等结果。向持久盘写入新尝试后才能加载已安装内核。临启交权前失败的回退路径也执行这一步。
 
@@ -265,7 +271,8 @@ make Q8B_BACKEND=docker verify-tla
 | 模型 | generated | distinct | 静态检查 |
 | --- | ---: | ---: | --- |
 | `UfsPartitionSafety` | 3790 | 1875 | `check_ufs_plan` 核对正式配置、主备 GPT 与 CRC、两份 rawprogram、空补丁、Data 独立打包、SHNGROOT v2、LUN 0 与板端建账。 |
-| `NvmeBootStorage` | 31429 | 27726 | `check_nvme_plan` 核对两种原生扇区、四组容量、物理末 LBA、APFS 几何、首装发布顺序、有线更新提交、历史日志读取和 GPT 复核失败后的写入保护。关机顺序由 TLC 检查，源码顺序人工核对。 |
+| `NvmeBootStorage` | 32533 | 28790 | `check_nvme_plan` 核对两种原生扇区、四组容量、物理末 LBA、APFS 几何、首装发布顺序、有线更新提交、XNU 命名空间绑定、历史日志读取和 GPT 复核失败后的写入保护。关机顺序由 TLC 检查，源码顺序人工核对。 |
+| `BootPipelineLifecycle` | 4111002 | 111296 | `check_apfs_payload` 和 `check_boot_pipeline_conformance` 核对通用 ESP 的参数与回执、父盘与主备 GPT 校验、交权参数顺序和回退重试。 |
 | `PersistentDataBoot` | 6131 | 5859 | `check_data_boot` 核对原生挂载与旧版初始化的准入条件。三块 RAW 夹具使用真实稀疏解析和读回逻辑，模拟系统与 ESP 传输及模板目录检查，覆盖写入中断、重试和更新前后身份变化。 |
 | `NativeApfsIO` | 2356 | 2097 | `check_native_io` 比对驱动 GPT 表、分块边界、LUN、重试、FUA 和同步顺序。 |
 

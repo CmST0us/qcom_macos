@@ -73,5 +73,11 @@ class PrepareReleaseTests(unittest.TestCase):
         with patch.object(prepare.subprocess, "run", side_effect=AssertionError("unexpected network access")):
             prepare.prepare_edl()
 
+    def test_tcp_inputs_are_independent_of_the_edl_programmer(self):
+        edl = prepare.board_files()
+        tcp = prepare.board_files("tcp")
+        self.assertEqual(set(edl) - set(tcp), {Path("q8b-261015") / prepare.LOADER})
+        self.assertEqual({name: edl[name] for name in tcp}, tcp)
+
 if __name__ == "__main__":
     unittest.main()

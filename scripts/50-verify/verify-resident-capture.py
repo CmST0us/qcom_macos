@@ -103,32 +103,32 @@ def preboot(files, layout, *, nsid=None):
                 "log=1", "log-display=1", "q8b-usb=1", "native-ufs-root=1", "native-ufs-coherent=0"}
     forbidden = {"q8b-boot", "q8b-nsid", "build-tag", "q8s", "q8b-ram", "data-reset", "passcode-reset", "autoreset",
                  "q8b-uart", "q8b-login-trace", "q8b-radio", "armcpu-spi-ipi"}
-    if nsid is None:
-        forbidden.add("q8b-nvme")
-    else:
-        if layout is not FULL or not 0 < nsid < 0xffffffff:
-            raise Invalid("Invalid NVMe namespace or Data layout")
-        required.add("q8b-nvme=1")
+    if nsid is not None and (layout is not FULL or not 0 < nsid < 0xffffffff):
+        raise Invalid("Invalid NVMe namespace or Data layout")
     if layout is FULL:
         required.add("q8b-apfs=1")
         forbidden.add("data-init-empty")
         ramdisk = "none"
     else:
         required.add("data-init-empty=1")
-        forbidden.add("q8b-apfs")
+        forbidden.update(("q8b-apfs", "q8b-disk"))
         ramdisk = f"{len(files['scratch-data.img'])} bytes"
     if layout is not LEGACY:
         forbidden.update(("q8b-shot", "diag", "diag-export", "gpu-trace", "phase1-obs"))
     if (len(keys) != len(words) or keys & forbidden or not required.issubset(words)
             or any(key in keys and f"{key}=1" not in words and f"{key}=0" not in words
                    for key in ("q8b-commission", "log-sys", "exec-log"))):
-        raise Invalid("常驻 UFS 参数缺失、重复或冲突")
+        raise Invalid("常驻启动参数缺失、重复或冲突")
     report = files["XNU_PREBOOT.LOG"]
     if len(report) > 16 * 1024 or b"\0" in report or b"Loader->Boot FAILED" in report:
         raise Invalid("XNU_PREBOOT.LOG 无效或交权失败")
     lines = report.decode("ascii").splitlines()
-    if nsid is not None:
-        args = BOOT_HEALTH["nvme_handoff_args"](args, lines, nsid)
+    # The capture's disk (and independently verified namespace) selects the
+    # expected handoff. Never infer the transport from the reported BootArgs.
+    try:
+        args = BOOT_HEALTH["handoff_args"](args, lines, nsid=nsid)
+    except ValueError:
+        raise Invalid("常驻磁盘选择或固件时钟记录无效") from None
     accepted = "BootHealth: accepted" in lines
     expected = {"BootMode": "STANDALONE_AUTO", "AUTO_BOOT.FLAG present": "YES",
                 "BOOT_XNU.FLAG consumed": "NO", "ENTER_FASTBOOT.FLAG consumed": "NO",

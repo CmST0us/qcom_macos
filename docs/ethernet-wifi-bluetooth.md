@@ -9,7 +9,7 @@
 ```sh
 ./unixnu build commissioning-kernel radio-runtime --backend host
 python3.13 -B scripts/30-storage/build-commissioning-esp.py \
-    --release out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu-nvme --nvme --radio
+    --release out/release/q8b-macos27-adreno-host-usb-dpu3-vpu --nvme --radio
 ```
 
 该路径生成 `build/commissioning/nvme-radio-esp.img`。普通 `nvme-update` 选用正式发布目录的 `esp.img`。核对目标镜像时，用 `mtype -i build/commissioning/nvme-radio-esp.img ::/EFI/Q8B/BOOT_ARGS.TXT` 检查 `q8b-radio=1`、`q8b-lan=1` 和 `offline-legacy-register=1`。

@@ -16,7 +16,7 @@ unset _q8b_src
 if [ -n "$_q8b_previous" ] && [ "$Q8B_TOP" != "$_q8b_previous" ]; then
   if [ "${Q8B_DL_DIR:-}" = "$_q8b_previous/dl" ]; then unset Q8B_DL_DIR; fi
   if [ "${Q8B_OUT_DIR:-}" = "$_q8b_previous/out" ]; then unset Q8B_OUT_DIR; fi
-  unset Q8B_CONFIG Q8B_ENV_CONFIG
+  unset Q8B_CONFIG Q8B_ENV_CONFIG Q8B_STORAGE Q8B_ENV_STORAGE
 fi
 unset _q8b_previous
 if [ -z "${Q8B_CONFIG:-}" ] || [ "$Q8B_CONFIG" = "${Q8B_ENV_CONFIG:-}" ]; then
@@ -24,6 +24,11 @@ if [ -z "${Q8B_CONFIG:-}" ] || [ "$Q8B_CONFIG" = "${Q8B_ENV_CONFIG:-}" ]; then
   export Q8B_ENV_CONFIG="$Q8B_CONFIG"
 fi
 export Q8B_CONFIG
+if [ -z "${Q8B_STORAGE:-}" ] || [ "$Q8B_STORAGE" = "${Q8B_ENV_STORAGE:-}" ]; then
+  Q8B_STORAGE="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --storage)" || return $?
+  export Q8B_ENV_STORAGE="$Q8B_STORAGE"
+fi
+export Q8B_STORAGE
 
 if [ -z "${Q8B_BACKEND:-}" ]; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -43,10 +48,11 @@ croot() {
 
 unixnu() {
   "$Q8B_TOP/unixnu" "$@" || return $?
-  case "${1:-} ${2:-}" in
-    "target select"|"defconfig "*)
+  case " $* " in
+    *" target select "*|*" defconfig "*)
       Q8B_CONFIG="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --selected)" || return $?
-      export Q8B_CONFIG Q8B_ENV_CONFIG="$Q8B_CONFIG" ;;
+      Q8B_STORAGE="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --storage)" || return $?
+      export Q8B_CONFIG Q8B_ENV_CONFIG="$Q8B_CONFIG" Q8B_STORAGE Q8B_ENV_STORAGE="$Q8B_STORAGE" ;;
   esac
 }
 
@@ -59,10 +65,10 @@ q8b_lunch() {
   if [ -z "$chosen" ]; then
     echo "Available qcom_macos defconfigs:"
     q8b_configs
-    echo "Usage: q8b_lunch <defconfig_name>"
+    echo "Usage: q8b_lunch [defconfig_name] [--storage ufs|nvme]"
     return 0
   fi
-  unixnu target select "$chosen"
+  unixnu target select "$@"
 }
 
 q8b_make() {
@@ -109,6 +115,7 @@ echo "================================================================"
 echo " qcom_macos build environment ready"
 echo "   Q8B_TOP          = $Q8B_TOP"
 echo "   Q8B_CONFIG       = $Q8B_CONFIG"
+echo "   Q8B_STORAGE      = $Q8B_STORAGE"
 echo "   Q8B_BACKEND      = $Q8B_BACKEND"
 echo "   Q8B_DOCKER_IMAGE = $Q8B_DOCKER_IMAGE"
 echo "   Q8B_DL_DIR       = $Q8B_DL_DIR"

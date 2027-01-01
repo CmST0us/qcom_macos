@@ -1,12 +1,12 @@
 ------------------------ MODULE BootPipelineLifecycle ------------------------
-EXTENDS Naturals
+EXTENDS Naturals, FiniteSets, Sequences
 
 MaxIntid == 992   \* SC8280XP GICD_TYPER=0x7b041e (ITLines=30, 960 SPIs)
 
-Layouts == {"StandaloneEDL", "DualBootDev"}
+Layouts == {"Standalone", "DualBootDev"}
 BuildEnvs == {"Docker", "Host"}
 AutoChecks == {"AutoCheck", "UsbFallback"}
-OsStates == {"EDL9008", "Ubuntu", "UEFI", "AutoRecorded", "Fastboot", "Crashdump900E",
+OsStates == {"Installer", "Ubuntu", "UEFI", "AutoRecorded", "Fastboot", "Crashdump900E",
              "MacRunning", "MacPanicked", "MacHung"} \cup AutoChecks
 IpiModes == {"SingleCore", "NativeSGI"}
 
@@ -14,10 +14,11 @@ IpiModes == {"SingleCore", "NativeSGI"}
 \* profiles, including one-shot trials, keep their own packing rules.
 FixedWindowArgs == {"vm_compressor=2", "vm_compression_limit=294912",
                     "vm_max_num_swap_files=1", "kern.compressor_pool_multiplier=3"}
-NativeArgs == {"q8b-apfs=1", "data-persist=2", "log-reserve=32", "data-fua=1"}
+NativeArgs == {"q8b-apfs=1", "data-persist=2", "log-reserve=32", "data-fua=1", "q8b-disk=auto"}
 UnsafeInputs == {"scratch-data.img", "RAMDisk", "PackedRAMDisk", "SeedAndMap",
                  "seed_identity", "data_uuid", "data_volume_uuid", "data_sha256",
-                 "data-init-empty", "data-reset", "q8b-ram", "q8s", "Duplicate"}
+                 "data-init-empty", "data-reset", "q8b-ram", "q8s", "Duplicate",
+                 "q8b-disk=auto", "q8b-nvme=0", "q8b-nvme=1", "q8b-nsid=7"}
 OtherWindow == [profile |-> "Other", matched |-> {}, storage |-> {}, extra |-> "None"]
 \* Vary the fixed memory budget, storage selectors and forbidden inputs
 \* independently. SeedAndMap has correct ADT/sidecar parity but is unsafe.
@@ -33,10 +34,21 @@ CounterIO == {"OK", "BadCounter", "WriteFailed"}
 LogStates == {"Healthy", "Unhealthy", "Invalid", "OtherDisk", "OldLog"}
 NoLog == [attempt |-> 0, status |-> "Missing"]
 
+\* The same staged image can be installed on either disk. Use a non-default
+\* namespace and include an unrelated disk with the same partition GUIDs.
+Ufs == [path |-> "LUN0", nsid |-> 0]
+Nvme == [path |-> "J3", nsid |-> 7]
+BootDisks == {Ufs, Nvme}
+MediaFaults == {"MissingParent", "WrongParent", "OtherTransport", "DuplicateParent",
+                "BadLayout", "MediaChanged", "DuplicateAuto", "AutoWithUfs", "AutoWithNvme", "PresetNsid"}
+NoDisk == [path |-> "None", nsid |-> 0]
+NoHandoff == [parent |-> NoDisk, args |-> <<>>, attempt |-> 0]
+
 VARIABLES
   layout,
   buildEnv,
-  edlBundleReady,
+  espParent,
+  imageReady,
   bootOrder,
   bootNext,
   bootNextSticky,   \* Hypothetical repeat-fault latch, independent of the modeled BootNext value
@@ -45,8 +57,8 @@ VARIABLES
   enterFastbootFlag,
   bootFailCount,
   attempt,
-  counterIO,
-  runningAttempt,
+  handoff,
+  bootCheck,
   receipt,
   osState,
   staged,
@@ -61,18 +73,23 @@ VARIABLES
   hasAddon,
   ipiMode
 
-platform == <<layout, buildEnv, bootOrder>>
-payload == <<edlBundleReady, staged, window, adtTrust, adtVroot, adtData, adtAddon,
+platform == <<layout, buildEnv, bootOrder, espParent>>
+payload == <<imageReady, staged, window, adtTrust, adtVroot, adtData, adtAddon,
              hasTrust, hasVroot, hasData, hasAddon, ipiMode>>
 flags == <<bootNext, bootNextSticky, autoBootFlag, oneShotFlag, enterFastbootFlag>>
 counter == <<bootFailCount, attempt>>
-health == <<counter, counterIO, runningAttempt, receipt>>
+health == <<counter, bootCheck, handoff, receipt>>
 vars == <<platform, payload, flags, health, osState>>
+
+runningAttempt == IF osState = "MacRunning" THEN handoff.attempt ELSE 0
+DiskFaults == IF espParent = Nvme THEN MediaFaults \cup {"WrongNsid"} ELSE MediaFaults
+BootChecks == IF window = OtherWindow THEN CounterIO ELSE CounterIO \cup DiskFaults
 
 TypeOK ==
   /\ layout \in Layouts
   /\ buildEnv \in BuildEnvs
-  /\ edlBundleReady \in BOOLEAN
+  /\ espParent \in BootDisks
+  /\ imageReady \in BOOLEAN
   /\ bootOrder = "UbuntuDefault"
   /\ bootNext \in {"None", "000A"}
   /\ bootNextSticky \in BOOLEAN
@@ -81,8 +98,9 @@ TypeOK ==
   /\ enterFastbootFlag \in BOOLEAN
   /\ bootFailCount \in 0..3
   /\ attempt \in Attempts \cup {0}
-  /\ counterIO \in CounterIO
-  /\ runningAttempt \in Attempts \cup {0}
+  /\ bootCheck \in BootChecks
+  /\ handoff.parent \in BootDisks \cup {NoDisk}
+  /\ handoff.attempt \in Attempts \cup {0}
   /\ receipt \in {NoLog} \cup [attempt : Attempts \cup {0}, status : LogStates]
   /\ osState \in OsStates
   /\ staged \in BOOLEAN
@@ -100,7 +118,8 @@ TypeOK ==
 Init ==
   /\ layout \in Layouts
   /\ buildEnv \in BuildEnvs
-  /\ edlBundleReady = FALSE
+  /\ espParent = Ufs
+  /\ imageReady = FALSE
   /\ bootOrder = "UbuntuDefault"
   /\ bootNext = "None"
   /\ bootNextSticky = FALSE
@@ -109,10 +128,10 @@ Init ==
   /\ enterFastbootFlag = FALSE
   /\ bootFailCount = 0
   /\ attempt = 0
-  /\ counterIO = "OK"
-  /\ runningAttempt = 0
+  /\ handoff = NoHandoff
+  /\ bootCheck = "OK"
   /\ receipt = NoLog
-  /\ osState = IF layout = "StandaloneEDL" THEN "EDL9008" ELSE "Ubuntu"
+  /\ osState = IF layout = "Standalone" THEN "Installer" ELSE "Ubuntu"
   /\ staged = FALSE
   /\ window = OtherWindow
   /\ adtTrust = FALSE
@@ -127,13 +146,13 @@ Init ==
 
 \* Build & stage payload (Docker or Host) with strict ADT <-> sidecar parity
 StagePayload ==
-  /\ osState \in {"EDL9008", "Ubuntu"}
+  /\ osState \in {"Installer", "Ubuntu"}
   /\ \E wantData \in BOOLEAN, mode \in IpiModes :
-       /\ window' \in IF layout = "StandaloneEDL" /\ ~wantData /\ mode = "NativeSGI"
+       /\ window' \in IF layout = "Standalone" /\ ~wantData /\ mode = "NativeSGI"
                       THEN {OtherWindow} \cup LargeWindows ELSE {OtherWindow}
        /\ staged' = (window' = OtherWindow \/ (window'.matched = FixedWindowArgs /\
                       window'.storage = NativeArgs /\ window'.extra = "None"))
-       /\ edlBundleReady' = (layout = "StandaloneEDL" /\ staged')
+       /\ imageReady' = (layout = "Standalone" /\ staged')
        /\ adtTrust' = TRUE
        /\ hasTrust' = TRUE
        /\ adtVroot' = TRUE
@@ -145,20 +164,23 @@ StagePayload ==
        /\ ipiMode' = mode
   /\ UNCHANGED <<platform, flags, health, osState>>
 
-\* Standalone EDL flash installs Q8BStart as BOOTAA64.EFI with persistent AUTO_BOOT.FLAG
-FlashEdlAndBootUefi ==
-  /\ layout = "StandaloneEDL"
-  /\ osState = "EDL9008"
-  /\ edlBundleReady
+\* Abstract completed installation via UFS EDL or the NVMe installer.
+\* BOOTAA64.EFI, AUTO_BOOT.FLAG and BOOT_ARGS.TXT are identical on both.
+InstallAndBootUefi ==
+  /\ layout = "Standalone"
+  /\ osState = "Installer"
+  /\ imageReady
   /\ staged
+  /\ espParent' \in IF window = OtherWindow THEN {Ufs} ELSE BootDisks
   /\ bootNextSticky' = FALSE
   /\ autoBootFlag' = TRUE
   /\ oneShotFlag' = FALSE
   /\ enterFastbootFlag' = FALSE
   /\ bootFailCount' = 0
   /\ attempt' = 0
+  /\ handoff' = NoHandoff
   /\ osState' = "UEFI"
-  /\ UNCHANGED <<platform, payload, bootNext, counterIO, runningAttempt, receipt>>
+  /\ UNCHANGED <<layout, buildEnv, bootOrder, payload, bootNext, bootCheck, receipt>>
 
 \* DualBootDev arms volatile BootNext=000A and one-shot BOOT_XNU.FLAG from Ubuntu
 ArmBootNext ==
@@ -180,13 +202,44 @@ RebootToUEFI ==
   /\ UNCHANGED <<platform, payload, bootNextSticky, autoBootFlag, oneShotFlag, enterFastbootFlag, health>>
 
 \* Direct selection and a failed USB handoff both call begin_auto_boot.
-\* counterIO describes the counter read and, if needed, the next write.
+\* Inject a single counter, selector or parent verification fault per try.
 SelectAutoBoot ==
   /\ osState = "UEFI"
   /\ autoBootFlag /\ ~oneShotFlag /\ ~enterFastbootFlag
   /\ osState' \in AutoChecks
-  /\ counterIO' \in CounterIO
-  /\ UNCHANGED <<platform, payload, flags, counter, runningAttempt, receipt>>
+  /\ bootCheck' \in BootChecks
+  /\ UNCHANGED <<platform, payload, flags, counter, handoff, receipt>>
+
+\* Match handle indices so even two identical answers are ambiguous.
+OtherDisk == IF espParent = Nvme THEN Ufs ELSE Nvme
+Visible ==
+  CASE bootCheck = "MissingParent" -> <<>>
+    [] bootCheck = "OtherTransport" -> <<OtherDisk>>
+    [] bootCheck = "WrongParent" -> <<[espParent EXCEPT !.path = "Clone"]>>
+    [] bootCheck = "WrongNsid" -> <<[espParent EXCEPT !.nsid = 1]>>
+    [] bootCheck = "DuplicateParent" -> <<espParent, espParent>>
+    [] OTHER -> <<OtherDisk, espParent>>
+Parents == {i \in DOMAIN Visible : Visible[i] = espParent}
+Parent == Visible[CHOOSE i \in Parents : TRUE]
+Selectors ==
+  CASE bootCheck = "DuplicateAuto" -> <<"q8b-disk=auto", "q8b-disk=auto">>
+    [] bootCheck = "AutoWithUfs" -> <<"q8b-disk=auto", "q8b-nvme=0">>
+    [] bootCheck = "AutoWithNvme" -> <<"q8b-disk=auto", "q8b-nvme=1">>
+    [] bootCheck = "PresetNsid" -> <<"q8b-disk=auto", "q8b-nsid=7">>
+    [] OTHER -> <<"q8b-disk=auto">>
+CanRecord ==
+  /\ bootCheck \notin {"BadCounter", "WriteFailed"}
+  /\ window = OtherWindow \/
+       (Selectors = <<"q8b-disk=auto">> /\ Cardinality(Parents) = 1 /\
+        bootCheck \notin {"BadLayout", "MediaChanged"})
+
+\* Preserve the words on either side of the replaced or removed selector.
+\* Model a successful optional RTC sample. The attempt is always last.
+ResolvedArgs(id) ==
+  LET nvme == Parent.path = "J3"
+      transport == IF nvme THEN <<"q8b-nvme=1">> ELSE <<>>
+      suffix == IF nvme THEN <<"q8b-rtc", Parent.nsid>> ELSE <<>>
+  IN <<"native-ufs-root=1">> \o transport \o <<"q8b-apfs=1">> \o suffix \o <<id>>
 
 \* Only a valid, new, same-disk SHLOG001 can acknowledge the recorded attempt.
 \* Reset locally before testing the limit. The ESP sees a single count+ID write.
@@ -199,21 +252,23 @@ EffectiveCount == IF HealthMatches THEN 0 ELSE bootFailCount
 
 BeginAutoBoot ==
   /\ osState \in AutoChecks
-  /\ counterIO = "OK"
+  /\ CanRecord
   /\ EffectiveCount < 3
   /\ bootFailCount' = EffectiveCount + 1
   /\ attempt' \in Attempts \ {attempt, receipt.attempt}
+  /\ handoff' = [parent |-> Parent, attempt |-> attempt',
+                 args |-> IF window = OtherWindow THEN <<>> ELSE ResolvedArgs(attempt')]
   /\ osState' = "AutoRecorded"
-  /\ UNCHANGED <<platform, payload, flags, counterIO, runningAttempt, receipt>>
+  /\ UNCHANGED <<platform, payload, flags, bootCheck, receipt>>
 
 EnterFastboot ==
   /\ \/ osState = "UEFI" /\ enterFastbootFlag
-     \/ osState \in AutoChecks /\ (counterIO # "OK" \/ EffectiveCount >= 3)
+     \/ osState \in AutoChecks /\ (~CanRecord \/ EffectiveCount >= 3)
   /\ enterFastbootFlag' = FALSE
-  /\ counterIO' = "OK"
+  /\ bootCheck' = "OK"
   /\ osState' = "Fastboot"
   /\ UNCHANGED <<platform, payload, bootNext, bootNextSticky, autoBootFlag, oneShotFlag,
-                 counter, runningAttempt, receipt>>
+                 counter, handoff, receipt>>
 
 \* Explicit repair (erase bootfail or oem clear-bootfail) removes the ESP record.
 \* A plain reboot or a temporary boot leaves it in place.
@@ -222,7 +277,7 @@ ClearBootFailure ==
   /\ autoBootFlag /\ bootFailCount > 0
   /\ bootFailCount' = 0
   /\ attempt' = 0
-  /\ UNCHANGED <<platform, payload, flags, counterIO, runningAttempt, receipt, osState>>
+  /\ UNCHANGED <<platform, payload, flags, bootCheck, handoff, receipt, osState>>
 
 PayloadReady ==
   /\ staged
@@ -234,13 +289,12 @@ PayloadReady ==
 FastbootLaunchMac ==
   /\ osState = "Fastboot"
   /\ PayloadReady
-  /\ runningAttempt' = 0
   /\ osState' = "MacRunning"
-  /\ UNCHANGED <<platform, payload, flags, counter, counterIO, receipt>>
+  /\ UNCHANGED <<platform, payload, flags, health>>
 
 FastbootExit ==
   /\ osState = "Fastboot"
-  /\ osState' \in IF layout = "DualBootDev" THEN {"Ubuntu"} ELSE {"UEFI", "EDL9008"}
+  /\ osState' \in IF layout = "DualBootDev" THEN {"Ubuntu"} ELSE {"UEFI", "Installer"}
   /\ UNCHANGED <<platform, payload, flags, health>>
 
 CanLoad ==
@@ -252,33 +306,33 @@ LaunchMac ==
   /\ CanLoad
   /\ PayloadReady
   /\ oneShotFlag' = FALSE
-  /\ runningAttempt' = IF autoBootFlag THEN attempt ELSE 0
   /\ osState' = "MacRunning"
-  /\ UNCHANGED <<platform, payload, bootNext, bootNextSticky, autoBootFlag, enterFastbootFlag,
-                 counter, counterIO, receipt>>
+  /\ UNCHANGED <<platform, payload, bootNext, bootNextSticky, autoBootFlag, enterFastbootFlag, health>>
 
 \* Abstract the committed BootLog samples and their validation by the reader.
 \* A boot that never publishes leaves the previous block intact.
 PublishHealth ==
   /\ osState = "MacRunning"
   /\ receipt' \in {[attempt |-> runningAttempt, status |-> s] : s \in LogStates}
-  /\ UNCHANGED <<platform, payload, flags, counter, counterIO, runningAttempt, osState>>
+  /\ UNCHANGED <<platform, payload, flags, counter, bootCheck, handoff, osState>>
 
 \* Cold power cycle after normal use, or a failed load before BootLog ran.
 ColdRestart ==
   /\ autoBootFlag
   /\ osState \in {"AutoRecorded", "MacRunning"}
-  /\ runningAttempt' = 0
+  /\ handoff' = NoHandoff
   /\ osState' = "UEFI"
-  /\ UNCHANGED <<platform, payload, flags, counter, counterIO, receipt>>
+  /\ UNCHANGED <<platform, payload, flags, counter, bootCheck, receipt>>
 
 \* Fault injection: model a probe/payload fault before StartImage returns.
 \* A sticky BootNext is one hypothesis for repeated 05c6:900e, not a measured cause.
 CrashdumpFault ==
   /\ CanLoad
   /\ bootNextSticky' = TRUE
+  /\ handoff' = NoHandoff
   /\ osState' = "Crashdump900E"
-  /\ UNCHANGED <<platform, payload, bootNext, autoBootFlag, oneShotFlag, enterFastbootFlag, health>>
+  /\ UNCHANGED <<platform, payload, bootNext, autoBootFlag, oneShotFlag, enterFastbootFlag,
+                 counter, bootCheck, receipt>>
 
 \* Under this hypothesis a cold restart may revisit the same fault.
 StickyRebootLoop ==
@@ -291,29 +345,29 @@ EdlOrMenuRecover ==
   /\ osState = "Crashdump900E"
   /\ bootNextSticky' = FALSE
   /\ oneShotFlag' = FALSE
-  /\ osState' = IF layout = "DualBootDev" THEN "Ubuntu" ELSE "EDL9008"
+  /\ osState' = IF layout = "DualBootDev" THEN "Ubuntu" ELSE "Installer"
   /\ UNCHANGED <<platform, payload, bootNext, autoBootFlag, enterFastbootFlag, health>>
 
 MacPanic ==
   /\ osState = "MacRunning"
   /\ osState' = "MacPanicked"
-  /\ runningAttempt' = 0
-  /\ UNCHANGED <<platform, payload, flags, counter, counterIO, receipt>>
+  /\ handoff' = NoHandoff
+  /\ UNCHANGED <<platform, payload, flags, counter, bootCheck, receipt>>
 
 MacHang ==
   /\ osState = "MacRunning"
   /\ osState' = "MacHung"
-  /\ runningAttempt' = 0
-  /\ UNCHANGED <<platform, payload, flags, counter, counterIO, receipt>>
+  /\ handoff' = NoHandoff
+  /\ UNCHANGED <<platform, payload, flags, counter, bootCheck, receipt>>
 
 RequestFastbootFromMac ==
-  /\ layout = "StandaloneEDL"
+  /\ layout = "Standalone"
   /\ osState = "MacRunning"
   /\ enterFastbootFlag' = TRUE
-  /\ runningAttempt' = 0
+  /\ handoff' = NoHandoff
   /\ osState' = "UEFI"
   /\ UNCHANGED <<platform, payload, bootNext, bootNextSticky, autoBootFlag, oneShotFlag,
-                 counter, counterIO, receipt>>
+                 counter, bootCheck, receipt>>
 
 RequestFastbootFromUbuntu ==
   \* Legacy ENTER_FASTBOOT.FLAG path abstracts the firmware selection step.
@@ -334,12 +388,12 @@ Recover ==
           /\ bootNext = "None"
           /\ ~oneShotFlag
           /\ osState' = "Ubuntu"
-     ELSE osState' \in {"UEFI", "EDL9008"}
+     ELSE osState' \in {"UEFI", "Installer"}
   /\ UNCHANGED <<platform, payload, flags, health>>
 
 Next ==
   \/ StagePayload
-  \/ FlashEdlAndBootUefi
+  \/ InstallAndBootUefi
   \/ ArmBootNext
   \/ RebootToUEFI
   \/ RequestFastbootFromMac
@@ -377,15 +431,29 @@ DualBootOrderPreserved == layout = "DualBootDev" => bootOrder = "UbuntuDefault"
 FixedWindowBudget ==
   /\ (window # OtherWindow =>
         IF window.matched = FixedWindowArgs /\ window.storage = NativeArgs /\ window.extra = "None"
-        THEN staged /\ edlBundleReady
-        ELSE osState = "EDL9008" /\ ~staged /\ ~edlBundleReady)
-  /\ (osState = "AutoRecorded" \/ runningAttempt # 0 => staged /\ edlBundleReady)
+        THEN staged /\ imageReady
+        ELSE osState = "Installer" /\ ~staged /\ ~imageReady)
+  /\ (osState = "AutoRecorded" \/ runningAttempt # 0 => staged /\ imageReady)
 
 NativeBootPolicy ==
-  window # OtherWindow /\ (staged \/ edlBundleReady \/ osState # "EDL9008") =>
+  window # OtherWindow /\ (staged \/ imageReady \/ osState # "Installer") =>
     /\ ~adtData /\ ~hasData /\ adtAddon /\ hasAddon
-    /\ window.storage = {"q8b-apfs=1", "data-persist=2", "log-reserve=32", "data-fua=1"}
+    /\ window.storage = {"q8b-apfs=1", "data-persist=2", "log-reserve=32", "data-fua=1", "q8b-disk=auto"}
     /\ window.extra \notin UnsafeInputs
+
+BootDiskBinding ==
+  /\ (handoff.attempt = 0 <=> handoff = NoHandoff)
+  /\ (handoff # NoHandoff => osState \in {"AutoRecorded", "MacRunning"} /\ handoff.attempt = attempt)
+  /\ (osState \in AutoChecks /\ bootCheck \in DiskFaults =>
+        /\ ~ENABLED BeginAutoBoot
+        /\ ENABLED (Next /\ osState' = "Fastboot" /\ UNCHANGED counter))
+  /\ (window # OtherWindow /\ (osState = "AutoRecorded" \/ runningAttempt # 0) =>
+        /\ bootCheck = "OK"
+        /\ handoff.parent = espParent
+        /\ IF espParent = Nvme
+           THEN handoff.args = <<"native-ufs-root=1", "q8b-nvme=1", "q8b-apfs=1",
+                                  "q8b-rtc", espParent.nsid, attempt>>
+           ELSE handoff.args = <<"native-ufs-root=1", "q8b-apfs=1", attempt>>)
 
 AdtSidecarConsistency ==
   staged => (
@@ -400,7 +468,7 @@ GicSgiValidForSc8280xp ==
   /\ ipiMode # "SpiIpi1004"
 
 StandaloneAutoBootPersistent ==
-  (layout = "StandaloneEDL" /\ osState \in {"MacRunning", "MacPanicked", "MacHung"}) => autoBootFlag
+  (layout = "Standalone" /\ osState \in {"MacRunning", "MacPanicked", "MacHung"}) => autoBootFlag
 
 DualBootOneShotConsumed ==
   (layout = "DualBootDev" /\ osState \in {"MacRunning", "MacPanicked", "MacHung"}) => (bootNext = "None" /\ ~oneShotFlag)
@@ -412,21 +480,23 @@ AttemptBinding ==
   /\ (attempt = 0 <=> bootFailCount = 0)
   /\ (layout = "DualBootDev" => ~autoBootFlag /\ bootFailCount = 0)
   /\ (osState \in AutoChecks \cup {"AutoRecorded"} => autoBootFlag /\ ~oneShotFlag)
-  /\ (osState = "AutoRecorded" => attempt # 0 /\ attempt # receipt.attempt)
-  /\ (runningAttempt # 0 => osState = "MacRunning" /\ runningAttempt = attempt)
+  /\ (osState = "AutoRecorded" => attempt # 0 /\ attempt # receipt.attempt /\ handoff.attempt = attempt)
 
 \* Witness both entries, a pre-log failure, a healthy reboot, and recovery
 \* with and without clearing the counter. No fairness assumption forces repair.
 RetryCoverage ==
-  /\ (osState = "EDL9008" /\ ~staged /\ window = OtherWindow =>
-        /\ ENABLED (Next /\ window' = OtherWindow /\ edlBundleReady')
+  /\ (osState = "Installer" /\ ~staged /\ window = OtherWindow =>
+        /\ ENABLED (Next /\ window' = OtherWindow /\ imageReady')
         /\ \A candidate \in LargeWindows : ENABLED (Next /\ window' = candidate))
-  /\ (osState = "EDL9008" =>
-        IF staged THEN ENABLED (Next /\ osState' = "UEFI" /\ autoBootFlag' /\ bootFailCount' = 0)
+  /\ (osState = "Installer" =>
+        IF staged THEN \A disk \in (IF window = OtherWindow THEN {Ufs} ELSE {Ufs, Nvme}) :
+             ENABLED (Next /\ osState' = "UEFI" /\ espParent' = disk /\ autoBootFlag' /\ bootFailCount' = 0)
         ELSE ENABLED (Next /\ staged'))
   /\ (osState = "UEFI" /\ autoBootFlag /\ ~enterFastbootFlag =>
-        \A path \in AutoChecks, io \in CounterIO :
-          ENABLED (Next /\ osState' = path /\ counterIO' = io))
+        \A path \in AutoChecks, check \in BootChecks :
+          ENABLED (Next /\ osState' = path /\ bootCheck' = check))
+  /\ (osState \in AutoChecks /\ bootCheck = "OK" /\ EffectiveCount < 3 =>
+        ENABLED (Next /\ osState' = "AutoRecorded"))
   /\ (osState = "AutoRecorded" =>
         /\ ENABLED (Next /\ osState' = "UEFI" /\ UNCHANGED receipt)
         /\ ENABLED (Next /\ osState' = "MacRunning" /\ runningAttempt' = attempt))
@@ -442,9 +512,10 @@ RetryCoverage ==
 
 CounterWriteOrder ==
   [][ /\ (osState' = "AutoRecorded" =>
-            osState \in AutoChecks /\ counterIO = "OK" /\ attempt' # attempt /\ UNCHANGED receipt)
-      /\ (osState \in AutoChecks /\ counterIO # "OK" => osState' = "Fastboot")
-      /\ (osState' # "AutoRecorded" /\ ~ClearBootFailure /\ ~FlashEdlAndBootUefi => UNCHANGED counter)
+            osState \in AutoChecks /\ bootCheck = "OK" /\ attempt' # attempt /\ UNCHANGED receipt)
+      /\ (osState \in AutoChecks /\ bootCheck # "OK" => osState' = "Fastboot" /\ UNCHANGED counter)
+      /\ (espParent' # espParent => InstallAndBootUefi)
+      /\ (osState' # "AutoRecorded" /\ ~ClearBootFailure /\ ~InstallAndBootUefi => UNCHANGED counter)
       /\ (osState' = "MacRunning" /\ osState # "MacRunning" =>
             IF osState = "AutoRecorded" THEN runningAttempt' = attempt
             ELSE runningAttempt' = 0 /\ (osState = "Fastboot" \/ oneShotFlag))
@@ -453,22 +524,22 @@ CounterWriteOrder ==
 
 \* A surviving healthy block for a different ID must not buy another try.
 StaleReceiptIgnored ==
-  [][ (osState \in AutoChecks /\ counterIO = "OK" /\
+  [][ (osState \in AutoChecks /\ bootCheck = "OK" /\
        (attempt = 0 \/ receipt.attempt # attempt \/ receipt.status # "Healthy")) =>
         IF bootFailCount = 3 THEN osState' = "Fastboot" /\ UNCHANGED counter
         ELSE osState' = "AutoRecorded" /\ bootFailCount' = bootFailCount + 1
     ]_vars
 
 HealthyBootRearms ==
-  (osState \in AutoChecks /\ counterIO = "OK" /\ attempt # 0 /\
+  (osState \in AutoChecks /\ bootCheck = "OK" /\ attempt # 0 /\
    receipt = [attempt |-> attempt, status |-> "Healthy"])
     ~> (osState = "AutoRecorded" /\ bootFailCount = 1)
 
 AlwaysRecoverable ==
-  [](osState \in {"MacPanicked", "MacHung", "Crashdump900E"} => <>(osState \in {"Ubuntu", "EDL9008", "Fastboot", "MacRunning"}))
+  [](osState \in {"MacPanicked", "MacHung", "Crashdump900E"} => <>(osState \in {"Ubuntu", "Installer", "Fastboot", "MacRunning"}))
 
 FailsafeReachesFastboot ==
-  (layout = "StandaloneEDL" /\ osState \in {"UEFI"} \cup AutoChecks /\ bootFailCount = 3 /\ ~HealthMatches)
+  (layout = "Standalone" /\ osState \in {"UEFI"} \cup AutoChecks /\ bootFailCount = 3 /\ ~HealthMatches)
     ~> (osState = "Fastboot" /\ bootFailCount = 3)
 
 =============================================================================

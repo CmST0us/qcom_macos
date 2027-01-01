@@ -8,9 +8,12 @@ import shlex
 import subprocess
 import sys
 
-from board_config import config_path, parse_kv_config, selected_config
+import install_options
+from artifact_publish import media_writer
+from board_config import (DEFAULT_STORAGE, LEGACY_RESIDENT, RESIDENT, STORAGE, config_path,
+                          parse_kv_config, read_selection)
 from build_graph import Engine, Task, read_receipt, replace_text, workspace_lock
-from build_plan import DEVICE, IPSW, NVME_DEVICE, Plan, Workspace
+from build_plan import DEVICE, IPSW, STORAGE_GOALS, Plan, Workspace
 from build_runner import Runner
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,10 +55,17 @@ def report(plan, reasons, output):
             row["reasons"] = reasons[task.name]
         rows.append(row)
     if output == "json":
+        releases = {"ufs": str(plan.ufs_release), "nvme": str(plan.esp.parent)}
+        installers = {"ufs": str(plan.kit / "Q8B-Install.zip"), "nvme": "build/firmware/Q8BNvmeInstall.efi"}
+        selected = STORAGE if plan.storage == "both" else (plan.storage,)
         print(json.dumps(dict(target=plan.target.name, config=str(plan.target.config), downloads=str(plan.dl),
-                              release=str(plan.release), installer=str(plan.kit), tasks=rows), indent=2))
+                              storage=plan.storage, transport=plan.transport, esp=str(plan.esp),
+                              releases={disk: releases[disk] for disk in selected},
+                              installers={disk: installers[disk] for disk in selected},
+                              release=str(plan.release), installer=str(plan.kit) if "ufs" in selected else installers["nvme"],
+                              tasks=rows), indent=2))
         return
-    print(f"{plan.target.config}  {plan.target.name}")
+    print(f"{plan.target.config}  {plan.target.name}  storage={plan.storage}")
     for row in rows:
         deps = ", ".join(row["dependencies"])
         line = f'{row["name"]} [{row["backend"]}]'
@@ -101,7 +111,7 @@ def run_graph(goals, env, *, view=None, output="text", commands=False, device_ar
         report(plan, reasons, output)
     else:
         with workspace_lock(ROOT):
-            print(f"[target] {plan.target.name}", flush=True)
+            print(f"[target] {plan.target.name}  storage={plan.storage}", flush=True)
             engine.process(plan.tasks)
             for task in plan.tasks:
                 if task.publish:
@@ -118,18 +128,37 @@ def show_names(names, machine):
     print(json.dumps(values, indent=2) if machine else "\n".join(values))
 
 
-def target(action, name=None, *, machine=False, preview=False):
+def target(action, name=None, *, storage=None, machine=False, preview=False):
     if action == "list":
         show_names((path.name for path in Path("configs").glob("*_defconfig") if path.is_file()), machine)
         return
-    path = config_path(name or selected_config())
-    settings = parse_kv_config(path)
-    if action == "select" and not preview:
-        replace_text(Path(".q8b-config"), path.name + "\n")
+    selection = Path(".q8b-config")
+    if action == "select":
+        if storage is not None and storage not in STORAGE:
+            raise ValueError("Save one storage preference: ufs or nvme")
+        with media_writer(selection):
+            if not name or storage is None:
+                saved_name, previous = read_selection()
+                name = name or saved_name
+                storage = storage or previous
+            path = config_path(RESIDENT if name == LEGACY_RESIDENT else name)
+            settings = parse_kv_config(path)
+            if storage == "nvme" and path.name != RESIDENT:
+                raise ValueError("NVMe requires unixnu target select q8b_macos27_adreno --storage nvme")
+            if not preview:
+                preference = f"Q8B_STORAGE={storage}\n" if storage else ""
+                replace_text(selection, path.name + "\n" + preference)
+    else:
+        saved_name, previous = read_selection()
+        path = config_path(name or saved_name)
+        settings = parse_kv_config(path)
+        storage = storage or previous
+    storage = storage or DEFAULT_STORAGE
     if machine:
-        print(json.dumps(dict(config=path.name, settings=settings), indent=2))
+        print(json.dumps(dict(config=path.name, storage=storage, settings=settings), indent=2))
     else:
         print(f"Q8B_CONFIG={path.name}")
+        print(f"Q8B_STORAGE={storage}")
         if action == "show":
             for key, value in settings.items():
                 print(f"{key}={value}")
@@ -151,9 +180,12 @@ def workspace_command(args, env):
     workspace = Workspace({"os-release"} if args.command == "prepare" else set(), env)
     runner = Runner(workspace)
     if args.command == "prepare":
+        if args.transport == "tcp" and workspace.storage != "nvme":
+            raise ValueError("UEFI TCP is supported for NVMe. UFS delivery requires EDL inputs")
+        channel = args.transport or ("tcp" if workspace.storage == "nvme" else "edl")
         task = Task("prepare", (workspace.python, "-I", "-B", "scripts/00-env/prepare_release.py",
                                 "--firmware-dir", args.firmware_dir or str(workspace.dl),
-                                "--system-dir", args.system_dir or str(IPSW)))
+                                "--system-dir", args.system_dir or str(IPSW), "--transport", channel))
     elif args.command == "docker":
         task = Task("docker-shell", ("bash",), backend="docker")
     elif args.command == "ufs-layout":
@@ -174,10 +206,12 @@ def options_parser():
     options = argparse.ArgumentParser(prog="unixnu", add_help=False, allow_abbrev=False)
     options.add_argument("--target", "--config", type=config_name, dest="Q8B_CONFIG", metavar="NAME",
                          help="临时使用指定 defconfig")
+    options.add_argument("--storage", choices=(*STORAGE, "both"), dest="Q8B_STORAGE", action=install_options.SingleValue,
+                         help="选择交付介质，both 一次构建两套，target select 保存单盘偏好")
     options.add_argument("--backend", choices=("host", "docker"), dest="Q8B_BACKEND", help="选择执行环境")
     options.add_argument("--out-dir", dest="Q8B_OUT_DIR", metavar="DIR", help="交付根目录")
     options.add_argument("--dl-dir", dest="Q8B_DL_DIR", metavar="DIR", help="下载和种子目录")
-    options.add_argument("--release-dir", dest="RESIDENT_RELEASE", metavar="DIR", help="使用已有发布目录")
+    options.add_argument("--release-dir", dest="Q8B_INPUT_RELEASE", metavar="DIR", help="使用已有发布目录")
     options.add_argument("--install-dir", dest="OS_INSTALL_DIR", metavar="DIR", help="安装包目录")
     options.add_argument("--json", action="store_true", help="target、components、plan 或 why 输出 JSON")
     options.add_argument("--commands", action="store_true", help="只打印展开的命令")
@@ -195,25 +229,26 @@ def parse_args(argv):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用命令
   unixnu target list
+  unixnu target select q8b_macos27_adreno --storage nvme
   unixnu prepare --firmware-dir DIR --system-dir DIR
   unixnu plan --backend docker --json
-  unixnu build firmware stage
-  unixnu why firmware
-  unixnu build --backend docker
-  unixnu os-install --dry-run
-  unixnu build nvme-release --backend docker
+  unixnu build --storage both --backend docker
+  unixnu install --storage ufs --transport edl --dry-run
+  unixnu update --storage nvme --dry-run
   unixnu nvme-probe""")
     commands = parser.add_subparsers(dest="command", title="命令", metavar="COMMAND",
                                      parser_class=partial(argparse.ArgumentParser, allow_abbrev=False))
-    board = commands.add_parser("target", help="列出、选择或查看板级配置")
+    board = commands.add_parser("target", help="列出、选择或查看板级配置和存储偏好",
+                                description="target select [NAME] [--storage ufs|nvme] 可分别保存板型或存储偏好")
     board.add_argument("action", choices=("list", "select", "show"))
-    board.add_argument("name", nargs="?", type=config_name, help="select 需要指定 defconfig")
+    board.add_argument("name", nargs="?", type=config_name, help="defconfig 名称，可省略 _defconfig")
     commands.add_parser("components", help="列出当前配方与可构建的组合目标")
     for name, help_text in (("plan", "查看组件、依赖和输入输出"), ("why", "解释缓存命中与重建原因"),
                             ("build", "按依赖顺序构建一个或多个组件")):
-        command = commands.add_parser(name, help=help_text, description=help_text)
+        command = commands.add_parser(name, help=help_text, description=help_text,
+                                      epilog="--storage {ufs,nvme,both} 覆盖本次选择，缺省读取 target select 的偏好")
         command.add_argument("components", nargs="*", metavar="COMPONENT",
-                             help="默认 os-release，常用 firmware、kernel、stage、esp-image、release、os-package")
+                             help="默认 os-release，常用 ufs-release、nvme-release、boot-image、verify-release")
         if name == "build":
             command.add_argument("-n", "--dry-run", action="store_true", help="只打印构建命令")
     for name, (_, help_text) in WORKSPACE_SCRIPTS.items():
@@ -222,38 +257,29 @@ def parse_args(argv):
                                   description="在 macOS 获取锁定依赖，按摘要导入缺少的原件并编译 DarwinBoot。")
     prepare.add_argument("--firmware-dir", metavar="DIR", help="板级原件所在的目录，默认使用下载目录")
     prepare.add_argument("--system-dir", metavar="DIR", help="三份系统 DMG 所在的目录，默认使用项目 IPSW 缓存")
+    prepare.add_argument("--transport", choices=("edl", "tcp"), action=install_options.SingleValue,
+                         help="EDL 准备 Firehose，NVMe 默认使用 TCP")
     commands.add_parser("ufs-layout", help="查看 UFS 分区布局")
+    for action, text in (("install", "首装并初始化全盘 Data"), ("update", "核验同版系统，保留 Data 更新 EFI")):
+        for prefix in ("", "ufs-", "nvme-", "os-"):
+            label = {"ufs-": "UFS", "nvme-": "NVMe"}.get(prefix, "--storage ufs|nvme")
+            help_text = f"{text}（{label}，默认预演）"
+            command = commands.add_parser(prefix + action, help=help_text, description=help_text)
+            install_options.add_options(command, action)
     for name, help_text in (("nvme-probe", "只读查询 J3 上的 NVMe 容量及分区"),
-                            ("nvme-capture", "只读回收 NVMe 启动回执，核对相邻两次冷启动"),
-                            ("nvme-install", "在 J3 上安装 macOS 并新建全容量 APFS Data"),
-                            ("nvme-update", "核验同版系统并更新 J3 的 EFI，保留 Data")):
+                            ("nvme-capture", "只读回收 NVMe 启动回执，核对相邻两次冷启动")):
         command = commands.add_parser(name, help=help_text, description=help_text)
-        command.add_argument("--location", help="macOS USB locationID 或 Linux sysfs 端口")
+        command.add_argument("--location", action=install_options.SingleValue, help="macOS USB locationID 或 Linux sysfs 端口")
         if name == "nvme-capture":
             command.add_argument("--output", required=True, help="本次启动回执的新目录")
             command.add_argument("--previous", help="前一次冷启动的回执目录")
-        if name in ("nvme-install", "nvme-update"):
-            command.add_argument("--tcp", metavar="BOARD_IP", help="使用目标板 UEFI 有线 IPv4 地址")
-            command.add_argument("--peer-ip", help="使用源地址转换时，板端看到的发送主机 IPv4 地址")
-            command.add_argument("--disk", help="板端 Q8BNvmeInstall.efi 打印的扇区大小:扇区数:指纹")
-            group = command.add_mutually_exclusive_group()
-            group.add_argument("--yes", action="store_true", help="写入已指定的 NVMe")
-            group.add_argument("--dry-run", action="store_true", help="仅核验本地镜像（默认）")
-        if name == "nvme-install":
-            command.add_argument("--data-image", help="预制的匹配容量的新 APFS 稀疏卷，默认在 Mac 上自动制卷")
     docker = commands.add_parser("docker", help="构建镜像或进入容器 Shell")
     docker.add_argument("action", choices=("build", "shell"))
     docker.add_argument("stage", choices=("sdk-lite", "full-xnu"), nargs="?")
     commands.add_parser("clean-build", help="清除组件构建记录，保留产物")
     for name in (*WORKSPACE_SCRIPTS, "prepare", "docker", "ufs-layout", "clean-build"):
         commands.choices[name].add_argument("-n", "--dry-run", action="store_true", help="只显示操作")
-    for name, help_text in (("os-install", "首装并初始化空白 Data"), ("os-update", "更新兼容系统的 EFI")):
-        command = commands.add_parser(name, help=help_text, description=help_text + "。默认预演。")
-        command.add_argument("--location", help="指定 USB 物理位置")
-        command.add_argument("--media", help="指定系统 .simg.xz 介质")
-        write = command.add_mutually_exclusive_group()
-        write.add_argument("--yes", action="store_true", help="执行设备写入")
-        write.add_argument("--dry-run", action="store_true", help="运行安装器预演")
+
     if not words or words == ["help"]:
         parser.print_help()
         parser.exit()
@@ -277,7 +303,8 @@ def parse_args(argv):
 
 def dispatch(argv, env):
     args = parse_args(argv)
-    for key in ("Q8B_CONFIG", "Q8B_BACKEND", "Q8B_OUT_DIR", "Q8B_DL_DIR", "RESIDENT_RELEASE", "OS_INSTALL_DIR"):
+    for key in ("Q8B_CONFIG", "Q8B_STORAGE", "Q8B_BACKEND", "Q8B_OUT_DIR", "Q8B_DL_DIR",
+                "Q8B_INPUT_RELEASE", "OS_INSTALL_DIR"):
         value = getattr(args, key)
         if value is not None:
             if not value:
@@ -285,16 +312,20 @@ def dispatch(argv, env):
             env[key] = value
     if args.Q8B_CONFIG:
         env["Q8B_CONFIG_EXPLICIT"] = "1"
+    if args.OS_INSTALL_DIR:
+        env["OS_INSTALL_DIR_EXPLICIT"] = "1"
     if args.command == "components":
         plan = Plan(set(), env)
-        show_names(plan.recipes.keys() | plan.aliases().keys(), args.json)
+        show_names((plan.recipes.keys() | plan.aliases().keys() | STORAGE_GOALS.keys()) - DEVICE, args.json)
     elif args.command == "target":
         if args.action == "select":
-            if not args.name or args.Q8B_CONFIG:
-                raise ValueError("Use unixnu target select NAME")
-        elif args.name:
-            raise ValueError("Only target select accepts a name")
-        target(args.action, args.name or env.get("Q8B_CONFIG"), machine=args.json)
+            if args.Q8B_CONFIG or not (args.name or args.Q8B_STORAGE):
+                raise ValueError("Use unixnu target select [NAME] [--storage ufs|nvme]")
+            target("select", args.name, storage=args.Q8B_STORAGE, machine=args.json)
+        else:
+            if args.name:
+                raise ValueError("Only target select accepts a name")
+            target(args.action, env.get("Q8B_CONFIG"), storage=env.get("Q8B_STORAGE"), machine=args.json)
     elif args.command in ("build", "plan", "why"):
         goals = set(args.components)
         if args.command == "build" and goals & DEVICE:
@@ -302,7 +333,7 @@ def dispatch(argv, env):
         view = None if args.command == "build" else args.command
         run_graph(goals, env, view=view, output="json" if args.json else "text",
                   commands=args.commands or getattr(args, "dry_run", False))
-    elif args.command in NVME_DEVICE:
+    elif args.command in ("nvme-probe", "nvme-capture"):
         flags = []
         if args.location is not None:
             flags.extend(("--location", args.location))
@@ -310,26 +341,9 @@ def dispatch(argv, env):
             flags.extend(("--output", args.output))
             if args.previous:
                 flags.extend(("--previous", args.previous))
-        if args.command in ("nvme-install", "nvme-update"):
-            if args.peer_ip is not None and args.tcp is None:
-                raise ValueError("--peer-ip requires --tcp")
-            if (args.tcp is None) != (args.disk is None) or (args.tcp is not None and args.location is not None):
-                raise ValueError("Use --tcp BOARD_IP and --disk together, or --location for EDL")
-            if args.tcp is not None:
-                flags.extend(("--tcp", args.tcp, "--disk", args.disk))
-                if args.peer_ip is not None:
-                    flags.extend(("--peer-ip", args.peer_ip))
-            flags.append("--yes" if args.yes else "--dry-run")
-        if getattr(args, "data_image", None) is not None:
-            flags.extend(("--data-image", args.data_image))
         run_graph({args.command}, env, commands=args.commands, device_args=flags)
-    elif args.command in ("os-install", "os-update"):
-        flags = ["--yes"] if args.yes else ["--dry-run"]
-        if args.location is not None:
-            flags.extend(("--location", args.location))
-        if args.media is not None:
-            flags.extend(("--media", args.media))
-        run_graph({args.command}, env, commands=args.commands, device_args=flags)
+    elif args.command in DEVICE:
+        run_graph({args.command}, env, commands=args.commands, device_args=args)
     elif args.command == "clean-build":
         clean(args.dry_run or args.commands)
     else:
@@ -346,9 +360,11 @@ def project_environment():
             if env.get(key) == str(Path(previous) / folder):
                 env.pop(key)
     env["Q8B_TOP"] = str(ROOT)
-    inherited = env.pop("Q8B_ENV_CONFIG", None)
-    if inherited and inherited == env.get("Q8B_CONFIG") and env.get("Q8B_CONFIG_EXPLICIT") != "1":
-        env.pop("Q8B_CONFIG")
+    for key in ("CONFIG", "STORAGE"):
+        inherited = env.pop("Q8B_ENV_" + key, None)
+        field = "Q8B_" + key
+        if inherited and inherited == env.get(field) and env.get(field + "_EXPLICIT") != "1":
+            env.pop(field)
     return env
 
 

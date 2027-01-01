@@ -9,15 +9,19 @@
 static unsigned char log_block[4096];
 static EFI_STATUS read_result;
 static UINT64 log_first = 31237888;
-static int reject_disk;
+static int reject_disk, auto_nvme;
+static unsigned log_reads;
 static EFI_STATUS fixture_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, void *block, UINT64 *first,
                               struct boot_log_media *media) {
     if (device) return read_boot_log(bs, device, block, first, media);
-    if (media->nvme) {
-        media->nvme_path = 1;
-        media->nsid = 7;
-        media->block_size = 512;
-        media->last_lba = (log_first + 33 * 256) * 8;
+    ++log_reads;
+    media->valid_esp = 1;
+    if (media->automatic) media->nvme = auto_nvme;
+    if (media->automatic || media->nvme) {
+        media->nvme_path = media->nvme;
+        media->nsid = media->nvme ? 7 : 0;
+        media->block_size = media->nvme ? 512 : 4096;
+        media->last_lba = (log_first + 33 * 256) * (4096 / media->block_size) - 1;
         media->stage = reject_disk ? "backup" : "log";
         if (reject_disk) return EFI_UNSUPPORTED;
         media->verified = 1;
@@ -45,9 +49,17 @@ enum fault { NONE, SHORT_WRITE, SHORT_READ, FLUSH_ERROR, CORRUPT, NO_ESP };
 static enum fault error;
 static struct boot_attempt saved;
 static UINTN length;
+static EFI_FILE_PROTOCOL args_file;
+static const char *file_args;
+static int no_log_buffer;
+static unsigned usb_opens, tcp_opens;
+static EFI_LOADED_IMAGE_PROTOCOL usb_child;
+static unsigned usb_starts, usb_unloads;
+static int usb_assets;
 
 static EFI_STATUS allocate(EFI_MEMORY_TYPE type, UINTN size, void **buf) {
     assert(type == EfiLoaderData);
+    if (no_log_buffer && size == 4096) return EFI_OUT_OF_RESOURCES;
     *buf = malloc(size);
     return *buf ? EFI_SUCCESS : EFI_OUT_OF_RESOURCES;
 }
@@ -61,12 +73,18 @@ static EFI_STATUS file_info(EFI_FILE_PROTOCOL *file, EFI_GUID *guid, UINTN *size
     assert(file && guid_eq(guid, &gEfiFileInfoGuid) && *size >= sizeof(EFI_FILE_INFO));
     *size = sizeof(EFI_FILE_INFO);
     EFI_FILE_INFO *info = buffer;
-    info->FileSize = length;
+    info->FileSize = file == &args_file ? strlen(file_args) : length;
     info->Attribute = 0;
     return EFI_SUCCESS;
 }
 
 static EFI_STATUS read_file(EFI_FILE_PROTOCOL *file, UINTN *size, void *buffer) {
+    if (file == &args_file) {
+        assert(*size == strlen(file_args));
+        if (error == SHORT_READ) --*size;
+        memcpy(buffer, file_args, *size);
+        return EFI_SUCCESS;
+    }
     assert(file && *size == length && length <= sizeof saved);
     if (error == SHORT_READ) --*size;
     memcpy(buffer, &saved, *size);
@@ -94,7 +112,27 @@ static EFI_STATUS flush(EFI_FILE_PROTOCOL *file) {
 
 static EFI_STATUS open_file(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out, CHAR16 *path,
                             UINT64 mode, UINT64 attrs) {
-    assert(root && !attrs && boot_log_equal(path, counter_path, sizeof counter_path));
+    assert(root && !attrs);
+    if (boot_log_equal(path, usb_image_path, sizeof usb_image_path)) {
+        ++usb_opens;
+        if (!usb_assets) return EFI_NOT_FOUND;
+    }
+    if (boot_log_equal(path, tcp_image_path, sizeof tcp_image_path)) {
+        ++tcp_opens;
+        return EFI_NOT_FOUND;
+    }
+    if (boot_log_equal(path, usb_log_path, sizeof usb_log_path) ||
+        boot_log_equal(path, preboot_log, sizeof preboot_log)) return EFI_NOT_FOUND;
+    static const CHAR16 args_path[] = u"\\EFI\\Q8B\\BOOT_ARGS.TXT";
+    static const CHAR16 usb_prefix[] = u"\\EFI\\Q8B\\usb.";
+    if (boot_log_equal(path, args_path, sizeof args_path) ||
+        (usb_assets && boot_log_equal(path, usb_prefix, sizeof usb_prefix - sizeof(CHAR16)))) {
+        if (!file_args) return EFI_NOT_FOUND;
+        args_file = (EFI_FILE_PROTOCOL){.GetInfo = file_info, .Read = read_file, .Close = close_file};
+        *out = &args_file;
+        return EFI_SUCCESS;
+    }
+    assert(boot_log_equal(path, counter_path, sizeof counter_path));
     if (error == NO_ESP) return EFI_DEVICE_ERROR;
     if (!length && !(mode & EFI_FILE_MODE_CREATE)) return EFI_NOT_FOUND;
     *out = root;
@@ -102,6 +140,8 @@ static EFI_STATUS open_file(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out, CH
 }
 
 static char console[192];
+static char log_text[2048];
+static int clock_unavailable;
 static EFI_STATUS output_string(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out, CHAR16 *value) {
     assert(out);
     UINTN n = 0;
@@ -119,27 +159,100 @@ static struct physical_counter test_counter(void) {
 
 static EFI_STATUS test_time(EFI_TIME *time, EFI_TIME_CAPABILITIES *capabilities) {
     assert(!capabilities);
+    if (clock_unavailable) return EFI_DEVICE_ERROR;
     *time = (EFI_TIME){.Year = 2026, .Month = 12, .Day = 31, .TimeZone = EFI_UNSPECIFIED_TIMEZONE};
     return EFI_SUCCESS;
 }
 
-static void boot_args(CHAR16 *args, const char *expected, int count) {
-    EFI_FILE_PROTOCOL root = {
-        .Open = open_file, .GetInfo = file_info, .Read = read_file, .Write = write_file,
-        .Flush = flush, .Close = close_file
-    };
-    EFI_BOOT_SERVICES bs = {.AllocatePool = allocate, .FreePool = release};
+/* The old smoke image has just one small partition with its own GUID.
+ * Its ESP has a full path but cannot supply a Q8B health receipt. */
+static EFI_STATUS mini_protocol(EFI_HANDLE handle, EFI_GUID *guid, void **out) {
+    if (handle == &usb_child) assert(guid_eq(guid, &gEfiLoadedImageProtocolGuid));
+    else assert(guid_eq(guid, &gEfiDevicePathProtocolGuid));
+    *out = handle;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS no_siblings(EFI_LOCATE_SEARCH_TYPE type, EFI_GUID *guid, void *key,
+                              UINTN *count, EFI_HANDLE **handles) {
+    (void)type; (void)guid; (void)key; (void)count; (void)handles;
+    return EFI_NOT_FOUND;
+}
+
+static EFI_FILE_PROTOCOL root = {
+    .Open = open_file, .GetInfo = file_info, .Read = read_file, .Write = write_file,
+    .Flush = flush, .Close = close_file
+};
+
+static EFI_STATUS reopen_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs, EFI_FILE_PROTOCOL **volume) {
+    assert(sfs);
+    *volume = &root;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS load_usb(BOOLEAN policy, EFI_HANDLE parent, void *path, void *data,
+                           UINTN bytes, EFI_HANDLE *image) {
+    assert(!policy && !parent && !data && !bytes && path);
+    const EFI_DEVICE_PATH_PROTOCOL *file = path;
+    while (file->Type != MEDIA_DEVICE_PATH) file = dp_next_node(file);
+    assert(file->SubType == MEDIA_HARDDRIVE_DP);
+    file = dp_next_node(file);
+    assert(file->SubType == MEDIA_FILEPATH_DP && dp_node_len(file) == sizeof(*file) + sizeof usb_image_path);
+    assert(!memcmp(file + 1, usb_image_path, sizeof usb_image_path));
+    assert(dp_next_node(file)->Type == END_DEVICE_PATH_TYPE);
+    *image = &usb_child;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS start_usb(EFI_HANDLE image, UINTN *size, CHAR16 **data) {
+    assert(image == &usb_child && !size && !data);
+    static const CHAR16 suffix[] = u" q8b-nvme=1";
+    assert(usb_child.LoadOptionsSize > sizeof suffix);
+    const UINT8 *end = (const UINT8 *)usb_child.LoadOptions + usb_child.LoadOptionsSize;
+    assert(!memcmp(end - sizeof suffix, suffix, sizeof suffix));
+    ++usb_starts;
+    return EFI_DEVICE_ERROR; /* The Linux handoff returned. */
+}
+
+static EFI_STATUS unload_usb(EFI_HANDLE image) {
+    assert(image == &usb_child);
+    ++usb_unloads;
+    return EFI_SUCCESS;
+}
+
+static EFI_BOOT_SERVICES bs = {
+    .AllocatePool = allocate, .FreePool = release, .HandleProtocol = mini_protocol,
+    .LocateHandleBuffer = no_siblings, .LoadImage = load_usb, .StartImage = start_usb, .UnloadImage = unload_usb
+};
+
+static const char *prepare(CHAR16 *args, int resident, EFI_HANDLE device) {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL out = {.OutputString = output_string};
     EFI_RUNTIME_SERVICES rt = {.GetTime = test_time};
     EFI_SYSTEM_TABLE system = {.BootServices = &bs, .ConOut = &out, .RuntimeServices = &rt};
+    LOGBUF lb = {log_text, sizeof log_text, 0};
+    console[0] = 0;
+    const char *reason = begin_auto_boot(&bs, device, &root, args, test_counter, &lb, &system, resident);
+    log_text[lb.len] = 0;
+    if (console[0]) assert(strstr(log_text, console));
+    return reason;
+}
+
+static void boot_args(CHAR16 *args, const char *expected, int count) {
     size_t original = 0;
     while (original < BOOT_ARGS_CAP && args[original]) ++original;
-    char log[512];
-    LOGBUF lb = {log, sizeof log, 0};
-    console[0] = 0;
-    const char *reason = begin_auto_boot(&bs, NULL, &root, args, test_counter, &lb, &system);
-    log[lb.len] = 0;
-    if (console[0]) assert(strstr(log, console));
+    UINTN offset = 0;
+    enum boot_disk mode = original <= STATIC_ARGS_LIMIT ? boot_disk_mode(args, &offset) : DISK_INVALID;
+    const char *reason = prepare(args, 1, NULL);
+    if (mode == DISK_AUTO) {
+        assert(strstr(log_text, "[Q8BStart] storage=auto\r\n"));
+        if (auto_nvme) {
+            char field[48];
+            snprintf(field, sizeof field, " args=%zu stage=", original);
+            assert(strstr(console, field));
+        } else {
+            assert(!console[0] && !strstr(log_text, "Q8B RTC:"));
+        }
+    }
     if (expected) {
         assert(reason && !strcmp(reason, expected));
         return;
@@ -151,10 +264,12 @@ static void boot_args(CHAR16 *args, const char *expected, int count) {
     do { actual[i] = (char)args[i]; } while (args[i++]);
     snprintf(suffix, sizeof suffix, " q8b-boot=0x%016llx", (unsigned long long)saved.id);
     assert(strstr(actual, suffix));
-    assert((strstr(actual, " q8b-nsid=0x00000007 q8b-boot=") != NULL) == (nvme_boot_mode(args) == 1));
-    const int sampled = nvme_boot_mode(args) == 1 && original + RTC_ARG_LENGTH + 48 < BOOT_ARGS_CAP;
+    const int nvme = mode == DISK_NVME || (mode == DISK_AUTO && auto_nvme);
+    assert((strstr(actual, " q8b-nsid=0x00000007 q8b-boot=") != NULL) == nvme);
+    const size_t resolved = mode == DISK_AUTO && nvme ? original - 3 : original;
+    const int sampled = nvme && !clock_unavailable && resolved + RTC_ARG_LENGTH + 48 < BOOT_ARGS_CAP;
     assert((strstr(actual, " q8b-rtc=0x6b359b000000000e q8b-nsid=") != NULL) == sampled);
-    assert((strstr(log, "Q8B RTC: utc=1798675200 counter=14 zone=2047") != NULL) == sampled);
+    assert((strstr(log_text, "Q8B RTC: utc=1798675200 counter=14 zone=2047") != NULL) == sampled);
     assert(!required_health(args)); // no static or duplicate attempt
 }
 
@@ -245,13 +360,14 @@ static void check_data_args(void) {
 }
 
 static void check_nvme(void) {
-    assert(nvme_boot_mode(u"other=q8b-nvme=1 q8b-nvme-extra=1") == 0);
-    assert(nvme_boot_mode(u"q8b-nvme=0") == 0);
-    assert(nvme_boot_mode(u"native-ufs-root=1 q8b-apfs=1 q8b-nvme=10") < 0);
-    assert(nvme_boot_mode(u"q8b-nvme=0 q8b-nvme=1 native-ufs-root=1 q8b-apfs=1") < 0);
-    assert(nvme_boot_mode(u"q8b-nvme=1 native-ufs-root=1 q8b-apfs=1 q8b-apfs=0") < 0);
-    assert(nvme_boot_mode(u"q8b-nvme=1 q8b-apfs=1") < 0);
-    assert(nvme_boot_mode(u"native-ufs-root=1 q8b-nvme=1") < 0);
+    UINTN offset = 0;
+    assert(boot_disk_mode(u"other=q8b-nvme=1 q8b-nvme-extra=1", &offset) == DISK_UFS);
+    assert(boot_disk_mode(u"q8b-nvme=0", &offset) == DISK_UFS);
+    assert(boot_disk_mode(u"native-ufs-root=1 q8b-apfs=1 q8b-nvme=10", &offset) == DISK_INVALID);
+    assert(boot_disk_mode(u"q8b-nvme=0 q8b-nvme=1 native-ufs-root=1 q8b-apfs=1", &offset) == DISK_INVALID);
+    assert(boot_disk_mode(u"q8b-nvme=1 native-ufs-root=1 q8b-apfs=1 q8b-apfs=0", &offset) == DISK_INVALID);
+    assert(boot_disk_mode(u"q8b-nvme=1 q8b-apfs=1", &offset) == DISK_INVALID);
+    assert(boot_disk_mode(u"native-ufs-root=1 q8b-nvme=1", &offset) == DISK_INVALID);
     length = 0;
     log_first = 67100416;
     reject_disk = 1;
@@ -302,6 +418,235 @@ static void check_nvme(void) {
     log_first = 31237888;
 }
 
+#define NATIVE "native-ufs-root=1 q8b-apfs=1 log-display=1 q8b-usb=1"
+#define AUTO_LINE NATIVE " q8b-disk=auto"
+
+static UINTN set_args(CHAR16 *args, const char *line) {
+    size_t bytes = strlen(line);
+    assert(bytes <= STATIC_ARGS_LIMIT);
+    return copy_boot_args(args, (const UINT8 *)line, bytes, u"");
+}
+
+static void expect_handoff(const CHAR16 *args, const char *selected, int nvme, int resident) {
+    char attempt[32] = {0}, expected[BOOT_ARGS_CAP];
+    if (resident)
+        snprintf(attempt, sizeof attempt, " q8b-boot=0x%016llx", (unsigned long long)saved.id);
+    snprintf(expected, sizeof expected, "%s%s%s%s", selected,
+             nvme && !clock_unavailable ? " q8b-rtc=0x6b359b000000000e" : "",
+             nvme ? " q8b-nsid=0x00000007" : "", attempt);
+    for (size_t i = 0; i <= strlen(expected); i++) assert(args[i] == (UINT8)expected[i]);
+}
+
+static void check_auto(int nvme) {
+    static const struct { const char *line, *ufs, *nvme; } cases[] = {
+        {AUTO_LINE, NATIVE, NATIVE " q8b-nvme=1"},
+        {"q8b-disk=auto " NATIVE, NATIVE, "q8b-nvme=1 " NATIVE},
+        {"-v  q8b-disk=auto  " NATIVE, "-v   " NATIVE, "-v  q8b-nvme=1  " NATIVE},
+        {"other=q8b-disk=auto " AUTO_LINE " x=2", "other=q8b-disk=auto " NATIVE " x=2",
+         "other=q8b-disk=auto " NATIVE " q8b-nvme=1 x=2"}
+    };
+    CHAR16 args[BOOT_ARGS_CAP];
+    length = 0;
+    auto_nvme = nvme;
+    log_first = nvme ? 67100416 : 31237888;
+    memset(log_block, 0, sizeof log_block);
+    const char *rejected = nvme ? "FASTBOOT_NVME_MEDIA" : "FASTBOOT_STORAGE_MEDIA";
+    reject_disk = 1;
+    set_args(args, AUTO_LINE);
+    boot_args(args, rejected, 0);
+    assert(!length && !strcmp(prepare(args, 0, NULL), rejected));
+    reject_disk = 0;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        set_args(args, cases[i].line);
+        boot_args(args, NULL, 1);
+        expect_handoff(args, nvme ? cases[i].nvme : cases[i].ufs, nvme, 1);
+        receipt(saved.id, Q8BHealthAll);
+    }
+    /* Log failure alone is not an identity failure. A verified disk can
+     * still boot up to the usual limit, without accepting the old receipt. */
+    read_result = EFI_DEVICE_ERROR;
+    set_args(args, AUTO_LINE);
+    boot_args(args, NULL, 2);
+    set_args(args, AUTO_LINE);
+    boot_args(args, NULL, 3);
+    set_args(args, AUTO_LINE);
+    boot_args(args, "FASTBOOT_FAILSAFE", 0);
+    read_result = EFI_SUCCESS;
+    receipt(saved.id, Q8BHealthAll);
+    set_args(args, AUTO_LINE);
+    boot_args(args, NULL, 1);
+    assert(strstr(log_text, "BootHealth: accepted"));
+
+    /* FBBOOT.LZ4 is uncounted. The installed retry revalidates the
+     * original line and never inherits a namespace or RTC twice. */
+    const struct boot_attempt previous = saved;
+    CHAR16 retry[BOOT_ARGS_CAP];
+    UINTN size = set_args(args, AUTO_LINE);
+    memcpy(retry, args, (size + 1) * sizeof(CHAR16));
+    unsigned reads = log_reads;
+    assert(!prepare(args, 0, NULL) && log_reads == reads + 1);
+    assert(!memcmp(&saved, &previous, sizeof saved));
+    const char *selected = nvme ? NATIVE " q8b-nvme=1" : NATIVE;
+    expect_handoff(args, selected, nvme, 0);
+    boot_args(retry, NULL, 2);
+    assert(log_reads == reads + 2 && saved.id == previous.id + 1);
+    expect_handoff(retry, selected, nvme, 1);
+    clock_unavailable = 1;
+    set_args(args, AUTO_LINE);
+    boot_args(args, NULL, 3);
+    expect_handoff(args, selected, nvme, 1);
+    if (nvme) assert(strstr(log_text, "Q8B RTC: unavailable"));
+    clock_unavailable = 0;
+    receipt(saved.id, Q8BHealthAll);
+    set_args(args, AUTO_LINE);
+    error = FLUSH_ERROR;
+    boot_args(args, "FASTBOOT_COUNTER_WRITE", 0);
+    error = NONE;
+    length = 0;
+    log_first = 31237888;
+}
+
+static void check_rejected_args(void) {
+    const char *invalid[] = {
+        "q8b-disk", "q8b-disk=", "q8b-disk=aut", "q8b-disk=auto0", "q8b-disk=nvme",
+        "q8b-disk=auto q8b-disk=auto", "q8b-disk=auto q8b-nvme=0", "q8b-nvme=1 q8b-disk=auto",
+        "q8b-disk=auto q8b-nsid=0x07", "q8b-disk=auto q8b-rtc", "q8b-boot=1 q8b-disk=auto",
+        "q8b-disk=auto q8b-apfs=1", "q8b-disk=auto native-ufs-root=0", "data-persist=0 q8b-disk=auto",
+        "q8b-disk=auto data-init-empty=1", "q8b-disk=auto q8b-ram=1", "q8b-disk=auto log-reserve=1024",
+        "native-ufs-probe=1 q8b-disk=auto", "q8b-disk=auto native-ufs-coherent=1",
+        "native-source-storage=0 q8b-disk=auto", "q8b-disk=auto storage-probe=1"
+    };
+    CHAR16 args[BOOT_ARGS_CAP];
+    unsigned reads = log_reads;
+    length = 0;
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        char line[256];
+        snprintf(line, sizeof line, NATIVE " %s", invalid[i]);
+        set_args(args, line);
+        assert(!strcmp(prepare(args, 1, NULL), "FASTBOOT_COUNTER_ARGS"));
+        assert(!strcmp(prepare(args, 0, NULL), "FASTBOOT_COUNTER_ARGS"));
+    }
+    set_args(args, "q8b-disk=auto native-ufs-root=1");
+    assert(!strcmp(prepare(args, 1, NULL), "FASTBOOT_COUNTER_ARGS"));
+    set_args(args, "q8b-apfs=1 q8b-disk=auto");
+    assert(!strcmp(prepare(args, 1, NULL), "FASTBOOT_COUNTER_ARGS"));
+    for (size_t i = 0; i < BOOT_ARGS_CAP; i++) args[i] = 'x';
+    assert(!strcmp(prepare(args, 1, NULL), "FASTBOOT_COUNTER_ARGS"));
+    assert(log_reads == reads && !length);
+}
+
+static void check_line_limits(void) {
+    static const char suffix[] = " q8b-rtc=0x0000000000000000 q8b-nsid=0x00000000 q8b-boot=0x0000000000000000";
+    unsigned limit = BOOT_ARGS_CAP - sizeof(suffix) + sizeof("q8b-disk=auto") - sizeof("q8b-nvme=1");
+    CHAR16 args[BOOT_ARGS_CAP];
+    char line[STATIC_ARGS_LIMIT + 4];
+    auto_nvme = 1;
+    length = 0;
+    for (unsigned size = limit; size <= limit + 1; ++size) {
+        memset(line, 'x', size);
+        memcpy(line + size - sizeof(AUTO_LINE), " " AUTO_LINE, sizeof(AUTO_LINE));
+        line[size] = 0;
+        set_args(args, line);
+        boot_args(args, size == limit ? NULL : "FASTBOOT_COUNTER_ARGS", 1);
+        if (size == limit) assert(args[BOOT_ARGS_CAP - 2] && !args[BOOT_ARGS_CAP - 1]);
+        assert(saved.count == '1');
+    }
+
+    auto_nvme = 0;
+    memset(line, 'x', sizeof line);
+    memcpy(line + STATIC_ARGS_LIMIT - sizeof(AUTO_LINE), " " AUTO_LINE "\r\n", sizeof(AUTO_LINE) + 3);
+    struct trial_inputs installed = {0};
+    file_args = line;
+    assert(load_boot_args(&bs, &root, &installed, args) == STATIC_ARGS_LIMIT);
+    boot_args(args, NULL, 2);
+    line[STATIC_ARGS_LIMIT] = 'x';
+    assert(load_boot_args(&bs, &root, &installed, args) > STATIC_ARGS_LIMIT && !args[0]);
+    line[STATIC_ARGS_LIMIT + 2] = 'x';
+    line[STATIC_ARGS_LIMIT + 3] = 0;
+    assert(load_boot_args(&bs, &root, &installed, args) > STATIC_ARGS_LIMIT && !args[0]);
+    file_args = AUTO_LINE;
+    error = SHORT_READ;
+    assert(load_boot_args(&bs, &root, &installed, args) > STATIC_ARGS_LIMIT && !args[0]);
+    error = NONE;
+    file_args = NULL;
+    static char embedded[] = NATIVE "\0q8b-disk=auto";
+    struct trial_inputs trial = {.args = embedded, .args_size = sizeof(embedded) - 1};
+    assert(load_boot_args(NULL, NULL, &trial, args) > STATIC_ARGS_LIMIT && !args[0]);
+}
+
+static void check_legacy_and_recovery(void) {
+    UINT8 path[80] = {1, 1, 6, 0, 0, 4};
+    const HARDDRIVE_DEVICE_PATH hd = {
+        .Header = {MEDIA_DEVICE_PATH, MEDIA_HARDDRIVE_DP, {42, 0}}, .PartitionNumber = 1,
+        .PartitionStart = 2048, .PartitionSize = 458752, .Signature = {0x12, 0x34},
+        .MBRType = 2, .SignatureType = SIGNATURE_TYPE_GUID
+    };
+    const EFI_DEVICE_PATH_PROTOCOL end = {END_DEVICE_PATH_TYPE, 0xff, {4, 0}};
+    memcpy(path + 6, &hd, sizeof hd);
+    memcpy(path + 6 + sizeof hd, &end, sizeof end);
+    CHAR16 args[BOOT_ARGS_CAP];
+    length = 0;
+    file_args = "-v serial=3";
+    set_args(args, file_args);
+    assert(!prepare(args, 0, path) && !length); /* One-shot or USB boot */
+    expect_handoff(args, file_args, 0, 0);
+    no_log_buffer = 1;
+    assert(!prepare(args, 1, path) && saved.count == '1');
+    set_args(args, AUTO_LINE);
+    assert(!strcmp(prepare(args, 1, path), "FASTBOOT_STORAGE_MEDIA") && saved.count == '1');
+    no_log_buffer = 0;
+    length = 0;
+    for (int i = 1; i <= 3; i++) {
+        set_args(args, file_args);
+        assert(!prepare(args, 1, path) && saved.count == '0' + i);
+        assert(strstr(log_text, "BootHealth: log unavailable"));
+        expect_handoff(args, file_args, 0, 1);
+    }
+    set_args(args, file_args);
+    assert(!strcmp(prepare(args, 1, path), "FASTBOOT_FAILSAFE"));
+    assert(recovery_disk(&bs, path, &root) == DISK_UFS);
+    EFI_SYSTEM_TABLE system = {.BootServices = &bs};
+    EFI_FILE_PROTOCOL *volume = &root;
+    char log[1024];
+    LOGBUF lb = {log, sizeof log, 0};
+    enter_fastboot(&system, NULL, path, NULL, &volume, &lb, "FASTBOOT_FAILSAFE", 1);
+    assert(usb_opens == 1 && tcp_opens == 1);
+
+    file_args = AUTO_LINE;
+    length = 0;
+    set_args(args, file_args);
+    assert(!strcmp(prepare(args, 1, path), "FASTBOOT_STORAGE_MEDIA") && !length);
+    assert(recovery_disk(&bs, path, &root) == DISK_INVALID);
+    const UINT8 ns[16] = {3, 0x17, 16, 0, 7};
+    memcpy(path + 6, ns, sizeof ns);
+    memcpy(path + 22, &hd, sizeof hd);
+    memcpy(path + 22 + sizeof hd, &end, sizeof end);
+    assert(!strcmp(prepare(args, 1, path), "FASTBOOT_NVME_MEDIA") && !length);
+    assert(recovery_disk(&bs, path, &root) == DISK_NVME);
+    volume = &root;
+    enter_fastboot(&system, NULL, path, NULL, &volume, &lb, "FASTBOOT_NVME_MEDIA", 1);
+    assert(usb_opens == 2 && tcp_opens == 1); /* No TCP fallback to raw auto args */
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL sfs = {.OpenVolume = reopen_volume};
+    usb_assets = 1;
+    usb_child.DeviceHandle = path;
+    volume = &root;
+    enter_fastboot(&system, NULL, path, &sfs, &volume, &lb, "FASTBOOT_FAILSAFE", 1);
+    assert(usb_starts == 1 && !usb_unloads && tcp_opens == 1);
+    usb_child.DeviceHandle = &sfs; /* Firmware loaded the child from another disk. */
+    volume = &root;
+    enter_fastboot(&system, NULL, path, &sfs, &volume, &lb, "FASTBOOT_KEY", 1);
+    assert(usb_starts == 1 && usb_unloads == 1 && tcp_opens == 1);
+    usb_assets = 0;
+    set_args(args, "-v q8b-nvme=0");
+    assert(!strcmp(prepare(args, 1, path), "FASTBOOT_NVME_MEDIA") && !length);
+    path[10] = 0; /* A bad namespace must never become a UFS rescue. */
+    assert(recovery_disk(&bs, path, &root) == DISK_INVALID);
+    volume = &root;
+    enter_fastboot(&system, NULL, path, NULL, &volume, &lb, "FASTBOOT_NVME_MEDIA", 1);
+    assert(usb_opens == 4 && tcp_opens == 1);
+    file_args = NULL;
+}
+
 static void check_failures(void) {
     for (enum fault f = SHORT_WRITE; f <= NO_ESP; ++f) {
         error = f;
@@ -344,6 +689,11 @@ int main(void) {
     check_limits();
     check_failures();
     check_nvme();
-    puts("PASS: NVMe and UFS APFS boot acknowledgements, argument limits, stale/failed trials and rescue");
+    check_auto(0);
+    check_auto(1);
+    check_rejected_args();
+    check_line_limits();
+    check_legacy_and_recovery();
+    puts("PASS: auto and legacy handoffs, health receipts, argument limits, USB retry and rescue routing");
     return 0;
 }

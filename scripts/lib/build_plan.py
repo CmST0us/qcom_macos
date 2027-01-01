@@ -5,24 +5,36 @@ import shlex
 import shutil
 import sys
 
-from board_config import config_path, parse_kv_config, selected_config
+import install_options
+from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT, RESIDENT, STORAGE,
+                          config_path, parse_kv_config, read_selection)
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
 from shngroot import IMAGE_SHA256
 from ufs_layout import ARCHIVE, DATA_IMAGE, LOADER, PACKAGE_FILES
 
 
-RESIDENT = "q8b_macos27_edl_adreno_defconfig"
 PRODUCT = {"USB_HOST": "1", "Q8B_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_CODEC": "1",
            "GPU_MODE": "4", "Q8B_COPY_USERDATA": "1"}
-BUNDLES = {"os-release", "release", "edl-bundle", "fastboot-bundle"}
+BUNDLES = {"ufs-release", "release", "edl-bundle", "fastboot-bundle"}
 NVME_PRODUCERS = {"nvme-esp", "nvme-release", "qemu-nvme"}
-NVME_TARGETS = NVME_PRODUCERS | {"nvme-commissioning-esp", "nvme-audio-esp"}
+NVME_TARGETS = NVME_PRODUCERS | {"nvme-commissioning-esp", "nvme-audio-esp", "verify-nvme-release"}
 NVME_DEVICE = {"nvme-probe", "nvme-install", "nvme-update", "nvme-capture"}
-CONSUMERS = {"os-package", "verify-release", "rehearse-install", "rehearse-esp-upgrade",
-             "qemu-boot-health", "commissioning-esp"}
-DEVICE = NVME_DEVICE | {"os-install", "os-update", "flash-edl", "flash-fastboot", "flash-adb-dev",
-          "usb-smoke", "usb-boot-smoke"}
+UFS_DEVICE = {"ufs-install", "ufs-update", "flash-edl", "flash-fastboot", "flash-adb-dev"}
+CONSUMERS = {"os-package", "verify-ufs-release", "rehearse-install", "rehearse-esp-upgrade",
+             "qemu-ufs", "ufs-commissioning-esp"}
+DEPLOY = {"install", "update", "os-install", "os-update"}
+DEVICE = NVME_DEVICE | UFS_DEVICE | DEPLOY | {"usb-smoke", "usb-boot-smoke"}
+STORAGE_GOALS = {
+    "os-release": "{}-release",
+    "commissioning-esp": "{}-commissioning-esp",
+    "verify-release": "verify-{}-release",
+    "qemu-boot-health": "qemu-{}",
+    **{name: "{}-" + name.removeprefix("os-") for name in DEPLOY},
+}
+UFS_GOALS = BUNDLES | CONSUMERS | UFS_DEVICE | {"ufs-esp", "apfs-data"}
+NVME_GOALS = NVME_TARGETS | NVME_DEVICE | {"nvme-installer", "qemu-nvme-installer"}
+ESP_PRODUCERS = BUNDLES | {"esp-image", "boot-image", "ufs-esp", "nvme-esp", "nvme-release", "qemu-smoke"}
 UNIXNU = Path("third_party/UniXNU")
 PROFILE = "macos-27.3-26C5035r"
 WORK = Path("q8b") / PROFILE / "q8b_macos"
@@ -49,6 +61,41 @@ def local_path(value):
         return path
 
 
+def resolve_goals(goals, config, preference, storage):
+    """Expand generic targets once, before selecting recipes, tools or device paths."""
+    if storage is not None and storage not in (*STORAGE, "both"):
+        raise ValueError("Q8B_STORAGE must be ufs, nvme or both")
+    goals = set(goals)
+    if len(goals & DEVICE) > 1 or (storage == "both" and goals & DEVICE):
+        raise ValueError("Select one storage medium and one device operation per invocation")
+    if "release" in goals and config in (RESIDENT, LEGACY_RESIDENT):
+        goals.remove("release")
+        goals.add("os-release")
+    choice = storage or preference or DEFAULT_STORAGE
+    # An explicit release also selects unqualified consumers in the same invocation.
+    releases = goals & {"ufs-release", "nvme-release"}
+    if releases and "os-release" not in goals and storage is None:
+        choice = "both" if len(releases) == 2 else next(iter(releases)).split("-")[0]
+    media = STORAGE if choice == "both" else (choice,)
+    for key in goals & STORAGE_GOALS.keys():
+        goals.remove(key)
+        goals.update(STORAGE_GOALS[key].format(disk) for disk in media)
+    requested = set()
+    if goals & UFS_GOALS:
+        requested.add("ufs")
+    if goals & NVME_GOALS:
+        requested.add("nvme")
+    if storage and requested and requested != set(media):
+        raise ValueError(f"--storage {storage} conflicts with the requested components: {sorted(goals)}")
+    if len(requested) == 2:
+        if goals & DEVICE:
+            raise ValueError("Build and deploy for the same storage medium")
+        choice = "both"
+    elif requested:
+        choice = requested.pop()
+    return goals, choice
+
+
 @dataclass(frozen=True)
 class Target:
     config: Path
@@ -64,28 +111,36 @@ class Target:
     gpu: str
 
     @classmethod
-    def resolve(cls, goals, env):
-        product = "os-release" in goals or bool(goals & (NVME_TARGETS | NVME_DEVICE))
-        consuming = bool(goals & (CONSUMERS | {"os-install", "os-update"})) and not goals & BUNDLES
-        standalone = bool(goals & (BUNDLES | NVME_TARGETS | {"stage", "esp-image", "qemu-smoke", "qemu-fastboot",
+    def resolve(cls, goals, env, name):
+        product = bool(goals & (NVME_TARGETS | NVME_DEVICE | {"ufs-release", "ufs-esp", "boot-image"}))
+        consuming = bool(goals & (CONSUMERS | {"ufs-install", "ufs-update"})) and not goals & BUNDLES
+        standalone = bool(goals & (BUNDLES | NVME_TARGETS | {"stage", "esp-image", "boot-image", "ufs-esp",
+                                             "qemu-smoke", "qemu-fastboot",
                                              "qemu-usb-boot", "usb-smoke", "usb-boot-smoke",
                                              "flash-edl", "flash-fastboot"}))
         preset = product or (consuming and not standalone)
-        name = env.get("Q8B_CONFIG") or selected_config()
         if preset:
-            if name != RESIDENT and env.get("Q8B_CONFIG_EXPLICIT") == "1":
+            if name not in (RESIDENT, LEGACY_RESIDENT) and env.get("Q8B_CONFIG_EXPLICIT") == "1":
                 raise ValueError(f"The resident profile requires Q8B_CONFIG={RESIDENT}")
             name = RESIDENT
         path = config_path(name)
         cfg = parse_kv_config(path)
-        override = sorted(set(env) & (set(cfg) | {"Q8B_STAGE_NAME", "Q8B_RELEASE_DIR", "Q8B_ESP_IMAGE",
-                                                "Q8B_IMAGE_DIR", "Q8B_STAGE_DIR", "Q8B_UFS_LAYOUT"}))
+        override = sorted(set(env) & (BOARD_KEYS | {"Q8B_STAGE_NAME", "Q8B_RELEASE_DIR", "Q8B_ESP_IMAGE",
+                                                 "Q8B_IMAGE_DIR", "Q8B_STAGE_DIR"}))
         if override:
             raise ValueError(f"DPU_MODE/VIDEO_CODEC: derived fields cannot be overridden: {', '.join(override)}")
+        if standalone:
+            for key in ("RADIO_TRIAL", "AQUA_MOTION", "VIDEO_4K60", "VIDEO_HDR10", "TRIAL_UART",
+                        "TRIAL_TRACE", "RAM_FIRST_INSTALL", "LAN_PROBE", "WLAN_PROBE"):
+                if env.get(key, "0") != "0":
+                    raise ValueError(f"{key} conflicts with standalone DPU_MODE/VIDEO_CODEC")
+            if (env.get("RAM_DATA_SEED") or env.get("RAM_SNAPSHOT")
+                    or env.get("TRIAL_SESSION", "persistent") != "persistent"):
+                raise ValueError("DPU_MODE/VIDEO_CODEC: separate standalone and RAM trial inputs")
         profile = cfg["Q8B_BOOT_PROFILE"]
         values = {}
         for key, required in PRODUCT.items():
-            default = required if preset or key == "GPU_MODE" else "0"
+            default = required if preset or name == RESIDENT or key == "GPU_MODE" else "0"
             value = env.get(key, default)
             allowed = {"DPU_MODE": ("0", "2", "3"), "GPU_MODE": ("0", "1", "2", "3", "4")}
             if value not in allowed.get(key, ("0", "1")) or (preset and value != required):
@@ -97,20 +152,15 @@ class Target:
         video = values["VIDEO_CODEC"] == "1"
         gpu = values["GPU_MODE"]
         native = profile == "adreno-metal"
+        if name == RESIDENT and not usb and goals & (BUNDLES | {"esp-image", "qemu-smoke"}):
+            raise ValueError("The universal boot image requires Q8B_USB_FASTBOOT=1")
         if standalone:
-            for key in ("RADIO_TRIAL", "AQUA_MOTION", "VIDEO_4K60", "VIDEO_HDR10", "TRIAL_UART",
-                        "TRIAL_TRACE", "RAM_FIRST_INSTALL", "LAN_PROBE", "WLAN_PROBE"):
-                if env.get(key, "0") != "0":
-                    raise ValueError(f"{key} conflicts with standalone DPU_MODE/VIDEO_CODEC")
-            if (env.get("RAM_DATA_SEED") or env.get("RAM_SNAPSHOT")
-                    or env.get("TRIAL_SESSION", "persistent") != "persistent"):
-                raise ValueError("DPU_MODE/VIDEO_CODEC: separate standalone and RAM trial inputs")
             if host and profile not in ("cpu-metal", "adreno-metal"):
                 raise ValueError("USB_HOST=1 requires a graphics profile")
-            if ((dpu or video) and name != RESIDENT) or (native and gpu != "4"):
+            if ((dpu or video) and name not in (RESIDENT, LEGACY_RESIDENT)) or (native and gpu != "4"):
                 raise ValueError("Standalone DPU_MODE/VIDEO_CODEC requires the native Adreno profile and GPU_MODE=4")
         if native and env.get("Q8B_DATA_RAMDISK") and (standalone or preset):
-            raise ValueError("Native APFS uses the UFS Data partition. Remove Q8B_DATA_RAMDISK")
+            raise ValueError("Native APFS uses the Data partition. Remove Q8B_DATA_RAMDISK")
         if "adreno-runtime" in goals and gpu not in ("3", "4"):
             raise ValueError("adreno-runtime requires GPU_MODE=3 or 4")
         if goals & BUNDLES and cfg["Q8B_FLASH_LAYOUT"] != "standalone":
@@ -131,7 +181,14 @@ class Workspace:
     """Resolved paths and tool choices for both recipes and workspace commands."""
 
     def __init__(self, goals, env):
-        self.goals = set(goals)
+        selected, preference = read_selection()
+        config = env.get("Q8B_CONFIG") or selected
+        # A temporary development profile has its own UFS-only layout.
+        if config != selected and config not in (RESIDENT, LEGACY_RESIDENT):
+            preference = None
+        self.goals, self.storage = resolve_goals(goals, config, preference, env.get("Q8B_STORAGE"))
+        if config == LEGACY_RESIDENT and (self.storage != "ufs" or env.get("Q8B_STORAGE")):
+            config = RESIDENT
         self.env = env
         self.backend = env.get("Q8B_BACKEND", "host")
         if self.backend not in ("host", "docker"):
@@ -139,32 +196,46 @@ class Workspace:
         self.image = env.get("Q8B_DOCKER_IMAGE", "qcom-macos-builder:sdk-lite")
         self.python = env.get("Q8B_PYTHON") or ("python3.13" if shutil.which("python3.13") else "python3")
         self.builder_python = "python3" if self.backend == "docker" else self.python
-        self.target = Target.resolve(self.goals, env)
+        self.target = Target.resolve(self.goals, env, config)
+        self.transport = None
         self.out = local_path(env.get("Q8B_OUT_DIR", "out"))
         self.dl = local_path(env.get("Q8B_DL_DIR", "dl"))
         self.seed = local_path(env["Q8B_DATA_RAMDISK"]) if env.get("Q8B_DATA_RAMDISK") else None
         self.stage = Path("build/stage") / self.target.stage
-        self.esp = Path("build/images") / self.target.name / "esp.img"
-        self.nvme_esp = self.out / "release" / (self.target.name + "-nvme") / "esp.img"
-        self.ufs_release = self.out / "release" / self.target.name
+        self.universal = self.target.config.name == RESIDENT
+        if self.storage != "ufs" and not self.universal:
+            raise ValueError(f"NVMe requires Q8B_CONFIG={RESIDENT}")
+        shared = self.out / "release" / self.target.name
+        self.esp = (shared if self.universal else Path("build/images") / self.target.name) / "esp.img"
+        self.ufs_release = shared.with_name(shared.name + "-ufs") if self.universal else shared
         if not self.goals & BUNDLES and env.get("RESIDENT_RELEASE"):
             self.ufs_release = local_path(env["RESIDENT_RELEASE"])
-        nvme_only = self.goals and self.goals <= (NVME_TARGETS | NVME_DEVICE)
-        self.release = self.nvme_esp.parent if nvme_only else self.ufs_release
+        if env.get("Q8B_INPUT_RELEASE"):
+            if self.storage == "both" or self.goals & ESP_PRODUCERS:
+                raise ValueError("--release-dir requires a single existing release")
+            if self.goals & {"ufs-install", "ufs-update"}:
+                raise ValueError("UFS install and update require --install-dir for an existing ZIP")
+            existing = local_path(env["Q8B_INPUT_RELEASE"])
+            if self.storage == "nvme":
+                self.esp = existing / "esp.img"
+            else:
+                self.ufs_release = existing
+        if self.storage == "nvme" and env.get("OS_INSTALL_DIR_EXPLICIT") == "1":
+            raise ValueError("Use --release-dir for the NVMe ESP and --install-dir for the UFS ZIP")
+        self.release = self.esp.parent if self.storage == "nvme" else self.ufs_release
         self.kit = local_path(env.get("OS_INSTALL_DIR") or self.out / "install/q8b-macos27")
 
 
 class Plan(Workspace):
     def __init__(self, goals, env, *, device_args=None):
         super().__init__(goals, env)
-        if self.goals & {"os-release", "os-package"}:
-            if self.ufs_release.is_relative_to(self.kit) or self.kit.is_relative_to(self.ufs_release):
+        if self.goals & {"ufs-release", "os-package"}:
+            if any(path.is_relative_to(self.kit) or self.kit.is_relative_to(path)
+                   for path in (self.ufs_release, self.esp.parent)):
                 raise ValueError("Choose separate release and installer directories")
-        if len(self.goals & DEVICE) > 1:
-            raise ValueError("Select one explicit device operation per invocation")
         self.recipes = {}
         self.firmware()
-        self.storage()
+        self.storage_recipes()
         self.kernels()
         self.graphics()
         self.images()
@@ -211,10 +282,10 @@ class Plan(Workspace):
                           lz4, self.dl / "q8b-usb"),
                  backend=usb_backend, tools=("aarch64-linux-gnu-gcc", "gcc"))
 
-    def storage(self):
+    def storage_recipes(self):
         self.add("userdata", ["bash", "scripts/30-storage/build-userdata.sh"],
                  files(ROOT_DISK, ("userdata-root.img", "userdata-root.json")), sources=ROOT_POLICY,
-                 backend="host" if self.goals & {"os-release", "nvme-release"} else self.backend)
+                 backend="host" if self.goals & {"ufs-release", "nvme-release"} else self.backend)
         self.add("policies", ["bash", "scripts/30-storage/build-policies.sh"],
                  files(Path("build/root-policies") / PROFILE, ("OS/hashes.bin", "SystemOS/hashes.bin", "App/hashes.bin")),
                  sources=ROOT_POLICY, backend=self.backend)
@@ -232,7 +303,7 @@ class Plan(Workspace):
         self.add("test-ramblock-store", ["bash", "scripts/20-kernel/prepare-ramblock.sh"],
                  ["build/data-boot/RamBlock"], sources=(UNIXNU / "drivers/RamBlock", "board/patches/ramblock",
                  "board/scripts/test_q8b_ram_trial.cpp", "third_party/lz4/lib", "scripts/lib/artifact_publish.py"),
-                 tools=("cc", "c++", "patch"), backend="host" if "os-release" in self.goals else self.backend)
+                 tools=("cc", "c++", "patch"), backend="host" if "ufs-release" in self.goals else self.backend)
 
     def ax210_inputs(self, names):
         # q8b_ax210_fw.py embeds a complete pair or emits stubs for both files.
@@ -397,13 +468,12 @@ class Plan(Workspace):
         if t.usb:
             deps.append("usb-fastboot")
             args.extend(("--usb-dir", "build/usb-fastboot"))
+        if self.universal:
+            args.append("--auto-storage")
         policy = (*common, "scripts/lib/board_config.py", "scripts/lib/stage_payload.py",
                   "board/package/LICENSE.NvmeHost", t.config)
         self.add("esp-image", args, [self.esp, self.esp.with_suffix(".json")], needs=deps, sources=policy,
                  backend=self.backend, tools=("mformat", "mcopy", "mmd"))
-        nvme = [self.nvme_esp if arg == self.esp else arg for arg in args]
-        self.add("nvme-esp", [*nvme, "--nvme"], [self.nvme_esp, self.nvme_esp.with_suffix(".json")],
-                 needs=deps, sources=policy, backend=self.backend, tools=("mformat", "mcopy", "mmd"))
         args = [self.builder_python, "-B", "scripts/lib/mk_edl_bundle.py", *config, "--esp-image", self.esp,
                 "--userdata-image", ROOT_DISK / "userdata-root.img", "--out-dir", self.ufs_release, *flags]
         if t.usb:
@@ -430,25 +500,35 @@ class Plan(Workspace):
         env = self.env
         python = self.builder_python
         verify = Path("scripts/50-verify")
-        self.add("qemu-nvme", [self.python, "-I", "-B", verify / "verify-qemu-nvme.py",
-                               "--esp", self.nvme_esp], needs=("nvme-esp",), tools=("qemu-system-aarch64",))
+        existing = bool(env.get("Q8B_INPUT_RELEASE"))
+        dual_boot_test = ["--with-ufs"] if "qemu-ufs" in self.goals else []
+        self.add("qemu-nvme", [self.python, "-I", "-B", verify / "verify-qemu-nvme.py", "--esp", self.esp,
+                              *dual_boot_test],
+                 needs=() if existing else ("esp-image",), tools=("qemu-system-aarch64",))
         producing = bool(self.goals & BUNDLES)
         upstream = ("edl-bundle",) if producing else ()
         inputs = list(self.validation)
         if not producing:
             inputs.extend(self.bundle)
         release = ["--release", self.ufs_release]
-        self.add("verify-release", [python, "-B", verify / "verify-resident-release.py", *release],
+        pair = ["--shared-esp", self.esp] if "verify-nvme-release" in self.goals else []
+        self.add("verify-ufs-release", [python, "-B", verify / "verify-resident-release.py", *release, *pair],
                  needs=upstream, backend=self.backend)
+        nvme_install = [self.python, "-I", "-B", "scripts/40-deploy/install-nvme.py"]
+        nvme_files = ["--esp", self.esp, "--system", ROOT_DISK / "userdata-root.img"]
+        builds_esp = not existing and self.goals & (ESP_PRODUCERS | {"qemu-ufs", "qemu-nvme"})
+        nvme_upstream = ("esp-image",) if builds_esp else ()
+        root_upstream = ("userdata",) if self.goals & (BUNDLES | {"nvme-release", "userdata"}) else ()
+        self.add("verify-nvme-release", [*nvme_install, "update", *nvme_files, "--dry-run"],
+                 needs=nvme_upstream + root_upstream)
         commissioning = [self.python, "-B", "scripts/30-storage/build-commissioning-esp.py"]
-        self.add("commissioning-esp", [*commissioning, *release],
+        self.add("ufs-commissioning-esp", [*commissioning, *release],
                  ["build/commissioning/bench-esp.img"], needs=("commissioning-kernel", *upstream), sources=inputs)
-        nvme_upstream = ("nvme-esp",) if self.goals & NVME_PRODUCERS else ()
-        nvme_inputs = () if nvme_upstream else self.recipes["nvme-esp"].outputs
-        self.add("nvme-commissioning-esp", [*commissioning, "--release", self.nvme_esp.parent, "--nvme"],
+        nvme_inputs = () if nvme_upstream else self.recipes["esp-image"].outputs
+        self.add("nvme-commissioning-esp", [*commissioning, "--release", self.esp.parent, "--nvme"],
                  ["build/commissioning/nvme-esp.img"], needs=("commissioning-kernel", *nvme_upstream),
                  sources=(*self.esp_validation, *nvme_inputs), tools=("mcopy", "mdir"))
-        self.add("nvme-audio-esp", [*commissioning, "--release", self.nvme_esp.parent, "--nvme",
+        self.add("nvme-audio-esp", [*commissioning, "--release", self.esp.parent, "--nvme",
                                     "--radio", "--login-log", "--audio"],
                  ["build/commissioning/nvme-audio-esp.img"],
                  needs=("commissioning-kernel", "radio-runtime", "nvme-installer", *nvme_upstream),
@@ -462,14 +542,17 @@ class Plan(Workspace):
                  sources=(*inputs, "scripts/30-storage/pack-system.py", "scripts/30-storage/installer-main.py",
                           "scripts/40-deploy/os-install.py", UNIXNU / "LICENSE", UNIXNU / "drivers/DarwinBoot/LICENSE"),
                  tools=("mcopy",), publish=(self.kit, "--out", ("Q8B-Install.zip", "SHA256SUMS")))
-        for goal in ("rehearse-install", "rehearse-esp-upgrade", "qemu-boot-health"):
-            script = "verify-qemu-boot-health.py" if goal == "qemu-boot-health" else "rehearse-ufs-install.py"
-            args = [python, "-B", verify / script, *release]
+        archived_ufs = existing or (env.get("RESIDENT_RELEASE") and not producing)
+        boot_source = release if archived_ufs else ["--esp", self.esp]
+        self.add("qemu-ufs", [python, "-B", verify / "verify-qemu-boot-health.py", *boot_source],
+                 needs=("verify-ufs-release",) if archived_ufs else ("esp-image",), backend=self.backend)
+        for goal in ("rehearse-install", "rehearse-esp-upgrade"):
+            args = [python, "-B", verify / "rehearse-ufs-install.py", *release]
             if goal == "rehearse-esp-upgrade" and goal in self.goals:
                 if not env.get("UPGRADE_BASELINE"):
                     raise ValueError("rehearse-esp-upgrade requires UPGRADE_BASELINE")
                 args.extend(("--baseline", local_path(env["UPGRADE_BASELINE"])))
-            self.add(goal, args, needs=("verify-release",), backend=self.backend)
+            self.add(goal, args, needs=("verify-ufs-release",), backend=self.backend)
         qemu = ["bash", "scripts/40-deploy/qemu-smoke.sh", "--profile", self.target.profile, *self.graphics_flags]
         self.add("qemu-smoke", [*qemu, "--esp-image", self.esp, "--boot-mode", self.target.boot_mode],
                  needs=("esp-image",), backend=self.backend)
@@ -479,15 +562,18 @@ class Plan(Workspace):
             self.add("qemu-" + mode, [*qemu, "--boot-mode", mode, "--timeout", "60"],
                      needs=("stage", "build-uefi", "build-darwinboot"), backend=self.backend)
         if self.goals & DEVICE:
-            # Make passes one quoted string. The Python CLI owns the original argv.
+            device = next(iter(self.goals & DEVICE))
             flags = shlex.split(env.get("FLASH_ARGS", "")) if device_args is None else device_args
-            for action in ("probe", "install", "update", "capture"):
-                self.add("nvme-" + action, [self.python, "-I", "-B", "scripts/40-deploy/install-nvme.py",
-                                           action, "--esp", self.nvme_esp, "--system", ROOT_DISK / "userdata-root.img",
-                                           "--loader", self.dl / "q8b-261015" / LOADER, *flags])
-            for action in ("install", "update"):
-                self.add("os-" + action, [self.python, "-I", "-B", self.kit / "Q8B-Install.zip",
-                                          "--" + action, *flags])
+            action = device.split("-")[-1]
+            if action in ("install", "update"):
+                self.transport, flags = install_options.resolve(self.storage, action, flags)
+            if device in NVME_DEVICE:
+                loader = []
+                if self.transport != "tcp" and "--dry-run" not in flags:
+                    loader = ["--loader", self.dl / "q8b-261015" / LOADER]
+                self.add(device, [*nvme_install, action, *nvme_files, *loader, *flags])
+            elif device in ("ufs-install", "ufs-update"):
+                self.add(device, [self.python, "-I", "-B", self.kit / "Q8B-Install.zip", "--" + action, *flags])
             for action in ("flash-edl", "flash-fastboot"):
                 self.add(action, ["bash", self.ufs_release / (action + ".sh"), *flags])
             self.add("flash-adb-dev", ["bash", "scripts/40-deploy/flash-esp.sh", "--profile", self.target.profile, *flags])
@@ -497,9 +583,10 @@ class Plan(Workspace):
 
     def aliases(self):
         return {"firmware": ("build-uefi", "build-darwinboot"), "kernel": (self.kernel(),),
-                "nvme-release": ("nvme-esp", "userdata", "nvme-installer"),
+                "boot-image": ("esp-image",), "ufs-esp": ("esp-image",), "nvme-esp": ("esp-image",),
+                "nvme-release": ("esp-image", "userdata", "nvme-installer"),
                 "release": ("edl-bundle",), "fastboot-bundle": ("edl-bundle",),
-                "os-release": ("os-package",), "qemu-usb-boot": ("qemu-usb-boot", "qemu-usb-bad-crc")}
+                "ufs-release": ("os-package",), "qemu-usb-boot": ("qemu-usb-boot", "qemu-usb-bad-crc")}
 
     def select(self):
         aliases = self.aliases()
@@ -512,6 +599,6 @@ class Plan(Workspace):
         variants = {"adreno-kernel", "video-kernel", "radio-kernel"} & {task.name for task in tasks}
         if len(variants) > 1:
             raise ValueError(f"These variants share one kernel tree, select one: {sorted(variants)}")
-        if self.goals & {"os-install", "os-update"} and self.goals & BUNDLES and "os-package" not in roots:
-            raise ValueError("Use os-release or os-package to install a newly built bundle")
+        if self.goals & {"ufs-install", "ufs-update"} and self.goals & BUNDLES and "os-package" not in roots:
+            raise ValueError("Use ufs-release or os-package to install a newly built bundle")
         return tasks

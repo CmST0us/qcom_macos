@@ -35,13 +35,13 @@ make Q8B_BACKEND=host video-runtime
 ```sh
 (
     set -e
-    export Q8B_CONFIG=q8b_macos27_edl_adreno_defconfig
+    export Q8B_CONFIG=q8b_macos27_adreno_defconfig
     export USB_HOST=1 Q8B_USB_FASTBOOT=1 DPU_MODE=3 VIDEO_CODEC=1
-    make -j1 Q8B_BACKEND=docker Q8B_COPY_USERDATA=1 release
+    make -j1 Q8B_BACKEND=docker Q8B_COPY_USERDATA=1 ufs-release
     make Q8B_BACKEND=docker qemu-smoke
     make Q8B_BACKEND=docker qemu-usb-boot
     make Q8B_BACKEND=docker qemu-fastboot
-    cd out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu
+    cd out/release/q8b-macos27-adreno-host-usb-dpu3-vpu-ufs
     shasum -a 256 -c SHA256SUMS
     FLASH_CONFIRM=0 ./flash-edl.sh --dry-run
     FLASH_CONFIRM=0 ./flash-fastboot.sh --dry-run

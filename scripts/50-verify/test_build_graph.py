@@ -262,12 +262,12 @@ class MakeTests(unittest.TestCase):
         return json.loads(self.make("plan", "BUILD_FORMAT=json", *args).stdout)
 
     def test_os_release_closure_matches_producer_consumer_order(self):
-        flags = ("Q8B_BACKEND=docker", "RESIDENT_RELEASE=older", "Q8B_OUT_DIR=out/qa")
+        flags = ("Q8B_BACKEND=docker", "Q8B_STORAGE=ufs", "RESIDENT_RELEASE=older", "Q8B_OUT_DIR=out/qa")
         first = self.plan("os-install", "os-package", "os-release", *flags)
         self.assertEqual(first, self.plan("-j4", "os-release", "os-install", "os-package", *flags))
         names = [row["name"] for row in first["tasks"]]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(names[-3:], ["edl-bundle", "os-package", "os-install"])
+        self.assertEqual(names[-3:], ["edl-bundle", "os-package", "ufs-install"])
         self.assertIn("video-kernel", names)
         self.assertIn("adreno-runtime", names)
         self.assertIn("usb-fastboot", names)
@@ -277,7 +277,7 @@ class MakeTests(unittest.TestCase):
         self.assertNotIn("--yes", json.dumps(first))
 
     def test_native_apfs_is_install_media_only(self):
-        tasks = {task["name"]: task for task in self.plan("os-release")["tasks"]}
+        tasks = {task["name"]: task for task in self.plan("ufs-release")["tasks"]}
         self.assertNotIn("test-ramblock-store", tasks)
         self.assertNotIn("install-seed", tasks)
         self.assertEqual(tasks["video-kernel"]["environment"]["Q8B_NATIVE_APFS"], "1")
@@ -299,7 +299,7 @@ class MakeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="out with spaces ") as directory:
             output = Path(directory) / "qa"
             for mode in ("-n", "--dry-run", "--just-print"):
-                command = self.make(mode, "os-install", "os-package", f"Q8B_OUT_DIR={output}",
+                command = self.make(mode, "ufs-install", "os-package", f"Q8B_OUT_DIR={output}",
                                     "FLASH_ARGS=--yes", "Q8B_PYTHON=false").stdout
                 self.assertLess(command.index("build-install-kit.py"), command.index("--install"))
                 self.assertIn("qa/install/q8b-macos27/Q8B-Install.zip", command)
@@ -311,8 +311,35 @@ class MakeTests(unittest.TestCase):
         self.assertEqual([row["name"] for row in info["tasks"]], ["os-package"])
         self.assertEqual(info["release"], "archived")
         self.assertEqual(info["installer"], "install kit")
-        self.assertEqual(self.plan("os-update")["tasks"][0]["name"], "os-update")
-        self.assertTrue(all(row["name"] != "os-install" for row in self.plan()["tasks"]))
+        self.assertEqual(self.plan("os-update", "Q8B_STORAGE=ufs")["tasks"][0]["name"], "ufs-update")
+        self.assertTrue(all(row["name"] != "ufs-install" for row in self.plan()["tasks"]))
+
+    def test_boot_and_verify_use_one_shared_image(self):
+        graph = self.plan("qemu-boot-health", "Q8B_STORAGE=both")
+        tasks = {row["name"]: row for row in graph["tasks"]}
+        self.assertNotIn("edl-bundle", tasks)
+        self.assertNotIn("apfs-data", tasks)
+        for name in ("qemu-ufs", "qemu-nvme"):
+            self.assertEqual(tasks[name]["dependencies"], ["esp-image"])
+            command = tasks[name]["command"]
+            self.assertEqual(command[command.index("--esp") + 1], graph["esp"])
+        self.assertIn("--with-ufs", tasks["qemu-nvme"]["command"])
+        verify = self.plan("verify-release", "Q8B_STORAGE=both")
+        tasks = {row["name"]: row for row in verify["tasks"]}
+        self.assertEqual(set(tasks), {"verify-ufs-release", "verify-nvme-release"})
+        self.assertEqual(tasks["verify-ufs-release"]["command"][-2:], ["--shared-esp", graph["esp"]])
+        self.assertIn("--dry-run", tasks["verify-nvme-release"]["command"])
+        self.assertNotIn("--loader", tasks["verify-nvme-release"]["command"])
+
+    def test_make_install_selects_one_channel_without_starting_a_device(self):
+        options = "FLASH_ARGS=--transport tcp --board-ip 192.0.2.30 --disk 512:1000215216:" + "12" * 32
+        graph = self.plan("install", "Q8B_STORAGE=nvme", options)
+        self.assertEqual(graph["transport"], "tcp")
+        self.assertEqual(graph["tasks"][-1]["name"], "nvme-install")
+        self.assertIn("--dry-run", graph["tasks"][-1]["command"])
+        for storage in ("ufs", "both"):
+            self.assertNotEqual(self.make("-n", "install", "Q8B_STORAGE=" + storage, options,
+                                           check=False).returncode, 0)
 
     def test_audio_diagnostics_track_firmware_and_use_the_signed_radio_runtime(self):
         plan = Plan({"nvme-audio-esp"}, {})
@@ -350,7 +377,7 @@ class MakeTests(unittest.TestCase):
         cli = subprocess.check_output([ROOT / "unixnu", "plan", goal, "--out-dir", "out/qa", "--json"],
                                       cwd=ROOT, env={"PATH": os.defpath}, text=True)
         self.assertEqual(plan, json.loads(cli))
-        release = "out/qa/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu-nvme"
+        release = "out/qa/release/q8b-macos27-adreno-host-usb-dpu3-vpu"
         self.assertEqual(plan["release"], release)
         self.assertEqual([row["name"] for row in plan["tasks"]], ["xnu-headers", "commissioning-kernel", goal])
         kernel, image = plan["tasks"][-2:]
@@ -363,18 +390,18 @@ class MakeTests(unittest.TestCase):
         self.assertNotIn("archived-ufs", json.dumps(plan))
 
     def test_commissioning_shares_kernel_and_orders_explicit_nvme_production(self):
-        goals = ("nvme-release", "commissioning-esp", "nvme-commissioning-esp")
+        goals = ("nvme-release", "ufs-commissioning-esp", "nvme-commissioning-esp")
         plan = self.plan(*goals, "RESIDENT_RELEASE=archived-ufs")
         self.assertEqual(plan, self.plan("-j4", *reversed(goals), "RESIDENT_RELEASE=archived-ufs"))
         names = [row["name"] for row in plan["tasks"]]
         self.assertEqual(names.count("commissioning-kernel"), 1)
-        self.assertEqual(names.count("nvme-esp"), 1)
-        self.assertLess(names.index("nvme-esp"), names.index("nvme-commissioning-esp"))
+        self.assertEqual(names.count("esp-image"), 1)
+        self.assertLess(names.index("esp-image"), names.index("nvme-commissioning-esp"))
         tasks = {row["name"]: row for row in plan["tasks"]}
         nvme = tasks["nvme-commissioning-esp"]
-        self.assertIn("nvme-esp", nvme["dependencies"])
-        self.assertEqual(tasks["nvme-esp"]["outputs"][0], nvme["command"][-2] + "/esp.img")
-        ufs = tasks["commissioning-esp"]
+        self.assertIn("esp-image", nvme["dependencies"])
+        self.assertEqual(tasks["esp-image"]["outputs"][0], nvme["command"][-2] + "/esp.img")
+        ufs = tasks["ufs-commissioning-esp"]
         self.assertEqual(ufs["command"][-2:], ["--release", "archived-ufs"])
         self.assertEqual(ufs["outputs"], ["build/commissioning/bench-esp.img"])
 
@@ -384,7 +411,7 @@ class MakeTests(unittest.TestCase):
             result = self.make("-n", "os-release", flag, check=False)
             self.assertNotEqual(result.returncode, 0, flag)
             self.assertNotIn("build-uefi-apps.sh", result.stdout)
-        wrong = self.make("-n", "fastboot-bundle", "verify-release", f"Q8B_CONFIG={RESIDENT}", "DPU_MODE=2",
+        wrong = self.make("-n", "fastboot-bundle", "verify-release", f"Q8B_CONFIG={RESIDENT}", "Q8B_STORAGE=ufs", "DPU_MODE=2",
                           "VIDEO_CODEC=1", "USB_HOST=1", "Q8B_USB_FASTBOOT=1", check=False)
         self.assertNotEqual(wrong.returncode, 0)
         self.assertIn("verify-release", wrong.stderr)

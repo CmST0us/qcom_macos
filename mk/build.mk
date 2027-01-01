@@ -3,6 +3,7 @@
 Q8B_PYTHON ?= $(if $(shell command -v python3.13),python3.13,python3)
 UNIXNU_CLI := python3 -B "$(Q8B_TOP)/unixnu"
 export Q8B_CONFIG_EXPLICIT := $(if $(filter command%,$(origin Q8B_CONFIG)),1,0)
+export Q8B_STORAGE_EXPLICIT := $(if $(filter command%,$(origin Q8B_STORAGE)),1,0)
 ENV_PYTHON := $(if $(filter docker,$(Q8B_BACKEND)),python3,$(Q8B_PYTHON))
 BUILD_COMPONENTS := plan why defconfig clean-build firmware build-uefi build-darwinboot usb-fastboot \
     kernel base-kernel data-kernel adreno-kernel radio-kernel video-kernel commissioning-kernel \
@@ -10,6 +11,8 @@ BUILD_COMPONENTS := plan why defconfig clean-build firmware build-uefi build-dar
     lavapipe-driver turnip-driver adreno-metal-bundle cpu-metal-runtime adreno-runtime \
     radio-runtime video-runtime test-cpu-metal-render stage esp-image edl-bundle fastboot-bundle \
     release os-release verify-release os-package commissioning-esp rehearse-install rehearse-esp-upgrade \
+    boot-image ufs-release ufs-esp ufs-commissioning-esp qemu-ufs verify-ufs-release verify-nvme-release \
+    install update ufs-install ufs-update \
     nvme-release nvme-esp nvme-commissioning-esp nvme-audio-esp adsp-firmware nvme-installer qemu-nvme qemu-nvme-installer \
     nvme-probe nvme-install nvme-update nvme-capture \
     qemu-smoke qemu-fastboot qemu-usb-boot qemu-boot-health os-install os-update \

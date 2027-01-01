@@ -9,6 +9,7 @@ from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts" / folder) for folder in ("lib", "40-deploy")]
+import board_config  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
 import mk_esp_image as esp  # noqa: E402
 import resident_package_policy as policy  # noqa: E402
@@ -16,12 +17,28 @@ import verify_tla_conformance as tla  # noqa: E402
 from ufs_layout import DATA_IMAGE, FULL  # noqa: E402
 
 
+def replace_source(filename, marker, replacement):
+    read = Path.read_text
+
+    def altered(path, *args, **kwargs):
+        text = read(path, *args, **kwargs)
+        return text.replace(marker, replacement) if path.name == filename else text
+
+    return patch.object(Path, "read_text", altered)
+
+
 class InstallPlanTests(unittest.TestCase):
     def test_independent_image_and_v3_profile(self):
         tla.check_ufs_plan()
-        cfg = esp.parse_kv_config(ROOT / "configs/q8b_macos27_edl_adreno_defconfig")
-        for stale in (dict(cfg, Q8B_UFS_LAYOUT="2"), dict(cfg, Q8B_WANT_DATA_RAMDISK="1")):
-            with patch.object(esp, "parse_kv_config", return_value=stale):
+        board = esp.parse_kv_config(ROOT / "configs/q8b_macos27_adreno_defconfig")
+        for key, value in (("Q8B_TARGET_NAME", "q8b-macos27-edl-adreno"), ("Q8B_STORAGE", "ufs"),
+                           ("Q8B_FLASH_METHOD", "edl"), ("Q8B_UFS_LAYOUT", "3"), ("Q8B_WANT_DATA_RAMDISK", "1")):
+            with self.subTest(key=key), patch.object(esp, "parse_kv_config", return_value={**board, key: value}):
+                with self.assertRaisesRegex(ValueError, "storage-independent"):
+                    tla.check_ufs_plan()
+        cfg = board_config.ufs_config(board)
+        for stale in (dict(cfg, Q8B_UFS_LAYOUT="2"), dict(cfg, Q8B_SECTOR_SIZE="512")):
+            with patch.object(board_config, "ufs_config", return_value=stale):
                 with self.assertRaisesRegex(ValueError, "layout_version"):
                     tla.check_ufs_plan()
         with patch.object(edl, "install_files", return_value={**edl.install_files(), DATA_IMAGE: b"stale"}):
@@ -50,6 +67,54 @@ class InstallPlanTests(unittest.TestCase):
             with self.subTest(name=name), patch.object(edl, "install_files", return_value=files):
                 with self.assertRaisesRegex(ValueError, "ordered extents|no GPT patches"):
                     tla.check_ufs_plan()
+
+
+class BootDiskTests(unittest.TestCase):
+    def test_conflicting_selectors_and_stale_receipts_are_detected(self):
+        validate = policy.validate_boot_args
+
+        def accepts_preset_nsid(args, **options):
+            validate(args.replace(" q8b-nsid=7", ""), **options)
+
+        with patch.object(policy, "validate_boot_args", accepts_preset_nsid):
+            with self.assertRaisesRegex(ValueError, "q8b-nsid"):
+                tla.check_apfs_payload()
+        with patch.object(edl, "validate_native_storage", return_value=True):
+            with self.assertRaisesRegex(ValueError, "invalid automatic ESP"):
+                tla.check_apfs_payload()
+        with patch.object(policy, "NVME_SUFFIX", policy.NVME_SUFFIX[:-1]):
+            with self.assertRaisesRegex(ValueError, "truncated automatic handoff"):
+                tla.check_apfs_payload()
+
+    def test_nvme_namespace_must_match_before_native_io(self):
+        tla.check_nvme_plan()
+        with replace_source("NativeUfs.cpp", "selected != nsid", "selected == nsid"):
+            with self.assertRaisesRegex(ValueError, "NativeUfs.cpp"):
+                tla.check_nvme_plan()
+
+    def test_automatic_disk_checks_guard_both_handoffs(self):
+        with redirect_stdout(None):
+            self.assertEqual(tla.check_boot_pipeline_conformance(), [])
+        for filename, marker, replacement in (
+            ("BootPipelineLifecycle.cfg", "BootDiskBinding", ""),
+            ("build_plan.py", 'args.append("--auto-storage")', 'args.append("--nvme")'),
+            ("mk_esp_image.py", '"transport": "auto"', '"transport": "nvme"'),
+            ("mk_edl_bundle.py", "AUTO_STORAGE_MARKER not in start", "False"),
+            ("boot_log_reader.h", "!boot_log_same_parent(path, esp)", "0"),
+            ("boot_log_reader.h", "media->nvme = media->nvme_path", "media->nvme = 1"),
+            ("boot_log_reader.h", "!boot_log_check_layout(bs, header,", "boot_log_check_layout(bs, header,"),
+            ("boot_log_reader.h", "status != BOOT_LOG_MEDIA_CHANGED", "1"),
+            ("q8b_start.c", "[Q8BStart] storage=auto", "[Q8BStart]"),
+            ("q8b_start.c", "if (selected) return DISK_INVALID;", ""),
+            ("q8b_start.c", "media.automatic && !media.verified", "0"),
+            ("q8b_start.c", "memcpy(args + offset, selected,", "memcpy(args, selected,"),
+            ("q8b_start.c", "--offset;", "++offset;"),
+            ("q8b_start.c", "lb_hex(&arg, media.nsid, 8)", "lb_hex(&arg, 1, 8)"),
+            ("q8b_start.c", "memcpy(boot_args, retry_args,", "memcpy(boot_args, boot_args,"),
+        ):
+            with self.subTest(marker=marker), replace_source(filename, marker, replacement):
+                errors = tla.check_boot_pipeline_conformance()
+                self.assertTrue(any(filename in error for error in errors), errors)
 
 
 class NativeDataTests(unittest.TestCase):
@@ -87,7 +152,6 @@ class NativeDataTests(unittest.TestCase):
 
     def test_driver_mapping_bounds_and_retry_limit(self):
         tla.check_native_io()
-        read = Path.read_text
         for filename, marker, replacement in (
             ("RootLayout.h", "0xef, 0x57, 0x34, 0x7c", "0x00, 0x57, 0x34, 0x7c"),
             ("NativeUfs.cpp", "hostRead4k (0, gStoreRegionFirst + rel", "hostRead4k (1, gStoreRegionFirst + rel"),
@@ -97,11 +161,7 @@ class NativeDataTests(unittest.TestCase):
             ("RootCommands.h", "kBusyRetries = 50;", "kBusyRetries = 500;"),
             ("RootCommands.h", "lun != 0 || !src", "lun != 1 || !src"),
         ):
-            def altered(path, *args, **kwargs):
-                text = read(path, *args, **kwargs)
-                return text.replace(marker, replacement) if path.name == filename else text
-
-            with self.subTest(marker=marker), patch.object(Path, "read_text", altered):
+            with self.subTest(marker=marker), replace_source(filename, marker, replacement):
                 with self.assertRaisesRegex(ValueError, filename):
                     tla.check_native_io()
 

@@ -14,11 +14,12 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from apfs_partition import HEADER, MAX_IMAGE, validate_image, validate_superblock  # noqa: E402
+from mk_edl_bundle import unique_object, validate_esp_receipt  # noqa: E402
 from mk_esp_image import sha256_file  # noqa: E402
 from nvme_edl import NvmeFirehose  # noqa: E402
 from nvme_install import _Target, _check_inputs, _open_input, _revision, deploy  # noqa: E402
 from shngroot import IMAGE_SHA256  # noqa: E402
-from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION  # noqa: E402
+from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, FULL  # noqa: E402
 from ufs_sparse import CHUNK  # noqa: E402
 
 
@@ -33,19 +34,8 @@ def verify_media(system, esp, *, full_hash):
     before = {system: _revision(system, FULL.root_blocks * BLOCK), esp: _revision(esp, size),
               receipt: _revision(receipt)}
     with _open_input(receipt, before[receipt]) as stream:
-        info = json.load(stream, object_pairs_hook=verifier["unique_object"])
-    if (not isinstance(info, dict) or "cpu_graphics" in info
-            or not isinstance(info.get("native_graphics"), dict) or not isinstance(info.get("storage"), dict)):
-        raise ValueError("Expected an NVMe native graphics receipt")
-    # verify_boot derives FAT geometry from the image. Check the producer's own
-    # fields before that normalization can hide a contradictory receipt.
-    check = verifier["check_fields"]
-    check(info, "NVMe EFI ", image=esp.name, layout_version=LAYOUT_VERSION, usb_fastboot=True,
-          bytes=size, mib=size >> 20, sectors_4k=FULL.efi_blocks, fat_bps=512,
-          boot_mode="auto", flag_file="AUTO_BOOT.FLAG", has_data_ramdisk=False)
-    check(info["storage"], "storage.", transport="nvme", data_mode="native-apfs")
-    if info.get("sha256") != sha256_file(esp):
-        raise ValueError("NVMe EFI image or receipt mismatch")
+        info = json.load(stream, object_pairs_hook=unique_object)
+    validate_esp_receipt(esp, info, size=size, usb_fastboot=True, nvme=True)
     _, windows, policies = inputs()
     expected, _ = shngroot.layout(windows)
     if verifier["verify_root"](system) != expected or (full_hash and sha256_file(system) != IMAGE_SHA256):
@@ -155,6 +145,9 @@ def run_tcp(args, before, pages):
 
 def run(args):
     network = getattr(args, "tcp", None) is not None
+    if not network and (args.yes or args.action in ("probe", "capture")):
+        if args.loader is None or not args.loader.is_file():
+            raise ValueError("EDL access requires --loader pointing to the Q8B Firehose programmer")
     if args.yes and not args.location and not network:
         raise ValueError("Specify the USB port with --location for NVMe writes")
     if args.action in ("install", "update"):
@@ -205,8 +198,9 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("probe", "capture", "install", "update"))
-    for name in ("esp", "system", "loader"):
+    for name in ("esp", "system"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--loader", type=Path, help="Q8B Firehose programmer for EDL device access")
     parser.add_argument("--location")
     parser.add_argument("--tcp", metavar="BOARD_IP")
     parser.add_argument("--peer-ip", help="IPv4 address of the sender as observed by UEFI when using NAT")

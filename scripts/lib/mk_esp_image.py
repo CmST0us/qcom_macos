@@ -11,16 +11,14 @@ from pathlib import Path
 
 import resident_package_policy
 from artifact_publish import media_writer, publication, write_receipt
+from board_config import LEGACY_RESIDENT, RESIDENT, RESIDENT_NAME, parse_kv_config
 from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, EARLY_LOG, FULL, LAYOUT_VERSION, OVERLAY_FIELDS
 
 KERNEL_FILES = ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot")
 ADRENO_PAYLOAD = (*KERNEL_FILES, "kernel.macho.gpuaddon", "BOOT_ARGS.TXT", "AUTO_BOOT.FLAG")
-
-
-def parse_kv_config(path: Path) -> dict[str, str]:
-    import board_config
-
-    return board_config.parse_kv_config(path)
+AUTO_STORAGE_MARKER = b"[Q8BStart] storage=auto"
+USB_RESCUE = ("usb.efi", "usb.dtb", "usb.cpio.gz")
+NVME_LICENSE = Path(__file__).resolve().parents[2] / "board/package/LICENSE.NvmeHost"
 
 
 def sha256_file(path: Path) -> str:
@@ -32,6 +30,13 @@ def sha256_file(path: Path) -> str:
 
 
 def validate_adreno_layout(cfg):
+    if cfg.get("Q8B_TARGET_NAME") == RESIDENT_NAME:
+        expected = dict(Q8B_TARGET_NAME=RESIDENT_NAME, Q8B_FLASH_LAYOUT="standalone",
+                        Q8B_BOOT_PROFILE="adreno-metal", Q8B_BOOT_MODE="auto",
+                        Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0")
+        if cfg != expected:
+            raise SystemExit("The resident Adreno profile requires a standalone 512 MiB ESP and native APFS")
+        return
     expected = dict(Q8B_BOOT_PROFILE="adreno-metal", Q8B_TARGET_NAME="q8b-macos27-edl-adreno",
                     Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto", Q8B_FLASH_METHOD="edl",
                     Q8B_UFS_LAYOUT=str(LAYOUT_VERSION), Q8B_WANT_DATA_RAMDISK="0", Q8B_SECTOR_SIZE=str(BLOCK),
@@ -49,14 +54,15 @@ def image_config(path, dpu_mode):
     cfg = parse_kv_config(path)
     native = cfg["Q8B_BOOT_PROFILE"] == "adreno-metal"
     resident_package_policy.validate_dpu_mode(dpu_mode, native=native)
-    if dpu_mode and path.name != "q8b_macos27_edl_adreno_defconfig":
-        raise SystemExit(f"DPU_MODE={dpu_mode} requires q8b_macos27_edl_adreno_defconfig")
+    if dpu_mode and path.name not in (RESIDENT, LEGACY_RESIDENT):
+        raise SystemExit(f"DPU_MODE={dpu_mode} requires {RESIDENT} or {LEGACY_RESIDENT}")
     if native:
         validate_adreno_layout(cfg)
     return cfg
 
 
-def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0, video=False, legacy=False, nvme=False):
+def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0, video=False, legacy=False,
+                    nvme=False, auto=False):
     """Validate the actual stage or FAT bytes before publishing their digests."""
     from stage_payload import memory_map_keys
 
@@ -69,9 +75,8 @@ def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0,
     if payload["AUTO_BOOT.FLAG"] != b"1" or not vroot:
         raise SystemExit("Invalid Adreno auto boot flag or root policies")
     resident_package_policy.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode,
-                                               video=video, legacy=legacy, nvme=nvme)
-    if nvme and any(tag not in kernel for tag in (b"Q8B NVMe layout v3", b"q8b-nvme\0",
-                                                 b"q8b-nsid\0", b"[q8b-nvme-pcie] ASM1182")):
+                                               video=video, legacy=legacy, nvme=nvme, auto=auto)
+    if (nvme or auto) and any(tag not in kernel for tag in resident_package_policy.NVME_MARKERS):
         raise SystemExit("Rebuild the kernel with the Q8B PCIe and NVMe drivers")
     resident_package_policy.validate_kernel(kernel, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode, video=video, legacy=legacy)
     if legacy:
@@ -140,7 +145,7 @@ def read_adreno_esp(image, *, usb_fastboot=False):
     flags = {name for name in names if name.endswith(".FLAG")}
     if flags != {"AUTO_BOOT.FLAG"} or "FBBOOT.LZ4" in names:
         raise SystemExit("Adreno ESP requires the exclusive resident auto boot flag")
-    usb = {"USB.EFI", "USB.DTB", "USB.CPIO.GZ"}
+    usb = {name.upper() for name in USB_RESCUE}
     if names & usb != (usb if usb_fastboot else set()):
         raise SystemExit("Adreno ESP and USB Fastboot selection differ")
     if DATA_IMAGE.upper() in names:
@@ -227,7 +232,9 @@ def main() -> int:
     ap.add_argument("--stage-dir", type=Path, required=True)
     ap.add_argument("--firmware-dir", type=Path, required=True)
     ap.add_argument("--usb-dir", type=Path)
-    ap.add_argument("--nvme", action="store_true", help="Boot directly from an NVMe namespace")
+    storage = ap.add_mutually_exclusive_group()
+    storage.add_argument("--auto-storage", action="store_true", help="Select UFS or NVMe from the boot ESP's parent")
+    storage.add_argument("--nvme", action="store_true", help="Boot directly from an NVMe namespace")
     ap.add_argument("--usb-host", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     args = resident_package_policy.parse_standalone_args(ap)
@@ -263,13 +270,18 @@ def assemble_esp(args, work):
     resident = profile in resident_package_policy.RESIDENT_PROFILES
     native = profile == "adreno-metal"
     nvme = getattr(args, "nvme", False)
-    if nvme and not native:
-        raise SystemExit("NVMe requires the standalone Adreno and native APFS profile")
+    auto = cfg.get("Q8B_TARGET_NAME") == RESIDENT_NAME or getattr(args, "auto_storage", False)
+    if auto and nvme:
+        raise SystemExit("The resident board selects storage from the ESP at boot")
+    if (auto or nvme) and not native:
+        raise SystemExit("Automatic storage and NVMe require the standalone Adreno and native APFS profile")
+    if auto and not args.usb_dir:
+        raise SystemExit("--auto-storage requires USB Fastboot rescue files via --usb-dir")
     if args.video and not native:
         raise SystemExit("--video requires adreno-metal")
     esp_mib = int(cfg["Q8B_ESP_SIZE_MIB"])
     boot_mode = cfg["Q8B_BOOT_MODE"]
-    sector_size = int(cfg.get("Q8B_SECTOR_SIZE", "4096"))
+    sector_size = int(cfg.get("Q8B_SECTOR_SIZE", BLOCK))
     esp_bytes = esp_mib * 1024 * 1024
     if esp_bytes % sector_size != 0:
         raise SystemExit(f"ESP size {esp_bytes} not aligned to {sector_size}")
@@ -282,7 +294,8 @@ def assemble_esp(args, work):
         raise SystemExit(f"missing {darwin_boot}")
     persistent = native or cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
     staged, manifest, flag_name = read_stage(args.stage_dir, profile, boot_mode, persistent=persistent, native=native)
-    if not native and any(word.partition(b"=")[0] in (b"q8b-dpu", b"vmm-hide", b"q8b-apfs")
+    if not native and any(word.partition(b"=")[0] in (b"q8b-dpu", b"vmm-hide", b"q8b-apfs",
+                                                     b"q8b-disk", b"q8b-nvme", b"q8b-nsid")
                           for word in staged["BOOT_ARGS.TXT"].split()):
         raise SystemExit("DPU and native APFS boot arguments require the adreno-metal standalone profile")
     if not native and b"[q8b-gpu]" in staged["kernel.macho"]:
@@ -295,14 +308,15 @@ def assemble_esp(args, work):
         raise SystemExit("Resident graphics require standalone auto boot with persistent Data")
     if native:
         graphics = adreno_stage_metadata(staged, manifest, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
-        if nvme:
-            if b"[Q8BStart] NVMe nsid=" not in q8b_start.read_bytes():
-                raise SystemExit("Rebuild Q8BStart with NVMe support")
-            # Share the verified stage with UFS. Select the transport only
-            # in this private copy and verify the exact bytes written to FAT.
-            staged["BOOT_ARGS.TXT"] = staged["BOOT_ARGS.TXT"].rstrip(b"\n") + b" q8b-nvme=1\n"
+        if auto or nvme:
+            marker = AUTO_STORAGE_MARKER if auto else b"[Q8BStart] NVMe nsid="
+            if marker not in q8b_start.read_bytes():
+                raise SystemExit(f"Rebuild Q8BStart with support for {marker.decode()}")
+            # The shared stage has no transport selector. Bind only the private FAT copy.
+            selector = resident_package_policy.AUTO_DISK_ARG if auto else resident_package_policy.NVME_ARG
+            staged["BOOT_ARGS.TXT"] = f"{graphics['boot_args']} {selector}\n".encode("ascii")
             graphics = adreno_metadata(staged, manifest["original_trustcache"], None,
-                                       usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video, nvme=True)
+                                       usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video, nvme=nvme, auto=auto)
     elif persistent:
         files = manifest["files"]
         boot_args = staged["BOOT_ARGS.TXT"].decode().removesuffix("\n")
@@ -331,13 +345,16 @@ def assemble_esp(args, work):
     if boot_mode == "auto":
         run_mtools(["mcopy", "-i", str(tmp_img), str(q8b_start), "::/EFI/BOOT/BOOTAA64.EFI"])
     q8b_fastboot = args.firmware_dir / "Q8BFastboot.efi"
-    if cfg.get("Q8B_FLASH_LAYOUT") == "standalone" and not q8b_fastboot.is_file():
+    if cfg.get("Q8B_FLASH_LAYOUT") == "standalone" and (not q8b_fastboot.is_file() or not q8b_fastboot.stat().st_size):
         raise SystemExit(f"missing required standalone fastboot image: {q8b_fastboot}")
 
     run_mtools(["mcopy", "-i", str(tmp_img), str(q8b_start), "::/EFI/Q8B/Q8BStart.efi"])
     if args.usb_dir:
-        for name in ("usb.efi", "usb.dtb", "usb.cpio.gz"):
-            run_mtools(["mcopy", "-i", str(tmp_img), str(args.usb_dir / name), f"::/EFI/Q8B/{name}"])
+        for name in USB_RESCUE:
+            source = args.usb_dir / name
+            if not source.is_file() or not source.stat().st_size:
+                raise SystemExit(f"Missing or empty USB Fastboot rescue file: {source}")
+            run_mtools(["mcopy", "-i", str(tmp_img), str(source), f"::/EFI/Q8B/{name}"])
     for opt_efi in ("Q8BFastboot.efi", "Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi"):
         p = args.firmware_dir / opt_efi
         if p.is_file():
@@ -345,8 +362,11 @@ def assemble_esp(args, work):
 
     run_mtools(["mcopy", "-i", str(tmp_img), str(darwin_boot), "::/EFI/UniXNU/Drivers/DarwinBoot.efi"])
     if b"Q8B NVMe layout v3" in staged["kernel.macho"]:
-        notice = Path(__file__).resolve().parents[2] / "board/package/LICENSE.NvmeHost"
-        run_mtools(["mcopy", "-i", str(tmp_img), str(notice), "::/EFI/Q8B/NVME-LICENSE.TXT"])
+        notice = "::/EFI/Q8B/NVME-LICENSE.TXT"
+        run_mtools(["mcopy", "-i", str(tmp_img), str(NVME_LICENSE), notice])
+        license_bytes = run_mtools(["mcopy", "-i", str(tmp_img), notice, "-"], binary=True)
+        if not license_bytes or license_bytes != NVME_LICENSE.read_bytes():
+            raise SystemExit("NVME-LICENSE.TXT differs from the NVMe controller license")
     for name, contents in staged.items():
         run_mtools(["mcopy", "-i", str(tmp_img), "-", f"::/EFI/Q8B/{name}"], contents)
 
@@ -365,6 +385,11 @@ def assemble_esp(args, work):
         raise SystemExit("ESP verification failed: missing expected files in mdir")
     if native and read_adreno_esp(tmp_img, usb_fastboot=args.usb_dir is not None) != staged:
         raise SystemExit("Adreno FAT payload differs from the verified stage")
+    if auto or nvme:
+        start = run_mtools(["mcopy", "-i", str(tmp_img), "::/EFI/Q8B/Q8BStart.efi", "-"], binary=True)
+        fallback = run_mtools(["mcopy", "-i", str(tmp_img), "::/EFI/BOOT/BOOTAA64.EFI", "-"], binary=True)
+        if start != fallback or marker not in start:
+            raise SystemExit("ESP loader copies differ or lack the requested Q8BStart storage support")
 
     meta = {
         "image": str(args.out.name),
@@ -380,7 +405,10 @@ def assemble_esp(args, work):
     }
     if native:
         meta["layout_version"] = LAYOUT_VERSION
-        storage = {"transport": "nvme", "data_mode": "native-apfs"} if nvme else FULL.store()
+        if auto:
+            storage = {"transport": "auto", "data_mode": "native-apfs"}
+        else:
+            storage = {"transport": "nvme", "data_mode": "native-apfs"} if nvme else FULL.store()
         meta["storage"] = {**storage, "kernel_sha256": manifest["files"]["kernel.macho"]["sha256"]}
         meta["native_graphics"] = graphics
     elif persistent:

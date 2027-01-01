@@ -18,7 +18,7 @@ OUT = ROOT / "build/commissioning"
 WORK = OUT / "unixnu/q8b/macos-27.3-26C5035r/q8b_macos"
 OUTPUT = OUT / "bench-esp.img"
 NVME_SUFFIX = RELEASE["policy"].NVME_SUFFIX
-NVME_MARKERS = (b"Q8B NVMe layout v3", b"q8b-nvme\0", b"q8b-nsid\0", b"[q8b-nvme-pcie] ASM1182")
+NVME_MARKERS = RELEASE["policy"].NVME_MARKERS
 RESIDENT_RADIO_RUNTIME = ROOT / "build/adreno/native-runtime/resident-radio-h4"
 DEFAULT_LEGACY_ARGS = (
     b" offline-legacy-phase=4 ",
@@ -43,8 +43,11 @@ def commissioning_args(boot_args, *, nvme, radio=False, login_log=False, audio=F
     check_options(nvme, radio, login_log, audio)
     args = boot_args.encode("ascii")
     keys = {word.partition("=")[0] for word in boot_args.split()}
+    auto = "q8b-disk" in keys
     if "login-log" in keys or "q8b-audio" in keys:
         raise ValueError("正式参数包含 login-log 或 q8b-audio 诊断开关")
+    if "log-sys" in keys or "q8b-commission" in keys or "exec-log" in keys:
+        raise ValueError("正式参数已包含 log-sys、q8b-commission 或 exec-log")
     if radio:
         # Omit display options whose defaults in NativeLegacyDisplay/NativeGOPPresenter
         # match these exact values, leaving room for radio + H4 + NVME_SUFFIX < 1024 B.
@@ -68,20 +71,16 @@ def commissioning_args(boot_args, *, nvme, radio=False, login_log=False, audio=F
         # BootWatchdogPolicy supplies the same stack size through PE_builtin_boot_args.
         args = args.replace(b" kernel_stack_pages=2 ", b" ", 1)
         args += b" q8b-audio=1"
-    if nvme:
-        if "log-sys" in keys:
-            raise ValueError("NVMe 正式参数已包含 log-sys")
-        # NativeLegacyDisplay defaults this option to 1. The commissioning
-        # console needs its space for the firmware's UTC/counter sample.
+    if nvme or auto:
+        # Keep the on-disk selector in place. Even a UFS diagnostic copy of
+        # a portable ESP must fit the NVMe suffix after firmware selection.
         args = args.replace(b" offline-legacy-validate=1 ", b" ")
-        if len(args) + len(NVME_SUFFIX) >= 1024:
-            raise ValueError(f"NVMe 装机参数须为 RTC、NSID 和启动代号保留 {len(NVME_SUFFIX)} 字节")
-    else:
+    if not nvme:
+        if auto:
+            args = args.replace(b" offline-legacy-pm=1 ", b" ")
         args += b" exec-log=1"
-    args += b"\n"
-    if len(args) > 990:
-        raise ValueError("装机参数超过 Q8BStart 的静态参数容量")
-    return args
+    RELEASE["policy"].validate_storage_args(args.decode("ascii"), nvme=nvme and not auto, auto=auto)
+    return args + b"\n"
 
 
 def nvme_receipt(original):
@@ -90,16 +89,15 @@ def nvme_receipt(original):
         raise ValueError("NVMe 发布镜像和清单必须是普通文件")
     info = json.loads(receipt.read_bytes(), object_pairs_hook=RELEASE["unique_object"])
     cfg = esp.image_config(RELEASE["CONFIG"], RELEASE["PROFILE"]["dpu_mode"])
-    mib = int(cfg["Q8B_ESP_SIZE_MIB"])
-    expected = dict(image=original.name, layout_version=esp.LAYOUT_VERSION, mib=mib, bytes=mib << 20,
-                    sectors_4k=mib * esp.ALIGN, fat_bps=512, boot_mode="auto", flag_file="AUTO_BOOT.FLAG",
-                    has_data_ramdisk=False, usb_fastboot=True)
-    if (not isinstance(info, dict) or original.stat().st_size != expected["bytes"]
-            or any(type(info.get(k)) is not type(v) or info[k] != v for k, v in expected.items())
-            or not isinstance(info.get("storage"), dict) or info["storage"].get("transport") != "nvme"
-            or not isinstance(info.get("native_graphics"), dict)
-            or not isinstance(info["native_graphics"].get("boot_args"), str)):
-        raise ValueError("NVMe 发布 ESP 与 esp.json 或原生 APFS 配置不符")
+    size = int(cfg["Q8B_ESP_SIZE_MIB"]) << 20
+    if original.stat().st_size != size:
+        raise ValueError("NVMe 发布镜像尺寸与板型配置不符")
+    try:
+        RELEASE["edl"].validate_esp_receipt(original, info, size=size, usb_fastboot=True, nvme=True)
+    except ValueError as error:
+        raise ValueError(f"NVMe 发布镜像与 esp.json 或原生 APFS 配置不符（{error}）") from error
+    if not isinstance(info["native_graphics"].get("boot_args"), str):
+        raise ValueError("NVMe 发布镜像缺少启动参数")
     return info
 
 
@@ -142,7 +140,8 @@ def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
     for marker in (b"q8b-boot\0", b"QBH1 attempt=", b"RESTART ERR"):
         if marker not in kernel:
             raise ValueError("装机内核缺少启动回执或重启命令")
-    if nvme and any(marker not in kernel for marker in NVME_MARKERS):
+    auto = info.get("storage", {}).get("transport") == "auto"
+    if (nvme or auto) and any(marker not in kernel for marker in NVME_MARKERS):
         raise ValueError("装机内核缺少 NVMe 或 PCIe 支持")
     if audio:
         if not re.search(rb"Q8B-HDMI-AUDIO-1\b", kernel):
@@ -206,7 +205,7 @@ def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--release", type=Path, required=True)
-    parser.add_argument("--nvme", action="store_true", help="从独立 NVMe 发布目录读取 esp.img 和 esp.json")
+    parser.add_argument("--nvme", action="store_true", help="从通用或旧版 NVMe 发布目录读取 esp.img 和 esp.json")
     parser.add_argument("--radio", action="store_true", help="启用 NVMe 常驻无线 (Wi-Fi + H4 蓝牙) 装机诊断")
     parser.add_argument("--login-log", action="store_true", help="前十分钟回传本次启动的登录阶段与公开错误码")
     parser.add_argument("--audio", action="store_true", help="在 --nvme --radio --login-log 装机版启用 HDMI 音频 HAL")

@@ -12,7 +12,7 @@ usage() {
   10-fw:      build-uefi | build-darwinboot
   20-kernel:  test-isa | build-kernel [KERNELCACHE]
   30-storage: build-policies | build-userdata | make-data-seed [--dry-run] | stage [--profile P] [--boot-mode auto|oneshot]
-  build:      plan | why | os-release | os-package | os-install | os-update
+  build:      plan | why | os-release | ufs-release | nvme-release | boot-image | os-package | install | update
   40-image:   esp-image | edl-bundle | fastboot-bundle | release
   40-deploy:  qemu [args...] | flash-edl [args...] | flash-fastboot [args...] | flash-userdata [--dry-run] | flash-esp [args...] | boot-once [args...] | harvest [args...]
   50-verify:  verify-tla | verify-repo
@@ -29,15 +29,12 @@ case "$cmd" in
   fetch)             exec bash "$SCRIPTS_DIR/00-env/fetch-deps.sh" "$@" ;;
   docker-image)      exec make -C "$REPO_ROOT" docker-image "$@" ;;
   docker-image-full) exec make -C "$REPO_ROOT" docker-image-full "$@" ;;
-  plan|why|os-release|os-package|build-uefi)
+  plan|why|release|os-release|ufs-release|nvme-release|boot-image|os-package|build-uefi|\
+  install|update|os-install|os-update|ufs-install|ufs-update|nvme-install|nvme-update)
+    for option in "$@"; do
+      if [[ "$option" = --* ]]; then exec "$REPO_ROOT/unixnu" "$cmd" "$@"; fi
+    done
     exec make -C "$REPO_ROOT" --no-print-directory "$cmd" "$@" ;;
-  os-install|os-update)
-    if [[ "${1:-}" = --* ]]; then
-      printf -v FLASH_ARGS '%q ' "$@"
-      export FLASH_ARGS
-      exec make -C "$REPO_ROOT" "$cmd"
-    fi
-    exec make -C "$REPO_ROOT" "$cmd" "$@" ;;
   build-darwinboot)
     if [ "$#" = 0 ]; then exec make -C "$REPO_ROOT" build-darwinboot; fi
     exec bash "$SCRIPTS_DIR/10-firmware/build-darwinboot.sh" "$@" ;;
@@ -59,7 +56,6 @@ case "$cmd" in
   esp-image)         exec make -C "$REPO_ROOT" esp-image "$@" ;;
   edl-bundle)        exec make -C "$REPO_ROOT" edl-bundle "$@" ;;
   fastboot-bundle)   exec make -C "$REPO_ROOT" fastboot-bundle "$@" ;;
-  release)           exec make -C "$REPO_ROOT" release "$@" ;;
   qemu)              exec bash "$SCRIPTS_DIR/40-deploy/qemu-smoke.sh" "$@" ;;
   flash-edl)         exec make -C "$REPO_ROOT" flash-edl FLASH_ARGS="$*" ;;
   flash-fastboot)    exec make -C "$REPO_ROOT" flash-fastboot FLASH_ARGS="$*" ;;

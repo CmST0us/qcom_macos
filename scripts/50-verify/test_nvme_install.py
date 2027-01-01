@@ -1,5 +1,5 @@
 """Offline NVMe transfers with a sparse APFS fixture and a native-sector memory session."""
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 import hashlib
 import importlib
 import io
@@ -23,7 +23,7 @@ with patch.object(sys, "path", [str(HERE.parent / "lib"), str(HERE.parent / "40-
     import shngroot
     import test_apfs_partition as partition
     from test_ufs_sparse_installer import apfs_image, superblock, system_image
-    from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL
+    from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL, LAYOUT_VERSION
     cli = importlib.import_module("install-nvme")
 
 
@@ -284,6 +284,7 @@ class NvmeInstallTests(unittest.TestCase):
         original = apfs_image(self.layout.data_pages)
         args = SimpleNamespace(action="install", location="42", system=self.system, esp=self.esp,
                                loader=self.work / "loader", data_image=self.data)
+        args.loader.write_bytes(b"test loader")
 
         def verify_media(*paths, full_hash):
             if full_hash:
@@ -309,11 +310,36 @@ class NvmeInstallTests(unittest.TestCase):
                     self.assertFalse(self.disk.writes)
                     self.assertEqual(transport.call_count, int(write))
 
+    def test_loader_is_required_only_for_edl_device_access(self):
+        def invoke(action, *options):
+            argv = ["install-nvme.py", action, "--system", str(self.system), "--esp", str(self.esp), *options]
+            with patch.object(sys, "argv", argv), patch.object(cli.os, "umask"):
+                cli.main()
+
+        with patch.object(cli, "verify_media", return_value={}) as verify, patch.object(cli, "run_tcp") as tcp, \
+                patch.object(cli, "NvmeFirehose") as edl, redirect_stdout(io.StringIO()):
+            invoke("install", "--dry-run")
+            verify.assert_called_once_with(self.system, self.esp, full_hash=True)
+            tcp.assert_not_called()
+            invoke("update", "--tcp", "192.0.2.1", "--disk", "fixture", "--yes")
+            tcp.assert_called_once()
+            self.assertIsNone(tcp.call_args.args[0].loader)
+            verify.reset_mock()
+            for action, options in (("probe", ()), ("capture", ("--output", str(self.work))),
+                                    ("install", ("--location", "42", "--yes")),
+                                    ("update", ("--location", "42", "--yes", "--loader", str(self.work / "missing")))):
+                errors = io.StringIO()
+                with self.subTest(action=action), redirect_stderr(errors), self.assertRaises(SystemExit):
+                    invoke(action, *options)
+                self.assertIn("EDL access requires --loader", errors.getvalue())
+            verify.assert_not_called()
+            edl.assert_not_called()
+
     def test_receipt_must_match_the_nvme_esp_before_boot_validation(self):
         receipt = self.esp.with_suffix(".json")
         info = dict(image=self.esp.name, bytes=MIB, mib=1, sectors_4k=ALIGN, fat_bps=512, boot_mode="auto",
                     flag_file="AUTO_BOOT.FLAG", has_data_ramdisk=False, usb_fastboot=True,
-                    layout_version=cli.LAYOUT_VERSION, sha256=cli.sha256_file(self.esp), native_graphics={},
+                    layout_version=LAYOUT_VERSION, sha256=cli.sha256_file(self.esp), native_graphics={},
                     storage=dict(transport="nvme", data_mode="native-apfs", kernel_sha256="a" * 64))
         with patch.object(sys, "path", [str(HERE), *sys.path]):
             verifier = importlib.import_module("verify-resident-release")
@@ -324,18 +350,29 @@ class NvmeInstallTests(unittest.TestCase):
                 patch.object(cli.runpy, "run_path", return_value=vars(verifier)), \
                 patch.object(verifier, "ROOT_SECTORS", self.layout.root_blocks), \
                 patch.object(verifier, "verify_boot", return_value=True) as boot:
-            receipt.write_text(json.dumps(info))
-            verified = cli.verify_media(self.system, self.esp, full_hash=True)
-            self.assertEqual(set(verified), {self.system, self.esp, receipt})
+            for transport in ("nvme", "auto"):
+                info["storage"]["transport"] = transport
+                receipt.write_text(json.dumps(info))
+                verified = cli.verify_media(self.system, self.esp, full_hash=True)
+                self.assertEqual(set(verified), {self.system, self.esp, receipt})
+                self.assertIs(boot.call_args.kwargs["nvme"], True)
+                self.assertEqual(boot.call_args.args[1], info)
+            boot.reset_mock()
             for field, value in (("image", "other.img"), ("sha256", "0" * 64), ("usb_fastboot", 1),
                                  ("mib", 2), ("sectors_4k", 1), ("fat_bps", 4096), ("bytes", float(MIB)),
-                                 ("layout_version", float(cli.LAYOUT_VERSION)), ("boot_mode", "manual"),
+                                 ("layout_version", float(LAYOUT_VERSION)), ("boot_mode", "manual"),
                                  ("flag_file", "BOOT_XNU.FLAG"), ("has_data_ramdisk", True),
-                                 ("cpu_graphics", {}), ("storage", {"transport": "ufs"})):
+                                 ("cpu_graphics", {}), ("lun", 0), ("storage", dict(info["storage"], transport="ufs")),
+                                 ("storage", dict(info["storage"], data_pages=FULL.data_pages)),
+                                 ("storage", dict(info["storage"], os_sha256="a" * 64, **FULL.store())),
+                                 ("storage", dict(FULL.store(), kernel_sha256="a" * 64))):
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     receipt.write_text(json.dumps({**info, field: value}))
                     cli.verify_media(self.system, self.esp, full_hash=False)
-            boot.assert_called_once()
+            receipt.write_text(json.dumps(info).replace('"transport":', '"transport": "nvme", "transport":'))
+            with self.assertRaisesRegex(ValueError, "重复"):
+                cli.verify_media(self.system, self.esp, full_hash=False)
+            boot.assert_not_called()
 
     def test_rejects_stale_layout_and_namespace_change_on_first_transfer(self):
         changed = NvmeLayout(self.layout.sector_size, self.layout.sector_count + 1)

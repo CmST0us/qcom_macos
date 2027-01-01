@@ -12,7 +12,10 @@ from xml.parsers.expat import ExpatError
 from display_log_decoder import FIXED_WINDOW_ARGS
 from ufs_layout import FULL
 
+AUTO_DISK_ARG = "q8b-disk=auto"
+NVME_ARG = "q8b-nvme=1"
 NVME_SUFFIX = b" q8b-rtc=0x0000000000000000 q8b-nsid=0x00000000 q8b-boot=0x0000000000000000"
+NVME_MARKERS = (b"Q8B NVMe layout v3", b"q8b-nvme\0", b"q8b-nsid\0", b"[q8b-nvme-pcie] ASM1182")
 
 BOOTLOG_JOB = "org.unixnu.q8b.bootlog"
 BOOTLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-bootlog"
@@ -186,17 +189,39 @@ def graphics_args(gpu_mode, dpu_mode):
     )
 
 
-def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, video=False, legacy=False, nvme=False):
-    # Q8BStart reads at most 990 ASCII bytes from BOOT_ARGS.TXT.
+def validate_storage_args(args: str, *, nvme=False, auto=False):
+    """Check both the static file and Q8BStart's longest possible handoff, including NUL."""
     if not args.isascii() or not args.isprintable() or len(args) > 990:
-        raise SystemExit("Resident boot arguments would be truncated or changed by Q8BStart")
+        raise ValueError("Resident boot arguments would be truncated or changed by Q8BStart")
+    if type(auto) is not bool or type(nvme) is not bool or (auto and nvme):
+        raise ValueError("Select either automatic storage or explicit NVMe")
+    selectors = [word for word in args.split()
+                 if word.partition("=")[0] in {"q8b-disk", "q8b-nvme", "q8b-nsid", "q8b-rtc", "q8b-boot"}]
+    selector = AUTO_DISK_ARG if auto else NVME_ARG
+    expected = [selector] if auto or nvme else []
+    if selectors != expected:
+        raise ValueError("Missing, duplicate or conflicting Q8B storage selector or firmware argument")
+    if auto or nvme:
+        # The NVMe path replaces just the selector in place. UFS drops it
+        # and only appends the boot attempt, which always fits the static cap.
+        length = len(args) - len(selector) + len(NVME_ARG)
+        if length + len(NVME_SUFFIX) >= 1024:
+            raise ValueError("NVMe arguments must leave room for the RTC, NSID and boot attempt")
+
+
+def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, video=False, legacy=False,
+                       nvme=False, auto=False):
+    try:
+        validate_storage_args(args, nvme=nvme, auto=auto)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
     words = args.split()
     keys = {word.partition("=")[0] for word in words}
     if type(gpu_mode) is not int or gpu_mode not in RESIDENT_PROFILES.values():
         raise SystemExit("Unsupported resident graphics mode")
     graphics = graphics_args(gpu_mode, dpu_mode)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
-                 "exc-name", "q8b-ram", "q8b-rtc", "q8b-boot", "q8b-commission", "q8b-login-trace",
+                 "exc-name", "q8b-ram", "q8b-commission", "q8b-login-trace",
                  "login-log", "q8b-audio", "lab"} | RADIO_SELECTORS
     if gpu_mode == 4 and not legacy:
         storage = f"q8b-apfs=1 log-reserve={FULL.log_reserve_mib}"
@@ -204,22 +229,17 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     else:
         storage = "data-init-empty=1 log-reserve=1024"
         forbidden.add("q8b-apfs")
-    if nvme:
+    if auto or nvme:
         if gpu_mode != 4 or legacy:
-            raise SystemExit("NVMe requires the native APFS profile")
-        if len(args) + len(NVME_SUFFIX) >= 1024:
-            raise SystemExit("NVMe arguments must leave room for the RTC, namespace and boot attempt")
-        storage += " q8b-nvme=1"
-    else:
-        forbidden.add("q8b-nvme")
+            raise SystemExit("Automatic storage and NVMe require the native APFS profile")
+        if "native-ufs-probe" in keys and "native-ufs-probe=0" not in words:
+            raise SystemExit("Q8BStart rejects storage probes on automatic and NVMe images")
     if dpu_mode:
         forbidden.add("offline-legacy-transfer")
     else:
         forbidden.update(("q8b-dpu", "vmm-hide"))
     if gpu_mode == 4:
-        allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid", "q8b-dpu", "q8b-apfs"}
-        if nvme:
-            allowed.add("q8b-nvme")
+        allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid", "q8b-dpu", "q8b-apfs", "q8b-nvme", "q8b-disk"}
         forbidden.update(key for key in keys if key.startswith("q8b-") and key not in allowed)
         forbidden.update(("serial", "q8s", "autoreset-clean", "boot-ui-trace", "boot-ui-focus3",
                           "diag-export", "exec-log", "storage-probe"))

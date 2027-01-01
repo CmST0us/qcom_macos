@@ -1,5 +1,6 @@
 """OS-1 release checks using synthetic files and the existing resident M5 stage fixture."""
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 import hashlib
 import importlib.util
 import io
@@ -39,7 +40,7 @@ class Release(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.release = Path(directory.name)
-        self.cfg = esp.image_config(release_verify.CONFIG, 3)
+        self.cfg = esp.image_config(release_verify.LEGACY_CONFIG, 3)
         self.info = dict(
             target="q8b-macos27-edl-adreno-host-usb-dpu3-vpu", layout="standalone", boot_mode="auto",
             boot_profile="adreno-metal", usb_fastboot=True, userdata_linked=False, lun=0, sector_size=4096,
@@ -125,6 +126,27 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "image_sectors"):
             self.check_files()
 
+    def test_ufs_plan_binds_transport_to_target_and_requires_full_storage(self):
+        storage = dict(edl.FULL.store(), kernel_sha256="a" * 64, os_sha256="b" * 64)
+        self.info.update(layout_version=edl.LAYOUT_VERSION, partitions=edl.FULL.partitions(), storage=storage)
+        release_verify.install_plan(self.cfg, self.info)
+        with patch.dict(storage, transport="auto"), self.assertRaisesRegex(ValueError, "transport"):
+            release_verify.install_plan(self.cfg, self.info)
+        cfg = esp.image_config(release_verify.CONFIG, 3)
+        self.info["target"] = "q8b-macos27-adreno-host-usb-dpu3-vpu"
+        with self.assertRaisesRegex(ValueError, "transport"):
+            release_verify.install_plan(cfg, self.info)
+        storage["transport"] = "auto"
+        release_verify.install_plan(cfg, self.info)
+        for key in tuple(storage):
+            with self.subTest(missing=key), patch.dict(storage), self.assertRaises(ValueError):
+                del storage[key]
+                release_verify.install_plan(cfg, self.info)
+        for field, value in (("transport", "nvme"), ("data_pages", float(edl.FULL.data_pages)),
+                             ("data_uuid", "seed"), ("os_sha256", "bad"), ("unknown", 0)):
+            with self.subTest(field=field), patch.dict(storage, {field: value}), self.assertRaises(ValueError):
+                release_verify.install_plan(cfg, self.info)
+
     def test_rehashed_programs_and_patches_cannot_change_writes(self):
         for name, replacements in (
             ("rawprogram0.xml", (
@@ -165,27 +187,151 @@ class Release(unittest.TestCase):
                 self.check_files()
             path.write_bytes(original)
 
-    def build_resident_esp(self):
+    def prepare_native_stage(self, stage):
+        from extract_raw_windows import inputs
+
+        _, windows, policies = inputs()
+        index = struct.pack("<8s9Q", b"VROOTB01", 1, 3, 1712, 80, 544, 624, 544, 1168, 544)
+        vroot = index + b"".join(policies[w.name]["manifest.header.bin"] for w in windows)
+        kernel = (stage / "kernel.macho").read_bytes() + b" ".join(release_verify.policy.NVME_MARKERS)
+        kernel += b" q8b-boot\0" + policies["OS"]["trusted-key.bin"]
+        manifest = stage / "manifest.json"
+        info = json.loads(manifest.read_bytes())
+        for name, data in (("kernel.macho", kernel), ("kernel.macho.vroot", vroot)):
+            (stage / name).write_bytes(data)
+            info["files"][name] = dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        manifest.write_text(json.dumps(info))
+        return windows, policies
+
+    def build_resident_esp(self, transport=None):
         usb = {"usb.efi": b"recovery", "usb.dtb": b"board"}
         pins = {name: (name, hashlib.sha256(data).hexdigest()) for name, data in usb.items()}
         initramfs = runpy.run_path(str(release_verify.ROOT / "scripts/10-firmware/usb-fastboot.py"))["initramfs"]
         stage_fixture = adreno_stage_fixture(usb_host=True, dpu_mode=3, video=True)
         with redirect_stdout(io.StringIO()), stage_fixture as (stage, _, _):
             firmware = stage.parent
-            files = {"Q8BStart.efi": efi_fixture("[Q8BStart]".encode("utf-16le")),
+            start = "[Q8BStart]".encode("utf-16le")
+            if transport:
+                self.roots = self.prepare_native_stage(stage)
+                start += b"BootHealth: accepted" + UUID(edl.FULL.partitions()[-1]["guid"]).bytes_le
+                start += b"[Q8BStart] storage=auto" if transport == "auto" else b"[Q8BStart] NVMe nsid="
+            files = {"Q8BStart.efi": efi_fixture(start),
                      "Q8BFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
-                     "DarwinBoot.efi": efi_fixture(b"DARWINBOOT"), "usb.cpio.gz": initramfs(b"init"), **usb}
+                     "DarwinBoot.efi": efi_fixture(b"DARWINBOOT"),
+                     "usb.cpio.gz": initramfs(b"cannot clear standalone boot counter"), **usb}
             for name, content in files.items():
                 (firmware / name).write_bytes(content)
             image = self.release / "esp.img"
-            args = SimpleNamespace(config=release_verify.CONFIG, dpu=3, video=True, usb_host=True, out=image,
-                                   stage_dir=stage, firmware_dir=firmware, usb_dir=firmware)
+            config = release_verify.CONFIG if transport == "auto" else release_verify.LEGACY_CONFIG
+            args = SimpleNamespace(config=config, dpu=3, video=True, usb_host=True, out=image, stage_dir=stage,
+                                   firmware_dir=firmware, usb_dir=firmware, auto_storage=transport == "auto",
+                                   nvme=transport == "nvme")
             esp.build_esp(args, firmware)
             meta = json.loads(image.with_suffix(".json").read_bytes())
+        if transport:
+            self.info = meta
+        else:
             image.with_suffix(".json").unlink()
-        self.info["native_graphics"] = meta["native_graphics"]
-        self.info["storage"].update(meta["storage"])
+            self.info["native_graphics"] = meta["native_graphics"]
+            self.info["storage"].update(meta["storage"])
         return image, pins
+
+    def test_same_auto_esp_in_ufs_bundle_and_nvme_install(self):
+        import apfs_partition
+        import shngroot
+
+        with patch.object(sys, "path", [str(release_verify.ROOT / "scripts/40-deploy"), *sys.path]):
+            nvme = importlib.import_module("install-nvme")
+        image, pins = self.build_resident_esp("auto")
+        receipt = image.with_suffix(".json")
+        original = receipt.read_bytes()
+        system = self.release / shngroot.IMAGE
+        # Keep the real signed ESP policies and scale the synthetic SHNGROOT to one MiB.
+        layout = replace(edl.FULL, root_blocks=esp.ALIGN)
+        header = bytearray(shngroot.layout(self.roots[0])[0])
+        struct.pack_into("<Q", header, 16, layout.root_blocks * edl.BLOCK)
+        header[-32:] = hashlib.sha256(header[:-32]).digest()
+        system.write_bytes(header.ljust(layout.root_blocks * edl.BLOCK, b"\0"))
+        digest = esp.sha256_file(system)
+        bundle = self.release / "ufs"
+        bundle.mkdir()
+        data = self.release / edl.DATA_IMAGE
+        data.write_bytes(b"Data fixture")
+        args = SimpleNamespace(config=release_verify.CONFIG, dpu=3, video=True, usb_host=True, usb_fastboot=True,
+                               esp_image=image, userdata_image=system, data_image=data, out_dir=bundle)
+        tools = {name: name.encode() for name in edl.TOOL_PINS}
+
+        def install_files(directory, data_image):
+            files = {**edl.install_files(), **tools, edl.DATA_IMAGE: data_image.read_bytes()}
+            for name, content in files.items():
+                (directory / name).write_bytes(content)
+            return list(files)
+
+        with (patch.dict(sys.modules, {"verify-resident-release": release_verify}),
+              patch.multiple(edl, FULL=layout, TOOL_PINS={k: hashlib.sha256(v).hexdigest() for k, v in tools.items()},
+                             write_install_files=install_files),
+              patch.multiple(release_verify, FULL=layout, ROOT_SECTORS=layout.root_blocks, USB_BLOBS=pins),
+              patch.multiple(shngroot, IMAGE_SHA256=digest, layout=lambda windows: (header, {})),
+              patch.object(apfs_partition, "validate_image"),
+              patch.multiple(nvme, FULL=layout, IMAGE_SHA256=digest)):
+            edl.build_bundle(args, bundle)
+            release = release_verify.read_manifest(bundle)
+            self.assertEqual(release["target"], "q8b-macos27-adreno-host-usb-dpu3-vpu")
+            self.assertEqual(release["sha256"]["esp.img"], self.info["sha256"])
+            self.assertEqual(release["storage"], dict(self.info["storage"], **layout.store(),
+                                                      os_sha256=self.roots[0][0].sha256))
+            with self.assertRaisesRegex(ValueError, "esp.json"):
+                release_verify.verify_boot(image, release, 512, root_policies=self.roots, nvme=True)
+            with patch.object(nvme.runpy, "run_path", return_value=vars(release_verify)):
+                checked = nvme.verify_media(system, image, full_hash=True)
+            self.assertEqual(set(checked), {system, image, receipt})
+            self.assertEqual(receipt.read_bytes(), original)
+
+    def test_automatic_storage_requires_matching_fat_selector_loader_and_license(self):
+        image, pins = self.build_resident_esp("auto")
+        with patch.dict(release_verify.USB_BLOBS, pins):
+            def verify():
+                return release_verify.verify_boot(image, self.info, 512, root_policies=self.roots)
+
+            def copy(name, data):
+                esp.run_mtools(["mcopy", "-o", "-i", str(image), "-", "::/EFI/" + name], data)
+
+            self.assertTrue(verify())
+            storage = self.info["storage"]
+            for extra in (dict(os_sha256="0" * 64), edl.FULL.store(), dict(transport="nvme")):
+                with self.subTest(extra=extra), patch.dict(storage, extra), self.assertRaises(SystemExit):
+                    verify()
+            graphics = self.info["native_graphics"]
+            args = graphics["boot_args"]
+            for selector in ("", "q8b-nvme=1", "q8b-disk=auto q8b-nsid=1", "q8b-disk=auto q8b-disk=auto"):
+                changed = args.replace("q8b-disk=auto", selector)
+                copy("Q8B/BOOT_ARGS.TXT", changed.encode())
+                with self.subTest(selector=selector), patch.dict(graphics, boot_args=changed), self.assertRaises(SystemExit):
+                    verify()
+            copy("Q8B/BOOT_ARGS.TXT", args.encode())
+            copy("Q8B/NVME-LICENSE.TXT", b"truncated")
+            with self.assertRaisesRegex(ValueError, "许可"):
+                verify()
+            copy("Q8B/NVME-LICENSE.TXT", esp.NVME_LICENSE.read_bytes())
+            stale = edl.read_efi_file(image, "Q8B/Q8BStart.efi").replace(b"storage=auto", b"NVMe nsid=")
+            for name in ("Q8B/Q8BStart.efi", "BOOT/BOOTAA64.EFI"):
+                copy(name, stale)
+            with self.assertRaisesRegex(ValueError, "storage=auto"):
+                verify()
+            with image.open("r+b") as stream:
+                stream.seek(32)
+                stream.write(struct.pack("<I", (image.stat().st_size // 512) - 1))
+            with self.assertRaisesRegex(ValueError, "FAT32"):
+                edl.validate_adreno_esp(image, self.info, **release_verify.PROFILE)
+
+    def test_static_nvme_is_bound_to_its_consumer_and_selector(self):
+        image, pins = self.build_resident_esp("nvme")
+        with patch.dict(release_verify.USB_BLOBS, pins):
+            self.assertTrue(release_verify.verify_boot(image, self.info, 512, root_policies=self.roots, nvme=True))
+            with self.assertRaises(SystemExit):
+                release_verify.verify_boot(image, self.info, 512, root_policies=self.roots)
+            with patch.dict(self.info["storage"], transport="auto"), self.assertRaises(SystemExit):
+                release_verify.verify_boot(image, self.info, 512, root_policies=self.roots, nvme=True)
 
     def test_reject_counter_and_mixed_health_versions(self):
         image, pins = self.build_resident_esp()

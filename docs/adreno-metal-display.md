@@ -69,7 +69,7 @@ make Q8B_BACKEND=host GPU_MODE=4 adreno-runtime
 
 首次使用 `adreno-firmware` 从已连接开发板只读导入 GMU、SQE 和签名 ZAP，按[固件清单](../scripts/20-kernel/adreno_firmware.py)检查型号、大小和 SHA-256。后续可复用 `Q8B_DL_DIR` 下的 `q8b-adreno` 缓存。内核位于 `build/adreno/unixnu`，构建收据位于 `build/adreno/nativemetal/bundle-receipt.json`。
 
-选择 `q8b_macos27_edl_adreno_defconfig` 后，`make -j1 Q8B_BACKEND=host kernel adreno-runtime` 使用该内核和原生插件。编译器将临时补丁目录映射为稳定的相对调试路径。同机重复构建时，可比较 `build/adreno/unixnu/q8b/macos-27.3-26C5035r/q8b_macos/kernel/kernel.macho`、插件收据以及 `build/adreno/native-runtime/` 下的 addon 和信任模块摘要。
+选择 `q8b_macos27_adreno_defconfig` 后，`make -j1 Q8B_BACKEND=host kernel adreno-runtime` 使用该内核和原生插件。编译器将临时补丁目录映射为稳定的相对调试路径。同机重复构建时，可比较 `build/adreno/unixnu/q8b/macos-27.3-26C5035r/q8b_macos/kernel/kernel.macho`、插件收据以及 `build/adreno/native-runtime/` 下的 addon 和信任模块摘要。
 
 | `GPU_MODE` | 一次性试验 | 运行组件 |
 | --- | --- | --- |
@@ -161,24 +161,24 @@ make desktop-verify CAPTURE_TAG=m3b-72765e2d
 
 ## 独立 EDL 和 Fastboot 包
 
-使用独占 LUN 0 的专用安装目标。先按 [USB Fastboot](../README.md#q8b-usb-fastboot) 准备救援输入，按[构建说明](../README.md#构建)准备固件与系统镜像。`make -j1 Q8B_BACKEND=docker os-release` 生成含 VPU、USB-A 键鼠、USB-C 救援和 DPU 异步翻页的[个人安装包](../README.md#安装与更新)。独占盘布局和交付包用 [GPT v3](../README.md#独占-ufs-的-gpt-v3) 与[装机回读](../README.md#独占盘装机取证)核验。
+使用独占 LUN 0 的专用安装目标。先按 [USB Fastboot](../README.md#q8b-usb-fastboot) 准备救援输入，按[构建说明](../README.md#构建)准备固件与系统镜像。`make -j1 Q8B_BACKEND=docker ufs-release` 生成含 VPU、USB-A 键鼠、USB-C 救援和 DPU 异步翻页的[个人安装包](../README.md#安装与更新)。独占盘布局和交付包用 [GPT v3](../README.md#独占-ufs-的-gpt-v3) 与[装机回读](../README.md#独占盘装机取证)核验。
 
 12,256 MiB 的固定窗口使用 `vm_compressor=2 vm_compression_limit=294912 vm_max_num_swap_files=1 kern.compressor_pool_multiplier=3`。按 16 KiB 页计算，压缩池上限为 4.5 GiB。试启动和常驻构建共用这组参数。若串口停在 `Exit EBS`，先确认早期日志当前扇区和 SHLOG001 的本轮回执，参考[实机记录](./milestones.md#启动与发布)。
 
 ```sh
-export Q8B_CONFIG=q8b_macos27_edl_adreno_defconfig
+export Q8B_CONFIG=q8b_macos27_adreno_defconfig
 export USB_HOST=1 Q8B_USB_FASTBOOT=1 DPU_MODE=3 VIDEO_CODEC=1
 make Q8B_BACKEND=docker test-adreno-resident-policy
-make -j1 Q8B_BACKEND=docker os-release
+make -j1 Q8B_BACKEND=docker ufs-release
 make Q8B_BACKEND=docker qemu-smoke
 make Q8B_BACKEND=docker qemu-usb-boot
 make Q8B_BACKEND=docker qemu-fastboot
-cd out/release/q8b-macos27-edl-adreno-host-usb-dpu3-vpu
+cd out/release/q8b-macos27-adreno-host-usb-dpu3-vpu-ufs
 shasum -a 256 -c SHA256SUMS
 ./flash-edl.sh --dry-run
 ./flash-fastboot.sh --dry-run
 ```
 
-`DPU_MODE=3` 会为暂存目录、ESP 镜像目录和独立包追加 `-dpu3`，同步模式用 `DPU_MODE=2` 和 `-dpu2`。同一配置须贯穿构建、验收和刷写。选择 `DPU_MODE=0` 时对应 `q8b-macos27-edl-adreno-host-usb`。选择 `DPU_MODE=1` 或 `AQUA_MOTION=1` 仅用于限时试验。
+`DPU_MODE=3` 会为暂存目录、ESP 镜像目录和独立包追加 `-dpu3`，同步模式用 `DPU_MODE=2` 和 `-dpu2`。同一配置须贯穿构建、验收和刷写。选择 `DPU_MODE=0` 时对应 `q8b-macos27-adreno-host-usb`。选择 `DPU_MODE=1` 或 `AQUA_MOTION=1` 仅用于限时试验。
 
 常驻 `adreno-metal` 固定 `q8b-gpu=4 q8b-metal=2 q8b-apfs=1 data-persist=2`，使用 `AUTO_BOOT.FLAG` 启动。正式 addon 共 6 个文件，包括挂载工具、发布标记和签名原生插件的 4 个文件。首装时将稀疏 APFS 写入完整 Data 分区，开机后由板端设置助理创建账户。既有[板端建账记录](./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间)来自 GPT v2。

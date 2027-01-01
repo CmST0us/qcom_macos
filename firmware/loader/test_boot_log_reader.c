@@ -48,6 +48,7 @@ struct nvme_path {
 struct device {
     struct device_path path;
     struct nvme_path nvme;
+    UINT8 custom[160];
     EFI_DEVICE_PATH_PROTOCOL *base;
     EFI_BLOCK_IO_MEDIA media;
     EFI_BLOCK_IO_PROTOCOL io;
@@ -65,7 +66,7 @@ static struct boot_log_fixture {
     UINT64 relative, absolute_4k;
     EFI_STATUS locate_status, allocate_status, read_status;
     unsigned reads, gpt_reads, change_after;
-    int nvme;
+    int nvme, automatic;
 } fixture;
 static UINT8 raw[4096];
 static struct boot_log_media observed;
@@ -194,7 +195,7 @@ static EFI_STATUS attempt(void) {
     _Alignas(16) UINT8 output[sizeof(raw) + 2];
     memset(output, 0xa5, sizeof(output));
     UINT64 first_lba = UINT64_MAX;
-    observed = (struct boot_log_media){.nvme = fixture.nvme};
+    observed = (struct boot_log_media){.nvme = fixture.nvme, .automatic = fixture.automatic};
     EFI_STATUS status = read_boot_log(&services, &esp, output + 1, &first_lba, &observed);
     assert(!fixture.pool && !fixture.handles);
     if (status == EFI_SUCCESS) {
@@ -235,6 +236,7 @@ static EFI_STATUS read_namespace(EFI_BLOCK_IO_PROTOCOL *io, UINT32 id, UINT64 lb
         assert(fixture.gpt_reads == 2);
         EFI_STATUS status = read_blocks(io, id, lba, bytes, buffer);
         if (fixture.change_after == 3) disk.media.MediaId++;
+        if (fixture.change_after == 4) esp.media.MediaId++;
         return status;
     }
     assert(bytes == TABLE_BYTES + disk.media.BlockSize);
@@ -339,6 +341,191 @@ static void test_j3_path(void) {
     assert(boot_log_namespace(&part, &media));
     path[42] = 1;
     assert(!boot_log_namespace(&part, &media));
+}
+
+static void set_prefix(struct device *dev, const UINT8 *prefix, UINTN length) {
+    assert(length + sizeof(dev->path.hd) + sizeof(dev->path.end) <= sizeof(dev->custom));
+    memcpy(dev->custom, prefix, length);
+    if (dev->media.LogicalPartition) {
+        memcpy(dev->custom + length, &dev->path.hd, sizeof(dev->path.hd));
+        length += sizeof(dev->path.hd);
+    }
+    const EFI_DEVICE_PATH_PROTOCOL end = {END_DEVICE_PATH_TYPE, 0xff, {4, 0}};
+    memcpy(dev->custom + length, &end, sizeof(end));
+    dev->base = (void *)dev->custom;
+}
+
+static void set_disk_prefix(const UINT8 *prefix, UINTN size) {
+    set_prefix(&disk, prefix, size);
+    set_prefix(&esp, prefix, size);
+    set_prefix(&macos_system, prefix, size);
+    set_prefix(&macos_data, prefix, size);
+    set_prefix(&log_partition, prefix, size);
+}
+
+static void setup_auto(UINT32 sector, int nvme) {
+    /* Equal capacities give both transports exactly the same extents.
+     * Only the disk GUID differs between the two GPTs. */
+    setup_nvme(sector, 31246336ULL * 4096);
+    fixture.automatic = 1;
+    fixture.nvme = 0;
+    if (nvme) return;
+    static const UINT8 lun_guid[16] = {
+        0x38, 0x51, 0x4e, 0x8a, 0x00, 0x42, 0x41, 0x4d, 0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32
+    };
+    memcpy(primary + 56, lun_guid, sizeof(lun_guid));
+    memcpy(backup + TABLE_BYTES + 56, lun_guid, sizeof(lun_guid));
+    sign_header(primary, primary + sector);
+    sign_header(backup + TABLE_BYTES, backup);
+    static const UINT8 ufs[] = {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 1, 0};
+    set_disk_prefix(ufs, sizeof(ufs));
+}
+
+static void test_auto_disk(UINT32 sector, int nvme) {
+    setup_auto(sector, nvme);
+    assert(attempt() == EFI_SUCCESS && fixture.gpt_reads == 2);
+    assert(observed.valid_esp && observed.verified && observed.nvme == nvme);
+    assert(observed.nsid == (nvme ? 7u : 0u) && observed.block_size == sector);
+    assert(observed.last_lba == 31246336ULL * (4096 / sector) - 1);
+    setup_auto(sector, nvme);
+    fixture.count = 3; /* Firmware publishes only the ESP and the disk. */
+    assert(attempt() == EFI_SUCCESS);
+    setup_auto(sector, nvme);
+    fixture.count = 2; /* A different disk and the ESP. */
+    reject_before_read();
+    setup_auto(sector, nvme);
+    fixture.devices[1] = &other; /* Loaded image handle missing from Block I/O. */
+    reject_before_read();
+    setup_auto(sector, nvme);
+    fixture.devices[fixture.count++] = &disk;
+    reject_before_read();
+    setup_auto(sector, nvme);
+    fixture.devices[fixture.count++] = &esp;
+    reject_before_read();
+    setup_auto(sector, nvme);
+    fixture.devices[fixture.count++] = &macos_data;
+    reject_before_read();
+    setup_auto(sector, nvme);
+    disk.media.RemovableMedia = TRUE;
+    reject_before_read();
+    setup_auto(sector, nvme);
+    esp.media.RemovableMedia = TRUE;
+    reject_before_read();
+    setup_auto(sector, nvme);
+    ((UINT8 *)disk.base)[5]++;
+    reject_before_read();
+    setup_auto(sector, nvme);
+    ((UINT8 *)macos_system.base)[(nvme ? 22 : 12) + sizeof(HARDDRIVE_DEVICE_PATH) + 1] = 1;
+    reject_before_read();
+    setup_auto(sector, nvme);
+    ((UINT8 *)log_partition.base)[(nvme ? 22 : 12) + 24] ^= 1; /* Signature */
+    reject_before_read();
+    setup_auto(sector, nvme);
+    ((UINT8 *)esp.base)[(nvme ? 22 : 12) + 8]++; /* ESP first LBA */
+    reject_before_read();
+    setup_auto(sector, nvme);
+    primary[56] ^= 1;
+    sign_header(primary, primary + sector);
+    reject_before_read();
+    assert(fixture.gpt_reads == 1 && !observed.verified);
+    setup_auto(sector, nvme);
+    backup[256] ^= 1; /* Re-sign a non-APFS Data type. */
+    sign_header(backup + TABLE_BYTES, backup);
+    reject_before_read();
+    assert(fixture.gpt_reads == 2 && !observed.verified);
+    setup_auto(sector, nvme);
+    fixture.change_after = 4;
+    assert(attempt() == BOOT_LOG_MEDIA_CHANGED && !observed.verified);
+    setup_auto(sector, nvme);
+    fixture.read_status = EFI_TIMEOUT;
+    assert(attempt() == EFI_TIMEOUT && observed.verified && fixture.reads == 1);
+    setup_auto(sector, nvme);
+    fixture.read_status = BOOT_LOG_NO_MEDIA;
+    assert(attempt() == BOOT_LOG_NO_MEDIA && !observed.verified);
+}
+
+static void test_auto_paths(void) {
+    const UINT8 virtio_pci[] = {2, 1, 12, 0, 0xd0, 0x41, 3, 0x0a, 0, 0, 0, 0, 1, 1, 6, 0, 0, 5};
+    const UINT8 virtio_mmio[] = {1, 4, 28, 0, 0x9e, 0xca, 0x7d, 0x83, 0x74, 0xe8, 0x82, 0x4d,
+                                 0xb2, 0x9a, 0x23, 0xfe, 0x0e, 0x23, 0xd1, 0xe2, 0, 0x3e, 0, 0x0a, 0, 0, 0, 0};
+    const UINT8 private_ufs[20] = {1, 4, 20, 0, 0x42, 0x63};
+    const UINT8 j3[60] = {
+        1, 4, 20, 0, 0x66, 0x86, 0x07, 0xbb, 0xad, 0xc0, 0x1e, 0x41,
+        0x98, 0x18, 0x3a, 0xc5, 0xe7, 0x68, 0x0b, 0x47,
+        2, 1, 12, 0, 0xd0, 0x41, 8, 0x0a, 2, 0, 0, 0,
+        1, 1, 6, 0, 0, 0, 1, 1, 6, 0, 0, 0, 3, 0x17, 16, 0, 7
+    };
+    setup_auto(4096, 1);
+    set_disk_prefix(j3, sizeof(j3));
+    assert(attempt() == EFI_SUCCESS && observed.verified && observed.nsid == 7);
+    setup_auto(4096, 1);
+    set_disk_prefix(j3, sizeof(j3));
+    disk.custom[19]++;
+    reject_before_read();
+    setup_auto(512, 1);
+    UINT8 pci_nvme[sizeof(virtio_pci) + 16];
+    memcpy(pci_nvme, virtio_pci, sizeof(virtio_pci));
+    memcpy(pci_nvme + sizeof(virtio_pci), j3 + sizeof(j3) - 16, 16);
+    set_disk_prefix(pci_nvme, sizeof(pci_nvme));
+    assert(attempt() == EFI_SUCCESS && observed.verified && observed.nsid == 7);
+    setup_auto(512, 0);
+    set_disk_prefix(virtio_pci, sizeof(virtio_pci));
+    assert(attempt() == EFI_SUCCESS && observed.verified && !observed.nvme);
+    setup_auto(512, 0);
+    set_disk_prefix(virtio_mmio, sizeof(virtio_mmio));
+    assert(attempt() == EFI_SUCCESS && observed.verified && !observed.nvme);
+    setup_auto(4096, 0);
+    set_disk_prefix(private_ufs, sizeof(private_ufs));
+    assert(attempt() == EFI_SUCCESS && observed.verified && !observed.nvme);
+    setup_auto(4096, 0);
+    set_disk_prefix(private_ufs, sizeof(private_ufs));
+    disk.custom[19]++;
+    reject_before_read();
+    setup_auto(4096, 0);
+    disk.media.LastBlock++; /* Rounding to MiB would hide this change. */
+    reject_before_read();
+    assert(!fixture.gpt_reads);
+    setup_auto(4096, 1);
+    set_disk_prefix(private_ufs, sizeof(private_ufs)); /* NVMe GPT on a UFS path */
+    reject_before_read();
+    assert(fixture.gpt_reads == 1);
+    const UINT8 nvme[22] = {1, 1, 6, 0, 0, 4, 3, 0x17, 16, 0, 7};
+    setup_auto(4096, 0);
+    set_disk_prefix(nvme, sizeof(nvme));
+    reject_before_read();
+    assert(fixture.gpt_reads == 1 && observed.nvme);
+    setup_auto(4096, 1);
+    esp.nvme.nsid = disk.nvme.nsid = 0;
+    reject_before_read();
+    setup_auto(4096, 1);
+    other.nvme.nsid = disk.nvme.nsid;
+    other.nvme.eui++;
+    reject_before_read();
+    setup_full(4096);
+    fixture.automatic = 1; /* Matching HD() siblings alone cannot prove the parent GPT. */
+    reject_before_read();
+    setup(4096);
+    fixture.automatic = 1; /* No fallback to a legacy userdata window. */
+    reject_before_read();
+
+    static const struct { UINTN size; UINT8 bytes[40]; } invalid[] = {
+        {6, {3, 0x19, 6, 0, 0, 0}}, /* Short-form UFS */
+        {12, {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 1, 1}}, /* LUN 1 */
+        {12, {1, 1, 6, 0, 0, 4, 3, 5, 6, 0, 0, 0}}, /* USB */
+        {12, {1, 1, 6, 0, 0, 4, 3, 0x17, 6, 0, 0, 0}}, /* Short NVMe */
+        {12, {1, 1, 6, 0, 0, 4, 4, 4, 6, 0, 0, 0}}, /* FilePath */
+        {18, {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 1, 0, 3, 0x19, 6, 0, 1, 0}},
+        {28, {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 1, 0, 3, 0x17, 16, 0, 7}},
+        {28, {1, 1, 6, 0, 0, 4, 3, 0x17, 16, 0, 7, [22] = 3, 0x19, 6, 0, 1, 0}},
+        {38, {1, 1, 6, 0, 0, 4, 3, 0x17, 16, 0, 7, [22] = 3, 0x17, 16, 0, 7}},
+        {16, {1, 4, 16, 0}} /* Truncated VenHw */
+    };
+    for (UINTN i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        setup_auto(4096, 0);
+        set_disk_prefix(invalid[i].bytes, invalid[i].size);
+        reject_before_read();
+        assert(!observed.valid_esp && !fixture.gpt_reads);
+    }
 }
 
 static void test_nvme(UINT32 sector) {
@@ -707,10 +894,15 @@ int main(void) {
     test_dedicated_log(4096);
     test_dedicated_log(512);
     test_j3_path();
+    test_auto_paths();
+    for (int nvme = 0; nvme <= 1; nvme++) {
+        test_auto_disk(4096, nvme);
+        test_auto_disk(512, nvme);
+    }
     test_nvme(4096);
     test_nvme(512);
     test_bounds();
     test_errors();
-    puts("PASS: NVMe namespace, both GPTs, UFS dedicated and legacy logs, aligned 4K/512 reads and failures");
+    puts("PASS: auto and legacy UFS/NVMe, complete ESP paths, both GPTs, aligned 4K/512 reads and failures");
     return 0;
 }

@@ -228,6 +228,46 @@ class CaptureTests(unittest.TestCase):
             with patch.dict(self.inputs["next"], {"store.bin": bad}):
                 self.cli(*args, passed=False)
 
+    def test_auto_fixed_disk_capture_uses_installed_args_and_rejects_transport_leaks(self):
+        self.native_capture()
+        files = self.fat["first"]
+        files["BOOT_ARGS.TXT"] = (NATIVE_ARGS + " q8b-disk=auto\n").encode()
+        files["XNU_PREBOOT.LOG"] = b"[Q8BStart] storage=auto\r\n" + files["XNU_PREBOOT.LOG"]
+        self.assertEqual(self.cli("--capture", "first")["mode"], "resume")
+        report = files["XNU_PREBOOT.LOG"]
+        for extra in (b"q8b-disk=auto", b"q8b-nvme=1", b"q8b-nsid=1", b"q8b-rtc=1"):
+            with self.subTest(extra=extra):
+                with patch.dict(files, {"BOOT_ARGS.TXT": files["BOOT_ARGS.TXT"].rstrip() + b" " + extra}):
+                    self.cli("--capture", "first", passed=False)
+                leaked = report.replace(b" q8b-boot=", b" " + extra + b" q8b-boot=")
+                with patch.dict(files, {"XNU_PREBOOT.LOG": leaked}):
+                    self.cli("--capture", "first", passed=False)
+        legacy = esp(41)
+        legacy["BOOT_ARGS.TXT"] = (ARGS + " q8b-disk=auto").encode()
+        legacy["XNU_PREBOOT.LOG"] = b"[Q8BStart] storage=auto\r\n" + legacy["XNU_PREBOOT.LOG"]
+        with self.assertRaises(capture_verify.Invalid):
+            capture_verify.preboot(legacy, capture_verify.LEGACY)
+
+    def test_auto_nvme_capture_uses_probed_namespace_and_independent_clock(self):
+        self.native_capture()
+        files = self.fat["first"]
+        files["BOOT_ARGS.TXT"] = NATIVE_ARGS.replace(" log=1", " q8b-disk=auto log=1").encode()
+        report = files["XNU_PREBOOT.LOG"].replace(b" log=1", b" q8b-nvme=1 log=1")
+        report = report.replace(b" q8b-boot=", b" q8b-rtc=0x6b359b000000000e q8b-nsid=0x00000007 q8b-boot=")
+        files["XNU_PREBOOT.LOG"] = (b"[Q8BStart] storage=auto\r\n"
+                                    b"Q8B RTC: utc=1798675200 counter=14 zone=2047\r\n" + report)
+        result = capture_verify.preboot(files, capture_verify.FULL, nsid=7)
+        self.assertEqual(result[:2], (41, False))
+        for nsid in (None, 0, 1, 0xffffffff):
+            with self.subTest(nsid=nsid), self.assertRaises(capture_verify.Invalid):
+                capture_verify.preboot(files, capture_verify.FULL, nsid=nsid)
+        for before, after in ((b"counter=14", b"counter=15"), (b"q8b-nvme=1", b"q8b-disk=auto"),
+                              (b" q8b-nvme=1", b""), (b"q8b-nsid=0x00000007", b"q8b-nsid=0x00000006")):
+            invalid = files["XNU_PREBOOT.LOG"].replace(before, after)
+            with self.subTest(before=before), patch.dict(files, {"XNU_PREBOOT.LOG": invalid}), \
+                    self.assertRaises(capture_verify.Invalid):
+                capture_verify.preboot(files, capture_verify.FULL, nsid=7)
+
     def test_native_rejects_overlay_and_bad_header(self):
         self.native_capture()
         data, files = self.inputs["first"], self.fat["first"]

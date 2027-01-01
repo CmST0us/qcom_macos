@@ -166,10 +166,12 @@ class NvmeTransportTests(unittest.TestCase):
         for args, expected in ((["nvme-probe"], []), (["nvme-update"], ["--dry-run"]),
                                (["nvme-install", "--location", "0x20120000", "--yes"],
                                 ["--location", "0x20120000", "--yes"])):
-            with patch.object(build_cli, "run_graph") as run:
-                build_cli.dispatch(args, {})
-                self.assertEqual(run.call_args.args[0], {args[0]})
-                self.assertEqual(run.call_args.kwargs["device_args"], expected)
+            with patch.object(build_cli, "show_command") as show:
+                build_cli.dispatch([*args, "--commands"], {})
+                task = show.call_args.args[1]
+                self.assertEqual(task.name, args[0])
+                last_file = "--system" if args[0] == "nvme-update" else "--loader"
+                self.assertEqual(list(task.command[task.command.index(last_file) + 2:]), expected)
         with self.assertRaisesRegex(ValueError, "separately"):
             build_cli.dispatch(["build", "nvme-install"], {})
 

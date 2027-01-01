@@ -134,14 +134,26 @@ V3_SLOTS = (
 
 def check_ufs_plan() -> None:
     """Compare the packaged bytes and write extents with the fixed LUN 0 contract."""
+    import board_config
     from mk_edl_bundle import install_files, write_rawprogram_and_patch
     from mk_esp_image import parse_kv_config, validate_adreno_layout
     from ufs_layout import BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, PACKAGE_FILES
 
-    cfg = parse_kv_config(REPO_ROOT / "configs/q8b_macos27_edl_adreno_defconfig")
-    if LAYOUT_VERSION != 3 or cfg["Q8B_UFS_LAYOUT"] != "3" or cfg["Q8B_WANT_DATA_RAMDISK"] != "0":
-        raise ValueError("adreno-metal requires layout_version=3 and Q8B_WANT_DATA_RAMDISK=0")
-    validate_adreno_layout(cfg)
+    if board_config.RESIDENT != "q8b_macos27_adreno_defconfig" or board_config.RESIDENT_NAME != "q8b-macos27-adreno":
+        raise ValueError("The resident build must select the shared Adreno defconfig and target")
+    board = parse_kv_config(REPO_ROOT / "configs" / board_config.RESIDENT)
+    if board != dict(Q8B_TARGET_NAME="q8b-macos27-adreno", Q8B_FLASH_LAYOUT="standalone",
+                     Q8B_BOOT_PROFILE="adreno-metal", Q8B_BOOT_MODE="auto",
+                     Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0"):
+        raise ValueError("Expected the storage-independent Adreno board profile")
+    validate_adreno_layout(board)
+    cfg = board_config.ufs_config(board)
+    if LAYOUT_VERSION != 3 or cfg != dict(
+            board, Q8B_UFS_LAYOUT="3", Q8B_FLASH_METHOD="edl", Q8B_LUN0_TOTAL_SECTORS="31246336",
+            Q8B_SECTOR_SIZE="4096", Q8B_EFI_FIRST_LBA="256", Q8B_EFI_LAST_LBA="131327",
+            Q8B_USERDATA_FIRST_LBA="131328", Q8B_USERDATA_LAST_LBA="31246079", Q8B_USERDATA_BLOCKS="31114752",
+            Q8B_BOOTLOG_BLOCKS="8192", Q8B_EARLYLOG_START_LBA="16", Q8B_EARLYLOG_COUNT="240"):
+        raise ValueError("Derived UFS layout_version=3 or LUN 0 geometry differs from the model")
     files = install_files()
     primary, backup = files["gpt_main0.bin"], files["gpt_backup0.bin"]
     entries = b"".join(struct.pack("<16s16sQQQ72s", UUID(kind).bytes_le, UUID(ident).bytes_le,
@@ -204,7 +216,11 @@ def check_ufs_plan() -> None:
             "apfs.checkpoint_descriptors(nx, blocks)", "apfs.DONT_CARE", "apfs.RAW", "def _produce(", "disk.truncate(FULL.data_bytes)",
             '"newfs_apfs"', "pack_image(raw, image, FULL.data_pages)", "apfs.validate_image(candidate, FULL.data_pages)")
     ordered("scripts/lib/mk_edl_bundle.py", "def write_install_files(", "shutil.copyfile(data_image, directory / DATA_IMAGE)",
-            "validate_image(directory / DATA_IMAGE, FULL.data_pages)", "write_install_files(staged, args.data_image)",
+            "validate_image(directory / DATA_IMAGE, FULL.data_pages)", "board_config.ufs_config(image_config(",
+            "auto = validate_esp_receipt(args.esp_image, meta,",
+            'if auto != (cfg["Q8B_TARGET_NAME"] == board_config.RESIDENT_NAME)', "raise SystemExit(",
+            "validate_adreno_esp(args.esp_image, meta,", 'read_start(args.esp_image, "auto")',
+            "write_install_files(staged, args.data_image)",
             "layout_version=LAYOUT_VERSION")
     ordered("scripts/30-storage/build-install-kit.py", 'sha256_file(release / DATA_IMAGE) != info["sha256"][DATA_IMAGE]',
             "for name in (*PACKAGE_FILES,", 'if name != "userdata-root.img":')
@@ -386,6 +402,9 @@ def check_nvme_plan() -> None:
 
     errors = []
     ordered = source_order_checker("NvmeBootStorage", REPO_ROOT, errors)
+    ordered("specs/tla/NvmeBootStorage.cfg", "ControllerSafety", "BootDiskBinding", "AccessOrder")
+    ordered("scripts/40-deploy/install-nvme.py", "validate_esp_receipt(esp, info,", "nvme=True)",
+            'verifier["verify_boot"](esp, info,', "nvme=True)", "_check_inputs(before)")
     ordered("scripts/lib/nvme_install.py", "def _install_data(", 'target.put("Data invalidation"',
             'target.put("Data RAW"', 'target.put("Data NXSB"', "def deploy(",
             "old_backup = target.fetch(", "_system(target,", 'target.put("early log"',
@@ -405,6 +424,11 @@ def check_nvme_plan() -> None:
             "TRY(data_check(mode == NVME_PLAN_INSTALL))", "TRY(verify_gpt())", "message('R'",
             "boot_log_equal(confirmed, approved", "TRY(write_part(part, data))", "TRY(disk->FlushBlocks(disk))",
             "TRY(verify_gpt())", "TRY(data_check(0))", "message('F'")
+    ordered("board/drivers/ShengUfs/NativeUfs.cpp", "static bool startNvmeRoot (", "q8b_nvme_start (",
+            '!PE_parse_boot_argn ("q8b-nsid", &selected, sizeof (selected)) || selected != nsid',
+            "return false;", "gNvme = {", "bool NativeUfs::start (", 'PE_parse_boot_argn ("q8b-nvme",',
+            "nvme != 1 || probe || rootMode != 1", "return false;",
+            "if (!(nvme ? startNvmeRoot (&why) : hostBringUp (&why)))")
     ordered("board/drivers/ShengUfs/NativeUfs.cpp", "unsigned native_ufs_store_gpt_check (",
             "IOLockLock (gStoreGptLock)", "result = gNvme.gptFailure", "result = checkStoreGpt (",
             "if (result && gNvme.active ())", "__atomic_store_n (&gNvme.gptFailure, result",
@@ -531,6 +555,7 @@ def check_native_io() -> None:
 
 def check_apfs_payload() -> None:
     """Exercise the resident policy with no seed, then inject one stale field or selector at a time."""
+    import mk_edl_bundle as edl
     import mk_esp_image as esp
     import resident_package_policy as policy
 
@@ -562,6 +587,38 @@ def check_apfs_payload() -> None:
     must_reject("APFS selector on legacy media", policy.validate_boot_args, legacy + " q8b-apfs=1",
                 gpu_mode=4, legacy=True)
 
+    # The transport-neutral stage becomes a portable ESP only at FAT publication.
+    auto = args + " q8b-disk=auto"
+    explicit = args + " q8b-nvme=1"
+    policy.validate_boot_args(auto, gpu_mode=4, auto=True)
+    policy.validate_boot_args(explicit, gpu_mode=4, nvme=True)
+    for invalid in (args, explicit, args + " q8b-disk=nvme", auto + " q8b-disk=auto",
+                    auto + " q8b-nvme=0", auto + " q8b-nvme=1", auto + " q8b-nsid=7",
+                    auto + " q8b-rtc=1", auto + " q8b-boot=1"):
+        must_reject(f"automatic ESP selectors {invalid[len(args):]!r}", policy.validate_boot_args,
+                    invalid, gpu_mode=4, auto=True)
+    must_reject("automatic selector in the shared stage", policy.validate_boot_args, auto, gpu_mode=4)
+    must_reject("automatic selector on legacy media", policy.validate_boot_args,
+                legacy + " q8b-disk=auto", gpu_mode=4, auto=True, legacy=True)
+    # Count the replaced selector, longest firmware suffix and terminating NUL independently.
+    suffix = " q8b-rtc=0x0000000000000000 q8b-nsid=0x00000007 q8b-boot=0x0000000000000001"
+    limit = 1023 - len(suffix) + len("q8b-disk=auto") - len("q8b-nvme=1")
+    boundary = (auto + " pad=").ljust(limit, "x")
+    policy.validate_boot_args(boundary, gpu_mode=4, auto=True)
+    must_reject("truncated automatic handoff", policy.validate_boot_args, boundary + "x", gpu_mode=4, auto=True)
+
+    storage = dict(transport="auto", data_mode="native-apfs", kernel_sha256="a" * 64)
+    for nvme in (False, True):
+        if not edl.validate_native_storage(storage, nvme=nvme):
+            raise ValueError("Both installers must accept the same automatic ESP receipt")
+        for stale in (dict(storage, kernel_sha256=""), dict(storage, data_mode="ram"),
+                      dict(storage, store_first_lba=DATA_FIRST), dict(storage, nsid=7)):
+            try:
+                edl.validate_native_storage(stale, nvme=nvme)
+            except ValueError:
+                continue
+            raise ValueError("Installer accepted invalid automatic ESP storage metadata")
+
     markers = (b"Q8B UFS layout v3", b"Q8B native APFS Data")
     kernel = b"\0".join((*markers, b"q8b-apfs", b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BEthernet",
                          b"q8b-hid", b"aks-keybag", b"[q8b-gpu]", b"NativeAdrenoMetal", b"Q8BAdrenoClient"))
@@ -587,6 +644,10 @@ def check_boot_pipeline_conformance() -> list[str]:
     # Check the shared budget at generation and again on the staged ESP inputs.
     limits = ('"vm_compression_limit=294912"', '"vm_max_num_swap_files=1"', '"kern.compressor_pool_multiplier=3"')
     ordered("specs/tla/BootPipelineLifecycle.tla", "FixedWindowArgs ==", '"vm_compressor=2"', *limits)
+    ordered("specs/tla/BootPipelineLifecycle.tla", "NativeArgs ==", '"q8b-disk=auto"', "CanRecord ==",
+            "Cardinality(Parents) = 1", "ResolvedArgs(id) ==", '<<"q8b-nvme=1">>', "BeginAutoBoot ==",
+            "parent |-> Parent", "ResolvedArgs(attempt')", "BootDiskBinding ==", "handoff.parent = espParent")
+    ordered("specs/tla/BootPipelineLifecycle.cfg", "NativeBootPolicy", "BootDiskBinding", "RetryCoverage")
     ordered("scripts/lib/display_log_decoder.py", "LARGE_TRIAL_ARGS =", *limits,
             'FIXED_WINDOW_ARGS = ("vm_compressor=2", *LARGE_TRIAL_ARGS)')
     budget_import = "from display_log_decoder import FIXED_WINDOW_ARGS"
@@ -604,34 +665,86 @@ def check_boot_pipeline_conformance() -> list[str]:
             "args.memory_mib = resident_package_policy.ADRENO_MEMORY_MIB", "if not native:", "stage_packed_data(",
             "FULL.log_reserve_mib if native else 1024", "resident_package_policy.graphics_args(gpu_mode,",
             "resident_package_policy.validate_boot_args(args.boot_args,", 'out_dir / "BOOT_ARGS.TXT"')
-    ordered("scripts/lib/mk_esp_image.py", "def adreno_metadata(", 'args = payload["BOOT_ARGS.TXT"]',
+    ordered("scripts/lib/build_plan.py", "self.universal = self.target.config.name == RESIDENT",
+            '"scripts/lib/mk_esp_image.py"', '"--out", self.esp', "if self.universal:", 'args.append("--auto-storage")',
+            'self.add("esp-image", args, [self.esp, self.esp.with_suffix(".json")]',
+            '"scripts/lib/mk_edl_bundle.py", *config, "--esp-image", self.esp',
+            '"scripts/40-deploy/install-nvme.py"', '"--esp", self.esp, "--system"')
+    ordered("scripts/lib/mk_esp_image.py", 'AUTO_STORAGE_MARKER = b"[Q8BStart] storage=auto"',
+            "def adreno_metadata(", 'args = payload["BOOT_ARGS.TXT"]',
             "resident_package_policy.validate_boot_args(args, usb_host=usb_host, gpu_mode=4,",
+            "nvme=nvme, auto=auto", "if (nvme or auto) and any(tag not in kernel for tag in resident_package_policy.NVME_MARKERS)",
             'if data_uuid is not None or "scratch-data.img" in payload:', "raise SystemExit(",
             "memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True)",
             "def adreno_stage_metadata(", "adreno_metadata(staged,", "adreno_stage_metadata(staged, manifest, usb_host=",
+            "marker = AUTO_STORAGE_MARKER if auto", "if marker not in q8b_start.read_bytes():", "raise SystemExit(",
+            "selector = resident_package_policy.AUTO_DISK_ARG if auto else resident_package_policy.NVME_ARG",
+            'staged["BOOT_ARGS.TXT"] = ', "{graphics['boot_args']} {selector}", "adreno_metadata(staged,",
+            "nvme=nvme, auto=auto",
             'tmp_img = work / "esp.img"', "read_adreno_esp(tmp_img,", 'meta["layout_version"] = LAYOUT_VERSION',
-            'storage = {"transport": "nvme", "data_mode": "native-apfs"} if nvme else FULL.store()',
+            'if auto:', 'storage = {"transport": "auto", "data_mode": "native-apfs"}',
             'meta["storage"] = {**storage, "kernel_sha256": manifest["files"]["kernel.macho"]["sha256"]}',
             "elif persistent:")
+    ordered("scripts/lib/mk_edl_bundle.py", "def read_start(", 'if read_efi_file(image, "BOOT/BOOTAA64.EFI") != start:',
+            'if transport == "auto" and AUTO_STORAGE_MARKER not in start:', "raise ValueError(",
+            "def validate_adreno_esp(", "validate_native_storage(data,", "read_adreno_esp(image,",
+            "auto=auto, nvme=nvme and not auto", 'data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"])')
 
     start = "firmware/loader/q8b_start.c"
     ordered(start, 'Q8BBootHealth.h"', "BOOT_FAIL.CNT", "read_attempt(", "!attempt->id", "q8b_health_crc(",
             "store_attempt(", "file->Write(", "file->Flush(", "read_attempt(root, &check)", "boot_log_equal(",
             forbidden=r"delete_named_file\s*\([^;]*(?:counter_path|BOOT_FAIL\.CNT)")
-    ordered("firmware/loader/boot_log_reader.h", "boot_log_find_userdata(", "part.parent_bytes != esp->parent_bytes",
-            "!boot_log_equal(part.path, esp->path,", "read_boot_log(", "boot_log_path(bs, esp,",
-            "boot_log_find_userdata(bs, &source,", "io->ReadBlocks(")
+    reader = "firmware/loader/boot_log_reader.h"
+    ordered(reader, "boot_log_find_userdata(", "part.parent_bytes != esp->parent_bytes",
+            "!boot_log_equal(part.path, esp->path,", "boot_log_namespace(", "media->nvme_path = node->SubType == 0x17",
+            "!boot_log_j3(esp->path, node)", "!media->nsid || media->nsid == UINT32_MAX",
+            "if (media->automatic) media->nvme = media->nvme_path;", "if (media->nvme != media->nvme_path)",
+            "return 0;", "boot_log_check_layout(", "nvme ? &nvme_guid : &ufs_guid")
+    ordered(reader, "boot_log_media_status(", "now->MediaId != original->MediaId", "return BOOT_LOG_MEDIA_CHANGED;",
+            "boot_log_disk_read(", "disk->ReadBlocks(disk, original->MediaId", "boot_log_media_status(disk->Media, original)",
+            "boot_log_same_parent(", "!boot_log_equal(path, node,", "boot_log_read_disk(",
+            "!boot_log_same_parent(path, esp)", "part.parent_bytes != esp->parent_bytes",
+            "if (disk || bs->HandleProtocol(", "if (!disk || !found_esp)", "!media->nvme && last + 1 != Q8B_LUN_BLOCKS * scale",
+            "boot_log_disk_read(disk, &original, 1,", "!boot_log_check_layout(bs, buffer, data + sector,",
+            "boot_log_disk_read(disk, &original, backup,", "!boot_log_check_layout(bs, header, data,",
+            "boot_log_disk_read(disk, &original, edges[Q8B_LOG]", "boot_log_media_status(esp_io->Media, esp_media)",
+            "media->verified = status != BOOT_LOG_NO_MEDIA && status != BOOT_LOG_MEDIA_CHANGED")
+    ordered(reader, "read_boot_log(", "boot_log_path(bs, esp,", "!boot_log_namespace(&source, media)",
+            "if (media->automatic || media->nvme)", "boot_log_read_disk(bs, &source, esp_io, &esp_media,",
+            "else", "boot_log_find_userdata(bs, &source,", "io->ReadBlocks(")
+    ordered(start, "required_health(", 'arg_equals(key, args, "q8b-boot")', 'arg_equals(key, args, "q8b-nsid")',
+            'arg_equals(key, args, "q8b-rtc")) return 0;', "boot_disk_mode(", "mode = DISK_UFS;",
+            'arg_equals(key, end, "q8b-disk") || arg_equals(key, end, "q8b-nvme")',
+            "if (selected) return DISK_INVALID;", "selected = 1;", 'arg_equals(key, cursor, "q8b-disk=auto")',
+            "mode = DISK_AUTO;", "*auto_offset = key - args;", '"q8b-nvme=1")) mode = DISK_NVME;',
+            '"q8b-nvme=0")) return DISK_INVALID;', "mode != DISK_UFS && (!root || !apfs || conflict)",
+            "return DISK_INVALID;")
+    ordered(start, "resolve_boot_disk(", 'selected[] = u"q8b-nvme=1";', 'offset + sizeof("q8b-disk=auto") - 1;',
+            "if (nvme)", "memcpy(args + offset, selected,", "else if (offset)", "--offset;",
+            "memmove(args + offset, args + tail, (length - tail + 1) * sizeof(CHAR16))", "return length - (tail - offset)")
     ordered(start, "begin_auto_boot(", "read_attempt(root, &previous)", 'return "FASTBOOT_COUNTER_READ"',
-            "read_boot_log(bs, esp,", "if (q8b_health_matches(record, first, previous.id, previous.required))",
-            "count = 0;", "record->attempt == id", 'if (count >= 3) return "FASTBOOT_FAILSAFE"',
-            "'1' + count", "q8b-boot=", 'if (!store_attempt(root, &next)) return "FASTBOOT_COUNTER_WRITE"')
+            "boot_disk_mode(args, &auto_offset)", ".automatic = mode == DISK_AUTO, .nvme = mode == DISK_NVME",
+            "required_health(args)", "if (mode == DISK_INVALID || !required)", 'return "FASTBOOT_COUNTER_ARGS"',
+            'lb_str(lb, "[Q8BStart] storage=auto', "read_boot_log(bs, esp, block, &first, &media)",
+            "if (q8b_health_matches(record, first, previous.id, previous.required))", "count = 0;", "record->attempt == id",
+            'if (!media.verified) return "FASTBOOT_NVME_MEDIA"',
+            'if (!media.valid_esp || (media.automatic && !media.verified)) return "FASTBOOT_STORAGE_MEDIA"',
+            'if (count >= 3) return "FASTBOOT_FAILSAFE"',
+            "if (media.automatic) length = resolve_boot_disk(args, length, auto_offset, media.nvme)",
+            "'1' + count", "if (media.nvme)", 'lb_str(&arg, " q8b-nsid=")', "lb_hex(&arg, media.nsid, 8)",
+            "if (record_attempt)", 'lb_str(&arg, " q8b-boot=")', "lb_hex(&arg, id, 16)",
+            "media.automatic && media.nvme ? RTC_ARG_LENGTH : 0", "length + arg.len + reserve >= BOOT_ARGS_CAP",
+            "if (record_attempt)", 'if (!store_attempt(root, &next)) return "FASTBOOT_COUNTER_WRITE"',
+            "if (media.nvme &&", "length = append_board_rtc(args,", "args[length++] = arg.buf[i]", "args[length] = 0;")
 
     # Both paths must handle a failed counter update before handing off to the installed kernel.
     begin = "fastboot_reason = begin_auto_boot(BS, li->DeviceHandle, root,"
     rescue = ("if (fastboot_reason)", "enter_fastboot(", "return EFI_SUCCESS;")
-    ordered(start, "efi_main(", "if (!fastboot_reason && auto_boot && root)", begin, *rescue,
-            "BS->LoadImage(", "loader->Boot(loader, &req)", "if (download.handle)", "if (auto_present &&",
-            begin, *rescue, "req.Volume = li->DeviceHandle", "loader->Boot(loader, &req)")
+    ordered(start, "efi_main(", "if (!fastboot_reason && auto_boot && root)", "memcpy(retry_args, boot_args,",
+            begin, "SystemTable, auto_boot)", *rescue, "BS->LoadImage(", "req.BootArgs = boot_args",
+            "loader->Boot(loader, &req)", "if (download.handle)", "if (auto_present &&",
+            "memcpy(boot_args, retry_args,", begin, "SystemTable, 1)", *rescue,
+            "req.Volume = li->DeviceHandle", "loader->Boot(loader, &req)")
 
     ordered("board/package/Q8BBootHealth.h", "q8b_health_sample(", "Q8BHealthSamples", "q8b_health_encode(",
             "record.attempt = health->attempt", "record.crc = q8b_health_crc(", "q8b_health_matches(",
@@ -651,7 +764,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             'fb_storage_erase_target(stor, "bootfail",', "fb_storage_boot_darwin(",
             forbidden=r"delete_esp_file\s*\([^;]*BOOT_FAIL\.CNT")
     if not errors:
-        print("[tla-check] PASS BootPipelineLifecycle source order (window budget, health, counter, USB fallback and recovery)")
+        print("[tla-check] PASS BootPipelineLifecycle source order (window budget, ESP parent, boot arguments, health and recovery)")
     return errors
 
 

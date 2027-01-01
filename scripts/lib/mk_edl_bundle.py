@@ -5,7 +5,9 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -13,10 +15,12 @@ import uuid
 import zlib
 from pathlib import Path
 
+import board_config
 import resident_package_policy
 from artifact_publish import file_revision, publication, write_receipt
-from ufs_layout import ARCHIVE, BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, LOADER, NO_PATCH, OVERLAY_FIELDS, TOOL_PINS
-from mk_esp_image import image_config, adreno_metadata, read_adreno_esp, sha256_file
+from ufs_layout import ARCHIVE, BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, LOADER, NO_PATCH, TOOL_PINS
+from mk_esp_image import (AUTO_STORAGE_MARKER, NVME_LICENSE, adreno_metadata, image_config, read_adreno_esp,
+                          run_mtools, sha256_file)
 
 EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 LINUX_DATA_GUID = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
@@ -428,28 +432,100 @@ def write_install_files(directory, data_image):
     return [*files, DATA_IMAGE, *TOOL_PINS]
 
 
-def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False, nvme=False):
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("JSON 清单存在重复字段")
+    return obj
+
+
+def validate_native_storage(data, *, nvme=False, release=False):
+    """Check the exact storage schema for this consumer and return whether the ESP is portable."""
+    if not isinstance(data, dict) or (nvme and release):
+        raise ValueError("Expected storage metadata for the selected installation medium")
+    auto = data.get("transport") == "auto"
+    expected = FULL.store() if release or not (auto or nvme) else {"data_mode": "native-apfs"}
+    if auto or nvme:
+        expected["transport"] = "auto" if auto else "nvme"
+    digests = {"kernel_sha256", "os_sha256"} if release else {"kernel_sha256"}
+    if (data.keys() != expected.keys() | digests
+            or any(type(data[k]) is not type(v) or data[k] != v for k, v in expected.items())
+            or any(not isinstance(data[k], str) or not re.fullmatch("[0-9a-f]{64}", data[k]) for k in digests)):
+        raise ValueError("Inconsistent native APFS storage metadata or transport")
+    return auto
+
+
+def validate_esp_receipt(image, meta, *, size, usb_fastboot, nvme=False):
+    """Validate the producer's unmodified ESP receipt and return whether it selects storage at boot."""
+    expected = dict(image=image.name, layout_version=LAYOUT_VERSION, usb_fastboot=usb_fastboot,
+                    bytes=size, mib=size >> 20, sectors_4k=size // BLOCK, fat_bps=512,
+                    boot_mode="auto", flag_file="AUTO_BOOT.FLAG", has_data_ramdisk=False)
+    if (image.stat().st_size != size or not isinstance(meta, dict)
+            or meta.keys() != expected.keys() | {"sha256", "storage", "native_graphics"}
+            or not isinstance(meta["native_graphics"], dict)
+            or any(type(meta[k]) is not type(v) or meta[k] != v for k, v in expected.items())):
+        raise ValueError("Expected a matching native APFS ESP receipt")
+    auto = validate_native_storage(meta["storage"], nvme=nvme)
+    if auto and not usb_fastboot:
+        raise ValueError("Automatic storage requires USB Fastboot rescue files")
+    if meta["sha256"] != sha256_file(image):
+        raise ValueError("ESP image or receipt mismatch")
+    return auto
+
+
+def read_efi_file(image, name):
+    return run_mtools(["mcopy", "-i", str(image), f"::/EFI/{name}", "-"], binary=True)
+
+
+def read_efi_app(image, name, marker):
+    data = read_efi_file(image, name)
+    # Match the PE32+ AArch64 check in build-uefi-apps.sh.
+    pe = int.from_bytes(data[60:64], "little")
+    if (not data.startswith(b"MZ") or pe < 64 or data[pe:pe + 6] != b"PE\0\0\x64\xaa"
+            or data[pe + 24:pe + 26] != b"\x0b\x02" or marker not in data):
+        raise ValueError(f"ESP {name} 的 AArch64 引导镜像或标识不符")
+    return data
+
+
+def read_start(image, transport):
+    start = read_efi_app(image, "Q8B/Q8BStart.efi", "[Q8BStart]".encode("utf-16le"))
+    if read_efi_file(image, "BOOT/BOOTAA64.EFI") != start:
+        raise ValueError("BOOTAA64.EFI 与 Q8BStart.efi 不匹配")
+    if transport == "auto" and AUTO_STORAGE_MARKER not in start:
+        raise ValueError("ESP 引导器缺少 storage=auto 支持")
+    if transport == "nvme" and b"[Q8BStart] NVMe nsid=" not in start:
+        raise ValueError("ESP 引导器缺少 NVMe 启动路径")
+    if transport in ("auto", "nvme") and read_efi_file(image, "Q8B/NVME-LICENSE.TXT") != NVME_LICENSE.read_bytes():
+        raise ValueError("NVMe 控制器许可声明不完整")
+    return start
+
+
+def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False, nvme=False, release=False):
     size = image.stat().st_size
     with image.open("rb") as stream:
         bpb = stream.read(512)
-    if (size % 4096 or len(bpb) != 512 or struct.unpack_from("<H", bpb, 11)[0] != 512
-            or meta.get("bytes") != size or meta.get("sectors_4k") != size // 4096
-            or meta.get("mib") != size // (1 << 20)):
+    geometry = dict(bytes=size, sectors_4k=size // BLOCK, mib=size >> 20)
+    if (size % BLOCK or len(bpb) != 512 or struct.unpack_from("<H", bpb, 11)[0] != 512
+            or any(type(meta.get(k)) is not int or meta[k] != v for k, v in geometry.items())):
         raise SystemExit("M5 ESP size or FAT sector size mismatch")
-    staged = read_adreno_esp(image, usb_fastboot=meta["usb_fastboot"])
+    versioned = "layout_version" in meta
+    if (release or versioned) and (bpb[82:90] != b"FAT32   " or bpb[510:512] != b"\x55\xaa"
+                                   or struct.unpack_from("<I", bpb, 32)[0] * 512 != size):
+        raise ValueError("esp.img FAT32 容量或签名不符")
     data = meta["storage"]
     graphics = meta["native_graphics"]
-    legacy = data.get("log_reserve_mib") == 1024
+    if not isinstance(data, dict) or not isinstance(graphics, dict):
+        raise SystemExit("Expected Adreno graphics and storage metadata")
+    legacy = (not nvme and not versioned and "transport" not in data
+              and data.get("log_reserve_mib") == 1024)
+    try:
+        auto = not legacy and validate_native_storage(data, nvme=nvme, release=release and versioned)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    staged = read_adreno_esp(image, usb_fastboot=meta["usb_fastboot"])
     actual = adreno_metadata(staged, graphics["original_trustcache_sha256"], data.get("data_volume_uuid"),
-                             usb_host=usb_host, dpu_mode=dpu_mode, video=video, legacy=legacy, nvme=nvme)
-    if nvme:
-        if (set(data) != {"transport", "data_mode", "kernel_sha256"} or data["transport"] != "nvme"
-                or data["data_mode"] != "native-apfs"):
-            raise SystemExit("Expected NVMe storage selected at installation")
-    elif not legacy:
-        if ("scratch-data.img" in staged or OVERLAY_FIELDS.intersection(data)
-                or any(type(data.get(key)) is not type(value) or data[key] != value for key, value in FULL.store().items())):
-            raise SystemExit("Unexpected Data seed or inconsistent native APFS partition geometry")
+                             usb_host=usb_host, dpu_mode=dpu_mode, video=video, legacy=legacy,
+                             auto=auto, nvme=nvme and not auto)
     if (actual != graphics or any(type(graphics[k]) is not type(v) for k, v in actual.items())
             or (legacy and data["data_sha256"] != hashlib.sha256(staged["scratch-data.img"]).hexdigest())
             or data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"]).hexdigest()):
@@ -501,7 +577,7 @@ def main() -> int:
 
 
 def build_bundle(args, staged):
-    cfg = image_config(args.config, args.dpu)
+    cfg = board_config.ufs_config(image_config(args.config, args.dpu))
     layout = cfg["Q8B_FLASH_LAYOUT"]
     profile = cfg["Q8B_BOOT_PROFILE"]
     resident = profile in resident_package_policy.RESIDENT_PROFILES
@@ -527,10 +603,16 @@ def build_bundle(args, staged):
 
     if bool(args.data_image) != native:
         raise ValueError("Only the native APFS release requires --data-image")
+    persistent = native or cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
     inputs = [args.esp_image, args.userdata_image]
+    receipt = args.esp_image.with_suffix(".json")
+    if args.usb_fastboot or persistent:
+        inputs.append(receipt)
     if native:
+        if any(not stat.S_ISREG(path.lstat().st_mode) for path in (args.esp_image, receipt)):
+            raise ValueError("Expected a regular ESP image and receipt")
         inputs.append(args.data_image)
-    before = [file_revision(path) for path in inputs]
+    before = {path: file_revision(path) for path in inputs}
     esp_bytes = args.esp_image.stat().st_size
     ud_bytes = args.userdata_image.stat().st_size
     if esp_bytes % sector != 0 or ud_bytes % sector != 0:
@@ -544,45 +626,46 @@ def build_bundle(args, staged):
     if not native and ud_img_sectors > (ud_last - ud_first + 1 - 1024 - bootlog_blocks - 65536):
         raise SystemExit("userdata-root.img exceeds safe userdata capacity (must keep guard + export + BootLog)")
 
-    persistent = native or cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
     if args.usb_host and not resident:
         raise SystemExit("USB host requires a standalone graphics image")
     if resident and (not persistent or cfg["Q8B_BOOT_MODE"] != "auto" or sector != 4096):
         raise SystemExit("Resident graphics require auto boot, persistent Data and 4096-byte UFS sectors")
     esp_sha = None
     if args.usb_fastboot or persistent:
-        meta = json.loads(args.esp_image.with_suffix(".json").read_text())
-        esp_sha = sha256_file(args.esp_image)
-        if meta.get("usb_fastboot") is not args.usb_fastboot or meta.get("sha256") != esp_sha:
+        meta = json.loads(receipt.read_bytes(), object_pairs_hook=unique_object)
+        if not isinstance(meta, dict):
+            raise ValueError("Expected an ESP receipt object")
+        esp_sha = meta.get("sha256")
+        if not native and (meta.get("usb_fastboot") is not args.usb_fastboot or esp_sha != sha256_file(args.esp_image)):
             raise SystemExit("Rebuild the matching ESP before bundling")
-    if persistent:
-        if (profile == "cpu-metal") != ("cpu_graphics" in meta) or native != ("native_graphics" in meta):
+    if native:
+        auto = validate_esp_receipt(args.esp_image, meta, size=esp_bytes, usb_fastboot=args.usb_fastboot)
+        if auto != (cfg["Q8B_TARGET_NAME"] == board_config.RESIDENT_NAME):
+            raise SystemExit("ESP storage transport does not match the selected Adreno target")
+        validate_adreno_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
+        if auto:
+            read_start(args.esp_image, "auto")
+        with args.userdata_image.open("rb") as image:
+            root = image.read(BLOCK)
+        if root[:8] != b"SHNGROOT" or root[24:56] != b"OS".ljust(32, b"\0"):
+            raise SystemExit("Expected the first SHNGROOT window to hold the macOS image")
+        data = dict(meta["storage"], os_sha256=root[80:112].hex(), **FULL.store())
+    elif persistent:
+        if (profile == "cpu-metal") != ("cpu_graphics" in meta) or "native_graphics" in meta:
             raise SystemExit("Rebuild the ESP for the selected Data and graphics profile")
         if resident:
             if (meta.get("boot_mode") != "auto" or meta.get("flag_file") != "AUTO_BOOT.FLAG"
-                    or meta.get("fat_bps") != 512 or meta.get("has_data_ramdisk") is not (profile == "cpu-metal")):
+                    or meta.get("fat_bps") != 512 or meta.get("has_data_ramdisk") is not True):
                 raise SystemExit("Resident EFI boot mode, FAT geometry or Data backend mismatch")
-            if native:
-                validate_adreno_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
-            else:
-                resident_package_policy.validate_boot_args(meta["cpu_graphics"]["boot_args"], usb_host=args.usb_host)
+            resident_package_policy.validate_boot_args(meta["cpu_graphics"]["boot_args"], usb_host=args.usb_host)
         data = meta.get("storage", {})
-        if native:
-            if data.get("data_pages") != FULL.data_pages or data.get("log_reserve_mib") != FULL.log_reserve_mib:
-                raise SystemExit("Rebuild the Adreno ESP for the native APFS layout")
-            with args.userdata_image.open("rb") as image:
-                root = image.read(BLOCK)
-            if root[:8] != b"SHNGROOT" or root[24:56] != b"OS".ljust(32, b"\0"):
-                raise SystemExit("Expected the first SHNGROOT window to hold the macOS image")
-            data = dict(data, os_sha256=root[80:112].hex(), **FULL.store())
-        else:
-            if data.get("data_pages") != 2621440 or data.get("log_reserve_mib") != 1024:
-                raise SystemExit("Rebuild the M3b ESP with the fixed Data layout")
-            pages = data["data_pages"]
-            first = ud_last + 1 - data["log_reserve_mib"] * 256 - pages - (pages + 32767) // 32768 - 1
-            if first != 28362415 or ud_first + ud_img_sectors + 1024 > first:
-                raise SystemExit("M3b persistent Data window moved or overlaps the root image")
-            data = dict(data, store_first_lba=first)
+        if data.get("data_pages") != 2621440 or data.get("log_reserve_mib") != 1024:
+            raise SystemExit("Rebuild the M3b ESP with the fixed Data layout")
+        pages = data["data_pages"]
+        first = ud_last + 1 - data["log_reserve_mib"] * 256 - pages - (pages + 32767) // 32768 - 1
+        if first != 28362415 or ud_first + ud_img_sectors + 1024 > first:
+            raise SystemExit("M3b persistent Data window moved or overlaps the root image")
+        data = dict(data, store_first_lba=first)
     if native:
         args.copy_userdata = True
         plan_files = write_install_files(staged, args.data_image)
@@ -665,8 +748,12 @@ def build_bundle(args, staged):
         # their own geometry and may intentionally use a relative userdata link.
         sys.path.insert(0, str(PROJECT / "scripts/50-verify"))
         importlib.import_module("verify-resident-release").verify_release(staged)
-    if before != [file_revision(path) for path in inputs]:
-        raise SystemExit("An input image changed during packaging")
+    for path, revision in before.items():
+        current = file_revision(path)
+        if revision != current:
+            fields = ("device", "inode", "size", "mtime", "ctime")
+            changed = ", ".join(key for key, old, new in zip(fields, revision, current) if old != new)
+            raise SystemExit(f"Input changed during packaging: {path} ({changed})")
     return f"lun=0, sector=4096, efi={efi_first}..{efi_last}, userdata={ud_first}..{ud_last}"
 
 

@@ -53,6 +53,20 @@ class BoardConfigTests(unittest.TestCase):
         self.path.write_bytes(("\t# fixture\r\n\r\n" + "\r\n".join(reversed(lines))).encode())
         self.assertEqual(board_config.parse_kv_config(self.path)["Q8B_BOOT_PROFILE"], "smp")
 
+    def test_resident_configuration_only_acquires_geometry_for_the_ufs_packager(self):
+        neutral = (CONFIGS / board_config.RESIDENT).read_text()
+        self.path.write_text(neutral)
+        cfg = board_config.parse_kv_config(self.path)
+        old = board_config.parse_kv_config(CONFIGS / board_config.LEGACY_RESIDENT)
+        expected = dict(old, Q8B_TARGET_NAME=board_config.RESIDENT_NAME)
+        self.assertEqual(board_config.ufs_config(cfg), expected)
+        self.assertNotIn("Q8B_SECTOR_SIZE", cfg)
+        for field in ("Q8B_FLASH_METHOD", "Q8B_UFS_LAYOUT", "Q8B_LUN0_TOTAL_SECTORS"):
+            self.reject(neutral + f"\n{field}={old[field]}\n", "unknown.*" + field)
+        self.reject(neutral.replace("512", "256"), "Q8B_ESP_SIZE_MIB")
+        self.reject(neutral.replace("q8b-macos27-adreno", "q8b-macos27-adreno-ufs"), "Q8B_TARGET_NAME")
+        self.reject(self.base.replace("q8b-macos27-edl-standalone", board_config.RESIDENT_NAME), "Q8B_TARGET_NAME")
+
     def test_missing_duplicate_and_unknown_keys(self):
         for line in self.native.splitlines(keepends=True):
             if not line.startswith("Q8B_"):

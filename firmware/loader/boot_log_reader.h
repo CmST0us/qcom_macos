@@ -60,13 +60,17 @@ static int boot_log_equal(const void *left, const void *right, UINTN size) {
     return 1;
 }
 
+static const EFI_DEVICE_PATH_PROTOCOL *boot_log_device_path(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle) {
+    EFI_DEVICE_PATH_PROTOCOL *path = NULL;
+    if (!handle || bs->HandleProtocol(handle, (EFI_GUID *)&gEfiDevicePathProtocolGuid,
+                                      (void **)&path) != EFI_SUCCESS) return NULL;
+    return path;
+}
+
 /* A whole disk ends at the parent prefix. A partition appends HD()/End.
  * Reject short-form HD() paths and multiple device path instances. */
-static int boot_log_device(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle, struct boot_log_partition *part) {
-    EFI_DEVICE_PATH_PROTOCOL *path = NULL;
-    if (bs->HandleProtocol(handle, (EFI_GUID *)&gEfiDevicePathProtocolGuid,
-                           (void **)&path) != EFI_SUCCESS || !path) return 0;
-
+static int boot_log_parse_device(EFI_HANDLE handle, const EFI_DEVICE_PATH_PROTOCOL *path,
+                                 struct boot_log_partition *part) {
     const EFI_DEVICE_PATH_PROTOCOL *node = path;
     const HARDDRIVE_DEVICE_PATH *hd = NULL;
     UINTN prefix = 0;
@@ -86,6 +90,11 @@ static int boot_log_device(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle, struct boot
         dp_node_len(node) != sizeof(*node)) return 0;
     *part = (struct boot_log_partition){handle, path, prefix, hd};
     return 1;
+}
+
+static int boot_log_device(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle, struct boot_log_partition *part) {
+    const EFI_DEVICE_PATH_PROTOCOL *path = boot_log_device_path(bs, handle);
+    return path && boot_log_parse_device(handle, path, part);
 }
 
 static int boot_log_path(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle, struct boot_log_partition *part) {
@@ -189,8 +198,10 @@ static EFI_STATUS boot_log_find_userdata(EFI_BOOT_SERVICES *bs, const struct boo
 }
 
 struct boot_log_media {
-    int nvme;                    /* Requested by the installed command line. */
+    int automatic;               /* Resolve the transport from this ESP. */
+    int nvme;                    /* Explicit selection or resolved transport. */
     int nvme_path;               /* Found on the loaded image's ESP. */
+    int valid_esp;               /* Valid path, independent of receipt availability. */
     UINT32 nsid, block_size;
     UINT64 last_lba;             /* Physical namespace LBA, not a 4 KiB index. */
     const char *stage;
@@ -202,6 +213,7 @@ struct boot_log_media {
  * by the partition GUID. EDK II on virt publishes a plain PciRoot instead. */
 static int boot_log_j3(const EFI_DEVICE_PATH_PROTOCOL *node, const EFI_DEVICE_PATH_PROTOCOL *ns) {
     if (node->Type != 1 || node->SubType != 4) return 1;
+    if (dp_node_len(node) != sizeof(*node) + sizeof(EFI_GUID)) return 0;
     node = dp_next_node(node);
     if (node == ns || node->Type != 2 || node->SubType != 1 || dp_node_len(node) != 12) return 0;
     UINT32 hid, uid;
@@ -219,27 +231,56 @@ static int boot_log_j3(const EFI_DEVICE_PATH_PROTOCOL *node, const EFI_DEVICE_PA
     return hops == 2 || hops == 4;
 }
 
-/* UEFI 2.11 §10.3.4.21, table 10.40, also EDK II edk2-stable202502
- * MdePkg/Include/Protocol/DevicePath.h (BSD-2-Clause-Patent). Compare the
- * entire controller path and optional EUI-64 when locating the namespace. */
+/* Accept the Q8B vendor path, or the PCI hierarchy exposed by ArmVirt.
+ * Virtio-blk may also end directly at a PCI or VenHw (MMIO) node.
+ * Private UFS paths have no standard UFS node. Only the full fixed LUN 0
+ * layout can confirm such a candidate for an automatic boot. */
 static int boot_log_namespace(const struct boot_log_partition *esp, struct boot_log_media *media) {
     const EFI_DEVICE_PATH_PROTOCOL *node = esp->path;
-    if (media->nvme) media->stage = "namespace";
-    while (node != &esp->hd->Header) {
-        if (media->nvme && node->Type == 3 && node->SubType == 0x19) return 0; /* UFS */
-        if (node->Type == 3 && node->SubType == 0x17) {
-            media->nvme_path = 1;
-            media->stage = "namespace";
-            if (node == esp->path || dp_node_len(node) != 16 ||
-                dp_next_node(node) != &esp->hd->Header || !boot_log_j3(esp->path, node)) return 0;
-            __builtin_memcpy(&media->nsid, node + 1, sizeof(media->nsid));
-            if (!media->nsid || media->nsid == UINT32_MAX) return 0;
-            if (!media->nvme) media->stage = "selector";
-            return media->nvme;
-        }
+    const EFI_DEVICE_PATH_PROTOCOL *hd = &esp->hd->Header;
+    media->stage = "namespace";
+    media->nvme_path = 0;
+    media->nsid = 0;
+    int vendor = 0, pci = 0, root = 0;
+    while (node != hd && node->Type != 3) {
+        UINT16 length = dp_node_len(node);
+        if (node->Type == 1 && node->SubType == 4) {
+            if (root || pci || length < sizeof(*node) + sizeof(EFI_GUID)) return 0;
+            vendor = 1;
+        } else if (node->Type == 2 && node->SubType == 1) {
+            if (root || pci || length != 12) return 0;
+            UINT32 hid, uid;
+            __builtin_memcpy(&hid, node + 1, sizeof(hid));
+            __builtin_memcpy(&uid, (const UINT8 *)node + 8, sizeof(uid));
+            if ((hid != 0x0a0341d0 && hid != 0x0a0841d0) || (!vendor && uid)) return 0;
+            root = 1;
+        } else if (node->Type == 1 && node->SubType == 1) {
+            const UINT8 *address = (const UINT8 *)(node + 1);
+            if (length != 6 || address[0] > 7 || address[1] > 31) return 0;
+            pci = 1;
+        } else return 0;
         node = dp_next_node(node);
     }
-    return !media->nvme;
+    if (!vendor && !pci) return 0;
+    if (node != hd) {
+        /* UEFI 2.11 §10.3.4. A transport must be the only messaging
+         * node and immediately precede the partition. */
+        media->nvme_path = node->SubType == 0x17;
+        if (dp_next_node(node) != hd) return 0;
+        if (media->nvme_path) {
+            if (!pci || dp_node_len(node) != 16 || !boot_log_j3(esp->path, node)) return 0;
+            __builtin_memcpy(&media->nsid, node + 1, sizeof(media->nsid));
+            if (!media->nsid || media->nsid == UINT32_MAX) return 0;
+        } else if (node->SubType != 0x19 || dp_node_len(node) != 6 ||
+                   ((const UINT8 *)(node + 1))[1] != 0) return 0;
+    }
+    if (vendor && (root || pci) && !media->nvme_path) return 0;
+    if (media->automatic) media->nvme = media->nvme_path;
+    if (media->nvme != media->nvme_path) {
+        media->stage = "selector";
+        return 0;
+    }
+    return 1;
 }
 
 /* UEFI 2.11 §5.3. Q8B uses little-endian GPT revision 1.0 and 128 entries.
@@ -262,17 +303,20 @@ _Static_assert(sizeof(struct boot_gpt_header) == 92, "GPT header");
 _Static_assert(sizeof(struct boot_gpt_entry) == 128, "GPT entry");
 enum { BOOT_GPT_BYTES = BOOT_LOG_GPT_ENTRIES * sizeof(struct boot_gpt_entry) };
 
-static int boot_log_check_gpt(EFI_BOOT_SERVICES *bs, struct boot_gpt_header *gpt,
-                              const UINT8 *entries, UINT64 current, UINT64 alternate,
-                              UINT64 table, const UINT64 *edges) {
-    static const EFI_GUID disk_guid = {
+static int boot_log_check_layout(EFI_BOOT_SERVICES *bs, struct boot_gpt_header *gpt,
+                                 const UINT8 *entries, UINT64 current, UINT64 alternate,
+                                 UINT64 table, const UINT64 *edges, int nvme) {
+    static const EFI_GUID nvme_guid = {
         0x0e84a0e9, 0x934e, 0x4fd8, {0xbc, 0x73, 0x96, 0xb7, 0xc0, 0x83, 0x38, 0xac}
+    };
+    static const EFI_GUID ufs_guid = {
+        0x8a4e5138, 0x4200, 0x4d41, {0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32}
     };
     if (!boot_log_equal(gpt, "EFI PART", 8) || gpt->header.Revision != 0x10000 ||
         gpt->header.HeaderSize != sizeof(*gpt) || gpt->header.Reserved ||
         gpt->current != current || gpt->alternate != alternate || gpt->table != table ||
         gpt->first != edges[Q8B_EFI] || gpt->last != edges[Q8B_PARTITIONS] - 1 ||
-        !boot_log_equal(&gpt->disk, &disk_guid, sizeof(disk_guid)) ||
+        !boot_log_equal(&gpt->disk, nvme ? &nvme_guid : &ufs_guid, sizeof(EFI_GUID)) ||
         gpt->count != BOOT_LOG_GPT_ENTRIES || gpt->entry_bytes != sizeof(struct boot_gpt_entry))
         return 0;
 
@@ -295,38 +339,75 @@ static int boot_log_check_gpt(EFI_BOOT_SERVICES *bs, struct boot_gpt_header *gpt
     return 1;
 }
 
+/* The USB recovery service uses this entry point exclusively for NVMe. */
+static inline int boot_log_check_gpt(EFI_BOOT_SERVICES *bs, struct boot_gpt_header *gpt,
+                                     const UINT8 *entries, UINT64 current, UINT64 alternate,
+                                     UINT64 table, const UINT64 *edges) {
+    return boot_log_check_layout(bs, gpt, entries, current, alternate, table, edges, 1);
+}
+
 /* Pin the original MediaId for all three transfers. A media change also
  * invalidates the GPT when the final read is the first to report it. */
 #define BOOT_LOG_NO_MEDIA      (EFI_ERROR_BIT | 12ULL)
 #define BOOT_LOG_MEDIA_CHANGED (EFI_ERROR_BIT | 13ULL)
 
-static EFI_STATUS boot_log_namespace_read(EFI_BLOCK_IO_PROTOCOL *disk, const EFI_BLOCK_IO_MEDIA *original,
-                                          UINT64 lba, UINTN bytes, void *buffer) {
-    EFI_STATUS status = disk->ReadBlocks(disk, original->MediaId, lba, bytes, buffer);
-    const EFI_BLOCK_IO_MEDIA *now = disk->Media;
+static EFI_STATUS boot_log_media_status(const EFI_BLOCK_IO_MEDIA *now, const EFI_BLOCK_IO_MEDIA *original) {
     if (!now || !now->MediaPresent) return BOOT_LOG_NO_MEDIA;
-    if (now->MediaId != original->MediaId || now->LogicalPartition ||
+    if (now->MediaId != original->MediaId || now->LogicalPartition != original->LogicalPartition ||
         now->BlockSize != original->BlockSize || now->LastBlock != original->LastBlock ||
-        now->IoAlign != original->IoAlign) return BOOT_LOG_MEDIA_CHANGED;
-    return status;
+        now->IoAlign != original->IoAlign || now->RemovableMedia != original->RemovableMedia)
+        return BOOT_LOG_MEDIA_CHANGED;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS boot_log_disk_read(EFI_BLOCK_IO_PROTOCOL *disk, const EFI_BLOCK_IO_MEDIA *original,
+                                     UINT64 lba, UINTN bytes, void *buffer) {
+    EFI_STATUS status = disk->ReadBlocks(disk, original->MediaId, lba, bytes, buffer);
+    EFI_STATUS media = boot_log_media_status(disk->Media, original);
+    return media == EFI_SUCCESS ? status : media;
+}
+
+/* Match at node boundaries, even for an invalid HD()/End suffix. An NSID
+ * on one controller names one namespace. A conflicting EUI-64 for that
+ * same address must fail the full path comparison, not hide a duplicate. */
+static int boot_log_same_parent(const EFI_DEVICE_PATH_PROTOCOL *path,
+                                const struct boot_log_partition *esp) {
+    for (const EFI_DEVICE_PATH_PROTOCOL *node = esp->path; node != &esp->hd->Header;
+         node = dp_next_node(node)) {
+        UINT16 bytes = dp_node_len(node);
+        if (dp_node_len(path) != bytes) return 0;
+        if (node->Type == 3 && node->SubType == 0x17) bytes = sizeof(*node) + sizeof(UINT32);
+        if (!boot_log_equal(path, node, bytes)) return 0;
+        path = dp_next_node(path);
+    }
+    return 1;
 }
 
 /* Read the GPT and the log through one physical Block I/O handle. Some EFI
  * implementations publish only the ESP. Reject conflicting visible HD()
  * handles even though the full table is available on the namespace. */
-static EFI_STATUS boot_log_read_nvme(EFI_BOOT_SERVICES *bs, const struct boot_log_partition *esp,
+static EFI_STATUS boot_log_read_disk(EFI_BOOT_SERVICES *bs, const struct boot_log_partition *esp,
+                                     EFI_BLOCK_IO_PROTOCOL *esp_io, const EFI_BLOCK_IO_MEDIA *esp_media,
                                      EFI_HANDLE *handles, UINTN count, struct boot_log_media *media,
                                      void *block, UINT64 *first_lba) {
     const HARDDRIVE_DEVICE_PATH *visible[Q8B_PARTITIONS] = {esp->hd};
     EFI_BLOCK_IO_PROTOCOL *disk = NULL;
+    int found_esp = 0;
     const UINT32 sector = media->block_size;
     media->stage = "parent";
     if (esp->hd->PartitionNumber != 1 || !bs->CalculateCrc32) return EFI_UNSUPPORTED;
     for (UINTN i = 0; i < count; i++) {
+        if (handles[i] == esp->handle) {
+            if (found_esp) return EFI_UNSUPPORTED;
+            found_esp = 1;
+            continue;
+        }
+        const EFI_DEVICE_PATH_PROTOCOL *path = boot_log_device_path(bs, handles[i]);
+        if (!path || !boot_log_same_parent(path, esp)) continue;
         struct boot_log_partition part;
-        if (handles[i] == esp->handle || !boot_log_device(bs, handles[i], &part) ||
-            part.parent_bytes != esp->parent_bytes ||
-            !boot_log_equal(part.path, esp->path, esp->parent_bytes)) continue;
+        if (!boot_log_parse_device(handles[i], path, &part) || part.parent_bytes != esp->parent_bytes ||
+            !boot_log_equal(part.path, esp->path, esp->parent_bytes))
+            return EFI_UNSUPPORTED;
         if (!part.hd) {
             if (disk || bs->HandleProtocol(part.handle, (EFI_GUID *)&gEfiBlockIoProtocolGuid,
                                             (void **)&disk) != EFI_SUCCESS || !disk) return EFI_UNSUPPORTED;
@@ -339,9 +420,10 @@ static EFI_STATUS boot_log_read_nvme(EFI_BOOT_SERVICES *bs, const struct boot_lo
             return EFI_UNSUPPORTED;
         visible[hd->PartitionNumber - 1] = hd;
     }
-    if (!disk) return EFI_NOT_FOUND;
+    if (!disk || !found_esp) return EFI_NOT_FOUND;
     if (!disk->ReadBlocks || !disk->Media || disk->Media->LogicalPartition ||
-        !disk->Media->MediaPresent || disk->Media->BlockSize != sector) return EFI_UNSUPPORTED;
+        !disk->Media->MediaPresent || disk->Media->RemovableMedia ||
+        disk->Media->BlockSize != sector) return EFI_UNSUPPORTED;
 
     media->stage = "geometry";
     const EFI_BLOCK_IO_MEDIA original = *disk->Media;
@@ -349,6 +431,7 @@ static EFI_STATUS boot_log_read_nvme(EFI_BOOT_SERVICES *bs, const struct boot_lo
     media->last_lba = last;
     if (last >= UINT64_MAX / sector) return EFI_UNSUPPORTED;
     const UINT64 scale = 4096 / sector;
+    if (!media->nvme && last + 1 != Q8B_LUN_BLOCKS * scale) return EFI_UNSUPPORTED;
     const UINT64 mib = (1 << 20) / sector;
     /* Round only the partition area down to MiB. The backup header lives
      * on the physical last LBA, including any fractional MiB at the tail. */
@@ -373,19 +456,23 @@ static EFI_STATUS boot_log_read_nvme(EFI_BOOT_SERVICES *bs, const struct boot_lo
     if (status != EFI_SUCCESS) return status;
     UINT8 *data = buffer;
     media->stage = "primary";
-    status = boot_log_namespace_read(disk, &original, 1, bytes, data);
-    if (status == EFI_SUCCESS && !boot_log_check_gpt(bs, buffer, data + sector, 1, last, 2, edges))
+    status = boot_log_disk_read(disk, &original, 1, bytes, data);
+    if (status == EFI_SUCCESS &&
+        !boot_log_check_layout(bs, buffer, data + sector, 1, last, 2, edges, media->nvme))
         status = EFI_UNSUPPORTED;
     if (status == EFI_SUCCESS) {
         media->stage = "backup";
-        status = boot_log_namespace_read(disk, &original, backup, bytes, data);
+        status = boot_log_disk_read(disk, &original, backup, bytes, data);
         struct boot_gpt_header *header = (struct boot_gpt_header *)(data + BOOT_GPT_BYTES);
-        if (status == EFI_SUCCESS && !boot_log_check_gpt(bs, header, data, last, 1, backup, edges))
+        if (status == EFI_SUCCESS &&
+            !boot_log_check_layout(bs, header, data, last, 1, backup, edges, media->nvme))
             status = EFI_UNSUPPORTED;
     }
     if (status == EFI_SUCCESS) {
         media->stage = "log";
-        status = boot_log_namespace_read(disk, &original, edges[Q8B_LOG], 4096, data);
+        status = boot_log_disk_read(disk, &original, edges[Q8B_LOG], 4096, data);
+        EFI_STATUS esp_status = boot_log_media_status(esp_io->Media, esp_media);
+        if (esp_status != EFI_SUCCESS) status = esp_status;
         media->verified = status != BOOT_LOG_NO_MEDIA && status != BOOT_LOG_MEDIA_CHANGED;
         if (status == EFI_SUCCESS) {
             __builtin_memcpy(block, data, 4096);
@@ -396,25 +483,30 @@ static EFI_STATUS boot_log_read_nvme(EFI_BOOT_SERVICES *bs, const struct boot_lo
     return status;
 }
 
-/* Both outputs are committed together after the 4 KiB log read. On UFS,
- * the window occupies all of q8b-log or the tail of legacy userdata. */
+/* Both outputs are committed together after the 4 KiB log read. Old UFS
+ * images can also place the window at the tail of legacy userdata. */
 static inline EFI_STATUS read_boot_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, void *block,
                                        UINT64 *first_lba, struct boot_log_media *media) {
     enum { log_block_bytes = 4096 };
-    if (!bs || !esp || !block || !first_lba || !media || !bs->HandleProtocol ||
+    if (!media) return EFI_INVALID_PARAMETER;
+    *media = (struct boot_log_media){.automatic = media->automatic, .nvme = media->nvme, .stage = "esp"};
+    if (!bs || !esp || !block || !first_lba || !bs->HandleProtocol ||
         !bs->LocateHandleBuffer || !bs->AllocatePool || !bs->FreePool) return EFI_INVALID_PARAMETER;
 
-    *media = (struct boot_log_media){.nvme = media->nvme};
-    if (media->nvme) media->stage = "esp";
     struct boot_log_partition source, userdata = {0};
     if (!boot_log_path(bs, esp, &source) || !boot_log_namespace(&source, media)) return EFI_UNSUPPORTED;
-    if (media->nvme) media->stage = "esp";
+    /* Legacy one-shot and single-ESP images need no Q8B partition GUID
+     * or log handle. Only a verified v3 parent authorizes auto storage. */
+    media->valid_esp = 1;
+    media->stage = "esp";
     if (!boot_log_equal(source.hd->Signature, &q8b_full[Q8B_EFI].unique, sizeof(EFI_GUID))) return EFI_UNSUPPORTED;
     EFI_BLOCK_IO_PROTOCOL *esp_io = boot_log_io(bs, &source);
     if (!esp_io) return EFI_UNSUPPORTED;
-    UINT32 block_size = esp_io->Media->BlockSize;
+    const EFI_BLOCK_IO_MEDIA esp_media = *esp_io->Media;
+    UINT32 block_size = esp_media.BlockSize;
     media->block_size = block_size;
     if (!boot_log_valid_extent(source.hd, block_size)) return EFI_UNSUPPORTED;
+    if ((media->automatic || media->nvme) && esp_media.RemovableMedia) return EFI_UNSUPPORTED;
 
     EFI_HANDLE *handles = NULL;
     UINTN count = 0;
@@ -423,14 +515,15 @@ static inline EFI_STATUS read_boot_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, vo
     if (EFI_ERROR(status)) return status;
     if (!handles) return EFI_NOT_FOUND;
     if (status == EFI_SUCCESS) {
-        if (media->nvme)
-            status = boot_log_read_nvme(bs, &source, handles, count, media, block, first_lba);
+        if (media->automatic || media->nvme)
+            status = boot_log_read_disk(bs, &source, esp_io, &esp_media, handles, count,
+                                        media, block, first_lba);
         else
             status = boot_log_find_userdata(bs, &source, block_size, handles, count, &userdata);
     }
     bs->FreePool(handles);
     if (status != EFI_SUCCESS) return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
-    if (media->nvme) return EFI_SUCCESS;
+    if (media->automatic || media->nvme) return EFI_SUCCESS;
 
     EFI_BLOCK_IO_PROTOCOL *io = boot_log_io(bs, &userdata);
     if (!io || !io->ReadBlocks || io->Media->BlockSize != block_size) return EFI_UNSUPPORTED;
