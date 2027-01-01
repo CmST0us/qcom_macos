@@ -117,6 +117,8 @@ Review ==
      THEN /\ phase' = "Inspect" /\ consent' = Reply
           /\ UNCHANGED <<job, volume, visit, issued, cmd>>
      ELSE Move("Cancelled")
+\* System models the SHNGROOT header chunk on Reset and Finish.
+\* Explicit Check compares the entire installed System.
 Inspect ==
   /\ phase = "Inspect"
   /\ CASE fault \in {"System", "RecordChanged"} -> Move("Blocked")

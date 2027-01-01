@@ -437,7 +437,7 @@ def check_nvme_plan() -> None:
             "if (!(nvme ? startNvmeRoot (&why) : hostBringUp (&why)))")
     ordered("board/drivers/ShengUfs/NativeUfs.cpp", "unsigned native_ufs_store_gpt_check (",
             "IOLockLock (gStoreGptLock)", "result = gNvme.gptFailure", "result = checkStoreGpt (",
-            "if (result && gNvme.active ())", "__atomic_store_n (&gNvme.gptFailure, result",
+            "if (result && (gNvme.active () || kRecoveryStorage))", "__atomic_store_n (&gNvme.gptFailure, result",
             "IOLockUnlock (gStoreGptLock)")
     ordered("board/drivers/ShengUfs/RootCommands.h", "bool hostInWindow (", "gNvme.writeProtected ()",
             "IOReturn hostWrite4k (", "IOLockLock (gStoreGptLock)", "!gHostPanic", "hostInWindow (lba, blocks)",
@@ -472,7 +472,7 @@ def check_data_boot() -> None:
             "overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(), initEmpty)")
     native = "board/drivers/ShengUfs/NativeUfs.cpp"
     ordered(native, "prepareStoreGeometry (", 'PE_parse_boot_argn ("q8b-apfs"', "apfs != (layout.q8bV3 ? 1U : 0U)",
-            "q8bLun0CapacityMatches (q8bV3::kLunBlocks)", "int native_ufs_store_open (",
+            "!q8bV3::validUfsGeometry ()", "hostLun0Blocks () != q8bV3::lunBlocks", "int native_ufs_store_open (",
             "if (gStoreGeometry.q8bV3)", "hostStoreOpen (first, blocks)")
     ordered(native, "bool validApfsSuperblock (", 'memcmp (block + 32, "NXSB", 4)',
             "le32 (block + 36) != q8bV3::kBlockBytes", "le64 (block + 40) != q8bV3::dataBlocks ()",
@@ -554,7 +554,8 @@ def check_native_io() -> None:
             "blocks <= gStoreBlocks - (lba - gStoreFirst)", "bool hostStoreOpen (", "!hostSnapshotMode ()",
             "gLogFirst >= first + blocks", "hostWrite4k (", "lun != 0", "!hostInWindow (lba, blocks)",
             "fua ? 0x08 : 0", "hostScsiDir (slot, 0, cdb, 10, 1,", retry, *progress,
-            "hostSyncCache (", "hostScsiDir (slot, 0, cdb, 10, 0,", retry, "return status;", "hostQueryReadDesc (")
+            "hostFlushLun0 (", "hostScsiDir (slot, 0, cdb, 10, 0,", retry, "return status;",
+            "hostSyncCache (", "if (!gNvme.active ()) return hostFlushLun0 ();", "hostQueryReadDesc (")
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -600,7 +601,7 @@ def check_apfs_payload() -> None:
     policy.validate_boot_args(explicit, gpu_mode=4, nvme=True)
     for invalid in (args, explicit, args + " q8b-disk=nvme", auto + " q8b-disk=auto",
                     auto + " q8b-nvme=0", auto + " q8b-nvme=1", auto + " q8b-nsid=7",
-                    auto + " q8b-rtc=1", auto + " q8b-boot=1"):
+                    auto + " q8b-ufs-lun=0", auto + " q8b-rtc=1", auto + " q8b-boot=1"):
         must_reject(f"automatic ESP selectors {invalid[len(args):]!r}", policy.validate_boot_args,
                     invalid, gpu_mode=4, auto=True)
     must_reject("automatic selector in the shared stage", policy.validate_boot_args, auto, gpu_mode=4)
@@ -710,16 +711,19 @@ def check_boot_pipeline_conformance() -> list[str]:
             "boot_log_disk_read(", "disk->ReadBlocks(disk, original->MediaId", "boot_log_media_status(disk->Media, original)",
             "boot_log_same_parent(", "!boot_log_equal(path, node,", "boot_log_read_disk(",
             "!boot_log_same_parent(path, esp)", "part.parent_bytes != esp->parent_bytes",
-            "if (disk || bs->HandleProtocol(", "if (!disk || !found_esp)", "!media->nvme && last + 1 != Q8B_LUN_BLOCKS * scale",
+            "if (disk || bs->HandleProtocol(", "if (!disk || !found_esp)", "sector != 4096 || last > UINT32_MAX",
+            "aligned_end = (last + 1) / mib * mib", "aligned_end - mib - log_blocks, aligned_end - mib",
             "boot_log_disk_read(disk, &original, 1,", "!boot_log_check_layout(bs, buffer, data + sector,",
             "boot_log_disk_read(disk, &original, backup,", "!boot_log_check_layout(bs, header, data,",
             "boot_log_disk_read(disk, &original, edges[Q8B_LOG]", "boot_log_media_status(esp_io->Media, esp_media)",
             "media->verified = status != BOOT_LOG_NO_MEDIA && status != BOOT_LOG_MEDIA_CHANGED")
     ordered(reader, "read_boot_log(", "boot_log_path(bs, esp,", "!boot_log_namespace(&source, media)",
-            "if (media->automatic || media->nvme)", "boot_log_read_disk(bs, &source, esp_io, &esp_media,",
+            "require_disk = media->automatic || media->nvme || media->apfs", "if (require_disk)",
+            "boot_log_read_disk(bs, &source, esp_io, &esp_media,",
             "else", "boot_log_find_userdata(bs, &source,", "io->ReadBlocks(")
     ordered(start, "required_health(", 'arg_equals(key, args, "q8b-boot")', 'arg_equals(key, args, "q8b-nsid")',
-            'arg_equals(key, args, "q8b-rtc")) return 0;', "boot_disk_mode(", "mode = DISK_UFS;",
+            'arg_equals(key, args, "q8b-ufs-lun")', 'arg_equals(key, args, "q8b-rtc")) return 0;',
+            "boot_disk_mode(", "mode = DISK_UFS;",
             'arg_equals(key, end, "q8b-disk") || arg_equals(key, end, "q8b-nvme")',
             "if (selected) return DISK_INVALID;", "selected = 1;", 'arg_equals(key, cursor, "q8b-disk=auto")',
             "mode = DISK_AUTO;", "*auto_offset = key - args;", '"q8b-nvme=1")) mode = DISK_NVME;',
@@ -733,8 +737,8 @@ def check_boot_pipeline_conformance() -> list[str]:
             "required_health(args)", "if (mode == DISK_INVALID || !required)", 'return "FASTBOOT_COUNTER_ARGS"',
             'lb_str(lb, "[Q8BStart] storage=auto', "read_boot_log(bs, esp, block, &first, &media)",
             "if (q8b_health_matches(record, first, previous.id, previous.required))", "count = 0;", "record->attempt == id",
-            'if (!media.verified) return "FASTBOOT_NVME_MEDIA"',
-            'if (!media.valid_esp || (media.automatic && !media.verified)) return "FASTBOOT_STORAGE_MEDIA"',
+            'if (nvme && !media.verified) return "FASTBOOT_NVME_MEDIA"',
+            'if (!media.valid_esp || ((media.automatic || media.apfs) && !media.verified)) return "FASTBOOT_STORAGE_MEDIA"',
             'if (count >= 3) return "FASTBOOT_FAILSAFE"',
             "if (media.automatic) length = resolve_boot_disk(args, length, auto_offset, media.nvme)",
             "'1' + count", "if (media.nvme)", 'lb_str(&arg, " q8b-nsid=")', "lb_hex(&arg, media.nsid, 8)",

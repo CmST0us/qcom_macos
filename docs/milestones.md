@@ -1453,3 +1453,39 @@ QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘�
 **固件写入量。** [QEMU 重置回归](../scripts/50-verify/verify-qemu-reset.py)使用 SN530 同容量的 512 B 稀疏盘和一块 4Kn 模拟盘，在 Data 第二块、中部和末块保留非零旧数据。两盘在交给恢复内核前均只写 8,192 字节。模拟旧工具中断且卷头已失效时，重新确认只写 4,096 字节事务页。首块写入故障后的重试、READY 和 FINISH 均通过。QMP 统计覆盖固件阶段，模拟盘使用稀疏 System 和模拟的制卷回执。
 
 宿主的 [Recovery 驱动测试](../board/drivers/ShengUfs/tests/Q8BRecovery.cpp)在零次 Data 预读时完成首写，亦允许读取非零旧数据后制卷。两份私有镜像的原生 APFS 测试通过。TLC 检查 RecoveryInstall 和 RecoveryDataReset 分别覆盖 13,350 和 3,322 个不同状态。
+
+**SN530 实盘。** Q8B 在原厂 UEFI 6.0.260818 从 J3 的 ESP 打开新的单文件重置工具，识别到旧事务并重新确认 `RESET`。恢复内核在 RAM 中运行，对 120,588,288 个 4 KiB 块直接执行 `newfs_apfs`，恢复系统模板，卸载后完成检查点、`fsck_apfs -n` 和只读复挂。串口依次收到 `verified=120588288`、`complete=1`、`restart=1`。重启后同一工具识别 `Data ready`，`FINISH` 返回 `Q8B result 0`。实测基线为 `32ddc7e` 的制卷实现，EFI 的 SHA-256 为 `a9c3ac9416466f34dab1d2543db9c3138348d9c8e7209b5e1b102f336286ba37`。
+
+| 宿主观察时间（上海） | 阶段 | 观察间隔 |
+| --- | --- | ---: |
+| 17:16:37 至 17:18:56 | 确认重置、读取 System 和启动准备 | 约 139 秒 |
+| 17:19:30 至 17:19:32 | 首次观察到 newfs 至制卷完成 | 约 2 秒 |
+| 17:20:08 至 17:22:26 | 重新打开同一工具后确认 FINISH，复核 System 并关闭事务 | 约 138 秒 |
+
+时刻来自宿主接收串口事件的时间，制卷间隔包括同批到达的事件。原盘在前一版操作后已空，非零旧内容保留在模拟盘上验证。脱敏记录位于 `out/reports/recovery-apfs-sn530.log` 和 `out/reports/recovery-apfs-sn530-finish.log`。这次使用内盘的单槽重置入口，实测终点为 FINISH。
+
+**后续优化。** 单文件 RESET 与 FINISH 各核对 System 首片 8 MiB，完整只读检查保留在菜单 `2`。外部安装盘导出可复用的 `SYSTEM.IDX`，板端对照索引按需读取缺失分片。外置盘 FINISH 复用同盘 READY 与已核对的索引，复读首片 8 MiB 和末片 4 MiB。上述计时来自仍逐次通读 System 的实测版本。
+
+## 通用单槽恢复盘
+
+2027-01-01，使用 `./unixnu build recovery-media recovery-rescue recovery-reset recovery-minimal --storage both --backend host` 生成交付件。完整盘复用本地 SHNGROOT，修复盘和单文件重置工具复用完整盘发布的 67,168 字节 `SYSTEM.IDX`。用随包的 `Q8B-Recovery-USB.zip --verify-only` 对三个目录核验通过。操作见[独立安装与恢复](./recovery.md)。
+
+| 介质 | 安装目标 | 镜像字节数 | SHA-256 |
+| --- | --- | ---: | --- |
+| 完整盘 | UFS LUN 0、J3 NVMe | 18,344,837,120 | `f397648c7c385294a730407eb63c208fe2c50a05d72de555e9936fa0007d9ceb` |
+| 修复盘 | UFS LUN 0、J3 NVMe | 541,065,216 | `c8da20be766c0080cd4263fc6c776b7e9e0c72dbc05f15257aa27ebce7d11734` |
+| 最小联网盘 | J3 NVMe | 538,968,064 | `70cf96b5cbb6e212f6275c9523fe67dcfc3f45d215579b9c370be3e941b75da4` |
+
+通用单槽盘使用 `Q8BMED03`。UEFI、XNU 和 Fastboot 由实际块数计算 GPT v3 分区。宿主用模拟 UFS 描述符和 CardInfo 核对选盘与身份，用非整 MiB 样本核对分区尾和物理备 GPT。菜单 1,850 项用例通过。23 个 TLA+ 模型通过，其中 RecoveryInstall 探索 17,800 个不同状态。动态 UFS 和外置 USB 启动仍需实体设备。
+
+## SN530 新卷建账与登录
+
+2027-01-01，上海时间。沿用[快速格式化](#j3-的-apfs-快速格式化)完成 FINISH 的 SN530，UFS 已拔除。通过原厂 UEFI Shell 和 TCP Fastboot 更新 ESP 内的启动文件。装机版和正式版共用引导器、设备树、图形组件、信任缓存和根卷策略。两者的内核与启动参数分别从各自镜像提取。此次操作沿用已有 System 和新建的 Data。
+
+| 入口 | 结果 |
+| --- | --- |
+| 装机版 `0f3a2438` | `ready=19 rounds=21 observed=15 data=2 hdr=0 uptime=40`。设置助理离线创建 UID 501，Secure Token 已启用。Finder 1579，Dock 1576。 |
+| 同一次启动内注销并输入密码 | Finder 1914，Dock 1899。`df -H` 显示 Data 总量 494 GB，可用 491 GB。1 MiB 随机文件写入、改名、同步，注销前后 `cksum` 都是 742031958，文件编号 61535、属主 501、权限 0640。复核后已清理样本。 |
+| 有序重启一次，恢复正式版 `0f3a2439` | 装机版退出时 `GPU point=55`。正式版 `ready=10 rounds=11 observed=15 data=2 hdr=0 uptime=20`。单向串口确认启动和挂载。 |
+
+正式内核 SHA-256 为 `4acf2f781dc2ea008febcf480516f793533d904edb576835fde20ac883ba4cfe`。脱敏回执和截图在本地 `out/reports/recovery-sn530-*`。本轮使用串口键鼠，实盘证据覆盖内置重置工具生成的新卷。外置 U 盘空盘安装、拔盘后冷启动密码登录及样本跨冷启回读仍待实测。

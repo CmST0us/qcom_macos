@@ -7,7 +7,9 @@
  * All integers are little endian. Hashes are SHA-256 of exact on-disk
  * bytes, including both GPT padding areas. No device serial is persisted.
  * The record is an interruption detector, not authority to format a disk.
- * The approved loader must also supply the live attempt and selected NSID. */
+ * The loader supplies the live attempt and storage selector. A nonzero
+ * NSID names a J3 namespace. Zero is reserved for explicitly selected
+ * UFS LUN 0 with 4096-byte sectors. */
 #define Q8B_RECOVERY_TXN_BLOCK UINT64_C(4430079)
 #define Q8B_RECOVERY_MAGIC "Q8BREC01"
 #define Q8B_RECOVERY_VERSION 1u

@@ -19,6 +19,12 @@ static const struct q8b_recovery_disk disk = {
     .fingerprint = {0x12, 0xab, [31] = 0xcd}, .installed = 1, .model = u"NVMe Test Drive 64   "
 };
 
+static const struct q8b_recovery_disk ufs = {
+    .nsid = 0, .sector = 4096, .sectors = 16777219, .data_blocks = 12338688,
+    .fingerprint = {0xef, 0x34}, .installed = 1, .model = u"Onboard Flash",
+    .update_release = 8, .previous_release = 6, .ufs = 1
+};
+
 struct pointer_sample {
     int x, y, down;
 };
@@ -28,6 +34,7 @@ static struct {
     size_t remaining, outputs, fail_output, length;
     char text[16384];
     int wait, fail_wait, clears, fail_clear;
+    UINTN elapsed;
     int mouse, tablet, allocated, no_buffer, frames, fail_frame, patches;
     struct pointer_sample events[64];
     unsigned next, total;
@@ -105,6 +112,21 @@ static void run(const char *keys, int mode) {
 }
 
 static void test_menu(void) {
+    setup("\r\033");  /* Enter alone cannot select either disk. */
+    assert(!q8b_recovery_select_disk(&table, &disk, &ufs) && !f.remaining);
+    setup("\002\r");
+    assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 1);
+    assert(strstr(f.text, "[1] J3 NVMe  NSID 7") && strstr(f.text, "[2] UFS LUN 0"));
+    assert(strstr(f.text, "NVMe Test Drive 64") && strstr(f.text, "Onboard Flash"));
+    setup("2\r\n2\r");  /* A serial LF must not trigger Re-probe on the next page. */
+    assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 2);
+    expect(&ufs, 3, Q8B_RECOVERY_CHECK);
+    setup("1\r");
+    assert(!q8b_recovery_select_disk(&table, &ufs, &disk));
+    assert(!q8b_recovery_select_disk(&table, &disk, NULL));
+    f.fail_output = 1;
+    assert(!q8b_recovery_select_disk(&table, &disk, &ufs));
+
     run("\r", Q8B_RECOVERY_PROBE);
     assert(strstr(f.text, "Q8B Recovery") && strstr(f.text, "> [1] Re-probe"));
     assert(strstr(f.text, "J3 NVMe    NSID 7    134217728 sectors x 512 B"));
@@ -173,6 +195,24 @@ static void test_menu(void) {
     setup("\r");
     expect(&fresh, 1, Q8B_RECOVERY_PROBE);
     assert(strstr(f.text, "17179869183.99 GiB (18446744073709551104 bytes)"));
+
+    fresh = ufs;
+    fresh.nsid = 1;
+    setup("3\r");
+    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "No verified UFS LUN 0") && !strstr(f.text, "J3"));
+    fresh = disk;
+    fresh.ufs = 1;
+    fresh.nsid = 0;
+    setup("3\r");
+    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    fresh = ufs;
+    fresh.ufs = 2;
+    setup("3\r");
+    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    fresh.ufs = 0;
+    setup("3\r");
+    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
 }
 
 static void test_efi_rescue(void) {
@@ -254,6 +294,51 @@ static void test_onboard(void) {
     expect(&disk, 4, Q8B_RECOVERY_CHECK);
     setup("8\rJ3\rFINIS\0330\r");
     expect(&disk, 4, Q8B_RECOVERY_EXIT);
+
+    setup("3\r\nuFs0\r\nerase\r\ny\r");
+    expect(&ufs, 3, Q8B_RECOVERY_INSTALL);
+    assert(strstr(f.text, "UFS LUN 0    16777219 sectors x 4096 B") &&
+           strstr(f.text, "Data LBA   4430080 - 16768767 (inclusive)"));
+    assert(strstr(f.text, "Erasing UFS LUN 0") && strstr(f.text, "Type UFS0") &&
+           strstr(f.text, "Erase UFS LUN 0 and install now?") && !strstr(f.text, "NSID") &&
+           !strstr(f.text, "J3") && !strstr(f.text, "TCP4"));
+    setup("5679UR\r");
+    expect(&ufs, 3, Q8B_RECOVERY_PROBE);
+    assert(!strstr(f.text, "[5]") && !strstr(f.text, "[6]") && !strstr(f.text, "[7]") &&
+           !strstr(f.text, "[9]") && !strstr(f.text, "[U]") && !strstr(f.text, "[R]"));
+    setup("23456789UR\r");
+    expect(&ufs, 0, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "Offline media unavailable") && !strstr(f.text, "TCP4") &&
+           !strstr(f.text, "[2]") && !strstr(f.text, "[3]") && !strstr(f.text, "[4]"));
+    struct q8b_recovery_disk blocked = ufs;
+    blocked.slot_media = 1;
+    for (int pending = 0; pending <= 1; ++pending) {
+        blocked.recovery_pending = pending;
+        setup("23456789UR\r");
+        expect(&blocked, Q8B_MEDIA_INCOMPATIBLE, Q8B_RECOVERY_PROBE);
+        assert(strstr(f.text, "UFS LUN 0 cannot use legacy J3 or dual-slot (A/B) media") &&
+               strstr(f.text, "single-slot universal install or repair USB") &&
+               !strstr(f.text, "Unfinished job") && !strstr(f.text, "A/B preflight"));
+        assert(!strstr(f.text, "[2]") && !strstr(f.text, "[3]") && !strstr(f.text, "[4]") &&
+               !strstr(f.text, "[8]") && !strstr(f.text, "[U]") && !strstr(f.text, "[R]"));
+    }
+    for (int local = Q8B_RESET_ALLOWED; local <= Q8B_RESET_BLOCKED; ++local) {
+        setup("289\r");
+        expect(&ufs, local, Q8B_RECOVERY_PROBE);
+        assert(!strstr(f.text, "Reset") && !strstr(f.text, "[8]"));
+    }
+    setup("4\rufs0\refi\r");
+    expect(&ufs, 2, Q8B_RECOVERY_REPAIR);
+    assert(!strstr(f.text, "[3]") && !strstr(f.text, "J3"));
+    setup("8\rufs0\rfinish\r");
+    expect(&ufs, 4, Q8B_RECOVERY_FINISH);
+    assert(strstr(f.text, "Data ready on UFS LUN 0") && !strstr(f.text, "[3]") &&
+           !strstr(f.text, "[4]") && !strstr(f.text, "J3"));
+    setup("3\rJ3\r0\r");
+    expect(&ufs, 3, Q8B_RECOVERY_EXIT);
+    assert(strstr(f.text, "Not confirmed.") && !strstr(f.text, "Type ERASE"));
+    run("3\rUFS0\r0\r", Q8B_RECOVERY_EXIT);
+    assert(!strstr(f.text, "Type ERASE"));
 }
 
 static void test_approval(void) {
@@ -435,8 +520,85 @@ static void click(int x, int y) {
     point(x, y, 0);
 }
 
+static EFI_STATUS result_stall(UINTN delay) {
+    f.elapsed += delay;
+    assert(delay && f.elapsed <= 5000000);
+    return EFI_SUCCESS;
+}
+
+static void test_result(void) {
+    EFI_BOOT_SERVICES saved = services;
+    services.Stall = result_stall;
+    setup("\n");  /* Trailing LF from the last confirmation must not dismiss the result. */
+    q8b_recovery_result(&table, Q8B_RECOVERY_FINISH, 4, EFI_SUCCESS);
+    assert(f.elapsed == 4000000 && strstr(f.text, "Remove the recovery drive and boot from J3"));
+    assert(!strstr(f.text, "Q8B result "));
+    setup("\r");
+    q8b_recovery_result(&table, Q8B_RECOVERY_FINISH, Q8B_RESET_READY, EFI_SUCCESS);
+    assert(!f.elapsed && !f.remaining && strstr(f.text, "Finish Data reset") &&
+           strstr(f.text, "new Data volume") && !strstr(f.text, "Remove"));
+    setup("\027");
+    q8b_recovery_result(&table, Q8B_RECOVERY_CHECK, Q8B_RESET_READY, EFI_SUCCESS);
+    assert(!f.elapsed && !f.remaining && strstr(f.text, "Reopen Reset Data and select Finish"));
+    setup("\033");
+    q8b_recovery_result(&table, Q8B_RECOVERY_CHECK, 4, EFI_SUCCESS);
+    assert(!f.elapsed && !f.remaining && strstr(f.text, "Keep USB attached"));
+    setup("\r");
+    q8b_recovery_result(&table, Q8B_RECOVERY_EXIT, 1, EFI_SUCCESS);
+    q8b_recovery_result(&table, Q8B_RECOVERY_PROBE, 1, EFI_SUCCESS);
+    assert(!f.elapsed && !f.outputs && f.remaining == 1);
+
+    setup("8\rUFS0\rFINISH\r");
+    expect(&ufs, 4, Q8B_RECOVERY_FINISH);
+    setup("\r");
+    q8b_recovery_result(&table, Q8B_RECOVERY_FINISH, 4, EFI_SUCCESS);
+    assert(strstr(f.text, "boot from UFS LUN 0") && !strstr(f.text, "J3"));
+    setup("2\r");
+    expect(&ufs, 3, Q8B_RECOVERY_CHECK);
+    setup("\r");
+    q8b_recovery_result(&table, Q8B_RECOVERY_CHECK, 3, EFI_DEVICE_ERROR);
+    assert(strstr(f.text, "re-probe UFS LUN 0") && !strstr(f.text, "J3"));
+
+    graphics(NULL);
+    f.tablet = 1;
+    click(32, 228);
+    q8b_recovery_result(&table, Q8B_RECOVERY_REVERT_SLOT, 3, EFI_DEVICE_ERROR);
+    assert(f.frames == 1 && f.next == f.total && !f.allocated && f.elapsed < 4000000);
+    assert(strstr(f.text, "Failed") && strstr(f.text, "EFI status 9223372036854775815") &&
+           strstr(f.text, "Run Offline check"));
+    services = saved;
+    table.ConIn = &in;
+}
+
 static void test_graphics(void) {
     EFI_BOOT_SERVICES saved = services;
+    graphics(NULL);
+    f.mouse = 1;
+    click(54, 135);
+    click(259, 228);
+    assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 2);
+    assert(f.frames == 2 && f.next == f.total && !f.allocated);
+    graphics(NULL);
+    f.tablet = 1;
+    click(54, 70);
+    click(259, 228);
+    assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 1 && !f.allocated);
+    graphics(NULL);
+    f.tablet = 1;
+    click(54, 166);  /* UFS Offline repair */
+    click(259, 228);
+    click(202, 178); /* U */
+    click(132, 193); /* F */
+    click(76, 193);  /* S */
+    click(270, 163); /* 0 */
+    click(259, 228);
+    click(90, 178);  /* E */
+    click(132, 193); /* F */
+    click(230, 178); /* I */
+    click(259, 228);
+    expect(&ufs, 3, Q8B_RECOVERY_REPAIR);
+    assert(strstr(f.text, "Type UFS0 > UFS0") && strstr(f.text, "Type EFI > EFI"));
+
     graphics("3\r" ERASE);
     expect(&disk, 1, Q8B_RECOVERY_INSTALL);
     assert(f.frames > 10 && !f.patches && video[0][0] != 0xcdcdcdcd);
@@ -681,6 +843,7 @@ int main(void) {
     test_approval();
     test_wired();
     test_console_failures();
+    test_result();
     test_graphics();
     interrupted("3\r" ERASE, 1, Q8B_RECOVERY_INSTALL);
     interrupted("3\r" ERASE, 3, Q8B_RECOVERY_INSTALL);

@@ -76,6 +76,26 @@ class TrialTests(unittest.TestCase):
                 builder.main()
             self.assertRegex(error.getvalue(), "together|uint64|install or rescue")
 
+    def test_require_ufs_rejects_nvme_only_modes_before_opening_inputs(self):
+        for kind, extra in (("minimal", []), ("rescue", ["--boot-version", "1", "--manager", "efi"]),
+                            ("install", ["--data-image", "data"])):
+            argv = ["builder", kind, "--require-ufs", "--loader", "loader", "--out", "out", *extra]
+            with self.subTest(kind=kind), patch.object(sys, "argv", argv), \
+                    redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+                builder.main()
+            self.assertIn(media.UFS_REQUIREMENT, error.getvalue())
+
+    def test_ufs_requires_automatic_selection_and_dynamic_lun0_kernel(self):
+        current = b"Q8B UFS layout v3: lun0=%llu"
+        for args, kernel, expected in ((ARGS, current, True),
+                                       (ARGS, b"Q8B UFS layout v3: blocks=%llu", False),
+                                       (b"q8b-nvme=1", current, False),
+                                       (b"q8b-disk=automatic", current, False)):
+            files = {"Q8B/BOOT_ARGS.TXT": args, "Q8B/kernel.macho": kernel, "Q8B/Q8BStart.efi": b"q8b-ufs-lun"}
+            with self.subTest(args=args, kernel=kernel), \
+                    patch.object(builder, "read_efi_file", side_effect=lambda esp, name: files[name]):
+                self.assertEqual(builder.supports_ufs_esp(Path("esp.img")), expected)
+
 
 class SlotMediaTests(unittest.TestCase):
     @classmethod
@@ -85,7 +105,7 @@ class SlotMediaTests(unittest.TestCase):
         fixture = resident.Release()
         fixture.release = root / "original"
         policy = resident.release_verify.policy
-        with patch.object(policy, "NVME_MARKERS", (*policy.NVME_MARKERS, b"q8b-slot\0")):
+        with patch.object(policy, "NVME_MARKERS", (*policy.NVME_MARKERS, b"q8b-slot\0", b"Q8B UFS layout v3: lun0=")):
             cls.esp, pins = fixture.build_resident_esp("auto")
         cls.enterClassContext(patch.dict(slots.VERIFIER["USB_BLOBS"], pins))
         cls.manager = root / "Q8BSlotStart.efi"
@@ -95,13 +115,13 @@ class SlotMediaTests(unittest.TestCase):
         build = hashlib.sha256(cls.contents).hexdigest()
         index = hashlib.sha256(bytes.fromhex(build)).hexdigest()
         cls.loader = root / "loader"
-        cls.loader.write_bytes(firmware(index))
+        cls.loader.write_bytes(firmware(index, ufs=True))
         # Keep the production sizes of BOOT.IMG and both slots. Only System and its pins shrink.
         cls.enterClassContext(patch.multiple(usb, SYSTEM_SIZE=len(cls.contents), SYSTEM_SHA=build,
                                              SYSTEM_INDEX=index))
         cls.enterClassContext(patch.multiple(media, SYSTEM_BYTES=usb.SYSTEM_SIZE, IMAGE_SHA256=build, INDEX_BYTES=32,
                                              SYSTEM_INDEX_SHA256=index))
-        cls.enterClassContext(patch.multiple(builder, SYSTEM_INDEX_SHA256=index, IMAGE_SHA256=build,
+        cls.enterClassContext(patch.multiple(builder, SYSTEM_INDEX_SHA256=index, IMAGE_SHA256=build, INDEX_BYTES=32,
                                              SYSTEM_BYTES=usb.SYSTEM_SIZE,
                                              make_image=partial(media.make_image, expected_sha256=build)))
         cls.enterClassContext(patch.object(kit, "SYSTEM_INDEX_SHA256", index))
@@ -135,7 +155,11 @@ class SlotMediaTests(unittest.TestCase):
             self.verify.assert_called_once_with(self.system, self.esp)
         else:
             self.verify.assert_not_called()
-        self.assertEqual({p.name for p in self.out.iterdir()}, {usb.IMAGE, usb.MANIFEST, usb.SUMS})
+        expected = {usb.IMAGE, usb.MANIFEST, usb.SUMS}
+        if kind == "install":
+            expected.add(media.INDEX)
+            self.assertEqual((self.out / media.INDEX).read_bytes(), bytes.fromhex(usb.SYSTEM_SHA))
+        self.assertEqual({p.name for p in self.out.iterdir()}, expected)
         info = json.loads((self.out / usb.MANIFEST).read_bytes())
         self.assertEqual(info["pins"].keys(), info["offsets"].keys())
         self.assertEqual(info["boot_sha256"], info["pins"]["Q8B/BOOT.IMG"])
@@ -147,6 +171,7 @@ class SlotMediaTests(unittest.TestCase):
         self.system.unlink()
         info = self.publish("rescue", "--source", source, raw=False)
         self.assertEqual(info["boot_version"], VERSION)
+        self.assertEqual(info["installation_target"], "J3 NVMe")
         self.assertNotEqual(info["boot_sha256"], sha(self.esp))
         with self.image.open("rb") as stream:
             files = usb._fat_files(stream, info)
@@ -167,6 +192,9 @@ class SlotMediaTests(unittest.TestCase):
             self.assertEqual(usb.main(["--release", str(self.out), "--verify-only"]), 0)
             probe.assert_not_called()
         self.assertIn(f"boot_version={VERSION}", output.getvalue())
+        receipts(self.out, dict(info, installation_target=usb.UNIVERSAL_TARGET))
+        with self.assertRaisesRegex(ValueError, "installation target"), usb.open_release(self.out):
+            self.fail("Accepted universal dual-slot media")
         for key in ("pins", "boot_version"):
             receipts(self.out, {k: v for k, v in info.items() if k != key})
             with self.subTest(missing=key), self.assertRaises(ValueError), usb.open_release(self.out):
@@ -271,7 +299,10 @@ class SlotMediaTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
     def test_legacy_rescue_without_pins(self):
+        self.loader = self.root / "old.efi"
+        self.loader.write_bytes(firmware(usb.SYSTEM_INDEX) + b"Q8BMED03 UFS LUN 0")
         info = self.publish("rescue", dual=False)
+        self.assertEqual(info["installation_target"], "J3 NVMe")
         self.assertNotIn("boot_version", info)
         self.assertTrue({UPDATE, INDEX}.isdisjoint(info["offsets"]))
         self.assertEqual(info["boot_sha256"], sha(self.esp))
@@ -279,6 +310,25 @@ class SlotMediaTests(unittest.TestCase):
         receipts(self.out, info)
         with usb.open_release(self.out) as release:
             self.assertEqual(release.metadata, info)
+
+    def test_universal_rescue_and_usb_preview(self):
+        info = self.publish("rescue", "--require-ufs", dual=False)
+        self.assertEqual(info["installation_target"], "UFS LUN 0 + J3 NVMe")
+        with patch.object(usb, "inventory", return_value=[]) as probe, redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(usb.main(["--release", str(self.out), "--verify-only"]), 0)
+            probe.assert_not_called()
+            self.assertEqual(usb.main(["--release", str(self.out), "--dry-run"]), 0)
+        self.assertEqual(output.getvalue().count("UFS LUN 0 + J3 NVMe"), 2)
+
+    def test_require_ufs_rejects_legacy_firmware_before_writing_image(self):
+        self.loader = self.root / "old.efi"
+        self.loader.write_bytes(firmware(usb.SYSTEM_INDEX))
+        with patch.object(media, "write_image") as write, redirect_stderr(io.StringIO()) as error, \
+                self.assertRaises(SystemExit):
+            self.publish("rescue", "--require-ufs", dual=False)
+        self.assertIn(media.UFS_REQUIREMENT, error.getvalue())
+        write.assert_not_called()
+        self.assertFalse(self.out.exists())
 
     def test_reject_original_before_slot_conversion(self):
         source = self.root / media.INDEX

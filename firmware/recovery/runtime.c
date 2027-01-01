@@ -203,9 +203,9 @@ static CHAR16 *append_hex(CHAR16 *cursor, const CHAR16 *prefix, UINT64 value, un
     return cursor;
 }
 
-EFI_STATUS recovery_runtime_boot(UINT32 nsid, UINT64 attempt) {
+static EFI_STATUS boot_runtime(BOOLEAN ufs, UINT32 nsid, UINT64 attempt) {
     if (!runtime.loader) return EFI_NOT_READY;
-    if (!nsid || nsid == UINT32_MAX) {
+    if (ufs ? !attempt : (!nsid || nsid == UINT32_MAX)) {
         recovery_runtime_close();
         return EFI_INVALID_PARAMETER;
     }
@@ -216,17 +216,23 @@ EFI_STATUS recovery_runtime_boot(UINT32 nsid, UINT64 attempt) {
         u"native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 aks=1 aks-sls=3 offline-key-events=1 "
         u"log=0 smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks-data-identity=2 data-persist=0 "
         u"apfs-boot-shim=1 vm_compressor=2 vm_compression_limit=294912 vm_max_num_swap_files=1 "
-        u"kern.compressor_pool_multiplier=3 log-reserve=32 q8b-nvme=1 q8b-ram=1 q8b-recovery=";
+        u"kern.compressor_pool_multiplier=3 log-reserve=32";
+    static const CHAR16 nvme[] = u" q8b-nvme=1";
+    static const CHAR16 lun0[] = u" q8b-nvme=0 q8b-ufs-lun=0";
+    static const CHAR16 mode[] = u" q8b-ram=1 q8b-recovery=";
     static const CHAR16 job[] = u" q8b-job=0x";
     static const CHAR16 ns[] = u" q8b-nsid=0x";
     CHAR16 args[BOOT_ARGS_CAP];
-    _Static_assert(sizeof(base) + sizeof(job) + sizeof(ns) + (16 + 8) * sizeof(CHAR16) <= sizeof(args),
+    _Static_assert(sizeof(nvme) <= sizeof(lun0) && sizeof(base) + sizeof(lun0) + sizeof(mode) +
+                   sizeof(job) + sizeof(ns) + (1 + 16 + 8) * sizeof(CHAR16) <= sizeof(args),
                    "Recovery boot args");
     __builtin_memcpy(args, base, sizeof(base));
     CHAR16 *cursor = args + sizeof(base) / sizeof(CHAR16) - 1;
-    *cursor++ = attempt ? '1' : '2';
+    const CHAR16 *storage = ufs ? lun0 : nvme;
+    while (*storage) *cursor++ = *storage++;
+    cursor = append_hex(cursor, mode, attempt ? 1 : 2, 1);
     if (attempt) cursor = append_hex(cursor, job, attempt, 16);
-    cursor = append_hex(cursor, ns, nsid, 8);
+    if (!ufs) cursor = append_hex(cursor, ns, nsid, 8);
     *cursor = 0;
 
     UNIXNU_LOADER_BOOT_REQUEST request = {
@@ -236,4 +242,12 @@ EFI_STATUS recovery_runtime_boot(UINT32 nsid, UINT64 attempt) {
     EFI_STATUS status = runtime.loader->Boot(runtime.loader, &request);
     recovery_runtime_close();
     return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
+}
+
+EFI_STATUS recovery_runtime_boot(UINT32 nsid, UINT64 attempt) {
+    return boot_runtime(FALSE, nsid, attempt);
+}
+
+EFI_STATUS recovery_runtime_boot_ufs(UINT64 attempt) {
+    return boot_runtime(TRUE, 0, attempt);
 }

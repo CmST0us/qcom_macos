@@ -11,6 +11,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "ufs_target.h"
+#include "layout.h"
 
 /* Synthetic node encodings only. These fixtures make no board-path claim. */
 #define END_NODE 0x7f, 0xff, 4, 0
@@ -201,11 +203,85 @@ static void limits_and_errors(void) {
     assert(q8b_ufs_probe_console(NULL) == EFI_INVALID_PARAMETER);
 }
 
+/* Synthetic controller data. Check the bytes passed to the digest, not
+ * the hash implementation shared by the other firmware applications. */
+void nvme_digest(const void *data, UINTN size, UINT8 out[32]) {
+    assert(size == 4 && !memcmp(data, "\0A\0B", 4));
+    memset(out, 0x5a, 32);
+}
+
+static EFI_STATUS get_descriptor(struct q8b_ufs_config *config, BOOLEAN read, UINT8 id,
+                                 UINT8 index, UINT8 selector, UINT8 *data, UINT32 *size) {
+    assert(config && read && !selector && *size >= 32);
+    if (!id) {
+        assert(!index);
+        data[0] = 32;
+        data[0x16] = 3;
+        *size = 32;
+    } else {
+        assert(id == 5 && index == 3);
+        memcpy(data, "\x06\x05\0A\0B", 6);
+        *size = 6;
+    }
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS card_info(struct q8b_card_protocol *card, struct q8b_card_info *info) {
+    assert(card);
+    memcpy(info->type, "UFS", 4);
+    memcpy(info->serial, "\0A\0B", 4);
+    info->serial_bytes = 4;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS controller(EFI_HANDLE handle, EFI_GUID *guid, void **out) {
+    static struct q8b_ufs_config config = {get_descriptor};
+    static struct q8b_card_protocol card = {0x10003, card_info};
+    if (handle == &fixture.devices[0] && guid->Data1 == 0xb81bfab0) *out = &config;
+    else if (handle == &fixture.devices[1] && guid->Data1 == 0x85c1f7d2) *out = &card;
+    else return EFI_UNSUPPORTED;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS crc(const void *data, UINTN size, UINT32 *out) {
+    assert(data && (size == BOOT_GPT_BYTES || size == sizeof(struct boot_gpt_header)));
+    *out = 0;
+    return EFI_SUCCESS;
+}
+
+static void recovery_targets(void) {
+    const UINT8 terminal[] = {1, 4, 20, 0, LU0_BYTES, 3, 25, 6, 0, 0, 0, END_NODE};
+    const UINT8 usb[] = {1, 4, 20, 0, LU0_BYTES, 3, 5, 6, 0, 0, 0, END_NODE};
+    const UINT8 *paths[] = {vendor0, terminal, vendor1, rpmb, standard7, usb};
+    struct boot_log_partition target;
+    for (unsigned i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
+        assert(boot_log_parse_device(NULL, (const void *)paths[i], &target));
+        assert(recovery_ufs_lun0(&target) == (i < 2));
+    }
+    EFI_BOOT_SERVICES bs = {.HandleProtocol = controller, .CalculateCrc32 = crc};
+    for (unsigned i = 0; i < 3; ++i) {
+        UINT8 digest[32] = {0};
+        CHAR16 model[41];
+        assert(boot_log_parse_device(&fixture.devices[i], (const void *)vendor0, &target));
+        EFI_STATUS status = recovery_ufs_identify(&bs, &target, digest, model);
+        assert(i == 2 ? status == EFI_UNSUPPORTED : !status && digest[0] == 0x5a);
+    }
+    struct q8b_recovery_disk selected = {.sector = 4096, .sectors = 31246336 + 269,
+                                         .data_blocks = 26807808 + 256, .ufs = 1};
+    struct recovery_gpt table;
+    assert(!recovery_gpt_build(&bs, &selected, &table));
+    assert(table.backup_lba + 5 == selected.sectors && table.edges[Q8B_LOG] == 31237888 + 256);
+    assert(table.primary[450] == 0xee && !table.primary[448] && !table.primary[451]);
+    selected.nsid = 1;
+    assert(recovery_gpt_build(&bs, &selected, &table) == EFI_UNSUPPORTED);
+}
+
 int main(void) {
     inventory();
     redaction();
     malformed_paths();
     limits_and_errors();
+    recovery_targets();
     puts("UFS read-only inventory tests passed");
     return 0;
 }

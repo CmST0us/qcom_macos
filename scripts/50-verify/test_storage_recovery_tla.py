@@ -70,7 +70,7 @@ class StorageRecoveryTests(unittest.TestCase):
              'if (!media->recovery_pending) {\n        media->stage = "log";'),
             (check_recovery_data_reset, "firmware/loader/q8b_start.c", "if (media.recovery_pending)", "if (0)"),
             (check_recovery_data_reset, "firmware/loader/q8b_start.c",
-             'if (!media.verified) return "FASTBOOT_NVME_MEDIA";', ""),
+             'if (nvme && !media.verified) return "FASTBOOT_NVME_MEDIA";', ""),
             (check_recovery_data_reset, menu, "disk && disk->recovery_pending && !pending", "0"),
             (check_recovery_data_reset, menu, "disk && !interrupted && (offline", "disk && (offline"),
             (check_recovery_data_reset, menu, 'u"RESET", 0)', 'u"Y", 0)'),

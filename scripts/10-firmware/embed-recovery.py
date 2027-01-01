@@ -8,8 +8,27 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
-from nvme_install import _check_inputs
-from recovery_media import RUNTIME_ENTRY, SYSTEM_INDEX_SHA256, SystemReader
+from nvme_install import _check_inputs, _open_input, _revision
+from recovery_media import INDEX, INDEX_BYTES, RUNTIME_ENTRY, SYSTEM_INDEX_SHA256, SystemReader
+
+
+def system_index(source, inputs):
+    if source.name == INDEX:
+        inputs[source] = _revision(source, INDEX_BYTES)
+        with _open_input(source, inputs[source]) as stream:
+            digests = stream.read(INDEX_BYTES)
+    else:
+        if source.suffix == ".xz":
+            metadata = source.with_suffix(".json")
+            inputs[metadata] = _revision(metadata)
+        reader = SystemReader(source)
+        for _ in reader.iter_chunks():
+            pass
+        inputs.update(reader._revision)
+        digests = reader.digests
+    if len(digests) != INDEX_BYTES or hashlib.sha256(digests).hexdigest() != SYSTEM_INDEX_SHA256:
+        raise ValueError("Wrong system index for installed-disk Recovery")
+    return digests
 
 
 def main():
@@ -28,12 +47,7 @@ def main():
         runtime = media["read_runtime"](ROOT / "build/recovery/runtime", inputs)
         with bundle.open("xb") as out:
             if args.system:
-                reader = SystemReader(args.system)
-                for _ in reader.iter_chunks():
-                    pass
-                if hashlib.sha256(reader.digests).hexdigest() != SYSTEM_INDEX_SHA256:
-                    raise ValueError("Wrong system index for installed-disk Recovery")
-                out.write(reader.digests)
+                out.write(system_index(args.system, inputs))
             for path in runtime.values():
                 digest = bytes.fromhex(media["sha"](path))
                 out.write(RUNTIME_ENTRY.pack(inputs[path][2], digest))

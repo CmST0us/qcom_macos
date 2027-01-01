@@ -14,6 +14,7 @@ Disk(bus, path, unit, bps, count) ==
   [bus |-> bus, path |-> path, unit |-> unit, bps |-> bps, count |-> count,
    serial |-> "A", controllerVerified |-> TRUE]
 Targets == {Disk("UFS", "UFSHC", 0, 4096, UfsPages),
+            Disk("UFS", "UFSHC", 0, 4096, UfsPages + 269),
             Disk("NVMe", "J3", 1, 512, J3Sectors512),
             Disk("NVMe", "J3", 1, 4096, J3Sectors512 \div 8)}
 
@@ -293,7 +294,11 @@ Geometry ==
   /\ Data.limit - Data.first = Pages * Scale /\ Pages > 0
   /\ Plan.Primary.limit <= Plan.EFI.first /\ Plan.Backup.limit = target.count
   /\ (LogFirst + LogPages) * Scale <= Plan.Backup.first
-  /\ Pages = (IF target.bus = "UFS" THEN 26807808 ELSE 120588288)
+  /\ Pages = CASE target.bus = "NVMe" -> 120588288
+               [] target.count = UfsPages -> 26807808
+               [] OTHER -> 26808064
+  /\ LET tail == target.count - (LogFirst + LogPages) * Scale
+     IN 256 * Scale <= tail /\ tail < 512 * Scale
 
 UserConsent ==
   /\ (tx.approved => tx.selected /\ tx.bound = target /\ mode \in {"Install", "Repair"})

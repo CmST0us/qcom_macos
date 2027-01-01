@@ -127,6 +127,8 @@ static void boot_tests(void)
     uint64_t job;
     char good[] = "q8b-ram=1\tq8b-job=0xffffffffffffffff data-persist=0 q8b-recovery=1\n";
     assert(parse_boot_args(good, false, &job) && job == UINT64_MAX);
+    char ufs[] = "data-persist=0 q8b-nvme=0 q8b-ufs-lun=0 q8b-ram=1 q8b-recovery=1 q8b-job=0xfedcba9876543210";
+    assert(parse_boot_args(ufs, false, &job) && job == UINT64_C(0xfedcba9876543210));
     char lab[] = "data-persist=0 q8b-recovery=2";
     assert(parse_boot_args(lab, true, &job) && job == 0);
     const char *bad[] = {

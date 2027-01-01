@@ -30,7 +30,7 @@ BUILDER = SCRIPTS / "30-storage/build-recovery-media.py"
 MIB = 1 << 20
 
 
-def firmware(index=media.SYSTEM_INDEX_SHA256):
+def firmware(index=media.SYSTEM_INDEX_SHA256, *, ufs=False):
     data = bytearray(512)
     data[:2] = b"MZ"
     data[60] = 64
@@ -38,6 +38,8 @@ def firmware(index=media.SYSTEM_INDEX_SHA256):
     data[88:90] = b"\x0b\x02"
     data[156] = 10
     data.extend("Q8B Recovery started\0Wired install\0Wired update\0Q8B listening 54572".encode("utf-16le"))
+    if ufs:
+        data.extend("\0UFS LUN 0\0".encode("utf-16le"))
     return bytes(data) + bytes.fromhex(index)
 
 
@@ -102,11 +104,12 @@ class ReleaseTests(unittest.TestCase):
         cls.root = Path(work.name).resolve()
         cls.folder = cls.root / "portable release"
         loader = cls.root / "boot.efi"
-        loader.write_bytes(firmware())
+        cls.loader_bytes = firmware(ufs=True)
+        loader.write_bytes(cls.loader_bytes)
         cls.image = cls.folder / usb.IMAGE
         if os.name == "nt":
             # The producer uses POSIX directory locking. The writer is portable.
-            info = fat.write_image(cls.image, {media.LOADER: firmware()})
+            info = fat.write_image(cls.image, {media.LOADER: cls.loader_bytes})
             receipts(cls.folder, dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B",
                                       system_build="26C5035r", layout_version=3, kind="minimal",
                                       installation_target="J3 NVMe", logical_sector_bytes=512, data_mode="none",
@@ -118,6 +121,7 @@ class ReleaseTests(unittest.TestCase):
         cls.size = cls.meta["bytes"]
 
     def test_relocated_zip_and_extracted_entry_without_repository(self):
+        self.assertEqual(self.meta["installation_target"], "J3 NVMe")
         archive = self.folder / "USB writer.zip"
         cli(WRITER, "--package", archive, cwd=self.root)
         with zipfile.ZipFile(archive) as bundle:
@@ -137,6 +141,7 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(sums.write_bytes, original[1])
         with patch.object(usb, "inventory") as probe, redirect_stderr(io.StringIO()):
             for change in ({"board": "wrong"}, {"layout_version": 2}, {"esp_offset": 0},
+                           {"installation_target": usb.UNIVERSAL_TARGET}, {"installation_target": "UFS LUN 0"},
                            {"kind": "install"}, {"bytes": self.size + 512}, {"image": "../other"},
                            {"offsets": {usb.LOADER: 0}}, {"firmware_sha256": "0" * 64},
                            {"logical_sector_bytes": 4096}, {"data_bytes": True}, {"sha256": "a" * 64}):
@@ -193,6 +198,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(usb.main(["--target", disk.name, "--dry-run"]), 0)
                 self.assertIn(disk.identity(release), output.getvalue())
                 self.assertIn(str(disk.capacity), output.getvalue())
+                self.assertIn("installation_target=J3 NVMe", output.getvalue())
                 for args in (["--write"], ["--write", "--target", disk.name, "--confirm-id", "wrong"],
                              ["--confirm-id", disk.identity(release)], ["--write", "--dry-run"], ["--wri"]):
                     with self.assertRaises(SystemExit):
@@ -261,7 +267,7 @@ class ReleaseTests(unittest.TestCase):
                     file.seek(MIB)
                     self.assertEqual(file.read(512), usb._read(release.image, MIB, 512))
                     file.seek(self.meta["offsets"][usb.LOADER])
-                    self.assertEqual(file.read(len(firmware())), firmware())
+                    self.assertEqual(file.read(len(self.loader_bytes)), self.loader_bytes)
                     file.seek(self.size - usb.BACKUP)
                     self.assertEqual(file.read(min(usb.BACKUP, extra)), bytes(min(usb.BACKUP, extra)))
                     if extra > usb.BACKUP:
@@ -313,12 +319,12 @@ class MediaTests(unittest.TestCase):
                 patch.multiple(media, SYSTEM_BYTES=len(system), INDEX_BYTES=32, SYSTEM_INDEX_SHA256=index):
             root = Path(folder)
             boot, source, loader = root / "boot", root / "system", root / "loader"
-            loader.write_bytes(firmware(index))
+            loader.write_bytes(firmware(index, ufs=True))
             source.write_bytes(system)
             with boot.open("wb") as stream:
                 stream.truncate(512 * MIB)
             metadata = dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B", system_build="26C5035r",
-                            layout_version=3, installation_target="J3 NVMe", logical_sector_bytes=512, image=usb.IMAGE,
+                            layout_version=3, logical_sector_bytes=512, image=usb.IMAGE,
                             firmware_sha256=sha(loader), system_sha256=system_sha, system_index_sha256=index,
                             boot_sha256=sha(boot))
             image = root / usb.IMAGE
@@ -327,23 +333,41 @@ class MediaTests(unittest.TestCase):
             runtime = {name: root / name for name in media.RUNTIME_FILES}
             for name, path in runtime.items():
                 path.write_bytes(name.encode("ascii"))
-            entries = {name: {"bytes": path.stat().st_size, "sha256": sha(path)} for name, path in runtime.items()}
-            for kind, mode, kwargs in (("rescue", "none", dict(repair_only=True)),
-                                       ("install", "prebuilt", dict(data=data, data_blocks=128)),
-                                       ("install", "on-board", dict(runtime=runtime))):
-                with self.subTest(mode=mode), patch.object(media, "_extents", return_value=[(0, 4096, 0),
-                                                                                          (2, 4096, 4096)]):
+            with patch.object(media, "write_image") as write, self.assertRaisesRegex(ValueError, "--require-ufs"):
+                media.make_image(image, loader=loader, boot=boot, system=source, runtime=runtime,
+                                 ufs_esp=True, require_ufs=True, expected_sha256=system_sha)
+            write.assert_not_called()
+            for kind, mode, kwargs, universal in (("rescue", "none", dict(repair_only=True), True),
+                                                  ("install", "prebuilt", dict(data=data, data_blocks=128), False),
+                                                  ("install", "on-board", dict(runtime=runtime), False),
+                                                  ("install", "on-board", dict(runtime=runtime), True)):
+                with self.subTest(mode=mode, universal=universal), \
+                        patch.object(media, "_extents", return_value=[(0, 4096, 0), (2, 4096, 4096)]):
+                    if mode == "on-board" and universal:
+                        runtime["KERNEL.BIN"].write_bytes(b"kernel\0q8b-ufs-lun\0")
                     layout = media.make_image(image, loader=loader, boot=boot, system=source,
-                                              expected_sha256=system_sha, **kwargs)
+                                              expected_sha256=system_sha, ufs_esp=True, **kwargs)
+                    expected = "UFS LUN 0 + J3 NVMe" if universal else "J3 NVMe"
+                    self.assertEqual(layout["installation_target"], expected)
+                    with image.open("rb") as stream:
+                        header = usb._read(stream, layout["offsets"]["Q8B/MEDIA.BIN"], media.HEADER.size + 32)
+                    self.assertEqual(header[:8], b"Q8BMED03" if universal else b"Q8BMED01")
+                    self.assertEqual(header[-32:], hashlib.sha256(header[:-32]).digest())
                     receipt = dict(metadata, kind=kind, data_mode=mode, data_bytes=kwargs.get("data_blocks", 0) * 4096,
                                    sha256=sha(image), **layout)
                     if mode == "on-board":
+                        entries = {name: {"bytes": path.stat().st_size, "sha256": sha(path)}
+                                   for name, path in runtime.items()}
                         receipt["runtime"] = dict(format="q8b-recovery-runtime-v1", board=metadata["board"],
                                                   system_build=metadata["system_build"], files=entries,
                                                   template_sha256=usb.TEMPLATE_SHA)
                     receipts(root, receipt)
                     with usb.open_release(root) as release:
                         self.assertEqual(release.metadata, receipt)
+                    other = usb.NVME_TARGET if universal else usb.UNIVERSAL_TARGET
+                    receipts(root, dict(receipt, installation_target=other))
+                    with self.assertRaisesRegex(ValueError, "media header|installation target"), usb.open_release(root):
+                        self.fail("Accepted a target inconsistent with the media header")
 
 
 class TransferFailureTests(unittest.TestCase):

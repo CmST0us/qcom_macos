@@ -14,11 +14,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from apfs_partition import TEMPLATE_DIGEST
 from artifact_publish import media_writer, publication, write_receipt
-from mk_edl_bundle import unique_object
+from mk_edl_bundle import read_efi_file, unique_object
 from nvme_install import _check_inputs, _revision
 from recovery_content import SYSTEM_BYTES, SystemReader
 from recovery_fat import write_image
-from recovery_media import INDEX, LOADER, RUNTIME_FILES, SYSTEM_INDEX_SHA256, make_image
+from recovery_media import INDEX, INDEX_BYTES, LOADER, RUNTIME_FILES, SYSTEM_INDEX_SHA256, UFS_REQUIREMENT, make_image
+from recovery_usb import NVME_TARGET
 from shngroot import IMAGE_SHA256
 from ufs_layout import BLOCK, LAYOUT_VERSION
 
@@ -55,11 +56,24 @@ def verify_source(source, header, revisions):
     revisions.update(reader._revision)
 
 
+def supports_ufs_esp(esp):
+    # The release checks already bind the selector and kernel to the actual FAT.
+    # Fixed-capacity kernels share the layout v3 prefix but report "blocks=".
+    args = read_efi_file(esp, "Q8B/BOOT_ARGS.TXT").split()
+    return (b"q8b-disk=auto" in args
+            and b"q8b-ufs-lun" in read_efi_file(esp, "Q8B/Q8BStart.efi")
+            and b"Q8B UFS layout v3: lun0=" in read_efi_file(esp, "Q8B/kernel.macho"))
+
+
 def build(args):
     version = getattr(args, "boot_version", None)
     manager = getattr(args, "manager", None)
+    require_ufs = getattr(args, "require_ufs", False)
     if (version is None) != (manager is None):
         raise ValueError("Supply --boot-version and --manager together")
+    if require_ufs and (manager is not None or args.kind == "minimal" or args.data_image
+                        or (args.kind == "install" and not args.runtime)):
+        raise ValueError(UFS_REQUIREMENT)
     if version is not None:
         if args.kind == "minimal":
             raise ValueError("Boot slots require install or rescue media")
@@ -92,6 +106,11 @@ def build(args):
             verify_source(source, header, revisions)
         if manager is not None:
             revisions[manager] = _revision(manager)
+        elif not args.data_image:
+            options["ufs_esp"] = supports_ufs_esp(args.esp)
+            if require_ufs and not options["ufs_esp"]:
+                raise ValueError(UFS_REQUIREMENT)
+            options["require_ufs"] = require_ufs
         if args.kind == "rescue":
             if args.runtime or args.data_image:
                 raise ValueError("The rescue image must not carry Data")
@@ -114,6 +133,7 @@ def build(args):
         if args.kind == "minimal":
             info = write_image(image, {LOADER: args.loader})
             info["pins"] = {LOADER: sha(args.loader)}
+            info["installation_target"] = NVME_TARGET
         else:
             boot = args.esp
             if manager is not None:
@@ -127,10 +147,19 @@ def build(args):
                               verified_inputs=revisions, **options)
             if manager is not None:
                 boot.unlink()
+            if args.kind == "install":
+                # Reuse the exact table embedded in the FAT image when building
+                # maintenance tools. The release receipt already pins its digest.
+                with image.open("rb") as stream:
+                    stream.seek(info["offsets"]["Q8B/" + INDEX])
+                    table = stream.read(INDEX_BYTES)
+                if len(table) != INDEX_BYTES or hashlib.sha256(table).hexdigest() != SYSTEM_INDEX_SHA256:
+                    raise ValueError("Incomplete or mismatched embedded System index")
+                (staged / INDEX).write_bytes(table)
         digest = sha(image)
         mode = "on-board" if args.runtime else "prebuilt" if args.data_image else "none"
         metadata = dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B", system_build="26C5035r",
-                        layout_version=LAYOUT_VERSION, kind=args.kind, installation_target="J3 NVMe",
+                        layout_version=LAYOUT_VERSION, kind=args.kind,
                         logical_sector_bytes=512, data_mode=mode, data_bytes=options.get("data_blocks", 0) * BLOCK,
                         firmware_sha256=info["pins"][LOADER], image=outputs[0], sha256=digest, **info)
         if args.kind != "minimal":
@@ -142,7 +171,8 @@ def build(args):
         write_receipt(staged / outputs[1], json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
         write_receipt(staged / outputs[2], f"{digest}  {outputs[0]}\n{sha(staged / outputs[1])}  {outputs[1]}\n")
     suffix = f"  boot_version={version}" if version is not None else ""
-    print(f"[Recovery] {out / outputs[0]}  {info['bytes']} bytes  {digest}  Data={mode}{suffix}")
+    print(f"[Recovery] {out / outputs[0]}  {info['bytes']} bytes  {digest}  Data={mode}  "
+          f"installation_target={info['installation_target']}{suffix}")
 
 
 def main():
@@ -151,6 +181,8 @@ def main():
     parser.add_argument("--loader", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--esp", type=Path)
+    parser.add_argument("--require-ufs", action="store_true",
+                        help="Require a universal single-slot rescue or on-board install image for UFS LUN 0 and J3 NVMe")
     parser.add_argument("--boot-version", type=int, metavar="N", help="Positive uint64 release for dual-slot media")
     parser.add_argument("--manager", type=Path, help="Q8BSlotStart.efi for --boot-version")
     parser.add_argument("--system", type=Path, help="Raw SHNGROOT, optional with --source")

@@ -210,13 +210,15 @@ class Reset:
             refuse(ui, recovery.NO_TARGET, 9)
         provision.write(self.path, self.txn, bytes(BLOCK))
 
-        recovery.replace_byte(self.path, self.system, b"S", b"!")
+        # Only the explicit offline check reads beyond the header chunk.
+        end = self.system + SYSTEM_BYTES - 1
+        recovery.replace_byte(self.path, end, b"T", b"!")
         with self.boot() as ui:
             ui.menu(INSTALLED)
             ui.send("2\r")
             ui.result(recovery.EFI_DEVICE_ERROR)
-        recovery.replace_byte(self.path, self.system, b"!", b"S")
-        for offset, original in ((self.system + SYSTEM_BYTES - 1, b"T"), (self.seed_at, b"\0")):
+        recovery.replace_byte(self.path, end, b"!", b"T")
+        for offset, original in ((self.system, b"S"), (self.seed_at, b"\0")):
             recovery.replace_byte(self.path, offset, original, b"!")
             with self.boot() as ui:
                 ui.menu(INSTALLED)
@@ -247,8 +249,8 @@ class Reset:
             if not previous or prepared.page() != previous.page():
                 ui.written += BLOCK
         disk = ui.stats["ssd0"]
-        if disk["rd_bytes"] >= self.layout.sector_count * self.layout.sector_size // 2:
-            raise ValueError("Unexpected bulk read before newfs")
+        if disk["rd_bytes"] >= CHUNK + len(TAIL):
+            raise ValueError("Reset read more than the System header chunk and boot metadata")
         self.check_disk(prepared.page(), bytes(BLOCK) + self.old_data[BLOCK:])
         print(f"[qemu-reset] sector={self.layout.sector_size} data={self.layout.data_bytes} "
               f"total guest reads={disk['rd_bytes']} writes={disk['wr_bytes']}", flush=True)
@@ -290,13 +292,12 @@ class Reset:
         with self.boot() as ui:
             refuse(ui, recovery.NO_TARGET, 8)
         provision.write(self.path, self.data, data[:BLOCK])
-        end = self.system + SYSTEM_BYTES - 1
-        recovery.replace_byte(self.path, end, b"T", b"!")
+        recovery.replace_byte(self.path, self.system, b"S", b"!")
         with self.boot() as ui:
             ui.menu(PENDING)
             provision.confirm(ui, 8, "FINISH")
             ui.result(recovery.EFI_DEVICE_ERROR)
-        recovery.replace_byte(self.path, end, b"!", b"T")
+        recovery.replace_byte(self.path, self.system, b"!", b"S")
         self.check_disk(page, data)
         print("[qemu-reset] PASS damaged or foreign READY, changed NXSB and System, zero writes", flush=True)
 
@@ -340,6 +341,8 @@ class Reset:
             provision.confirm(ui, 8, "FINISH")
             ui.result()
             ui.written = BLOCK
+        if ui.stats["ssd0"]["rd_bytes"] >= CHUNK + len(TAIL):
+            raise ValueError("Finish unexpectedly reread System")
         self.check_disk(bytes(BLOCK), data)
         with self.boot() as ui:
             refuse(ui, INSTALLED, 8)

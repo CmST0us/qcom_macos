@@ -196,7 +196,7 @@ def validate_storage_args(args: str, *, nvme=False, auto=False):
     if type(auto) is not bool or type(nvme) is not bool or (auto and nvme):
         raise ValueError("Select either automatic storage or explicit NVMe")
     selectors = [word for word in args.split()
-                 if word.partition("=")[0] in {"q8b-disk", "q8b-nvme", "q8b-nsid", "q8b-rtc", "q8b-boot"}]
+                 if word.partition("=")[0] in {"q8b-disk", "q8b-nvme", "q8b-nsid", "q8b-ufs-lun", "q8b-rtc", "q8b-boot"}]
     selector = AUTO_DISK_ARG if auto else NVME_ARG
     expected = [selector] if auto or nvme else []
     if selectors != expected:

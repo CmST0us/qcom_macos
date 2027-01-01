@@ -1,6 +1,7 @@
 """Exercise graph semantics without invoking compilers, containers or hardware."""
 from contextlib import redirect_stdout
 from dataclasses import replace
+import hashlib
 import io
 import json
 import os
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
+from build_cli import dispatch  # noqa: E402
 from build_graph import Digests, Engine, Task, ordered_tasks  # noqa: E402
 from build_plan import Plan, RESIDENT  # noqa: E402
 from build_runner import Runner  # noqa: E402
@@ -179,7 +181,10 @@ class GraphTests(unittest.TestCase):
         self.assertIn("recovery-runtime", plan.recipes["recovery-media"].dependencies)
         self.assertNotIn("recovery-runtime", plan.recipes["recovery-rescue"].dependencies)
         reset = plan.recipes["recovery-reset"]
-        self.assertCountEqual(reset.dependencies, ("recovery-runtime", "userdata"))
+        self.assertCountEqual(reset.dependencies, ("recovery-runtime", "recovery-media"))
+        default = Plan({"recovery-reset"}, {}).recipes["recovery-reset"]
+        self.assertCountEqual(default.dependencies, ("recovery-runtime", "userdata"))
+        self.assertNotIn("--source", default.command)
         for path in ("scripts/10-firmware/embed-recovery.py", "scripts/30-storage/build-recovery-media.py",
                      "scripts/lib/mk_edl_bundle.py", "scripts/lib/recovery_content.py"):
             self.assertIn(Path(path), reset.inputs)
@@ -191,6 +196,20 @@ class GraphTests(unittest.TestCase):
             self.assertIn(Path(path), runtime.inputs)
         for name in ("recovery-minimal", "recovery-runtime", "recovery-reset"):
             self.assertNotIn(usb, plan.recipes[name].inputs)
+
+    def test_universal_recovery_uses_one_existing_esp_for_both_targets(self):
+        options = {"Q8B_INPUT_RELEASE": "saved", "Q8B_STORAGE": "both"}
+        goals = {"recovery-media", "recovery-rescue"}
+        plan = Plan(goals, options)
+        for goal in goals:
+            task = plan.recipes[goal]
+            self.assertIn("--require-ufs", task.command)
+            self.assertEqual(task.command[task.command.index("--esp") + 1], "saved/esp.img")
+            self.assertNotIn("esp-image", task.dependencies)
+        with self.assertRaisesRegex(ValueError, "single existing release"):
+            Plan(goals | {"verify-release"}, options)
+        with self.assertRaisesRegex(ValueError, "single-slot"):
+            Plan(goals, {**options, "Q8B_BOOT_VERSION": "1"})
 
     def test_recovery_preflight_uses_the_selected_data_and_system_producers(self):
         data = "build/images/macos-data.simg"
@@ -225,16 +244,67 @@ class GraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recovery-rescue"):
             Plan({"recovery-media"}, {"Q8B_RECOVERY_SOURCE": "saved/SYSTEM.IDX"})
 
-    def test_recovery_source_keeps_raw_inputs_for_wired_kit_and_reset(self):
+    def test_reset_accepts_the_pinned_index_without_a_system_image(self):
+        index = self.work / "SYSTEM.IDX"
+        payload = bytes(67168)
+        index.write_bytes(payload)
+        with patch("recovery_media.SYSTEM_INDEX_SHA256", hashlib.sha256(payload).hexdigest()), \
+                patch("recovery_media.SystemReader") as reader:
+            embed = runpy.run_path(str(ROOT / "scripts/10-firmware/embed-recovery.py"))
+            self.assertEqual(embed["system_index"](index, {}), payload)
+            for invalid in (payload[:-1], payload + b"x", b"x" + payload[1:]):
+                index.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    embed["system_index"](index, {})
+            reader.assert_not_called()
+
+    def test_reset_tracks_the_explicit_source_and_reuses_a_directory_index(self):
+        index = self.work / "SYSTEM.IDX"
+        with patch("build_cli.run_graph") as graph:
+            dispatch(["build", "recovery-reset", "--recovery-source", str(index), "--backend", "host"], {})
+        plan = Plan(*graph.call_args.args)
+        reset = plan.recipes["recovery-reset"]
+        self.assertEqual(reset.dependencies, ("recovery-runtime",))
+        self.assertEqual(reset.command[-2:], ("--source", str(index)))
+        self.assertIn(index, reset.inputs)
+        self.assertNotIn("userdata", {task.name for task in plan.tasks})
+        self.assertNotIn("userdata-root.img", {p.name for task in plan.tasks for p in task.inputs})
+        options = {"Q8B_RECOVERY_SOURCE": str(self.work)}
+        segments = Plan({"recovery-reset"}, options).recipes["recovery-reset"]
+        self.assertIn(self.work, segments.inputs)
+        index.write_bytes(bytes(67168))
+        self.assertEqual(Plan({"recovery-reset"}, options).recipes["recovery-reset"], reset)
+
+    def test_install_exports_the_index_for_selected_repair_targets(self):
+        options = {"Q8B_OUT_DIR": str(self.work), "Q8B_BACKEND": "docker",
+                   "Q8B_RECOVERY_SOURCE": "external.simg.xz"}
+        plan = Plan({"recovery-media", "recovery-rescue", "recovery-reset"}, options)
+        install = plan.recipes["recovery-media"]
+        index = self.work / "recovery/install/SYSTEM.IDX"
+        self.assertIn(index, install.outputs)
+        self.assertIn(Path("external.simg.xz"), install.inputs)
+        for name in ("recovery-rescue", "recovery-reset"):
+            task = plan.recipes[name]
+            self.assertIn("recovery-media", task.dependencies)
+            self.assertLess(plan.tasks.index(install), plan.tasks.index(task))
+            self.assertEqual(task.command[-2:], ("--source", str(index)))
+            self.assertTrue({index, Path("external.simg.xz"), Path("external.simg.json")}.isdisjoint(task.inputs))
+            standalone = Plan({name}, options).recipes[name]
+            self.assertNotIn("recovery-media", standalone.dependencies)
+            self.assertIn(Path("external.simg.xz"), standalone.inputs)
+            self.assertIn(Path("external.simg.json"), standalone.inputs)
+        command, _ = Runner(plan).command(plan.recipes["recovery-reset"], preview=True)
+        self.assertEqual(command[-2:], ["--source", "/workspace/out/recovery/install/SYSTEM.IDX"])
+
+    def test_recovery_source_keeps_raw_inputs_only_for_the_wired_kit(self):
         options = {"Q8B_INPUT_RELEASE": "saved", "Q8B_RECOVERY_SOURCE": "external.simg.xz",
                    "Q8B_RECOVERY_DATA": "blank.simg", "Q8B_RECOVERY_DISK": "512:1000215216"}
         wired = Plan({"recovery-media", "recovery-kit"}, options).recipes["recovery-kit"]
         self.assertIn("userdata-root.img", {p.name for p in wired.inputs})
         plan = Plan({"recovery-media", "recovery-kit", "recovery-reset"}, options)
-        self.assertNotIn("userdata", plan.recipes["recovery-media"].dependencies)
-        for name in ("recovery-kit", "recovery-reset"):
-            self.assertIn("userdata", plan.recipes[name].dependencies)
+        self.assertNotIn("userdata", {task.name for task in plan.tasks})
         wired = plan.recipes["recovery-kit"]
+        self.assertIn("userdata-root.img", {p.name for p in wired.inputs})
         self.assertIn("--system", wired.command)
         self.assertNotIn("--source", wired.command)
 
@@ -244,7 +314,7 @@ class GraphTests(unittest.TestCase):
         source = next(path for path in package.outputs if path.suffix == ".xz")
         index = source.with_suffix(".json")
         options["Q8B_RECOVERY_SOURCE"] = str(source)
-        for name in ("recovery-media", "recovery-rescue"):
+        for name in ("recovery-media", "recovery-rescue", "recovery-reset"):
             for producer in ("os-package", "ufs-release"):
                 with self.subTest(name=name, producer=producer):
                     plan = Plan({name, producer}, options)

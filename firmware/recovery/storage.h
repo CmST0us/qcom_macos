@@ -7,7 +7,7 @@ struct recovery_identity {
     UINT8 controller[32], primary[32], backup[32];
 };
 
-/* Snapshot after positive namespace identification. Native LBAs are used at
+/* Snapshot after positive namespace or LU identification. Native LBAs are used at
  * this boundary. Each transfer checks the original UEFI media generation. */
 struct recovery_io {
     EFI_HANDLE target;

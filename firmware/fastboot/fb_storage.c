@@ -285,17 +285,38 @@ static int full_type_matches(const UINT8 *entry, UINTN slot) {
            (slot == Q8B_DATA && boot_log_equal(entry, &data_type_v2, sizeof(EFI_GUID)));
 }
 
-static int matches_full_layout(const UINT8 *hdr, const UINT8 *entries, UINT64 scale) {
-    if (rd_u64_le(hdr + 32) != Q8B_LUN_BLOCKS * scale - 1 ||
+static int matches_full_layout(const UINT8 *hdr, const UINT8 *entries,
+                               const EFI_BLOCK_IO_MEDIA *media, const struct boot_log_partition *esp) {
+    const UINT64 scale = 4096 / media->BlockSize;
+    const UINT64 blocks = media->LastBlock + 1;
+    /* Only native UFS LUN 0 v3 extends the original fixed-size image contract. */
+    if (blocks != Q8B_LUN_BLOCKS * scale) {
+        struct boot_log_media source = {.automatic = 1};
+        const UINT8 *data = entries + Q8B_DATA * GPT_ENTRY_BYTES;
+        if (media->BlockSize != 4096 || media->RemovableMedia || media->LastBlock > UINT32_MAX ||
+            !boot_log_namespace(esp, &source) || source.nvme || source.virtio ||
+            !boot_log_equal(hdr + 56, &q8b_ufs_disk_guid, sizeof(EFI_GUID)) ||
+            !boot_log_equal(data, &q8b_full[Q8B_DATA].type, sizeof(EFI_GUID))) return 0;
+    }
+
+    /* Only the partition area rounds down. gpt_header_ok pins the backup to LastBlock. */
+    const UINT64 mib = 256 * scale;
+    const UINT64 aligned_end = blocks / mib * mib;
+    const UINT64 log_blocks = q8b_full[Q8B_LOG].blocks_4k * scale;
+    const UINT64 data_first = q8b_full[Q8B_DATA].first_4k * scale;
+    if (aligned_end <= data_first + log_blocks + mib ||
         rd_u64_le(hdr + 40) != q8b_full[Q8B_EFI].first_4k * scale ||
-        rd_u64_le(hdr + 48) != (Q8B_LUN_BLOCKS - 256) * scale - 1 || mem_is_zero16(hdr + 56))
+        rd_u64_le(hdr + 48) != aligned_end - mib - 1 || mem_is_zero16(hdr + 56))
         return 0;
+    const UINT64 edges[Q8B_PARTITIONS + 1] = {
+        q8b_full[Q8B_EFI].first_4k * scale, q8b_full[Q8B_SYSTEM].first_4k * scale,
+        data_first, aligned_end - mib - log_blocks, aligned_end - mib
+    };
     for (UINTN i = 0; i < Q8B_PARTITIONS; i++) {
         const UINT8 *entry = entries + i * GPT_ENTRY_BYTES;
         const struct q8b_partition *part = &q8b_full[i];
         if (rd_u64_le(entry + 48) || !full_type_matches(entry, i) ||
-            !entry_matches(entry, part->name, &part->unique,
-                           part->first_4k * scale, part->blocks_4k * scale)) return 0;
+            !entry_matches(entry, part->name, &part->unique, edges[i], edges[i + 1] - edges[i])) return 0;
     }
     for (UINTN i = Q8B_PARTITIONS * GPT_ENTRY_BYTES; i < GPT_TABLE_BYTES; i++) {
         if (entries[i]) return 0;
@@ -324,22 +345,22 @@ static int legacy_layout(const UINT8 *entries, UINT64 scale) {
 static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
                              const struct boot_log_partition *esp, EFI_HANDLE *handles, UINTN count) {
     EFI_BOOT_SERVICES *bs = stor->bs;
-    const EFI_BLOCK_IO_MEDIA *media = disk->Media;
-    const UINT32 block = media->BlockSize;
+    const EFI_BLOCK_IO_MEDIA media = *disk->Media;
+    const UINT32 block = media.BlockSize;
     if ((block != 512 && block != 4096) || !disk->ReadBlocks) return;
     const UINT64 scale = 4096 / block;
-    const UINT64 last = media->LastBlock;
+    const UINT64 last = media.LastBlock;
     const UINTN bytes = block + GPT_TABLE_BYTES;
     if (last < 2 * (bytes / block) || last >= UINT64_MAX / block) return;
 
     /* Read each header with its adjacent entry array, using the same media ID. */
     void *base = NULL, *buffer = NULL;
-    const UINTN alignment = media->IoAlign;
+    const UINTN alignment = media.IoAlign;
     const UINTN stride = alignment ? (bytes + alignment - 1) & ~(alignment - 1) : bytes;
     if (q8b_io_buffer(bs, stride + bytes, alignment, &base, &buffer) != EFI_SUCCESS) return;
     UINT8 *hdr = buffer, *entries = hdr + block, *mirror = hdr + stride;
     const UINT64 backup = last - GPT_TABLE_BYTES / block;
-    const UINT32 id = media->MediaId;
+    const UINT32 id = media.MediaId;
     if (disk->ReadBlocks(disk, id, 1, bytes, hdr) != EFI_SUCCESS ||
         disk->ReadBlocks(disk, id, backup, bytes, mirror) != EFI_SUCCESS ||
         !gpt_header_ok(bs, hdr, entries, 1, last, 2) ||
@@ -350,7 +371,7 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
     const UINT64 first_usable = rd_u64_le(hdr + 40), last_usable = rd_u64_le(hdr + 48);
     if (first_usable < 2 + GPT_TABLE_BYTES / block || last_usable >= backup || first_usable > last_usable)
         goto done;
-    const int full = matches_full_layout(hdr, entries, scale);
+    const int full = matches_full_layout(hdr, entries, &media, esp);
     const int legacy = !full && legacy_layout(entries, scale);
     /* Match each HD() to its actual entry on the ESP's parent, including
      * media geometry. Any duplicate or stale handle invalidates the scan. */
@@ -375,8 +396,7 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
         }
         name[n] = 0;
         const int is_esp = part.handle == esp->handle;
-        // v2 and v3 have identical labels, lengths and partition IDs. Report
-        // APFS only for a verified v3 Data type so ESP rescue can disambiguate.
+        // v2 and v3 share labels and partition IDs. Report APFS only for verified v3 Data.
         const char *type = is_esp ? "vfat" : "raw";
         if (full && hd->PartitionNumber == Q8B_DATA + 1 &&
             boot_log_equal(entry, &q8b_full[Q8B_DATA].type, sizeof(EFI_GUID))) type = "apfs";
@@ -726,6 +746,12 @@ int fb_storage_oem_cmd(void *user, const char *args, fb_info_fn info, void *info
         if (!disk || !disk->Media || !disk->ReadBlocks ||
             (disk->Media->BlockSize != 4096 && disk->Media->BlockSize != 512)) {
             set_err(err, err_cap, "lun0 BlockIO not found");
+            return -1;
+        }
+        /* The system alias on a resized v3 disk does not identify a legacy log. */
+        if (disk->Media->BlockSize == 4096 && disk->Media->LastBlock != Q8B_LUN_BLOCKS - 1 &&
+            !find_gpt_part(stor, "userdata")) {
+            set_err(err, err_cap, "earlylog read unavailable");
             return -1;
         }
         void *pool = NULL, *buffer = NULL;

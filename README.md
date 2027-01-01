@@ -2,21 +2,20 @@
 
 Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的容器化构建与独立刷机包工程。用 [unixnu](./unixnu) 从源码构建、验证和打包。
 
-**Q8B 独占安装使用 GPT v3，APFS 直接管理整个 Data 分区。** 板载 UFS 的 Data 为 109.80 GB，[J3 NVMe](#j3-nvme-系统盘) 按 SSD 的实际容量分配。首装写入已格式化的空白卷，开机后在板端 Apple 设置助理创建首位管理员。正式内核和 EFI 独立于用户卷。详见[分区与升级边界](#独占-ufs-的-gpt-v3)、[启动与发布](#启动与发布)和[主力机路线图](./docs/roadmap.html)。
+**Q8B 独占安装使用 GPT v3，APFS 直接管理整个 Data 分区。** 通用离线盘按所选 UFS LUN 0 或 [J3 NVMe](#j3-nvme-系统盘) 的实际容量分配 Data，交给板端 APFS 快速格式化。原 UFS 的 Data 为 109.80 GB，SN530 的 Data 为 493.93 GB。首个管理员在板端 Apple 设置助理创建。详见[分区与升级边界](#独占-ufs-的-gpt-v3)、[启动与发布](#启动与发布)和[主力机路线图](./docs/roadmap.html)。
 
 ## 安装与更新
 
 ### 独立 Recovery
 
-在 [安装与恢复路线图](./docs/storage-roadmap.html) 查看依赖和实测状态。ARM64 UEFI 从外部 FAT32 盘的默认入口进入维护菜单。一个完整镜像携带 macOS 27.3、正式启动文件、独立 XNU 和制卷工具。Q8B 使用目标 J3 NVMe 的实际容量创建 APFS，在设置助理中创建首个账户。
+ARM64 UEFI 从外部 FAT32 盘的默认入口进入维护菜单。完整盘携带 macOS 27.3、正式启动文件、独立 XNU 和制卷工具。单槽通用盘支持在屏幕上选择目标。SN530 已通过[实盘快速制卷、设置助理建账与密码登录](./docs/milestones.md#sn530-新卷建账与登录)。外置 U 盘空盘首装和动态 UFS 仍待实机验收。
 
 ```sh
-./unixnu build recovery-media --backend host
-./unixnu build recovery-minimal recovery-rescue --backend host
-./unixnu build qemu-recovery --backend host
+./unixnu build recovery-media recovery-rescue --storage both --backend host
+./unixnu build recovery-reset --recovery-source out/recovery/install/SYSTEM.IDX --backend host
 ```
 
-完整盘、联网启动盘和同版本 EFI 修复盘分别位于 `out/recovery/install/`、`out/recovery/minimal/` 和 `out/recovery/rescue/`。先核对发布目录和可移动盘身份，再制作 U 盘。**首次安装会清空选中的 J3 磁盘**。准备、制盘、选择目标、重启后完成发布和故障恢复见[独立维护手册](./docs/recovery.md)。
+完整盘和同版本 EFI 修复盘位于 `out/recovery/install/` 和 `out/recovery/rescue/`。构建 `recovery-minimal` 可生成 J3 有线安装用的联网启动盘。`recovery-reset` 生成已装单槽 J3 的 Data 重置工具。**首次安装会清空选中的目标盘**。制盘、选盘、制卷和故障恢复见[独立维护手册](./docs/recovery.md)。
 
 [安装与恢复路线图](./docs/storage-roadmap.html) 可直接在浏览器离线打开。选择交付目标查看前置任务，点击节点查看实测依据和验收条件，在「本轮计划」安排工作。当前可用的安装入口见下文。
 

@@ -17,7 +17,7 @@ static EFI_STATUS fixture_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, void *bl
     ++log_reads;
     media->valid_esp = 1;
     if (media->automatic) media->nvme = auto_nvme;
-    if (media->automatic || media->nvme) {
+    if (media->automatic || media->nvme || media->apfs) {
         media->nvme_path = media->nvme;
         media->nsid = media->nvme ? 7 : 0;
         media->block_size = media->nvme ? 512 : 4096;
@@ -389,7 +389,7 @@ static void check_nvme(void) {
         boot_nvme(NULL, 1);
         assert(strstr(console, "log4k=67100416") && strstr(console, "ack=1"));
     }
-    /* A valid receipt from the fixed UFS offset must fail on a larger
+    /* A valid receipt from the original UFS offset must fail on a larger
      * namespace, even if its attempt and health mask match the ESP. */
     log_first = 31237888;
     receipt(saved.id, Q8BHealthAll);
@@ -401,7 +401,8 @@ static void check_nvme(void) {
     receipt(saved.id, Q8BHealthAll);
     boot_nvme(NULL, 1);
     receipt(saved.id, Q8BHealthAll);
-    boot(NULL, 2); /* A UFS boot must keep its fixed APFS offset check. */
+    log_first = 31237888;
+    boot(NULL, 2); /* The UFS log must reject a receipt from the NVMe offset. */
 
     /* The loader must reserve room for both the selected namespace and attempt. */
     char input[STATIC_ARGS_LIMIT + 2];
@@ -457,7 +458,7 @@ static void check_auto(int nvme) {
     CHAR16 args[BOOT_ARGS_CAP];
     length = 0;
     auto_nvme = nvme;
-    log_first = nvme ? 67100416 : 31237888;
+    log_first = nvme ? 67100416 : 16768768;
     memset(log_block, 0, sizeof log_block);
     const char *rejected = nvme ? "FASTBOOT_NVME_MEDIA" : "FASTBOOT_STORAGE_MEDIA";
     reject_disk = 1;
@@ -465,6 +466,26 @@ static void check_auto(int nvme) {
     boot_args(args, rejected, 0);
     assert(!length && !strcmp(prepare(args, 0, NULL), rejected));
     reject_disk = 0;
+    recovery_pending = 1;
+    for (int resident = 0; resident <= 1; ++resident) {
+        assert(!strcmp(prepare(args, resident, NULL), "FASTBOOT_RECOVERY_PENDING"));
+        assert(!length && strstr(console, "Recovery pending"));
+    }
+    recovery_pending = 0;
+    if (!nvme) {
+        const char *line = NATIVE " q8b-nvme=0";
+        set_args(args, line);
+        recovery_pending = 1;
+        assert(!strcmp(prepare(args, 0, NULL), "FASTBOOT_RECOVERY_PENDING"));
+        assert(!strcmp(prepare(args, 1, NULL), "FASTBOOT_RECOVERY_PENDING") && !length);
+        recovery_pending = 0;
+        no_log_buffer = 1;
+        assert(!strcmp(prepare(args, 1, NULL), rejected) && !length);
+        no_log_buffer = 0;
+        boot_args(args, NULL, 1);
+        expect_handoff(args, line, 0, 1);
+        receipt(saved.id, Q8BHealthAll);
+    }
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         set_args(args, cases[i].line);
         boot_args(args, NULL, 1);
@@ -520,6 +541,7 @@ static void check_rejected_args(void) {
         "q8b-disk", "q8b-disk=", "q8b-disk=aut", "q8b-disk=auto0", "q8b-disk=nvme",
         "q8b-disk=auto q8b-disk=auto", "q8b-disk=auto q8b-nvme=0", "q8b-nvme=1 q8b-disk=auto",
         "q8b-disk=auto q8b-nsid=0x07", "q8b-disk=auto q8b-rtc", "q8b-boot=1 q8b-disk=auto",
+        "q8b-disk=auto q8b-ufs-lun=1", "q8b-nvme=0 q8b-ufs-lun=1",
         "q8b-disk=auto q8b-apfs=1", "q8b-disk=auto native-ufs-root=0", "data-persist=0 q8b-disk=auto",
         "q8b-disk=auto data-init-empty=1", "q8b-disk=auto q8b-ram=1", "q8b-disk=auto log-reserve=1024",
         "native-ufs-probe=1 q8b-disk=auto", "q8b-disk=auto native-ufs-coherent=1",

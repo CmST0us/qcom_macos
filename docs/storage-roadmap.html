@@ -520,13 +520,13 @@ const groups = {
   recovery: {
     title: "独立 Recovery", subtitle: "外部启动 · 维护入口", icon: "usb", tone: "blue", column: 1, row: 0,
     purpose: "让空盘和启动区损坏的 Q8B 都能从同一张 U 盘进入维护菜单，使用实体键鼠选盘。",
-    basis: "先验证外部冷启", note: "正式 ESP 整卷更新会移除临时安装器。将恢复环境放到独立介质，原厂 SPI UEFI 负责引导。TCP4 收发前，板上必须已有运行中的接收器。",
+    basis: "从独立介质启动", note: "单槽通用盘支持 J3 与 UFS0 选盘。重建引导时只替换目标盘的 EFI。外部介质实机冷启和实体键鼠操作待验。",
     refs: ["boot", "rescue", "fabric"]
   },
   apfs: {
-    title: "板端 APFS 制卷", subtitle: "原生格式化 · 恢复模板", icon: "database", tone: "blue", column: 1, row: 1,
-    purpose: "先用隔离文件后端证明板端能从空白介质制作可挂载的 Data。与外部启动实验并行，实盘写入在首装任务中单独验收。",
-    basis: "板端快速格式化", note: "确认目标后，Recovery 从 RAM 启动，按 Data 实际大小运行 newfs_apfs、恢复 System 模板，再检查新卷。普通启动只接收已完成的卷。",
+    title: "板端 APFS 制卷", subtitle: "SN530 实盘 · 493.93 GB", icon: "database", tone: "blue", column: 1, row: 1,
+    purpose: "从 RAM 运行独立恢复环境，在选定的 Data 分区直接创建 APFS，并从 System 恢复首启目录和权限。",
+    basis: "SN530 实盘 · 已登录桌面", note: "快速格式化与 FINISH 后，设置助理在新卷创建首个管理员，Secure Token 已启用。注销后原生密码登录，样本校验值和权限一致。切回正式版后 Data 挂载正常。",
     refs: ["apfs", "store", "account"]
   },
   release: {
@@ -544,13 +544,13 @@ const groups = {
   first: {
     title: "空盘 NVMe 首装", subtitle: "拔盘建账 · 冷启登录", icon: "drive", tone: "teal", column: 2, row: 1,
     purpose: "第一条完整用户路径。面对空白 J3 SSD，在 Q8B 屏幕上完成安装和制卷，拔掉 U 盘后进入 Apple 设置助理。",
-    basis: "与现有装机的差别", note: "SN530 512 GB 已经接管 493.93 GB 的原生 APFS Data。此次要求安装器按实盘几何自行创建 Data，断网完成首装、建账和第二次登录。",
+    basis: "新卷建账已通过 · 外部首装待验", note: "SN530 已从重建的 Data 进入桌面。通用安装盘已生成，下一项是让原厂 UEFI 从实体 U 盘启动，完成空盘首装、拔盘和冷启登录。",
     refs: ["nvme", "apfs", "layout"]
   },
   layout: {
     title: "动态布局与选盘", subtitle: "UFS / NVMe · 实际容量", icon: "layers", tone: "teal", column: 2, row: 2,
     purpose: "按控制器、位置与设备身份选盘，再用真实容量生成 GPT。安装器、固件、XNU 和救援工具共享布局规格，各自核验边界。",
-    basis: "离线验证 · 固定容量限制", note: "UFS 目前只认 31,246,336 个 4 KiB 块。六组容量中仅原盘通过，增减 1 MiB 均在读取 GPT 前被拒绝。NVMe 另有主机接受、XNU 拒绝 16 TiB 加 1 MiB 的边界差异。",
+    basis: "动态几何 · 双盘选盘", note: "通用单槽盘按原生扇区和实际容量生成 GPT。固件结合 UFS 路径与卡信息识别 LUN 0，J3 按控制器和命名空间识别。双盘共存时显示选择页。动态 UFS 实机待验。",
     refs: ["capacity", "limit", "layout"]
   },
   slots: {
@@ -625,7 +625,7 @@ const tasks = [
     checks: ["没有预装 Data 和宿主制卷工具时，能运行匹配版本的 newfs_apfs 和 fsck_apfs。", "选取两个不同长度的隔离后端，容器块数都与目标长度一致。", "完成检查、卸载与只读重挂，验证检查点和 APFS 容器头。"]
   },
   {
-    id: "template", group: "apfs", lane: 2, priority: 0, title: "恢复 Data 目录模板", needs: ["apfs-lab"],
+    id: "template", group: "apfs", lane: 2, verified: true, title: "恢复 Data 目录模板", needs: ["apfs-lab"],
     goal: "从 System 模板恢复首启所需文件与目录属性，创建干净的可写用户卷。",
     checks: ["逐项核对可写目录、系统链接、属主、权限、ACL 和扩展属性。", "确认零预置个人账户，完整目录树通过现有模板核验。", "卸载后由正式挂载路径识别，模拟损坏卷头进入恢复。"]
   },
@@ -895,13 +895,14 @@ const labels = {proven:"已验证", done:"已验收", ready:"可开始", working
 // 工程记录随代码提交。手动排期、核验结果和笔记继续沿用本地计划。
 const engineering = {
   "usb-boot": ["QEMU", "未修改的完整安装盘已从虚拟 xHCI 大容量存储冷启，在 1080p 屏显示维护菜单，生产版拒绝非 J3 拓扑。Q8B 原厂固件仅枚举到内置 SSD，待实体 U 盘复验。", "./milestones.md#虚拟-usb-启动与键鼠回归"],
-  "recovery-menu": ["QEMU", "虚拟 USB 键盘和鼠标分别完成选盘、输入和取消。对照 QMP，来源盘和 NVMe 都是零写入。主机另测 1,825 种菜单输入与错误路径。", "../scripts/50-verify/verify-qemu-recovery.py"],
-  "apfs-lab": ["真机", "Q8B 从内盘临时 EFI 启动恢复内核。两次隔离制卷返回 65,536 和 131,328 块，均通过 fsck 和只读重挂，完成后正常重启。", "./milestones.md#板端-apfs-隔离制卷"],
-  "template": ["真机", "26C5035r 完整模板已在 256 MiB、513 MiB 文件后端核对目录、属主、权限、链接、ACL、扩展属性和摘要。", "../board/runtime/q8b_recovery_data.c"],
-  "manifest": ["宿主", "发行清单绑定系统、启动镜像、固件及七个恢复组件的长度和摘要。板端制卷介质无需预制个人卷。", "../scripts/lib/recovery_media.py"],
+  "recovery-menu": ["宿主与 QEMU", "虚拟 USB 键盘和鼠标分别完成选盘、输入和取消。对照 QMP，来源盘和 NVMe 都是零写入。主机 1,850 个菜单用例通过，包含双盘选择和目标确认。", "../firmware/recovery/test_menu.c"],
+  "apfs-lab": ["真机", "256 MiB、513 MiB 的 RAM 文件制卷通过。随后在 SN530 真盘重建了 493.93 GB 的 APFS，核验模板和文件系统，重启后 FINISH 返回 0。", "./milestones.md#j3-的-apfs-快速格式化"],
+  "template": ["真机", "SN530 恢复模板并只读复挂，核对目录、属主、权限、链接、ACL、扩展属性和摘要。装机版在新卷上完成建账，正式版回执 data=2、hdr=0。", "./milestones.md#sn530-新卷建账与登录"],
+  "first-login": ["实盘重置", "装机版在设置助理创建 UID 501，注销后密码登录，1 MiB 样本的校验值、编号和权限一致。待实体 U 盘空盘安装后验证拔盘冷启登录。", "./milestones.md#sn530-新卷建账与登录"],
+  "manifest": ["交付件", "已通过制盘 ZIP 核验通用单槽完整盘 18.34 GB、修复盘 541 MB 和 J3 最小盘 539 MB。完整盘和修复盘使用 Q8BMED03。", "./milestones.md#通用单槽恢复盘"],
   "chunks": ["宿主", "正式 XZ 已展开到离线 FAT32 镜像。17 个系统文件共 2,099 片，摘要表 67,168 字节。", "../scripts/lib/recovery_content.py"],
   "portable-kit": ["Linux", "仅挂载交付目录，在只读、离线 Linux 容器通过 SN530 首装与更新预演，分别核验 2,176 和 2,165 条记录。", "../scripts/lib/recovery_kit.py"],
-  "data-window": ["真机联调", "实板已验证 J3 双 GPT、NXSB 和 17 个 System 分段。旧版在 493.93 GB Data 建卷前中断。快速格式化仅更新 4 KiB 事务页和旧卷头，再交给板端 APFS。待完成实盘重置及冷启。", "../board/drivers/ShengUfs/Q8BRecoveryStorage.h"],
+  "data-window": ["实盘重置", "Q8B 在旧 PREPARED 中断后，仅更新事务页和必要的旧卷头，再把 Data 交给原生 newfs_apfs。制卷并封存了 120,588,288 块，外部空盘首装待验。", "./milestones.md#j3-的-apfs-快速格式化"],
   "local-install": ["QEMU", "全尺寸安装盘已在 EDK II 逐片写入并回读 2,099 片正式 System。用真实 513 MiB APFS 样本模拟制卷交接，重启后发布 EFI 和双 GPT。实物 U 盘冷启待验。", "./milestones.md#全尺寸离线安装与引导修复"],
   "repair": ["QEMU", "把模拟盘整个 512 MiB ESP 置零后，从全尺寸安装盘恢复，EFI 摘要与原件一致，System 和 APFS Data 全量比对通过。另测 512 B、4Kn 目标系统损坏时零写入。", "../scripts/50-verify/verify-qemu-release-media.py"],
   "media-tool": ["宿主", "macOS 和只读离线 Linux 容器用同一制盘 ZIP 核验完整盘、修复盘和最小盘。模拟设备覆盖换盘、扩容、短写、刷新和回读异常。Windows 和实体写盘待验。", "../scripts/lib/recovery_usb.py"],
@@ -909,16 +910,19 @@ const engineering = {
   "candidate": ["QEMU", "外部维护盘已将 B 槽写入并发布为候选，合计写入 192 MiB 和一个状态页。版本及摘要错配均零写入。", "../scripts/50-verify/verify-qemu-slot-update.py"],
   "receipt": ["QEMU", "8 次冷启覆盖单回执、错误 boot_id 和两份匹配回执。模拟用户态回执后，候选 B 晋升并持续启动。", "../scripts/50-verify/verify-qemu-slots.py"],
   "power-loss": ["QEMU", "三次试启动未确认后回到 A。已覆盖状态页撕裂、刷新失败和手动切换。实体断电与十次登录待验。", "../firmware/loader/boot_slots.c"],
-  "installer-ui": ["QEMU", "已用键盘和鼠标操作图形菜单至擦盘最终确认。固件缺少鼠标驱动时可识别空闲的 USB HID 启动鼠标。触控仅通过模拟协议检查。", "../firmware/recovery/menu.c"],
+  "installer-ui": ["实现", "新增双盘选择、分段进度和结果页。J3、UFS0 分别确认，结果页显示操作对象、状态与下一步。已有单盘虚拟键鼠操作记录，双盘交互待验。", "../firmware/recovery/menu.c"],
   "driver-update": ["QEMU", "通过外部 Recovery 更新 B 槽、试启动、配对回执、手动回退再冷启 A。系统、活动槽和 Data 逐字节核对。", "../firmware/recovery/slot_media.c"],
   "tcp": ["真机", "两张网卡均启用，首个口断链时已通过另一口传送 165 MB 维护程序。Fastboot 使用 5554，安装协议使用 54572。", "../firmware/fastboot/fb_tcp.c"],
-  "cli": ["构建", "unixnu 现可生成完整安装盘、修复盘、联网盘、制盘工具、单文件制卷工具和版本化双槽载荷。", "./recovery.md"],
-  "geometry": ["宿主", "共用布局按实盘容量计算 GPT 与 Data。原 UFS 的 GPT 和 XML 逐字节兼容。", "../scripts/lib/storage_geometry.py"],
-  "transaction": ["模型", "TLC 已探索 13,410 个不同状态。模型覆盖中断、重试和 Data 写入范围。", "../specs/tla/RecoveryInstall.tla"]
+  "cli": ["实现", "unixnu 可组合构建完整盘、修复盘和重置工具。后两者复用完整盘导出的 67,168 字节 SYSTEM.IDX。--storage both 要求通用单槽物料。", "./recovery.md#开发者构建与交付核验"],
+  "geometry": ["实现", "按实际块数生成 GPT v3。UFS 沿用原 GUID 和保护 MBR，Data 使用日志前完整空间，备 GPT 紧贴物理末扇区。", "../firmware/recovery/layout.h"],
+  "transaction": ["模型", "RecoveryInstall 覆盖 17,800 个不同状态，RecoveryDataReset 覆盖 3,322 个。包括非整 MiB 的 UFS、换盘、中断、重试与写入范围。", "../specs/tla/RecoveryInstall.tla"],
+  "identify": ["实现", "J3 检查控制器和 NSID，UFS 要求 LUN 0 路径、4 KiB 逻辑块及卡身份。换盘会使当前选择失效。", "../firmware/recovery/ufs_target.h"],
+  "local-writer": ["实现", "Q8BMED03 单槽盘共用分片写入、板端 APFS 制卷和 EFI 修复。J3 与 UFS 使用各自的 GPT 标识、原生扇区和启动参数。", "../firmware/recovery/media.c"],
+  "resume": ["离线安装", "首装重试逐片比对目标摘要，只读取缺失的源分片。外置盘 FINISH 核对同盘 READY、System 索引和首尾 12 MiB，菜单 2 可完整检查。", "../firmware/recovery/media.c"]
 };
 const key = "q8b-storage-plan-v1";
 function freshPlan() {
-  return { format: key, planned: ["usb-boot", "template"], records: {} };
+  return { format: key, planned: ["usb-boot"], records: {} };
 }
 const blank = () => ({checks: [], note: "", accepted: false});
 function accepted(id, source = plan) {

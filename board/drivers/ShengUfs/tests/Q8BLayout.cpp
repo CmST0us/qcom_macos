@@ -58,8 +58,9 @@ static std::atomic<bool> pauseWrite, inWrite;
 static std::atomic<bool> pauseBackup, readingBackup;
 static std::atomic<bool> pauseFlush, inFlush;
 static NativeUfs provider;
-static constexpr uint32_t dataFirst = 4430080, logFirst = 31237888, logEnd = 31246080;
-static constexpr uint64_t storeBlocks = 26807808, logicalBytes = 109804781568ULL;
+static constexpr uint32_t dataFirst = 4430080;
+static uint32_t logFirst = 31237888, logEnd = 31246080;
+static uint64_t lunSize = 31246336, storeBlocks = 26807808, logicalBytes = 109804781568ULL;
 
 static uint64_t io (unsigned operation, uint64_t address, uint64_t value, void *)
 {
@@ -75,6 +76,13 @@ static uint64_t io (unsigned operation, uint64_t address, uint64_t value, void *
   if (cmd[16] == 0x25) {
     putBe32 (slot.data, lastLba);
     putBe32 (slot.data + 4, blockBytes);
+    return 0;
+  }
+  if (cmd[16] == 0x9e) {
+    assert (lastLba == UINT32_MAX && cmd[17] == 0x10 && loadBe32 (cmd + 26) == 32);
+    putBe32 (slot.data, 0);
+    putBe32 (slot.data + 4, lastLba);
+    putBe32 (slot.data + 8, blockBytes);
     return 0;
   }
   if (cmd[16] == 0x35) {
@@ -109,10 +117,10 @@ static uint64_t io (unsigned operation, uint64_t address, uint64_t value, void *
       assert (cmd[16] == 0x28);
       const Page *page;
       if (lba >= 1 && lba <= 5) page = &gpt[lba - 1];
-      else if (lba >= 31246331 && lba <= 31246335) page = &gpt[5 + lba - 31246331];
+      else if (lba >= lastLba - 4 && lba <= lastLba) page = &gpt[5 + (lba - (lastLba - 4))];
       else if (lba == rootLba) page = &manifest;
       else {
-        assert (lba >= dataFirst && lba < logEnd);
+        assert (lba >= dataFirst - 1 && lba < logEnd);
         page = &medium[lba];
       }
       memcpy (data, page->data (), 4096);
@@ -129,7 +137,7 @@ static void reset ()
   gSlotLock = &slots;
   gStoreGeometry = {};
   gStoreRegionFirst = gStoreRegionBlocks = gLogRegionFirst = gLogRegionBlocks = 0;
-  lastLba = 31246335;
+  lastLba = static_cast<uint32_t> (lunSize - 1);
   blockBytes = 4096;
   failLba = UINT32_MAX;
   writes = commands = syncs = 0;
@@ -168,7 +176,7 @@ static void makeManifest (uint64_t bytes = 4297728ULL * 4096, uint32_t version =
 static void testRoot (RootLayout &layout)
 {
   const char *why = nullptr;
-  for (uint32_t lba : {1U, 2U, 31246331U, rootLba}) {
+  for (uint32_t lba : {1U, 2U, lastLba - 4, rootLba}) {
     failLba = lba;
     assert (!findRootLayout (&layout, &why));
   }
@@ -188,6 +196,10 @@ static void testRoot (RootLayout &layout)
   ++lastLba;
   blockBytes = 512;
   assert (!prepareStoreGeometry (layout, &why));
+  assert (!findRootLayout (&layout, &why));
+  blockBytes = 4096;
+  assert (findRootLayout (&layout, &why) && q8bV3::lunBlocks == lunSize);
+  assert (q8bV3::logFirst () == logFirst && q8bV3::dataBlocks () == storeBlocks);
   assert (!gStoreGeometry.valid && !writes);
 }
 
@@ -218,6 +230,12 @@ static void testAdmission (const RootLayout &layout)
   reset ();
   publish (layout);
   medium[dataFirst] = nx;
+  failLba = dataFirst - 1;
+  refuseData ();
+  failLba = UINT32_MAX;
+  memcpy (medium[dataFirst - 1].data (), Q8B_RECOVERY_MAGIC, 8);
+  refuseData ();
+  medium[dataFirst - 1].fill (0xff);
   failLba = dataFirst;
   refuseData ();
   failLba = UINT32_MAX;
@@ -484,6 +502,9 @@ static void testSplit (const RootLayout &layout, bool logFirstOpen)
       for (uint64_t n : std::array<uint64_t, 6>{0, 2621521, storeBlocks - 1, storeBlocks, storeBlocks + 1, UINT64_MAX})
         assert (!native_ufs_store_open (n, nullptr, nullptr) && !gStoreOpen);
       assert (disk.start (&provider) && native_q8b_apfs_active ());
+      assert (native_q8b_nvme_data_size_valid (logicalBytes));
+      assert (!native_q8b_nvme_data_size_valid (logicalBytes - 1));
+      assert (!native_q8b_nvme_data_size_valid (logicalBytes + 4096));
       assert (gStoreFirst == dataFirst && gStoreBlocks == storeBlocks);
       assert (native_data_persist_state == 2 && native_data_persist_header == 0 && !native_data_persist_errors);
       assert (native_data_persist_first_lba == dataFirst && native_data_persist_pages == storeBlocks);
@@ -502,7 +523,7 @@ static void testSplit (const RootLayout &layout, bool logFirstOpen)
   assert (!native_ufs_store_read (UINT64_MAX, 1, buffer.data ()));
   NativeUfsStoreRun runs[] = {{1, 1, buffer.data ()}, {storeBlocks, 1, buffer.data ()}};
   assert (!native_ufs_store_readv (runs, 2));
-  for (uint32_t lba : {0U, 255U, 256U, 131328U, dataFirst - 1, logEnd, 31246335U})
+  for (uint32_t lba : {0U, 255U, 256U, 131328U, dataFirst - 1, logEnd, lastLba})
     assert (!hostInWindow (lba, 1));
   assert (!hostInWindow (logFirst - 1, 2) && !hostInWindow (logEnd - 1, 2));
   assert (commands == before);
@@ -514,6 +535,7 @@ static void testSplit (const RootLayout &layout, bool logFirstOpen)
   assert (!native_ufs_store_gpt_check ());
   disk.stop (&provider);
   assert (!native_q8b_apfs_active () && !native_q8b_apfs_sync () && disk.doSynchronizeCache () == kIOReturnNotReady);
+  assert (!native_q8b_nvme_data_size_valid (logicalBytes));
   assert (!gStoreOpen && !hostInWindow (dataFirst, 1) && !native_ufs_store_write (0, 1, buffer.data ()));
   assert (native_ufs_log_write (0, 1, buffer.data ()));
   disk.free ();
@@ -750,6 +772,14 @@ int main (int argc, char **argv)
   reserveMiB = strtoull (argv[2], nullptr, 10);
   persistMode = strtoull (argv[3], nullptr, 10);
   rootLba = mode == "dual" ? 23658752 : 131328;
+  if (mode == "ufs-probed") {
+    assert (fread (&lunSize, sizeof lunSize, 1, stdin) == 1);
+    assert (fread (&storeBlocks, sizeof storeBlocks, 1, stdin) == 1);
+    logFirst = static_cast<uint32_t> (dataFirst + storeBlocks);
+    logEnd = logFirst + 8192;
+    logicalBytes = storeBlocks * 4096;
+    assert (logicalBytes > (UINT64_C (1) << 40));
+  }
   reset ();
   makeManifest ();
   if (mode == "nvme") {
@@ -783,7 +813,7 @@ int main (int argc, char **argv)
     assert (feof (stdin) && native_data_persist_errors);
     return 0;
   }
-  if (mode == "split") {
+  if (mode == "split" || mode == "ufs-probed") {
     assert (fread (nx.data (), sizeof nx, 1, stdin) == 1);
     testRoot (layout);
     testAdmission (layout);

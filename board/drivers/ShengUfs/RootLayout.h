@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "NvmeRoot.h"
-// Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
+// Shared production parser. Requires hostLun0Blocks, hostRead4k, SHA256, diagnostics and C memory primitives.
 // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
 struct RootWindow {
   char name[32];
@@ -68,9 +68,13 @@ static bool rootEntryNamed (const uint8_t *entry, const char *name)
 }
 
 namespace q8bV3 {
+// Published reference image for the compile-time layout assertions below.
+// The live Data and log bounds come from the selected device.
 constexpr uint64_t kLunBlocks = 31246336, kRootBlocks = 4297728, kDataBlocks = 26807808;
 constexpr uint32_t kBlockBytes = 4096;
 constexpr uint64_t kLogBlocks = 8192;
+constexpr uint64_t kMiBBlocks = (1U << 20) / kBlockBytes;
+static uint64_t lunBlocks;
 constexpr uint32_t kTableBlocks = 4;
 constexpr size_t kTableBytes = kTableBlocks * 4096;
 constexpr size_t kCheckBytes = 2 * kTableBytes + 3 * kBlockBytes;
@@ -113,14 +117,24 @@ static bool hasRole (const uint8_t *entry)
   return false;
 }
 
-// All published media use 4 KiB blocks. Only GPT addresses and the reads
-// of its two copies use the native sector size of the selected namespace.
+// The physical last LBA locates the backup GPT. Round down only the space
+// available to partitions, leaving a full MiB beyond the log.
 static uint64_t logFirst ()
 {
-  return gNvme.active () ? gNvme.alignedBlocks () - 256 - kLogBlocks : kLog.first;
+  const uint64_t end = gNvme.active () ? gNvme.alignedBlocks () : lunBlocks & ~(kMiBBlocks - 1);
+  return end > kData.first + kMiBBlocks + kLogBlocks ? end - kMiBBlocks - kLogBlocks : 0;
 }
 
-static uint64_t dataBlocks () { return logFirst () - kData.first; }
+static uint64_t dataBlocks ()
+{
+  const uint64_t first = logFirst ();
+  return first ? first - kData.first : 0;
+}
+
+static bool validUfsGeometry ()
+{
+  return !gNvme.active () && lunBlocks <= (UINT64_C (1) << 32) && dataBlocks ();
+}
 
 static bool matchesEntries (const uint8_t *entries, uint32_t scale, uint64_t logStart)
 {
@@ -141,17 +155,20 @@ static bool matchesEntries (const uint8_t *entries, uint32_t scale, uint64_t log
 
 static bool matches (const uint8_t *header, const uint8_t *entries)
 {
-  if (le32 (header + 12) != 92 || le64 (header + 32) != kLunBlocks - 1 ||
-      le64 (header + 40) != kPartitions[0].first || le64 (header + 48) != kLog.last ||
-      !rootEntryUsed (header + 56) || le64 (header + 72) != 2 || le32 (header + 80) != 128) return false;
-  return matchesEntries (entries, 1, kLog.first);
+  static constexpr uint8_t diskId[16] = {
+    0x38, 0x51, 0x4e, 0x8a, 0x00, 0x42, 0x41, 0x4d, 0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32
+  };
+  if (!validUfsGeometry () || le32 (header + 12) != 92 || le64 (header + 32) != lunBlocks - 1 ||
+      le64 (header + 40) != kPartitions[0].first || le64 (header + 48) != logFirst () + kLogBlocks - 1 ||
+      memcmp (header + 56, diskId, sizeof (diskId)) || le64 (header + 72) != 2 || le32 (header + 80) != 128) return false;
+  return matchesEntries (entries, 1, logFirst ());
 }
 
 static bool validNvmeGeometry ()
 {
   const uint32_t sector = gNvme.sectorBytes;
   return (sector == 512 || sector == kBlockBytes) && gNvme.readSectors &&
-         gNvme.sectorCount <= UINT64_MAX / sector && gNvme.alignedBlocks () > kData.first + kLogBlocks + 256 &&
+         gNvme.sectorCount <= UINT64_MAX / sector && dataBlocks () &&
          gNvme.alignedBlocks () <= (UINT64_C (1) << 32);
 }
 
@@ -205,13 +222,14 @@ static bool readNvmeGpt (uint8_t *scratch)
 // backup after an interrupted upgrade. Both copies fit in permanent DMA scratch space.
 static bool mirrorMatches (const uint8_t *header, uint8_t *entries)
 {
-  if (le64 (header + 32) != kLunBlocks - 1 || le32 (header + 80) != 128) return true;
-  const uint64_t tableLba = kLunBlocks - 1 - kTableBlocks;
+  if (le32 (header + 80) != 128) return true;
+  if (lunBlocks <= 1 + kTableBlocks || le64 (header + 32) != lunBlocks - 1) return false;
+  const uint64_t tableLba = lunBlocks - 1 - kTableBlocks;
   uint8_t *backup = entries + kTableBytes;
   if (hostRead4k (0, tableLba, kTableBlocks + 1, backup) != kIOReturnSuccess) return false;
   const uint8_t *other = backup + kTableBytes;
   return !memcmp (entries, backup, kTableBytes) && !memcmp (header, other, 16) && !le32 (other + 20) &&
-         le64 (other + 24) == kLunBlocks - 1 && le64 (other + 32) == 1 && !memcmp (header + 40, other + 40, 32) &&
+         le64 (other + 24) == lunBlocks - 1 && le64 (other + 32) == 1 && !memcmp (header + 40, other + 40, 32) &&
          le64 (other + 72) == tableLba && !memcmp (header + 80, other + 80, 12) &&
          rootCrc32 (other, le32 (other + 12), true) == le32 (other + 16);
 }
@@ -227,21 +245,28 @@ static bool findRootPartition (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
-  if (gNvme.active ()) {
-#if __has_include(<Q8BRecoveryBuild.h>)
-    // An approved install binds the original tables as opaque bytes. Until
-    // EFI publishes the new layout no partition address may come from them.
-    if (q8bRecovery::boot.attempt) {
-      if (!q8bRecovery::prepare (gScratch)) {
-        *why = "Recovery transaction, disk identity or original GPT";
-        return false;
-      }
-      layout->q8bV3 = true;
-      layout->userdataFirst = q8bV3::kSystem.first;
-      layout->userdataLast = q8bV3::kSystem.last;
-      return true;
+  if (!gNvme.active ()) {
+    q8bV3::lunBlocks = hostLun0Blocks ();
+    if (q8bV3::lunBlocks < 3) {
+      *why = "UFS LUN 0 capacity or block size";
+      return false;
     }
+  }
+#if __has_include(<Q8BRecoveryBuild.h>)
+  // Bind the old GPT as opaque bytes. EFI publishes the new layout only
+  // after Recovery has sealed Data, so use the fixed System window here.
+  if (q8bRecovery::boot.attempt) {
+    if (!q8bRecovery::prepare (gScratch)) {
+      *why = "Recovery transaction, disk identity or original GPT";
+      return false;
+    }
+    layout->q8bV3 = true;
+    layout->userdataFirst = q8bV3::kSystem.first;
+    layout->userdataLast = q8bV3::kSystem.last;
+    return true;
+  }
 #endif
+  if (gNvme.active ()) {
     if (!q8bV3::readNvmeGpt (gScratch)) {
       *why = "NVMe primary/backup GPT or namespace geometry";
       return false;
@@ -285,7 +310,7 @@ static bool findRootPartition (RootLayout *layout, const char **why)
   }
   uint32_t blocks = (count * 128 + 4095) / 4096;
   // This path uses READ(10), so reject geometry beyond its actual LBA range.
-  if (first < entriesLba + blocks || last < first || backup <= last || backup > UINT32_MAX ||
+  if (first < entriesLba + blocks || last < first || backup <= last || backup >= q8bV3::lunBlocks ||
       backup - last <= blocks) {
     *why = "GPT usable range";
     return false;

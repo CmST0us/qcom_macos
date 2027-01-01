@@ -1399,6 +1399,7 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
 
 static bool ufsCoherenceWanted (void)
 {
+  if (kRecoveryStorage) return false;
   uint32_t wanted = 1;
   if (PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted)) && wanted == 0) return false;
   return true;
@@ -1964,7 +1965,7 @@ static bool hostBringUp (const char **why)
     return false;
   }
   gRootDiagnostic.power = power;
-  if ((power & 0xff) != 0x11) {
+  if (!kRecoveryStorage && (power & 0xff) != 0x11) {
     gRootDiagnostic.stage = "device wake";
     // START STOP UNIT, power condition ACTIVE, to the UFS Device well-known LU (as Linux resumes).
     uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
@@ -1988,7 +1989,7 @@ static bool hostBringUp (const char **why)
       }
       hostEnableInterrupt ();
       hostConfigureAutoHibern8 ();
-      hostConfigureWriteBooster ();
+      if (!kRecoveryStorage) hostConfigureWriteBooster ();
       return true;
     }
     if (gHost.poisoned) break;
@@ -2067,10 +2068,10 @@ static bool snapshotSelected ()
 static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
 {
 #if __has_include(<Q8BRecoveryBuild.h>)
-  if (!gNvme.active () || !layout.q8bV3 || layout.userdataFirst != q8bV3::kSystem.first ||
+  if (!q8bRecovery::validGeometry () || !layout.q8bV3 || layout.userdataFirst != q8bV3::kSystem.first ||
       layout.userdataLast != q8bV3::kSystem.last || storeMode () || snapshotSelected () ||
       reserveBlocks () != kLogReserveBlocks) {
-    *why = "Recovery requires NVMe System and volatile Data";
+    *why = "Recovery requires the selected System and volatile Data";
     return false;
   }
 #else
@@ -2080,11 +2081,12 @@ static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
     *why = "Q8B APFS boot mode and GPT disagree";
     return false;
   }
-  if (layout.q8bV3 && !gNvme.active () && !q8bLun0CapacityMatches (q8bV3::kLunBlocks)) {
+#endif
+  if (layout.q8bV3 && !gNvme.active () &&
+      (!q8bV3::validUfsGeometry () || hostLun0Blocks () != q8bV3::lunBlocks)) {
     *why = "Q8B LUN 0 capacity or block size mismatch";
     return false;
   }
-#endif
   if (!gStoreGptLock) gStoreGptLock = IOLockAlloc ();
   if (!gStoreGptLock) {
     *why = "GPT check lock allocation failed";
@@ -2274,11 +2276,18 @@ namespace q8bRecovery {
 // separately registered target can claim this attempt, once per boot.
 static bool claimed;
 
+// The target may still be read-only or already sealed when shutdown runs.
+static bool flushTarget ()
+{
+  if (gHostPanic || !validGeometry ()) return false;
+  return gNvme.active () ? gNvme.flush () : hostFlushLun0 () == kIOReturnSuccess;
+}
+
 // Revalidate the prepared job under the device gate on the first write.
 static bool enableWrites (uint8_t *block)
 {
   IOLockLock (gStoreGptLock);
-  const bool ok = !gHostPanic && !gNvme.writeProtected () && !gLogOpen && !hostSnapshotMode () &&
+  const bool ok = claimed && !gHostPanic && !gNvme.writeProtected () && !gLogOpen && !hostSnapshotMode () &&
                   unchanged (block) &&
                   hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ());
   IOLockUnlock (gStoreGptLock);
@@ -2289,7 +2298,7 @@ static bool enableWrites (uint8_t *block)
 // already closed. Only this operation may update the fixed guard page.
 static bool confirm (uint8_t *block)
 {
-  if (gHostPanic || gStoreOpen || gLogOpen || hostSnapshotMode () || gNvme.writeProtected () ||
+  if (gHostPanic || gStoreOpen || gLogOpen || !claimed || hostSnapshotMode () || gNvme.writeProtected () ||
       hostRead4k (0, q8bV3::kData.first, 1, block) != kIOReturnSuccess || !validApfsSuperblock (block)) return false;
   uint8_t nxsb[32];
   digest (block, q8bV3::kBlockBytes, nxsb);
@@ -2303,8 +2312,10 @@ static bool confirm (uint8_t *block)
   memcpy (ready->nxsb, nxsb, sizeof (nxsb));
   digest (ready, offsetof (q8b_recovery_transaction, checksum), ready->checksum);
   uint8_t *readback = block + sizeof (prepared);
-  return !gHostPanic && gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush () &&
-         hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, readback) == kIOReturnSuccess &&
+  if (gHostPanic) return false;
+  const bool written = gNvme.active () ? gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush ()
+                                       : hostWriteRecoveryReady (*ready);
+  return written && hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, readback) == kIOReturnSuccess &&
          !memcmp (ready, readback, sizeof (prepared));
 }
 } // namespace q8bRecovery
@@ -2316,7 +2327,7 @@ static const char *openNativeApfs (uint8_t *block)
   if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gStoreGeometry.q8bV3 ||
       !rootStorageReady () || gHost.poisoned || gHostPanic) return "no verified Q8B layout";
 #if __has_include(<Q8BRecoveryBuild.h>)
-  if (!gNvme.active () || !q8bRecovery::boot.attempt || storeMode () || !gStoreGptLock) return "no Recovery install";
+  if (!q8bRecovery::boot.attempt || storeMode () || !gStoreGptLock) return "no Recovery install";
   IOLockLock (gStoreGptLock);
   const bool ok = !q8bRecovery::claimed && !gStoreOpen && !gStoreRegionBlocks && !gLogOpen && !hostSnapshotMode () &&
                   q8bRecovery::unchanged (block);
@@ -2336,11 +2347,9 @@ static const char *openNativeApfs (uint8_t *block)
   if (native_data_persist_gpt) return "GPT changed before NXSB";
   // An older ESP can still enter XNU after Recovery restarts. Keep Data
   // closed until FINISH has checked and cleared the transaction on disk.
-  if (gNvme.active ()) {
-    static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystem.last, "Recovery guard page");
-    if (hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, block) != kIOReturnSuccess) return "Recovery guard read failed";
-    if (!memcmp (block, Q8B_RECOVERY_MAGIC, sizeof (Q8B_RECOVERY_MAGIC) - 1)) return "Recovery pending";
-  }
+  static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystem.last, "Recovery guard page");
+  if (hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, block) != kIOReturnSuccess) return "Recovery guard read failed";
+  if (!memcmp (block, Q8B_RECOVERY_MAGIC, sizeof (Q8B_RECOVERY_MAGIC) - 1)) return "Recovery pending";
   if (hostRead4k (0, q8bV3::kData.first, 1, block) != kIOReturnSuccess) return "NXSB read failed";
   if (!validApfsSuperblock (block)) return "invalid APFS superblock or capacity";
   native_data_persist_gpt_after = native_ufs_store_gpt_check ();
@@ -2392,7 +2401,12 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
     if (write) {
       if (buffer->readBytes (done, stage, bytes) != bytes) return kIOReturnIOError;
 #if __has_include(<Q8BRecoveryBuild.h>)
-      if (hostWrite4k (0, q8bV3::kData.first + block, chunk, stage, fua) != kIOReturnSuccess) return kIOReturnIOError;
+      // Keep the final admission check serialized with a concurrent GPT
+      // recheck. The NVMe path takes this lock inside hostWrite4k.
+      if (!gNvme.active ()) IOLockLock (gStoreGptLock);
+      const IOReturn result = hostWrite4k (0, q8bV3::kData.first + block, chunk, stage, fua);
+      if (!gNvme.active ()) IOLockUnlock (gStoreGptLock);
+      if (result != kIOReturnSuccess) return kIOReturnIOError;
 #else
       const int written = fua ? native_ufs_store_write (block, chunk, stage) :
                                 native_ufs_store_write_cached (block, chunk, stage);
@@ -2420,6 +2434,7 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
 
 extern "C" int native_ufs_query_desc (uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes)
 {
+  if (kRecoveryStorage) return -1;
   return hostQueryReadDesc (idn, index, dst, max_bytes, actual_bytes) == kIOReturnSuccess ? 0 : -1;
 }
 
@@ -2590,7 +2605,7 @@ extern "C" void native_ufs_dpu_smmu_info (uint32_t out[6])
 
 extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
 {
-  if (!gHost.ready || !name || !lun || !first || !blocks) return 0;
+  if (kRecoveryStorage || !gHost.ready || !name || !lun || !first || !blocks) return 0;
   uint8_t *buffer = static_cast<uint8_t *> (IOMalloc (4096));
   if (!buffer) return 0;
   int found = 0;
@@ -2630,7 +2645,7 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
 // Reads `blocks` 4096-byte blocks from lba of the LUN (absolute, as native_ufs_part_find returned them).
 extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
 {
-  if (!gHost.ready || !dst || !blocks || lun > 5) return 0;
+  if (kRecoveryStorage || !gHost.ready || !dst || !blocks || lun > 5) return 0;
   while (blocks) {
     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
     if (hostRead4k (static_cast<uint8_t> (lun), lba, chunk, dst) != kIOReturnSuccess) return 0;
@@ -2791,15 +2806,16 @@ extern "C" int native_ufs_log_panic (void)
 // partition slot 3 is eligible for the fixed Q8B snapshot extents.
 static unsigned checkStoreGpt (uint8_t *block, bool snapshot)
 {
-  if (gNvme.active ()) {
 #if __has_include(<Q8BRecoveryBuild.h>)
-    if (q8bRecovery::boot.attempt) return !snapshot && gStoreGeometry.q8bV3 && q8bRecovery::unchanged (block) ? 0 : 8;
+  if (q8bRecovery::boot.attempt) return !snapshot && gStoreGeometry.q8bV3 && q8bRecovery::unchanged (block) ? 0 : 8;
 #endif
+  if (gNvme.active ()) {
     if (snapshot || !gStoreGeometry.q8bV3 || !q8bV3::readNvmeGpt (block)) return 8;
     const uint8_t *header = block + gNvme.sectorBytes;
     if (le32 (header + 16) != gStoreGeometry.headerCrc || le32 (header + 88) != gStoreGeometry.entriesCrc) return 3;
     return 0;
   }
+  if (gStoreGeometry.q8bV3 && hostLun0Blocks () != q8bV3::lunBlocks) return 8;
   if (hostRead4k (0, 1, 1, block) != kIOReturnSuccess) return 2;
   uint32_t headerBytes = le32 (block + 12);
   if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (block, headerBytes, true) != le32 (block + 16) ||
@@ -2826,12 +2842,13 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
   // hostRead4k takes the slot lock, and a transport timeout can leave the buffer device-owned.
   static uint8_t block[q8bV3::kCheckBytes];
   IOLockLock (gStoreGptLock);
-  // A changed namespace layout invalidates both NVMe write windows for
-  // this boot. Keep reads available and preserve the first failure code.
+  // The write gate also protects the Recovery target on UFS. Preserve the
+  // first failure for this boot, even if a later read would match again.
   unsigned result = gNvme.gptFailure;
   if (!result) {
     result = checkStoreGpt (block, snapshotSelected ());
-    if (result && gNvme.active ()) __atomic_store_n (&gNvme.gptFailure, result, __ATOMIC_RELEASE);
+    if (result && (gNvme.active () || kRecoveryStorage))
+      __atomic_store_n (&gNvme.gptFailure, result, __ATOMIC_RELEASE);
   }
   IOLockUnlock (gStoreGptLock);
   return result;
@@ -3802,8 +3819,9 @@ bool NativeUfs::start (IOService *provider)
     return false;
 #if __has_include(<Q8BRecoveryBuild.h>)
   uint64_t recovery = 0;
-  if (nvme != 1 || !PE_parse_boot_argn ("q8b-recovery", &recovery, sizeof (recovery)) ||
-      !q8bRecovery::bootArguments (PE_boot_args (), recovery, q8bRecovery::boot)) return false;
+  if (probe || rootMode != 1 || !PE_parse_boot_argn ("q8b-recovery", &recovery, sizeof (recovery)) ||
+      !q8bRecovery::bootArguments (PE_boot_args (), recovery, q8bRecovery::boot) ||
+      nvme != (q8bRecovery::boot.nsid != 0)) return false;
 #else
   if (PE_parse_boot_argn ("q8b-recovery", nullptr, 0) || PE_parse_boot_argn ("q8b-job", nullptr, 0)) return false;
 #endif
@@ -3956,7 +3974,8 @@ bool NativeUfs::startRoot (IOService *provider)
     return false;
   }
   if (gNvme.active ()) IOLog ("Q8B NVMe layout v3: data=%llu log=%llu\n", q8bV3::dataBlocks (), q8bV3::logFirst ());
-  else if (layout->q8bV3) IOLog ("Q8B UFS layout v3: macos-system, macos-data, q8b-log\n");
+  else if (layout->q8bV3) IOLog ("Q8B UFS layout v3: lun0=%llu data=%llu log=%llu\n",
+                                q8bV3::lunBlocks, q8bV3::dataBlocks (), q8bV3::logFirst ());
   gRootObjects = layout->objects;
   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
   gRootObjectBase = layout->userdataFirst * 4096ULL;

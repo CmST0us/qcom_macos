@@ -136,6 +136,9 @@ case "${1:-}" in
         emulation=1
         "$python" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-reset.py" --prepare "$work/reset.bin"
         "${embed[@]}" --fixture "$work/reset.bin"
+      elif [ "${2:-}" = --source ]; then
+        "${embed[@]}" --system "${3:?--source requires a Recovery source}"
+        shift 2
       else
         "${embed[@]}" --system "$UNIXNU_WORK/userdata/userdata-root.img"
       fi

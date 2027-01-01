@@ -175,10 +175,19 @@ class Provision:
         # Invalidate the ESP, install System, clear two log heads, publish
         # PREPARED and invalidate just the old Data signature.
         writes = CHUNK + TAIL + 5 * BLOCK
+        # Resume the 4Kn case with one good SSD chunk. A damaged copy of that
+        # chunk on USB must not be fetched, nor should it be written to J3.
+        resume = self.layout.sector_size == BLOCK
+        if resume:
+            write(self.path, self.system, b"S" * CHUNK)
+            recovery.replace_byte(self.image, self.offsets["Q8B/SYSTEM00.BIN"], b"S", b"!")
+            writes -= CHUNK
         with self.boot() as ui:
             ui.menu(recovery.BLANK_DISK, "Offline FAT (on-board APFS)")
             ui.install()
             attempt = handoff(ui, lab=False, writes=writes)
+        if resume:
+            recovery.replace_byte(self.image, self.offsets["Q8B/SYSTEM00.BIN"], b"!", b"S")
         with self.image.open("rb") as stream:
             def index(name, size):
                 return sha256(os.pread(stream.fileno(), size, self.offsets[name])).digest()

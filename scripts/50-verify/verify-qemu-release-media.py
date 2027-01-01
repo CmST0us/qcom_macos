@@ -196,7 +196,7 @@ def verify(work, bios, loader, release, data, revision, layout, runs):
     recovery.sparse(path, end)
     provision.write(path, 0, old_primary)
     provision.write(path, end - len(backup), old_backup)
-    # write_checked skips identical ranges. Dirty every all-zero System chunk
+    # APPLY skips matching hashes. Dirty every all-zero System chunk
     # so a loader built with the zero-fixture shortcut cannot pass this test.
     with path.open("r+b") as disk:
         for i, pos in enumerate(range(0, SYSTEM_BYTES, CHUNK)):

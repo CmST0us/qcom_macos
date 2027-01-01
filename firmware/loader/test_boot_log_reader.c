@@ -66,7 +66,7 @@ static struct boot_log_fixture {
     UINT64 relative, absolute_4k;
     EFI_STATUS locate_status, allocate_status, read_status, guard_status;
     unsigned reads, gpt_reads, change_after, guard_reads, phase;
-    int nvme, automatic;
+    int nvme, automatic, apfs;
 } fixture;
 static UINT8 raw[4096];
 static struct boot_log_media observed;
@@ -195,7 +195,9 @@ static EFI_STATUS attempt(void) {
     _Alignas(16) UINT8 output[sizeof(raw) + 2];
     memset(output, 0xa5, sizeof(output));
     UINT64 first_lba = UINT64_MAX;
-    observed = (struct boot_log_media){.nvme = fixture.nvme, .automatic = fixture.automatic};
+    observed = (struct boot_log_media){
+        .nvme = fixture.nvme, .automatic = fixture.automatic, .apfs = fixture.apfs
+    };
     EFI_STATUS status = read_boot_log(&services, &esp, output + 1, &first_lba, &observed);
     assert(!fixture.pool && !fixture.handles);
     if (status == EFI_SUCCESS) {
@@ -373,10 +375,13 @@ static void set_disk_prefix(const UINT8 *prefix, UINTN size) {
     set_prefix(&log_partition, prefix, size);
 }
 
-static void setup_auto(UINT32 sector, int nvme) {
+static const UINT8 virtio_pci[] = {2, 1, 12, 0, 0xd0, 0x41, 3, 0x0a, 0, 0, 0, 0, 1, 1, 6, 0, 0, 5};
+static const UINT8 pci_ufs[] = {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 1, 0};
+
+static void setup_auto_capacity(UINT32 sector, int nvme, UINT64 capacity) {
     /* Equal capacities give both transports exactly the same extents.
      * Only the disk GUID differs between the two GPTs. */
-    setup_nvme(sector, 31246336ULL * 4096);
+    setup_nvme(sector, capacity);
     fixture.automatic = 1;
     fixture.nvme = 0;
     if (nvme) return;
@@ -387,29 +392,32 @@ static void setup_auto(UINT32 sector, int nvme) {
     memcpy(backup + TABLE_BYTES + 56, lun_guid, sizeof(lun_guid));
     sign_header(primary, primary + sector);
     sign_header(backup + TABLE_BYTES, backup);
-    static const UINT8 ufs[] = {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 1, 0};
-    set_disk_prefix(ufs, sizeof(ufs));
+    if (sector == 512) set_disk_prefix(virtio_pci, sizeof(virtio_pci));
+    else set_disk_prefix(pci_ufs, sizeof(pci_ufs));
+}
+
+static void setup_auto(UINT32 sector, int nvme) {
+    setup_auto_capacity(sector, nvme, 31246336ULL * 4096);
 }
 
 static void test_auto_disk(UINT32 sector, int nvme) {
+    const UINTN prefix = nvme ? 22 : (sector == 512 ? sizeof(virtio_pci) : sizeof(pci_ufs));
     setup_auto(sector, nvme);
     assert(attempt() == EFI_SUCCESS && fixture.gpt_reads == 2);
     assert(observed.valid_esp && observed.verified && observed.nvme == nvme);
     assert(observed.nsid == (nvme ? 7u : 0u) && observed.block_size == sector);
     assert(observed.last_lba == 31246336ULL * (4096 / sector) - 1);
-    assert(fixture.guard_reads == (unsigned)nvme && !observed.recovery_pending);
-    if (nvme) {
-        for (unsigned phase = 1; phase <= 3; ++phase) {
-            setup_auto(sector, nvme);
-            fixture.phase = phase;
-            assert(attempt() == EFI_NOT_READY && observed.recovery_pending && !observed.verified);
-            assert(fixture.guard_reads == 1 && !fixture.reads);
-        }
+    assert(fixture.guard_reads == 1 && !observed.recovery_pending);
+    for (unsigned phase = 1; phase <= 3; ++phase) {
         setup_auto(sector, nvme);
-        fixture.guard_status = EFI_TIMEOUT;
-        assert(attempt() == EFI_TIMEOUT && !observed.recovery_pending && !observed.verified);
+        fixture.phase = phase;
+        assert(attempt() == EFI_NOT_READY && observed.recovery_pending && !observed.verified);
         assert(fixture.guard_reads == 1 && !fixture.reads);
     }
+    setup_auto(sector, nvme);
+    fixture.guard_status = EFI_TIMEOUT;
+    assert(attempt() == EFI_TIMEOUT && !observed.recovery_pending && !observed.verified);
+    assert(fixture.guard_reads == 1 && !fixture.reads);
     setup_auto(sector, nvme);
     fixture.count = 3; /* Firmware publishes only the ESP and the disk. */
     assert(attempt() == EFI_SUCCESS);
@@ -438,13 +446,13 @@ static void test_auto_disk(UINT32 sector, int nvme) {
     ((UINT8 *)disk.base)[5]++;
     reject_before_read();
     setup_auto(sector, nvme);
-    ((UINT8 *)macos_system.base)[(nvme ? 22 : 12) + sizeof(HARDDRIVE_DEVICE_PATH) + 1] = 1;
+    ((UINT8 *)macos_system.base)[prefix + sizeof(HARDDRIVE_DEVICE_PATH) + 1] = 1;
     reject_before_read();
     setup_auto(sector, nvme);
-    ((UINT8 *)log_partition.base)[(nvme ? 22 : 12) + 24] ^= 1; /* Signature */
+    ((UINT8 *)log_partition.base)[prefix + 24] ^= 1; /* Signature */
     reject_before_read();
     setup_auto(sector, nvme);
-    ((UINT8 *)esp.base)[(nvme ? 22 : 12) + 8]++; /* ESP first LBA */
+    ((UINT8 *)esp.base)[prefix + 8]++; /* ESP first LBA */
     reject_before_read();
     setup_auto(sector, nvme);
     primary[56] ^= 1;
@@ -468,10 +476,11 @@ static void test_auto_disk(UINT32 sector, int nvme) {
 }
 
 static void test_auto_paths(void) {
-    const UINT8 virtio_pci[] = {2, 1, 12, 0, 0xd0, 0x41, 3, 0x0a, 0, 0, 0, 0, 1, 1, 6, 0, 0, 5};
     const UINT8 virtio_mmio[] = {1, 4, 28, 0, 0x9e, 0xca, 0x7d, 0x83, 0x74, 0xe8, 0x82, 0x4d,
                                  0xb2, 0x9a, 0x23, 0xfe, 0x0e, 0x23, 0xd1, 0xe2, 0, 0x3e, 0, 0x0a, 0, 0, 0, 0};
-    const UINT8 private_ufs[20] = {1, 4, 20, 0, 0x42, 0x63};
+    const UINT8 lu0[] = {1, 4, 20, 0, 0xc1, 0x45, 0x08, 0x86, 0x09, 0xbe, 0x55, 0x43,
+                         0x8b, 0xc1, 0x30, 0xd6, 0x4f, 0xf8, 0xe6, 0x3a};
+    const UINT8 vendor_ufs[] = {1, 4, 20, 0, 0x42, 0x63, [20] = 3, 0x19, 6, 0, 0, 0};
     const UINT8 j3[60] = {
         1, 4, 20, 0, 0x66, 0x86, 0x07, 0xbb, 0xad, 0xc0, 0x1e, 0x41,
         0x98, 0x18, 0x3a, 0xc5, 0xe7, 0x68, 0x0b, 0x47,
@@ -492,24 +501,57 @@ static void test_auto_paths(void) {
     set_disk_prefix(pci_nvme, sizeof(pci_nvme));
     assert(attempt() == EFI_SUCCESS && observed.verified && observed.nsid == 7);
     setup_auto(512, 0);
-    set_disk_prefix(virtio_pci, sizeof(virtio_pci));
-    assert(attempt() == EFI_SUCCESS && observed.verified && !observed.nvme);
+    set_disk_prefix(pci_ufs, sizeof(pci_ufs));
+    reject_before_read();
+    assert(!fixture.gpt_reads);
     setup_auto(512, 0);
     set_disk_prefix(virtio_mmio, sizeof(virtio_mmio));
     assert(attempt() == EFI_SUCCESS && observed.verified && !observed.nvme);
+    const UINT64 blocks[] = {17339ULL * 256, 31246336, 31246337, (64ULL << 18) + 255, (256ULL << 18) + 13};
+    for (UINTN i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i) {
+        for (int automatic = 0; automatic <= 1; ++automatic) {
+            setup_auto_capacity(4096, 0, blocks[i] * 4096);
+            fixture.automatic = automatic;
+            fixture.apfs = 1;
+            if (automatic) set_disk_prefix(lu0, sizeof(lu0));
+            else set_disk_prefix(vendor_ufs, sizeof(vendor_ufs));
+            assert(attempt() == EFI_SUCCESS && observed.verified && !observed.nvme && !observed.virtio);
+            assert(observed.last_lba == blocks[i] - 1 && fixture.gpt_reads == 2 && fixture.guard_reads == 1);
+        }
+    }
     setup_auto(4096, 0);
-    set_disk_prefix(private_ufs, sizeof(private_ufs));
+    set_disk_prefix(vendor_ufs, sizeof(vendor_ufs));
+    fixture.count = 3; /* Only the ESP and its parent are visible on this LUN. */
     assert(attempt() == EFI_SUCCESS && observed.verified && !observed.nvme);
     setup_auto(4096, 0);
-    set_disk_prefix(private_ufs, sizeof(private_ufs));
+    set_disk_prefix(vendor_ufs, sizeof(vendor_ufs));
+    fixture.automatic = 0;
+    fixture.apfs = 1;
+    fixture.phase = Q8B_RECOVERY_READY;
+    assert(attempt() == EFI_NOT_READY && observed.recovery_pending && !fixture.reads);
+    setup_auto(512, 0);
+    set_disk_prefix(lu0, sizeof(lu0));
+    reject_before_read();
+    assert(!fixture.gpt_reads);
+    setup_auto(4096, 0);
+    set_disk_prefix(lu0, sizeof(lu0));
     disk.custom[19]++;
     reject_before_read();
     setup_auto(4096, 0);
-    disk.media.LastBlock++; /* Rounding to MiB would hide this change. */
+    disk.media.LastBlock++; /* Same aligned Data end, wrong alternate LBA. */
+    reject_before_read();
+    assert(fixture.gpt_reads == 1 && !fixture.guard_reads);
+    setup_auto_capacity(4096, 0, (64ULL << 30) + 4096);
+    put64(backup + 256 + 40, 31237888 - 1); /* Re-signed stale Data length. */
+    sign_header(backup + TABLE_BYTES, backup);
+    reject_before_read();
+    assert(fixture.gpt_reads == 2 && !fixture.guard_reads);
+    setup_auto(4096, 0);
+    disk.media.LastBlock = 17338ULL * 256 - 1; /* Empty Data. */
     reject_before_read();
     assert(!fixture.gpt_reads);
     setup_auto(4096, 1);
-    set_disk_prefix(private_ufs, sizeof(private_ufs)); /* NVMe GPT on a UFS path */
+    set_disk_prefix(lu0, sizeof(lu0)); /* NVMe GPT on a UFS path */
     reject_before_read();
     assert(fixture.gpt_reads == 1);
     const UINT8 nvme[22] = {1, 1, 6, 0, 0, 4, 3, 0x17, 16, 0, 7};
@@ -532,6 +574,12 @@ static void test_auto_paths(void) {
     reject_before_read();
 
     static const struct { UINTN size; UINT8 bytes[40]; } invalid[] = {
+        {20, {1, 4, 20, 0, 0x42, 0x63}}, /* Unknown vendor without UFS */
+        {26, {1, 4, 20, 0, [20] = 3, 5, 6, 0, 0, 0}}, /* Vendor plus USB */
+        {26, {1, 4, 20, 0, [20] = 3, 0x19, 6, 0, 1, 0}}, /* Wrong target */
+        {26, {1, 4, 20, 0, [20] = 3, 0x19, 6, 0, 0, 1}}, /* Wrong LUN */
+        {26, {1, 4, 20, 0, 0x77, 0xd4, 0x90, 0x8d, 0xa3, 0x39, 0x38, 0x4a,
+              0xab, 0x9e, 0x58, 0x6f, 0xf6, 0x9e, 0xd0, 0x51, 3, 0x19, 6, 0, 0, 0}}, /* LU1 plus UFS(0,0) */
         {6, {3, 0x19, 6, 0, 0, 0}}, /* Short-form UFS */
         {12, {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 1, 1}}, /* LUN 1 */
         {12, {1, 1, 6, 0, 0, 4, 3, 5, 6, 0, 0, 0}}, /* USB */
@@ -554,7 +602,7 @@ static void test_auto_paths(void) {
 static void test_nvme(UINT32 sector) {
     const UINT64 capacities[] = {
         127984992256ULL, 256ULL << 30, 512110190592ULL, 1000204886016ULL, 4000787030016ULL,
-        (4ULL << 40) + sector, (32ULL << 40) - sector
+        (4ULL << 40) + sector, 16ULL << 40, (16ULL << 40) + MIB - sector
     };
     for (UINTN i = 0; i < sizeof(capacities) / sizeof(capacities[0]); i++) {
         setup_nvme(sector, capacities[i]);
@@ -563,6 +611,10 @@ static void test_nvme(UINT32 sector) {
         assert(observed.last_lba == capacities[i] / sector - 1);
     }
 
+    /* The XNU and installer limit applies after rounding down to whole MiB. */
+    setup_nvme(sector, (16ULL << 40) + MIB);
+    reject_before_read();
+    assert(!fixture.gpt_reads);
     const UINT64 capacity = (4ULL << 40) + sector;
     setup_nvme(sector, capacity);
     fixture.count = 3; /* No partition handles apart from the ESP. */

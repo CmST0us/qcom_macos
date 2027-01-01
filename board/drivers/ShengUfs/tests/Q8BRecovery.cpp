@@ -22,6 +22,7 @@ static std::array<uint8_t, 20> serial;
 static bool identified = true, armed;
 extern "C" bool q8b_nvme_recovery_serial (uint8_t out[20])
 {
+  assert (gNvme.active ());
   memcpy (out, serial.data (), serial.size ());
   return identified && !armed;
 }
@@ -51,10 +52,13 @@ static Page manifest, nx;
 static std::vector<uint8_t> primary, backup, data;
 static NativeUfs provider;
 static unsigned writes, receipts, syncs, systemReads, recordReads, dataReads;
+static uint64_t lunBlocks;
 static bool failFlush, failReceipt, badReadback;
 static std::atomic<bool> pauseWriter, writing;
-static const std::string common = "q8b-nvme=1 q8b-ram=1 data-persist=0 native-source-storage=1 "
-                                  "native-ufs-root=1 log=0 log-reserve=32 vm_compressor=2 ";
+static const std::string ram = "q8b-ram=1 data-persist=0 native-source-storage=1 "
+                               "native-ufs-root=1 log=0 log-reserve=32 vm_compressor=2 ";
+static const std::string common = ram + "q8b-nvme=1 ";
+static const std::string ufs = ram + "q8b-nvme=0 q8b-ufs-lun=0 ";
 static const std::string install = "q8b-recovery=1 q8b-job=0xfedcba9876543210 ";
 
 static void testArguments ()
@@ -78,6 +82,12 @@ static void testArguments ()
   assert (!valid (install + "q8b-nsid=7"));
   const auto trial = common + "q8b-recovery=2 q8b-nsid=7";
   assert (valid (trial, 2) && !boot.attempt && !valid (trial + " q8b-job=0x1", 2));
+  assert (valid (ufs + install) && !boot.nsid && boot.attempt == original.attempt);
+  assert (!valid (ufs + "q8b-recovery=2", 2));
+  for (auto value : {"", "1", "00", "0x0", "0 q8b-nsid=0", "0 q8b-nsid=7", "0 q8b-ufs-lun=0", "0 q8b-nvme=1"})
+    assert (!valid (ram + install + "q8b-nvme=0 q8b-ufs-lun=" + value));
+  assert (!valid (ram + install + "q8b-nvme=0") && !valid (ram + install + "q8b-ufs-lun=0"));
+  assert (!valid (base + "7 q8b-ufs-lun=0"));
 }
 
 static bool readSectors (uint64_t first, uint32_t sectors, void *out)
@@ -127,26 +137,81 @@ static bool writeBlocks (uint64_t first, uint32_t blocks, const void *in)
   return true;
 }
 
+// Model the UPIU completions on the existing slot bridge. The production
+// driver builds each descriptor query, capacity read, transfer and flush.
+static uint64_t ufsIo (unsigned operation, uint64_t address, uint64_t value, void *)
+{
+  if (operation != 1 || address != 0x58) return 0;
+  const UfsSlot slot = ufsSlot (__builtin_ctz (static_cast<unsigned> (value)) / 2);
+  const uint8_t *cmd = slot.ucd;
+  assert (!original.nsid && !cmd[2] && cmd[3] == slot.entry);
+  uint8_t *rsp = slot.ucd + kRspOffset;
+  slot.utrd[8] = 0;
+  rsp[3] = cmd[3];
+  if (cmd[0] == 0x16) {
+    assert (cmd[12] == 1);
+    rsp[0] = 0x36;
+    memcpy (rsp + 12, cmd + 12, 4);
+    uint8_t *desc = rsp + 32;
+    if (!cmd[13]) {
+      assert (!cmd[14]);
+      rsp[11] = desc[0] = 23;
+      desc[0x16] = identified ? 9 : 0;
+    } else {
+      assert (cmd[13] == 5 && cmd[14] == 9);
+      memcpy (desc, serial.data (), serial.size ());
+      rsp[11] = serial.size () + 1;
+      desc[serial.size ()] = 0xa5; // transport padding outside bLength
+    }
+    return 0;
+  }
+  assert (cmd[0] == 1);
+  rsp[0] = 0x21;
+  if (cmd[16] == 0x25) {
+    putBe32 (slot.data, static_cast<uint32_t> (lunBlocks - 1));
+    putBe32 (slot.data + 4, 4096);
+  } else if (cmd[16] == 0x35) {
+    ++syncs;
+    if (failFlush) rsp[7] = 2;
+  } else {
+    const uint64_t first = loadBe32 (cmd + 18);
+    const uint32_t count = (uint32_t (cmd[23]) << 8) | cmd[24];
+    assert (count && loadBe32 (cmd + 12) == count * 4096);
+    if (cmd[16] == 0x2a) {
+      if (first == Q8B_RECOVERY_TXN_BLOCK) assert (cmd[17] == 8 && count == 1);
+      if (!writeBlocks (first, count, slot.data)) rsp[7] = 2;
+    } else {
+      assert (cmd[16] == 0x28);
+      if (!first || first + count == original.sectors) assert (readSectors (first, count, slot.data));
+      else assert (readBlocks (first, count, slot.data));
+    }
+  }
+  return 0;
+}
+
 static void reset (bool trial = false)
 {
   static IOLock slots, verification;
   assert (!gRecoveryDevice && !gStoreOpen);
-  ufs_test_reset ([] (unsigned, uint64_t, uint64_t, void *) -> uint64_t { return 0; }, 0);
-  gHost.ready = false;
+  ufs_test_reset (ufsIo, 0x80000000);
+  gHost.ready = !original.nsid;
+  gUfsReceiptIssued = false;
+  lunBlocks = original.sectors;
   gSlotLock = &slots;
   gStoreGptLock = &verification;
   gStoreGeometry = {};
-  gNvme = { original.sector, 8, original.sectors, readSectors, readBlocks, writeBlocks,
-            [] { ++syncs; return !failFlush; }, nullptr };
+  gNvme = {};
+  if (original.nsid)
+    gNvme = { original.sector, 8, original.sectors, readSectors, readBlocks, writeBlocks,
+              [] { ++syncs; return !failFlush; }, nullptr };
   record = original;
-  // The EFI utility invalidates only the first page of the old container.
   data.assign (original.blocks * 4096, 0xa5);
-  memset (data.data (), 0, 4096);
   writes = receipts = syncs = systemReads = recordReads = dataReads = 0;
   armed = failFlush = failReceipt = badReadback = false;
   pauseWriter = writing = false;
   q8bRecovery::claimed = false;
-  const auto args = common + (trial ? "q8b-recovery=2 " : install) + "q8b-nsid=" + std::to_string (original.nsid);
+  const auto args = original.nsid ? common + (trial ? "q8b-recovery=2 " : install) + "q8b-nsid=" + std::to_string (original.nsid)
+                                  : ufs + install;
   assert (q8bRecovery::bootArguments (args.c_str (), trial ? 2 : 1, q8bRecovery::boot));
 }
 
@@ -204,6 +269,14 @@ static void testBinding ()
   identified = false;
   assert (!root ());
   identified = true;
+  if (!original.nsid) {
+    serial[0] = 255;
+    assert (!root ());
+    serial[0] = serial.size ();
+    ++lunBlocks;
+    assert (!root ());
+    --lunBlocks;
+  }
   serial.back () ^= 1;
   assert (!root ());
   serial.back () ^= 1;
@@ -259,7 +332,9 @@ static void start (NativeUfsData &disk)
   assert (disk.numbers.at ("Q8BRecoveryFirstBlock").value == original.first);
   assert (disk.numbers.at ("Q8BRecoveryBlockCount").value == original.blocks);
   assert (!native_q8b_apfs_active () && !native_ufs_store_mode () && !native_data_persist_state);
+  assert (!native_q8b_nvme_data_size_valid (original.blocks * 4096));
   assert (!native_ufs_log_open (nullptr, nullptr, nullptr) && !gLogOpen && !gStoreOpen);
+  assert (!hostWriteRecoveryReady (expected) && !receipts);
   assert (transfer (disk, UINT64_MAX, 1, true) == kIOReturnBadArgument);
   assert (transfer (disk, 255, 2, true) == kIOReturnBadArgument);
 }
@@ -271,6 +346,7 @@ static void testQuickFormat ()
   assert (!transfer (disk, 128, 1) && dataReads == 1 && !gStoreOpen);
   assert (!transfer (disk, 0, 1, true) && dataReads == 1 && writes == 1);
   assert (!complete (disk) && receipts == 1);
+  assert (!hostWriteRecoveryReady (expected) && receipts == 1);
   assert (data[128 * 4096] == 0xa5 && data.back () == 0xa5);
   disk.free ();
   NativeUfsData changed;
@@ -280,6 +356,22 @@ static void testQuickFormat ()
   primary.back () ^= 1;
   changed.stop (&provider);
   changed.free ();
+  NativeUfsData replaced;
+  start (replaced);
+  assert (!transfer (replaced, 0, 1, true));
+  backup.front () ^= 1;
+  assert (native_ufs_store_gpt_check ());
+  backup.front () ^= 1;
+  assert (transfer (replaced, 1, 1, true) && complete (replaced) && writes == 1 && !receipts);
+  replaced.free ();
+  if (!original.nsid) {
+    NativeUfsData resized;
+    start (resized);
+    ++lunBlocks;
+    assert (transfer (resized, 0, 1, true) && !gStoreOpen && !writes);
+    resized.stop (&provider);
+    resized.free ();
+  }
   NativeUfsData partial;
   start (partial);
   assert (!transfer (partial, 0, 1, true) && gStoreOpen && !dataReads);
@@ -338,7 +430,7 @@ static void testSeal ()
     if (fault == None) {
       assert (!memcmp (&record, &expected, sizeof (record)));
       q8b_recovery_shutdown ();
-      assert (armed && receipts == 1);
+      assert (armed == bool (original.nsid) && receipts == 1);
     }
     disk.free ();
   }
@@ -363,7 +455,8 @@ static void testDrain (bool shutdown)
   writer.join ();
   closer.join ();
   late.join ();
-  assert (!gStoreOpen && writes == 1 && receipts == !shutdown && armed == shutdown);
+  assert (!gStoreOpen && writes == 1 && receipts == !shutdown && syncs == 2);
+  assert (armed == (shutdown && original.nsid));
   disk.free ();
 }
 
@@ -388,7 +481,7 @@ int main ()
   manifest[76] = 1;
   SHA256 (manifest.data (), 4064, &manifest[4064]);
   testArguments ();
-  testTrial ();
+  if (original.nsid) testTrial ();
   testBinding ();
   testQuickFormat ();
   testSeal ();

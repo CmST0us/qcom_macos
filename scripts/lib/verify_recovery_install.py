@@ -34,9 +34,10 @@ def check_recovery_install() -> None:
         raise ValueError("RecoveryInstall expects full 8 MiB chunks followed by a 4 MiB tail")
 
     # Read the actual Data entry from each GPT copy in native sectors.
-    ufs = ufs_layout_from_probe(mem_type="UFS", lun=0, block_size=BLOCK, total_blocks=FULL.total)
+    ufs = [ufs_layout_from_probe(mem_type="UFS", lun=0, block_size=BLOCK, total_blocks=blocks)
+           for blocks in (FULL.total, FULL.total + 269)]
     count = constants["J3Sectors512"]
-    for layout in (ufs, NvmeLayout(512, count), NvmeLayout(4096, count // 8)):
+    for layout in (*ufs, NvmeLayout(512, count), NvmeLayout(4096, count // 8)):
         sector = layout.sector_size
         scale = BLOCK // sector
         limit = layout.sector_count // (256 * scale) * 256 - 256 - constants["LogPages"]
@@ -70,38 +71,58 @@ def check_recovery_install() -> None:
     # firmware boot, a real flush or a successful board-side APFS mount.
     errors = []
     ordered = source_order_checker("RecoveryInstall", REPO_ROOT, errors)
-    ordered("firmware/recovery/menu.c", "static int confirm_write(", 'u"J3"', 'u"EFI"', 'u"ERASE"',
+    ordered("firmware/recovery/menu.c", "int q8b_recovery_select_disk(", "static int confirm_write(",
+            'ui->ufs ? u"UFS0" : u"J3"', 'u"EFI"', 'u"ERASE"',
             "if (!valid_disk(target)) target = NULL", "select_action(&ui, target, local)",
             "mode == Q8B_RECOVERY_INSTALL", "mode == Q8B_RECOVERY_REPAIR",
             "if (!confirm_write(&ui, target, &request)) continue", "*choice = request")
     ordered("firmware/recovery/layout.h", "whole = disk->sectors / mib",
             "table->edges[Q8B_LOG] = table->edges[Q8B_PARTITIONS] - log_size",
             "disk->data_blocks != (table->edges[Q8B_LOG] - table->edges[Q8B_DATA]) / scale",
-            "last = disk->sectors - 1", "table->backup_lba = last - BOOT_GPT_BYTES / sector")
+            "last = disk->sectors - 1", "table->backup_lba = last - BOOT_GPT_BYTES / sector",
+            "disk->ufs ? q8b_ufs_disk_guid : q8b_nvme_disk_guid", "boot_log_check_layout(")
+    ordered("firmware/recovery/ufs_target.h", "recovery_ufs_lun0(", "target->hd",
+            "boot_log_ufs_vendor(node, 0)", "boot_log_ufs_vendor(node, 1)",
+            "address[0] == 0 && address[1] == 0", "recovery_ufs_identify(",
+            "recovery_serial_digest(bytes + 2, bytes[0] - 2, digest)",
+            'boot_log_equal(info.type, "UFS", 3)', "recovery_serial_digest(payload, length, digest)")
+    ordered("firmware/recovery/media.c", 'boot_log_equal(m->magic, "Q8BMED03", 8)',
+            "if (m->flags == FULL_MEDIA)", "REQUIRE(!universal_media(m))",
+            "disk->ufs && !universal_media(&manifest)", "return Q8B_MEDIA_INCOMPATIBLE",
+            "if (disk->ufs) REQUIRE(universal_media(&manifest) && !lab && !slots && (!install || onboard))")
     ordered("firmware/installer/nvme_install.c", "static EFI_STATUS blocks(",
             "if (!same_disk()) return BOOT_LOG_MEDIA_CHANGED", "disk->WriteBlocks(",
-            "nvme_j3_namespace(&candidate, &nsid)", "if (found != 1) return EFI_NOT_FOUND",
-            "static EFI_STATUS revalidate(", "TRY(identify())", "generation != media.MediaId",
+            "recovery_ufs_lun0(&candidate)", "nvme_j3_namespace(&candidate, &nsid)",
+            "if (found != 1) return EFI_NOT_FOUND", "sector != NVME_PLAN_BLOCK || media.RemovableMedia",
+            "recovery_ufs_identify(bs, &target, current_identity.controller, target_model)",
+            "static EFI_STATUS revalidate(", "selected->ufs != target_ufs", "TRY(identify())", "generation != media.MediaId",
             "selected->nsid != target_nsid", "selected->sector != media.BlockSize",
             "selected->sectors != media.LastBlock + 1", "selected->data_blocks != data_pages",
-            "!boot_log_equal(selected->fingerprint, fingerprint, 32)", "q8b_recovery_menu(",
+            "!boot_log_equal(selected->fingerprint, fingerprint, 32)", "q8b_recovery_select_disk(",
+            "q8b_recovery_menu(",
             "TRY(revalidate(&selected))", "return recovery_local(")
     ordered("firmware/recovery/media.c", "boot_log_equal(source.path, dest.path, dest.parent_bytes)",
-            "return EFI_UNSUPPORTED", "static EFI_STATUS write_checked(",
+            "return EFI_UNSUPPORTED", "static EFI_STATUS write_verified(",
             "TRY(io->transfer(lba, bytes, io->buffer, 1))", "TRY(io->flush())",
             "TRY(io->transfer(lba, bytes, io->readback, 0))", "!boot_log_equal(io->buffer, io->readback, bytes)",
-            "static EFI_STATUS image_part(", "!recovery_digest_is(io->buffer, size, digest)", "write_checked(io, lba, size)")
+            "static EFI_STATUS image_part(", "if (op == APPLY)", "TRY(io->transfer(lba, size, io->readback, 0))",
+            "if (recovery_digest_is(io->readback, size, digest)) return skip_part(file, size)",
+            "TRY(exact(file, io->buffer, size))", "!recovery_digest_is(io->buffer, size, digest)",
+            "write_verified(io, lba, size)")
     ordered("firmware/recovery/media.c", "static EFI_STATUS prepare_data(",
             "recovery_prepare(&transaction", "write_checked(io, transaction_lba(disk)",
             "write_checked(io, gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK)",
-            "TRY(io->revalidate(disk))", "return recovery_runtime_boot(disk->nsid, attempt)")
+            "TRY(io->revalidate(disk))", "if (disk->ufs) return recovery_runtime_boot_ufs(attempt)",
+            "return recovery_runtime_boot(disk->nsid, attempt)")
     ordered("firmware/recovery/media.c", "static EFI_STATUS execute(",
             "if (disk->recovery_pending) REQUIRE(onboard && (install || finish || check_ready))",
             "if (finish || check_ready)", "TRY(resume_job(",
             "if (!install)",
             "TRY(check_gpt(io))", "TRY(check_data(io, disk->data_blocks, 1))",
             "TRY(recovery_runtime_load(", "GetNextMonotonicCount(&attempt)",
-            "Q8B_SYSTEM, install ? VERIFY_SOURCE : COMPARE_TARGET", "TRY(io->revalidate(disk))",
+            "if (finish)", "system_index[0], COMPARE_TARGET", "system_index[SYSTEM_PARTS - 1], COMPARE_TARGET",
+            "system_check = install ? VERIFY_SOURCE : COMPARE_TARGET", "if (install && onboard) system_check = CHECK_LENGTHS",
+            "Q8B_SYSTEM, system_check", "TRY(io->revalidate(disk))",
             "if (check_ready) return resume_job(disk, io, 0)",
             "if (lab)", "return recovery_runtime_boot(disk->nsid, 0)",
             "if (mode == Q8B_RECOVERY_CHECK)", "Q8B_EFI, COMPARE_TARGET",

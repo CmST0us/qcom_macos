@@ -19,7 +19,8 @@ PRODUCT = {"USB_HOST": "1", "Q8B_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_COD
 BUNDLES = {"ufs-release", "release", "edl-bundle", "fastboot-bundle"}
 NVME_PRODUCERS = {"nvme-esp", "nvme-release", "qemu-nvme"}
 NVME_TARGETS = NVME_PRODUCERS | {"nvme-commissioning-esp", "nvme-audio-esp", "verify-nvme-release"}
-RECOVERY_IMAGES = {"recovery-media", "recovery-rescue", "recovery-kit", "boot-slots", "boot-update"}
+OFFLINE_RECOVERY = {"recovery-media", "recovery-rescue"}
+RECOVERY_IMAGES = OFFLINE_RECOVERY | {"recovery-kit", "boot-slots", "boot-update"}
 NVME_DEVICE = {"nvme-probe", "nvme-install", "nvme-update", "nvme-capture"}
 UFS_DEVICE = {"ufs-install", "ufs-update", "flash-edl", "flash-fastboot", "flash-adb-dev"}
 CONSUMERS = {"os-package", "verify-ufs-release", "rehearse-install", "rehearse-esp-upgrade",
@@ -34,7 +35,7 @@ STORAGE_GOALS = {
     **{name: "{}-" + name.removeprefix("os-") for name in DEPLOY},
 }
 UFS_GOALS = BUNDLES | CONSUMERS | UFS_DEVICE | {"ufs-esp", "apfs-data"}
-NVME_GOALS = NVME_TARGETS | NVME_DEVICE | RECOVERY_IMAGES | {"nvme-installer", "qemu-nvme-installer"}
+NVME_GOALS = NVME_TARGETS | NVME_DEVICE | (RECOVERY_IMAGES - OFFLINE_RECOVERY) | {"nvme-installer", "qemu-nvme-installer"}
 ESP_PRODUCERS = BUNDLES | {"esp-image", "boot-image", "ufs-esp", "nvme-esp", "nvme-release", "qemu-smoke"}
 UNIXNU = Path("third_party/UniXNU")
 PROFILE = "macos-27.3-26C5035r"
@@ -215,14 +216,16 @@ class Workspace:
         if not self.goals & BUNDLES and env.get("RESIDENT_RELEASE"):
             self.ufs_release = local_path(env["RESIDENT_RELEASE"])
         if env.get("Q8B_INPUT_RELEASE"):
-            if self.storage == "both" or self.goals & ESP_PRODUCERS:
+            # A single universal ESP supplies both offline installation targets.
+            offline = bool(self.goals & OFFLINE_RECOVERY) and not self.goals & (UFS_GOALS | NVME_GOALS)
+            if (self.storage == "both" and not offline) or self.goals & ESP_PRODUCERS:
                 raise ValueError("--release-dir requires a single existing release")
             if self.goals & {"ufs-install", "ufs-update"}:
                 raise ValueError("UFS install and update require --install-dir for an existing ZIP")
             existing = local_path(env["Q8B_INPUT_RELEASE"])
-            if self.storage == "nvme":
+            if self.storage == "nvme" or offline:
                 self.esp = existing / "esp.img"
-            else:
+            if self.storage == "ufs":
                 self.ufs_release = existing
         if self.storage == "nvme" and env.get("OS_INSTALL_DIR_EXPLICIT") == "1":
             raise ValueError("Use --release-dir for the NVMe ESP and --install-dir for the UFS ZIP")
@@ -578,9 +581,6 @@ class Plan(Workspace):
         self.add("recovery-lab", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--recovery-lab"],
                  ["build/firmware/Q8BApfsLab.efi"], needs=("recovery-runtime",), sources=embedded,
                  backend=self.backend, tools=recovery.tools)
-        self.add("recovery-reset", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--recovery-reset"],
-                 ["build/firmware/Q8BResetData.efi"], needs=("recovery-runtime", "userdata"), sources=embedded,
-                 backend=self.backend, tools=recovery.tools)
         self.add("qemu-reset", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-reset"],
                  backend=self.backend, tools=("clang", "lld-link", "qemu-system-aarch64", "mcopy", "mformat"))
 
@@ -612,9 +612,38 @@ class Plan(Workspace):
         sources = [*shared, *self.esp_validation, *esp_inputs, "scripts/40-deploy/install-nvme.py",
                    "scripts/lib/nvme_edl.py", "scripts/lib/q8b_edl.py"]
         raw = self.recipes["userdata"].outputs[0]
-        raw_needs = () if existing and not self.goals & {"userdata", "recovery-reset"} else ("userdata",)
+        source = local_path(self.env["Q8B_RECOVERY_SOURCE"]) if self.env.get("Q8B_RECOVERY_SOURCE") else raw
+        if source.name == INDEX and "recovery-media" in self.goals:
+            raise ValueError(f"{INDEX} is only valid for recovery-rescue or recovery-reset")
+        reset_raw = "recovery-reset" in self.goals and "recovery-media" not in self.goals and source == raw
+        raw_needs = ("userdata",) if not existing or "userdata" in self.goals or reset_raw else ()
         raw_inputs = () if raw_needs else (raw,)
+
+        def system_for(goal):
+            # Only index consumers can reuse the install disk's authenticated sidecar.
+            if goal != "recovery-media" and goal in self.goals:
+                if "recovery-media" in self.goals:
+                    return root / "install" / INDEX, ("recovery-media",), ()
+                if source != raw and source.is_dir() and (source / INDEX).is_file():
+                    return source / INDEX, (), (source / INDEX,)
+            if source == raw:
+                return raw, raw_needs, raw_inputs
+            if source.suffix == ".xz":
+                if self.goals & {"os-package", "ufs-release"} and source in self.recipes["os-package"].outputs:
+                    return source, ("os-package",), ()
+                return source, (), (source, source.with_suffix(".json"))
+            return source, (), (source,)
+
+        reset_source, reset_needs, reset_inputs = system_for("recovery-reset")
+        reset_args = () if reset_source == raw else ("--source", reset_source)
+        self.add("recovery-reset", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--recovery-reset", *reset_args],
+                 ["build/firmware/Q8BResetData.efi"], needs=("recovery-runtime", *reset_needs),
+                 sources=(*embedded, *reset_inputs), backend=self.backend, tools=recovery.tools)
+
         data = local_path(self.env["Q8B_RECOVERY_DATA"]) if self.env.get("Q8B_RECOVERY_DATA") else None
+        require_ufs = self.env.get("Q8B_STORAGE") in ("ufs", "both") and bool(self.goals & OFFLINE_RECOVERY)
+        if require_ufs and (version or (data and "recovery-media" in self.goals)):
+            raise ValueError("UFS Recovery requires a single-slot ESP and on-board APFS formatting")
         data_needs, data_inputs = (), ()
         if data == self.data_image and self.goals & (BUNDLES | {"apfs-data"}):
             data_needs = ("apfs-data",)
@@ -624,8 +653,17 @@ class Plan(Workspace):
         def add_disk(goal, kind, options, dependencies, inputs, tools):
             directory = root / kind
             args = [*base, programs / "build-recovery-media.py", kind, "--loader", loader, "--out", directory, *options]
-            self.add(goal, args, files(directory, ("Q8B-Recovery.img", "release.json", "SHA256SUMS")),
-                     needs=dependencies, sources=inputs, tools=tools)
+            outputs = ("Q8B-Recovery.img", "release.json", "SHA256SUMS")
+            if kind == "install":
+                outputs += (INDEX,)
+            if kind != "minimal":
+                if require_ufs:
+                    args.append("--require-ufs")
+                path, system_needs, system_inputs = system_for(goal)
+                args.extend(["--system" if path == raw else "--source", path])
+                dependencies = (*dependencies, *system_needs)
+                inputs = (*inputs, *system_inputs)
+            self.add(goal, args, files(directory, outputs), needs=dependencies, sources=inputs, tools=tools)
 
         add_disk("recovery-minimal", "minimal", (), ("recovery",), shared, ())
         dependencies, inputs, tools = list(needs), list(sources), ESP_READ_TOOLS
@@ -636,23 +674,6 @@ class Plan(Workspace):
             options.extend(["--boot-version", version, "--manager", manager])
             tools = SLOT_ESP_TOOLS
         options.extend(["--esp", self.esp])
-        source = local_path(self.env["Q8B_RECOVERY_SOURCE"]) if self.env.get("Q8B_RECOVERY_SOURCE") else None
-        if source is None or source == raw:
-            options.extend(["--system", raw])
-            dependencies.extend(raw_needs)
-            inputs.extend(raw_inputs)
-        else:
-            if source.name == INDEX and "recovery-media" in self.goals:
-                raise ValueError(f"{INDEX} is only valid for recovery-rescue")
-            options.extend(["--source", source])
-            # A picked XZ and its adjacent index may both be produced by this invocation.
-            if (self.goals & {"os-package", "ufs-release"} and source.suffix == ".xz"
-                    and source in self.recipes["os-package"].outputs):
-                dependencies.append("os-package")
-            else:
-                inputs.append(source)
-                if source.suffix == ".xz":
-                    inputs.append(source.with_suffix(".json"))
         add_disk("recovery-rescue", "rescue", options, dependencies, inputs, tools)
         if data:
             dependencies.extend(data_needs)

@@ -786,7 +786,7 @@ static UINT8 required_health(const CHAR16 *args) {
         const CHAR16 *key = args;
         while (*args && *args != ' ' && *args != '=') ++args;
         if (arg_equals(key, args, "q8b-boot") || arg_equals(key, args, "q8b-nsid") ||
-            arg_equals(key, args, "q8b-rtc")) return 0;
+            arg_equals(key, args, "q8b-ufs-lun") || arg_equals(key, args, "q8b-rtc")) return 0;
         while (*args && *args != ' ') ++args;
         if (arg_equals(key, args, "data-persist=2")) mask |= Q8BHealthData;
         if (arg_equals(key, args, "log-display=1")) mask |= Q8BHealthDisplay;
@@ -827,7 +827,9 @@ static enum boot_disk boot_disk_mode(const CHAR16 *args, UINTN *auto_offset) {
             conflict |= !root || earlier_key(args, key, end - key);
         } else if (arg_equals(key, end, "q8b-apfs")) {
             apfs = arg_equals(key, cursor, "q8b-apfs=1");
-            conflict |= !apfs || earlier_key(args, key, end - key);
+            if ((!apfs && !arg_equals(key, cursor, "q8b-apfs=0")) || earlier_key(args, key, end - key))
+                return DISK_INVALID;
+            conflict |= !apfs;
         } else if (arg_equals(key, end, "q8b-ram") || arg_equals(key, end, "data-init-empty") ||
                    arg_equals(key, end, "data-reset") || arg_equals(key, end, "storage-probe")) {
             conflict = 1;
@@ -843,21 +845,26 @@ static enum boot_disk boot_disk_mode(const CHAR16 *args, UINTN *auto_offset) {
     return mode;
 }
 
+static int boot_esp_path(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, struct boot_log_media *media) {
+    struct boot_log_partition esp;
+    return boot_log_path(bs, device, &esp) && boot_log_namespace(&esp, media);
+}
+
 /* Explicit USB recovery precedes the installed boot request. An NVMe
  * namespace always selects the NVMe-only USB service, even with a broken
- * counter or unreadable boot file. An opaque path needs positive proof
- * of the fixed layout before a universal image can select UFS rescue. */
+ * counter or unreadable boot file. Native UFS rescue requires the same
+ * disk and transaction checks as the installed APFS boot. */
 static enum boot_disk recovery_disk(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, EFI_FILE_PROTOCOL *root) {
-    struct boot_log_partition esp;
     struct boot_log_media media = {.automatic = 1};
-    if (!boot_log_path(bs, device, &esp) || !boot_log_namespace(&esp, &media)) return DISK_INVALID;
+    if (!boot_esp_path(bs, device, &media)) return DISK_INVALID;
     if (media.nvme) return DISK_NVME;
 
     CHAR16 args[BOOT_ARGS_CAP];
     UINTN offset = 0;
     struct trial_inputs installed = {0};
     UINTN length = load_boot_args(bs, root, &installed, args);
-    if (length <= STATIC_ARGS_LIMIT && boot_disk_mode(args, &offset) == DISK_UFS && required_health(args))
+    if (length <= STATIC_ARGS_LIMIT && boot_disk_mode(args, &offset) == DISK_UFS &&
+        required_health(args) && !native_apfs(args))
         return DISK_UFS;
 
     void *block = NULL;
@@ -885,6 +892,8 @@ static UINTN resolve_boot_disk(CHAR16 *args, UINTN length, UINTN offset, int nvm
     return length - (tail - offset);
 }
 
+static const CHAR16 pending_message[] = u"Recovery pending. Reopen the original installer or Reset Data tool.\r\n";
+
 static void report_nvme(EFI_SYSTEM_TABLE *st, LOGBUF *lb, const struct boot_log_media *media,
                         EFI_STATUS status, UINT64 first, UINTN length, int accepted) {
     UINTN start = lb->len;
@@ -896,8 +905,7 @@ static void report_nvme(EFI_SYSTEM_TABLE *st, LOGBUF *lb, const struct boot_log_
     lb_str(lb, " stage="); lb_str(lb, media->stage);
     lb_str(lb, " status="); lb_hex(lb, status, 16);
     lb_str(lb, " ack="); lb_dec(lb, accepted); lb_str(lb, "\r\n");
-    if (media->recovery_pending)
-        lb_str(lb, "Recovery pending. Reopen the original installer or Reset Data tool.\r\n");
+    if (media->recovery_pending) lb_wstr(lb, pending_message);
     CHAR16 line[256];
     UINTN i = 0;
     while (start < lb->len && i + 1 < sizeof(line) / sizeof(line[0])) line[i++] = lb->buf[start++];
@@ -927,17 +935,17 @@ static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FI
     if (!length || length > STATIC_ARGS_LIMIT) return "FASTBOOT_COUNTER_ARGS";
     UINTN auto_offset = 0;
     enum boot_disk mode = boot_disk_mode(args, &auto_offset);
-    struct boot_log_media media = {.automatic = mode == DISK_AUTO, .nvme = mode == DISK_NVME};
+    struct boot_log_media media = {
+        .automatic = mode == DISK_AUTO, .nvme = mode == DISK_NVME, .apfs = native_apfs(args)
+    };
     UINT8 required = required_health(args);
     if (mode == DISK_INVALID || !required) {
         media.stage = "args";
         report_nvme(system, lb, &media, EFI_INVALID_PARAMETER, 0, length, 0);
         return "FASTBOOT_COUNTER_ARGS";
     }
-    if (!record_attempt && mode == DISK_UFS) {
-        struct boot_log_partition source;
-        if (!boot_log_path(bs, esp, &source) || !boot_log_namespace(&source, &media))
-            return "FASTBOOT_STORAGE_MEDIA";
+    if (!record_attempt && mode == DISK_UFS && !media.apfs) {
+        if (!boot_esp_path(bs, esp, &media)) return "FASTBOOT_STORAGE_MEDIA";
         return NULL;
     }
     if (media.automatic) lb_str(lb, "[Q8BStart] storage=auto\r\n");
@@ -954,10 +962,9 @@ static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FI
             if (q8b_health_matches(record, first, previous.id, previous.required)) {
                 /* State 3 acknowledges initialization of the legacy store.
                  * Native Data must already be mounted and ready (state 2). */
-                const int expected_log = media.nvme ? media.verified : first == q8b_full[Q8B_LOG].first_4k;
-                const int apfs_ready = (previous.required & Q8BHealthData) && expected_log &&
+                const int apfs_ready = (previous.required & Q8BHealthData) && media.verified &&
                                        record->data_state == 2;
-                if (apfs_ready || !native_apfs(args)) {
+                if (apfs_ready || !media.apfs) {
                     count = 0;
                     accepted = 1;
                     lb_str(lb, "BootHealth: accepted\r\n");
@@ -972,19 +979,21 @@ static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FI
         if (!EFI_ERROR(st) && block) bs->FreePool(block);
         /* A missing receipt buffer is tolerable on legacy UFS, provided
          * the ESP path itself still agrees with the installed selection. */
-        if (mode == DISK_UFS) {
-            struct boot_log_partition source;
-            media.valid_esp = boot_log_path(bs, esp, &source) && boot_log_namespace(&source, &media);
+        if (mode == DISK_UFS && !media.apfs) media.valid_esp = boot_esp_path(bs, esp, &media);
+    }
+    /* Report the original BOOT_ARGS.TXT length, before token replacement. */
+    const int nvme = media.nvme || media.nvme_path;
+    if (nvme && (record_attempt || !media.verified))
+        report_nvme(system, lb, &media, st, first, length, accepted);
+    if (media.recovery_pending) {
+        if (!nvme) {
+            lb_wstr(lb, pending_message);
+            con_puts(system, pending_message);
         }
+        return "FASTBOOT_RECOVERY_PENDING";
     }
-    if (media.nvme || media.nvme_path) {
-        /* Report the original BOOT_ARGS.TXT length, before token replacement. */
-        if (record_attempt || !media.verified)
-            report_nvme(system, lb, &media, st, first, length, accepted);
-        if (media.recovery_pending) return "FASTBOOT_RECOVERY_PENDING";
-        if (!media.verified) return "FASTBOOT_NVME_MEDIA";
-    }
-    if (!media.valid_esp || (media.automatic && !media.verified)) return "FASTBOOT_STORAGE_MEDIA";
+    if (nvme && !media.verified) return "FASTBOOT_NVME_MEDIA";
+    if (!media.valid_esp || ((media.automatic || media.apfs) && !media.verified)) return "FASTBOOT_STORAGE_MEDIA";
     if (record_attempt) {
         lb_str(lb, "BOOT_FAIL.CNT: "); lb_dec(lb, count); lb_str(lb, "\r\n");
     }
@@ -1035,6 +1044,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 
     st = BS->HandleProtocol(ImageHandle, (EFI_GUID *)&gEfiLoadedImageProtocolGuid, (void **)&li);
     if (!EFI_ERROR(st) && li && li->DeviceHandle) {
+        /* Even consuming a one-shot flag writes to the loaded image's ESP. */
+        struct boot_log_media media = {.automatic = 1};
+        if (!boot_esp_path(BS, li->DeviceHandle, &media)) return EFI_UNSUPPORTED;
         st = BS->HandleProtocol(li->DeviceHandle, (EFI_GUID *)&gEfiSimpleFileSystemProtocolGuid, (void **)&sfs);
         if (!EFI_ERROR(st) && sfs && EFI_ERROR(sfs->OpenVolume(sfs, &root))) root = NULL;
     }

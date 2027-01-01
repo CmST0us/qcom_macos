@@ -96,6 +96,8 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 [RecoveryInstall](./RecoveryInstall.tla) 与 [TLC 配置](./RecoveryInstall.cfg) 覆盖介质选择、授权、内容核验、Data 初始化、EFI 和双 GPT 发布、故障停止与重试。[实现对照](../../scripts/lib/verify_recovery_install.py) 检查 EFI、制卷工具和分区脚本使用的一致边界。故意削弱写入或发布顺序的反例见[回归测试](../../scripts/50-verify/test_recovery_install_tla.py)。独立 EFI 启动与真实写入量另用 [QEMU](../../scripts/50-verify/verify-qemu-provision.py) 检查。
 
+UFS 覆盖原盘和增加 269 个 4 KiB 块的 LUN 0。后一种布局给 Data 增加 256 块，盘尾多出 13 块，备 GPT 随物理末扇区移动。J3 覆盖同容量的 512 B 和 4Kn。模型中的分片确认对应首装逐片复用或写后回读，跨重启发布通过同盘事务复核索引及 System 首尾。
+
 ### 已安装 J3 的 Data 重建
 
 `RecoveryDataReset` 以 512,110,190,592 B 的 J3 为样本，分别检查 512 B 和 4Kn。写入范围只有 Data 和紧邻其前的 4 KiB 事务页。两类调用各自校验范围，4Kn 下 Data 起点前移一个扇区即使落在事务页也必须拒绝。A/B 槽绑定 APFS 容器 UUID，内置重置工具发现任一状态文件、槽文件或探测错误即停。见[重置入口](../../firmware/recovery/media.c)和[绑定校验](../../firmware/loader/slot_manager.c)。
@@ -312,7 +314,7 @@ make Q8B_BACKEND=docker verify-tla
 | --- | ---: | ---: | --- |
 | `UfsPartitionSafety` | 3790 | 1875 | `check_ufs_plan` 核对正式配置、主备 GPT 与 CRC、两份 rawprogram、空补丁、Data 独立打包、SHNGROOT v2、LUN 0 与板端建账。 |
 | `NvmeBootStorage` | 32533 | 28790 | `check_nvme_plan` 核对两种原生扇区、四组容量、物理末 LBA、APFS 几何、首装发布顺序、有线更新提交、XNU 命名空间绑定、历史日志读取和 GPT 复核失败后的写入保护。关机顺序由 TLC 检查，源码顺序人工核对。 |
-| `RecoveryDataReset` | 5640 | 5206 | `check_recovery_data_reset` 核对同盘 ESP、事务页和 Data 范围、重复确认、板端制卷和封卷顺序，以及普通启动的事务页检查。 |
+| `RecoveryDataReset` | 3694 | 3322 | `check_recovery_data_reset` 核对同盘 ESP、System 首片与完整检查的选择、事务页和 Data 范围、板端制卷和封卷顺序，以及普通启动的事务页检查。 |
 | `BootSlotUpdate` | 5588 | 5368 | `check_boot_slot_update` 核对离线维护条件、载荷和版本绑定、双页提交、试启动预算、双回执及回退。 |
 | `BootPipelineLifecycle` | 4111002 | 111296 | `check_apfs_payload` 和 `check_boot_pipeline_conformance` 核对通用 ESP 的参数与回执、父盘与主备 GPT 校验、交权参数顺序和回退重试。 |
 | `PersistentDataBoot` | 6131 | 5859 | `check_data_boot` 核对原生挂载与旧版初始化的准入条件。三块 RAW 夹具使用真实稀疏解析和读回逻辑，模拟系统与 ESP 传输及模板目录检查，覆盖写入中断、重试和更新前后身份变化。 |

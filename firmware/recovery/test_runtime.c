@@ -264,17 +264,20 @@ static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_RE
         ++n;
     }
     args[n] = 0;
-    char job[32] = "";
+    char job[32] = "", ns[32] = "";
     if (test.attempt)
         snprintf(job, sizeof(job), " q8b-job=0x%016llx", (unsigned long long)test.attempt);
+    if (test.nsid)
+        snprintf(ns, sizeof(ns), " q8b-nsid=0x%08x", test.nsid);
     snprintf(expected, sizeof(expected),
            "-v serial=3 vc-text=1 debug=0x14e -enable_kprintf_spam kt_fixed_zones=120 -no_slto_panic "
            "use_contiguous_hint=0 timebase-hz=24000000 acm_fastsim=1 kernel_stack_pages=2 window-auto=0 "
            "native-source-storage=1 native-ufs-root=1 native-ufs-coherent=0 aks=1 aks-sls=3 offline-key-events=1 "
            "log=0 smp=1 armcpu-self-ipi=1 armcpu-edge=1 aks-data-identity=2 data-persist=0 "
            "apfs-boot-shim=1 vm_compressor=2 vm_compression_limit=294912 vm_max_num_swap_files=1 "
-           "kern.compressor_pool_multiplier=3 log-reserve=32 q8b-nvme=1 q8b-ram=1 q8b-recovery=%d%s "
-           "q8b-nsid=0x%08x", test.attempt ? 1 : 2, job, test.nsid);
+           "kern.compressor_pool_multiplier=3 log-reserve=32 %s q8b-ram=1 q8b-recovery=%d%s%s",
+           test.nsid ? "q8b-nvme=1" : "q8b-nvme=0 q8b-ufs-lun=0",
+           test.attempt ? 1 : 2, job, ns);
     assert(!strcmp(args, expected));
 
     EFI_FILE_PROTOCOL *directory = NULL, *other = NULL;
@@ -302,6 +305,7 @@ static void setup(enum fault fault, unsigned at) {
 static void check_closed(void) {
     assert(!test.root_open && !test.file_open && !test.driver_live && !test.volume && !test.pools);
     assert(recovery_runtime_boot(1, 0) == EFI_NOT_READY);
+    assert(recovery_runtime_boot_ufs(1) == EFI_NOT_READY);
     recovery_runtime_close();
     recovery_runtime_close();
     ++cases;
@@ -386,7 +390,7 @@ static void handoff(UINT32 nsid, UINT64 attempt, enum fault fault) {
     test.attempt = attempt;
     assert(!recovery_runtime_load(&system_table, &image, test.digest));
     assert(test.volume && test.started && !test.root_open && !test.file_open && !test.boots);
-    EFI_STATUS status = recovery_runtime_boot(nsid, attempt);
+    EFI_STATUS status = nsid ? recovery_runtime_boot(nsid, attempt) : recovery_runtime_boot_ufs(attempt);
     assert(status == (fault == SUCCESS_RETURN ? EFI_DEVICE_ERROR : EFI_TIMEOUT));
     assert(test.boots == 1);
     check_closed();
@@ -405,12 +409,20 @@ int main(void) {
     assert(recovery_runtime_load(&system_table, &image, NULL) == EFI_INVALID_PARAMETER);
     check_closed();
     const UINT32 invalid[] = {0, UINT32_MAX};
-    for (unsigned i = 0; i < 2; ++i) {
-        setup(NONE, 0);
-        assert(!recovery_runtime_load(&system_table, &image, test.digest));
-        assert(recovery_runtime_boot(invalid[i], i) == EFI_INVALID_PARAMETER && !test.boots);
-        check_closed();
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        for (unsigned attempt = 0; attempt <= 1; ++attempt) {
+            setup(NONE, 0);
+            assert(!recovery_runtime_load(&system_table, &image, test.digest));
+            assert(recovery_runtime_boot(invalid[i], attempt) == EFI_INVALID_PARAMETER && !test.boots);
+            check_closed();
+        }
     }
+    setup(NONE, 0);
+    assert(!recovery_runtime_load(&system_table, &image, test.digest));
+    assert(recovery_runtime_boot_ufs(0) == EFI_INVALID_PARAMETER && !test.boots);
+    check_closed();
+    handoff(0, 1, NONE);
+    handoff(0, 0xfedcba9876543210ULL, NONE);
     const UINT32 valid[] = {1, 7, 0x80000000, UINT32_MAX - 1};
     for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i) {
         handoff(valid[i], 0, NONE);

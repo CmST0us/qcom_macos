@@ -31,6 +31,10 @@ IMAGE = "Q8B-Recovery.img"
 MANIFEST = "release.json"
 SUMS = "SHA256SUMS"
 LOADER = "EFI/BOOT/BOOTAA64.EFI"
+NVME_TARGET = "J3 NVMe"
+UNIVERSAL_TARGET = "UFS LUN 0 + J3 NVMe"
+RECOVERY_START = "Q8B Recovery started".encode("utf-16le")
+UFS_LOADER_MARKERS = (RECOVERY_START, "UFS LUN 0".encode("utf-16le"))
 SECTOR = 512
 BLOCK = 4096
 MIB = 1 << 20
@@ -56,6 +60,13 @@ SLOT_ENTRY = struct.Struct("<QQ32s")
 def _require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def media_magic(target, *, slots):
+    if target == NVME_TARGET:
+        return b"Q8BMED02" if slots else b"Q8BMED01"
+    _require(target == UNIVERSAL_TARGET and not slots, "Invalid Recovery installation target")
+    return b"Q8BMED03"
 
 
 def _unique(pairs):
@@ -107,7 +118,7 @@ def _gpt(size, capacity):
 def _manifest(raw, sums, size):
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     fixed = dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B", system_build="26C5035r",
-                 layout_version=3, logical_sector_bytes=SECTOR, installation_target="J3 NVMe",
+                 layout_version=3, logical_sector_bytes=SECTOR,
                  image=IMAGE, bytes=size, esp_offset=MIB, esp_bytes=size - 2 * MIB)
     _require(isinstance(data, dict) and all(type(data.get(k)) is type(v) and data[k] == v
                                            for k, v in fixed.items()), "Incompatible release.json or image size")
@@ -119,6 +130,10 @@ def _manifest(raw, sums, size):
     kind, mode = data.get("kind"), data.get("data_mode")
     _require((kind, mode) in (("minimal", "none"), ("rescue", "none"),
                               ("install", "prebuilt"), ("install", "on-board")), "Invalid Recovery kind or Data mode")
+    target = data.get("installation_target")
+    _require(target == NVME_TARGET or (target == UNIVERSAL_TARGET and "boot_version" not in data
+                                       and (kind == "rescue" or mode == "on-board")),
+             "Invalid Recovery installation target")
     length = data.get("data_bytes")
     _require(type(length) is int and length >= 0 and length % BLOCK == 0
              and (length > 0) == (mode == "prebuilt"), "Invalid Data length")
@@ -299,10 +314,13 @@ def _check_payload(stream, metadata, files):
 
     loader = read(LOADER, CHUNK)
     pe = int.from_bytes(loader[60:64], "little")
-    markers = ("Q8B Recovery started", "Wired install", "Wired update", "Q8B listening 54572")
+    markers = ("Wired install", "Wired update", "Q8B listening 54572")
+    target = metadata["installation_target"]
+    loader_markers = UFS_LOADER_MARKERS if target == UNIVERSAL_TARGET else (RECOVERY_START,)
     _require(hashlib.sha256(loader).hexdigest() == metadata.get("firmware_sha256")
              and loader.startswith(b"MZ") and pe >= 64 and loader[pe:pe + 6] == b"PE\0\0\x64\xaa"
              and loader[pe + 24:pe + 26] == b"\x0b\x02" and loader[pe + 92:pe + 94] == b"\x0a\0"
+             and all(marker in loader for marker in loader_markers)
              and all(marker.encode("utf-16le") in loader for marker in markers)
              and bytes.fromhex(SYSTEM_INDEX) in loader, "Invalid AArch64 Recovery firmware")
     if metadata["kind"] == "minimal":
@@ -353,7 +371,7 @@ def _check_payload(stream, metadata, files):
             extra += struct.pack("<Q32s", item["bytes"], bytes.fromhex(item["sha256"]))
         _require(extra == read("RUNTIME/FILES.IDX", MIB), "Runtime index mismatch")
     _require(set(files) == names, "Recovery contents differ from the declared mode")
-    prefix = struct.pack("<8sIIQQQII32s32s32s", b"Q8BMED02" if slot_pin else b"Q8BMED01",
+    prefix = struct.pack("<8sIIQQQII32s32s32s", media_magic(target, slots=bool(slot_pin)),
                          3, ("none", "prebuilt", "on-board").index(mode),
                          SYSTEM_SIZE, 512 * MIB, metadata["data_bytes"] // BLOCK,
                          len(extra) // 48 if mode == "prebuilt" else 0, files.get("Q8B/DATA.BIN", (0, 0))[1],
@@ -858,14 +876,15 @@ def _write(device, disk, release):
         release.check()
 
 
-def _version(info):
-    return f"  boot_version={info['boot_version']}" if "boot_version" in info else ""
+def _release_details(info):
+    version = f"  boot_version={info['boot_version']}" if "boot_version" in info else ""
+    return f"  installation_target={info['installation_target']}{version}"
 
 
 def deploy(release, *, target=None, write=False, confirm_id=None, confirm_bytes=None):
     info = release.metadata
     print(f"Verified {IMAGE}  {info['kind']}  Data={info['data_mode']}  {info['bytes']} bytes  "
-          f"sha256={info['sha256']}{_version(info)}", flush=True)
+          f"sha256={info['sha256']}{_release_details(info)}", flush=True)
     disks = inventory(release)
     if target is not None:
         disks = [disk for disk in disks if disk.name == target]
@@ -932,7 +951,7 @@ def main(argv=None):
         "Ambiguous, mounted, internal, fixed and non-512-byte disks are excluded. "
         "Native device access requires existing OS permissions."))
     parser.add_argument("--release", type=Path, help="Three-file release directory (default: beside this entry point)")
-    parser.add_argument("--target", help="Exact disk name from the read-only preview")
+    parser.add_argument("--target", help="Exact USB disk name from the read-only preview")
     parser.add_argument("--confirm-id", help="Preview ID bound to the USB connection and image")
     parser.add_argument("--confirm-bytes", type=int, help="Exact USB capacity in bytes")
     mode = parser.add_mutually_exclusive_group()
@@ -957,7 +976,7 @@ def main(argv=None):
             return 0
         with open_release(args.release or Path(sys.argv[0]).resolve().parent) as release:
             if args.verify_only:
-                print(f"Verified {IMAGE}  sha256={release.metadata['sha256']}{_version(release.metadata)}")
+                print(f"Verified {IMAGE}  sha256={release.metadata['sha256']}{_release_details(release.metadata)}")
             else:
                 deploy(release, target=args.target, write=args.write, confirm_id=args.confirm_id,
                        confirm_bytes=args.confirm_bytes)

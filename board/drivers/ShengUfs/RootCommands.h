@@ -3,6 +3,12 @@
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
 #include "NvmeRoot.h"
 
+#if __has_include(<Q8BRecoveryBuild.h>)
+static constexpr bool kRecoveryStorage = true;
+#else
+static constexpr bool kRecoveryStorage = false;
+#endif
+
 // Never mark the UFS controller ready on an NVMe boot. UFS-only commands
 // (including device descriptors, RPMB and link control) must stay unavailable.
 static bool rootStorageReady () { return gHost.ready || gNvme.active (); }
@@ -85,8 +91,8 @@ static uint32_t loadBe32 (const uint8_t *at)
 }
 
 // Issue the UPIU already placed in the slot's command descriptor through its request list entry. `direction` is
-// the UTRD data direction (0 none, 1 from host, 2 to host). Direction 1 is reachable only through hostWrite4k, which
-// confines LUN 0 writes to the open windows. Returns the overall command status
+// the UTRD data direction (0 none, 1 from host, 2 to host). LUN 0 writes use hostWrite4k's windows
+// or the isolated Recovery receipt command. Returns the overall command status
 // (0 = completed) in *ocs. Timeout/fatal status quarantines the allocation. Commands of different slots run concurrently:
 // each touches only its own entry, descriptor and data area, and rings only its own doorbell bit (writing 0 bits has no effect).
 // hostSubmit's halves: hostIssue rings the doorbell (*deadline: when the command times out); hostAwait polls for its completion.
@@ -306,7 +312,7 @@ static IOReturn hostNop (void)
 }
 
 // Run a SCSI command. direction 0: no data, 1: host -> device from the DMA data area (already filled by the caller), 2: device
-// -> host into the DMA data area. Callers other than hostWrite4k never pass direction 1.
+// -> host into the DMA data area.
 // The task tag is the slot's request list entry, unique among the commands in flight. hostScsiIssue builds and rings the command,
 // hostScsiAwait waits for it and checks its response; hostScsiDir runs both.
 static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
@@ -317,6 +323,13 @@ static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *
   *scsiStatus = 0xffff;
   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > (prds ? kXferMax : kDataMax) || direction > 2 ||
       (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
+  // Firmware may leave the device in sleep. Its power-only START STOP UNIT
+  // targets the device WLUN, while all storage traffic stays on LU 0.
+  if (kRecoveryStorage && lun) {
+    const uint8_t wake[] = { 0x1b, 0, 0, 0, 0x10, 0 };
+    if (lun != 0xd0 || dataBytes || cdbLength != sizeof (wake) || memcmp (cdb, wake, sizeof (wake)))
+      return kIOReturnBadArgument;
+  }
   if (!hostClearUcd (slot, quarantine)) return kIOReturnNotReady;
   uint8_t *ucd = slot.ucd;
   const uint8_t tag = static_cast<uint8_t> (slot.entry);
@@ -506,6 +519,38 @@ static bool hostRetryable (IOReturn status, uint32_t scsi, unsigned attempt)
   return true;
 }
 
+// A zero result means no usable 4 KiB LUN 0. READ CAPACITY returns the
+// inclusive last LBA. Resolve the saturated value before using READ(10).
+static inline uint64_t hostLun0Blocks ()
+{
+  if (!gHost.ready || gHost.poisoned || gHostPanic || gNvme.active ()) return 0;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  auto read = [&] (const uint8_t *cdb, unsigned length, uint32_t bytes) {
+    uint32_t scsi = 0;
+    for (unsigned attempt = 0;; ++attempt) {
+      const IOReturn status = hostScsiDir (slot, 0, cdb, length, 2, bytes, 10000000, &scsi);
+      if (!hostRetryable (status, scsi, attempt)) return status == kIOReturnSuccess;
+    }
+  };
+  const uint8_t capacity[10] = { 0x25 };
+  uint64_t blocks = 0;
+  if (read (capacity, sizeof (capacity), 8) && loadBe32 (slot.data + 4) == 4096) {
+    const uint32_t last = loadBe32 (slot.data);
+    if (last != UINT32_MAX) {
+      blocks = uint64_t (last) + 1;
+    } else {
+      uint8_t extended[16] = { 0x9e, 0x10 };
+      putBe32 (extended + 10, 32);
+      if (read (extended, sizeof (extended), 32) && !loadBe32 (slot.data) &&
+          loadBe32 (slot.data + 4) == UINT32_MAX && loadBe32 (slot.data + 8) == 4096)
+        blocks = uint64_t (UINT32_MAX) + 1;
+    }
+  }
+  hostSlotGive (slot, pooled);
+  return blocks;
+}
+
 // The PRDT of a buffer for zero copy: its pages' DMA addresses (hostDmaAddress, supplied by the port; 0 = not reachable), adjacent
 // pages merged. 0 when the buffer does not qualify (not page aligned, a partial page, longer than kXferMax, an unreachable page, more
 // than kMaxPrds entries): the caller then uses the slot's data area.
@@ -690,7 +735,7 @@ static bool hostSnapshotLogMatches (uint64_t first, uint64_t blocks)
 // the published bounds without taking that lock.
 static bool hostLogOpen (uint64_t first, uint64_t blocks)
 {
-  if (!blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+  if (kRecoveryStorage || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   IOLockLock (gSlotLock);
   const bool ok = !gLogOpen && (!hostSnapshotMode () || hostSnapshotLogMatches (first, blocks)) &&
                   (!gStoreOpen || first >= gStoreFirst + gStoreBlocks || gStoreFirst >= first + blocks);
@@ -706,6 +751,7 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
 static bool hostInWindow (uint64_t lba, uint32_t blocks)
 {
   if (!blocks || lba > 0xffffffffULL - (blocks - 1) || gNvme.writeProtected ()) return false;
+  if (kRecoveryStorage && (gHostPanic || gLogOpen || hostSnapshotMode ())) return false;
   if (__atomic_load_n (&gLogOpen, __ATOMIC_ACQUIRE) && lba >= gLogFirst && lba - gLogFirst < gLogBlocks &&
       blocks <= gLogBlocks - (lba - gLogFirst)) return true;
   if (__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks &&
@@ -720,8 +766,11 @@ static bool hostInWindow (uint64_t lba, uint32_t blocks)
 static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 {
   if (!blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+#if __has_include(<Q8BRecoveryBuild.h>)
+  if (first != Q8B_RECOVERY_TXN_BLOCK + 1 || gHostPanic) return false;
+#endif
   IOLockLock (gSlotLock);
-  const bool ok = !gStoreOpen && !hostSnapshotMode () &&
+  const bool ok = !gStoreOpen && !hostSnapshotMode () && (!kRecoveryStorage || !gStoreBlocks) &&
                   (!gLogOpen || first >= gLogFirst + gLogBlocks || gLogFirst >= first + blocks);
   if (ok) {
     gStoreFirst = first;
@@ -781,16 +830,10 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   return kIOReturnSuccess;
 }
 
-// SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
-static IOReturn hostSyncCache (void)
+// Recovery also needs SYNCHRONIZE CACHE(10) after closing its Data window.
+static IOReturn hostFlushLun0 ()
 {
-  if (!rootStorageReady () || (!__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) &&
-                       !__atomic_load_n (&gLogOpen, __ATOMIC_ACQUIRE) && hostSnapshotMode () != kSnapshotSave))
-    return kIOReturnNotReady;
-  if (gNvme.active ()) {
-    if (gHostPanic) return kIOReturnNotReady;
-    return gNvme.flush () ? kIOReturnSuccess : kIOReturnIOError;
-  }
+  if (!gHost.ready || gHost.poisoned || gNvme.active ()) return kIOReturnNotReady;
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
   uint8_t cdb[10] = { 0x35 };
@@ -803,6 +846,48 @@ static IOReturn hostSyncCache (void)
   hostSlotGive (slot, pooled);
   return status;
 }
+
+static IOReturn hostSyncCache (void)
+{
+  if (!rootStorageReady () || (!__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) &&
+                       !__atomic_load_n (&gLogOpen, __ATOMIC_ACQUIRE) && hostSnapshotMode () != kSnapshotSave))
+    return kIOReturnNotReady;
+  if (!gNvme.active ()) return hostFlushLun0 ();
+  if (gHostPanic) return kIOReturnNotReady;
+  return gNvme.flush () ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+#if __has_include(<Q8BRecoveryBuild.h>)
+// The caller holds the GPT lock after draining Data. Consume the one-shot
+// permission before submission, even if the device later fails to respond.
+static bool gUfsReceiptIssued;
+static bool hostWriteRecoveryReady (const q8b_recovery_transaction &ready)
+{
+  if (gUfsReceiptIssued || gNvme.active () || !gHost.ready || gHost.poisoned || gHostPanic ||
+      gStoreOpen || gLogOpen || hostSnapshotMode () || ready.nsid || !ready.attempt ||
+      !gStoreBlocks || ready.first != gStoreFirst || ready.blocks != gStoreBlocks ||
+      ready.phase != Q8B_RECOVERY_READY || ready.sector != sizeof (ready)) return false;
+  gUfsReceiptIssued = true;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  if (!gHost.ready || gHost.poisoned || gHostPanic) {
+    hostSlotGive (slot, pooled);
+    return false;
+  }
+  uint8_t cdb[10] = { 0x2a, 0x08 }; // WRITE(10), FUA, one fixed 4 KiB guard page
+  putBe32 (cdb + 2, Q8B_RECOVERY_TXN_BLOCK);
+  cdb[8] = 1;
+  memcpy (slot.data, &ready, sizeof (ready));
+  uint32_t scsi = 0;
+  IOReturn status = kIOReturnNotReady;
+  for (unsigned attempt = 0; !gHostPanic; ++attempt) {
+    status = hostScsiDir (slot, 0, cdb, sizeof (cdb), 1, sizeof (ready), 15000000, &scsi);
+    if (!hostRetryable (status, scsi, attempt)) break;
+  }
+  hostSlotGive (slot, pooled);
+  return status == kIOReturnSuccess && !gHostPanic && hostFlushLun0 () == kIOReturnSuccess;
+}
+#endif
 
 // Runtime UFS Read Descriptor (opcode 0x01) on a pooled slot: safe alongside active block I/O.
 static IOReturn hostQueryReadDesc (uint8_t idn, uint8_t index, void *dst, uint32_t maxBytes, uint32_t *actualBytes)
@@ -1029,7 +1114,7 @@ static IOReturn rpmbScsi (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbL
 
 static IOReturn rpmbBegin (void)
 {
-  if (gHost.poisoned || !gHost.ready || gHostPanic || gSlotCount < 3) return kIOReturnNotReady;
+  if (kRecoveryStorage || gHost.poisoned || !gHost.ready || gHostPanic || gSlotCount < 3) return kIOReturnNotReady;
   uint32_t idle = 0;
   if (!__atomic_compare_exchange_n (&gRpmbState, &idle, 1U, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
     return idle == 2 ? kIOReturnNotReady : kIOReturnBusy;

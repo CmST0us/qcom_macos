@@ -214,7 +214,7 @@ class Release(unittest.TestCase):
             if transport:
                 self.roots = self.prepare_native_stage(stage)
                 start += b"BootHealth: accepted" + UUID(edl.FULL.partitions()[-1]["guid"]).bytes_le
-                start += b"[Q8BStart] storage=auto" if transport == "auto" else b"[Q8BStart] NVMe nsid="
+                start += b"[Q8BStart] storage=auto\0q8b-ufs-lun\0" if transport == "auto" else b"[Q8BStart] NVMe nsid="
             files = {"Q8BStart.efi": efi_fixture(start),
                      "Q8BFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
                      "DarwinBoot.efi": efi_fixture(b"DARWINBOOT"),

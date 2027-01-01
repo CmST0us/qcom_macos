@@ -18,6 +18,7 @@ REPO = DRIVER.parents[2]
 sys.path.insert(0, str(REPO / "scripts/lib"))
 from ufs_layout import BLOCK, FULL  # noqa: E402
 from nvme_layout import NvmeLayout  # noqa: E402
+from storage_geometry import ufs_layout_from_probe  # noqa: E402
 
 
 def sections_of(path, sections):
@@ -159,17 +160,24 @@ def check_recovery(work, compiler, crypto, package):
     binary = work / "Q8BRecovery"
     subprocess.run([*compiler, "-pthread", "-I", package / "Recovery", TESTS / "Q8BRecovery.cpp",
                     *crypto, "-o", binary], check=True, timeout=60)
-    for sector, nsid in ((512, 7), (4096, 0xfffffffe)):
+    for sector, nsid in ((512, 7), (4096, 0xfffffffe), (4096, 0)):
         # A single MiB of Data plus an unaligned physical tail. Construct the
         # records independently of the kernel's C++ structs and checksum code.
-        disk = NvmeLayout(sector, (17339 << 20) // sector + 3)
+        sectors = (17339 << 20) // sector + 3
+        disk = (NvmeLayout(sector, sectors) if nsid else
+                ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=sector, total_blocks=sectors))
         assert disk.data_pages == 256
         primary, backup = disk.gpt()
         nx = superblock(blocks=disk.data_pages)
-        serial = b"TEST NVME".ljust(20)
+        serial = b"TEST NVME".ljust(20) if nsid else bytes((20, 5)) + "Q8B-12345".encode("utf-16-be")
         fields = struct.pack("<4QII", 0xfedcba9876543210, disk.sector_count, disk.store_first,
                              disk.data_pages, sector, nsid)
-        hashes = b"".join(sha256(data).digest() for data in (serial, bytes(len(primary)), bytes(len(backup))))
+        # The NVMe trial below leaves a blank disk. UFS starts on opaque old GPT bytes.
+        if not nsid:
+            primary = b"\x5a" * len(primary)
+            backup = b"\xa5" * len(backup)
+        inputs = (serial, bytes(len(primary)), bytes(len(backup))) if nsid else (serial[2:], primary, backup)
+        hashes = b"".join(sha256(data).digest() for data in inputs)
         system = bytes.fromhex("043253b8efad44296ed65cfe0b53cdc0a0363c82f80e0376470b35d08ef67178")
         indexes = system + sha256(b"boot index").digest()
         records = []
@@ -178,7 +186,7 @@ def check_recovery(work, compiler, crypto, package):
             assert len(body) == 4064
             records.append(body + sha256(body).digest())
         subprocess.run([binary], input=b"".join([*records, serial, primary, backup, nx]), check=True, timeout=30)
-    print("PASS: Recovery RAM Data isolation, quick format, NVMe transaction and orderly shutdown", flush=True)
+    print("PASS: Recovery RAM Data isolation, quick format, UFS and NVMe transactions and shutdown", flush=True)
 
 
 def main():
@@ -223,6 +231,11 @@ def main():
         run("invalid", b"".join(invalid))
         run("invalid-nx", original + b"".join(bad_nx))
         run("split", original + nx)
+        for blocks in ((1 << 29) + 37, 1 << 32):
+            lun = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=BLOCK, total_blocks=blocks)
+            main_gpt, backup_gpt = lun.gpt()
+            run("ufs-probed", struct.pack("<2Q", blocks, lun.data_pages) + main_gpt[BLOCK:] + backup_gpt
+                + superblock(blocks=lun.data_pages))
         run("no-apfs", original)
         run("wrong-gpt", old, 1024)
         run("reserve", original, 1024)

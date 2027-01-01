@@ -4,12 +4,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 from functools import partial
 import hashlib
+import mmap
 from pathlib import Path
 from struct import Struct
 
 from nvme_install import _check_inputs, _data_runs, _open_input, _revision
 from recovery_content import CHUNK, INDEX, SYSTEM_BYTES, SystemReader
 from recovery_fat import StreamFile, write_image
+from recovery_usb import NVME_TARGET, UNIVERSAL_TARGET, UFS_LOADER_MARKERS, media_magic
 from shngroot import IMAGE_SHA256
 from ufs_layout import BLOCK, FULL, LAYOUT_VERSION
 from ufs_sparse import CHUNK as FILE_BYTES
@@ -28,6 +30,8 @@ BOARD_DATA = 2
 RUNTIME_FILES = ("DARWIN.EFI", "KERNEL.BIN", "TREE.ADT", "ROOT.BIN", "TRUST.BIN", "ADDON.BIN", "SEED.DBR")
 RUNTIME_ENTRY = Struct("<Q32s")
 SLOT_INDEX = Struct("<8sQ32s32s")
+UFS_REQUIREMENT = ("--require-ufs needs a current universal single-slot ESP, UFS-capable Recovery firmware "
+                   "and, for installation, a current on-board Data creation runtime (--runtime)")
 
 
 def _separate(output: Path, paths: Iterable[Path]) -> None:
@@ -111,16 +115,27 @@ def _system_file(chunks, start, length):
         yield contents
 
 
+def _payload_digest(path, revision, markers=()):
+    """Check capability markers in the same file used for the payload pin."""
+    with _open_input(path, revision) as stream:
+        if not markers or not revision[2]:
+            return hashlib.file_digest(stream, "sha256").digest(), False
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return hashlib.sha256(data).digest(), all(data.find(marker) >= 0 for marker in markers)
+
+
 def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
                data: Path | None = None, data_blocks: int = 0, expected_sha256: str = IMAGE_SHA256,
                repair_only: bool = False, runtime: dict[str, Path] | None = None,
-               verified_inputs: dict | None = None, slots: dict | None = None) -> dict:
+               verified_inputs: dict | None = None, slots: dict | None = None,
+               ufs_esp: bool = False, require_ufs: bool = False) -> dict:
     """Build a full disk or a smaller same-version repair disk.
 
     Consume the source once in insertion order, including the last generator
     resume that verifies the whole image. Publish the header last. All LBAs
     inside DATA.IDX are relative to the validated native Data partition.
     For dual-slot media, boot and slots are the output and receipt of build_slot_esp.
+    ufs_esp identifies a verified automatic ESP with the LUN 0 layout kernel.
     """
     if repair_only and (data is not None or runtime) or data is not None and runtime:
         raise ValueError("Choose one Recovery installation method")
@@ -132,8 +147,11 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
     _check_inputs(inputs)
     inputs[loader] = _revision(loader)
     inputs[boot] = _revision(boot, BOOT_BYTES)
-    with _open_input(loader, inputs[loader]) as stream:
-        pins = {LOADER: hashlib.file_digest(stream, "sha256").hexdigest()}
+    candidate = ufs_esp and slots is None and data is None
+    digest, universal = _payload_digest(loader, inputs[loader], UFS_LOADER_MARKERS if candidate else ())
+    if require_ufs and not universal:
+        raise ValueError(UFS_REQUIREMENT)
+    pins = {LOADER: digest.hex()}
     boot_index = bytearray()
     data_index = bytearray()
     ranges = []
@@ -172,14 +190,20 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
             length = inputs[source][2]
             if not 0 < length <= 256 << 20:
                 raise ValueError(f"Invalid Recovery runtime length: {name}")
-            with _open_input(source, inputs[source]) as stream:
-                digest = hashlib.file_digest(stream, "sha256").digest()
+            if universal and name == "KERNEL.BIN":
+                digest, universal = _payload_digest(source, inputs[source], (b"q8b-ufs-lun",))
+                if require_ufs and not universal:
+                    raise ValueError(UFS_REQUIREMENT)
+            else:
+                digest, _ = _payload_digest(source, inputs[source])
             data_index.extend(RUNTIME_ENTRY.pack(length, digest))
             files["RUNTIME/" + name] = source
             pins["RUNTIME/" + name] = digest.hex()
         files["RUNTIME/FILES.IDX"] = bytes(data_index)
         pins["RUNTIME/FILES.IDX"] = hashlib.sha256(data_index).hexdigest()
 
+    target = UNIVERSAL_TARGET if universal else NVME_TARGET
+    magic = media_magic(target, slots=slots is not None)
     index_only = repair_only and system.name == INDEX
     if index_only:
         inputs[system] = _revision(system, INDEX_BYTES)
@@ -222,7 +246,7 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
         if pins.keys() != files.keys() - {"Q8B/MEDIA.BIN"}:
             raise ValueError("Incomplete Recovery payload pins")
         slot_pin = bytes.fromhex(pins["Q8B/SLOTS.IDX"]) if slots is not None else b""
-        prefix = HEADER.pack(b"Q8BMED02" if slot_pin else b"Q8BMED01", LAYOUT_VERSION, flags, SYSTEM_BYTES, BOOT_BYTES,
+        prefix = HEADER.pack(magic, LAYOUT_VERSION, flags, SYSTEM_BYTES, BOOT_BYTES,
                              data_blocks, len(ranges), data_bytes, digest.digest(),
                              hashlib.sha256(boot_index).digest(), hashlib.sha256(data_index).digest())
         # A missing slot index must never turn a dual-slot installation
@@ -236,6 +260,7 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
     try:
         info = write_image(output, files)
         info["pins"] = pins
+        info["installation_target"] = target
         if slots is not None:
             info["boot_version"] = slots["slot"]["release"]
         return info

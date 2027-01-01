@@ -33,6 +33,7 @@ struct q8b_recovery_disk {
     UINT64 active_release, update_release, previous_release;
     UINT8 update_sha[32], state_sha[32];
     struct q8b_slot_extents slots;
+    int ufs;  /* 1 only for UFS LUN 0 (nsid 0, 4096-byte sectors). */
 };
 
 struct q8b_recovery_choice {
@@ -40,14 +41,24 @@ struct q8b_recovery_choice {
     CHAR16 local_ip[16], peer_ip[16], digest[65];
 };
 
-/* target is the current J3 snapshot, or NULL. local is 0 for wired only,
+/* Call only with both snapshots. Returns 1 for J3, 2 for UFS LUN 0,
+ * or 0 on cancellation or console failure. Selection authorizes no writes. */
+int q8b_recovery_select_disk(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *nvme,
+                             const struct q8b_recovery_disk *ufs);
+
+/* target is the selected snapshot, or NULL. local is 0 for no offline media,
  * 1 for a full offline package with matching Data, or 2 for EFI rescue
  * (Data absent or mismatched). 3 enables on-board Data creation and,
- * on an installed disk, the RAM-only lab. 4 is a matching Data-ready
+ * on an installed J3, the RAM-only lab. 4 is a matching Data-ready
  * transaction: allow Finish as the sole write action. Revalidate the
- * selected disk and transaction before I/O.
+ * selected disk and transaction before I/O. Wired, boot slot management
+ * and the standalone Data reset are J3-only.
  * Returns 1 for a selection (including Exit), 0 for a console error. */
 int q8b_recovery_menu(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *target,
                       int local, struct q8b_recovery_choice *choice);
+
+/* Report the preceding menu action with its original source. The menu retains
+ * the target type for this result even after the snapshot goes out of scope. */
+void q8b_recovery_result(EFI_SYSTEM_TABLE *system, UINT32 mode, int local, EFI_STATUS status);
 
 #endif

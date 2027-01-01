@@ -106,7 +106,7 @@ class BootDiskTests(unittest.TestCase):
             ("boot_log_reader.h", "status != BOOT_LOG_MEDIA_CHANGED", "1"),
             ("q8b_start.c", "[Q8BStart] storage=auto", "[Q8BStart]"),
             ("q8b_start.c", "if (selected) return DISK_INVALID;", ""),
-            ("q8b_start.c", "media.automatic && !media.verified", "0"),
+            ("q8b_start.c", "(media.automatic || media.apfs) && !media.verified", "0"),
             ("q8b_start.c", "memcpy(args + offset, selected,", "memcpy(args, selected,"),
             ("q8b_start.c", "--offset;", "++offset;"),
             ("q8b_start.c", "lb_hex(&arg, media.nsid, 8)", "lb_hex(&arg, 1, 8)"),

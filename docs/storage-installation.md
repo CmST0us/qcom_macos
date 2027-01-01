@@ -1,8 +1,16 @@
 # Q8B 安装通道与磁盘布局审查
 
-2027-01-01，基线 `5731555`。同一份正式 ESP 已能在启动时选盘。安装时，`unixnu` 还把目标介质、传输通道、磁盘容量和交付格式绑在一起。建议先按所选介质与通道只读探测目标，再按实际容量生成安装计划，由对应通道执行。
+## 当前实现
 
-## 现有能力
+用 `./unixnu build recovery-media recovery-rescue --storage both --backend host` 构建一套通用单槽离线盘。开机从外部介质进入 [Recovery](./recovery.md)，在板端选择 J3 NVMe 或 UFS LUN 0。两者共用 System、正式 ESP 和板端 APFS 工具。实际支持范围见介质清单的 `installation_target`。
+
+- [UEFI](../firmware/recovery/layout.h)、[Q8BStart](../firmware/loader/boot_log_reader.h)、[ShengUfs](../board/drivers/ShengUfs/RootLayout.h) 和 [Fastboot](../firmware/fastboot/fb_storage.c) 按盘容量处理 GPT v3。仅将分区末端向下对齐到 MiB，备 GPT 表头使用物理末 LBA。UFS 使用 4 KiB 扇区，末 LBA 上限为 `0xffffffff`。
+- 新卷由独立 XNU 执行快速格式化。J3 已通过[实盘重建和 FINISH](./milestones.md#j3-的-apfs-快速格式化)。外部 USB 首装、双盘交互和不同容量的 UFS 仍待实机验收。
+- 有线 TCP4 安装器和双槽维护当前面向 J3。原 UFS EDL 发布包仍绑定 31,246,336 个块。通用离线盘直接读写目标的 UEFI Block I/O。
+
+## 改造前的审查基线
+
+下列通道、固定容量与对照数据记录 2027-01-01 提交 `5731555` 的行为，供追溯原约束。
 
 | 目标 | UEFI TCP4 有线安装 | EDL |
 | --- | --- | --- |
@@ -20,7 +28,7 @@
 
 ### 固定容量如何影响 UFS
 
-当前 UFS 独占布局只接受 **31,246,336 个 4096 字节块**，共 127,984,992,256 字节。相同标称容量的另一颗 UFS 也可能有不同的 LUN 0 块数。
+基线 UFS 独占布局只接受 **31,246,336 个 4096 字节块**，共 127,984,992,256 字节。相同标称容量的另一颗 UFS 也可能有不同的 LUN 0 块数。
 
 | 环节 | 固定值或假设 | 修改时要同时覆盖 |
 | --- | --- | --- |
@@ -97,7 +105,7 @@ flowchart LR
 
 ## 改造顺序与验收
 
-完整排期见[安装与恢复路线图](./storage-roadmap.html)。[独立 Recovery](./recovery.md) 已提供完整离线盘、同版修复盘、最小联网盘与可独立运行的有线套件。上表保留改造前的审查依据。Q8B 已用恢复内核和 RAM 文件完成两种长度的真实 APFS 制卷，下表列出仍需验证的存储与传输组合。
+完整排期见[安装与恢复路线图](./storage-roadmap.html)。[独立 Recovery](./recovery.md) 已提供完整离线盘、同版修复盘、最小联网盘与可独立运行的有线套件。下表列出后续按交付目标安排的存储与传输组合。
 
 | 顺序 | 最小交付 | 验收 |
 | --- | --- | --- |

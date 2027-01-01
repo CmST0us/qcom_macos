@@ -16,12 +16,14 @@ extern "C" int native_q8b_apfs_active (void)
   return __atomic_load_n (&gNativeApfsDevice, __ATOMIC_ACQUIRE) != nullptr;
 }
 
-// kern_exec asks for this proof only when the native APFS volume is larger
-// than the 1 TiB ceiling of the memory-backed provider.
+// Keep the kern_exec ABI for native Data above the RAM provider's 1 TiB
+// ceiling. Only ordinary boot publishes gNativeApfsDevice after GPT and NXSB.
 extern "C" int native_q8b_nvme_data_size_valid (uint64_t bytes)
 {
-  return gNvme.active () && native_q8b_apfs_active () &&
-         bytes / q8bV3::kBlockBytes == q8bV3::dataBlocks () && !(bytes % q8bV3::kBlockBytes);
+  if (!native_q8b_apfs_active () || !__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) ||
+      !gStoreGeometry.q8bV3 || !bytes || bytes % q8bV3::kBlockBytes) return 0;
+  if (!gNvme.active () && (!gHost.ready || gHost.poisoned || !q8bV3::validUfsGeometry ())) return 0;
+  return bytes / q8bV3::kBlockBytes == q8bV3::dataBlocks ();
 }
 
 class NativeUfsData : public IOBlockStorageDevice {
@@ -204,12 +206,12 @@ IOReturn NativeUfsData::flush (Flush purpose)
   --flushers;
   IOReturn status = kIOReturnNotReady;
   if (online) {
-    // Direct store writers do not borrow a stage. Serialize NVMe Flush
-    // and, on stop, window closure with their final admission check.
-    const bool serialize = gNvme.active () && !gHostPanic;
+    // Serialize NVMe direct writers and Recovery confirmation with the
+    // last flush and window closure. All borrowed stages have returned.
+    const bool serialize = (kRecoveryStorage || gNvme.active ()) && !gHostPanic;
     if (serialize) IOLockLock (gStoreGptLock);
 #if __has_include(<Q8BRecoveryBuild.h>)
-    if (serialize && !gHostPanic && gNvme.flush ()) {
+    if (serialize && q8bRecovery::flushTarget ()) {
 #else
     if (!gHostPanic && native_ufs_store_sync ()) {
       __atomic_fetch_add (&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
@@ -256,12 +258,15 @@ void NativeUfsData::stop (IOService *provider)
 // lock through its last readback, even after unpublishing the target.
 extern "C" void q8b_recovery_shutdown (void)
 {
-  if (gHostPanic || !gNvme.active () || !__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE)) return;
+  if (gHostPanic || !__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gStoreGptLock) return;
   NativeUfsData *disk = __atomic_load_n (&gRecoveryDevice, __ATOMIC_ACQUIRE);
   if (disk && disk->flush (NativeUfsData::Flush::Stop) == kIOReturnIOError) return;
   IOLockLock (gStoreGptLock);
   // The GPT-only trial and a sealed target also need a final controller flush.
-  if (!gHostPanic && !gStoreOpen && !gLogOpen && gNvme.flush ()) q8b_nvme_arm_shutdown ();
+  if (!gStoreOpen && !gLogOpen) {
+    const bool flushed = q8bRecovery::flushTarget ();
+    if (flushed && gNvme.active ()) q8b_nvme_arm_shutdown ();
+  }
   IOLockUnlock (gStoreGptLock);
 }
 #endif

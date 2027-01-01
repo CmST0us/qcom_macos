@@ -17,6 +17,8 @@ static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct 
                                              struct recovery_gpt *table) {
     if (!disk || (disk->sector != 512 && disk->sector != NVME_PLAN_BLOCK) ||
         !disk->sectors || disk->sectors > UINT64_MAX / disk->sector) return EFI_INVALID_PARAMETER;
+    if (disk->ufs && (disk->nsid || disk->sector != NVME_PLAN_BLOCK || disk->sectors - 1 > UINT32_MAX))
+        return EFI_UNSUPPORTED;
     const UINT32 sector = disk->sector;
     const UINT64 scale = NVME_PLAN_BLOCK / sector;
     const UINT64 mib = 256 * scale;
@@ -36,9 +38,12 @@ static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct 
     table->backup_bytes = BOOT_GPT_BYTES + sector;
     table->primary_bytes = BOOT_GPT_BYTES + 2 * sector;
     UINT8 *mbr = table->primary;
-    mbr[448] = 2;
+    /* Preserve the shipped LUN 0 CHS fields and the NVMe protective MBR. */
+    if (!disk->ufs) {
+        mbr[448] = 2;
+        mbr[451] = mbr[452] = mbr[453] = 0xff;
+    }
     mbr[450] = 0xee;
-    mbr[451] = mbr[452] = mbr[453] = 0xff;
     mbr[454] = 1;
     UINT32 protective_size = last > UINT32_MAX ? UINT32_MAX : (UINT32)last;
     __builtin_memcpy(mbr + 458, &protective_size, sizeof(protective_size));
@@ -58,7 +63,7 @@ static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct 
     struct boot_gpt_header header = {
         .header = {.Revision = 0x10000, .HeaderSize = sizeof(struct boot_gpt_header)},
         .first = table->edges[Q8B_EFI], .last = table->edges[Q8B_PARTITIONS] - 1,
-        .disk = q8b_nvme_disk_guid, .count = BOOT_LOG_GPT_ENTRIES,
+        .disk = disk->ufs ? q8b_ufs_disk_guid : q8b_nvme_disk_guid, .count = BOOT_LOG_GPT_ENTRIES,
         .entry_bytes = sizeof(struct boot_gpt_entry)
     };
     __builtin_memcpy(&header, "EFI PART", 8);
@@ -74,11 +79,9 @@ static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct 
         header.header.CRC32 = crc;
         UINT8 *location = copy ? table->backup + BOOT_GPT_BYTES : table->primary + sector;
         __builtin_memcpy(location, &header, sizeof(header));
-        if (!boot_log_check_gpt(bs, (struct boot_gpt_header *)location, copy ? table->backup : entries,
-                                header.current, header.alternate, header.table, table->edges))
+        if (!boot_log_check_layout(bs, (struct boot_gpt_header *)location, copy ? table->backup : entries,
+                                   header.current, header.alternate, header.table, table->edges, !disk->ufs))
             return EFI_DEVICE_ERROR;
-        /* boot_log_check_gpt checks the CRC with this field cleared. */
-        __builtin_memcpy(location, &header, sizeof(header));
     }
     return EFI_SUCCESS;
 }

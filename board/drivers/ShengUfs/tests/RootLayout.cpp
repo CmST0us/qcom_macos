@@ -15,6 +15,8 @@ static uint8_t header[4096],entries[16384],manifest[4096];
 static uint64_t userdata=8;
 static unsigned reads;
 static bool failRead;
+static uint64_t lunSize = 512;
+static uint64_t hostLun0Blocks() { return lunSize; }
 static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
   ++reads; if(failRead) return 1;
   if(lba==1 && blocks==1) memcpy(out,header,4096);
@@ -70,6 +72,10 @@ int main(int argc,char **argv) {
     assert(!q8bV3::readNvmeTables(gScratch));
   }
   gNvme = {};
+  lunSize=0;
+  expect([]{},false,0);
+  assert(!reads);
+  lunSize=512;
   expect([]{},true,0);
   expect([]{header[16]^=1;},false,0,false);
   expect([]{entries[16]^=1;},false,0,false);
@@ -127,6 +133,7 @@ int main(int argc,char **argv) {
   }
   if(argc==2) {
     fixture();std::ifstream f(argv[1],std::ios::binary);f.read(reinterpret_cast<char *>(manifest),4096);assert(f.gcount()==4096);
+    lunSize=0x3d0ac00;
     userdata=0x2f3840;put64(entries+32,userdata);put64(entries+40,0x3d0abfa);
     put64(header+32,0x3d0abff);put64(header+48,0x3d0abfa);
     // Only the synthetic GPT is rechecksummed. Preserve the actual on-host manifest hash.

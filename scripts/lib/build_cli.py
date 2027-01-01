@@ -253,7 +253,8 @@ def parse_args(argv):
                              help="默认 os-release，常用 ufs-release、nvme-release、boot-image、verify-release")
         command.add_argument("--recovery-data", metavar="SIMG", help="指定已校验的空白 APFS 卷，默认在板端制卷")
         command.add_argument("--recovery-disk", metavar="SECTOR:COUNT", help="有线安装包匹配的原生扇区字节数和总数")
-        command.add_argument("--recovery-source", metavar="SOURCE", help="从独立 XZ、离线分段目录或救援索引读取系统")
+        command.add_argument("--recovery-source", metavar="SOURCE",
+                             help="指定独立 XZ 或分段目录，recovery-rescue 和 recovery-reset 还可直接使用 SYSTEM.IDX")
         command.add_argument("--boot-version", metavar="N", type=int, help="为 J3 同版双槽安装盘或更新包指定非零版本")
         if name == "build":
             command.add_argument("-n", "--dry-run", action="store_true", help="只打印构建命令")
@@ -341,7 +342,7 @@ def dispatch(argv, env):
                 raise ValueError("--boot-version requires boot-update, boot-slots, recovery-media or recovery-rescue")
             env["Q8B_BOOT_VERSION"] = str(args.boot_version)
         for field, allowed in (("data", {"recovery-media", "recovery-kit"}), ("disk", {"recovery-kit"}),
-                               ("source", {"recovery-media", "recovery-rescue"})):
+                               ("source", {"recovery-media", "recovery-rescue", "recovery-reset"})):
             value = getattr(args, "recovery_" + field)
             if value is not None:
                 if not value or not goals & allowed:

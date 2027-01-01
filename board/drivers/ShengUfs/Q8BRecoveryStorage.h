@@ -9,7 +9,7 @@ static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystem.last &&
 // Set once before controller startup. A zero attempt is the GPT-only trial.
 struct Boot {
   uint64_t attempt;
-  uint32_t nsid;
+  uint32_t nsid; // Only this kernel uses zero for the explicitly selected UFS LUN 0.
 };
 static Boot boot;
 static q8b_recovery_transaction prepared;
@@ -51,12 +51,13 @@ static bool parseNamespace (const char *text, size_t length, uint32_t &nsid)
 
 // PE_parse_boot_argn alone accepts duplicates and truncated integer values.
 // Require one literal value for each selector and forbid mixed boot modes.
-static bool bootArguments (const char *args, uint64_t mode, Boot &result)
+static bool parseSelection (const char *args, uint64_t mode, bool nvme, Boot &result)
 {
-  if (!args || (mode != 1 && mode != 2)) return false;
   const struct { const char *key, *value; } rules[] = {
+    { "q8b-nvme", nvme ? "1" : "0" }, { "q8b-nsid", nvme ? "" : nullptr },
+    { "q8b-ufs-lun", nvme ? nullptr : "0" },
     { "q8b-recovery", mode == 1 ? "1" : "2" }, { "q8b-job", mode == 1 ? "" : nullptr },
-    { "q8b-nsid", "" }, { "q8b-nvme", "1" }, { "q8b-ram", "1" }, { "data-persist", "0" },
+    { "q8b-ram", "1" }, { "data-persist", "0" },
     { "native-source-storage", "1" }, { "native-ufs-root", "1" }, { "log", "0" }, { "log-reserve", "32" },
     { "q8b-apfs", nullptr }, { "q8s", nullptr }, { "data-reset", nullptr }, { "data-init-empty", nullptr }
   };
@@ -86,6 +87,12 @@ static bool bootArguments (const char *args, uint64_t mode, Boot &result)
   return true;
 }
 
+static bool bootArguments (const char *args, uint64_t mode, Boot &result)
+{
+  if (!args || (mode != 1 && mode != 2)) return false;
+  return parseSelection (args, mode, true, result) || (mode == 1 && parseSelection (args, mode, false, result));
+}
+
 static void digest (const void *bytes, size_t length, uint8_t out[32])
 {
   SHA256_CTX context;
@@ -106,26 +113,60 @@ static bool allZero (const uint8_t *bytes, size_t length)
   return !bytes[0] && !memcmp (bytes, bytes + 1, length - 1);
 }
 
-static bool matchesDisk (uint8_t *scratch)
+static bool validGeometry ()
 {
-  if (!q8bV3::validNvmeGeometry () || prepared.sector != gNvme.sectorBytes ||
-      prepared.sectors != gNvme.sectorCount || prepared.nsid != boot.nsid ||
-      prepared.first != q8bV3::kData.first || prepared.blocks != q8bV3::dataBlocks ()) return false;
+  return boot.nsid ? q8bV3::validNvmeGeometry () : q8bV3::validUfsGeometry ();
+}
+
+static bool matchesController ()
+{
+  if (!boot.nsid) {
+    uint8_t descriptor[255] = {};
+    uint32_t length = 0;
+    if (hostQueryReadDesc (0, 0, descriptor, sizeof (descriptor), &length) != kIOReturnSuccess ||
+        length <= 0x16 || descriptor[0] <= 0x16 || descriptor[0] > length || descriptor[1] || !descriptor[0x16])
+      return false;
+    const uint8_t index = descriptor[0x16];
+    // iSerialNumber is a string descriptor index. Preserve embedded NULs,
+    // byte order and padding inside bLength, excluding only the two header bytes.
+    const bool identified = hostQueryReadDesc (5, index, descriptor, sizeof (descriptor), &length) == kIOReturnSuccess &&
+                            length > 2 && descriptor[0] > 2 && descriptor[0] <= length && descriptor[1] == 5 &&
+                            !allZero (descriptor + 2, descriptor[0] - 2) &&
+                            matchesDigest (descriptor + 2, descriptor[0] - 2, prepared.controller);
+    for (volatile uint8_t &byte : descriptor) byte = 0;
+    return identified;
+  }
   uint8_t serial[20];
   const bool identified = q8b_nvme_recovery_serial (serial) &&
                           matchesDigest (serial, sizeof (serial), prepared.controller);
   for (volatile uint8_t &byte : serial) byte = 0;
+  return identified;
+}
+
+static bool matchesDisk (uint8_t *scratch)
+{
+  if (!validGeometry () || prepared.nsid != boot.nsid ||
+      prepared.sector != (boot.nsid ? gNvme.sectorBytes : q8bV3::kBlockBytes) ||
+      prepared.sectors != (boot.nsid ? gNvme.sectorCount : q8bV3::lunBlocks) ||
+      prepared.first != q8bV3::kData.first || prepared.blocks != q8bV3::dataBlocks () ||
+      (!boot.nsid && hostLun0Blocks () != q8bV3::lunBlocks) || !matchesController ()) return false;
   const size_t primary = q8bV3::kTableBytes + 2 * prepared.sector;
   const size_t backup = q8bV3::kTableBytes + prepared.sector;
-  return identified && q8bV3::readNvmeTables (scratch) &&
-         matchesDigest (scratch, primary, prepared.primary) &&
+  if (boot.nsid) {
+    if (!q8bV3::readNvmeTables (scratch)) return false;
+  } else {
+    constexpr uint32_t tail = q8bV3::kTableBlocks + 1;
+    if (hostRead4k (0, 0, tail + 1, scratch) != kIOReturnSuccess ||
+        hostRead4k (0, q8bV3::lunBlocks - tail, tail, scratch + primary) != kIOReturnSuccess) return false;
+  }
+  return matchesDigest (scratch, primary, prepared.primary) &&
          matchesDigest (scratch + primary, backup, prepared.backup);
 }
 
 static bool prepare (uint8_t *scratch)
 {
   static constexpr uint8_t systemIndex[32] = Q8B_RECOVERY_SYSTEM_INDEX;
-  return boot.attempt && q8bV3::validNvmeGeometry () &&
+  return boot.attempt && validGeometry () &&
          hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, &prepared) == kIOReturnSuccess &&
          !memcmp (prepared.magic, Q8B_RECOVERY_MAGIC, sizeof (prepared.magic)) &&
          prepared.version == Q8B_RECOVERY_VERSION && prepared.phase == Q8B_RECOVERY_PREPARED &&

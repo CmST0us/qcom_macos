@@ -8,17 +8,19 @@ Build and interface details: [documentation](https://unixnu.com/drivers/sheng-uf
 
 ## Q8B 原生 APFS Data
 
-布局 v3 使用 `q8b-apfs=1 data-persist=2 log-reserve=32`。`NativeUfsData` 在 LUN 0 容量、主备 GPT 和首块 NXSB 校验通过后，将 `macos-data` 的 26,807,808 个 4096 字节块发布为独立可写设备。相对块 0 对应 LBA 4430080，最后一块对应 LBA 31237887。`data-fua=1` 使每次写入都带 FUA。同步请求等待在途传输完成并刷新 UFS 缓存。
+布局 v3 使用 `q8b-apfs=1 data-persist=2 log-reserve=32`。驱动使用 READ CAPACITY(10)，返回饱和值时改用 READ CAPACITY(16)。按 4096 字节块计，Data 始于 LBA 4430080，结束于 `floor(LUN0 块数 / 256) × 256 − 256 − 8192`（不含）。备 GPT 表头放在物理末 LBA。原板容量为 31,246,336 块，对应 Data 26,807,808 块。
+
+`NativeUfsData` 在主备 GPT、恢复事务页和首块 NXSB 校验通过后，将 `macos-data` 发布为独立可写设备。`data-fua=1` 使每次写入都带 FUA。同步请求等待在途传输完成并刷新 UFS 缓存。
 
 `NativeUfs.cpp` 统一注册 UFS 类。设备发布后 `native_q8b_apfs_active()` 返回 1。挂载时调用 `native_q8b_apfs_volume(device, path, size, bytes)`，主父链通向该设备的可写 `AppleAPFSVolume` 唯一且 BSD 节点就绪时，函数返回 1 并给出设备号、设备路径与分区字节数。失败返回 0。
 
 在本目录运行 `python3 -I -B ./tests/check_q8b_layout.py`，用内存 LUN 验证设备发布、卷选择、数据与日志边界以及旧版开发布局。
 
-## Q8B J3 NVMe 启动
+## Q8B 恢复与 J3 NVMe 启动
 
 启动器和常驻内核分别在读取启动回执和开放原生 Data 前核对 System 保护区末页。读失败或发现 `Q8BREC01` 时保留现场，重新运行发起事务的恢复程序。完整核对新卷并执行 `FINISH` 清页后才允许正常挂载。
 
-独立 [Recovery](../../../docs/recovery.md) 通过专用构建选择 [Q8BRecoveryStorage](./Q8BRecoveryStorage.h)。RAM Data 只供恢复系统启动。第一次写入前核对 PREPARED 记录、设备身份和分区边界。制卷工具直接按窗口容量运行 newfs_apfs，旧数据区按需覆盖。辅助卷卸载后驱动排空 I/O，验证 NXSB 并写回 READY。只读实验模式只运行文件后端，不发布初始化窗口。串口状态只报告固定步骤、块数和错误码。
+独立 [Recovery](../../../docs/recovery.md) 通过专用构建选择 [Q8BRecoveryStorage](./Q8BRecoveryStorage.h)。UFS 使用 `q8b-nvme=0 q8b-ufs-lun=0`，事务中的 NSID 为 0。J3 使用 `q8b-nvme=1` 及实际 `q8b-nsid`。RAM Data 只供恢复系统启动。第一次写入前核对 PREPARED、控制器序列号摘要、容量与分区边界。制卷工具按窗口容量运行 `newfs_apfs`。辅助卷卸载后驱动排空 I/O，关闭 Data 写入，验证 NXSB，单独提交并回读一页 READY。普通启动在 FINISH 清除事务后恢复。
 
 独立 NVMe 镜像通过 `q8b-nvme=1` 选择 [PCIe2a](../../package/Q8BNvmePcie.cpp) 和 [NVMe 控制器](../../package/Q8BNvmeHost.cpp)。J3 可直连，或通过 ASM1182 的 `01:00.0 → 02:03.0 → 03:00.0` 路径接入。固件完成链路训练和资源分配。内核接管时核对桥窗口、BAR、活动命名空间和 EFI 传入的 `q8b-nsid`，按 512 B 或 4096 B 读取两份 GPT，再向 VerifiedRoot、APFS 和启动日志提供 4096 B 块。日志位置和 Data 容量取决于实盘末尾，写入范围由各自窗口限定。
 
