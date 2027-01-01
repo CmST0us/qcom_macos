@@ -163,7 +163,7 @@ def check_disk(path, layout, metadata, *, prepared=None, data_sha=None):
             provision.readback(path, end - len(backup), prepared.backup)
             provision.readback(path, TXN, prepared.page())
             recovery.check_zero(disk, EFI, SYSTEM)
-            recovery.check_zero(disk, DATA, layout.log_first * BLOCK)
+            provision.readback(path, DATA, bytes(BLOCK))
         else:
             layout.validate_gpt(os.pread(fd, len(primary), 0), os.pread(fd, len(backup), end - len(backup)))
             provision.readback(path, TXN, bytes(BLOCK))
@@ -205,12 +205,11 @@ def verify(work, bios, loader, release, data, revision, layout, runs):
             if system_index[i * 32:i * 32 + 32] == empty:
                 disk.seek(SYSTEM + pos)
                 disk.write(b"!")
-        for pos in (EFI, EARLY_LOG * BLOCK, TXN, layout.log_first * BLOCK,
-                    *range(DATA, DATA + layout.data_bytes, CHUNK)):
+        for pos in (EFI, EARLY_LOG * BLOCK, TXN, layout.log_first * BLOCK, DATA):
             disk.seek(pos)
             disk.write(b"!")
 
-    writes = SYSTEM_BYTES + layout.data_bytes + 4 * BLOCK
+    writes = SYSTEM_BYTES + 5 * BLOCK
     progress(f"Install {INDEX_BYTES // 32} System chunks, {layout.data_bytes} Data bytes")
     with recovery.boot(work, bios, image, target) as ui:
         screen = ui.menu(recovery.BLANK_DISK, "Offline FAT (on-board APFS)")

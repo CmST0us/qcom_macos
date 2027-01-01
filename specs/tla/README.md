@@ -103,7 +103,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 | 事务页 | 重置工具允许的操作 | 普通 NVMe 启动 |
 | --- | --- | --- |
 | 全零 | 已安装且核验通过时可只读检查，或依次确认 `J3`、`RESET`、`Y` | 允许继续读日志 |
-| `PREPARED` | 盘、双 GPT、System 和内置包均匹配后，重新确认并从头清零 Data | `EFI_NOT_READY` |
+| `PREPARED` | 盘、双 GPT、System 和事务校验均匹配后，可重新确认并以当前内置包发起快速格式化 | `EFI_NOT_READY` |
 | `READY` | 可只读检查，或另次确认 `J3`、`FINISH`，复核 NXSB 后清除事务页，再检查双 GPT 和 NXSB | 清页前返回 `EFI_NOT_READY` |
 | 魔数完整、正文撕裂 | 拒绝 | `EFI_NOT_READY` |
 | 旧盘其他非零字节，魔数不匹配 | 拒绝 | 允许继续读日志 |
@@ -111,7 +111,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 `BootGuard` 覆盖单独发起的普通启动、重建中断、写入 `READY` 和完成 `FINISH` 后的启动探测。`boot_log_read_disk` 校验主备 GPT 后，用同一物理句柄在 `Q8B_RECOVERY_TXN_BLOCK × (4096 / sector)` 读取 4096 字节。前 8 字节匹配 `Q8BREC01` 就置 `recovery_pending`。读取失败与命中魔数都在读日志和写启动计数之前返回。`LogAllowed` 只表示可继续读取日志。见[事务页格式](../../board/package/Q8BRecoveryTransaction.h)、[读盘顺序](../../firmware/loader/boot_log_reader.h)和[普通启动入口](../../firmware/loader/q8b_start.c)。
 
-模型将清零合并为首段和剩余区间。首次回读 `PREPARED` 后才能清零，清零结束再核对该记录。`Format` 合并全区判空、制卷、恢复模板、只读核验和卸载。驱动排空 I/O 并关闭写窗口后才可写入、同步和回读 `READY`。模型记录最后一次核验成功的状态，同步或回读失败时本轮停止，实际落盘内容待重新探测。见[制卷流程](../../board/runtime/q8b_recovery_data.c)、[写窗口](../../board/drivers/ShengUfs/NativeUfsData.h)和[事务确认](../../board/drivers/ShengUfs/NativeUfs.cpp)。
+回读 `PREPARED` 后，`Header` 仅使 Data 起点处的 4 KiB 旧卷头失效。`Format` 表示在授权范围内调用 newfs_apfs、恢复模板、只读核验和卸载。驱动排空 I/O 并关闭写窗口后才可写入、同步和回读 `READY`。模型记录最后一次核验成功的状态，同步或回读失败时本轮停止，实际落盘内容待重新探测。见[制卷流程](../../board/runtime/q8b_recovery_data.c)、[写窗口](../../board/drivers/ShengUfs/NativeUfsData.h)和[事务确认](../../board/drivers/ShengUfs/NativeUfs.cpp)。
 
 ### A/B 启动槽更新
 

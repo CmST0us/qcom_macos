@@ -18,7 +18,7 @@ Build and interface details: [documentation](https://unixnu.com/drivers/sheng-uf
 
 启动器和常驻内核分别在读取启动回执和开放原生 Data 前核对 System 保护区末页。读失败或发现 `Q8BREC01` 时保留现场，重新运行发起事务的恢复程序。完整核对新卷并执行 `FINISH` 清页后才允许正常挂载。
 
-独立 [Recovery](../../../docs/recovery.md) 通过专用构建选择 [Q8BRecoveryStorage](./Q8BRecoveryStorage.h)。RAM Data 只供恢复系统启动。实盘的初始化写入须同时满足 PREPARED 身份、完整 Data 核零和唯一窗口检查。辅助卷卸载后驱动排空 I/O，验证 NXSB 并写回 READY。只读实验模式只运行文件后端，不发布初始化窗口。串口状态只报告固定步骤、块数和错误码。
+独立 [Recovery](../../../docs/recovery.md) 通过专用构建选择 [Q8BRecoveryStorage](./Q8BRecoveryStorage.h)。RAM Data 只供恢复系统启动。第一次写入前核对 PREPARED 记录、设备身份和分区边界。制卷工具直接按窗口容量运行 newfs_apfs，旧数据区按需覆盖。辅助卷卸载后驱动排空 I/O，验证 NXSB 并写回 READY。只读实验模式只运行文件后端，不发布初始化窗口。串口状态只报告固定步骤、块数和错误码。
 
 独立 NVMe 镜像通过 `q8b-nvme=1` 选择 [PCIe2a](../../package/Q8BNvmePcie.cpp) 和 [NVMe 控制器](../../package/Q8BNvmeHost.cpp)。J3 可直连，或通过 ASM1182 的 `01:00.0 → 02:03.0 → 03:00.0` 路径接入。固件完成链路训练和资源分配。内核接管时核对桥窗口、BAR、活动命名空间和 EFI 传入的 `q8b-nsid`，按 512 B 或 4096 B 读取两份 GPT，再向 VerifiedRoot、APFS 和启动日志提供 4096 B 块。日志位置和 Data 容量取决于实盘末尾，写入范围由各自窗口限定。
 

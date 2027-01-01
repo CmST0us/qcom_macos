@@ -29,7 +29,7 @@ Changes == {"Missing", "Duplicate", "ChangedUnit", "Swap", "Unproved", "SPI",
 BadDisk == {"BadGPT", "BadNXSB", "WrongSystem", "OrphanData"}
 RetryFaults == {"Retry", "RetrySwap", "RetryVersion", "RetryCancel", "LostPrefix"}
 VolumeFaults == {"ShortNXSB", "BadCheckpoint", "BadTemplate", "PresetAccount", "CloseFail"}
-WindowFaults == {"WrongTools", "ShortWindow", "WindowSwap", "WindowBusy", "DirtyWindow", "NoGrant"}
+WindowFaults == {"WrongTools", "ShortWindow", "WindowSwap", "WindowBusy", "NoGrant"}
 Cases ==
   ({"OK", "NoSelection", "Cancel", "BadManifest"} \X {"Menu"})
   \cup (Changes \X {"Probe"})
@@ -186,7 +186,7 @@ Grant ==
   /\ LET offered == IF fault = "ShortWindow" THEN [Data EXCEPT !.limit = @ - Scale] ELSE Data
          owner == IF fault = "WindowSwap" THEN Replacement ELSE target
      IN IF mode = "Install" /\ Blank /\ tx.approved /\ offered = Data /\ owner = tx.bound /\
-           fault \notin {"WindowBusy", "NoGrant", "WrongTools", "DirtyWindow"}
+           fault \notin {"WindowBusy", "NoGrant", "WrongTools"}
         THEN Update("Issue", [tx EXCEPT !.window = TRUE]) ELSE Reject
 
 LiveGPT == IF AtFault /\ fault = "MediaGPT" THEN {"Foreign"} ELSE media \cap Tables

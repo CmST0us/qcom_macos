@@ -526,7 +526,7 @@ const groups = {
   apfs: {
     title: "板端 APFS 制卷", subtitle: "原生格式化 · 恢复模板", icon: "database", tone: "blue", column: 1, row: 1,
     purpose: "先用隔离文件后端证明板端能从空白介质制作可挂载的 Data。与外部启动实验并行，实盘写入在首装任务中单独验收。",
-    basis: "现状 · 宿主制卷", note: "目前依靠 Mac 的 newfs_apfs、mkbom、ditto 和 fsck_apfs。日常内核先验证等长的 APFS 容器头才开放 Data，首装环境需要专门的初始化入口。",
+    basis: "板端快速格式化", note: "确认目标后，Recovery 从 RAM 启动，按 Data 实际大小运行 newfs_apfs、恢复 System 模板，再检查新卷。普通启动只接收已完成的卷。",
     refs: ["apfs", "store", "account"]
   },
   release: {
@@ -901,7 +901,7 @@ const engineering = {
   "manifest": ["宿主", "发行清单绑定系统、启动镜像、固件及七个恢复组件的长度和摘要。板端制卷介质无需预制个人卷。", "../scripts/lib/recovery_media.py"],
   "chunks": ["宿主", "正式 XZ 已展开到离线 FAT32 镜像。17 个系统文件共 2,099 片，摘要表 67,168 字节。", "../scripts/lib/recovery_content.py"],
   "portable-kit": ["Linux", "仅挂载交付目录，在只读、离线 Linux 容器通过 SN530 首装与更新预演，分别核验 2,176 和 2,165 条记录。", "../scripts/lib/recovery_kit.py"],
-  "data-window": ["真机联调", "实板已验证 J3 双 GPT、NXSB 和 17 个 System 分段。正在对 493.93 GB 用户分区执行板端初始化。QEMU 已覆盖重建、中断重试、残损槽保护和错盘拒写。", "../board/drivers/ShengUfs/Q8BRecoveryStorage.h"],
+  "data-window": ["真机联调", "实板已验证 J3 双 GPT、NXSB 和 17 个 System 分段。旧版在 493.93 GB Data 建卷前中断。快速格式化仅更新 4 KiB 事务页和旧卷头，再交给板端 APFS。待完成实盘重置及冷启。", "../board/drivers/ShengUfs/Q8BRecoveryStorage.h"],
   "local-install": ["QEMU", "全尺寸安装盘已在 EDK II 逐片写入并回读 2,099 片正式 System。用真实 513 MiB APFS 样本模拟制卷交接，重启后发布 EFI 和双 GPT。实物 U 盘冷启待验。", "./milestones.md#全尺寸离线安装与引导修复"],
   "repair": ["QEMU", "把模拟盘整个 512 MiB ESP 置零后，从全尺寸安装盘恢复，EFI 摘要与原件一致，System 和 APFS Data 全量比对通过。另测 512 B、4Kn 目标系统损坏时零写入。", "../scripts/50-verify/verify-qemu-release-media.py"],
   "media-tool": ["宿主", "macOS 和只读离线 Linux 容器用同一制盘 ZIP 核验完整盘、修复盘和最小盘。模拟设备覆盖换盘、扩容、短写、刷新和回读异常。Windows 和实体写盘待验。", "../scripts/lib/recovery_usb.py"],

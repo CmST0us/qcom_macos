@@ -2,7 +2,7 @@
 
 本指南适用于 Radxa Dragon Q8B、macOS 27.3（`26C5035r`）和 GPT v3。Recovery 的写入目标是 **J3 上唯一可识别的 NVMe 命名空间**，原生扇区可为 512 B 或 4096 B。UFS 目前仅供探测。
 
-**2027-01-01 验收进度**　Q8B 已在 RAM 中用 256 MiB 和 513 MiB 两个文件完成原生 APFS 制卷、模板恢复、`fsck_apfs -n` 和只读重挂核验。SN530 的 493.93 GB Data 正在板端制卷。实体 U 盘从制盘、冷启到独立装机和修复的全流程，以及双槽试启动和断电回退，均待真机验收。见[实测记录](./milestones.md#板端-apfs-隔离制卷)和[安装与恢复路线图](./storage-roadmap.html)。
+**2027-01-01 验收进度**　Q8B 已在 RAM 中用 256 MiB 和 513 MiB 两个文件完成原生 APFS 制卷、模板恢复、`fsck_apfs -n` 和只读重挂核验。SN530 的旧版重置流程在创建 APFS 前中断。新版改用快速格式化，等待实盘完成。实体 U 盘从制盘、冷启到独立装机和修复的全流程，以及双槽试启动和断电回退，均待真机验收。见[实测记录](./milestones.md#板端-apfs-隔离制卷)和[安装与恢复路线图](./storage-roadmap.html)。
 
 ## 选择交付件
 
@@ -49,8 +49,8 @@
 先核对 `install` 的 `data_mode`。以下流程适用于默认的 `on-board`，预制卷按本节末尾的分支操作。板端制卷需要识别 NVMe 控制器，离线文件必须来自启动 Recovery 的外部卷。
 
 1. 从完整盘启动，确认显示 `Offline FAT (on-board APFS)`。确认备份后选 `3`，输入 `J3` → `ERASE` → `Y`。固件先校验启动镜像、恢复环境和全部 System 来源。System 分成 17 个至多 1 GiB 的文件，按 8 MiB 分片校验，写入有差异的片段后刷新并回读。
-2. 保持供电和 U 盘连接。固件先使旧 ESP 失效，写入 System、清理日志头和整个 Data 范围，再在 System 保护区末页写入 `PREPARED`。看到 `clearing Data` 时每个点代表处理了 1 GiB。
-3. 独立 XNU 用 RAM Data 运行，将目标 Data 单独交给[制卷程序](../board/runtime/q8b_recovery_data.c)。对目标全范围核零后执行 `newfs_apfs`，从只读 System 恢复目录模板，卸载后检查 APFS 检查点并运行 `fsck_apfs -n`，再只读重挂核对内容、属主和权限。卸载并关闭写入后，内核把新容器首块摘要写进 `READY` 记录并请求重启。
+2. 保持供电和 U 盘连接。固件使旧 ESP 失效，写入 System、清理日志头，在 System 保护区末页提交 `PREPARED`。随后仅使 Data 的第一个 4 KiB 卷头失效，防止旧容器在制卷前被自动识别。
+3. 独立 XNU 用 RAM Data 运行，将目标 Data 单独交给[制卷程序](../board/runtime/q8b_recovery_data.c)。核对设备身份和容量后直接执行 `newfs_apfs`，从只读 System 恢复目录模板，卸载后检查 APFS 检查点并运行 `fsck_apfs -n`，再只读重挂核对内容、属主和权限。卸载并关闭写入后，内核把新容器首块摘要写进 `READY` 记录并请求重启。
 4. **再次从同一完整盘启动。** 看到 `Data ready` 时，`8` 是唯一写入选项。选 `8`，输入 `J3` → `FINISH`。[固件](../firmware/recovery/media.c)复核事务、盘身份、System、启动镜像及 APFS 容器首块（NXSB），依次发布 EFI、备 GPT、主 GPT，回读通过后清除事务记录。
 5. 等待 `Recovery: complete` 和 `Q8B result 0`。拔下维护盘，断电冷启 J3。用 Apple 设置助理创建首个账户，登录 Finder 后保存文件并记录属主和权限。正常关机再冷启，用原密码登录并核对文件、权限和 Data 容量。
 
@@ -77,7 +77,7 @@
 适用于已有单槽 J3 安装、双 GPT 完好、System 匹配且原 NXSB 有效的情况。重置程序内嵌 System 摘要表和恢复环境，写入范围限于 Data 与相邻的 4 KiB 事务页。双槽绑定了 APFS 容器身份，检测到任一槽文件或状态文件时会拒绝重置。
 
 1. 将同版 `Q8BResetData.efi` 放在目标 J3 的第一个分区（ESP）根目录。通过 UEFI 文件选择器或进入对应的 UEFI Shell 卷后运行 `Q8BResetData.efi`。程序校验自身来源与目标同盘。先选 `2` 核验 GPT、System 和 Data 首块，返回 UEFI 后重新打开此文件。
-2. **确认清除全部账户和文件**，选 `9`，输入 `J3` → `RESET` → `Y`。程序先写 `PREPARED`，再清零整个 Data 分区并启动恢复内核制卷。等待写出 `READY` 并重启。
+2. **确认清除全部账户和文件**，选 `9`，输入 `J3` → `RESET` → `Y`。程序先写 `PREPARED`，再使旧卷头失效，并由恢复内核按实际容量快速格式化。旧账户和文件将无法访问，空闲区可留有旧数据。等待写出 `READY` 并重启。
 3. **在普通系统挂载新卷前，主动回到原 J3 ESP，重新执行同一个 `Q8BResetData.efi`。** 新版 `Q8BStart` 和 `Q8BSlotStart` 识别到[未完成的 Recovery 事务](../firmware/loader/boot_log_reader.h)会拒绝启动普通系统。旧版 ESP 可能直接引导系统，重启时要手动进入 UEFI，避免提前挂载改变已封存的 NXSB。
 4. 看到 `Data ready` 后选 `8`，输入 `J3` → `FINISH`。程序复核 System、新卷和两份原 GPT，仅清除重置记录。确认 `Q8B result 0` 后冷启并重新建账。
 
@@ -87,8 +87,8 @@
 
 | 现场 | 操作 |
 | --- | --- |
-| 首装在清零或制卷时中断 | `PREPARED` 只表示已准备制卷。核对原完整盘和目标，确认尚未生成 `READY` 且可以再次擦除 J3 后才可重选 `3`。 |
-| 重置显示 `Interrupted reset` | 匹配的 `PREPARED` 允许重新选 `9` 并再次确认，整个 Data 会重新清零。 |
+| 首装在制卷前或制卷时中断 | `PREPARED` 只表示已准备制卷。核对原完整盘和目标，确认尚未生成 `READY` 且可以再次擦除 J3 后才可重选 `3`。 |
+| 重置显示 `Interrupted reset` | 控制器、命名空间、容量、双 GPT、System 和记录校验均匹配时，可用同版系统的新重置工具重新选 `9`，确认后发起一次新的快速格式化。已封卷的 `READY` 仍需使用封卷时的工具完成。 |
 | 引导器提示 `Recovery pending`，或首装在发布 EFI、GPT 时中断 | 回到原入口，看到 `Data ready` 后选 `8` 完成 `FINISH`。首装允许原双表、仅备表已发布或两表均已发布的状态。重置要求两表都与原记录一致。 |
 | 看到 `Unfinished job` | 找回上次发起事务的恢复程序和配套物料。普通更新、预制卷安装和整区修复会停止，防止覆盖恢复现场。完整板端制卷盘上的 `3` 会清除整盘重新安装。 |
 | 看到 `Invalid Recovery files` | 校验原始三文件目录，重新制作介质。双槽版的 `Q8BMED02` 将 `SLOTS.IDX` 摘要绑定到介质头，缺失或混用索引都会停止。 |

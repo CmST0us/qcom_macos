@@ -83,6 +83,7 @@ def check_io(work, expected):
         drive = stats[name]
         if not drive["rd_bytes"] or drive["wr_bytes"] != written or drive.get("unmap_bytes", 0):
             raise ValueError(f"Expected reads and {written} written bytes on {name}, got {drive}")
+    return stats
 
 
 @contextmanager
@@ -113,7 +114,7 @@ def boot(work, bios, disks, *, fail_write_at=None):
         try:
             ui.expect("Q8B Recovery started")
             yield ui
-            check_io(work, {f"ssd{i}": ui.written if i == 0 else 0 for i in range(len(disks))})
+            ui.stats = check_io(work, {f"ssd{i}": ui.written if i == 0 else 0 for i in range(len(disks))})
         except BaseException:
             print(ui.log, file=sys.stderr)
             raise
@@ -145,8 +146,9 @@ class Reset:
         self.work, self.bios = work, bios
         self.path = work / f"j3-{sector}.img"
         self.seed_at, self.boot_index = seed_at, boot_index
-        # One full and one short Data chunk, plus a non-MiB-aligned namespace end.
-        self.layout = NvmeLayout(sector, 17_350 * ((1 << 20) // sector) + 13)
+        # The real SN530 geometry plus a small 4Kn namespace with an unaligned tail.
+        sectors = 1_000_215_216 if sector == 512 else 17_350 * ((1 << 20) // sector) + 13
+        self.layout = NvmeLayout(sector, sectors)
         size = self.layout.sector_count * sector
         self.primary, self.backup = self.layout.gpt()
         self.backup_at = size - len(self.backup)
@@ -159,7 +161,9 @@ class Reset:
                       (self.system + SYSTEM_BYTES - len(TAIL), TAIL), (self.txn - BLOCK, b"G" * BLOCK),
                       (log, b"L" * BLOCK), (log + (self.layout.log_blocks - 1) * BLOCK, b"Z" * BLOCK),
                       (self.backup_at, self.backup)]
-        self.old_data = superblock(self.layout.data_pages) + b"U" * (self.layout.data_bytes - BLOCK)
+        self.old_data = superblock(self.layout.data_pages) + b"U" * BLOCK
+        middle = self.data + (self.layout.data_pages // 2) * BLOCK
+        self.fixed.extend([(middle, b"M" * BLOCK), (log - BLOCK, b"T" * BLOCK)])
         with self.path.open("x+b") as stream:
             health.size_sparse_disk(stream, size)
         for offset, content in self.fixed:
@@ -168,13 +172,15 @@ class Reset:
         self.check_disk(bytes(BLOCK), self.old_data)
 
     def check_disk(self, page, data):
-        # Cover the complete namespace, including FAT padding, both log areas,
-        # the System holes skipped by the mock build and the rest of the guard.
+        # Check the GPTs, FAT padding, logs, System, guard and Data sentinels.
         regions = self.fixed + [(self.txn, page), (self.data, data)]
         with self.path.open("rb") as stream:
             end = 0
             for offset, content in sorted(regions):
-                recovery.check_zero(stream, end, offset)
+                # Sample old file data at the start, middle and end. QMP detects
+                # any additional writes, including writes to untouched holes.
+                if not self.data < end < self.layout.log_first * BLOCK:
+                    recovery.check_zero(stream, end, offset)
                 provision.readback(self.path, offset, content)
                 end = offset + len(content)
             if end != self.path.stat().st_size:
@@ -227,38 +233,42 @@ class Reset:
         return provision.Receipt(self.layout, attempt, self.primary, self.backup,
                                  sha256(SYSTEM_INDEX).digest(), self.boot_index)
 
-    def reset(self, interrupted_attempt=None):
+    def reset(self, previous=None, *, old_header=True):
         with self.boot() as ui:
-            if interrupted_attempt:
+            if previous:
                 ui.menu(RETRY, "Interrupted reset")
             else:
                 ui.menu(INSTALLED, "Data maintenance only")
             confirm_reset(ui)
             attempt = provision.handoff(ui, lab=False, writes=None)
-            # Fresh test NVRAM can repeat the same monotonic count. Identical
-            # chunks and a byte-identical PREPARED page are skipped.
-            ui.written = self.layout.data_bytes - (CHUNK if interrupted_attempt else 0)
-            if attempt != interrupted_attempt:
+            prepared = self.receipt(attempt)
+            # Fresh NVRAM can repeat an attempt. An identical record is reused.
+            ui.written = BLOCK if old_header else 0
+            if not previous or prepared.page() != previous.page():
                 ui.written += BLOCK
-        prepared = self.receipt(attempt)
-        self.check_disk(prepared.page(), bytes(self.layout.data_bytes))
+        disk = ui.stats["ssd0"]
+        if disk["rd_bytes"] >= self.layout.sector_count * self.layout.sector_size // 2:
+            raise ValueError("Unexpected bulk read before newfs")
+        self.check_disk(prepared.page(), bytes(BLOCK) + self.old_data[BLOCK:])
+        print(f"[qemu-reset] sector={self.layout.sector_size} data={self.layout.data_bytes} "
+              f"total guest reads={disk['rd_bytes']} writes={disk['wr_bytes']}", flush=True)
         return prepared
 
     def interrupt(self):
-        # Restore the installed disk and fail the first write of the short
-        # final Data chunk. PREPARED must already be durable at this point.
+        # A failed signature write must leave the new transaction durable.
         provision.write(self.path, self.txn, bytes(BLOCK))
         provision.write(self.path, self.data, self.old_data)
-        with self.boot(fail_write_at=self.data + CHUNK) as ui:
+        with self.boot(fail_write_at=self.data) as ui:
             ui.menu(INSTALLED)
             confirm_reset(ui)
             ui.result(recovery.EFI_DEVICE_ERROR)
-            ui.written = BLOCK + CHUNK
+            ui.written = BLOCK
         with self.path.open("rb") as stream:
             stream.seek(self.txn + 16)
             attempt = int.from_bytes(stream.read(8), "little")
-        self.check_disk(self.receipt(attempt).page(), bytes(CHUNK) + self.old_data[CHUNK:])
-        return attempt
+        prepared = self.receipt(attempt)
+        self.check_disk(prepared.page(), self.old_data)
+        return prepared
 
     def reject_finish(self, ready, data):
         page = ready.page()
@@ -301,17 +311,20 @@ class Reset:
             ui.send("2\r")
             ui.result()
         self.check_disk(bytes(BLOCK), self.old_data)
-        self.reset()
+        prepared = self.reset()
+        # Reproduce a power cut after the old tool invalidated the signature.
+        previous = replace(prepared, boot_index=sha256(b"previous reset runtime").digest())
+        provision.write(self.path, self.txn, previous.page())
         with self.boot() as ui:
             refuse(ui, RETRY, 8)
-        interrupted = self.interrupt()
-        prepared = self.reset(interrupted_attempt=interrupted)
-        print(f"[qemu-reset] PASS {self.layout.sector_size} B partial Data clear, cold boot and manual retry",
+        self.reset(previous, old_header=False)
+        prepared = self.reset(self.interrupt())
+        print(f"[qemu-reset] PASS {self.layout.sector_size} B quick format, interrupted header and fresh RESET",
               flush=True)
 
         # Model the RAM kernel sealing the unmounted volume before the next cold boot.
         nxsb = superblock(self.layout.data_pages, xid=81)
-        data = nxsb + b"K" * (self.layout.data_bytes - BLOCK)
+        data = nxsb + b"K" * BLOCK
         ready = replace(prepared, phase=2, nxsb=sha256(nxsb).digest())
         provision.write(self.path, self.data, data)
         provision.write(self.path, self.txn, ready.page())

@@ -86,7 +86,7 @@ class StorageRecoveryTests(unittest.TestCase):
             (check_recovery_data_reset, "board/runtime/q8b_recovery_data.c",
              "!volume_unmounted(s))) return false;", "0)) return false;"),
             (check_recovery_data_reset, "board/drivers/ShengUfs/NativeUfsData.h",
-             "if (!scan.complete ())", "if (false)"),
+             "if (!q8bRecovery::enableWrites (stages[index])) failed = true;", ""),
             (check_recovery_data_reset, "board/drivers/ShengUfs/NativeUfs.cpp",
              "gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush ()",
              "gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready)"),
@@ -147,17 +147,15 @@ class StorageRecoveryTests(unittest.TestCase):
     def test_reset_counterexamples(self):
         cases = (
             ("Empty", "SlotFiles", "Probe", r'fault \notin {"SlotFiles", "ESPReadFail"}', "TRUE", "MediaBinding"),
-            ("Empty", "IncompleteScan", "Format", r'~(phase = "Format" /\ fault = "IncompleteScan")',
-             "TRUE", "PreparedFirst"),
-            ("Empty", "Underflow", "Head", "IF phase \\in RecordOps THEN r = Record",
+            ("Empty", "Underflow", "Header", "IF phase \\in RecordOps THEN r = Record",
              "IF r = Record THEN TRUE", "WriteBoundary"),
-            ("Empty", "RetryCancel", "Head", "IF Reply = Required",
+            ("Empty", "RetryCancel", "Header", "IF Reply = Required",
              r'IF visit = "Retry" \/ Reply = Required', "ExplicitConsent"),
             ("Empty", "OK", "None", 'cmd.op = "Prepare" -> "PREPARED"',
              'cmd.op = "Prepare" -> "Empty"', "PreparedFirst"),
-            ("PREPARED", "OtherBundle", "Probe", r'job = "PREPARED" -> fault \notin BadJob',
+            ("PREPARED", "OtherSystem", "Probe", r'job = "PREPARED" -> fault \notin BadJob',
              'job = "PREPARED" -> TRUE', "MediaBinding"),
-            ("Empty", "Swap", "Tail", r"IF SameDisk /\ InBounds(Range)", "IF InBounds(Range)", "MediaBinding"),
+            ("Empty", "Swap", "Format", r"IF SameDisk /\ InBounds(Range)", "IF InBounds(Range)", "MediaBinding"),
             ("READY", "OK", "None", 'OTHER -> job # "READY"', "OTHER -> TRUE", "ReadyOnly"),
         )
         for initial, fault, site, before, after, invariant in cases:

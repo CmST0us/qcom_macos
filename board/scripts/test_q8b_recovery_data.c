@@ -183,12 +183,12 @@ static void startup_tests(void)
 
 static int fixture(const char *action)
 {
-    if (!strcmp(action, "checkpoint") || !strcmp(action, "blank")) {
+    if (!strcmp(action, "checkpoint")) {
         struct stat st;
         if (lstat("fixture.raw", &st) || !S_ISREG(st.st_mode)) return 2;
         int fd = open("fixture.raw", O_RDONLY | O_NOFOLLOW);
         if (fd < 0) return 2;
-        bool ok = !strcmp(action, "checkpoint") ? checkpoint(fd, st.st_size) : blank_window(fd, st.st_size);
+        bool ok = checkpoint(fd, st.st_size);
         close(fd);
         return ok ? 0 : 1;
     }

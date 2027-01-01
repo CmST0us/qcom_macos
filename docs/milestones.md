@@ -1443,3 +1443,13 @@ QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘�
 最初 USB 键盘能操作到最后一次确认，移动相对鼠标或绝对定位板均无指针。该环境的控制台可枚举指针协议，实际没有传来事件。[启动鼠标适配](../firmware/recovery/menu_usb_mouse.h)只轮询未被驱动占用的 HID boot mouse 接口，离开时恢复原协议。此后鼠标可以选择离线安装、点按屏幕键盘输入两轮确认词，再在最终确认页取消。QMP 报告来源盘与目标盘分别读取 521,216 和 64,000 字节，写入均为零。绝对定位设备仍依赖固件的 Absolute Pointer 协议。
 
 [自动回归](../scripts/50-verify/verify-qemu-recovery.py)检查屏幕尺寸和菜单帧、鼠标选盘和屏幕键盘、USB 键盘 Esc 取消以及两盘实际写入量。运行 `./unixnu build qemu-recovery --backend host` 可复现。Q8B 接入实体 U 盘和键鼠后的验收另计。
+
+## J3 的 APFS 快速格式化
+
+2027-01-01，SN530 的 493,929,627,648 字节 Data 在旧版重置中完成了固件清零。恢复内核读到 16,777,216 个 4 KiB 块（64 GiB）时按用户要求断电，尚未执行 newfs_apfs。盘上遗留 PREPARED。
+
+[新版固件](../firmware/recovery/media.c)把首装和重置合并到同一条快速格式化路径。先持久化事务，再使旧卷头失效。恢复内核按实盘边界发布 Data，首写时复核本次事务。[制卷程序](../board/runtime/q8b_recovery_data.c)直接运行 newfs_apfs，恢复模板后检查卷并封存。重启后由同一工具完成 FINISH。操作步骤见[维护手册](./recovery.md#单文件重置-data)。
+
+**固件写入量。** [QEMU 重置回归](../scripts/50-verify/verify-qemu-reset.py)使用 SN530 同容量的 512 B 稀疏盘和一块 4Kn 模拟盘，在 Data 第二块、中部和末块保留非零旧数据。两盘在交给恢复内核前均只写 8,192 字节。模拟旧工具中断且卷头已失效时，重新确认只写 4,096 字节事务页。首块写入故障后的重试、READY 和 FINISH 均通过。QMP 统计覆盖固件阶段，模拟盘使用稀疏 System 和模拟的制卷回执。
+
+宿主的 [Recovery 驱动测试](../board/drivers/ShengUfs/tests/Q8BRecovery.cpp)在零次 Data 预读时完成首写，亦允许读取非零旧数据后制卷。两份私有镜像的原生 APFS 测试通过。TLC 检查 RecoveryInstall 和 RecoveryDataReset 分别覆盖 13,350 和 3,322 个不同状态。

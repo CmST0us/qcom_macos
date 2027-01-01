@@ -172,9 +172,9 @@ class Provision:
             ui.result(recovery.EFI_DEVICE_ERROR, writes=0)
         recovery.replace_byte(self.image, seed, b"!", b"\0")
 
-        # Invalidate the old ESP, install System, clear two log heads and all
-        # dirty Data chunks, then persist PREPARED as the last checked write.
-        writes = CHUNK + TAIL + 4 * BLOCK + self.layout.data_bytes
+        # Invalidate the ESP, install System, clear two log heads, publish
+        # PREPARED and invalidate just the old Data signature.
+        writes = CHUNK + TAIL + 5 * BLOCK
         with self.boot() as ui:
             ui.menu(recovery.BLANK_DISK, "Offline FAT (on-board APFS)")
             ui.install()
@@ -192,7 +192,8 @@ class Provision:
         with self.path.open("rb") as stream:
             recovery.check_zero(stream, EFI_START, self.system)
             recovery.check_zero(stream, self.system + CHUNK, self.system + SYSTEM_BYTES - TAIL, untouched=True)
-            recovery.check_zero(stream, self.data, self.log)
+            readback(self.path, self.data, bytes(BLOCK))
+            readback(self.path, self.log - BLOCK, b"!" * BLOCK)
         self.check_logs()
         print(f"[qemu-provision] {self.layout.sector_size} B PREPARED, {writes} verified bytes", flush=True)
         return prepared

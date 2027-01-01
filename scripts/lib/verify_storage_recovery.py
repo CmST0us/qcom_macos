@@ -197,7 +197,7 @@ def _reset_calls(media: Path) -> None:
     calls = re.findall(r"\b(write_checked|io->transfer|image_range|prepare_data|blank_data|data_pass|"
                        r"execute|recovery_local|WriteBlocks)\s*\(", region)
     if calls != ["write_checked", "write_checked", "io->transfer", "image_range", "io->transfer",
-                 "write_checked", "write_checked", "prepare_data"]:
+                 "write_checked", "prepare_data"]:
         raise ValueError(f"RecoveryDataReset unexpected I/O in {media.name}: {calls}")
 
 
@@ -214,7 +214,6 @@ def _guard_status(reader: Path) -> None:
 
 def check_recovery_data_reset() -> None:
     from nvme_layout import NvmeLayout
-    from recovery_content import CHUNK
     from ufs_layout import BLOCK, FULL
     from verify_tla_conformance import REPO_ROOT, source_order_checker
 
@@ -223,7 +222,7 @@ def check_recovery_data_reset() -> None:
         disk = NvmeLayout(sector, 512_110_190_592 // sector)
         _config("RecoveryDataReset", dict(SystemEnd=FULL.system_first + FULL.root_blocks,
                                           TxnBlock=disk.store_first - 1, DataFirst=disk.store_first,
-                                          LogFirst=disk.log_first, ChunkPages=CHUNK // BLOCK),
+                                          LogFirst=disk.log_first),
                 "TypeOK WriteBoundary ExplicitConsent MediaBinding PreparedFirst ReadyOnly BootGuard",
                 "WriteOrder Resolves")
 
@@ -263,9 +262,8 @@ def check_recovery_data_reset() -> None:
             "disk->data_blocks != (table->edges[Q8B_LOG] - table->edges[Q8B_DATA]) / scale")
     ordered("firmware/installer/nvme_install.c", "static EFI_STATUS blocks(",
             "REQUIRE(length && length <= NVME_CHUNK && length % media.BlockSize == 0", "#ifdef Q8B_RECOVERY_RESET",
-            "if (writing)", "scale = NVME_PLAN_BLOCK / media.BlockSize", "end = data_lba + data_pages * scale",
-            "lba >= data_lba && lba < end && length / media.BlockSize <= end - lba",
-            "lba == data_lba - scale && length == NVME_PLAN_BLOCK", "#endif",
+            "if (writing)", "scale = NVME_PLAN_BLOCK / media.BlockSize",
+            "REQUIRE(length == NVME_PLAN_BLOCK && (lba == data_lba || lba == data_lba - scale))", "#endif",
             "if (!same_disk()) return BOOT_LOG_MEDIA_CHANGED", "disk->WriteBlocks(disk, media.MediaId,",
             "nvme_j3_namespace(&candidate, &nsid)", "if (found != 1) return EFI_NOT_FOUND",
             "first = q8b_full[Q8B_DATA].first_4k", "data_pages = (full_mib - 33) * 256 - first;",
@@ -308,14 +306,10 @@ def check_recovery_data_reset() -> None:
             "TRY(io->transfer(lba, bytes, io->readback, 0))", "!boot_log_equal(io->buffer, io->readback, bytes)",
             "static EFI_STATUS image_part(", "if (op == COMPARE_TARGET)",
             "TRY(io->transfer(lba, size, io->readback, 0))", "return recovery_digest_is(io->readback, size, digest)",
-            "static EFI_STATUS prepare_data(", "scale = NVME_PLAN_BLOCK / disk->sector",
-            "__builtin_memset(io->buffer, 0, NVME_CHUNK)",
-            "start = 0; start < disk->data_blocks; start += NVME_PLAN_CHUNK_BLOCKS",
-            "count = disk->data_blocks - start",
-            "if (count > NVME_PLAN_CHUNK_BLOCKS) count = NVME_PLAN_CHUNK_BLOCKS",
-            "TRY(write_checked(io, gpt.edges[Q8B_DATA] + start * scale, (UINT32)count * NVME_PLAN_BLOCK))",
-            "TRY(io->revalidate(disk))", "recovery_prepare(&transaction, disk, io->identity, attempt,",
-            "TRY(write_checked(io, transaction_lba(disk), sizeof(transaction)))", "TRY(io->revalidate(disk))",
+            "static EFI_STATUS prepare_data(", "recovery_prepare(&transaction, disk, io->identity, attempt,",
+            "manifest.system_index, manifest.boot_index)", "TRY(write_checked(io, transaction_lba(disk), sizeof(transaction)))",
+            "__builtin_memset(io->buffer, 0, NVME_PLAN_BLOCK)",
+            "TRY(write_checked(io, gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK))", "TRY(io->revalidate(disk))",
             "return recovery_runtime_boot(disk->nsid, attempt);")
     ordered(media, "return recovery_runtime_boot(disk->nsid, attempt);", "#ifdef Q8B_RECOVERY_RESET",
             "static EFI_STATUS check_reset_esp(", r'u"\\EFI\\Q8B\\STATE0.BIN"', r'u"\\EFI\\Q8B\\STATE1.BIN"',
@@ -335,7 +329,7 @@ def check_recovery_data_reset() -> None:
             "return resume_job(disk, io, 1) ? Q8B_RESET_BLOCKED : Q8B_RESET_READY;",
             "if (job->phase == Q8B_RECOVERY_PREPARED && job->attempt)",
             "recovery_prepare(&transaction, disk, io->identity, job->attempt, "
-            "manifest.system_index, manifest.boot_index)",
+            "manifest.system_index, job->boot_index)",
             "if (boot_log_equal(&transaction, job, sizeof(transaction))) return Q8B_RESET_RETRY;",
             "__builtin_memset(&transaction, 0, sizeof(transaction))",
             "if (!disk->installed || !boot_log_equal(&transaction, job, sizeof(transaction)))",
@@ -353,13 +347,10 @@ def check_recovery_data_reset() -> None:
             "__builtin_memset(io->buffer, 0, NVME_PLAN_BLOCK)",
             "TRY(write_checked(io, transaction_lba(disk), NVME_PLAN_BLOCK))",
             "TRY(check_gpt(io))", "return check_data(io, disk->data_blocks, 0);", "GetNextMonotonicCount(&attempt)",
-            "REQUIRE(attempt)", "recovery_prepare(&transaction, disk, io->identity, attempt, "
-            "manifest.system_index, manifest.boot_index)",
-            "__builtin_memcpy(io->buffer, &transaction, sizeof(transaction))",
-            "TRY(write_checked(io, transaction_lba(disk), sizeof(transaction)))",
+            "REQUIRE(attempt)",
             "return prepare_data(io, disk, attempt);",
             "#endif", "static EFI_STATUS execute(")
-    ordered("board/runtime/q8b_recovery_data.c", "blank_window(fd, s->request.image ? Q8B_BLOCK : s->request.bytes)",
+    ordered("board/runtime/q8b_recovery_data.c", "if (ok && !fresh) ok = checkpoint(fd, s->request.bytes);",
             "static int install(", "!check_device(s, true)", 'NEWFS, "-b", "4096"', "RESTORE, &count",
             "!check_device(s, false)", 'FSCK, "-n"', "!mount_data(s, true)", "!verify_template(s->source, s->mount)",
             "!release_data(s)", "static bool close_job(", "!current_grant(s)", "!volume_unmounted(s)",
@@ -369,16 +360,14 @@ def check_recovery_data_reset() -> None:
             "prepared.phase == Q8B_RECOVERY_PREPARED", "prepared.attempt == boot.attempt",
             "matchesDigest (&prepared,", "matchesDisk (scratch)", "static bool unchanged (",
             "!memcmp (scratch, &prepared, sizeof (prepared)) && matchesDisk (scratch)")
-    ordered("board/drivers/ShengUfs/NativeUfsData.h", "struct BlankScan {",
-            "bool complete () const", "used == 1 && !ranges[0].first && ranges[0].end == q8bV3::dataBlocks ()",
-            "if (!scan.complete ())", "return kIOReturnNotPermitted;",
+    ordered("board/drivers/ShengUfs/NativeUfsData.h", "buffer->getDirection () == kIODirectionOut && !gStoreOpen",
             "if (!q8bRecovery::enableWrites (stages[index])) failed = true;", "if (failed)", "nativeApfsTransfer (",
             "job->unsigned64BitValue () != q8bRecovery::boot.attempt",
             "return flush (abort ? Flush::Stop : Flush::Complete)",
             "while (online && available != allocated)", "gNvme.flush ()", "closeNativeApfs ();",
             "purpose == Flush::Complete && (!writable || failed || isInactive () || !q8bRecovery::confirm (stages[0]))")
     ordered("board/drivers/ShengUfs/NativeUfs.cpp", "static bool enableWrites (",
-            "blankHeader (block) && unchanged (block)", "hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())",
+            "unchanged (block) &&", "hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())",
             "static bool confirm (", "if (gHostPanic || gStoreOpen || gLogOpen", "!validApfsSuperblock (block)",
             "if (!unchanged (block)) return false;", "ready->phase = Q8B_RECOVERY_READY;",
             "memcpy (ready->nxsb, nxsb, sizeof (nxsb))", "digest (ready,",

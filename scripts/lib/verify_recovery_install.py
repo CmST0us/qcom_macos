@@ -92,8 +92,8 @@ def check_recovery_install() -> None:
             "TRY(io->transfer(lba, bytes, io->readback, 0))", "!boot_log_equal(io->buffer, io->readback, bytes)",
             "static EFI_STATUS image_part(", "!recovery_digest_is(io->buffer, size, digest)", "write_checked(io, lba, size)")
     ordered("firmware/recovery/media.c", "static EFI_STATUS prepare_data(",
-            "start < disk->data_blocks", "write_checked(io, gpt.edges[Q8B_DATA]",
-            "TRY(io->revalidate(disk))", "recovery_prepare(&transaction", "write_checked(io, transaction_lba(disk)",
+            "recovery_prepare(&transaction", "write_checked(io, transaction_lba(disk)",
+            "write_checked(io, gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK)",
             "TRY(io->revalidate(disk))", "return recovery_runtime_boot(disk->nsid, attempt)")
     ordered("firmware/recovery/media.c", "static EFI_STATUS execute(",
             "if (disk->recovery_pending) REQUIRE(onboard && (install || finish || check_ready))",
@@ -120,7 +120,7 @@ def check_recovery_install() -> None:
             "w->size == r->bytes", "w->blocks == r->bytes / Q8B_BLOCK")
     ordered("board/runtime/q8b_recovery_data.c", "static bool checkpoint(", "u64(nx + 40) != blocks",
             "checkpoint_objects(fd,", "static bool verify_template(", "VERIFY, &expected", "COUNT, &actual",
-            "allowed_window(&s->request, window)", "blank_window(fd,", "checkpoint(fd, s->request.bytes)",
+            "allowed_window(&s->request, window)", "if (ok && !fresh) ok = checkpoint(fd, s->request.bytes)",
             "static int install(", "PREFLIGHT, &count", "!check_device(s, true)",
             'NEWFS, "-b", "4096"', "!mount_data(s, false)", "RESTORE, &count", "!release_data(s)",
             "!check_device(s, false)", 'FSCK, "-n"', "!mount_data(s, true)",

@@ -37,37 +37,6 @@ class NativeUfsData : public IOBlockStorageDevice {
   enum class Flush { Sync, Stop, Complete };
   IOReturn flush (Flush purpose);
 #if __has_include(<Q8BRecoveryBuild.h>)
-  // Account for the installer's full blank pass without holding up boot for a
-  // second disk scan. Merge overlapping probes and out-of-order completions.
-  // A gap can never be filled by counting duplicate reads. Excess fragmentation
-  // loses proof of coverage, never permission to overwrite an unchecked block.
-  struct BlankScan {
-    struct Range { uint64_t first, end; };
-    Range ranges[4 * kRegionSlots];
-    unsigned used = 0;
-
-    void observe (uint64_t first, uint64_t count)
-    {
-      uint64_t end = first + count;
-      for (unsigned i = 0; i < used;) {
-        const Range range = ranges[i];
-        if (first > range.end || end < range.first) {
-          ++i;
-          continue;
-        }
-        if (range.first < first) first = range.first;
-        if (range.end > end) end = range.end;
-        ranges[i] = ranges[--used];
-      }
-      if (used < sizeof (ranges) / sizeof (ranges[0])) ranges[used++] = { first, end };
-    }
-
-    bool complete () const
-    {
-      return used == 1 && !ranges[0].first && ranges[0].end == q8bV3::dataBlocks ();
-    }
-  };
-  BlankScan scan;
   bool failed = false;
   friend void q8b_recovery_shutdown (void);
   // RAM Data owns the normal persistence counters and mount callbacks.
@@ -181,10 +150,6 @@ IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 blo
   const unsigned index = static_cast<unsigned> (__builtin_ctz (available));
 #if __has_include(<Q8BRecoveryBuild.h>)
   if (buffer->getDirection () == kIODirectionOut && !gStoreOpen && !failed) {
-    if (!scan.complete ()) {
-      IOLockUnlock (gate);
-      return kIOReturnNotPermitted;
-    }
     if (!q8bRecovery::enableWrites (stages[index])) failed = true;
   }
   if (failed) {
@@ -200,9 +165,6 @@ IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 blo
   const IOReturn status = nativeApfsTransfer (buffer, block, count, fua, stages[index], done);
   IOLockLock (gate);
   if (status != kIOReturnSuccess) nativeApfsError (5);
-#if __has_include(<Q8BRecoveryBuild.h>)
-  else if (!gStoreOpen && buffer->getDirection () == kIODirectionIn) scan.observe (block, count);
-#endif
   available |= 1U << index;
   IOLockWakeup (gate, &available, !flushers);
   IOLockUnlock (gate);

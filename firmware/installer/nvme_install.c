@@ -94,9 +94,7 @@ static EFI_STATUS blocks(UINT64 lba, UINT32 length, UINT8 *buffer, int writing) 
 #ifdef Q8B_RECOVERY_RESET
     if (writing) {
         const UINT64 scale = NVME_PLAN_BLOCK / media.BlockSize;
-        const UINT64 end = data_lba + data_pages * scale;
-        REQUIRE((lba >= data_lba && lba < end && length / media.BlockSize <= end - lba) ||
-                (lba == data_lba - scale && length == NVME_PLAN_BLOCK));
+        REQUIRE(length == NVME_PLAN_BLOCK && (lba == data_lba || lba == data_lba - scale));
     }
 #endif
     while (length) {
@@ -415,42 +413,6 @@ static EFI_STATUS revalidate(const struct q8b_recovery_disk *selected) {
     return EFI_SUCCESS;
 }
 
-/* The SN530 starts fresh at each handoff. Firmware does not inherit XNU's
- * power or temperature policy. Sample SMART between chunks, while the
- * controller is idle. Throttle only the model qualified on this board. */
-static EFI_STATUS pace_data(UINT64 blocks_done) {
-    static const CHAR16 model[] = u"PC SN530 NVMe WDC ";
-    static UINT16 temperature;
-    if (!boot_log_equal(target_model, model, sizeof(model) - sizeof(CHAR16))) return EFI_SUCCESS;
-    const UINT64 gib = 1 << 18;
-    if (blocks_done % (gib / 2) == 0) {
-        struct boot_log_partition target;
-        if (!same_disk() || !boot_log_device(bs, target_handle, &target)) return BOOT_LOG_MEDIA_CHANGED;
-        for (unsigned turn = 0; ; ++turn) {
-            UINT8 serial[20] = {0};
-            EFI_STATUS status = nvme_probe_controller(bs, &target, serial, &temperature);
-            int valid = !status && matches(serial, sizeof(serial), current_identity.controller);
-            nvme_probe_clear(serial, sizeof(serial));
-            if (!valid) return BOOT_LOG_MEDIA_CHANGED;
-            if (!temperature) return EFI_DEVICE_ERROR;
-            if (!(blocks_done % (8 * gib)) || temperature >= 352) {
-                print(u"\r\nData GiB ");
-                number(blocks_done / gib);
-                print(u" SMART K ");
-                number(temperature);
-                print(u"\r\n");
-            }
-            if (temperature < 352) break;
-            if (turn == 60) return EFI_NOT_READY;
-            TRY(bs->Stall(5000000));
-        }
-    }
-    if (temperature >= 349) return bs->Stall(130000);
-    if (temperature >= 346) return bs->Stall(74000);
-    if (temperature >= 343) return bs->Stall(33000);
-    return EFI_SUCCESS;
-}
-
 static EFI_STATUS run(EFI_HANDLE image) {
     TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
     print(u"Q8B Recovery started\r\n");
@@ -467,7 +429,7 @@ static EFI_STATUS run(EFI_HANDLE image) {
 #endif
         const struct recovery_identity initial = current_identity;
         struct recovery_io io = {target_handle, incoming, readback, blocks, flush_disk, revalidate,
-                                 &initial, pace_data};
+                                 &initial};
         if (!status) {
             selected.nsid = target_nsid;
             selected.sector = media.BlockSize;

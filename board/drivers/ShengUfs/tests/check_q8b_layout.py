@@ -178,7 +178,7 @@ def check_recovery(work, compiler, crypto, package):
             assert len(body) == 4064
             records.append(body + sha256(body).digest())
         subprocess.run([binary], input=b"".join([*records, serial, primary, backup, nx]), check=True, timeout=30)
-    print("PASS: Recovery RAM Data isolation, blank scan, NVMe transaction and orderly shutdown", flush=True)
+    print("PASS: Recovery RAM Data isolation, quick format, NVMe transaction and orderly shutdown", flush=True)
 
 
 def main():

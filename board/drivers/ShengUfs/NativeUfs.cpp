@@ -2274,18 +2274,12 @@ namespace q8bRecovery {
 // separately registered target can claim this attempt, once per boot.
 static bool claimed;
 
-static bool blankHeader (uint8_t *block)
-{
-  return hostRead4k (0, q8bV3::kData.first, 1, block) == kIOReturnSuccess && allZero (block, q8bV3::kBlockBytes);
-}
-
-// Called with the device gate held after observing zeroes over the entire
-// target. Serialize the last identity check with every physical writer.
+// Revalidate the prepared job under the device gate on the first write.
 static bool enableWrites (uint8_t *block)
 {
   IOLockLock (gStoreGptLock);
   const bool ok = !gHostPanic && !gNvme.writeProtected () && !gLogOpen && !hostSnapshotMode () &&
-                  blankHeader (block) && unchanged (block) &&
+                  unchanged (block) &&
                   hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ());
   IOLockUnlock (gStoreGptLock);
   return ok;
@@ -2325,10 +2319,10 @@ static const char *openNativeApfs (uint8_t *block)
   if (!gNvme.active () || !q8bRecovery::boot.attempt || storeMode () || !gStoreGptLock) return "no Recovery install";
   IOLockLock (gStoreGptLock);
   const bool ok = !q8bRecovery::claimed && !gStoreOpen && !gStoreRegionBlocks && !gLogOpen && !hostSnapshotMode () &&
-                  q8bRecovery::unchanged (block) && q8bRecovery::blankHeader (block);
+                  q8bRecovery::unchanged (block);
   if (ok) q8bRecovery::claimed = true;
   IOLockUnlock (gStoreGptLock);
-  return ok ? nullptr : "Recovery target changed, claimed or nonempty";
+  return ok ? nullptr : "Recovery target changed or already claimed";
 #else
   uint64_t ram = 0;
   PE_parse_boot_argn ("q8b-ram", &ram, sizeof (ram));
@@ -2407,8 +2401,7 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
 #endif
     } else {
 #if __has_include(<Q8BRecoveryBuild.h>)
-      if (hostRead4k (0, q8bV3::kData.first + block, chunk, stage) != kIOReturnSuccess ||
-          (!__atomic_load_n (&gStoreOpen, __ATOMIC_ACQUIRE) && !q8bRecovery::allZero (stage, bytes))) return kIOReturnIOError;
+      if (hostRead4k (0, q8bV3::kData.first + block, chunk, stage) != kIOReturnSuccess) return kIOReturnIOError;
 #else
       if (!native_ufs_store_read (block, chunk, stage)) return kIOReturnIOError;
 #endif

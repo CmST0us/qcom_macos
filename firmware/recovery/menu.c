@@ -367,7 +367,7 @@ static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *
         } else if (internal) {
             show(ui, u"Source     Installed System | Data maintenance only\r\n");
             if (local == Q8B_RESET_READY) show(ui, u"Data ready. Choose Finish to verify and close the reset.\r\n");
-            if (local == Q8B_RESET_RETRY) show(ui, u"Interrupted reset. A new reset erases Data again.\r\n");
+            if (local == Q8B_RESET_RETRY) show(ui, u"Interrupted reset. Confirm Reset to start a new APFS format.\r\n");
             if (local == Q8B_RESET_BLOCKED) show(ui, u"Reset unavailable. Check the target and release.\r\n");
             show(ui, u"\r\n");
         } else if (pending) {

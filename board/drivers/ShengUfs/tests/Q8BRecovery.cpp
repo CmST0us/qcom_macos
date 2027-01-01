@@ -50,7 +50,7 @@ static q8b_recovery_transaction original, expected, record;
 static Page manifest, nx;
 static std::vector<uint8_t> primary, backup, data;
 static NativeUfs provider;
-static unsigned writes, receipts, syncs, systemReads, recordReads;
+static unsigned writes, receipts, syncs, systemReads, recordReads, dataReads;
 static bool failFlush, failReceipt, badReadback;
 static std::atomic<bool> pauseWriter, writing;
 static const std::string common = "q8b-nvme=1 q8b-ram=1 data-persist=0 native-source-storage=1 "
@@ -101,6 +101,7 @@ static bool readBlocks (uint64_t first, uint32_t blocks, void *out)
     memcpy (out, manifest.data (), manifest.size ());
   } else {
     assert (first >= original.first && first + blocks <= original.first + original.blocks);
+    dataReads += blocks;
     memcpy (out, data.data () + (first - original.first) * 4096, blocks * 4096);
   }
   return true;
@@ -138,8 +139,10 @@ static void reset (bool trial = false)
   gNvme = { original.sector, 8, original.sectors, readSectors, readBlocks, writeBlocks,
             [] { ++syncs; return !failFlush; }, nullptr };
   record = original;
-  data.assign (original.blocks * 4096, 0);
-  writes = receipts = syncs = systemReads = recordReads = 0;
+  // The EFI utility invalidates only the first page of the old container.
+  data.assign (original.blocks * 4096, 0xa5);
+  memset (data.data (), 0, 4096);
+  writes = receipts = syncs = systemReads = recordReads = dataReads = 0;
   armed = failFlush = failReceipt = badReadback = false;
   pauseWriter = writing = false;
   q8bRecovery::claimed = false;
@@ -215,7 +218,7 @@ static void testBinding ()
   assert (!root () && systemReads == 1);
   manifest.back () ^= 1;
   assert (root ());
-  data[4095] = 1;
+  record.checksum[31] ^= 1;
   NativeUfsData disk;
   assert (!disk.start (&provider) && !gStoreOpen);
   disk.free ();
@@ -261,24 +264,17 @@ static void start (NativeUfsData &disk)
   assert (transfer (disk, 255, 2, true) == kIOReturnBadArgument);
 }
 
-static void scan (NativeUfsData &disk)
-{
-  assert (!transfer (disk, 128, 128) && !transfer (disk, 0, 127) && !transfer (disk, 0, 127));
-  assert (transfer (disk, 0, 1, true) == kIOReturnNotPermitted && !gStoreOpen);
-  assert (!transfer (disk, 127, 1));
-}
-
-static void testBlank ()
+static void testQuickFormat ()
 {
   NativeUfsData disk;
   start (disk);
-  data[data.size () / 2] = 1;
-  assert (transfer (disk, 0, 256) == kIOReturnIOError);
-  assert (transfer (disk, 0, 1, true) && complete (disk) && !writes && !receipts);
+  assert (!transfer (disk, 128, 1) && dataReads == 1 && !gStoreOpen);
+  assert (!transfer (disk, 0, 1, true) && dataReads == 1 && writes == 1);
+  assert (!complete (disk) && receipts == 1);
+  assert (data[128 * 4096] == 0xa5 && data.back () == 0xa5);
   disk.free ();
   NativeUfsData changed;
   start (changed);
-  scan (changed);
   primary.back () ^= 1;
   assert (transfer (changed, 0, 1, true) && !gStoreOpen && !writes);
   primary.back () ^= 1;
@@ -286,8 +282,7 @@ static void testBlank ()
   changed.free ();
   NativeUfsData partial;
   start (partial);
-  scan (partial);
-  assert (!transfer (partial, 0, 1, true) && gStoreOpen);
+  assert (!transfer (partial, 0, 1, true) && gStoreOpen && !dataReads);
   OSDictionary cancel;
   OSNumber job;
   job.bits = 64;
@@ -307,7 +302,6 @@ static void testSeal ()
   for (auto fault : { None, Header, Replace, Serial, Primary, Backup, Sync, Write, Readback }) {
     NativeUfsData disk;
     start (disk);
-    scan (disk);
     assert (!transfer (disk, 0, 1, true) && !transfer (disk, 255, 1, true));
     assert (hostInWindow (original.first, 256) && !hostInWindow (original.first, 257));
     assert (!hostInWindow (Q8B_RECOVERY_TXN_BLOCK, 1) && !hostInWindow (q8bV3::logFirst (), 1));
@@ -354,7 +348,6 @@ static void testDrain (bool shutdown)
 {
   NativeUfsData disk;
   start (disk);
-  scan (disk);
   pauseWriter = true;
   std::thread writer ([&] { assert (!transfer (disk, 0, 1, true)); });
   while (!writing) std::this_thread::yield ();
@@ -397,7 +390,7 @@ int main ()
   testArguments ();
   testTrial ();
   testBinding ();
-  testBlank ();
+  testQuickFormat ();
   testSeal ();
   testDrain (true);
   testDrain (false);

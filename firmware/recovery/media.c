@@ -340,26 +340,16 @@ static EFI_STATUS blank_data(const struct recovery_io *io, EFI_FILE_PROTOCOL *di
     return status;
 }
 
-/* A fresh target may contain earlier filesystems. Only the ERASE operation
- * authorizes clearing their contents. The RAM installer rechecks every block
- * before it can issue the first filesystem write. */
+/* Publish the job before invalidating the old filesystem signature. A
+ * stale NXSB would cause APFS to claim the media before newfs_apfs runs.
+ * Only the first 4 KiB of Data belongs to this firmware operation. */
 static EFI_STATUS prepare_data(const struct recovery_io *io, const struct q8b_recovery_disk *disk,
                                UINT64 attempt) {
-    const UINT64 scale = NVME_PLAN_BLOCK / disk->sector;
-    __builtin_memset(io->buffer, 0, NVME_CHUNK);
-    console->OutputString(console, u"Recovery: clearing Data (one dot per GiB)\r\n");
-    for (UINT64 start = 0; start < disk->data_blocks; start += NVME_PLAN_CHUNK_BLOCKS) {
-        TRY(io->pace(start));
-        UINT64 count = disk->data_blocks - start;
-        if (count > NVME_PLAN_CHUNK_BLOCKS) count = NVME_PLAN_CHUNK_BLOCKS;
-        TRY(write_checked(io, gpt.edges[Q8B_DATA] + start * scale, (UINT32)count * NVME_PLAN_BLOCK));
-        if (!((start + count) % (PARTS_PER_FILE * NVME_PLAN_CHUNK_BLOCKS)))
-            console->OutputString(console, u".");
-    }
-    TRY(io->revalidate(disk));
     recovery_prepare(&transaction, disk, io->identity, attempt, manifest.system_index, manifest.boot_index);
     __builtin_memcpy(io->buffer, &transaction, sizeof(transaction));
     TRY(write_checked(io, transaction_lba(disk), sizeof(transaction)));
+    __builtin_memset(io->buffer, 0, NVME_PLAN_BLOCK);
+    TRY(write_checked(io, gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK));
     TRY(io->revalidate(disk));
 #ifdef Q8B_RECOVERY_RESET
     console->OutputString(console, u"\r\nRecovery: creating APFS. Reopen Reset Data after restart.\r\n");
@@ -439,7 +429,12 @@ int recovery_reset_probe(EFI_BOOT_SERVICES *bs, EFI_HANDLE image, const struct q
     if (job->phase == Q8B_RECOVERY_READY)
         return resume_job(disk, io, 1) ? Q8B_RESET_BLOCKED : Q8B_RESET_READY;
     if (job->phase == Q8B_RECOVERY_PREPARED && job->attempt) {
-        recovery_prepare(&transaction, disk, io->identity, job->attempt, manifest.system_index, manifest.boot_index);
+        /* A newly confirmed RESET starts over with this tool. Match the old
+         * record to the same System, controller, namespace and both GPTs.
+         * READY above still belongs exclusively to the bundle that sealed it. */
+        static const UINT8 empty[32] = {0};
+        if (boot_log_equal(job->boot_index, empty, sizeof(empty))) return Q8B_RESET_BLOCKED;
+        recovery_prepare(&transaction, disk, io->identity, job->attempt, manifest.system_index, job->boot_index);
         if (boot_log_equal(&transaction, job, sizeof(transaction))) return Q8B_RESET_RETRY;
     }
     __builtin_memset(&transaction, 0, sizeof(transaction));
@@ -482,11 +477,6 @@ EFI_STATUS recovery_reset_data(EFI_SYSTEM_TABLE *system, EFI_HANDLE image, UINT3
     TRY(bs->GetNextMonotonicCount(&attempt));
     if (!attempt) TRY(bs->GetNextMonotonicCount(&attempt));
     REQUIRE(attempt);
-    /* A power cut in the clearing pass must leave a recognizable job.
-     * Even for an exact match a retry requires a fresh RESET confirmation. */
-    recovery_prepare(&transaction, disk, io->identity, attempt, manifest.system_index, manifest.boot_index);
-    __builtin_memcpy(io->buffer, &transaction, sizeof(transaction));
-    TRY(write_checked(io, transaction_lba(disk), sizeof(transaction)));
     return prepare_data(io, disk, attempt);
 }
 #endif

@@ -60,10 +60,7 @@ def check_failures(work, cc, flags, env):
         "visit_tree": "assert(action == PREFLIGHT); *count = 1; return true;",
         "check_device": """
             assert(fresh);
-            int zero = open("zero.raw", O_RDONLY);
-            assert(zero >= 0 && blank_window(zero, 1 << 20));
-            close(zero);
-            if (fault == AFTER_SCAN) cancel(SIGTERM);
+            if (fault == BEFORE_FORMAT) cancel(SIGTERM);
             return true;
         """,
         "current_grant": "return !interrupted;",
@@ -76,7 +73,7 @@ def check_failures(work, cc, flags, env):
 
     mocks = r"""
 #include <assert.h>
-static enum { MISMATCH, AFTER_SCAN, STUCK, REAPED, CANCEL, LATE, NORMAL } fault;
+static enum { MISMATCH, BEFORE_FORMAT, STUCK, REAPED, CANCEL, LATE, NORMAL } fault;
 static unsigned aborts, spawns, kills, polls;
 static uint64_t fake_time;
 
@@ -137,7 +134,7 @@ int main(void)
     char *manual[] = {"tool", "--provision", NULL};
     fault = MISMATCH;
     assert(recovery_main(2, startup) == EX_NOPERM && !aborts);
-    fault = AFTER_SCAN;
+    fault = BEFORE_FORMAT;
     assert(recovery_main(2, startup) == EX_NOPERM && interrupted && aborts == 1 && !spawns);
     interrupted = 0;
     assert(recovery_main(2, startup) == EX_NOPERM && !interrupted && aborts == 1);
@@ -172,13 +169,11 @@ int main(void)
     s.request.image = "test.raw";
     s.attached = true;
     assert(!release_data(&s));
-    puts("PASS claimed Data abort, interrupted blank scan, bounded kill and pending tool isolation");
+    puts("PASS claimed Data abort, cancel before newfs, bounded kill and pending tool isolation");
     return 0;
 }
 """
     (work / "faults.c").write_text(source)
-    with (work / "zero.raw").open("xb") as stream:
-        stream.truncate(1 << 20)
     checked([*cc, *flags, "-I", SOURCE.parent, "faults.c", "-o", "faults"], work, env=env)
     print(checked(["./faults"], work))
 
@@ -291,13 +286,6 @@ def check_rejections(work, source):
 
 def check_checkpoint(work, fixtures):
     disk = work / "fixture.raw"
-    with disk.open("xb") as stream:
-        stream.truncate(3 << 20)
-    checked(["./unit", "blank"], work)
-    with disk.open("r+b") as stream:
-        stream.seek(-1, os.SEEK_END)
-        stream.write(b"x")
-    checked(["./unit", "blank"], work, 1)
     raw = fixtures.wrapped_image(b"x" * fixtures.BLOCK)
     disk.write_bytes(raw)
     checked(["./unit", "checkpoint"], work)
@@ -316,7 +304,7 @@ def check_checkpoint(work, fixtures):
         disk.write_bytes(modified)
         checked(["./unit", "checkpoint"], work, 1)
     disk.unlink()
-    print("PASS nonblank tail, NXSB and wrapped checkpoint maps, objects and continuation blocks")
+    print("PASS NXSB and wrapped checkpoint maps, objects and continuation blocks")
 
 
 def check_images(work, source, fixtures):

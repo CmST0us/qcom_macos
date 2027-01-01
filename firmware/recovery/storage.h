@@ -17,7 +17,6 @@ struct recovery_io {
     EFI_STATUS (*flush)(void);
     EFI_STATUS (*revalidate)(const struct q8b_recovery_disk *selection);
     const struct recovery_identity *identity;
-    EFI_STATUS (*pace)(UINT64 completed_blocks);
 };
 
 void nvme_digest(const void *src, UINTN bytes, UINT8 out[32]);

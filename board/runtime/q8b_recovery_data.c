@@ -95,38 +95,6 @@ static bool all_zero(const void *buf, size_t len)
     return len == 0 || (!*(const unsigned char *)buf && !memcmp(buf, (const char *)buf + 1, len - 1));
 }
 
-// A zeroed first sector alone cannot distinguish a blank disk from a damaged
-// container. On real media admit only an entirely blank Data window.
-static bool blank_window(int fd, uint64_t bytes)
-{
-    const size_t chunk = 1U << 20;
-    void *buffer = NULL;
-    if (posix_memalign(&buffer, Q8B_BLOCK, chunk)) return false;
-    unsigned char *buf = buffer;
-    bool blank = true;
-    for (uint64_t pos = 0; pos < bytes; pos += chunk) {
-        size_t len = bytes - pos < chunk ? bytes - pos : chunk;
-        if (interrupted || !read_exact(fd, buf, len, pos)) {
-            fprintf(stderr, "q8b-data stage=blank-read offset=%" PRIu64 " errno=%d\n", pos, errno);
-            blank = false;
-            break;
-        }
-        if (!all_zero(buf, len)) {
-            fprintf(stderr, "q8b-data stage=nonempty-window offset=%" PRIu64 " action=recover\n", pos);
-            errno = EEXIST;
-            blank = false;
-            break;
-        }
-        if ((pos + len) % (UINT64_C(8) << 30) == 0 || pos + len == bytes) {
-            progress("blank-window", (uint32_t)((pos + len) / Q8B_BLOCK));
-            fprintf(stderr, "q8b-data stage=blank-window scanned=%" PRIu64 " bytes=%" PRIu64 "\n",
-                    pos + len, bytes);
-        }
-    }
-    free(buf);
-    return blank;
-}
-
 // APFS is little-endian. Use byte offsets from scripts/lib/apfs_partition.py
 // instead of relying on private SDK structs or unaligned loads.
 static uint32_t u32(const uint8_t *p)
@@ -1036,41 +1004,19 @@ static bool discard_index(struct session *s)
     return true;
 }
 
-// The raw character node avoids a 16 KiB buffer-cache read for every page
-// of a full-sized namespace. Never derive a new device from a guessed number.
-static int open_store(const struct session *s, bool raw)
-{
-    if (!raw) return open(s->store, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    struct stat block, character;
-    if (lstat(s->store, &block) || !S_ISBLK(block.st_mode)) return -1;
-    char path[80];
-    int n = snprintf(path, sizeof(path), _PATH_DEV "r%s", s->store + strlen(_PATH_DEV));
-    if (n <= 0 || n >= (int)sizeof(path)) return -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    if (!fstat(fd, &character) && S_ISCHR(character.st_mode) &&
-        minor(character.st_rdev) == minor(block.st_rdev)) return fd;
-    close(fd);
-    return -1;
-}
-
 static bool check_device(struct session *s, bool fresh)
 {
     io_service_t media = resolve_store(s, fresh, s->request.image && !fresh);
     if (!media) return false;
     IOObjectRelease(media);
-    int fd = open_store(s, fresh && !s->request.image);
+    int fd = open(s->store, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     uint32_t sector;
     uint64_t sectors;
     bool ok = !ioctl(fd, DKIOCGETBLOCKSIZE, &sector) && !ioctl(fd, DKIOCGETBLOCKCOUNT, &sectors) &&
               (sector == Q8B_BLOCK || (s->request.image && sector == 512)) &&
               sectors == s->request.bytes / sector;
-    if (ok && fresh) {
-        // The exclusive image was empty before ftruncate. Check its first page
-        // through the bound device too. A board target needs a complete read.
-        ok = blank_window(fd, s->request.image ? Q8B_BLOCK : s->request.bytes);
-    } else if (ok) ok = checkpoint(fd, s->request.bytes);
+    if (ok && !fresh) ok = checkpoint(fd, s->request.bytes);
     if (close(fd) || !ok || interrupted) return false;
     media = resolve_store(s, fresh, s->request.image && !fresh);
     if (media) IOObjectRelease(media);
@@ -1096,7 +1042,7 @@ static int install(struct session *s, const char **stage)
     if (access(NEWFS, X_OK) || access(FSCK, X_OK) || access(s->request.image ? HDIUTIL : MOUNT, X_OK))
         return EX_UNAVAILABLE;
 
-    begin_stage(stage, "blank-window");
+    begin_stage(stage, "device");
     if (s->request.image && !attach_image(s, FORMAT_RAW)) return EX_UNAVAILABLE;
     if (!check_device(s, true) || (s->provider && !current_grant(s)) || interrupted) return EX_NOPERM;
 
