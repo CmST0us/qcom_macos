@@ -143,35 +143,4 @@ static bool unchanged (uint8_t *scratch)
          hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, scratch) == kIOReturnSuccess &&
          !memcmp (scratch, &prepared, sizeof (prepared)) && matchesDisk (scratch);
 }
-
-// Account for the installer's full blank pass without holding up boot for a
-// second disk scan. Merge overlapping probes and out-of-order completions.
-// A gap can never be filled by counting duplicate reads. Excess fragmentation
-// loses proof of coverage, never permission to overwrite an unchecked block.
-struct BlankScan {
-  struct Range { uint64_t first, end; };
-  Range ranges[4 * kRegionSlots];
-  unsigned used = 0;
-
-  void observe (uint64_t first, uint64_t count)
-  {
-    uint64_t end = first + count;
-    for (unsigned i = 0; i < used;) {
-      const Range range = ranges[i];
-      if (first > range.end || end < range.first) {
-        ++i;
-        continue;
-      }
-      if (range.first < first) first = range.first;
-      if (range.end > end) end = range.end;
-      ranges[i] = ranges[--used];
-    }
-    if (used < sizeof (ranges) / sizeof (ranges[0])) ranges[used++] = { first, end };
-  }
-
-  bool complete () const
-  {
-    return used == 1 && !ranges[0].first && ranges[0].end == q8bV3::dataBlocks ();
-  }
-};
 } // namespace q8bRecovery

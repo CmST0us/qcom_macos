@@ -368,9 +368,10 @@ def check_recovery_data_reset() -> None:
     ordered("board/drivers/ShengUfs/Q8BRecoveryStorage.h", "static bool prepare (",
             "prepared.phase == Q8B_RECOVERY_PREPARED", "prepared.attempt == boot.attempt",
             "matchesDigest (&prepared,", "matchesDisk (scratch)", "static bool unchanged (",
-            "!memcmp (scratch, &prepared, sizeof (prepared)) && matchesDisk (scratch)",
-            "bool complete () const", "used == 1 && !ranges[0].first && ranges[0].end == q8bV3::dataBlocks ()")
-    ordered("board/drivers/ShengUfs/NativeUfsData.h", "if (!scan.complete ())", "return kIOReturnNotPermitted;",
+            "!memcmp (scratch, &prepared, sizeof (prepared)) && matchesDisk (scratch)")
+    ordered("board/drivers/ShengUfs/NativeUfsData.h", "struct BlankScan {",
+            "bool complete () const", "used == 1 && !ranges[0].first && ranges[0].end == q8bV3::dataBlocks ()",
+            "if (!scan.complete ())", "return kIOReturnNotPermitted;",
             "if (!q8bRecovery::enableWrites (stages[index])) failed = true;", "if (failed)", "nativeApfsTransfer (",
             "job->unsigned64BitValue () != q8bRecovery::boot.attempt",
             "return flush (abort ? Flush::Stop : Flush::Complete)",

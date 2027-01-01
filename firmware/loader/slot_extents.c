@@ -12,7 +12,7 @@ enum {
     MAX_DIRS = 128, WALK_READS = 256
 };
 
-_Static_assert(Q8B_SLOT_PAGE_BYTES == CLUSTER_BYTES, "one cluster per state page");
+_Static_assert((unsigned)Q8B_SLOT_PAGE_BYTES == CLUSTER_BYTES, "one cluster per state page");
 _Static_assert(Q8B_SLOT_PAYLOAD_BYTES % CLUSTER_BYTES == 0, "whole payload clusters");
 _Static_assert(DATA_SECTOR % CLUSTER_SECTORS == 0, "aligned data area");
 _Static_assert(sizeof(((struct q8b_slot_extent_work *)0)->fat) == FAT_WINDOW * SECTOR,
