@@ -25,7 +25,7 @@ static UINTN count, path_offset;
 static EFI_GUID disk_guid;
 static UINT8 entries[128 * 128], download[1024 * 1024 + 4097];
 static unsigned allocations, writes, flushes, early_blocks;
-static int bad_crc, different_backup;
+static int bad_crc, different_backup, stale_tail, change_after_read, change_after_write;
 static EFI_STATUS write_status, flush_status;
 static struct device *expected;
 static UINTN transferred;
@@ -78,7 +78,7 @@ static EFI_STATUS read_gpt(EFI_BLOCK_IO_PROTOCOL *io, UINT32 id, UINT64 lba, UIN
     put32(hdr + 8, 0x10000);
     put32(hdr + 12, 92);
     put64(hdr + 24, backup ? last : 1);
-    put64(hdr + 32, backup ? 1 : last);
+    put64(hdr + 32, backup ? 1 : last - stale_tail);
     const UINT64 mib = (1 << 20) / block;
     put64(hdr + 40, mib);
     put64(hdr + 48, ((last + 1) / mib - 1) * mib - 1);
@@ -89,6 +89,7 @@ static EFI_STATUS read_gpt(EFI_BLOCK_IO_PROTOCOL *io, UINT32 id, UINT64 lba, UIN
     put32(hdr + 88, q8b_health_crc(table, sizeof(entries)));
     put32(hdr + 16, q8b_health_crc(hdr, 92));
     if (bad_crc && !backup) hdr[16] ^= 1;
+    if (change_after_read == backup + 1) ++disk.media.MediaId;
     return EFI_SUCCESS;
 }
 
@@ -111,6 +112,7 @@ static EFI_STATUS write_blocks(EFI_BLOCK_IO_PROTOCOL *io, UINT32 id, UINT64 lba,
     }
     transferred += size;
     writes++;
+    if (change_after_write) ++disk.media.MediaId;
     return write_status;
 }
 
@@ -186,7 +188,6 @@ static void add(struct device *dev, UINT32 number, const char *name, EFI_GUID ty
     put64(entry + 40, (first + blocks) * scale - 1);
     for (UINTN i = 0; name[i]; i++) entry[56 + i * 2] = name[i];
     *dev = (struct device){
-        .ufs = disk.ufs,
         .hd = {.Header = {MEDIA_DEVICE_PATH, MEDIA_HARDDRIVE_DP, {42, 0}},
                .PartitionNumber = number, .PartitionStart = first * scale, .PartitionSize = blocks * scale,
                .SignatureType = SIGNATURE_TYPE_GUID, .MBRType = 2},
@@ -195,12 +196,19 @@ static void add(struct device *dev, UINT32 number, const char *name, EFI_GUID ty
                   .BlockSize = disk.media.BlockSize, .LastBlock = blocks * scale - 1, .IoAlign = 16384},
         .io = {.Media = &dev->media, .WriteBlocks = write_blocks, .FlushBlocks = flush}
     };
+    memcpy(dev, &disk, offsetof(struct device, hd));
     memcpy(dev->hd.Signature, &guid, 16);
     handles[count++] = dev;
 }
 
 enum layout { V3, V2, LEGACY, DUAL };
+enum { REFERENCE_BLOCKS_4K = 31246336 };
 
+static const EFI_GUID ufs_disk_guid = {
+    0x8a4e5138, 0x4200, 0x4d41, {0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32}
+};
+static const UINT8 pci_ufs[] = {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 0, 0};
+static const UINT8 virtio_pci[] = {1, 1, 6, 0, 0, 4};
 static const EFI_GUID apfs_type = {
     0x7c3457ef, 0x0000, 0x11aa, {0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac}
 };
@@ -208,18 +216,23 @@ static const EFI_GUID data_type_v2 = {
     0xe4499e69, 0xc08a, 0x5323, {0x8a, 0xf9, 0x97, 0x13, 0xdc, 0x7f, 0xcc, 0x57}
 };
 
+static void set_parent(const UINT8 *path, UINTN length) {
+    assert(length <= offsetof(struct device, hd));
+    path_offset = offsetof(struct device, hd) - length;
+    for (UINTN i = 0; i < count; i++) memcpy((UINT8 *)handles[i] + path_offset, path, length);
+}
+
 static void setup_capacity(UINT32 block, enum layout layout, UINT64 blocks_4k) {
     assert(!allocations);
-    path_offset = offsetof(struct device, ufs);
-    disk_guid = (EFI_GUID){.Data1 = 1};
+    disk_guid = ufs_disk_guid;
     writes = flushes = early_blocks = 0;
-    bad_crc = different_backup = 0;
+    bad_crc = different_backup = stale_tail = change_after_read = change_after_write = 0;
     write_status = flush_status = EFI_SUCCESS;
     expected = NULL;
     memset(entries, 0, sizeof(entries));
     for (UINTN i = 0; i < sizeof(download); i++) download[i] = (UINT8)(i * 13 + 7);
     disk = (struct device){
-        .ufs = {3, 0x19, {6, 0}}, .hd.Header = {END_DEVICE_PATH_TYPE, 0xff, {4, 0}},
+        .hd.Header = {END_DEVICE_PATH_TYPE, 0xff, {4, 0}},
         .media = {.MediaPresent = TRUE, .BlockSize = block, .LastBlock = blocks_4k * (4096 / block) - 1,
                   .IoAlign = 65536}, .io = {.Media = &disk.media, .ReadBlocks = read_gpt,
                                             .WriteBlocks = write_blocks, .FlushBlocks = flush}
@@ -227,6 +240,8 @@ static void setup_capacity(UINT32 block, enum layout layout, UINT64 blocks_4k) {
     image.DeviceHandle = &esp;
     handles[0] = &disk;
     count = 1;
+    if (block == 512) set_parent(virtio_pci, sizeof(virtio_pci));
+    else set_parent(pci_ufs, sizeof(pci_ufs));
     add(&esp, 1, "efi",
         (EFI_GUID){0xc12a7328, 0xf81f, 0x11d2, {0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b}},
         (EFI_GUID){0xb8a21cc3, 0xff53, 0x4af4, {0xad, 0xb3, 0x67, 0x24, 0x15, 0xb8, 0xdb, 0xda}},
@@ -258,20 +273,13 @@ static void setup_capacity(UINT32 block, enum layout layout, UINT64 blocks_4k) {
 }
 
 static void setup(UINT32 block, enum layout layout) {
-    setup_capacity(block, layout, 31246336);
-}
-
-static void set_parent(const UINT8 *path, UINTN length) {
-    assert(length <= offsetof(struct device, hd));
-    path_offset = offsetof(struct device, hd) - length;
-    for (UINTN i = 0; i < count; i++) memcpy((UINT8 *)handles[i] + path_offset, path, length);
+    setup_capacity(block, layout, REFERENCE_BLOCKS_4K);
 }
 
 static void setup_recovery(UINT32 block, enum layout layout, UINT64 blocks_4k) {
     static const UINT8 lu0[] = {1, 4, 20, 0, 0xc1, 0x45, 0x08, 0x86, 0x09, 0xbe, 0x55, 0x43,
                                 0x8b, 0xc1, 0x30, 0xd6, 0x4f, 0xf8, 0xe6, 0x3a};
     setup_capacity(block, layout, blocks_4k);
-    disk_guid = (EFI_GUID){0x8a4e5138, 0x4200, 0x4d41, {0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32}};
     set_parent(lu0, sizeof(lu0));
 }
 
@@ -405,6 +413,7 @@ static void reject_raw(void) {
     denied("macos-data");
     denied("q8b-log");
     denied("efi");
+    denied("earlylog");
     fb_storage_close(&storage);
 }
 
@@ -425,11 +434,10 @@ static void check_recovery_ufs(void) {
     denied("q8b-log");
     denied("earlylog");
     unsigned lines = 0;
-    assert(fb_storage_oem_cmd(&storage, "read-earlylog", check_early_log, &lines, NULL, 0) < 0);
-    assert(!lines && !early_blocks);
+    assert(!fb_storage_oem_cmd(&storage, "read-earlylog", check_early_log, &lines, NULL, 0));
+    assert(lines == 1 && !early_blocks);
     fb_storage_close(&storage);
 
-    static const UINT8 pci_ufs[] = {1, 1, 6, 0, 0, 4, 3, 0x19, 6, 0, 0, 0};
     setup_recovery(4096, V3, 1ULL << 26);
     set_parent(pci_ufs, sizeof(pci_ufs));
     image.DeviceHandle = NULL;
@@ -454,6 +462,81 @@ static void check_recovery_ufs(void) {
     setup_recovery(4096, V3, blocks);
     set_parent(pci_nvme, sizeof(pci_nvme));
     reject_raw();
+
+    /* The original capacity is no substitute for the path, disk GUID,
+     * native block size, or the actual reciprocal backup address. */
+    setup_recovery(4096, V3, REFERENCE_BLOCKS_4K);
+    disk_guid.Data1 ^= 1;
+    reject_raw();
+    setup_recovery(4096, V3, REFERENCE_BLOCKS_4K);
+    set_parent(pci_nvme, sizeof(pci_nvme));
+    reject_raw();
+    setup_recovery(512, V3, REFERENCE_BLOCKS_4K);
+    reject_raw();
+    setup(4096, V3);
+    for (UINTN i = 0; i < count; ++i) ((struct device *)handles[i])->lun = 1;
+    reject_raw();
+    setup_recovery(4096, V3, blocks);
+    stale_tail = 1;
+    reject_raw();
+    setup_recovery(4096, V3, (1ULL << 32) + 1);
+    reject_raw();
+    setup_recovery(4096, V3, 17338ULL * 256);
+    reject_raw();
+}
+
+static void check_native_boundaries(void) {
+    const UINT64 capacities[] = {17339ULL * 256, REFERENCE_BLOCKS_4K - 256,
+                                 REFERENCE_BLOCKS_4K + 256, (1ULL << 32)};
+    for (UINTN i = 0; i < sizeof(capacities) / sizeof(capacities[0]); ++i) {
+        const UINT64 blocks = capacities[i];
+        setup_recovery(4096, V3, blocks);
+        assert(init() == EFI_SUCCESS);
+        UINT64 size;
+        const char *type;
+        assert(fb_storage_target_info(&storage, "macos-data", &type, &size));
+        assert(!strcmp(type, "apfs") && size == (blocks - 256 - 8192 - 4430080) * 4096);
+        allowed("userdata", &system_part);
+        allowed("efi", &esp);
+        denied("macos-data");
+        denied("q8b-log");
+        denied("earlylog");
+        fb_storage_close(&storage);
+    }
+    for (int copy = 1; copy <= 2; ++copy) {
+        setup(4096, V3);
+        change_after_read = copy;
+        reject_raw();
+    }
+    setup(4096, V3);
+    assert(init() == EFI_SUCCESS);
+    ++disk.media.LastBlock;
+    denied("efi");
+    denied("macos-system");
+    unsigned lines = 0;
+    assert(fb_storage_oem_cmd(&storage, "read-earlylog", check_early_log, &lines, NULL, 0) < 0);
+    assert(!lines);
+    fb_storage_close(&storage);
+    setup(4096, V3);
+    assert(init() == EFI_SUCCESS);
+    expected = &system_part;
+    erasing = 0;
+    transferred = 0;
+    change_after_write = 1;
+    assert(fb_storage_flash_target(&storage, "userdata", download + 1, sizeof(download) - 1, NULL, 0) < 0);
+    assert(writes == 1 && !flushes && !allocations);
+    fb_storage_close(&storage);
+    setup(4096, LEGACY);
+    assert(init() == EFI_SUCCESS);
+    ++system_part.media.MediaId;
+    denied("userdata");
+    denied("earlylog");
+    fb_storage_close(&storage);
+    setup(4096, DUAL);
+    disk.media.LastBlock += 256;
+    assert(init() == EFI_SUCCESS);
+    denied("earlylog");
+    fb_storage_close(&storage);
 }
 
 static void check_failures(enum layout layout) {
@@ -550,6 +633,7 @@ int main(void) {
     check_layout(4096, DUAL);
     check_legacy_esp();
     check_recovery_ufs();
+    check_native_boundaries();
     check_failures(V3);
     check_failures(V2);
     puts("PASS: Fastboot APFS and legacy GPT binding, system alias, protected regions and aligned transfers");

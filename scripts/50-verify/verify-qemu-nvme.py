@@ -16,7 +16,8 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from nvme_layout import NvmeLayout  # noqa: E402
-from ufs_layout import BLOCK, FULL  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import BLOCK  # noqa: E402
 
 HEALTH = runpy.run_path(str(Path(__file__).with_name("verify-qemu-boot-health.py")))
 # Include the board's SN530 and a disk whose log and backup GPT both

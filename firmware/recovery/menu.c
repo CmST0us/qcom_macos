@@ -14,7 +14,7 @@ struct console {
     struct menu_graphics graphics;
     const struct q8b_recovery_disk *disk;
     const struct q8b_recovery_choice *request;
-    CHAR16 model[41], nsid[11], geometry[48], capacity[48], data[48], range[48], id[65];
+    CHAR16 model[41], nsid[11], geometry[48], capacity[48], data[48], range[48], id[65], wire_target[52];
     int local, ufs, drawn, failed;
     CHAR16 *notice;
 };
@@ -30,7 +30,7 @@ static CHAR16 *const actions[] = {
     [Q8B_RECOVERY_INSTALL]     = u"Offline install (erase disk)",
     [Q8B_RECOVERY_REPAIR]      = u"Offline repair (EFI only)",
     [Q8B_RECOVERY_TCP_INSTALL] = u"Wired install (erase disk)",
-    [Q8B_RECOVERY_TCP_UPDATE]  = u"Wired update (EFI only)",
+    [Q8B_RECOVERY_TCP_UPDATE]  = u"Wired update/repair (EFI only)",
     [Q8B_RECOVERY_LAB]         = u"RAM volume lab (J3 read-only)",
     [Q8B_RECOVERY_FINISH]      = u"Finish installation (keep Data)",
     [Q8B_RECOVERY_RESET_DATA]  = u"Reset Data (erase all accounts)",
@@ -99,7 +99,8 @@ static int valid_disk(const struct q8b_recovery_disk *disk) {
     static const UINT8 empty[32] = {0};
     if (!disk) return 0;
     if (disk->ufs) {
-        if (disk->ufs != 1 || disk->nsid != 0 || disk->sector != NVME_PLAN_BLOCK) return 0;
+        if (disk->ufs != 1 || disk->nsid != 0 || disk->sector != NVME_PLAN_BLOCK ||
+            disk->sectors > (1ULL << 32)) return 0;
     } else if (!disk->nsid || disk->nsid == UINT32_MAX ||
                (disk->sector != 512 && disk->sector != NVME_PLAN_BLOCK)) return 0;
     return disk->sectors <= UINT64_MAX / disk->sector &&
@@ -133,6 +134,10 @@ static void describe_disk(struct console *ui, const struct q8b_recovery_disk *di
     end = append(end, u" - ");
     end = decimal(end, first + disk->data_blocks * scale - 1);
     append(end, u" (inclusive)");
+    end = append(ui->wire_target, disk->ufs ? u"--storage ufs --disk " : u"--storage nvme --disk ");
+    end = decimal(end, disk->sector);
+    end = decimal(append(end, u":"), disk->sectors);
+    append(end, u":");
     for (unsigned i = 0; i < 32; ++i) {
         ui->id[i * 2] = u"0123456789abcdef"[disk->fingerprint[i] >> 4];
         ui->id[i * 2 + 1] = u"0123456789abcdef"[disk->fingerprint[i] & 15];
@@ -377,13 +382,13 @@ int q8b_recovery_select_disk(EFI_SYSTEM_TABLE *system, const struct q8b_recovery
 
 static CHAR16 *ufs_source(int local) {
     switch (local) {
-    case 1: return u"Offline FAT";
-    case 2: return u"EFI rescue | No matching Data image";
-    case 3: return u"Offline FAT (on-board APFS)";
+    case 1: return u"Offline FAT + wired TCP4 (54572)";
+    case 2: return u"EFI rescue + wired TCP4 | No matching Data image";
+    case 3: return u"Offline FAT (on-board APFS) + wired TCP4 (54572)";
     case 4: return u"Data ready on UFS LUN 0. Select Finish to publish.";
     case Q8B_MEDIA_INVALID: return u"Invalid Recovery files. Check the installer.";
     case Q8B_MEDIA_INCOMPATIBLE: return u"Use a single-slot universal install or repair USB.";
-    default: return u"Offline media unavailable for UFS LUN 0.";
+    default: return u"Wired TCP4 (54572) | Offline media unavailable";
     }
 }
 
@@ -427,10 +432,14 @@ static void draw_actions(struct console *ui, const int *enabled, UINT32 selected
         else label(g, 8, 77, INK, ui->local == 4 ? u"Matching installation in progress" : state);
         label(g, g->columns - 98, 77, MUTED, u"ID");
         lettering(g, g->columns - 80, 77, MUTED, ui->id, 1, 12);
-        if (!incompatible && ui->disk->recovery_pending && ui->local != 4)
-            label(g, 8, 87, CAUTION, u"Unfinished job. Reopen the original recovery tool.");
+        if (ui->disk->recovery_pending && ui->local != 4)
+            label(g, 8, 87, CAUTION, enabled[Q8B_RECOVERY_TCP_INSTALL]
+                  ? u"Unfinished job. V2 install starts over." : u"Unfinished job. Reopen the original recovery tool.");
+        else if (q8b_recovery_slot_target(ui->disk))
+            label(g, 8, 87, CAUTION, u"A/B target. Use offline boot slot management.");
         else
-            label(g, 8, 87, incompatible || ui->local == 4 ? CAUTION : MUTED, ui->ufs ? ufs_source(ui->local) :
+            label(g, 8, 87, incompatible || ui->local == 4 ? CAUTION : MUTED,
+                  ui->ufs && (ui->local < Q8B_RESET_ALLOWED || ui->local > Q8B_RESET_BLOCKED) ? ufs_source(ui->local) :
                   sources[(unsigned)ui->local < COUNT(sources) ? ui->local : 0]);
     }
     int rows = 0;
@@ -453,8 +462,8 @@ static void draw_actions(struct console *ui, const int *enabled, UINT32 selected
     }
     rectangle(g, split + 3, 97, split - 7, 103, PANEL);
     int left = split + 10;
-    label(g, left, 105, info[selected].color,
-          ui->ufs && selected == Q8B_RECOVERY_INSTALL ? u"Erase UFS LUN 0" : info[selected].risk);
+    int erase = selected == Q8B_RECOVERY_INSTALL || selected == Q8B_RECOVERY_TCP_INSTALL;
+    label(g, left, 105, info[selected].color, ui->ufs && erase ? u"Erase UFS LUN 0" : info[selected].risk);
     int reset_ready = ui->local == Q8B_RESET_READY && selected == Q8B_RECOVERY_FINISH;
     int reset_check = ui->local >= Q8B_RESET_ALLOWED && selected == Q8B_RECOVERY_CHECK;
     label(g, left, 121, INK, reset_ready ? u"Verify the new" : reset_check ? u"Verify GPT, System" : info[selected].detail);
@@ -476,21 +485,22 @@ static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *
     int j3 = disk && !disk->ufs;
     int installed = disk && disk->installed > 0;
     int offline = local >= 1 && local <= 4;
-    int internal = local >= Q8B_RESET_ALLOWED;
+    int internal = local >= Q8B_RESET_ALLOWED && local <= Q8B_RESET_BLOCKED;
     int pending = local == 4 || local == Q8B_RESET_READY;
     int interrupted = disk && disk->recovery_pending && !pending;
     int maintenance = installed && !pending && !interrupted;
+    int wired = disk && !internal && !pending && !q8b_recovery_slot_target(disk);
     const int enabled[COUNT(actions)] = {
         [Q8B_RECOVERY_EXIT] = 1,
         [Q8B_RECOVERY_PROBE] = 1,
         [Q8B_RECOVERY_CHECK] = disk && !interrupted && (offline || local == Q8B_RESET_ALLOWED || local == Q8B_RESET_READY),
         [Q8B_RECOVERY_INSTALL] = disk && (local == 3 || (local == 1 && !interrupted)),
         [Q8B_RECOVERY_REPAIR] = maintenance && offline,
-        [Q8B_RECOVERY_TCP_INSTALL] = j3 && !pending && !interrupted && !internal,
-        [Q8B_RECOVERY_TCP_UPDATE] = j3 && maintenance && !internal,
+        [Q8B_RECOVERY_TCP_INSTALL] = wired,
+        [Q8B_RECOVERY_TCP_UPDATE] = wired && maintenance,
         [Q8B_RECOVERY_LAB] = j3 && maintenance && local == 3,
         [Q8B_RECOVERY_FINISH] = disk && pending,
-        [Q8B_RECOVERY_RESET_DATA] = j3 && ((installed && local == Q8B_RESET_ALLOWED) || local == Q8B_RESET_RETRY),
+        [Q8B_RECOVERY_RESET_DATA] = disk && ((installed && local == Q8B_RESET_ALLOWED) || local == Q8B_RESET_RETRY),
         [Q8B_RECOVERY_UPDATE_SLOT] = j3 && offline && maintenance && disk->update_release,
         [Q8B_RECOVERY_REVERT_SLOT] = j3 && offline && maintenance && disk->previous_release
     };
@@ -504,7 +514,9 @@ static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *
             show(ui, u"UFS LUN 0 cannot use legacy J3 or dual-slot (A/B) media.\r\n");
             show(ui, ufs_source(local));
             show(ui, u"\r\n\r\n");
-        } else if (ui->ufs && !interrupted) {
+        } else if (q8b_recovery_slot_target(disk) && !pending && !interrupted && !internal) {
+            show(ui, u"A/B target. Use offline boot slot management.\r\n\r\n");
+        } else if (ui->ufs && !interrupted && !internal) {
             show(ui, u"Source     ");
             show(ui, ufs_source(local));
             if (pending) show(ui, u"\r\n           Finish publishes EFI, both GPTs and the log.");
@@ -524,6 +536,7 @@ static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *
                                 u"           Choose Finish to publish EFI, both GPTs and the log.\r\n\r\n");
         } else if (interrupted) {
             show(ui, u"Unfinished job. Reopen the original recovery tool.\r\n");
+            if (wired) show(ui, u"Wired install starts over with a new V2 plan.\r\n");
             if (local == 3) show(ui, ui->ufs ? u"A new offline installation erases UFS LUN 0.\r\n"
                                              : u"A new offline installation erases the entire J3 drive.\r\n");
         } else if (local == 3) {
@@ -625,8 +638,8 @@ static void draw_input(struct console *ui, const CHAR16 *prompt, const CHAR16 *t
         label(g, 8, 87, CAUTION, u"Rewrite EFI and publish both GPTs and the log.");
         label(g, 8, 99, INK, u"Keep System and the completed Data volume.");
     } else {
-        label(g, 8, 87, CAUTION, ui->disk->active_release ? u"Replace both boot slots and their history."
-                                                         : u"Rewrite EFI only. Keep GPT, System and Data.");
+        label(g, 8, 87, CAUTION, q8b_recovery_slot_target(ui->disk) ? u"Replace both boot slots and their history."
+                                                                   : u"Rewrite EFI only. Keep GPT, System and Data.");
         if (mode == Q8B_RECOVERY_REPAIR)
             label(g, 8, 99, INK, ui->disk->slot_media ? u"Install a new A/B boot area." : u"Install single-slot boot files.");
     }
@@ -640,7 +653,9 @@ static void draw_input(struct console *ui, const CHAR16 *prompt, const CHAR16 *t
             lettering(g, 62, 107, INK, request->digest, 1, 32);
             label(g, 62, 116, INK, request->digest + 32);
         } else {
-            label(g, 8, 100, MUTED, u"Use the board IP and the host's plan over TCP4.");
+            label(g, 8, 97, MUTED, ui->wire_target);
+            lettering(g, 8, 107, INK, ui->id, 1, 32);
+            label(g, 8, 116, INK, ui->id + 32);
         }
     }
     label(g, 8, 126, invalid ? DANGER : INK, invalid ? u"Invalid entry. Cancel to start again." : prompt);
@@ -690,7 +705,10 @@ static int wired_source(struct console *ui, struct q8b_recovery_choice *request)
     EFI_IPv4_ADDRESS local, peer;
     UINT8 digest[32];
     screen(ui, actions[request->mode]);
-    show(ui, u"Use the configured board address and the host's plan. Esc cancels.\r\n\r\n");
+    show(ui, ui->ufs ? u"UFS LUN 0  /  TCP4 54572\r\n" : u"J3 NVMe  /  TCP4 54572\r\n");
+    show(ui, ui->wire_target);
+    show(ui, ui->id);
+    show(ui, u"\r\nUse the configured board address and the host's plan. Esc cancels.\r\n\r\n");
     ui->notice = u"Invalid board IPv4 address. No changes made.\r\n";
     if (!read_line(ui, u"1/3  Board IPv4 > ", request->local_ip, COUNT(request->local_ip), 0) ||
         !nvme_address(request->local_ip, &local)) return 0;
@@ -735,6 +753,10 @@ static int confirm_write(struct console *ui, const struct q8b_recovery_disk *dis
         show(ui, u"Keep USB attached for on-board APFS. After restart, select ");
         show(ui, ui->ufs ? u"UFS LUN 0 and Finish.\r\n" : u"J3 and Finish.\r\n");
     }
+    if (request->mode == Q8B_RECOVERY_TCP_INSTALL) {
+        if (disk->recovery_pending) show(ui, u"Starting over discards the unfinished job.\r\n");
+        show(ui, u"V2 install creates Data automatically when you boot the selected disk.\r\n");
+    }
     if (request->mode == Q8B_RECOVERY_UPDATE_SLOT || request->mode == Q8B_RECOVERY_REVERT_SLOT) {
         int update = request->mode == Q8B_RECOVERY_UPDATE_SLOT;
         CHAR16 version[21];
@@ -748,8 +770,9 @@ static int confirm_write(struct console *ui, const struct q8b_recovery_disk *dis
         show(ui, version);
         show(ui, u"\r\n\r\n");
     } else if (request->mode == Q8B_RECOVERY_RESET_DATA) {
-        show(ui, u"WARNING  Erase all J3 Data accounts and files. This cannot be undone.\r\n"
-                 u"Keep EFI, System and both GPTs. Reopen this program after restart.\r\n\r\n");
+        show(ui, ui->ufs ? u"WARNING  Erase all UFS Data accounts and files. This cannot be undone.\r\n"
+                         : u"WARNING  Erase all J3 Data accounts and files. This cannot be undone.\r\n");
+        show(ui, u"Keep EFI, System and both GPTs. Reopen this program after restart.\r\n\r\n");
     } else if (request->mode == Q8B_RECOVERY_FINISH && ui->local == Q8B_RESET_READY) {
         show(ui, u"Verify the new Data volume and clear only the reset record.\r\n\r\n");
     } else if (request->mode == Q8B_RECOVERY_LAB) {
@@ -763,7 +786,7 @@ static int confirm_write(struct console *ui, const struct q8b_recovery_disk *dis
         show(ui, u"GPT, EFI, System and Data will be replaced. This cannot be undone.\r\n\r\n");
     } else {
         show(ui, u"Only EFI will be rewritten. GPT, System and Data will be preserved.\r\n\r\n");
-        if (disk->active_release)
+        if (q8b_recovery_slot_target(disk))
             show(ui, u"Both boot slots and all previous versions will be replaced.\r\n");
     }
     if (request->mode == Q8B_RECOVERY_REPAIR || request->mode == Q8B_RECOVERY_INSTALL)
@@ -796,7 +819,6 @@ int q8b_recovery_menu(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *
     if (!choice) return 0;
     *choice = (struct q8b_recovery_choice){0};
     int ufs = target && target->ufs;
-    if (ufs && local >= Q8B_RESET_ALLOWED && local <= Q8B_RESET_BLOCKED) local = 0;
     struct console ui = {.local = local, .ufs = ufs};
     if (!valid_disk(target)) target = NULL;
     if (target) describe_disk(&ui, target);
@@ -831,11 +853,12 @@ static CHAR16 *result_step(UINT32 mode, int local, EFI_STATUS status, int ufs) {
             return ufs ? u"Check the device and re-probe UFS LUN 0."
                        : u"Check the drive connection and re-probe J3.";
         if (mode == Q8B_RECOVERY_TCP_INSTALL || mode == Q8B_RECOVERY_TCP_UPDATE)
-            return u"Check the cable, IPs and plan on the host.";
+            return u"Re-probe and approve a fresh plan on the host.";
         if (local == Q8B_RESET_READY)
             return u"Reopen Reset Data. Run Check before Finish.";
         if (local == Q8B_RESET_ALLOWED || local == Q8B_RESET_RETRY)
-            return u"Reopen Reset Data from J3 and re-probe.";
+            return ufs ? u"Reopen Reset Data from UFS LUN 0 and re-probe."
+                       : u"Reopen Reset Data from J3 and re-probe.";
         if (local == 4)
             return u"Use the same USB. Run Check before Finish.";
         if (mode == Q8B_RECOVERY_REPAIR || mode == Q8B_RECOVERY_UPDATE_SLOT ||
@@ -850,9 +873,9 @@ static CHAR16 *result_step(UINT32 mode, int local, EFI_STATUS status, int ufs) {
         return ufs ? u"Keep USB attached. Select UFS LUN 0, then Finish."
                    : u"Keep USB attached. Select J3, then Finish.";
     if (mode == Q8B_RECOVERY_FINISH && local == Q8B_RESET_READY)
-        return u"Boot from J3 to use the new Data volume.";
+        return ufs ? u"Boot from UFS LUN 0 to use the new Data volume." : u"Boot from J3 to use the new Data volume.";
     if (mode == Q8B_RECOVERY_CHECK && local == Q8B_RESET_ALLOWED)
-        return u"Check passed. Boot from J3.";
+        return ufs ? u"Check passed. Boot from UFS LUN 0." : u"Check passed. Boot from J3.";
     if (mode == Q8B_RECOVERY_UPDATE_SLOT)
         return u"Remove USB. Boot from J3 to try the new slot.";
     if (mode == Q8B_RECOVERY_REVERT_SLOT)

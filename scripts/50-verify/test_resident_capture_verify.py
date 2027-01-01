@@ -16,6 +16,9 @@ spec = importlib.util.spec_from_file_location("resident_capture_verify", Path(__
 capture_verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(capture_verify)
 from apfs_seed_layout import fletcher64
+from legacy_ufs import FULL
+from nvme_layout import NvmeLayout
+from storage_geometry import ufs_layout_from_probe
 
 ARGS = ("-v native-ufs-root=1 native-ufs-coherent=0 data-init-empty=1 data-persist=2 "
         "data-fua=1 log-reserve=1024 log=1 log-display=1 q8b-usb=1 q8b-dpu=3")
@@ -25,7 +28,7 @@ PAGE = 4096
 SIZE = 10 << 30
 V2_PAGES = 26_806_988
 V2_SIZE = 109_801_422_848
-NATIVE_PAGES = 26_807_808
+NATIVE_PAGES = FULL.data_pages
 PRIVATE = "sensitive-fixture-never-echo"
 
 
@@ -78,10 +81,11 @@ def seal(window):
     struct.pack_into("<I", window, 284, zlib.crc32(window[:284]))
 
 
-def log(attempt=41, state=3, boot_id=100, detail="", message=b"startup", required=15, observed=15, *, v2=False):
+def log(attempt=41, state=3, boot_id=100, detail="", message=b"startup", required=15, observed=15, *,
+        v2=False, log_first=FULL.log_first):
     # Only materialize the prefix through the last committed sample.
     raw = bytearray((1025 + 4 * 16) * PAGE)
-    struct.pack_into("<8sIIQQ8I6I", raw, 0, b"SHLOG001", 5, 168, boot_id, 31237888,
+    struct.pack_into("<8sIIQQ8I6I", raw, 0, b"SHLOG001", 5, 168, boot_id, log_first,
                      8192, 1, 1024, len(message), 1025, 16, 447, 4, 6, 4, 0, 0, 0, 2)
     if not v2:
         struct.pack_into("<5I", raw, 120, 0, 65536, 0, 0, 65536)
@@ -94,6 +98,11 @@ def log(attempt=41, state=3, boot_id=100, detail="", message=b"startup", require
         row = (f"#slot {index} t={2 * index}s tag=\n" + detail + "\0[panic] stale\n").encode()
         raw[start:start + len(row)] = row
     return raw
+
+
+def ufs_geometry(layout):
+    return (f"[  1.240001]: Q8B UFS layout v3: lun0={layout.total} "
+            f"data={layout.data_pages} log={layout.log_first}\n").encode()
 
 
 def early(message, tail=b""):
@@ -143,7 +152,7 @@ class CaptureTests(unittest.TestCase):
         return SimpleNamespace(st_mode=stat.S_IFREG, st_size=sizes[path.name], st_dev=1,
                                st_ino=2, st_mtime_ns=3, st_ctime_ns=4)
 
-    def native_capture(self, name="first", detailed=False):
+    def native_capture(self, name="first", detailed=False, *, layout=FULL, message=b"startup"):
         resume = name == "next"
         attempt = 42 if resume else 41
         args = NATIVE_ARGS + (" log-sys=1" if detailed else "")
@@ -152,9 +161,10 @@ class CaptureTests(unittest.TestCase):
         files["XNU_PREBOOT.LOG"] = files["XNU_PREBOOT.LOG"].replace(b"Ramdisk: 0 bytes", b"Ramdisk: none")
         self.fat[name] = files
         detail = V2_DETAIL.replace("st=3 hdr=1", "st=2 hdr=0").replace("pres=2", "pres=0")
-        detail = detail.replace("26806988", str(NATIVE_PAGES))
-        self.inputs[name] = {"store.bin": superblock(xid=attempt),
-                             "logwin.bin": log(attempt, 2, attempt + 100, detail=detail if detailed else "", v2=True)}
+        detail = detail.replace("26806988", str(layout.data_pages))
+        self.inputs[name] = {"store.bin": superblock(xid=attempt, pages=layout.data_pages),
+                             "logwin.bin": log(attempt, 2, attempt + 100, detail=detail if detailed else "",
+                                               message=message, v2=True, log_first=layout.log_first)}
 
     def mtools(self, cmd, *, binary=False):
         files = self.fat[Path(cmd[cmd.index("-i") + 1]).parent.name]
@@ -218,6 +228,7 @@ class CaptureTests(unittest.TestCase):
         result = self.cli(*args)
         self.assertEqual((result["layout_version"], result["data_mode"], result["metadata_blocks"]),
                          (3, "native-apfs", 0))
+        self.assertEqual((result["geometry_source"], result["sector_count"]), ("legacy-ufs", FULL.total))
         self.assertEqual((result["page_first_lba"], result["pages"], result["xid"]), (4430080, NATIVE_PAGES, 42))
         self.assertEqual(result["data_counters"], {"wr": 22, "cm": 8})
         self.assertNotIn("added_pages", result)
@@ -227,6 +238,79 @@ class CaptureTests(unittest.TestCase):
                     superblock(pages=V2_PAGES), store(pages=V2_PAGES), bytes(PAGE)):
             with patch.dict(self.inputs["next"], {"store.bin": bad}):
                 self.cli(*args, passed=False)
+
+    def test_native_ufs_pair_binds_unrounded_capacity_and_data_samples(self):
+        count = (64 << 30) // PAGE + 13
+        layout = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=PAGE, total_blocks=count)
+        for name in ("first", "next"):
+            self.native_capture(name, detailed=True, layout=layout, message=ufs_geometry(layout))
+        args = ("--capture", "next", "--previous", "first")
+        result = self.cli(*args)
+        self.assertTrue(result["paired"])
+        self.assertEqual((result["geometry_source"], result["sector_size"], result["sector_count"]),
+                         ("boot-log", PAGE, count))
+        self.assertEqual((result["pages"], result["data_bytes"], result["log_lba"]),
+                         (layout.data_pages, layout.data_bytes, layout.log_first))
+        self.assertEqual(result["store_lba"] + result["pages"], result["log_lba"])
+        self.assertEqual(result["data_counters"], {"wr": 22, "cm": 8})
+        # The same log offset, APFS UUID and block count do not bind the physical tail.
+        other = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=PAGE, total_blocks=count + 1)
+        self.assertEqual(other.log_first, layout.log_first)
+        self.native_capture("next", layout=other, message=ufs_geometry(other))
+        self.assertIn("LUN 0", self.cli(*args, passed=False)["error"])
+
+    def test_native_ufs_geometry_must_match_receipt_nxsb_and_committed_rows(self):
+        layout = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=PAGE, total_blocks=(256 << 30) // PAGE)
+        self.native_capture(detailed=True, layout=layout, message=ufs_geometry(layout))
+        self.cli("--capture", "first")
+        inputs = self.inputs["first"]
+        with patch.dict(inputs, {"store.bin": superblock()}):
+            self.assertIn("NXSB", self.cli("--capture", "first", passed=False)["error"])
+        wrong_log = bytearray(inputs["logwin.bin"])
+        struct.pack_into("<Q", wrong_log, 24, FULL.log_first)
+        seal(wrong_log)
+        with patch.dict(inputs, {"logwin.bin": wrong_log}):
+            self.assertIn("SHLOG001", self.cli("--capture", "first", passed=False)["error"])
+        for before, after in ((f"pages={layout.data_pages}", f"pages={FULL.data_pages}"), ("pres=0", "pres=1")):
+            damaged = inputs["logwin.bin"].replace(before.encode(), after.encode(), 1)
+            with self.subTest(field=before), patch.dict(inputs, {"logwin.bin": damaged}):
+                self.assertIn("Data", self.cli("--capture", "first", passed=False)["error"])
+        self.native_capture(layout=layout)
+        self.cli("--capture", "first", passed=False)
+
+    def test_native_ufs_historical_fallback_never_masks_bad_geometry(self):
+        report = ufs_geometry(FULL)
+        count = f"lun0={FULL.total} ".encode()
+        historical = report.replace(count, b"")
+        self.native_capture(message=historical)
+        self.assertEqual(self.cli("--capture", "first")["geometry_source"], "legacy-ufs")
+        for bad in (report.replace(count, b"lun0=0 "), report.replace(count, b"lun0=4294967297 "),
+                    report.replace(b"lun0=", b"lun1="), report.replace(count, PRIVATE.encode()),
+                    report.replace(b"data=", b"data=1"), report.replace(b"log=", b"log=1"),
+                    historical.replace(b"data=", b"data=1"), report + report.replace(count, f"lun0={FULL.total + 1} ".encode()),
+                    historical.replace(b"Q8B UFS", b"Q8B NVMe")):
+            with self.subTest(message=bad):
+                self.native_capture(message=bad)
+                self.cli("--capture", "first", passed=False)
+
+    def test_native_ufs_uses_only_current_ring_bytes_across_wrap(self):
+        layout = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=PAGE, total_blocks=FULL.total + 269)
+        row = ufs_geometry(layout)
+        self.native_capture()
+        raw = self.inputs["first"]["logwin.bin"]
+        raw[PAGE + 100:PAGE + 100 + len(row)] = row  # Stale message past the committed end.
+        self.assertEqual(self.cli("--capture", "first")["geometry_source"], "legacy-ufs")
+        self.native_capture(layout=layout)
+        raw = self.inputs["first"]["logwin.bin"]
+        cap = 1024 * PAGE
+        split = row.index(b" data=")
+        raw[PAGE + cap - split:PAGE + cap] = row[:split]
+        raw[PAGE:PAGE + len(row) - split] = row[split:]
+        struct.pack_into("<I", raw, 44, cap)
+        struct.pack_into("<IIQ", raw, 148, 1, 0, cap + len(row) - split)
+        seal(raw)
+        result = self.cli("--capture", "first")
+        self.assertEqual((result["geometry_source"], result["sector_count"]), ("boot-log", layout.total))
 
     def test_auto_fixed_disk_capture_uses_installed_args_and_rejects_transport_leaks(self):
         self.native_capture()
@@ -256,17 +340,20 @@ class CaptureTests(unittest.TestCase):
         report = report.replace(b" q8b-boot=", b" q8b-rtc=0x6b359b000000000e q8b-nsid=0x00000007 q8b-boot=")
         files["XNU_PREBOOT.LOG"] = (b"[Q8BStart] storage=auto\r\n"
                                     b"Q8B RTC: utc=1798675200 counter=14 zone=2047\r\n" + report)
-        result = capture_verify.preboot(files, capture_verify.FULL, nsid=7)
+        layout = NvmeLayout(512, (256 << 30) // 512 + 13)
+        result = capture_verify.preboot(files, layout, nsid=7)
         self.assertEqual(result[:2], (41, False))
+        with self.assertRaises(capture_verify.Invalid):
+            capture_verify.preboot(files, FULL, nsid=7)
         for nsid in (None, 0, 1, 0xffffffff):
             with self.subTest(nsid=nsid), self.assertRaises(capture_verify.Invalid):
-                capture_verify.preboot(files, capture_verify.FULL, nsid=nsid)
+                capture_verify.preboot(files, layout, nsid=nsid)
         for before, after in ((b"counter=14", b"counter=15"), (b"q8b-nvme=1", b"q8b-disk=auto"),
                               (b" q8b-nvme=1", b""), (b"q8b-nsid=0x00000007", b"q8b-nsid=0x00000006")):
             invalid = files["XNU_PREBOOT.LOG"].replace(before, after)
             with self.subTest(before=before), patch.dict(files, {"XNU_PREBOOT.LOG": invalid}), \
                     self.assertRaises(capture_verify.Invalid):
-                capture_verify.preboot(files, capture_verify.FULL, nsid=7)
+                capture_verify.preboot(files, layout, nsid=7)
 
     def test_native_rejects_overlay_and_bad_header(self):
         self.native_capture()

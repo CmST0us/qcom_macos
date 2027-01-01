@@ -79,6 +79,7 @@ Candidates == {i \in DOMAIN Visible : Visible[i].path = Target.path}
 Device == Visible[CHOOSE i \in Candidates : TRUE]
 Pinned == Cardinality(Candidates) = 1 /\ Device = Target
 
+\* Archived J3 Q8BNVI01 install. StorageInstall covers Q8BINS02.
 \* Program issues a write. Readback confirms synchronization and comparison.
 \* Raw models the envelope of all non-header extents, including the last page.
 Order == <<"System", "ClearEarly", "ClearLog", "Invalidate", "Raw", "NXSB", "ESP", "Backup", "Primary">>

@@ -310,6 +310,17 @@ class ReleaseTests(unittest.TestCase):
 
 
 class MediaTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "The media builder uses POSIX directory locking")
+    def test_minimal_disk_advertises_ufs_only_with_wired_support(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            loader = root / "boot.efi"
+            loader.write_bytes(firmware(ufs=True) + "--storage ufs --disk ".encode("utf-16le"))
+            target = root / "minimal"
+            cli(BUILDER, "minimal", "--loader", loader, "--out", target, "--require-ufs", cwd=root)
+            with usb.open_release(target) as package:
+                self.assertEqual(package.metadata["installation_target"], usb.UNIVERSAL_TARGET)
+
     def test_rescue_and_both_install_modes_use_the_media_producer(self):
         system = bytes(4096) + b"System"
         system_sha = hashlib.sha256(system).hexdigest()

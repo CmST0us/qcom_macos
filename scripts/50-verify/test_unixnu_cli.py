@@ -148,10 +148,10 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(result("plan", "ufs-release")["storage"], "ufs")
         self.assertEqual(result("plan", "qemu-smoke", "--target", CPU)["storage"], "ufs")
         self.assertEqual(result("plan")["storage"], "nvme")
-        self.assertEqual(result("plan", "verify-release")["tasks"][-1]["name"], "verify-nvme-release")
-        self.assertIn("install-nvme.py", self.invoke("install", "--commands"))
+        self.assertEqual(result("plan", "verify-release")["tasks"][-1]["name"], "verify-release")
+        self.assertIn("Q8B-Install.zip install --storage nvme", self.invoke("install", "--commands"))
         self.assertIn("Q8B-Install.zip", self.invoke("update", "--storage", "ufs", "--commands"))
-        self.assertIn("--transport tcp", self.invoke("prepare", "--dry-run"))
+        self.assertIn("--transport edl", self.invoke("prepare", "--dry-run"))
         self.assertIn("--transport edl", self.invoke("prepare", "--transport", "edl", "--dry-run"))
         self.env["Q8B_STORAGE"] = "ufs"
         self.assertEqual(result("plan")["storage"], "ufs")
@@ -168,6 +168,12 @@ class UnixnuTests(unittest.TestCase):
         self.invoke("plan", success=False)
         self.invoke("target", "select", NATIVE, "--storage", "nvme")
         self.assertEqual(result("target", "show")["storage"], "nvme")
+
+    def test_release_without_an_archived_disk_fixture(self):
+        (self.root / "scripts/lib/legacy_ufs.py").unlink()
+        tasks = json.loads(self.invoke("plan", "release", "--storage", "both", "--json"))["tasks"]
+        self.assertEqual(tasks[-1]["name"], "os-package")
+        self.assertNotIn("legacy_ufs.py", json.dumps(tasks))
 
     def test_universal_boot_image_across_release_graphs(self):
         plans = {}
@@ -187,21 +193,22 @@ class UnixnuTests(unittest.TestCase):
                 self.assertEqual(plan, json.loads(self.invoke("plan", storage + "-release",
                                                              "--backend", "docker", "--json")))
             tasks = [row["name"] for row in plan["tasks"]]
-            for name in ("esp-image", "video-kernel", "userdata", "stage"):
+            for name in ("esp-image", "video-kernel", "userdata", "stage", "storage-installer", "os-package",
+                         "recovery-runtime", "recovery-reset", "recovery-media", "recovery-minimal", "recovery-rescue"):
                 self.assertEqual(tasks.count(name), 1)
-            self.assertEqual("edl-bundle" in tasks, storage != "nvme")
-            self.assertEqual("nvme-installer" in tasks, storage != "ufs")
-            self.assertEqual("apfs-data" in tasks, storage != "nvme")
-            self.assertEqual("os-package" in tasks, storage != "nvme")
+            self.assertTrue({"edl-bundle", "apfs-data", "nvme-installer", "ram-fastboot"}.isdisjoint(tasks))
             boot = next(row for row in plan["tasks"] if row["name"] == "esp-image")
             self.assertIn("--auto-storage", boot["command"])
             self.assertNotIn("--nvme", boot["command"])
             self.assertEqual(boot["outputs"][0], plan["esp"])
         self.assertEqual({plan["esp"] for plan in plans.values()}, {plans["both"]["esp"]})
         self.assertEqual(set(plans["both"]["releases"]), {"ufs", "nvme"})
+        self.assertEqual(plans["ufs"]["tasks"], plans["nvme"]["tasks"])
+        self.assertEqual(plans["both"]["tasks"], plans["nvme"]["tasks"])
+        self.assertEqual(len(set(plans["both"]["installers"].values())), 1)
         self.assertEqual(plans["both"], json.loads(self.invoke("plan", "nvme-release", "ufs-release",
                                                              "--backend", "docker", "--json")))
-        self.assertEqual(plans["both"], json.loads(self.invoke("plan", "os-release", "nvme-release",
+        self.assertEqual(plans["nvme"], json.loads(self.invoke("plan", "os-release", "nvme-release",
                                                              "--backend", "docker", "--json")))
         self.assertEqual(plans["nvme"], json.loads(self.invoke("plan", "release", "--storage", "nvme",
                                                                "--target", "q8b_macos27_edl_adreno",
@@ -223,6 +230,21 @@ class UnixnuTests(unittest.TestCase):
         self.env["Q8B_DL_DIR"] = "shared downloads"
         self.assertEqual(json.loads(self.invoke("plan", "--json"))["downloads"], "shared downloads")
 
+    def test_native_layout_uses_the_actual_last_lba(self):
+        unbound = json.loads(self.invoke("ufs-layout"))
+        self.assertEqual(unbound["geometry"], "probe")
+        self.assertNotIn("total_sectors", unbound)
+        for medium, sector, count in (("ufs", 4096, 67_108_875), ("nvme", 512, 1_000_215_216)):
+            with self.subTest(medium=medium):
+                layout = json.loads(self.invoke("layout", "--storage", medium, "--disk", f"{sector}:{count}"))
+                self.assertEqual(layout["backup_header_lba"], count - 1)
+                efi, system, data, log = layout["partitions"]
+                self.assertEqual(efi["first_lba"] * sector, 1 << 20)
+                self.assertEqual(system["last_lba"] + 1, data["first_lba"])
+                self.assertEqual(data["last_lba"] + 1, log["first_lba"])
+                self.assertEqual(data["sectors"] * sector, layout["data_bytes"])
+        self.invoke("layout", "--storage", "ufs", "--disk", "512:250000000", success=False)
+
     def test_installer_receives_only_explicit_arguments(self):
         # The stub prints argv, including spaces and quotes, and can never touch hardware.
         kit = self.root / "local kit"
@@ -234,12 +256,14 @@ class UnixnuTests(unittest.TestCase):
         args = ["--install-dir", "local kit"]
         install = self.invoke("os-install", *args, "--media", media)
         self.assertEqual(install.splitlines()[0], "[target] radxa-q8b-macos  storage=ufs")
-        self.assertEqual(json.loads(install.splitlines()[-1]), ["--install", "--dry-run", "--media", media])
+        self.assertEqual(json.loads(install.splitlines()[-1]),
+                         ["install", "--storage", "ufs", "--transport", "edl", "--media", media, "--dry-run"])
         update = self.invoke("os-update", "--yes", "--location", "test-port", *args)
-        self.assertEqual(json.loads(update.splitlines()[-1]), ["--update", "--yes", "--location", "test-port"])
+        self.assertEqual(json.loads(update.splitlines()[-1]),
+                         ["update", "--storage", "ufs", "--transport", "edl", "--location", "test-port", "--yes"])
         preview = self.invoke("os-install", *args, "--commands", "--media", media)
         self.assertIn("local kit/Q8B-Install.zip", shlex.split(preview))
-        self.assertEqual(shlex.split(preview)[-1], media)
+        self.assertEqual(shlex.split(preview)[-2:], [media, "--dry-run"])
 
     def test_nvme_device_commands_are_isolated_from_ufs_install_flags(self):
         self.env["FLASH_ARGS"] = "--yes --location stale"
@@ -248,7 +272,7 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(install[3:5], ["scripts/40-deploy/install-nvme.py", "install"])
         self.assertEqual(install[install.index("--esp") + 1],
                          json.loads(self.invoke("plan", "--storage", "nvme", "--json"))["esp"])
-        self.assertEqual(install[-3:], ["--dry-run", "--data-image", image])
+        self.assertEqual(install[-3:], ["--data-image", image, "--dry-run"])
         self.assertNotIn("--yes", install)
         self.assertNotIn("stale", install)
         capture = shlex.split(self.invoke("nvme-capture", "--commands", "--location", "board",
@@ -277,7 +301,7 @@ class UnixnuTests(unittest.TestCase):
     def test_installation_mode_and_channel_do_not_change_the_disk(self):
         tcp = ("--tcp", "192.0.2.10", "--disk", "512:1000215216:" + "12" * 32)
         edl = ("--location", "port")
-        for action in ("install", "update"):
+        for action in ("install", "update", "repair"):
             for disk in ("nvme", "ufs"):
                 base = (action, "--storage", disk, "--commands")
                 self.assertEqual(self.invoke(*base), self.invoke(disk + "-" + action, "--commands"))
@@ -285,24 +309,29 @@ class UnixnuTests(unittest.TestCase):
                 write = shlex.split(self.invoke(*base, "--transport", "edl", *edl, "--yes"))
                 self.assertIn("--yes", write)
                 self.assertIn("port", write)
-                self.assertEqual("--loader" in write, disk == "nvme")
+                self.assertNotIn("--loader", write)
+                self.assertTrue(write[3].endswith("/Q8B-Install.zip"))
+                self.assertEqual(write[4:9], [action, "--storage", disk, "--transport", "edl"])
                 self.invoke(*base, "--transport", "edl", *tcp, success=False)
                 self.invoke(*base, "--transport", "tcp", *edl, success=False)
             self.invoke(action, "--storage", "both", "--commands", success=False)
-            self.invoke(action, "--storage", "ufs", *tcp, "--commands", success=False)
-            self.invoke(action, "--storage", "nvme", "--media", "system.xz", "--commands", success=False)
-            self.invoke(action, "--storage", "nvme", "--yes", "--commands", success=False)
+            ufs = self.invoke(action, "--storage", "ufs", "--tcp", tcp[1], "--disk",
+                              "4096:67108864:" + "12" * 32, "--commands")
+            self.assertIn("--transport tcp", ufs)
+            self.assertIn("--media system.xz", self.invoke(action, "--storage", "nvme", "--media", "system.xz",
+                                                           "--commands"))
+            self.assertIn("--transport edl", self.invoke(action, "--storage", "nvme", "--yes", "--commands"))
             network = self.invoke(action, "--storage", "nvme", "--transport", "tcp", *tcp, "--commands")
             self.assertNotIn("--loader", network)
             self.assertIn("--dry-run", network)
-        self.invoke("prepare", "--storage", "ufs", "--transport", "tcp", "--dry-run", success=False)
+        self.assertIn("--transport tcp", self.invoke("prepare", "--storage", "ufs", "--transport", "tcp", "--dry-run"))
         self.invoke("install", "--storage", "ufs", "--data-image", "data.simg", "--commands", success=False)
         self.invoke("update", "--storage", "nvme", "--data-image", "data.simg", "--commands", success=False)
         local = self.invoke("update", "--storage", "nvme", "--transport", "tcp", "--commands")
         self.assertIn("--dry-run", local)
         self.assertNotIn("--loader", local)
         for bad in (("--storage", "nvme", "--storage", "ufs"), ("--storage", "ufs", "--release-dir", "old"),
-                    ("--storage", "nvme", "--install-dir", "old"),
+                    ("--storage", "nvme", "--install-dir", "kit", "--release-dir", "old"),
                     ("--storage", "nvme", "--transport", "edl", "--transport", "tcp", *tcp),
                     ("--storage", "nvme", *tcp, "--board-ip", "192.0.2.11"),
                     ("--storage", "nvme", *edl, "--location", "other")):
@@ -329,7 +358,9 @@ class UnixnuTests(unittest.TestCase):
             self.assertIn("--ram-manifest vendor/bsp.json", launch)
             self.assertNotIn("--loader", launch)
             cable = self.invoke("install", *flags, "--transport", "cable")
-            self.assertIn("--loader", cable)
+            self.assertIn("Q8B-Install.zip install", cable)
+            self.assertIn("--transport cable", cable)
+            self.assertNotIn("--loader", cable)
             self.assertNotIn("--ram-efi", cable)
             self.invoke("update", *flags, *ram, success=False)
             self.invoke("install", *flags, *ram, "--location", "other", success=False)

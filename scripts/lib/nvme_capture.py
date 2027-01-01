@@ -20,7 +20,7 @@ import zlib
 from apfs_partition import validate_superblock
 from nvme_install import _Target
 from nvme_layout import NvmeLayout
-from ufs_layout import ALIGN, BLOCK, FULL
+from ufs_layout import ALIGN, BLOCK
 
 
 def _resident_reader():
@@ -68,9 +68,8 @@ def _preboot(image, layout):
     if not match or int(match[1]) >= 0xffffffff:
         raise ValueError("Q8BStart NVMe namespace, geometry or acknowledgement mismatch")
     nsid = int(match[1])
-    # Check the generated namespace argument against the independently
-    # recorded ESP parent. FULL supplies the native APFS and log policy.
-    attempt, accepted, _ = RESIDENT["preboot"](files, FULL, nsid=nsid)
+    # Bind the handoff to the same namespace used for both GPTs and the NXSB.
+    attempt, accepted, _ = RESIDENT["preboot"](files, layout, nsid=nsid)
     if int(match[2]) != accepted:
         raise ValueError("NVMe boot acknowledgement mismatch")
     return files["BOOT_FAIL.CNT"], attempt, accepted, nsid

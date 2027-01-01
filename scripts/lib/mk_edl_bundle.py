@@ -18,7 +18,7 @@ from pathlib import Path
 import board_config
 import resident_package_policy
 from artifact_publish import file_revision, publication, write_receipt
-from ufs_layout import ARCHIVE, BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, LOADER, NO_PATCH, TOOL_PINS
+from ufs_layout import ARCHIVE, BLOCK, DATA_IMAGE, LAYOUT_VERSION, LOADER, NO_PATCH, TOOL_PINS
 from mk_esp_image import (AUTO_STORAGE_MARKER, NVME_LICENSE, adreno_metadata, image_config, read_adreno_esp,
                           run_mtools, sha256_file)
 
@@ -93,7 +93,7 @@ def build_gpt_4k(total_sectors: int, efi_first: int, efi_last: int, ud_first: in
 
 def write_rawprogram_and_patch(out_dir: Path, sector: int, total_sectors: int, efi_first: int, esp_sectors: int,
                                ud_first: int, ud_img_sectors: int, bootlog_blocks: int, earlylog_lba: int):
-    # BootLog block 0 sits at (NUM_DISK_SECTORS - 256 - bootlog_blocks) == 31237888 for 31246336-sector LUN 0
+    # BootLog block 0 sits at (NUM_DISK_SECTORS - 256 - bootlog_blocks) in this archived layout.
     bootlog_back_offset = 256 + bootlog_blocks
     raw_xml = f'''<?xml version="1.0" ?>
 <data>
@@ -392,29 +392,35 @@ try:
 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
     raise SystemExit(f"Q8B EFI rescue failed: {error}")
 PY
-'''.replace("@SIZES@", repr({p["label"]: p["sectors"] * BLOCK for p in FULL.partitions()}))
+'''
 
 PROJECT = Path(__file__).resolve().parents[2]
 INSTALL_SCRIPTS = {
     "install-ufs.py": PROJECT / "scripts/40-deploy/install-ufs.py",
     "q8b_edl.py": PROJECT / "scripts/lib/q8b_edl.py",
     "ufs_layout.py": PROJECT / "scripts/lib/ufs_layout.py",
+    "legacy_ufs.py": PROJECT / "scripts/lib/legacy_ufs.py",
     "ufs_sparse.py": PROJECT / "scripts/lib/ufs_sparse.py",
     "apfs_partition.py": PROJECT / "scripts/lib/apfs_partition.py",
 }
 
 
 def install_files():
+    from legacy_ufs import FULL
+
+    sizes = {p["label"]: p["sectors"] * BLOCK for p in FULL.partitions()}
     primary, backup = FULL.gpt()
     return {"gpt_main0.bin": primary, "gpt_backup0.bin": backup, "zero_4k.bin": bytes(BLOCK),
             "rawprogram0.xml": FULL.xml(first_install=False),
             "rawprogram-install.xml": FULL.xml(first_install=True), "patch0.xml": NO_PATCH,
-            "flash-edl.sh": INSTALL_EDL_SH.encode(), "flash-fastboot.sh": INSTALL_FASTBOOT_SH.encode(),
+            "flash-edl.sh": INSTALL_EDL_SH.encode(),
+            "flash-fastboot.sh": INSTALL_FASTBOOT_SH.replace("@SIZES@", repr(sizes)).encode(),
             **{name: path.read_bytes() for name, path in INSTALL_SCRIPTS.items()}}
 
 
 def write_install_files(directory, data_image):
     from apfs_partition import validate_image
+    from legacy_ufs import FULL
 
     shutil.copyfile(data_image, directory / DATA_IMAGE)
     validate_image(directory / DATA_IMAGE, FULL.data_pages)
@@ -444,7 +450,11 @@ def validate_native_storage(data, *, nvme=False, release=False):
     if not isinstance(data, dict) or (nvme and release):
         raise ValueError("Expected storage metadata for the selected installation medium")
     auto = data.get("transport") == "auto"
-    expected = FULL.store() if release or not (auto or nvme) else {"data_mode": "native-apfs"}
+    if release or not (auto or nvme):
+        from legacy_ufs import FULL
+        expected = FULL.store()
+    else:
+        expected = {"data_mode": "native-apfs"}
     if auto or nvme:
         expected["transport"] = "auto" if auto else "nvme"
     digests = {"kernel_sha256", "os_sha256"} if release else {"kernel_sha256"}
@@ -579,6 +589,8 @@ def main() -> int:
 
 
 def build_bundle(args, staged):
+    from legacy_ufs import FULL
+
     cfg = board_config.ufs_config(image_config(args.config, args.dpu))
     layout = cfg["Q8B_FLASH_LAYOUT"]
     profile = cfg["Q8B_BOOT_PROFILE"]

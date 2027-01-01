@@ -13,7 +13,8 @@ import zlib
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from nvme_layout import NvmeLayout  # noqa: E402
-from ufs_layout import BLOCK, EFI_ID, FULL  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import BLOCK, EFI_ID  # noqa: E402
 
 
 UNAVAILABLE, UFS, NVME = range(3)

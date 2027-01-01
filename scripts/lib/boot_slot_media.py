@@ -17,13 +17,13 @@ from nvme_install import _check_inputs, _digest, _revision
 import recovery_fat as fat
 import recovery_usb
 from shngroot import IMAGE_SHA256
-from ufs_layout import BLOCK, FULL
+from ufs_layout import BLOCK, EFI_BLOCKS
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 VERIFIER = runpy.run_path(str(SCRIPTS / "50-verify/verify-resident-release.py"))
 BUILD = bytes.fromhex(IMAGE_SHA256)
-ESP_BYTES = FULL.efi_blocks * BLOCK
+ESP_BYTES = EFI_BLOCKS * BLOCK
 SLOT_BYTES = 192 << 20
 SLOTS = ("EFI/Q8B/SLOT0.BIN", "EFI/Q8B/SLOT1.BIN")
 STATES = ("EFI/Q8B/STATE0.BIN", "EFI/Q8B/STATE1.BIN")

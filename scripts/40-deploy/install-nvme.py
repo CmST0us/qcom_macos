@@ -16,10 +16,10 @@ sys.path.insert(0, str(ROOT / "scripts/lib"))
 from apfs_partition import HEADER, MAX_IMAGE, validate_image, validate_superblock  # noqa: E402
 from mk_edl_bundle import unique_object, validate_esp_receipt  # noqa: E402
 from mk_esp_image import sha256_file  # noqa: E402
-from nvme_edl import NvmeFirehose  # noqa: E402
+from storage_firehose import NvmeFirehose  # noqa: E402
 from nvme_install import _Target, _check_inputs, _open_input, _revision, deploy  # noqa: E402
 from shngroot import IMAGE_SHA256  # noqa: E402
-from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, FULL  # noqa: E402
+from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, EFI_BLOCKS, ROOT_BLOCKS  # noqa: E402
 from ufs_sparse import CHUNK  # noqa: E402
 
 
@@ -34,7 +34,7 @@ def verify_esp(esp, *, verifier=None):
     if verifier is None:
         verifier = runpy.run_path(RELEASE_VERIFIER)
     receipt = esp.with_suffix(".json")
-    size = FULL.efi_blocks * BLOCK
+    size = EFI_BLOCKS * BLOCK
     before = {esp: _revision(esp, size), receipt: _revision(receipt)}
     with _open_input(receipt, before[receipt]) as stream:
         info = json.load(stream, object_pairs_hook=unique_object)
@@ -48,7 +48,7 @@ def verify_esp(esp, *, verifier=None):
 
 
 def verify_media(system, esp, *, full_hash):
-    before = {system: _revision(system, FULL.root_blocks * BLOCK)}
+    before = {system: _revision(system, ROOT_BLOCKS * BLOCK)}
     verifier = runpy.run_path(RELEASE_VERIFIER)
     esp_inputs, expected = verify_esp(esp, verifier=verifier)
     before.update(esp_inputs)
@@ -130,8 +130,8 @@ def wait_for_listener():
 
 
 def run_tcp(args, before, pages):
-    from nvme_stream import build_plan
-    from nvme_tcp import target, transfer
+    from storage_plan import build_plan
+    from storage_tcp import target, transfer
 
     layout, fingerprint = target(args.tcp, args.disk, args.peer_ip)
     progress(f"J3 {layout.sector_count} × {layout.sector_size} B, Data {layout.data_bytes} bytes")

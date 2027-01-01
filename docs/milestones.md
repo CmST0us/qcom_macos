@@ -1120,7 +1120,7 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 长测退出时有序重启先进入 `0f2e0cab`，该次预引导日志记录 `ack=1`。独立配对使用 `0f2e0cab` 和断电后的 `0f2e0cac`，两轮 `write_errors=0`。原样本和最后一轮文件均为 33,554,432 字节，`cmp` 返回 0，轮次文件为 236。稀疏文件编号 89018、末尾内容摘要与实际占用均保留。随后在文件编号 88562 上追加 13 字节并改名，删除独立标记，保存新摘要。更新装机镜像前后 4096 字节 NXSB 逐字节相同。`0f3e4c78` 登录后原样本和更名文件的 SHA-256 均通过，后者长度为 33,554,445 字节，编号 88562、UID 501、权限 `0640` 一致，删除结果保留，高偏移内容复核通过。
 
-**可复现的有线入口。** [安装器](../firmware/installer/nvme_install.c)从 Shell 只读识别 J3，通过控制器身份、路径、几何和两份原 GPT 绑定[主机计划](../scripts/lib/nvme_stream.py)。实机同容量的首装预演共 2,176 条。与首次台架程序的记录数差异来自 APFS RAW 分片大小。保留数据的更新共 2,165 条，前 2,101 条只读，最后 64 条只覆盖 EFI。详细命令见 [J3 NVMe 安装与更新](../README.md#j3-nvme-系统盘)。
+**可复现的有线入口。** [安装器](../firmware/installer/nvme_install.c)从 Shell 只读识别 J3，通过控制器身份、路径、几何和两份原 GPT 绑定[主机计划](../scripts/lib/storage_plan.py)。实机同容量的首装预演共 2,176 条。与首次台架程序的记录数差异来自 APFS RAW 分片大小。保留数据的更新共 2,165 条，前 2,101 条只读，最后 64 条只覆盖 EFI。详细命令见 [J3 NVMe 安装与更新](../README.md#j3-nvme-系统盘)。
 
 **分块与写入回报。** SN530 实测每条命令上限为 108 个 4 KiB 块。对命令上限更小的控制器，APFS 按驱动缓冲和 MDTS 中的较小值分块，逐命令累计已完成字节数。8 KiB 上限的模拟盘在 16 KiB 请求的第二条命令失败时返回 8,192 字节已完成。NVMe 写命令统一要求 FUA，写缓存状态与实际策略一致。
 
@@ -1549,3 +1549,39 @@ QEMU 使用 TCP 代替 USB，执行同一份[分区与写入逻辑](../firmware/
 | 正式版 `0f6924ab` | 正式 EFI 恢复后只读串口。蓝牙 `ready=1 open=1 hci=13 vendor=2 tx=829 rx=1832 reset=1 version=1 fail=0`。Wi-Fi 在信道 11 自动加入，`joins=1 state=5 result=0 link=1 port=1`。TC9563 端口 1 为 1000 Mb/s。启动回执 `ready=9 rounds=10 observed=15 data=2 hdr=0 uptime=18`。 |
 
 正式 ESP SHA-256 为 `6cdc8ba0dbf707c8054fe6d9ca38792dc46fc871038b1f9c65c7dd427e7b7b42`，装机 ESP 为 `4b3012bc82a846b3c582ae61ae09cc7c6082f3d4c60d3282ecb31e6835fefd7f`。[复现命令](./ethernet-wifi-bluetooth.md#用-corebluetooth-验证-gatt-双向读写)使用项目专用服务。本轮验证的是 BLE 连接和 GATT 收发。键鼠配对、跨启动记忆与自动重连、耳机音频和通话仍待实机验证。
+
+## 双介质通用安装包与动态分区
+
+2027-01-02，上海时间。`radxa-q8b-macos` 的 [release 构建图](../scripts/lib/build_plan.py) 生成一套适用于 UFS LUN 0 和 J3 NVMe 的交付物。正式安装时选择目标盘和传输通道。首装根据实际几何生成 GPT，板端 Recovery 快速格式化 APFS 并恢复初始目录。同版更新和修复按原盘 GPT、System 和 NXSB 确认目标，只写 EFI。操作方法见[安装与更新](../README.md#安装与更新)。
+
+### 本次构建
+
+执行 `./unixnu build release --backend host` 与 `./unixnu build verify-release --storage both --backend host`。主机交付目录为 `./out/install/q8b-macos27/`，完整安装盘、最小联网盘和修复盘位于 `./out/recovery/`。以下摘要对应本次构建。
+
+| 文件 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `Q8B-Install.zip` | 153,099,275 | `b1e79c298c9f068cba8b70fea412cae0e0bf9b941c432849046ee94af26cf5df` |
+| System 稀疏 XZ | 12,418,360,244 | `e82ffb8e0d2773fdf4548d59312d50cd28f7227db1c40a1a4fcac47b9f412fe8` |
+| `Q8BInstall.efi` | 35,328 | `331abc4c62cb6f05808b750beba10f7c957238300fae25e627bdb2556a4e096b` |
+| `Q8BResetData.efi` | 165,569,024 | `6a7ef40d5082dfb55315915d7096cced9a6632b4223d8630460f4f9b603c9bc6` |
+| 正式 `esp.img` | 536,870,912 | `6b979d0d3fd0e846b156e03a0cb8a8b07dd4ffe6178bc63b34f7c13dfb35ea36` |
+| 完整安装盘 | 18,344,837,120 | `50fdb9b1cd138104fa80253687881833645684d6216b1b1a26437725fe642527` |
+
+三类 USB 介质均通过制盘工具的 `--verify-only`。ZIP、完整盘和修复盘引用相同的正式 ESP，启动参数为 `q8b-disk=auto`，包括有线、Wi-Fi 和蓝牙运行组件。ZIP 内含 67,168 字节的 `SYSTEM.IDX` 及两套首装 FAT 差异。固定容量的双 GPT、写盘 XML、预制 Data 镜像和独立 RAM Fastboot 均在通用包之外。
+
+### 容量与通道验收
+
+在缺少归档容量样本的临时检出中展开正式构建图。另在禁止加载 `legacy_ufs` 的进程内以 `ufs`、`nvme` 和 `both` 分别展开 22 个任务，核对实际 System、ESP、板端制卷程序、系统索引和 USB 发布清单。macOS 可独立运行 ZIP。断网 Linux 容器仅挂载只读交付目录，完成两种介质的 TCP4 首装预演、UFS 线刷预演、NVMe EDL 更新预演与 UFS TCP4 修复预演。
+
+| 预演目标 | 原生扇区数 × 字节 | 备 GPT 表头 LBA | APFS Data 字节 |
+| --- | ---: | ---: | ---: |
+| 非整 MiB 的 UFS 样本 | 67,108,877 × 4,096 | 67,108,876 | 256,697,696,256 |
+| 原 UFS 几何 | 31,246,336 × 4,096 | 31,246,335 | 109,804,781,568 |
+| SN530 几何 | 1,000,215,216 × 512 | 1,000,215,215 | 493,929,627,648 |
+
+- [TCP4 模拟](../scripts/50-verify/verify-qemu-nvme-installer.py) 通过 V2 UFS 4096 B 与 NVMe 512 B，以及历史 J3 V1 的 512 B 和 4Kn。V2 每盘首装处理 2,166 条记录，核对双 GPT 和同盘制卷入口。更新和同版修复各处理 2,165 条记录。测试镜像仅一片 EFI 有差异，每次维护传输 8 MiB，保留的 Data 逐字节匹配。错盘、介质不符、无效 NXSB、待完成的制卷事务以及 System 损坏均按预期中止。
+- [EDL 模拟](../scripts/50-verify/test_storage_edl.py) 覆盖两种介质、无 XZ 时的同版复用、传输合并、备表先行、维护只写 EFI、制卷未完成、设备变化及回读错误。
+- [引导与恢复](../scripts/50-verify/verify-qemu-boot-health.py) 使用同一 ESP 互换双盘启动优先级，非目标盘的 ESP 与日志摘要保持一致。六组 NVMe 几何完成 18 次 DarwinBoot 交接。512 B 和 4Kn 的恢复流程覆盖损坏输入、备 GPT 发布中断、制卷交接重试和保留 Data。
+- [StorageInstall](../specs/tla/StorageInstall.tla) 生成 12,640 个状态，11,172 个不同状态。共 25 个 TLA+ 模型及代码一致性检查通过。
+
+QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模拟的 APFS 首块检验，实际制卷记录见 [SN530](#j3-的-apfs-快速格式化)和[原容量 UFS](#ufs-正式-usb-c-线刷)。本轮真机保持原运行状态。原厂 UEFI 的 UFS 识别、刷新和 V2 完整安装，直连 NVMe 的 Firehose 支持，以及新版首装后的建账和登录均待实板验收。

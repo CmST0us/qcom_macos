@@ -8,7 +8,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 import verify_tla_conformance as tla  # noqa: E402
-from verify_storage_recovery import check_boot_slot_update, check_recovery_data_reset  # noqa: E402
+from verify_storage_recovery import check_boot_slot_update, check_recovery_data_reset, check_storage_receiver  # noqa: E402
 
 
 class StorageRecoveryTests(unittest.TestCase):
@@ -23,7 +23,27 @@ class StorageRecoveryTests(unittest.TestCase):
         health = "board/package/Q8BSlotHealth.h"
         media = "firmware/recovery/media.c"
         menu = "firmware/recovery/menu.c"
+        installer = "firmware/installer/nvme_install.c"
+        plan = "firmware/installer/nvme_plan.h"
         cases = (
+            (tla.check_storage_install, "specs/tla/StorageInstall.cfg", "WriteBoundary", r"\* WriteBoundary"),
+            (tla.check_cable_install, "specs/tla/CableInstall.cfg", "Resolves", "Resolves\nCHECK_DEADLOCK FALSE"),
+            (check_storage_receiver, plan, "header->medium != medium", "0"),
+            (check_storage_receiver, plan, "commit != root_parts + 1", "commit < root_parts + 1"),
+            (check_storage_receiver, plan, "parts + root_parts, data_lba - scale", "parts + root_parts, data_lba"),
+            (check_storage_receiver, installer, "if (job.mode != NVME_PLAN_INSTALL) return 0;", ""),
+            (check_storage_receiver, installer, "if (part->op == NVME_PLAN_CHECK) return EFI_DEVICE_ERROR;", ""),
+            (check_storage_receiver, installer, "written += part->size;",
+             "TRY(blocks(data_lba, NVME_PLAN_BLOCK, data, 1));\n    written += part->size;"),
+            (check_storage_receiver, installer, "else TRY(data_check(0));", ""),
+            (tla.check_storage_install, "scripts/lib/storage_edl.py", "for batch in efi_batches:",
+             'target.put("extra", store, bytes(BLOCK))\n    for batch in efi_batches:'),
+            (tla.check_storage_install, "scripts/lib/storage_kit.py",
+             "materialize(esp, work / HANDOFF, prepared, session=session)", "pass"),
+            (tla.check_storage_install, "scripts/lib/storage_tcp.py", "if written != actual:", "if False:"),
+            (tla.check_cable_install, "scripts/lib/cable_fastboot.py", '_expect(client, "Q8B-session", session)', ""),
+            (tla.check_cable_install, "firmware/fastboot/usb/cable.c", "fsync(system_fd)", "0"),
+            (tla.check_cable_install, media, "REQUIRE(consumed);", ""),
             (check_boot_slot_update, "firmware/recovery/media.c",
              "REQUIRE(recovery_slot_index_digest(dir, m->boot_index, sealed.checksum))", "REQUIRE(1)"),
             (check_boot_slot_update, "firmware/recovery/media.c",
@@ -73,6 +93,10 @@ class StorageRecoveryTests(unittest.TestCase):
              'if (nvme && !media.verified) return "FASTBOOT_NVME_MEDIA";', ""),
             (check_recovery_data_reset, menu, "disk && disk->recovery_pending && !pending", "0"),
             (check_recovery_data_reset, menu, "disk && !interrupted && (offline", "disk && (offline"),
+            (check_recovery_data_reset, menu, "[Q8B_RECOVERY_RESET_DATA] = disk &&",
+             "[Q8B_RECOVERY_RESET_DATA] = j3 &&"),
+            (check_recovery_data_reset, installer, "if (status == EFI_NOT_FOUND) {\n        *marker = NULL;",
+             "if (status == EFI_NOT_FOUND && !selected->ufs) {\n        *marker = NULL;"),
             (check_recovery_data_reset, menu, 'u"RESET", 0)', 'u"Y", 0)'),
             (check_recovery_data_reset, media, "TRY(check_reset_esp(bs, loaded->DeviceHandle));", ""),
             (check_recovery_data_reset, media, "if (found == EFI_NOT_FOUND) continue;", "if (found) continue;"),
@@ -144,6 +168,34 @@ class StorageRecoveryTests(unittest.TestCase):
                 focus = rf'original = 0 /\ scenario = <<"{event}", 2>>'
                 self.counterexample("BootSlotUpdate", focus, before, after, invariant)
 
+    def test_storage_counterexamples(self):
+        cases = (
+            ("repair", "TCP4", "OK", "span |-> Record(step).span", "span |-> Data", "WriteBoundary"),
+            ("install", "TCP4", "WrongApproval",
+             r'IF fault \in {"Disconnect", "ChangedInputs", "WrongApproval",',
+             r'IF fault \in {"Disconnect", "ChangedInputs",', "Publication"),
+            ("update", "EDL", "FinalNXSB", r'IF fault \in {"FinalGPT", "FinalNXSB", "FinalGuard"}',
+             "IF FALSE", "Acceptance"),
+        )
+        for mode, transport, fault, before, after, invariant in cases:
+            with self.subTest(mode=mode, fault=fault):
+                focus = (rf'mode = "{mode}" /\ transport = "{transport}" '
+                         rf'/\ scenario = <<"{fault}", "Session">>')
+                self.counterexample("StorageInstall", focus, before, after, invariant)
+
+    def test_cable_counterexamples(self):
+        cases = (
+            ("Firehose", "WrongSession", "Reconnect", r'IF fault \in {"WrongSession", "WrongStorage"}',
+             "IF FALSE", "Handoff"),
+            ("V2", "Overrun", "Format", "IF Request # Range(phase)", "IF FALSE", "WriteBoundary"),
+            ("V2", "Cut", "Finish", 'Move(IF Job = "READY" THEN "Finish" ELSE "Delete")',
+             'Move("Prepare")', "FinishOnce"),
+        )
+        for entry, fault, site, before, after, invariant in cases:
+            with self.subTest(entry=entry, fault=fault):
+                focus = rf'entry = "{entry}" /\ scenario = <<"{fault}", "{site}">>'
+                self.counterexample("CableInstall", focus, before, after, invariant)
+
     def test_reset_counterexamples(self):
         cases = (
             ("Empty", "SlotFiles", "Probe", r'fault \notin {"SlotFiles", "ESPReadFail"}', "TRUE", "MediaBinding"),
@@ -162,6 +214,18 @@ class StorageRecoveryTests(unittest.TestCase):
             with self.subTest(initial=initial, fault=fault):
                 focus = (rf'sector = 4096 /\ initial = "{initial}" /\ request = "Reset" '
                          rf'/\ scenario = <<"{fault}", "{site}">>')
+                self.counterexample("RecoveryDataReset", focus, before, after, invariant)
+
+    def test_ufs_reset_requires_its_own_confirmation_and_no_cable_marker(self):
+        cases = (
+            ("ReadyMarker", "Open", 'fault = "ReadyMarker" -> Move("Cable")',
+             'fault = "ReadyMarker" -> Move("Probe")', "MarkerRouting"),
+            ("WrongMedium", "Menu", "IF Reply = Required", "IF TRUE", "ExplicitConsent"),
+        )
+        for event, site, before, after, invariant in cases:
+            with self.subTest(event=event):
+                focus = (r'Ufs /\ initial = "Empty" /\ request = "Reset" '
+                         rf'/\ scenario = <<"{event}", "{site}">>')
                 self.counterexample("RecoveryDataReset", focus, before, after, invariant)
 
     def test_boot_guard_counterexamples(self):

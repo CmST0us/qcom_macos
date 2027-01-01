@@ -3,8 +3,8 @@
 // Included by RootLayout.h only for the isolated Recovery kernel.
 namespace q8bRecovery {
 static_assert (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Recovery transaction byte order");
-static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystem.last &&
-               Q8B_RECOVERY_TXN_BLOCK + 1 == q8bV3::kData.first, "Recovery guard page");
+static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystemLast &&
+               Q8B_RECOVERY_TXN_BLOCK + 1 == q8bV3::kDataFirst, "Recovery guard page");
 
 // Set once before controller startup. A zero attempt is the GPT-only trial.
 struct Boot {
@@ -148,7 +148,7 @@ static bool matchesDisk (uint8_t *scratch)
   if (!validGeometry () || prepared.nsid != boot.nsid ||
       prepared.sector != (boot.nsid ? gNvme.sectorBytes : q8bV3::kBlockBytes) ||
       prepared.sectors != (boot.nsid ? gNvme.sectorCount : q8bV3::lunBlocks) ||
-      prepared.first != q8bV3::kData.first || prepared.blocks != q8bV3::dataBlocks () ||
+      prepared.first != q8bV3::kDataFirst || prepared.blocks != q8bV3::dataBlocks () ||
       (!boot.nsid && hostLun0Blocks () != q8bV3::lunBlocks) || !matchesController ()) return false;
   const size_t primary = q8bV3::kTableBytes + 2 * prepared.sector;
   const size_t backup = q8bV3::kTableBytes + prepared.sector;

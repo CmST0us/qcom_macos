@@ -14,7 +14,8 @@ import mk_edl_bundle as edl  # noqa: E402
 import mk_esp_image as esp  # noqa: E402
 import resident_package_policy as policy  # noqa: E402
 import verify_tla_conformance as tla  # noqa: E402
-from ufs_layout import DATA_IMAGE, FULL  # noqa: E402
+from legacy_ufs import FULL  # noqa: E402
+from ufs_layout import DATA_IMAGE  # noqa: E402
 
 
 def replace_source(filename, marker, replacement):
@@ -102,6 +103,11 @@ class BootDiskTests(unittest.TestCase):
             ("mk_edl_bundle.py", "AUTO_STORAGE_MARKER not in start", "False"),
             ("boot_log_reader.h", "!boot_log_same_parent(path, esp)", "0"),
             ("boot_log_reader.h", "media->nvme = media->nvme_path", "media->nvme = 1"),
+            ("boot_log_reader.h", "aligned_end = (last + 1) / mib * mib", "aligned_end = last + 1"),
+            ("boot_log_reader.h", "edges[Q8B_LOG] = limit - log_blocks", "edges[Q8B_LOG] = limit"),
+            ("fb_storage.c", "boot_log_full_edges(media->BlockSize, media->LastBlock, edges)", "1"),
+            ("fb_storage.c", "backup = last - GPT_TABLE_BYTES / block", "backup = last - 4"),
+            ("stage_payload.py", "LOG_BLOCKS // ALIGN if native else 1024", "1024"),
             ("boot_log_reader.h", "!boot_log_check_layout(bs, header,", "boot_log_check_layout(bs, header,"),
             ("boot_log_reader.h", "status != BOOT_LOG_MEDIA_CHANGED", "1"),
             ("q8b_start.c", "[Q8BStart] storage=auto", "[Q8BStart]"),
@@ -154,6 +160,9 @@ class NativeDataTests(unittest.TestCase):
         tla.check_native_io()
         for filename, marker, replacement in (
             ("RootLayout.h", "0xef, 0x57, 0x34, 0x7c", "0x00, 0x57, 0x34, 0x7c"),
+            ("RootLayout.h", "end - kMiBBlocks - kLogBlocks", "end - kLogBlocks"),
+            ("RootLayout.h", "first - kDataFirst", "first - kSystemFirst"),
+            ("RootLayout.h", "end * scale - 1", "(end - 1) * scale"),
             ("NativeUfs.cpp", "hostRead4k (0, gStoreRegionFirst + rel", "hostRead4k (1, gStoreRegionFirst + rel"),
             ("NativeUfs.cpp", "blocks > gStoreRegionBlocks - rel", "blocks > gStoreRegionBlocks"),
             ("NativeUfsData.h", "count > q8bV3::dataBlocks () - block", "count > q8bV3::dataBlocks ()"),

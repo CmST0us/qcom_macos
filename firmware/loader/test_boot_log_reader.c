@@ -8,6 +8,8 @@
 #include "boot_log_reader.h"
 #include "../../board/package/Q8BBootHealth.h"
 
+enum { REFERENCE_BLOCKS_4K = 31246336, REFERENCE_LOG_4K = 31237888 };
+
 static const EFI_GUID esp_guid = {
     0xb8a21cc3, 0xff53, 0x4af4, {0xad, 0xb3, 0x67, 0x24, 0x15, 0xb8, 0xdb, 0xda}
 };
@@ -175,20 +177,25 @@ static void setup(UINT32 block_size) {
     extra.path.lun = 1;
     fixture = (struct boot_log_fixture){
         .devices = {&extra, &esp, &userdata}, .count = 3, .expected = &userdata,
-        .relative = 31106560 * scale, .absolute_4k = 31237888
+        .relative = 31106560 * scale, .absolute_4k = REFERENCE_LOG_4K
+    };
+}
+
+static void setup_full_capacity(UINT32 block_size, UINT64 blocks_4k) {
+    UINT64 scale = 4096 / block_size;
+    const UINT64 log_first = blocks_4k / 256 * 256 - 256 - 8192;
+    setup(block_size);
+    partition(&macos_system, 2, &system_guid, 131328 * scale, 4298752 * scale, block_size);
+    partition(&macos_data, 3, &data_guid, 4430080 * scale, (log_first - 4430080) * scale, block_size);
+    partition(&log_partition, 4, &log_guid, log_first * scale, 8192 * scale, block_size);
+    fixture = (struct boot_log_fixture){
+        .devices = {&log_partition, &macos_data, &esp, &macos_system, &extra},
+        .count = 5, .expected = &log_partition, .relative = 0, .absolute_4k = log_first
     };
 }
 
 static void setup_full(UINT32 block_size) {
-    UINT64 scale = 4096 / block_size;
-    setup(block_size);
-    partition(&macos_system, 2, &system_guid, 131328 * scale, 4298752 * scale, block_size);
-    partition(&macos_data, 3, &data_guid, 4430080 * scale, 26807808 * scale, block_size);
-    partition(&log_partition, 4, &log_guid, 31237888 * scale, 8192 * scale, block_size);
-    fixture = (struct boot_log_fixture){
-        .devices = {&log_partition, &macos_data, &esp, &macos_system, &extra},
-        .count = 5, .expected = &log_partition, .relative = 0, .absolute_4k = 31237888
-    };
+    setup_full_capacity(block_size, REFERENCE_BLOCKS_4K);
 }
 
 static EFI_STATUS attempt(void) {
@@ -397,7 +404,7 @@ static void setup_auto_capacity(UINT32 sector, int nvme, UINT64 capacity) {
 }
 
 static void setup_auto(UINT32 sector, int nvme) {
-    setup_auto_capacity(sector, nvme, 31246336ULL * 4096);
+    setup_auto_capacity(sector, nvme, REFERENCE_BLOCKS_4K * 4096ULL);
 }
 
 static void test_auto_disk(UINT32 sector, int nvme) {
@@ -406,7 +413,7 @@ static void test_auto_disk(UINT32 sector, int nvme) {
     assert(attempt() == EFI_SUCCESS && fixture.gpt_reads == 2);
     assert(observed.valid_esp && observed.verified && observed.nvme == nvme);
     assert(observed.nsid == (nvme ? 7u : 0u) && observed.block_size == sector);
-    assert(observed.last_lba == 31246336ULL * (4096 / sector) - 1);
+    assert(observed.last_lba == REFERENCE_BLOCKS_4K * (4096ULL / sector) - 1);
     assert(fixture.guard_reads == 1 && !observed.recovery_pending);
     for (unsigned phase = 1; phase <= 3; ++phase) {
         setup_auto(sector, nvme);
@@ -507,7 +514,9 @@ static void test_auto_paths(void) {
     setup_auto(512, 0);
     set_disk_prefix(virtio_mmio, sizeof(virtio_mmio));
     assert(attempt() == EFI_SUCCESS && observed.verified && !observed.nvme);
-    const UINT64 blocks[] = {17339ULL * 256, 31246336, 31246337, (64ULL << 18) + 255, (256ULL << 18) + 13};
+    const UINT64 blocks[] = {17339ULL * 256, REFERENCE_BLOCKS_4K - 256, REFERENCE_BLOCKS_4K,
+                             REFERENCE_BLOCKS_4K + 1, REFERENCE_BLOCKS_4K + 256,
+                             (64ULL << 18) + 255, (256ULL << 18) + 13, 1ULL << 32};
     for (UINTN i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i) {
         for (int automatic = 0; automatic <= 1; ++automatic) {
             setup_auto_capacity(4096, 0, blocks[i] * 4096);
@@ -542,7 +551,7 @@ static void test_auto_paths(void) {
     reject_before_read();
     assert(fixture.gpt_reads == 1 && !fixture.guard_reads);
     setup_auto_capacity(4096, 0, (64ULL << 30) + 4096);
-    put64(backup + 256 + 40, 31237888 - 1); /* Re-signed stale Data length. */
+    put64(backup + 256 + 40, REFERENCE_LOG_4K - 1); /* Re-signed stale Data length. */
     sign_header(backup + TABLE_BYTES, backup);
     reject_before_read();
     assert(fixture.gpt_reads == 2 && !fixture.guard_reads);
@@ -812,6 +821,23 @@ static void test_identity(void) {
 
 static void test_dedicated_log(UINT32 block_size) {
     UINT64 scale = 4096 / block_size;
+    /* Legacy HD()-only firmware can expose a dedicated log at other
+     * capacities. A visible parent additionally fixes the end of Data. */
+    const UINT64 blocks = (1ULL << 24) + 37;
+    setup_full_capacity(block_size, blocks);
+    assert(attempt() == EFI_SUCCESS && fixture.absolute_4k == (1ULL << 24) - 8448);
+    setup_full_capacity(block_size, blocks);
+    log_partition.path.hd.PartitionStart += 256 * scale;
+    reject_before_read();
+    setup_auto_capacity(block_size, 0, blocks * 4096);
+    fixture.automatic = 0;
+    fixture.expected = &log_partition;
+    fixture.relative = 0;
+    assert(attempt() == EFI_SUCCESS);
+    fixture.reads = 0;
+    disk.media.LastBlock += 256 * scale;
+    reject_before_read();
+
     setup_full(block_size);
     log_partition.media.ReadOnly = TRUE;
     log_partition.media.IoAlign = 65536;
@@ -825,7 +851,7 @@ static void test_dedicated_log(UINT32 block_size) {
     assert(attempt() == EFI_SUCCESS);
 
     setup_full(block_size);
-    partition(&extra, 4, &log_guid, 31237888 * scale, 8192 * scale, block_size);
+    partition(&extra, 4, &log_guid, REFERENCE_LOG_4K * scale, 8192 * scale, block_size);
     extra.path.lun = 1;
     fixture.devices[0] = &extra;
     fixture.devices[4] = &log_partition;
@@ -850,11 +876,14 @@ static void test_dedicated_log(UINT32 block_size) {
     macos_data.path.hd.PartitionSize--;
     reject_before_read();
     setup_full(block_size);
+    macos_data.media.LastBlock++;
+    reject_before_read();
+    setup_full(block_size);
     macos_system.path.hd.Signature[0] ^= 1;
     reject_before_read();
     for (int delta = -1; delta <= 1; delta += 2) {
         setup_full(block_size);
-        partition(&log_partition, 4, &log_guid, 31237888 * scale, 8192 * scale + delta, block_size);
+        partition(&log_partition, 4, &log_guid, REFERENCE_LOG_4K * scale, 8192 * scale + delta, block_size);
         reject_before_read();
     }
     /* Neither enumeration order nor a disjoint extent can disambiguate
@@ -871,7 +900,7 @@ static void test_dedicated_log(UINT32 block_size) {
     partition(&extra, 5, &log_guid, 32000000 * scale, 8192 * scale, block_size);
     reject_before_read();
     setup_full(block_size);
-    partition(&log_partition, 4, &userdata_guid, 31237888 * scale, 8192 * scale, block_size);
+    partition(&log_partition, 4, &userdata_guid, REFERENCE_LOG_4K * scale, 8192 * scale, block_size);
     reject_before_read();
     setup_full(block_size);
     fixture.read_status = EFI_DEVICE_ERROR;

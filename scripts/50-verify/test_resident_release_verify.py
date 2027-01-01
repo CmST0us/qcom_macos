@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from test_resident_package_policy import adreno_stage_fixture, legacy_data_payload
+import legacy_ufs
 from uuid import UUID
 import mk_edl_bundle as edl
 import mk_esp_image as esp
@@ -127,8 +128,8 @@ class Release(unittest.TestCase):
             self.check_files()
 
     def test_ufs_plan_binds_transport_to_target_and_requires_full_storage(self):
-        storage = dict(edl.FULL.store(), kernel_sha256="a" * 64, os_sha256="b" * 64)
-        self.info.update(layout_version=edl.LAYOUT_VERSION, partitions=edl.FULL.partitions(), storage=storage)
+        storage = dict(legacy_ufs.FULL.store(), kernel_sha256="a" * 64, os_sha256="b" * 64)
+        self.info.update(layout_version=edl.LAYOUT_VERSION, partitions=legacy_ufs.FULL.partitions(), storage=storage)
         release_verify.install_plan(self.cfg, self.info)
         with patch.dict(storage, transport="auto"), self.assertRaisesRegex(ValueError, "transport"):
             release_verify.install_plan(self.cfg, self.info)
@@ -144,7 +145,7 @@ class Release(unittest.TestCase):
             with self.subTest(missing=key), patch.dict(storage), self.assertRaises(ValueError):
                 del storage[key]
                 release_verify.install_plan(cfg, self.info)
-        for field, value in (("transport", "nvme"), ("data_pages", float(edl.FULL.data_pages)),
+        for field, value in (("transport", "nvme"), ("data_pages", float(legacy_ufs.FULL.data_pages)),
                              ("data_uuid", "seed"), ("os_sha256", "bad"), ("unknown", 0)):
             with self.subTest(field=field), patch.dict(storage, {field: value}), self.assertRaises(ValueError):
                 release_verify.install_plan(cfg, self.info)
@@ -215,7 +216,7 @@ class Release(unittest.TestCase):
             start = "[Q8BStart]".encode("utf-16le")
             if transport:
                 self.roots = self.prepare_native_stage(stage)
-                start += b"BootHealth: accepted" + UUID(edl.FULL.partitions()[-1]["guid"]).bytes_le
+                start += b"BootHealth: accepted" + UUID(legacy_ufs.FULL.partitions()[-1]["guid"]).bytes_le
                 start += b"[Q8BStart] storage=auto\0q8b-ufs-lun\0" if transport == "auto" else b"[Q8BStart] NVMe nsid="
             files = {"Q8BStart.efi": efi_fixture(start),
                      "Q8BFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
@@ -249,7 +250,7 @@ class Release(unittest.TestCase):
         original = receipt.read_bytes()
         system = self.release / shngroot.IMAGE
         # Keep the real signed ESP policies and scale the synthetic SHNGROOT to one MiB.
-        layout = replace(edl.FULL, root_blocks=esp.ALIGN)
+        layout = replace(legacy_ufs.FULL, root_blocks=esp.ALIGN)
         header = bytearray(shngroot.layout(self.roots[0])[0])
         struct.pack_into("<Q", header, 16, layout.root_blocks * edl.BLOCK)
         header[-32:] = hashlib.sha256(header[:-32]).digest()
@@ -270,12 +271,13 @@ class Release(unittest.TestCase):
             return list(files)
 
         with (patch.dict(sys.modules, {"verify-resident-release": release_verify}),
-              patch.multiple(edl, FULL=layout, TOOL_PINS={k: hashlib.sha256(v).hexdigest() for k, v in tools.items()},
+              patch.object(legacy_ufs, "FULL", layout),
+              patch.multiple(edl, TOOL_PINS={k: hashlib.sha256(v).hexdigest() for k, v in tools.items()},
                              write_install_files=install_files),
-              patch.multiple(release_verify, FULL=layout, ROOT_SECTORS=layout.root_blocks, USB_BLOBS=pins),
+              patch.multiple(release_verify, ROOT_SECTORS=layout.root_blocks, USB_BLOBS=pins),
               patch.multiple(shngroot, IMAGE_SHA256=digest, layout=lambda windows: (header, {})),
               patch.object(apfs_partition, "validate_image"),
-              patch.multiple(nvme, FULL=layout, IMAGE_SHA256=digest)):
+              patch.multiple(nvme, EFI_BLOCKS=layout.efi_blocks, ROOT_BLOCKS=layout.root_blocks, IMAGE_SHA256=digest)):
             edl.build_bundle(args, bundle)
             release = release_verify.read_manifest(bundle)
             self.assertEqual(release["target"], "radxa-q8b-macos")
@@ -300,7 +302,7 @@ class Release(unittest.TestCase):
 
             self.assertTrue(verify())
             storage = self.info["storage"]
-            for extra in (dict(os_sha256="0" * 64), edl.FULL.store(), dict(transport="nvme")):
+            for extra in (dict(os_sha256="0" * 64), legacy_ufs.FULL.store(), dict(transport="nvme")):
                 with self.subTest(extra=extra), patch.dict(storage, extra), self.assertRaises(SystemExit):
                     verify()
             graphics = self.info["native_graphics"]
@@ -448,7 +450,7 @@ esac
         self.fastboot.chmod(0o755)
         self.variables = {"product": "Q8B-SC8280XP", "serialno": self.USB,
                           "is-userspace": "no", "max-download-size": "0x24000000"}
-        for part in edl.FULL.partitions():
+        for part in legacy_ufs.FULL.partitions():
             name = part["label"]
             self.variables["partition-type:" + name] = {"efi": "vfat", "macos-data": "apfs"}.get(name, "raw")
             self.variables["partition-size:" + name] = hex(part["sectors"] * edl.BLOCK)
@@ -520,7 +522,7 @@ esac
     def prepare_image(self):
         # Use the real GPT v3 length with sparse backing. No system image is present.
         with self.image.open("wb") as stream:
-            stream.truncate(edl.FULL.efi_blocks * edl.BLOCK)
+            stream.truncate(legacy_ufs.FULL.efi_blocks * edl.BLOCK)
         esp.run_mtools(["mformat", "-F", "-i", str(self.image), "::"])
         digest = esp.sha256_file(self.image)
         info = dict(layout_version=3, layout="standalone", lun=0, sector_size=edl.BLOCK,

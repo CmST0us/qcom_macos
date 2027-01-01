@@ -16,9 +16,9 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(SCRIPTS / name) for name in ("lib", "30-storage", "50-verify")] + sys.path):
     import apfs_partition as apfs
-    import nvme_stream as stream
-    import nvme_tcp as tcp
     import recovery_kit as kit
+    import storage_plan as stream
+    import storage_tcp as tcp
     import test_apfs_partition as partition
     from nvme_install import _revision
     from nvme_layout import NvmeLayout
@@ -47,8 +47,8 @@ def recovery_image():
 
 class ProductionGeometryTests(unittest.TestCase):
     def test_sn530_native_sectors_and_data_bytes(self):
-        self.assertEqual(kit.SN530, NvmeLayout(512, 1_000_215_216))
-        self.assertEqual(kit.SN530.data_bytes, 493_929_627_648)
+        layout = NvmeLayout(512, 1_000_215_216)
+        self.assertEqual(layout.data_bytes, 493_929_627_648)
 
 
 class RecoveryKitTests(unittest.TestCase):
@@ -84,7 +84,7 @@ class RecoveryKitTests(unittest.TestCase):
         overrides = {
             "apfs_partition": f"TEMPLATE_DIGEST = {apfs.TEMPLATE_DIGEST!r}",
             "shngroot": f"IMAGE_SHA256 = {sha!r}",
-            "nvme_stream": f"CHUNK = {SLICE}",
+            "storage_plan": f"CHUNK = {SLICE}",
             "nvme_layout": f"NvmeLayout.root_blocks = 15\nNvmeLayout.efi_blocks = {NvmeLayout.efi_blocks}",
         }
         for module in builder.MODULES:
@@ -205,7 +205,8 @@ class RecoveryKitTests(unittest.TestCase):
         error = OSError(errno.EIO, "disk full")
         error.winerror = 112
         argv = ["build-recovery-kit.py", "--out", "kit", "--system", kit.IMAGE, "--esp", kit.ESP,
-                "--recovery-efi", kit.RECOVERY, "--data-image", kit.DATA_IMAGE]
+                "--recovery-efi", kit.RECOVERY, "--data-image", kit.DATA_IMAGE,
+                "--sector-size", str(self.layout.sector_size), "--sector-count", str(self.layout.sector_count)]
         with patch.object(sys, "argv", argv), patch.object(builder, "build", side_effect=error), \
                 patch.object(sys, "stderr", new_callable=io.StringIO) as errors, self.assertRaises(SystemExit):
             builder.main()

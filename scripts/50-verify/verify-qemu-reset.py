@@ -374,10 +374,18 @@ def verify(work, efi):
     provision.write(image, 0, target.primary)
     provision.write(image, target.backup_at, target.backup)
     with recovery.boot(work, bios, image, [(target.path, target.layout)]) as ui:
-        refuse(ui, recovery.NO_TARGET, 9)
+        # The self-contained application resolves the ESP parent before
+        # entering the menu. A foreign virtio disk has no matching J3 parent.
+        ui.result(recovery.EFI_NOT_FOUND)
     with boot(work, bios, disks) as ui:
-        refuse(ui, recovery.NO_TARGET, 9)
-    print("[qemu-reset] PASS foreign boot ESP and ambiguous J3, zero writes", flush=True)
+        # Both namespaces have the same partition GUID. Only the actual
+        # boot parent's sector count and native sector length may be offered.
+        ui.menu(INSTALLED, f"{target.layout.sector_count} sectors x {target.layout.sector_size} B")
+        confirm_reset(ui, "N")
+        ui.menu(INSTALLED, "Not confirmed")
+        ui.send("0\r")
+        ui.result()
+    print("[qemu-reset] PASS foreign ESP rejected, boot parent selected across disks, zero writes", flush=True)
     # Even a single surviving A/B file can imply a binding to the current
     # APFS UUID. Never offer a Data-only reset on this partially damaged ESP.
     partial = work / "partial.img"

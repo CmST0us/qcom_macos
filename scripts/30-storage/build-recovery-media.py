@@ -19,7 +19,7 @@ from nvme_install import _check_inputs, _revision
 from recovery_content import SYSTEM_BYTES, SystemReader
 from recovery_fat import write_image
 from recovery_media import INDEX, INDEX_BYTES, LOADER, RUNTIME_FILES, SYSTEM_INDEX_SHA256, UFS_REQUIREMENT, make_image
-from recovery_usb import NVME_TARGET
+from recovery_usb import NVME_TARGET, UNIVERSAL_TARGET, WIRED_UFS_MARKERS
 from shngroot import IMAGE_SHA256
 from ufs_layout import BLOCK, LAYOUT_VERSION
 
@@ -71,7 +71,7 @@ def build(args):
     require_ufs = getattr(args, "require_ufs", False)
     if (version is None) != (manager is None):
         raise ValueError("Supply --boot-version and --manager together")
-    if require_ufs and (manager is not None or args.kind == "minimal" or args.data_image
+    if require_ufs and (manager is not None or args.data_image
                         or (args.kind == "install" and not args.runtime)):
         raise ValueError(UFS_REQUIREMENT)
     if version is not None:
@@ -133,7 +133,11 @@ def build(args):
         if args.kind == "minimal":
             info = write_image(image, {LOADER: args.loader})
             info["pins"] = {LOADER: sha(args.loader)}
-            info["installation_target"] = NVME_TARGET
+            loader = args.loader.read_bytes()
+            wired_ufs = all(marker in loader for marker in WIRED_UFS_MARKERS)
+            if require_ufs and not wired_ufs:
+                raise ValueError("The minimal disk requires a UFS-capable TCP4 receiver")
+            info["installation_target"] = UNIVERSAL_TARGET if wired_ufs else NVME_TARGET
         else:
             boot = args.esp
             if manager is not None:

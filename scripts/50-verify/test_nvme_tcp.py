@@ -1,14 +1,17 @@
 """Verify partial TCP replies, peer selection and the final UEFI commit handshake."""
 from contextlib import nullcontext
+from dataclasses import replace
 import hashlib
 from pathlib import Path
+import struct
 import sys
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-import nvme_tcp as tcp  # noqa: E402
-from nvme_stream import CHECK, ENTRY, HEADER, Plan, Record, WRITE, ZERO  # noqa: E402
+from storage_geometry import ufs_layout_from_probe  # noqa: E402
+from storage_plan import CHECK, ENTRY, HEADER, Plan, Record, WRITE, ZERO  # noqa: E402
+import storage_tcp as tcp  # noqa: E402
 
 ID = bytes(range(32))
 SN530 = f"512:1000215216:{ID.hex()}"
@@ -62,6 +65,72 @@ class TransportTests(unittest.TestCase):
                 tcp.target("192.0.2.15", SN530, ip)
         with self.assertRaises(ValueError):
             tcp.target("192.0.2.15", SN530, "192.0.2.15")
+
+    def test_storage_probe_uses_explicit_medium_and_native_geometry(self):
+        address = "192.0.2.15"
+        count = 31_246_349
+        disk = f"4096:{count}:{ID.hex().upper()}"
+        ufs = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=4096, total_blocks=count)
+        self.assertEqual(tcp.storage_target("ufs", address, disk), (ufs, ID))
+        self.assertEqual(tcp.storage_target("nvme", address, disk), tcp.target(address, disk))
+        self.assertEqual(tcp.storage_target("nvme", address, SN530), tcp.target(address, SN530))
+        for storage, token in (("auto", disk), ("", disk), (None, disk), ("ufs", SN530),
+                               ("ufs", f"4096:{(1 << 32) + 1}:{ID.hex()}"), ("ufs", disk + " "),
+                               ("nvme", None), ("nvme", disk[:-1]), ("ufs", f"4096:{count}:" + "0" * 64)):
+            with self.subTest(storage=storage, disk=token), self.assertRaises(ValueError):
+                tcp.storage_target(storage, address, token)
+        for peer in (address, "127.0.0.1", "::1"):
+            with self.assertRaises(ValueError):
+                tcp.storage_target("ufs", address, disk, peer_ip=peer)
+
+    def storage_plan(self, medium, mode, *, reuse_system=False):
+        header = struct.pack("<8sIIIIQII32s", b"Q8BINS02", mode, 4, 1, 4096, 31_246_349, medium, 3, ID)
+        records = self.plan.records
+        if mode == 1 and not reuse_system:
+            records = (replace(records[0], op=WRITE), *records[1:])
+        body = b"".join(ENTRY.pack(r.lba, r.size, r.op, r.digest) for r in records)
+        return Plan(header + body, 1, records, {})
+
+    def test_edl_only_install_is_rejected_before_routing_or_handshake(self):
+        plan = self.storage_plan(1, 1, reuse_system=True)
+        with patch.object(tcp.socket, "socket", side_effect=AssertionError("network")), \
+                self.assertRaisesRegex(ValueError, "EDL"):
+            tcp.transfer("192.0.2.5", plan, lambda _: None)
+        peer = Peer(b"")
+        with self.assertRaisesRegex(ValueError, "EDL"):
+            tcp.transmit(peer, plan, lambda _: None)
+        self.assertEqual(peer.received, [])
+
+    def test_v2_command_and_h1_handshake_use_full_manifest_and_selected_medium(self):
+        self.assertEqual(tcp.PORT, 54572)
+        route = Mock()
+        route.getsockname.return_value = ("192.0.2.3", 1025)
+        for medium, storage in ((1, "ufs"), (2, "nvme")):
+            for mode, action in ((1, "install"), (2, "update"), (3, "repair")):
+                plan = self.storage_plan(medium, mode)
+                digest = hashlib.sha256(plan.manifest).digest()
+                peer = Peer(msg("H", 1) + ID + digest + self.records + self.done)
+                connection = Mock(recv=peer.recv, sendall=peer.sendall)
+                messages = []
+                with self.subTest(storage=storage, action=action), \
+                        patch.object(tcp.socket, "socket", return_value=nullcontext(route)), \
+                        patch.object(tcp, "_connect", return_value=nullcontext(connection)) as connect:
+                    result = tcp.transfer("192.0.2.5", plan, messages.append, peer_ip="192.0.2.243")
+                    connect.assert_called_once_with("192.0.2.5", "192.0.2.3")
+                    self.assertIn(f"Q8BInstall.efi {storage} {action} 192.0.2.5 192.0.2.243 {digest.hex()}", messages)
+                    self.assertEqual(peer.received, [tcp.LENGTH.pack(len(plan.manifest)) + plan.manifest,
+                                                     plan.payload(1), digest])
+                    self.assertFalse(peer.remaining)
+                    self.assertEqual((result["written"], result["matched"], result["sent"]), (8192, 8192, 4096))
+
+    def test_v2_rejects_h2_and_legacy_fingerprint_offset_before_sending(self):
+        plan = self.storage_plan(1, 3)
+        digest = hashlib.sha256(plan.manifest).digest()
+        for greeting in (msg("H", 2) + ID, msg("H", 1) + HEADER.unpack_from(plan.manifest)[-1]):
+            peer = Peer(greeting + digest)
+            with self.assertRaises(ValueError):
+                tcp.transmit(peer, plan, lambda _: None)
+            self.assertEqual(peer.received, [])
 
     def test_source_translation_keeps_the_route_and_binds_the_console_to_the_seen_peer(self):
         route = Mock()

@@ -1300,7 +1300,7 @@ class StandaloneM4(unittest.TestCase):
     def check_adreno_fat_readback(self, mode):
         from mk_edl_bundle import validate_adreno_esp
         from mk_esp_image import ADRENO_PAYLOAD, adreno_metadata, read_adreno_esp, run_mtools
-        from ufs_layout import FULL
+        from legacy_ufs import FULL
 
         with adreno_stage_fixture(usb_host=True, dpu_mode=mode) as (stage, _, _):
             manifest = json.loads((stage / "manifest.json").read_bytes())

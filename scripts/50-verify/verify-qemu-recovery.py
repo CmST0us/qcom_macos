@@ -28,6 +28,7 @@ from ufs_layout import ALIGN, BLOCK
 
 EFI_INVALID_PARAMETER = (1 << 63) | 2
 EFI_DEVICE_ERROR = (1 << 63) | 7
+EFI_NOT_FOUND = (1 << 63) | 14
 SYSTEM_TAIL = SYSTEM_BYTES % CHUNK
 
 # Enabled action numbers in presentation order, including Exit last.
@@ -294,11 +295,11 @@ def verify_usb_input(work, bios, image, target):
 def verify_menu(work, bios, image, targets):
     for disks in ([], targets):
         with boot(work, bios, image, disks) as ui:
-            ui.menu(NO_TARGET, "No verified J3 NVMe target")
+            ui.menu(NO_TARGET, "No verified J3 NVMe or UFS LUN 0 target")
             ui.send("5")
             ui.menu(NO_TARGET, "Choose one of the listed actions.")
             ui.send("\r")
-            ui.menu(NO_TARGET, "No verified J3 NVMe target")
+            ui.menu(NO_TARGET, "No verified J3 NVMe or UFS LUN 0 target")
             ui.send("0\r")
             ui.result()
     with boot(work, bios, image, targets[:1]) as ui:

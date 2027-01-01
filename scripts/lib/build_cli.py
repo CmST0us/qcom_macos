@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import install_options
+from storage_kit import KIT
 from artifact_publish import media_writer
 from board_config import (DEFAULT_STORAGE, LEGACY_RESIDENT, RESIDENT, STORAGE, config_path,
                           parse_kv_config, read_selection)
@@ -55,14 +56,12 @@ def report(plan, reasons, output):
             row["reasons"] = reasons[task.name]
         rows.append(row)
     if output == "json":
-        releases = {"ufs": str(plan.ufs_release), "nvme": str(plan.esp.parent)}
-        installers = {"ufs": str(plan.kit / "Q8B-Install.zip"), "nvme": "build/firmware/Q8BNvmeInstall.efi"}
         selected = STORAGE if plan.storage == "both" else (plan.storage,)
         print(json.dumps(dict(target=plan.target.name, config=str(plan.target.config), downloads=str(plan.dl),
                               storage=plan.storage, transport=plan.transport, esp=str(plan.esp),
-                              releases={disk: releases[disk] for disk in selected},
-                              installers={disk: installers[disk] for disk in selected},
-                              release=str(plan.release), installer=str(plan.kit) if "ufs" in selected else installers["nvme"],
+                              releases={disk: str(plan.release) for disk in selected},
+                              installers={disk: str(plan.kit / KIT) for disk in selected},
+                              release=str(plan.release), installer=str(plan.kit),
                               tasks=rows), indent=2))
         return
     print(f"{plan.target.config}  {plan.target.name}  storage={plan.storage}")
@@ -180,16 +179,18 @@ def workspace_command(args, env):
     workspace = Workspace({"os-release"} if args.command == "prepare" else set(), env)
     runner = Runner(workspace)
     if args.command == "prepare":
-        if args.transport == "tcp" and workspace.storage != "nvme":
-            raise ValueError("UEFI TCP is supported for NVMe. UFS delivery requires EDL inputs")
-        channel = args.transport or ("tcp" if workspace.storage == "nvme" else "edl")
+        channel = args.transport or "edl"
         task = Task("prepare", (workspace.python, "-I", "-B", "scripts/00-env/prepare_release.py",
                                 "--firmware-dir", args.firmware_dir or str(workspace.dl),
                                 "--system-dir", args.system_dir or str(IPSW), "--transport", channel))
     elif args.command == "docker":
         task = Task("docker-shell", ("bash",), backend="docker")
-    elif args.command == "ufs-layout":
-        task = Task("ufs-layout", (workspace.python, "-B", "scripts/lib/ufs_layout.py"))
+    elif args.command in ("layout", "ufs-layout"):
+        storage = "ufs" if args.command == "ufs-layout" else workspace.storage
+        if storage == "both" or (args.command == "ufs-layout" and args.Q8B_STORAGE == "nvme"):
+            raise ValueError("Choose one storage medium for the layout")
+        geometry = ("--disk", args.disk) if args.disk else ()
+        task = Task("layout", (workspace.python, "-B", "scripts/lib/storage_geometry.py", storage, *geometry))
     else:
         script, _ = WORKSPACE_SCRIPTS[args.command]
         task = Task(args.command, ("bash", script), backend=workspace.backend)
@@ -207,7 +208,7 @@ def options_parser():
     options.add_argument("--target", "--config", type=config_name, dest="Q8B_CONFIG", metavar="NAME",
                          help="临时使用指定 defconfig")
     options.add_argument("--storage", choices=(*STORAGE, "both"), dest="Q8B_STORAGE", action=install_options.SingleValue,
-                         help="选择交付介质，both 一次构建两套，target select 保存单盘偏好")
+                         help="选择安装目标，正式发布包通用，target select 保存单盘偏好")
     options.add_argument("--backend", choices=("host", "docker"), dest="Q8B_BACKEND", help="选择执行环境")
     options.add_argument("--out-dir", dest="Q8B_OUT_DIR", metavar="DIR", help="交付根目录")
     options.add_argument("--dl-dir", dest="Q8B_DL_DIR", metavar="DIR", help="下载和种子目录")
@@ -232,13 +233,13 @@ def parse_args(argv):
   unixnu target select radxa-q8b-macos --storage nvme
   unixnu prepare --firmware-dir DIR --system-dir DIR
   unixnu plan --backend docker --json
-  unixnu build --storage both --backend docker
+  unixnu build release --backend docker
   unixnu build recovery-media
-  unixnu build cable-release --storage ufs
   unixnu install --storage ufs --transport cable --dry-run
   unixnu build recovery-rescue --release-dir DIR
   unixnu install --storage ufs --transport edl --dry-run
-  unixnu update --storage nvme --dry-run
+  unixnu update --storage nvme --transport tcp --dry-run
+  unixnu repair --storage ufs --transport edl --dry-run
   unixnu nvme-probe""")
     commands = parser.add_subparsers(dest="command", title="命令", metavar="COMMAND",
                                      parser_class=partial(argparse.ArgumentParser, allow_abbrev=False))
@@ -252,7 +253,7 @@ def parse_args(argv):
         command = commands.add_parser(name, help=help_text, description=help_text,
                                       epilog="--storage {ufs,nvme,both} 覆盖本次选择，缺省读取 target select 的偏好")
         command.add_argument("components", nargs="*", metavar="COMPONENT",
-                             help="默认 os-release，常用 ufs-release、nvme-release、boot-image、verify-release")
+                             help="默认 os-release，常用 release、boot-image、recovery-media、verify-release")
         command.add_argument("--recovery-data", metavar="SIMG", help="指定已校验的空白 APFS 卷，默认在板端制卷")
         command.add_argument("--recovery-disk", metavar="SECTOR:COUNT", help="有线安装包匹配的原生扇区字节数和总数")
         command.add_argument("--recovery-source", metavar="SOURCE",
@@ -266,9 +267,11 @@ def parse_args(argv):
                                   description="在 macOS 获取锁定依赖，按摘要导入缺少的原件并编译 DarwinBoot。")
     prepare.add_argument("--firmware-dir", metavar="DIR", help="板级原件所在的目录，默认使用下载目录")
     prepare.add_argument("--system-dir", metavar="DIR", help="三份系统 DMG 所在的目录，默认使用项目 IPSW 缓存")
-    prepare.add_argument("--transport", choices=("edl", "tcp"), action=install_options.SingleValue,
-                         help="EDL 准备 Firehose，NVMe 默认使用 TCP")
-    commands.add_parser("ufs-layout", help="查看 UFS 分区布局")
+    prepare.add_argument("--transport", choices=("edl", "tcp", "cable"), action=install_options.SingleValue,
+                         help="默认准备 USB 和 TCP4，tcp 允许省略 Firehose")
+    for name in ("layout", "ufs-layout"):
+        layout = commands.add_parser(name, help="按实盘扇区大小和数量计算 GPT v3 布局")
+        layout.add_argument("--disk", metavar="SIZE:COUNT", help="原生扇区字节数:扇区总数，可带板端指纹")
     boot = commands.add_parser("ram-boot", help="在内存启动或连接 USB Fastboot，可选只读识盘")
     source = boot.add_mutually_exclusive_group(required=True)
     source.add_argument("--ram-manifest", metavar="JSON", action=install_options.SingleValue,
@@ -278,7 +281,8 @@ def parse_args(argv):
     mode = boot.add_mutually_exclusive_group()
     mode.add_argument("--yes", action="store_true", help="执行 RAM 引导并确认 USB 协议应答")
     mode.add_argument("--dry-run", action="store_true", help="只核对本地映像和清单（默认）")
-    for action, text in (("install", "首装并初始化全盘 Data"), ("update", "核验同版系统，保留 Data 更新 EFI")):
+    for action, text in (("install", "重建分区，板端快速格式化 Data"), ("update", "同版系统更新 EFI"),
+                         ("repair", "从同版安装包修复 EFI，保留 Data")):
         for prefix in ("", "ufs-", "nvme-", "os-"):
             label = {"ufs-": "UFS", "nvme-": "NVMe"}.get(prefix, "--storage ufs|nvme")
             help_text = f"{text}（{label}，默认预演）"
@@ -295,7 +299,7 @@ def parse_args(argv):
     docker.add_argument("action", choices=("build", "shell"))
     docker.add_argument("stage", choices=("sdk-lite", "full-xnu"), nargs="?")
     commands.add_parser("clean-build", help="清除组件构建记录，保留产物")
-    for name in (*WORKSPACE_SCRIPTS, "prepare", "docker", "ufs-layout", "clean-build"):
+    for name in (*WORKSPACE_SCRIPTS, "prepare", "docker", "layout", "ufs-layout", "clean-build"):
         commands.choices[name].add_argument("-n", "--dry-run", action="store_true", help="只显示操作")
 
     if not words or words == ["help"]:

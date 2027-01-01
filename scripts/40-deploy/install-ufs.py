@@ -19,7 +19,8 @@ if HERE.name == "40-deploy":
     sys.path.insert(0, str(HERE.parent / "lib"))
 from apfs_partition import validate_image, validate_superblock  # noqa: E402
 from q8b_edl import Firehose  # noqa: E402
-from ufs_layout import (ARCHIVE, BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, LOADER, NO_PATCH,  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import (ARCHIVE, BLOCK, DATA_IMAGE, LAYOUT_VERSION, LOADER, NO_PATCH,  # noqa: E402
                         OVERLAY_FIELDS, PACKAGE_FILES, TOOL_PINS)
 from ufs_sparse import CHUNK  # noqa: E402
 

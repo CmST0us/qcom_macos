@@ -20,9 +20,9 @@ TRIAL_MEMORY_MIB ?= 6144
 GPU_MODE ?= 0
 DPU_MODE ?= 0
 .PHONY: data-seed oneshot-stage oneshot-pack lab-data-seed apfs-role-seed apfs-container-seed apfs-sibling-seed apfs-group-seed
-.PHONY: ufs-layout
-ufs-layout:
-	@"$(Q8B_PYTHON)" -B ./scripts/lib/ufs_layout.py
+.PHONY: layout ufs-layout
+layout ufs-layout:
+	@$(UNIXNU_CLI) $@ $(if $(Q8B_DISK),--disk "$(Q8B_DISK)")
 
 data-seed:
 	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh

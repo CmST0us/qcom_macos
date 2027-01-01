@@ -1,9 +1,11 @@
 -------------------------- MODULE RecoveryInstall --------------------------
 EXTENDS Naturals, FiniteSets
 
-\* External Recovery owns the installer, including on a disk with no GPT.
+\* Offline external Recovery owns the installer, including on a disk with
+\* no GPT. The distinct TCP4/EDL publication order is in StorageInstall.
 \* One operation, one injected fault and at most one explicitly approved
-\* restart. "media" contains whole matching extents, not a progress journal.
+\* restart. "media" tracks matching extents and completed control writes.
+\* Control writes can supersede an earlier write to the same sector.
 \* A cut in flight may leave that extent matching or unusable. Digest, APFS
 \* and flush results are observations, not a filesystem or controller model.
 CONSTANTS UfsPages, J3Sectors512, SystemPages, SegmentPages, DataFirst, LogPages
@@ -16,13 +18,15 @@ Disk(bus, path, unit, bps, count) ==
 Targets == {Disk("UFS", "UFSHC", 0, 4096, UfsPages),
             Disk("UFS", "UFSHC", 0, 4096, UfsPages + 269),
             Disk("NVMe", "J3", 1, 512, J3Sectors512),
-            Disk("NVMe", "J3", 1, 4096, J3Sectors512 \div 8)}
+            Disk("NVMe", "J3", 7, 4096, J3Sectors512 \div 8)}
 
 Segments == {"Head", "Body", "Tail"}
 DataOps == {"Newfs", "Template"}
 Tables == {"Backup", "Primary"}
 Publish == {"EFI"} \cup Tables
 Items == Segments \cup DataOps \cup Publish
+Controls == {"InvalidateEFI", "EarlyLog", "BootLog", "Prepare", "Header", "Seal", "Retire"}
+InstallSteps == Items \cup Controls
 Modes == {"Install", "Check", "Repair"}
 Terminal == {"Done", "Checked", "Rejected", "Recovery", "Cancelled"}
 Changes == {"Missing", "Duplicate", "ChangedUnit", "Swap", "Unproved", "SPI",
@@ -31,12 +35,13 @@ BadDisk == {"BadGPT", "BadNXSB", "WrongSystem", "OrphanData"}
 RetryFaults == {"Retry", "RetrySwap", "RetryVersion", "RetryCancel", "LostPrefix"}
 VolumeFaults == {"ShortNXSB", "BadCheckpoint", "BadTemplate", "PresetAccount", "CloseFail"}
 WindowFaults == {"WrongTools", "ShortWindow", "WindowSwap", "WindowBusy", "NoGrant"}
+FinishFaults == {"ChangedReady", "ChangedNXSB", "ChangedHead", "ChangedTail", "OtherParent", "CancelFinish"}
 Cases ==
   ({"OK", "NoSelection", "Cancel", "BadManifest"} \X {"Menu"})
   \cup (Changes \X {"Probe"})
-  \cup ((BadDisk \cup IF mode = "Install" THEN {"Installed"} ELSE {"Blank"}) \X {"Preview"})
+  \cup ((BadDisk \cup (IF mode = "Install" THEN {"Installed"} ELSE {"Blank"})) \X {"Preview"})
   \cup IF mode = "Check" THEN {<<"BadEFI", "Preview">>} ELSE
-      LET steps == IF mode = "Repair" THEN {"EFI"} ELSE Items
+      LET steps == IF mode = "Repair" THEN {"EFI"} ELSE InstallSteps
       IN ((Changes \cup {"MediaGPT", "Version", "FlushFail", "ReadFail", "Cut"}) \X steps)
          \cup ({"FinalGPT", "FinalNXSB", "FinalSystem", "BootMismatch"} \X {"Review"})
          \cup IF mode = "Repair" THEN {<<"MediaNXSB", "EFI">>} ELSE
@@ -44,6 +49,7 @@ Cases ==
              \cup (RetryFaults \X {"Tail"})
              \cup ({"Underflow", "Overrun", "ZeroLength"} \X DataOps)
              \cup (WindowFaults \X {"Window"})
+             \cup (FinishFaults \X {"Reopen"})
              \cup ((VolumeFaults \cup {"UnmountFail", "FsckFail", "MountFail",
                                        "RetryBeforeEFI", "CutAfterBackup"}) \X {"Data"})
 
@@ -68,10 +74,15 @@ SystemFirst == 131328
 SystemEnd == SystemFirst + SystemPages
 TailFirst == SystemEnd - (SystemPages % SegmentPages)
 Data == Blocks(DataFirst, LogFirst)
+Transaction == Blocks(DataFirst - 1, DataFirst)
 TableSectors == 16384 \div target.bps
 Plan == [Head |-> Blocks(SystemFirst, SystemFirst + SegmentPages),
          Body |-> Blocks(SystemFirst + SegmentPages, TailFirst),
          Tail |-> Blocks(TailFirst, SystemEnd),
+         InvalidateEFI |-> Blocks(256, 257), EarlyLog |-> Blocks(16, 17),
+         BootLog |-> Blocks(LogFirst, LogFirst + 1),
+         Prepare |-> Transaction, Header |-> Blocks(DataFirst, DataFirst + 1),
+         Seal |-> Transaction, Retire |-> Transaction,
          Newfs |-> Data, Template |-> Data, EFI |-> Blocks(256, SystemFirst),
          Backup |-> Span(target.count - 1 - TableSectors, target.count),
          Primary |-> Span(0, 2 + TableSectors)]
@@ -79,7 +90,8 @@ Request ==
   CASE AtFault /\ fault = "Underflow" -> Span(Data.first - 1, Data.first)
     [] AtFault /\ fault = "Overrun" -> Span(Data.limit - Scale, Data.limit + 1)
     [] AtFault /\ fault = "ZeroLength" -> Span(Data.first, Data.first)
-    [] step = "Template" -> Blocks(LogFirst - 1, LogFirst)
+    [] step = "Template" /\ ~(AtFault /\ fault \in {"Underflow", "Overrun", "ZeroLength"}) ->
+         Blocks(LogFirst - 1, LogFirst)
     [] OTHER -> Plan[step]
 
 \* Handle positions change between preview and execution. Count indices so
@@ -110,7 +122,7 @@ LiveView == IF AtFault /\ fault \in Changes THEN fault ELSE "Reordered"
 Identified(d) ==
   /\ d.controllerVerified
   /\ \/ /\ d.bus = "UFS" /\ d.path = "UFSHC" /\ d.unit = 0 /\ d.bps = 4096
-     \/ /\ d.bus = "NVMe" /\ d.path = "J3" /\ d.unit = 1 /\ d.bps \in {512, 4096}
+     \/ /\ d.bus = "NVMe" /\ d.path = "J3" /\ d.unit > 0 /\ d.bps \in {512, 4096}
 
 \* An absent GPT is insufficient evidence of a new disk. Only a known
 \* interrupted first install can be resumed on the original blank target.
@@ -119,7 +131,7 @@ InitialMedia ==
     [] fault = "OrphanData" -> DataOps
     [] fault = "BadGPT" -> Segments \cup DataOps \cup {"Backup"}
     [] fault = "WrongSystem" -> Tables \cup DataOps \cup {"Head", "Tail"}
-    [] mode = "Repair" \/ fault = "BadEFI" -> Tables \cup DataOps \cup Segments
+    [] (mode = "Repair" /\ fault \notin (BadDisk \cup {"Blank"})) \/ fault = "BadEFI" -> Tables \cup DataOps \cup Segments
     [] OTHER -> Items
 Blank == InitialMedia = {}
 InstalledNX == IF fault = "BadNXSB" THEN "Damaged" ELSE "UserVolume"
@@ -150,24 +162,23 @@ Select ==
 
 Preview ==
   /\ phase = "Preview"
-  /\ CASE fault = "Cancel" \/ (retried /\ fault = "RetryCancel") -> Stop("Cancelled")
-       [] fault = "BadManifest" -> Reject
-       [] mode = "Check" -> Move("Inspect")
-       [] (mode = "Install" /\ ~Blank) \/ (mode = "Repair" /\ ~ExistingOK) -> Reject
-       [] retried /\ fault = "RetryVersion" -> Reject
-       [] OTHER -> Update("Compare", [tx EXCEPT !.approved = TRUE])
+  /\ IF fault = "Cancel" \/ (retried /\ fault = "RetryCancel") THEN Stop("Cancelled")
+     ELSE IF fault = "BadManifest" \/ (retried /\ fault = "RetryVersion") THEN Reject
+     ELSE IF (mode = "Install" /\ ~Blank) \/ (mode = "Repair" /\ ~ExistingOK) THEN Reject
+     ELSE CASE mode = "Check" -> Move("Inspect")
+            [] mode = "Install" /\ ~retried ->
+                 Update("Issue", [tx EXCEPT !.approved = TRUE, !.item = "InvalidateEFI"])
+            [] retried /\ "Seal" \in media -> Update("Reopen", [tx EXCEPT !.item = "EFI"])
+            [] OTHER -> Update("Compare", [tx EXCEPT !.approved = TRUE])
 
 Inspect ==
   /\ phase = "Inspect"
   /\ IF ExistingOK /\ media = Items THEN Move("Checked") ELSE Move("Recovery")
 
-NextPiece == [Head |-> "Body", Body |-> "Tail", Tail |-> "Newfs"]
+NextPiece == [Head |-> "Body", Body |-> "Tail", Tail |-> "EarlyLog"]
 AdvancePiece(proof) ==
   LET next == IF step = "Tail" /\ mode = "Repair" THEN "EFI" ELSE NextPiece[step]
-      where == CASE next = "EFI" -> "Issue"
-                 [] next \in Segments -> "Compare"
-                 [] DataOps \subseteq media -> "Checkpoint"
-                 [] OTHER -> "Window"
+      where == IF next \in Segments THEN "Compare" ELSE "Issue"
   IN Update(where, [proof EXCEPT !.item = next, !.decoded = FALSE])
 
 \* Compare against the manifest each time, even after reconnect. Only a
@@ -225,13 +236,20 @@ Flush ==
 Readback ==
   /\ phase = "Readback"
   /\ LET proof == [tx EXCEPT !.verified = @ \cup {step}]
-     IN CASE AtFault /\ fault = "RetryReadback" -> Stop("Interrupted")
-          [] step \notin media \/ (AtFault /\ fault = "ReadFail") -> Reject
+     IN IF AtFault /\ fault = "RetryReadback" THEN Stop("Interrupted")
+        ELSE IF step \notin media \/ (AtFault /\ fault = "ReadFail") THEN Reject
+        ELSE CASE step = "InvalidateEFI" -> Update("Compare", [proof EXCEPT !.item = "Head"])
           [] step \in Segments -> AdvancePiece(proof)
+          [] step = "EarlyLog" -> Update("Issue", [proof EXCEPT !.item = "BootLog"])
+          [] step = "BootLog" -> Update("Issue", [proof EXCEPT !.item = "Prepare"])
+          [] step = "Prepare" -> Update("Issue", [proof EXCEPT !.item = "Header"])
+          [] step = "Header" -> Update("Window", [proof EXCEPT !.item = "Newfs"])
           [] step = "Newfs" -> Update("Issue", [proof EXCEPT !.item = "Template"])
           [] step = "Template" -> Update("Unmount", proof)
+          [] step = "Seal" -> Update("Reopen", [proof EXCEPT !.item = "EFI", !.approved = FALSE])
           [] step = "EFI" /\ mode = "Install" -> Update("Issue", [proof EXCEPT !.item = "Backup"])
           [] step = "Backup" -> Update("Issue", [proof EXCEPT !.item = "Primary"])
+          [] step = "Primary" -> Update("Issue", [proof EXCEPT !.item = "Retire"])
           [] OTHER -> Update("Review", proof)
 
 \* Revoke write access, check the exact NXSB and checkpoint offline, then
@@ -252,7 +270,18 @@ CheckVolume ==
      /\ IF CleanTemplate THEN Move("CloseRO") ELSE Reject
   \/ /\ phase = "CloseRO"
      /\ IF fault = "CloseFail" THEN Reject
-        ELSE Update("Issue", [tx EXCEPT !.item = "EFI", !.dataReady = TRUE])
+        ELSE Update("Issue", [tx EXCEPT !.item = "Seal", !.dataReady = TRUE])
+
+\* FINISH is a new selection on the external medium. READY carries the
+\* previous full comparison, while FINISH rereads the two System ends.
+Reopen ==
+  /\ phase = "Reopen"
+  /\ LET parent == IF fault = "OtherParent" THEN Peer ELSE target
+         ready == "Seal" \in media /\ fault \notin {"ChangedReady", "ChangedNXSB"}
+         ends == {"Head", "Tail"} \subseteq media /\ fault \notin {"ChangedHead", "ChangedTail"}
+     IN IF fault = "CancelFinish" THEN Stop("Cancelled")
+        ELSE IF parent # tx.bound \/ ~ready \/ ~ends THEN Reject
+        ELSE Update("Issue", [tx EXCEPT !.approved = TRUE, !.dataReady = TRUE, !.verified = @ \cup Segments])
 
 \* Re-probe the boot parent and compare both tables, System and the
 \* original (repair) or newly validated (install) APFS identity.
@@ -264,7 +293,7 @@ Review ==
          observed == CASE fault = "FinalGPT" -> media \ {"Backup"}
                        [] fault = "FinalSystem" -> media \ {"Body"}
                        [] OTHER -> media
-     IN IF observed = Items /\ parent = tx.bound /\ nx = ExpectedNX THEN Stop("Done") ELSE Reject
+     IN IF (observed \ Controls) = Items /\ parent = tx.bound /\ nx = ExpectedNX THEN Stop("Done") ELSE Reject
 
 Restart ==
   /\ phase = "Interrupted"
@@ -275,16 +304,16 @@ Restart ==
 Next ==
   /\ UNCHANGED fixed
   /\ \/ Probe \/ Select \/ Preview \/ Inspect \/ Compare \/ Decode \/ Grant
-     \/ Issue \/ Flush \/ Readback \/ CheckVolume \/ Review \/ Restart
+     \/ Issue \/ Flush \/ Readback \/ CheckVolume \/ Reopen \/ Review \/ Restart
      \/ /\ phase \in Terminal /\ UNCHANGED state
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 TypeOK ==
   /\ phase \in Terminal \cup {"External", "Menu", "Preview", "Inspect", "Compare",
        "Decode", "Window", "Issue", "Flush", "Readback", "Unmount", "Checkpoint",
-       "Fsck", "RemountRO", "Validate", "CloseRO", "Review", "Interrupted"}
-  /\ step \in Items /\ issued \subseteq Items /\ media \subseteq Items
-  /\ tx.verified \subseteq Items /\ tx.reused \subseteq Segments /\ retried \in BOOLEAN
+       "Fsck", "RemountRO", "Validate", "CloseRO", "Reopen", "Review", "Interrupted"}
+  /\ step \in InstallSteps /\ issued \subseteq InstallSteps /\ media \subseteq InstallSteps
+  /\ tx.verified \subseteq InstallSteps /\ tx.reused \subseteq Segments /\ retried \in BOOLEAN
 
 Geometry ==
   /\ Scale * target.bps = 4096 /\ SystemEnd + 1024 = DataFirst
@@ -294,9 +323,9 @@ Geometry ==
   /\ Data.limit - Data.first = Pages * Scale /\ Pages > 0
   /\ Plan.Primary.limit <= Plan.EFI.first /\ Plan.Backup.limit = target.count
   /\ (LogFirst + LogPages) * Scale <= Plan.Backup.first
-  /\ Pages = CASE target.bus = "NVMe" -> 120588288
-               [] target.count = UfsPages -> 26807808
-               [] OTHER -> 26808064
+  /\ Pages % 256 = 0 /\ Data.first = DataFirst * Scale
+  /\ Data.limit + (LogPages + 256) * Scale =
+       target.count - (target.count % (256 * Scale))
   /\ LET tail == target.count - (LogFirst + LogPages) * Scale
      IN 256 * Scale <= tail /\ tail < 512 * Scale
 
@@ -306,6 +335,8 @@ UserConsent ==
   /\ (mode = "Check" \/ site = "Probe" \/ fault \in {"NoSelection", "Cancel"} =>
         issued = {} /\ media = InitialMedia /\ ~tx.window)
   /\ (retried /\ fault \in {"RetrySwap", "RetryVersion", "RetryCancel"} => ~tx.approved)
+  /\ (phase = "Reopen" => ~tx.approved /\ ~tx.window /\ step = "EFI")
+  /\ (fault \in FinishFaults => issued \cap Publish = {})
 
 TargetIsolation ==
   phase = "Flush" =>
@@ -343,7 +374,21 @@ SegmentSafety ==
   /\ (phase = "Flush" /\ step \in Segments =>
         /\ mode = "Install" /\ tx.decoded /\ step \notin media
         /\ ~(AtFault /\ fault \in {"Digest", "Truncated"}))
-  /\ (phase = "Flush" /\ step \notin Segments => Segments \subseteq tx.verified)
+  /\ (phase = "Flush" /\ step \notin (Segments \cup {"InvalidateEFI"}) => Segments \subseteq tx.verified)
+
+ControlWrites ==
+  /\ (phase = "Flush" /\ step \in Controls =>
+       /\ mode = "Install" /\ ~tx.window /\ cmd.span.limit = cmd.span.first + Scale
+       /\ (step = "InvalidateEFI" => cmd.span.first = Plan.EFI.first /\ tx.verified = {})
+       /\ (step = "EarlyLog" => cmd.span.first = 16 * Scale)
+       /\ (step = "BootLog" => cmd.span.first = Data.limit /\ "EarlyLog" \in tx.verified)
+       /\ (step \in {"Prepare", "Seal", "Retire"} => cmd.span = Span(Data.first - Scale, Data.first))
+       /\ (step = "Prepare" => "BootLog" \in tx.verified)
+       /\ (step = "Header" => cmd.span.first = Data.first /\ "Prepare" \in tx.verified)
+       /\ (step = "Seal" => tx.dataReady /\ DataOps \subseteq tx.verified)
+       /\ (step = "Retire" => Publish \subseteq tx.verified))
+  /\ (tx.window => {"Header", "Prepare"} \subseteq tx.verified)
+  /\ (mode = "Install" /\ phase = "Flush" /\ step \in Publish => "Seal" \in media)
 
 Publication ==
   /\ tx.verified \subseteq media
@@ -359,10 +404,10 @@ Publication ==
 Acceptance ==
   /\ (phase \in Terminal => ~tx.window /\ ~tx.approved)
   /\ (phase = "Done" =>
-        /\ media = Items /\ issued # {} /\ "EFI" \in tx.verified
+        /\ (media \ Controls) = Items /\ issued # {} /\ "EFI" \in tx.verified
         /\ fault \notin {"FinalGPT", "FinalNXSB", "FinalSystem", "BootMismatch"}
         /\ IF mode = "Repair" THEN issued = {"EFI"}
-           ELSE issued = Items /\ tx.dataReady /\ Tables \subseteq tx.verified)
+           ELSE issued = InstallSteps /\ tx.dataReady /\ Tables \cup {"Retire"} \subseteq tx.verified)
   /\ (phase = "Checked" => mode = "Check" /\ ExistingOK /\ media = Items)
 
 WriteOrder ==
@@ -370,7 +415,9 @@ WriteOrder ==
       /\ (issued' # issued => phase' = "Flush" /\ issued' = issued \cup {step})
       /\ (media' # media => phase \in {"Flush", "Interrupted"})
       /\ (phase' = "Readback" => phase = "Flush" /\ step \in media')
-      /\ (tx'.verified \ tx.verified # {} =>
+      /\ (phase = "Reopen" /\ phase' = "Issue" =>
+            /\ tx'.approved /\ tx'.dataReady /\ "Seal" \in media /\ Segments \subseteq tx'.verified)
+      /\ (phase # "Reopen" /\ tx'.verified \ tx.verified # {} =>
             /\ tx'.verified \ tx.verified = {step}
             /\ step \in media
             /\ ((phase = "Compare" /\ step \in Segments) \/
@@ -379,7 +426,7 @@ WriteOrder ==
       /\ (phase' = "RemountRO" => phase = "Fsck" /\ ~tx.window)
       /\ (phase' = "Validate" => phase = "RemountRO" /\ ~tx.window)
       /\ (phase' = "CloseRO" => phase = "Validate")
-      /\ (tx'.dataReady /\ ~tx.dataReady => phase = "CloseRO")
+      /\ (tx'.dataReady /\ ~tx.dataReady => phase = "CloseRO" \/ (retried /\ phase = "Reopen"))
       /\ (phase' = "Done" => phase = "Review")
     ]_vars
 
@@ -389,17 +436,17 @@ RetryOrder ==
             /\ UNCHANGED <<issued, cmd>>)
       /\ (phase = "Compare" /\ step \in media => step \in tx'.reused)
       /\ (retried /\ phase = "Flush" /\ step \in Segments => step \notin media)
-      /\ (retried /\ fault = "RetryBeforeEFI" /\ phase = "Flush" => step \in Publish)
+      /\ (retried /\ fault = "RetryBeforeEFI" /\ phase = "Flush" => step \in Publish \cup {"Retire"})
     ]_vars
 
 \* Independent outcomes prevent a read-only or reject-everything model
 \* from satisfying the write restrictions vacuously.
 Expected ==
-  CASE fault \in {"Cancel", "NoSelection", "RetryCancel"} -> "Cancelled"
+  CASE fault \in {"Cancel", "NoSelection", "RetryCancel", "CancelFinish"} -> "Cancelled"
     [] fault \in {"Cut", "CutAfterBackup"} -> "Recovery"
     [] mode = "Check" /\ site = "Preview" -> "Recovery"
     [] mode = "Check" /\ fault = "OK" -> "Checked"
-    [] fault \in {"OK", "Retry", "LostPrefix", "RetryBeforeEFI", "RetryReadback"} -> "Done"
+    [] mode # "Check" /\ fault \in {"OK", "Retry", "LostPrefix", "RetryBeforeEFI", "RetryReadback"} -> "Done"
     [] OTHER -> "Rejected"
 
 Resolves ==
@@ -409,7 +456,9 @@ Resolves ==
   /\ (fault \in VolumeFaults => <>(phase = "Checkpoint"))
   /\ (fault \in {"BadTemplate", "PresetAccount", "CloseFail"} => <>(phase = "Validate"))
   /\ (fault \in WindowFaults => <>(phase = "Window"))
+  /\ (fault \in FinishFaults => <>(phase = "Reopen" /\ "Seal" \in media))
+  /\ (fault = "RetryBeforeEFI" => <>(retried /\ phase = "Reopen"))
   /\ (fault = "CutAfterBackup" => <>(phase = "Recovery" /\ "Backup" \in media /\ "Primary" \notin media))
   /\ (fault \in {"ReadFail", "FlushFail", "Cut"} => <>(phase = "Flush" /\ step = site))
-  /\ (site \in Items /\ fault \in Changes => <>(phase = "Issue" /\ step = site))
+  /\ (site \in InstallSteps /\ fault \in Changes => <>(phase = "Issue" /\ step = site))
 =============================================================================

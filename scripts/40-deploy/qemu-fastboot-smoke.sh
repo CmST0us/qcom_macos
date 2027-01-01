@@ -45,7 +45,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from ufs_layout import ALIGN, BLOCK, FULL
+from legacy_ufs import FULL
+from ufs_layout import ALIGN, BLOCK
 
 disk, variables, sample = map(Path, sys.argv[2:])
 primary, backup = FULL.gpt(512)
@@ -87,7 +88,8 @@ import struct, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[10])
-from ufs_layout import ALIGN, BLOCK, FULL
+from legacy_ufs import FULL
+from ufs_layout import ALIGN, BLOCK
 
 edk2, vars_fd, disk, log_path, port, tmp_args, tmp_part, timeout_s = (
     sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]),

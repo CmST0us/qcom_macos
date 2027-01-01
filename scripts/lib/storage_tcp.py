@@ -11,12 +11,14 @@ import time
 
 from apfs_partition import MAX_BLOCKS
 from nvme_layout import NvmeLayout
-from nvme_stream import CHECK, HEADER, WRITE, ZERO, Plan
+from storage_geometry import NativeGeometry, native_layout
+from storage_plan import CHECK, MEDIA, WRITE, ZERO, Plan
 
 PORT = 54572
 MESSAGE = Struct("<II")
 LENGTH = Struct("<I")
 TOTAL = Struct("<Q")
+DISK = re.compile(r"(512|4096):([1-9][0-9]{0,19}):([0-9a-fA-F]{64})")
 
 
 def _unicast(address):
@@ -27,19 +29,35 @@ def _unicast(address):
     return str(ip)
 
 
-def target(address: str, disk: str, peer_ip=None) -> tuple[NvmeLayout, bytes]:
+def _probe(address, disk, peer_ip, command):
     """Parse the single token printed by the local, read-only EFI probe."""
     board = _unicast(address)
     if peer_ip is not None and _unicast(peer_ip) == board:
         raise ValueError("Board and peer must have distinct addresses")
-    match = re.fullmatch(r"(512|4096):([1-9][0-9]{0,19}):([0-9a-fA-F]{64})", disk)
+    match = DISK.fullmatch(disk) if isinstance(disk, str) else None
     if not match:
-        raise ValueError("Use the complete --disk value printed by Q8BNvmeInstall.efi")
-    layout = NvmeLayout(int(match[1]), int(match[2]))
+        raise ValueError(f"Use the complete --disk value printed by {command}")
     identity = bytes.fromhex(match[3])
-    if layout.data_pages > MAX_BLOCKS or not any(identity):
+    if not any(identity):
+        raise ValueError("Expected a nonzero storage fingerprint")
+    return int(match[1]), int(match[2]), identity
+
+
+def target(address: str, disk: str, peer_ip=None) -> tuple[NvmeLayout, bytes]:
+    """Original J3 installer with prebuilt sparse APFS Data."""
+    size, count, identity = _probe(address, disk, peer_ip, "Q8BNvmeInstall.efi")
+    layout = NvmeLayout(size, count)
+    if layout.data_pages > MAX_BLOCKS:
         raise ValueError("Unsupported NVMe capacity or fingerprint")
     return layout, identity
+
+
+def storage_target(storage: str, address: str, disk: str, peer_ip=None) -> tuple[NativeGeometry, bytes]:
+    """Use the explicitly selected probe even when both media have 4 KiB sectors."""
+    if storage not in MEDIA:
+        raise ValueError("Specify --storage ufs or --storage nvme")
+    size, count, identity = _probe(address, disk, peer_ip, f"Q8BInstall.efi {storage}")
+    return native_layout(storage, size, count), identity
 
 
 def _receive(connection, count):
@@ -86,13 +104,19 @@ def _connect(address, source):
     raise TimeoutError("UEFI did not send the installation greeting in time")
 
 
+def _require_tcp_plan(plan: Plan) -> None:
+    # The V2 receiver accepts only WRITE/ZERO for System during installation.
+    if not plan.legacy and plan.action == "install" and any(record.op == CHECK for record in plan.records):
+        raise ValueError("TCP4 install requires a System image. Use EDL to reuse an installed System.")
+
+
 def transmit(connection, plan: Plan, progress) -> dict:
     """UEFI requests sequential WRITE payloads only. A final F follows media flush and recheck."""
+    _require_tcp_plan(plan)
     plan.check_inputs()
     digest = hashlib.sha256(plan.manifest).digest()
-    fingerprint = HEADER.unpack_from(plan.manifest)[-1]
     _message(connection, 1, b"H")
-    if _receive(connection, 64) != fingerprint + digest:
+    if _receive(connection, 64) != plan.fingerprint + digest:
         raise ValueError("UEFI target or locally approved plan differs")
     connection.sendall(LENGTH.pack(len(plan.manifest)) + plan.manifest)
 
@@ -127,7 +151,9 @@ def transmit(connection, plan: Plan, progress) -> dict:
 
 def transfer(address: str, plan: Plan, progress, *, peer_ip=None, ready=None) -> dict:
     """Only retry opening the socket. Re-running an interrupted operation needs local approval."""
-    mode = {1: "install", 2: "update"}[HEADER.unpack_from(plan.manifest)[1]]
+    _require_tcp_plan(plan)
+    command = "Q8BNvmeInstall.efi" if plan.legacy else f"Q8BInstall.efi {plan.storage}"
+    mode = plan.action
     digest = hashlib.sha256(plan.manifest).hexdigest()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
         route.connect((address, PORT))
@@ -138,7 +164,7 @@ def transfer(address: str, plan: Plan, progress, *, peer_ip=None, ready=None) ->
     if source == address or peer == address:
         raise ValueError("Board and host must have distinct addresses")
     progress("Run this command in the target board's UEFI Shell")
-    progress(f"Q8BNvmeInstall.efi {mode} {address} {peer} {digest}")
+    progress(f"{command} {mode} {address} {peer} {digest}")
     # Preconnecting through a NAT can leave half-open flows queued ahead
     # of the real client on a one-shot EFI listener.
     if ready is not None:

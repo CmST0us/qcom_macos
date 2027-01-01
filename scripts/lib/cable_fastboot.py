@@ -12,13 +12,13 @@ import tempfile
 import time
 
 from nvme_layout import NvmeLayout
-from recovery_content import CHUNK, SYSTEM_BYTES as SYSTEM_SIZE
+from recovery_content import CHUNK, SYSTEM_BYTES as SYSTEM_SIZE, SystemReader
 from storage_geometry import ufs_layout_from_probe
-from ufs_layout import BLOCK, FULL
+from ufs_layout import BLOCK, EFI_BLOCKS
 
 SERIAL = "Q8B-MACOS-01"
 COUNT = (SYSTEM_SIZE + CHUNK - 1) // CHUNK
-ESP_COUNT = FULL.efi_blocks * BLOCK // CHUNK
+ESP_COUNT = EFI_BLOCKS * BLOCK // CHUNK
 DIGEST_SIZE = hashlib.sha256().digest_size
 TIMEOUT = 120
 
@@ -153,19 +153,25 @@ def _flash(client, files):
 
 
 def _send_image(client, image, digests, prefix, work, identity, *, start=0):
-    size = os.fstat(image.fileno()).st_size
+    system = isinstance(image, SystemReader)
+    size = image.size if system else os.fstat(image.fileno()).st_size
     count = len(digests) // DIGEST_SIZE
     retried = False
     while start < count:
         batch = []
-        image.seek(start * CHUNK)
+        if not system:
+            image.seek(start * CHUNK)
         for number in range(start, min(count, start + 8)):
             name = f"q8b-esp-{number:02d}" if prefix == "ESP" else f"q8b-{number:04d}"
-            data = image.read(CHUNK)
             offset = number * DIGEST_SIZE
-            if (len(data) != min(CHUNK, size - number * CHUNK) or
-                    hashlib.sha256(data).digest() != digests[offset:offset + DIGEST_SIZE]):
-                raise ValueError(f"{prefix} verification failed for {name}")
+            digest = digests[offset:offset + DIGEST_SIZE]
+            length = min(CHUNK, size - number * CHUNK)
+            if system:
+                data = image.read(number * CHUNK, length, digest=digest)
+            else:
+                data = image.read(length)
+                if len(data) != length or hashlib.sha256(data).digest() != digest:
+                    raise ValueError(f"{prefix} verification failed for {name}")
             payload = work / f"chunk-{len(batch)}.img"
             payload.write_bytes(data)
             batch.append((name, payload))
@@ -213,22 +219,20 @@ def publish_esp(client, storage, staged, work):
     _run(client, "reboot")
 
 
-def transfer(system: Path, index: Path, *, storage: str, session: str) -> None:
+def transfer(system: Path | SystemReader, index: Path, *, storage: str, session: str) -> None:
     """Write only to the System service started from this job's ESP."""
-    with system.open("rb") as image:
-        if os.fstat(image.fileno()).st_size != SYSTEM_SIZE:
-            raise ValueError("Invalid SHNGROOT image size")
-        digests = index.read_bytes()
-        if len(digests) != COUNT * DIGEST_SIZE:
-            raise ValueError("Invalid SHNGROOT index size")
-        client = _connect("cable")
-        _expect(client, "is-userspace", "yes")
-        _expect(client, "Q8B-session", session)
-        _expect(client, "Q8B-storage", storage)
-        start = int(_get(client, "Q8B-next"))
-        if not 0 <= start <= COUNT:
-            raise ValueError("Invalid System writer progress")
-        with tempfile.TemporaryDirectory(prefix="q8b-fastboot-", dir=index.parent) as directory:
-            client = _send_image(client, image, digests, "System", Path(directory), session, start=start)
-        _expect(client, "Q8B-next", str(COUNT))
-        _run(client, "reboot")
+    image = system if isinstance(system, SystemReader) else SystemReader(system, size=SYSTEM_SIZE)
+    digests = index.read_bytes()
+    if image.size != SYSTEM_SIZE or len(digests) != COUNT * DIGEST_SIZE:
+        raise ValueError("Invalid SHNGROOT image or index size")
+    client = _connect("cable")
+    _expect(client, "is-userspace", "yes")
+    _expect(client, "Q8B-session", session)
+    _expect(client, "Q8B-storage", storage)
+    start = int(_get(client, "Q8B-next"))
+    if not 0 <= start <= COUNT:
+        raise ValueError("Invalid System writer progress")
+    with tempfile.TemporaryDirectory(prefix="q8b-fastboot-", dir=index.parent) as directory:
+        client = _send_image(client, image, digests, "System", Path(directory), session, start=start)
+    _expect(client, "Q8B-next", str(COUNT))
+    _run(client, "reboot")

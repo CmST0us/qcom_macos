@@ -1,5 +1,6 @@
 --------------------------- MODULE PersistentDataBoot ---------------------------
 EXTENDS Naturals
+CONSTANT UfsPages
 
 \* Half-open 4 KiB LUN 0 extents. Only legacy userdata has a 10 GiB
 \* store followed by a 1 GiB reserve that includes a 256 MiB export.
@@ -9,11 +10,9 @@ EspFirst == 256
 UbuntuFirst == 65792
 UbuntuLimit == 23658752
 UserFirst(l) == IF l = "DualBootDev" THEN 23658752 ELSE 131328
-UserLimit == 31246080
 RootBlocks == 4297728
 Bitmap(p) == (p + 32767) \div 32768
 Window(p) == 1 + Bitmap(p) + p
-LogFirst == UserLimit - 8192
 
 Parts == {"MachO", "ADT", "DBRDISK1", "BootArgs", "TrustCache", "MountAddon"}
 Resident == 3   \* Source 0 is absent, 1 and 2 are distinct one-shot requests.
@@ -59,18 +58,21 @@ Cases(l) ==
 
 \* Cycle 1 provisions, cycle 2 uses a fresh request or AUTO_BOOT, cycle 3
 \* represents all further ordinary standalone boots. One fault per scenario.
-VARIABLES layout, origin, fault, esp, cycle, phase, bootNext, file, load, attempts,
+VARIABLES layout, capacity, origin, fault, esp, cycle, phase, bootNext, file, load, attempts,
           ticket, header, bitmap, clears, account, evidence
-fixed == <<layout, origin, fault, esp>>
+fixed == <<layout, capacity, origin, fault, esp>>
 loader == <<bootNext, file, load, attempts>>
 disk == <<header, bitmap, clears, account>>
 vars == <<fixed, cycle, phase, loader, ticket, disk, evidence>>
 Dual == layout = "DualBootDev"
 Native == layout = "NativeAPFS"
-Pages == IF Native THEN 26807808 ELSE 2621440
+UserLimit == (capacity \div 256 - 1) * 256
+LogFirst == UserLimit - 8192
+DataFirst == UserFirst("NativeAPFS") + RootBlocks + 1024
+Pages == IF Native THEN LogFirst - DataFirst ELSE 2621440
 Reserve == (IF Native THEN 32 ELSE 1024) * 256
 DataSpan == IF Native THEN Pages ELSE Window(Pages)
-StoreFirst == IF Native THEN 4430080 ELSE UserLimit - Reserve - DataSpan
+StoreFirst == IF Native THEN DataFirst ELSE UserLimit - Reserve - DataSpan
 ExportFirst == IF Native THEN LogFirst ELSE LogFirst - 65536
 ResumeIssue == ResumeFaults \cup BaseFaults
 Issue == CASE Native /\ fault \in NativeDenials -> fault
@@ -103,6 +105,8 @@ GeometryOK ==
 
 Init ==
   /\ layout \in Layouts /\ esp = Installed(layout)
+  /\ capacity \in IF Native THEN {UfsPages, DataFirst + 8192 + 512, UfsPages + 269}
+                  ELSE {UbuntuLimit + 7587328 + 256}
   /\ origin \in IF Native THEN {"Blank", "Preserved"} ELSE {"Blank"}
   /\ fault \in IF origin = "Preserved" THEN Cases(layout) \ SetupCuts ELSE Cases(layout)
   /\ account = IF origin = "Preserved" THEN "Existing" ELSE "Empty"
@@ -316,13 +320,13 @@ WindowSafety ==
   /\ UserFirst(layout) + RootBlocks + 1024 <= StoreFirst
   /\ StoreFirst + DataSpan <= ExportFirst
   /\ IF Native
-        THEN /\ Pages = 26807808 /\ DataSpan = Pages
+        THEN /\ Pages > 0 /\ Pages % 256 = 0 /\ DataSpan = Pages
              /\ UserFirst(layout) + RootBlocks + 1024 = StoreFirst
-             /\ StoreFirst + Pages = LogFirst /\ LogFirst = 31237888
+             /\ StoreFirst + Pages = LogFirst
              /\ Reserve = 8192 /\ ExportFirst = LogFirst
         ELSE /\ Pages = 2621440 /\ Bitmap(Pages) = 80 /\ StoreFirst = 28362415
              /\ Reserve = 262144 /\ ExportFirst + 65536 = LogFirst
-  /\ LogFirst + 8192 = UserLimit /\ UserLimit + 256 = 31246336
+  /\ LogFirst + 8192 = UserLimit /\ UserLimit + 256 = capacity - (capacity % 256)
   /\ (phase \in {"Clear", "SyncBitmap", "WriteHeader", "SyncHeader", "ReadNX", "CheckGPT", "Mount"} =>
         GeometryOK /\ StoreMode = 2)
 

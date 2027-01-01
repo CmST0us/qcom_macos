@@ -22,7 +22,8 @@ sys.path[:0] = [str(TOP / "scripts/lib"), str(TOP / "scripts/40-deploy")]
 from apfs_partition import validate_superblock  # noqa: E402
 from mk_edl_bundle import build_gpt_4k, crc32, write_rawprogram_and_patch  # noqa: E402
 from mk_esp_image import run_mtools  # noqa: E402
-from ufs_layout import DATA_IMAGE, FULL, LAYOUT_VERSION, NO_PATCH  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import DATA_IMAGE, LAYOUT_VERSION, NO_PATCH  # noqa: E402
 
 flash = importlib.import_module("install-ufs")
 

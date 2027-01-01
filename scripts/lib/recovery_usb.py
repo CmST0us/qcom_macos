@@ -35,6 +35,7 @@ NVME_TARGET = "J3 NVMe"
 UNIVERSAL_TARGET = "UFS LUN 0 + J3 NVMe"
 RECOVERY_START = "Q8B Recovery started".encode("utf-16le")
 UFS_LOADER_MARKERS = (RECOVERY_START, "UFS LUN 0".encode("utf-16le"))
+WIRED_UFS_MARKERS = (*UFS_LOADER_MARKERS, "--storage ufs --disk ".encode("utf-16le"))
 SECTOR = 512
 BLOCK = 4096
 MIB = 1 << 20
@@ -132,7 +133,7 @@ def _manifest(raw, sums, size):
                               ("install", "prebuilt"), ("install", "on-board")), "Invalid Recovery kind or Data mode")
     target = data.get("installation_target")
     _require(target == NVME_TARGET or (target == UNIVERSAL_TARGET and "boot_version" not in data
-                                       and (kind == "rescue" or mode == "on-board")),
+                                       and (kind in ("minimal", "rescue") or mode == "on-board")),
              "Invalid Recovery installation target")
     length = data.get("data_bytes")
     _require(type(length) is int and length >= 0 and length % BLOCK == 0
@@ -317,6 +318,8 @@ def _check_payload(stream, metadata, files):
     markers = ("Wired install", "Wired update", "Q8B listening 54572")
     target = metadata["installation_target"]
     loader_markers = UFS_LOADER_MARKERS if target == UNIVERSAL_TARGET else (RECOVERY_START,)
+    if metadata["kind"] == "minimal" and target == UNIVERSAL_TARGET:
+        loader_markers = WIRED_UFS_MARKERS
     _require(hashlib.sha256(loader).hexdigest() == metadata.get("firmware_sha256")
              and loader.startswith(b"MZ") and pe >= 64 and loader[pe:pe + 6] == b"PE\0\0\x64\xaa"
              and loader[pe + 24:pe + 26] == b"\x0b\x02" and loader[pe + 92:pe + 94] == b"\x0a\0"

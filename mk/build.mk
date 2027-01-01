@@ -12,13 +12,13 @@ BUILD_COMPONENTS := plan why defconfig clean-build firmware build-uefi build-dar
     radio-runtime video-runtime test-cpu-metal-render stage esp-image edl-bundle fastboot-bundle \
     release os-release verify-release os-package commissioning-esp rehearse-install rehearse-esp-upgrade \
     boot-image ufs-release ufs-esp ufs-commissioning-esp qemu-ufs verify-ufs-release verify-nvme-release \
-    install update ufs-install ufs-update \
+    install update repair ufs-install ufs-update ufs-repair storage-installer qemu-storage-installer \
     nvme-release nvme-esp nvme-commissioning-esp nvme-audio-esp adsp-firmware nvme-installer qemu-nvme qemu-nvme-installer \
-    nvme-probe nvme-install nvme-update nvme-capture ram-fastboot qemu-ram-fastboot cable-release \
+    nvme-probe nvme-install nvme-update nvme-repair nvme-capture ram-fastboot qemu-ram-fastboot cable-release \
     recovery recovery-kernel recovery-runtime recovery-writer recovery-minimal recovery-kit \
     recovery-media recovery-rescue recovery-lab recovery-reset slot-manager boot-slots boot-update \
     qemu-recovery qemu-reset qemu-slots qemu-slot-update \
-    qemu-smoke qemu-fastboot qemu-usb-boot qemu-boot-health os-install os-update \
+    qemu-smoke qemu-fastboot qemu-usb-boot qemu-boot-health os-install os-update os-repair \
     flash-edl flash-fastboot flash-adb-dev usb-smoke usb-boot-smoke
 
 BUILD_REQUEST := $(filter $(BUILD_COMPONENTS),$(MAKECMDGOALS))

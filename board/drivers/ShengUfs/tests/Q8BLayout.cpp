@@ -193,6 +193,8 @@ static void testRoot (RootLayout &layout)
   assert (layout.windows == 2 && layout.window[1].offset + 4096 == 4297728ULL * 4096);
   --lastLba;
   assert (!prepareStoreGeometry (layout, &why));
+  RootLayout stale;
+  assert (!findRootLayout (&stale, &why) && !stale.windows && !writes);
   ++lastLba;
   blockBytes = 512;
   assert (!prepareStoreGeometry (layout, &why));
@@ -778,7 +780,7 @@ int main (int argc, char **argv)
     logFirst = static_cast<uint32_t> (dataFirst + storeBlocks);
     logEnd = logFirst + 8192;
     logicalBytes = storeBlocks * 4096;
-    assert (logicalBytes > (UINT64_C (1) << 40));
+    assert (storeBlocks && logEnd == (lunSize / 256 - 1) * 256);
   }
   reset ();
   makeManifest ();

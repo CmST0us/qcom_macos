@@ -14,9 +14,10 @@ with patch.object(sys, "path", [str(HERE.parent / "lib"), str(HERE), *sys.path])
     import nvme_capture as capture
     import test_resident_capture_verify as fixture
     from mk_esp_image import run_mtools
-    from nvme_edl import Namespace
     from nvme_layout import NvmeLayout
-    from ufs_layout import ALIGN, BLOCK, FULL
+    from storage_firehose import Namespace
+    from storage_geometry import ufs_layout_from_probe
+    from ufs_layout import ALIGN, BLOCK
 
 
 SERIAL = "private-disk-serial"
@@ -101,7 +102,7 @@ class NvmeCaptureTests(unittest.TestCase):
     def test_native_offsets_private_receipts_and_consecutive_attempts(self):
         for sector, attempt, xid in ((512, 41, 11), (4096, (1 << 64) - 1, 10)):
             with self.subTest(sector=sector):
-                disk = self.disk = Disk(sector)
+                disk = self.disk = Disk(sector, extra=13)
                 layout = disk.namespace.layout
                 disk.boot(attempt, nsid=7)
                 first, second = self.base / str(sector) / "a", self.base / str(sector) / "b"
@@ -121,7 +122,8 @@ class NvmeCaptureTests(unittest.TestCase):
                 self.assertEqual(pair["previous_attempt"], result["attempt"])
                 self.assertEqual((pair["attempt"], pair["xid"], pair["ready_round"], pair["rounds"]),
                                  (f"0x{next_id:016x}", xid, 3, 4))
-                self.assertEqual(pair["log_lba"], layout.log_first)
+                self.assertEqual((pair["sector_size"], pair["sector_count"], pair["log_lba"], pair["data_bytes"]),
+                                 (sector, layout.sector_count, layout.log_first, layout.data_bytes))
                 for folder in (first, second):
                     path, = folder.iterdir()
                     self.assertEqual(path.name, "capture.json")
@@ -145,6 +147,14 @@ class NvmeCaptureTests(unittest.TestCase):
                 self.disk = Disk()
                 self.disk.blocks[key] = self.disk.blocks[key][:-1]
                 self.refused()
+
+    def test_ufs_namespace_with_the_same_sector_geometry_is_not_j3(self):
+        self.disk = Disk(BLOCK)
+        layout = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=BLOCK,
+                                       total_blocks=self.disk.namespace.layout.sector_count)
+        self.disk.namespace = Namespace(layout, SERIAL)
+        self.refused()
+        self.assertFalse(self.disk.calls)
 
     def test_both_gpts_and_live_nxsb(self):
         disk = self.disk
@@ -194,7 +204,7 @@ class NvmeCaptureTests(unittest.TestCase):
 
     def test_qbh1_crc_and_resealed_invalid_health(self):
         disk = self.disk
-        for offset, kind, value in ((16, "Q", 0), (24, "Q", FULL.log_first), (60, "I", 3),
+        for offset, kind, value in ((16, "Q", 0), (24, "Q", disk.namespace.layout.log_first + 1), (60, "I", 3),
                                     (72, "I", 1), (76, "I", 1), (80, "I", 1), (84, "I", 5),
                                     (260, "I", 7), (264, "Q", 40), (272, "I", 2), (272, "I", 5),
                                     (276, "I", 3), (280, "I", 7), (284, "I", 0)):

@@ -27,8 +27,8 @@ static void append(uint64_t lba, uint32_t size, uint32_t op) {
 
 /* Use the native GPT lengths and image offsets independently of the validator.
  * log_page is the expected NvmeLayout.log_first in 4 KiB pages. */
-static void build(uint32_t mode, uint32_t sector, uint64_t sectors, uint64_t log_page,
-                  uint32_t raw_count) {
+static void build_records(uint32_t mode, uint32_t sector, uint64_t sectors, uint64_t log_page,
+                          uint32_t raw_count, int onboard) {
     header = (struct nvme_plan_header){
         .magic = {'Q', '8', 'B', 'N', 'V', 'I', '0', '1'},
         .mode = mode, .sector_size = sector, .sector_count = sectors
@@ -36,15 +36,17 @@ static void build(uint32_t mode, uint32_t sector, uint64_t sectors, uint64_t log
     const uint32_t scale = PAGE / sector;
     const uint32_t backup_sectors = 1 + 16384 / sector;
     const uint64_t backup = sectors - backup_sectors;
-    if (mode == 2) {
+    if (mode != 1) {
         append(0, (backup_sectors + 1) * sector, 2);
         append(backup, backup_sectors * sector, 2);
     }
     for (uint32_t i = 0; i < ROOT_PARTS; ++i) {
         uint64_t offset = (513ull + 8ull * i) * MIB;
-        append(offset / sector, i == ROOT_PARTS - 1 ? 4 * MIB : 8 * MIB, mode == 2 ? 2 : 3 + i % 2);
+        append(offset / sector, i == ROOT_PARTS - 1 ? 4 * MIB : 8 * MIB, mode != 1 ? 2 : 3 + i % 2);
     }
-    if (mode == 1) {
+    if (mode == 1 && onboard) {
+        append(4430079 * scale, PAGE, 4);
+    } else if (mode == 1) {
         append(65536 / sector, PAGE, 4);
         append(log_page * scale, PAGE, 4);
         append(4430080 * scale, PAGE, 4);
@@ -61,6 +63,11 @@ static void build(uint32_t mode, uint32_t sector, uint64_t sectors, uint64_t log
         append(backup, backup_sectors * sector, 3);
         append(0, (backup_sectors + 1) * sector, 3);
     }
+}
+
+static void build(uint32_t mode, uint32_t sector, uint64_t sectors, uint64_t log_page,
+                  uint32_t raw_count) {
+    build_records(mode, sector, sectors, log_page, raw_count, 0);
 }
 
 #define REJECT_PART(index, field, value) do { \
@@ -233,6 +240,75 @@ static void test_limits(uint32_t sector) {
     CHECK(header.count == 8193 && !valid());
 }
 
+static void test_v2(uint32_t medium, uint32_t sector, uint64_t sectors) {
+    const uint32_t scale = PAGE / sector;
+    for (uint32_t mode = 1; mode <= 3; ++mode) {
+        build_records(mode, sector, sectors, 0, 0, 1);
+        struct nvme_plan_header_v2 h = {
+            .magic = {'Q', '8', 'B', 'I', 'N', 'S', '0', '2'},
+            .mode = mode, .count = header.count, .commit = header.commit,
+            .sector_size = sector, .sector_count = sectors, .medium = medium, .layout_version = 3
+        };
+        const uint32_t size = 72 + h.count * 48;
+        CHECK(nvme_plan_length(size, sizeof(h), h.count));
+        CHECK(!nvme_plan_length(size - 8, sizeof(h), h.count));
+        CHECK(!nvme_plan_length(size + 1, sizeof(h), h.count));
+        CHECK(!nvme_plan_length(size, sizeof(h), UINT32_MAX));
+        CHECK(nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        CHECK(!nvme_plan_v2_valid(&h, parts, 3 - medium, sector, sectors));
+        CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors + 1));
+        CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector == PAGE ? 512 : PAGE, sectors));
+        h.magic[7] = '1';
+        CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        h.magic[7] = '2';
+        h.layout_version = 2;
+        CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        h.layout_version = 3;
+        h.mode = 4;
+        CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        h.mode = mode;
+        --h.commit;
+        CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        ++h.commit;
+        --h.count;
+        CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        ++h.count;
+        const uint64_t first_efi = parts[h.commit].lba;
+        parts[h.commit].lba = 4430080 * scale;
+        CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        parts[h.commit].lba = first_efi;
+        CHECK(nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        if (mode == 1) {
+            CHECK(h.commit == 2100 && h.count == 2166 && !valid());
+            const struct nvme_part transaction = parts[ROOT_PARTS];
+            parts[ROOT_PARTS].lba += scale;
+            CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+            parts[ROOT_PARTS] = transaction;
+            parts[ROOT_PARTS].op = 3;
+            CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+            parts[ROOT_PARTS] = transaction;
+            parts[ROOT_PARTS].size = 2 * PAGE;
+            CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+            parts[ROOT_PARTS] = transaction;
+            --parts[h.count - 2].lba;
+            CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+            build(1, sector, sectors, sectors / scale / 256 * 256 - 8448, 1);
+            h.count = header.count;
+            h.commit = header.commit;
+            CHECK(valid() && !nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        } else {
+            CHECK(h.commit == 2101 && h.count == 2165);
+            for (uint32_t i = 0; i < 3; ++i) {
+                parts[i].op = 3;
+                CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+                parts[i].op = 2;
+            }
+            parts[h.commit - 1].op = 4;
+            CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+        }
+    }
+}
+
 int main(void) {
     build(2, 1024, 512110190592ull / 1024, 0, 0);
     CHECK(!valid());
@@ -246,7 +322,21 @@ int main(void) {
         test_install(sector, 4000787030016ull / sector, 976745984); /* 4 TB */
         test_update(sector, 4000787030016ull / sector);
         test_limits(sector);
+        test_v2(2, sector, 4000787030016ull / sector);
     }
-    puts("NVMe plan v1: install and update passed (512 B, 4 KiB, SN530, 4 TB, limits)");
+    test_v2(1, PAGE, 16777219);
+    test_v2(1, PAGE, UINT64_C(1) << 32);
+    struct nvme_plan_header_v2 h = {
+        .magic = {'Q', '8', 'B', 'I', 'N', 'S', '0', '2'},
+        .mode = 2, .count = 2165, .commit = 2101,
+        .sector_size = 512, .sector_count = 134217728, .medium = 1, .layout_version = 3
+    };
+    build(2, h.sector_size, h.sector_count, 0, 0);
+    CHECK(!nvme_plan_v2_valid(&h, parts, 1, h.sector_size, h.sector_count));
+    h.sector_size = PAGE;
+    h.sector_count = (UINT64_C(1) << 32) + 1;
+    build(2, h.sector_size, h.sector_count, 0, 0);
+    CHECK(!nvme_plan_v2_valid(&h, parts, 1, h.sector_size, h.sector_count));
+    puts("J3 V1 and storage V2: install, update, repair and native LBA limits passed");
     return 0;
 }

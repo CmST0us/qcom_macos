@@ -1,5 +1,6 @@
 """RecoveryInstall 反例。只在临时副本中削弱一条约束，要求 TLC 给出指定违例及轨迹。"""
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,17 @@ from verify_recovery_install import check_recovery_install  # noqa: E402
 class RecoveryInstallTests(unittest.TestCase):
     def test_storage_bindings(self):
         check_recovery_install()
+
+    def test_capacities_are_model_inputs(self):
+        config = tla.SPECS_DIR / "RecoveryInstall.cfg"
+        source = config.read_text(encoding="utf-8")
+        for name, value in (("UfsPages", (1 << 26) + 3), ("J3Sectors512", (1 << 29) + 1)):
+            source = re.sub(rf"{name} = \d+", f"{name} = {value}", source)
+        with tempfile.TemporaryDirectory(prefix="q8b-recovery-capacity-") as tmp:
+            folder = Path(tmp)
+            (folder / config.name).write_text(source, encoding="utf-8")
+            with patch.object(tla, "SPECS_DIR", folder):
+                check_recovery_install()
 
     def test_disabled_protection(self):
         config = tla.SPECS_DIR / "RecoveryInstall.cfg"
@@ -68,6 +80,8 @@ class RecoveryInstallTests(unittest.TestCase):
              "IF retried \\/ step \\in media\n     THEN AdvancePiece", "SegmentSafety"),
             ("Install", "Overrun", "Newfs", "Within(Request, Data)", "TRUE", "WindowSafety"),
             ("Install", "BadTemplate", "Data", 'fault # "BadTemplate"', "TRUE", "WindowSafety"),
+            ("Install", "OK", "Menu", "Header |-> Blocks(DataFirst, DataFirst + 1)",
+             "Header |-> Transaction", "ControlWrites"),
             ("Install", "OK", "Menu", '!.item = "Backup"', '!.item = "Primary"', "Publication"),
             ("Repair", "OK", "Menu", "span |-> Request", "span |-> Data", "ExistingData"),
             ("Repair", "FinalNXSB", "Review", "nx = ExpectedNX", "TRUE", "Acceptance"),

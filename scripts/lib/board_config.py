@@ -5,7 +5,7 @@ import stat
 import sys
 from pathlib import Path
 
-from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL, LAYOUT_VERSION
+from ufs_layout import ALIGN, BLOCK, EARLY_LOG, LAYOUT_VERSION
 
 
 RESIDENT_NAME = "radxa-q8b-macos"
@@ -61,6 +61,8 @@ ROLE_TARGETS = {
 
 
 def _board_fields(layout: str, profile: str) -> dict[str, str]:
+    from legacy_ufs import FULL
+
     # The original dual-boot GPT reserves the space between EFI and userdata
     # for Ubuntu. Both standalone GPT versions use the same outer boundaries.
     dual = layout == "dualboot"
@@ -89,12 +91,16 @@ def _board_fields(layout: str, profile: str) -> dict[str, str]:
 
 
 CAPABILITY_KEYS = {"Q8B_NETWORK", "Q8B_BLUETOOTH"}
+# Environment validation needs field names, never the geometry of an archived release.
 BOARD_KEYS = {"Q8B_TARGET_NAME", "Q8B_FLASH_LAYOUT", "Q8B_BOOT_PROFILE", *CAPABILITY_KEYS,
-              *_board_fields("standalone", "adreno-metal")}
+              "Q8B_BOOT_MODE", "Q8B_FLASH_METHOD", "Q8B_WANT_DATA_RAMDISK", "Q8B_LUN0_TOTAL_SECTORS",
+              "Q8B_SECTOR_SIZE", "Q8B_EFI_FIRST_LBA", "Q8B_EFI_LAST_LBA", "Q8B_ESP_SIZE_MIB",
+              "Q8B_USERDATA_FIRST_LBA", "Q8B_USERDATA_LAST_LBA", "Q8B_USERDATA_BLOCKS",
+              "Q8B_BOOTLOG_BLOCKS", "Q8B_EARLYLOG_START_LBA", "Q8B_EARLYLOG_COUNT", "Q8B_UFS_LAYOUT"}
 
 
 def ufs_config(cfg):
-    """Only the LUN 0 packager and its verifier need the fixed UFS geometry."""
+    """The archived XML packager and verifier use the original LUN 0 geometry."""
     if cfg["Q8B_TARGET_NAME"] != RESIDENT_NAME:
         return cfg
     fields = _board_fields("standalone", "adreno-metal")

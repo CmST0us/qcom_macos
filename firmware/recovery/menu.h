@@ -34,7 +34,12 @@ struct q8b_recovery_disk {
     UINT8 update_sha[32], state_sha[32];
     struct q8b_slot_extents slots;
     int ufs;  /* 1 only for UFS LUN 0 (nsid 0, 4096-byte sectors). */
+    int slot_disk;  /* A/B on the target ESP, independent of the offline package. */
 };
+
+static inline int q8b_recovery_slot_target(const struct q8b_recovery_disk *disk) {
+    return disk->slot_disk || disk->active_release;
+}
 
 struct q8b_recovery_choice {
     UINT32 mode;
@@ -51,8 +56,9 @@ int q8b_recovery_select_disk(EFI_SYSTEM_TABLE *system, const struct q8b_recovery
  * (Data absent or mismatched). 3 enables on-board Data creation and,
  * on an installed J3, the RAM-only lab. 4 is a matching Data-ready
  * transaction: allow Finish as the sole write action. Revalidate the
- * selected disk and transaction before I/O. Wired, boot slot management
- * and the standalone Data reset are J3-only.
+ * selected disk and transaction before I/O. Both single-slot targets accept
+ * TCP install and EFI-only update/repair. Boot slot management and the
+ * standalone Data reset menu are J3-only.
  * Returns 1 for a selection (including Exit), 0 for a console error. */
 int q8b_recovery_menu(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *target,
                       int local, struct q8b_recovery_choice *choice);

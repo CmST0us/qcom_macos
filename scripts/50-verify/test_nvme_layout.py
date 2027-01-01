@@ -9,8 +9,9 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from nvme_layout import NvmeLayout  # noqa: E402
-from nvme_tcp import target  # noqa: E402
-from ufs_layout import BLOCK, EARLY_LOG, FULL  # noqa: E402
+from storage_tcp import target  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import BLOCK, EARLY_LOG  # noqa: E402
 
 
 MIB = 1 << 20

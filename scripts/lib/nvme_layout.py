@@ -2,10 +2,10 @@
 
 sector_size 为命名空间的逻辑扇区字节数（512 或 4096），sector_count 为实际扇区总数。
 data_bytes 以字节计。system_first、store_first、log_first、efi_blocks、
-root_blocks、data_pages 和 partitions() 中的 LBA 与长度均沿用 FULL 的
+root_blocks、data_pages 和 partitions() 中的 LBA 与长度均使用
 4 KiB 单位，分区末 LBA 包含在范围中。root_blocks 仅计系统镜像。
 
-四个分区沿用 FULL 的类型和 GUID。按 XNU 的 4 KiB 对齐块数上限检查容量。
+四个分区共用 GPT v3 的类型和 GUID。按 XNU 的 4 KiB 对齐块数上限检查容量。
 固定的整盘 GUID 仅标识本布局，调用方须另行核对父盘设备路径、NVMe 命名空间与通道寻址能力。
 
 格式依据为 UEFI 2.11 §5.2.3、§5.3，编码复用 ./ufs_layout.py。
@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from storage_geometry import NativeGeometry
-from ufs_layout import FULL, PartitionLayout
+from ufs_layout import EFI_BLOCKS, LOG_BLOCKS, ROOT_BLOCKS, PartitionLayout
 
 
 DISK_ID = UUID("0e84a0e9-934e-4fd8-bc73-96b7c08338ac")
@@ -29,9 +29,9 @@ class NvmeLayout(NativeGeometry, PartitionLayout):
     sector_count: int
 
     medium = "NVMe"
-    efi_blocks = FULL.efi_blocks
-    root_blocks = FULL.root_blocks
-    log_blocks = FULL.log_blocks
+    efi_blocks = EFI_BLOCKS
+    root_blocks = ROOT_BLOCKS
+    log_blocks = LOG_BLOCKS
 
     def __post_init__(self):
         self._check_geometry()

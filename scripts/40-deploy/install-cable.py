@@ -1,8 +1,5 @@
 """Provision the selected Q8B via Firehose or RAM Fastboot, then stream System over USB."""
 import argparse
-import gzip
-import hashlib
-import mmap
 import os
 from pathlib import Path
 import runpy
@@ -15,10 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 from cable_edl import bootstrap
 from cable_fastboot import COUNT, ESP_COUNT, publish_esp, start_ram, transfer
-from mk_edl_bundle import read_efi_file
+from install_boot import handoff_index
 from mk_esp_image import run_mtools
 from nvme_install import _check_inputs, _revision
-from recovery_media import INDEX_BYTES, SYSTEM_INDEX_SHA256
 from ram_boot import check_application
 
 
@@ -29,21 +25,9 @@ def prepare(esp, recovery, system, work, ram_efi=None):
     if ram_efi is not None:
         inputs[ram_efi] = _revision(ram_efi)
         check_application(ram_efi)
-    with recovery.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as app:
-        marker = b"Q8BCableIndexV01"
-        start = app.find(marker)
-        if start < 0 or app.find("CABLE.RDY".encode("utf-16le")) < 0:
-            raise ValueError("Rebuild cable-release with cable Recovery support")
-        start += len(marker)
-        table = app[start:start + INDEX_BYTES]
-        if hashlib.sha256(table).hexdigest() != SYSTEM_INDEX_SHA256:
-            raise ValueError("Recovery has an incompatible System index")
     verify = runpy.run_path(str(ROOT / "scripts/40-deploy/install-nvme.py"))["verify_media"]
     inputs.update(verify(system, esp, full_hash=False))
-    if "CABLE.IDX".encode("utf-16le") not in read_efi_file(esp, "BOOT/BOOTAA64.EFI"):
-        raise ValueError("Rebuild cable-release with cable Q8BStart support")
-    if b"Q8B-CABLE-2" not in gzip.decompress(read_efi_file(esp, "Q8B/usb.cpio.gz")):
-        raise ValueError("Rebuild cable-release with the USB System writer")
+    table = handoff_index(esp, recovery)
     index = work / "CABLE.IDX"
     index.write_bytes(table)
     session = secrets.token_hex(16)

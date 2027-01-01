@@ -105,7 +105,7 @@ static bool readBlocks (uint64_t first, uint32_t blocks, void *out)
     ++recordReads;
     memcpy (out, &record, sizeof (record));
     if (badReadback && receipts) static_cast<uint8_t *> (out)[4095] ^= 1;
-  } else if (first == q8bV3::kSystem.first) {
+  } else if (first == q8bV3::kSystemFirst) {
     assert (blocks == 1);
     ++systemReads;
     memcpy (out, manifest.data (), manifest.size ());

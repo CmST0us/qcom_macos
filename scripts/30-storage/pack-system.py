@@ -11,13 +11,13 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from artifact_publish import media_writer, publication, write_receipt  # noqa: E402
-from ufs_layout import BLOCK, FULL  # noqa: E402
+from ufs_layout import BLOCK, ROOT_BLOCKS  # noqa: E402
 from ufs_sparse import Media, pack  # noqa: E402
 
 
 def prepare_media(image, target, expected, workers, *, staged=None):
     """Reuse verified media in place or put both replacement files in staging."""
-    size = FULL.root_blocks * BLOCK
+    size = ROOT_BLOCKS * BLOCK
     if not stat.S_ISREG(image.stat().st_mode) or image.stat().st_size != size:
         raise ValueError("System image does not fit the production partition")
     path = target / f"macos-system-{expected}.simg.xz"
@@ -44,7 +44,7 @@ def prepare_media(image, target, expected, workers, *, staged=None):
 def build(image, target, expected, workers):
     with media_writer(target):
         _, report = prepare_media(image, target, expected, workers)
-    size = FULL.root_blocks * BLOCK
+    size = ROOT_BLOCKS * BLOCK
     print(f"[sparse] PASS  raw={size}  zero={report['zero_bytes']}  xz={report['compressed_bytes']}  "
           f"records={report['records']}  sha256={expected}", flush=True)
     return report

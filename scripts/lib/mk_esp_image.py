@@ -12,7 +12,7 @@ from pathlib import Path
 import resident_package_policy
 from artifact_publish import media_writer, publication, write_receipt
 from board_config import LEGACY_RESIDENT, RESIDENT, RESIDENT_NAME, parse_kv_config
-from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, EARLY_LOG, FULL, LAYOUT_VERSION, OVERLAY_FIELDS
+from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, EARLY_LOG, LAYOUT_VERSION, OVERLAY_FIELDS
 
 KERNEL_FILES = ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "kernel.macho.vroot")
 ADRENO_PAYLOAD = (*KERNEL_FILES, "kernel.macho.gpuaddon", "BOOT_ARGS.TXT", "AUTO_BOOT.FLAG")
@@ -37,6 +37,7 @@ def validate_adreno_layout(cfg):
         if any(cfg.get(key) != value for key, value in expected.items()):
             raise SystemExit("The resident Adreno profile requires a standalone 512 MiB ESP and native APFS")
         return
+    from legacy_ufs import FULL
     expected = dict(Q8B_BOOT_PROFILE="adreno-metal", Q8B_TARGET_NAME="q8b-macos27-edl-adreno",
                     Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto", Q8B_FLASH_METHOD="edl",
                     Q8B_UFS_LAYOUT=str(LAYOUT_VERSION), Q8B_WANT_DATA_RAMDISK="0", Q8B_SECTOR_SIZE=str(BLOCK),
@@ -416,10 +417,11 @@ def assemble_esp(args, work):
     }
     if native:
         meta["layout_version"] = LAYOUT_VERSION
-        if auto:
-            storage = {"transport": "auto", "data_mode": "native-apfs"}
+        if auto or nvme:
+            storage = {"transport": "auto" if auto else "nvme", "data_mode": "native-apfs"}
         else:
-            storage = {"transport": "nvme", "data_mode": "native-apfs"} if nvme else FULL.store()
+            from legacy_ufs import FULL
+            storage = FULL.store()
         meta["storage"] = {**storage, "kernel_sha256": manifest["files"]["kernel.macho"]["sha256"]}
         meta["native_graphics"] = graphics
     elif persistent:

@@ -3,9 +3,11 @@ EXTENDS Naturals
 
 \* PersistentDataBoot checks publication. Exercise one request on the
 \* published device. All lengths and offsets are in 4096-byte blocks.
+CONSTANT UfsPages
+VARIABLE capacity
 First == 4430080
-Limit == 31237888
-Pages == 26807808
+Limit == (capacity \div 256 - 1) * 256 - 8192
+Pages == Limit - First
 Chunk == 32                 \* 128 KiB per staging buffer
 Retries == 50               \* additional BUSY / TASK SET FULL attempts
 Kinds == {"Read", "WriteFUA", "WriteCached"}
@@ -22,7 +24,7 @@ SyncFaults == {"SyncBusy", "SyncExhausted", "SyncFailed"}
 Terminal == {"Complete", "Error", "Declined"}
 
 VARIABLES kind, request, fault, phase, done, stable, attempt, command, peer
-fixed == <<kind, request, fault>>
+fixed == <<capacity, kind, request, fault>>
 transfer == <<phase, done, stable, attempt, command>>
 vars == <<fixed, transfer, peer>>
 
@@ -32,6 +34,7 @@ Target == [memory |-> IF fault = "SPI" THEN "SPI" ELSE "UFS",
            buffer |-> IF fault = "ShortBuffer" THEN request.length - 1 ELSE request.length]
 
 Init ==
+  /\ capacity \in {UfsPages, First + 8192 + 512, UfsPages + 269}
   /\ kind \in Kinds /\ request \in Valid \cup Invalid
   /\ fault \in IF request \in Invalid THEN {"OK"}
                 ELSE BadRequest \cup Outcomes \cup (IF kind = "WriteCached" THEN SyncFaults ELSE {})
@@ -117,7 +120,8 @@ TypeOK ==
   /\ attempt \in 0..Retries /\ 0 <= stable /\ stable <= done /\ done <= request.length
 
 DirectRange ==
-  /\ First + Pages = Limit
+  /\ Pages > 0 /\ Pages % 256 = 0 /\ First + Pages = Limit
+  /\ Limit + 8192 + 256 = capacity - (capacity % 256)
   /\ (request \in Invalid \/ fault \in BadRequest =>
         phase \in {"Check", "Declined"} /\ command = Extent(0, 0) /\ done = 0)
   /\ (phase = "Transfer" =>

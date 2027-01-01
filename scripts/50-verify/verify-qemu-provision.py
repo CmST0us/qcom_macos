@@ -22,7 +22,7 @@ from ufs_layout import ALIGN, BLOCK, EARLY_LOG
 
 INSTALLED = (1, 2, 3, 4, 5, 6, 7, 0)
 PENDING = (1, 2, 8, 0)
-INTERRUPTED = (1, 3, 0)
+INTERRUPTED = (1, 3, 5, 0)
 EFI_TIMEOUT = (1 << 63) | 18
 EFI_START = ALIGN * BLOCK
 TAIL = SYSTEM_BYTES % CHUNK

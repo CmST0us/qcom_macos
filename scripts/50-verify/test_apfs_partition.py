@@ -20,7 +20,8 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(SCRIPTS / name) for name in ("lib", "30-storage", "50-verify")] + sys.path):
     import apfs_partition as apfs
     import test_apfs_seed_layout as objects
-    from ufs_layout import BLOCK, FULL
+    from legacy_ufs import FULL
+    from ufs_layout import BLOCK
     builder = importlib.import_module("build-apfs-data")
 
 BLOCKS = 96

@@ -23,7 +23,8 @@ sys.path[:0] = [
 import apfs_partition as apfs  # noqa: E402
 import test_apfs_partition as partition  # noqa: E402
 import ufs_sparse as sparse  # noqa: E402
-from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, DISK_ID, FULL, NO_PATCH, Layout  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, DISK_ID, NO_PATCH, Layout  # noqa: E402
 
 flash = importlib.import_module("install-ufs")
 setup = importlib.import_module("os-install")
@@ -133,7 +134,7 @@ class SparseTests(unittest.TestCase):
         index = path.with_suffix(".json")
         self.target.rename(path)
         index.write_bytes(b"{")
-        with patch.object(builder, "FULL", root_blocks=len(self.content) // BLOCK):
+        with patch.object(builder, "ROOT_BLOCKS", len(self.content) // BLOCK):
             builder.build(self.source, self.work, self.sha, 1)
             self.assertEqual(json.loads(index.read_bytes()), self.index)
             path.write_bytes(b"damaged")

@@ -51,6 +51,50 @@ static inline int nvme_parse_hash(const CHAR16 *text, UINT8 digest[32]) {
     return text[64] == 0;
 }
 
+struct nvme_shell_request {
+    int ufs, legacy;
+    UINT32 mode;  /* Zero is read-only discovery. */
+    const CHAR16 *board, *host, *digest;
+};
+
+static inline int nvme_argument(const CHAR16 *text, const CHAR16 *lowercase) {
+    while (*text) {
+        CHAR16 ch = *text++;
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if (ch != *lowercase++) return 0;
+    }
+    return !*lowercase;
+}
+
+/* Only the original, explicitly J3-named command has an implicit target.
+ * UEFI shells can include a mapping, directory and/or extension in argv[0]. */
+static inline int nvme_shell_parse(UINTN argc, CHAR16 *const *argv, struct nvme_shell_request *request) {
+    if (!request || !argv || (argc != 1 && argc != 2 && argc != 5 && argc != 6)) return 0;
+    for (UINTN i = 0; i < argc; ++i) if (!argv[i]) return 0;
+    *request = (struct nvme_shell_request){0};
+    UINTN action = 2;
+    if (argc == 1 || argc == 5) {
+        const CHAR16 *name = argv[0];
+        for (const CHAR16 *p = name; *p; ++p)
+            if (*p == '\\' || *p == '/' || *p == ':') name = p + 1;
+        if (!nvme_argument(name, u"q8bnvmeinstall.efi") && !nvme_argument(name, u"q8bnvmeinstall"))
+            return 0;
+        request->legacy = 1;
+        action = 1;
+    } else if (nvme_argument(argv[1], u"ufs")) {
+        request->ufs = 1;
+    } else if (!nvme_argument(argv[1], u"nvme")) return 0;
+    if (argc == action) return 1;
+    if (nvme_argument(argv[action], u"install")) request->mode = NVME_PLAN_INSTALL;
+    else if (nvme_argument(argv[action], u"update")) request->mode = NVME_PLAN_UPDATE;
+    else if (!request->legacy && nvme_argument(argv[action], u"repair")) request->mode = NVME_PLAN_REPAIR;
+    else return 0;
+    request->board = argv[action + 1];
+    request->host = argv[action + 2];
+    request->digest = argv[action + 3];
+    return 1;
+}
+
 static inline int nvme_j3_namespace(const struct boot_log_partition *disk, UINT32 *nsid) {
     UINTN prefix = nvme_probe_prefix(disk);
     if (!prefix) return 0;

@@ -29,7 +29,8 @@ LOCAL_FILES = ("private/", "Users/", "Library/Preferences/", "Library/Keychains/
 
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 import apfs_partition as apfs  # noqa: E402
-from ufs_layout import BLOCK, DATA_IMAGE, FULL  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import BLOCK, DATA_IMAGE  # noqa: E402
 
 
 def _data_blocks(data_bytes):

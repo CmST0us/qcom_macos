@@ -201,17 +201,19 @@ case "${1:-}" in
     fi
     shift
     ;;
-  --nvme-installer|--qemu-nvme-installer)
+  --storage-installer|--nvme-installer|--qemu-nvme-installer)
+    app=Q8BInstall
+    if [ "$1" = --nvme-installer ]; then app=Q8BNvmeInstall; fi
     if [ "$1" = --qemu-nvme-installer ]; then
       emulation=1
     fi
     shift
     [ -f "$SHA_DIR/NativeAdrenoSha256.cpp" ] || die "缺少锁定的 UniXNU 源码，请运行 ./unixnu fetch"
-    build_efi Q8BNvmeInstall "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
-      "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp"
+    build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
+      "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" "$LOADER/slot_extents.c"
     if [ "$emulation" = 1 ]; then
       "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-nvme-installer.py" \
-        "$work/Q8BNvmeInstall.efi"
+        "$work/$app.efi"
       exit 0
     fi
     ;;

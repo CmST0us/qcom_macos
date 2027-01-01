@@ -17,14 +17,14 @@ import zlib
 
 from artifact_publish import file_revision, media_writer, publication
 from shngroot import IMAGE_SHA256
-from ufs_layout import BLOCK, FULL
+from ufs_layout import BLOCK, ROOT_BLOCKS
 import ufs_sparse as sparse
 
 
 CHUNK = 8 << 20
 INDEX = "SYSTEM.IDX"
 FORMAT = "q8b-recovery-system-v1"
-SYSTEM_BYTES = FULL.root_blocks * BLOCK
+SYSTEM_BYTES = ROOT_BLOCKS * BLOCK
 
 
 def _name(offset: int) -> str:

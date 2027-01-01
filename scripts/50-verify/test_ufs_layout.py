@@ -9,7 +9,8 @@ from xml.etree import ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from nvme_layout import NvmeLayout  # noqa: E402
 from storage_geometry import ufs_layout_from_probe  # noqa: E402
-from ufs_layout import FULL, NO_PATCH  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import NO_PATCH  # noqa: E402
 
 
 def probe(count, **changes):

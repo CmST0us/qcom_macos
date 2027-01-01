@@ -1,9 +1,9 @@
-"""Q8B GPT v3 的实盘几何。原版 ufs_layout.py 是已发布安装包逐字节核验的文件。"""
+"""Q8B GPT v3 的实盘几何。按设备原生扇区定位备用 GPT。"""
 from dataclasses import dataclass, field
 import struct
 import zlib
 
-from ufs_layout import ALIGN, BLOCK, FULL, Layout
+from ufs_layout import ALIGN, BLOCK, EFI_BLOCKS, LOG_BLOCKS, ROOT_BLOCKS, Layout
 
 
 class NativeGeometry:
@@ -64,9 +64,9 @@ class _ProbedUfsLayout(NativeGeometry, Layout):
 
     medium = "UFS"
     sector_size = BLOCK
-    efi_blocks: int = field(init=False, default=FULL.efi_blocks)
-    root_blocks: int = field(init=False, default=FULL.root_blocks)
-    log_blocks: int = field(init=False, default=FULL.log_blocks)
+    efi_blocks: int = field(init=False, default=EFI_BLOCKS)
+    root_blocks: int = field(init=False, default=ROOT_BLOCKS)
+    log_blocks: int = field(init=False, default=LOG_BLOCKS)
 
     @property
     def sector_count(self) -> int:
@@ -94,3 +94,48 @@ def ufs_layout_from_probe(*, mem_type: str, lun: int, block_size: int, total_blo
             or type(block_size) is not int or block_size != BLOCK):
         raise ValueError("Expected a UFS LUN 0 probe with 4096-byte blocks")
     return _ProbedUfsLayout(total=total_blocks)
+
+
+def native_layout(storage, sector_size, sector_count):
+    if storage == "ufs":
+        return ufs_layout_from_probe(mem_type=storage, lun=0, block_size=sector_size, total_blocks=sector_count)
+    if storage == "nvme":
+        from nvme_layout import NvmeLayout
+        return NvmeLayout(sector_size, sector_count)
+    raise ValueError("Choose ufs or nvme")
+
+
+def describe(storage, disk):
+    """Report native LBAs, including the actual non-rounded end of the disk."""
+    import re
+
+    if not disk:
+        return dict(storage=storage, geometry="probe", efi_bytes=EFI_BLOCKS * BLOCK,
+                    system_bytes=ROOT_BLOCKS * BLOCK, data_bytes="remaining", log_bytes=LOG_BLOCKS * BLOCK,
+                    hint="--disk SIZE:COUNT")
+    match = re.fullmatch(r"(512|4096):([1-9][0-9]{0,19})(?::[0-9a-fA-F]{64})?", disk)
+    if not match:
+        raise ValueError("Use --disk SIZE:COUNT with the native sector size and count")
+    layout = native_layout(storage, int(match[1]), int(match[2]))
+    scale = BLOCK // layout.sector_size
+    parts = []
+    for part in layout.partitions():
+        first = scale * part["first_lba"]
+        sectors = scale * part["sectors"]
+        parts.append(dict(label=part["label"], first_lba=first, last_lba=first + sectors - 1, sectors=sectors))
+    return dict(storage=storage, sector_size=layout.sector_size, total_sectors=layout.sector_count,
+                backup_header_lba=layout.backup_header_native_lba, data_bytes=layout.data_bytes, partitions=parts)
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("storage", choices=("ufs", "nvme"))
+    parser.add_argument("--disk")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(describe(args.storage, args.disk), indent=2))
+    except ValueError as error:
+        parser.error(str(error))

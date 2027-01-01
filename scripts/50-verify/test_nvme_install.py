@@ -18,12 +18,13 @@ HERE = Path(__file__).resolve().parent
 with patch.object(sys, "path", [str(HERE.parent / "lib"), str(HERE.parent / "40-deploy"), str(HERE), *sys.path]):
     import apfs_partition as apfs
     import nvme_install as installer
-    from nvme_edl import Namespace
+    from storage_firehose import Namespace
     from nvme_layout import NvmeLayout
     import shngroot
     import test_apfs_partition as partition
     from test_ufs_sparse_installer import apfs_image, superblock, system_image
-    from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL, LAYOUT_VERSION
+    from legacy_ufs import FULL
+    from ufs_layout import ALIGN, BLOCK, EARLY_LOG, LAYOUT_VERSION
     cli = importlib.import_module("install-nvme")
 
 
@@ -346,7 +347,8 @@ class NvmeInstallTests(unittest.TestCase):
         windows = SimpleNamespace(inputs=lambda: (None, [], {}))
         with patch.dict(sys.modules, extract_raw_windows=windows), \
                 patch.object(shngroot, "layout", return_value=(self.root[:BLOCK], {})), \
-                patch.multiple(cli, FULL=self.layout, IMAGE_SHA256=self.sha), \
+                patch.multiple(cli, EFI_BLOCKS=self.layout.efi_blocks, ROOT_BLOCKS=self.layout.root_blocks,
+                               IMAGE_SHA256=self.sha), \
                 patch.object(cli.runpy, "run_path", return_value=vars(verifier)), \
                 patch.object(verifier, "ROOT_SECTORS", self.layout.root_blocks), \
                 patch.object(verifier, "verify_boot", return_value=True) as boot:

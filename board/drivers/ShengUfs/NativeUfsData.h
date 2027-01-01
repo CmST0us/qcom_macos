@@ -94,7 +94,7 @@ bool NativeUfsData::start (IOService *provider)
   const char *failure = allocated ? openNativeApfs (stages[0]) : "Data resources unavailable";
 #if __has_include(<Q8BRecoveryBuild.h>)
   if (!failure && (!setProperty ("autodiskmount", kOSBooleanFalse) ||
-                   !setProperty ("Q8BRecoveryFirstBlock", q8bV3::kData.first, 64) ||
+                   !setProperty ("Q8BRecoveryFirstBlock", q8bV3::kDataFirst, 64) ||
                    !setProperty ("Q8BRecoveryBlockCount", q8bV3::dataBlocks (), 64) ||
                    !setProperty ("Q8BRecoveryInitialize", kOSBooleanTrue))) failure = "Recovery grant publication";
 #endif
@@ -131,7 +131,7 @@ bool NativeUfsData::start (IOService *provider)
     return false;
   }
   IOLog ("Q8B native APFS Data: first=%llu blocks=%llu block-size=%u fua=%u\n",
-         q8bV3::kData.first, q8bV3::dataBlocks (), q8bV3::kBlockBytes, forceUnitAccess ? 1U : 0U);
+         q8bV3::kDataFirst, q8bV3::dataBlocks (), q8bV3::kBlockBytes, forceUnitAccess ? 1U : 0U);
   return true;
 }
 

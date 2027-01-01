@@ -18,7 +18,8 @@ from test_resident_release_verify import efi_fixture
 from mk_edl_bundle import validate_adreno_esp
 import mk_esp_image as esp
 import resident_package_policy as policy
-from ufs_layout import DATA_IMAGE, FULL
+from legacy_ufs import FULL
+from ufs_layout import DATA_IMAGE
 
 with patch.object(sys, "path", [str(ROOT / "scripts/30-storage"), *sys.path]):
     bench = importlib.import_module("build-commissioning-esp")

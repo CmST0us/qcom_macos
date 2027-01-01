@@ -1,9 +1,12 @@
 ------------------------- MODULE UfsPartitionSafety -------------------------
 EXTENDS Naturals
 
-\* Inclusive 4096-byte LUN 0 LBAs. Both 1 MiB margins are outside usable
+\* Archived packages use their own geometry. Native runtime discovery
+\* additionally exercises a shorter LUN and an unaligned physical tail.
+\* Inclusive 4096-byte LBAs. Both 1 MiB margins are outside usable
 \* space. The primary occupies 0..5, the early logger uses 16..255.
-TotalBlocks     == 31246336
+CONSTANT PackagePages
+VARIABLE TotalBlocks
 Margin          == 256
 EarlyLogStart   == 16
 EarlyLogEnd     == 255
@@ -11,7 +14,7 @@ ShngRootBlocks  == 4297728
 MinGuardBlocks  == 1024
 BootLogBlocks   == 8192
 BackupGptStart  == TotalBlocks - 5
-UserdataEnd     == TotalBlocks - Margin - 1
+UserdataEnd     == (TotalBlocks \div Margin - 1) * Margin - 1
 BootLogStart    == UserdataEnd + 1 - BootLogBlocks
 LegacyExport    == 65536
 ExportBlocks(l) == IF l = "NativeAPFS" THEN 0 ELSE LegacyExport
@@ -20,9 +23,9 @@ ExportBlocks(l) == IF l = "NativeAPFS" THEN 0 ELSE LegacyExport
 Slot(label, first, last) == [name |-> label, first |-> first, last |-> last, attrs |-> 0]
 Slots == <<Slot("efi", 256, 131327),
         Slot("macos-system", 131328, 4430079),
-        Slot("macos-data", 4430080, 31237887),
-        Slot("q8b-log", 31237888, 31246079)>>
-DataPages == 26807808  \* 109804781568 bytes, including APFS's own metadata.
+        Slot("macos-data", 4430080, BootLogStart - 1),
+        Slot("q8b-log", BootLogStart, UserdataEnd)>>
+DataPages == TotalBlocks - (TotalBlocks % Margin) - Margin - BootLogBlocks - Slots[3].first
 DataBlocks == Slots[3].last - Slots[3].first + 1
 
 PartitionSafety ==
@@ -31,7 +34,8 @@ PartitionSafety ==
   /\ Slots[1].first + 131072 = Slots[2].first
   /\ Slots[2].first + ShngRootBlocks + MinGuardBlocks = Slots[3].first
   /\ Slots[4].first = BootLogStart /\ Slots[4].last = UserdataEnd
-  /\ Slots[4].last + Margin + 1 = TotalBlocks /\ UserdataEnd < BackupGptStart
+  /\ Slots[4].last + Margin + 1 = TotalBlocks - (TotalBlocks % Margin)
+  /\ UserdataEnd < BackupGptStart /\ BackupGptStart + 5 = TotalBlocks
   /\ \A i \in 1..4 :
        /\ Slots[i].attrs = 0 /\ Slots[i].first <= Slots[i].last
        /\ Slots[i].first % Margin = 0
@@ -41,7 +45,7 @@ PartitionSafety ==
 MaximalData ==
   /\ Slots[3].first = 4430080 /\ DataBlocks = DataPages
   /\ Slots[3].first + DataPages = BootLogStart
-  /\ Slots[3].first + DataPages - 1 = 31237887
+  /\ DataPages > 0 /\ DataPages % Margin = 0
 
 Legacy == {"StandaloneEDL", "DualBootDev"}
 Layouts == Legacy \cup {"NativeAPFS"}
@@ -49,10 +53,8 @@ LegacyStart(l) == IF l = "DualBootDev" THEN 23658752 ELSE 131328
 LegacySafety ==
   /\ Margin + 65536 = 65792 /\ 65792 + 23592960 = LegacyStart("DualBootDev")
   /\ Margin + 131072 = LegacyStart("StandaloneEDL")
-  /\ UserdataEnd + 1 - LegacyStart("DualBootDev") = 7587328
-  /\ UserdataEnd + 1 - LegacyStart("StandaloneEDL") = 31114752
   /\ \A l \in Legacy :
-       LegacyStart(l) + ShngRootBlocks + MinGuardBlocks <= BootLogStart - ExportBlocks(l)
+       LegacyStart(l) + ShngRootBlocks + MinGuardBlocks <= PackagePages - Margin - BootLogBlocks - ExportBlocks(l)
 
 \* Use exercises the existing host, raw Fastboot and runtime paths.
 \* The installer never provisions a user. The blank APFS image is separate
@@ -76,7 +78,7 @@ Cases(op) ==
 
 VARIABLES layout, operation, fault, phase, writtenRegions, backupsPresent,
           loopSectorSize, earlyLba, runtimeRegion, tx
-fixed == <<layout, operation, fault>>
+fixed == <<layout, operation, fault, TotalBlocks>>
 host == <<backupsPresent, loopSectorSize, earlyLba, runtimeRegion>>
 vars == <<fixed, phase, writtenRegions, host, tx>>
 Dual == layout = "DualBootDev"
@@ -114,6 +116,9 @@ ObservedGPT == IF fault = "ChangedGPT" THEN Pair("Invalid") ELSE tx.gpt
 Init ==
   /\ layout \in Layouts
   /\ operation \in IF layout = "NativeAPFS" THEN Operations ELSE {"Use"}
+  /\ TotalBlocks \in IF layout = "NativeAPFS" /\ operation = "Use"
+                     THEN {PackagePages, 4430080 + BootLogBlocks + 2 * Margin, PackagePages + Margin + 13}
+                     ELSE {PackagePages}
   /\ fault \in Cases(operation)
   /\ phase = IF operation = "Use" THEN "Probe" ELSE "Preflight"
   /\ writtenRegions = {} /\ backupsPresent = FALSE /\ loopSectorSize = 0
@@ -285,7 +290,7 @@ BackupBeforeMutate ==
   /\ (operation # "Use" => ~backupsPresent)
 
 LogIsolation ==
-  /\ BootLogStart = 31237888 /\ BootLogBlocks = 32 * Margin
+  /\ BootLogStart + BootLogBlocks = UserdataEnd + 1 /\ BootLogBlocks = 32 * Margin
   /\ (layout = "NativeAPFS" => ExportBlocks(layout) = 0 /\ runtimeRegion \notin {"Export", "DataStore"})
   /\ (runtimeRegion = "APFS" => layout = "NativeAPFS")
   /\ (runtimeRegion = "Export" => layout \in Legacy /\ ExportBlocks(layout) = 65536)

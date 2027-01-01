@@ -16,7 +16,8 @@ TESTS = Path(__file__).resolve().parent
 DRIVER = TESTS.parent
 REPO = DRIVER.parents[2]
 sys.path.insert(0, str(REPO / "scripts/lib"))
-from ufs_layout import BLOCK, FULL  # noqa: E402
+from legacy_ufs import FULL  # noqa: E402
+from ufs_layout import ALIGN, BLOCK  # noqa: E402
 from nvme_layout import NvmeLayout  # noqa: E402
 from storage_geometry import ufs_layout_from_probe  # noqa: E402
 
@@ -106,6 +107,12 @@ def invalid_tables(original, old):
         yield bytes(data)
     yield old[:5 * BLOCK] + original[5 * BLOCK:]
     yield original[:5 * BLOCK] + old[5 * BLOCK:]
+    # Both headers describe this LUN, but both arrays were copied from a
+    # smaller disk. The slots remain contiguous and both CRCs are valid.
+    smaller = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=BLOCK, total_blocks=FULL.total - ALIGN)
+    data = bytearray(original)
+    data[BLOCK:5 * BLOCK] = smaller.entries()
+    yield refresh(data)
     # The previous overlay occupied the very same LBAs as the APFS partition.
     data = bytearray(original)
     data[BLOCK + 256:BLOCK + 272] = UUID("E4499E69-C08A-5323-8AF9-9713DC7FCC57").bytes_le
@@ -231,7 +238,8 @@ def main():
         run("invalid", b"".join(invalid))
         run("invalid-nx", original + b"".join(bad_nx))
         run("split", original + nx)
-        for blocks in ((1 << 29) + 37, 1 << 32):
+        minimum = FULL.store_first + FULL.log_blocks + 2 * ALIGN
+        for blocks in (minimum, FULL.total - ALIGN, FULL.total + 1, FULL.total + ALIGN, (1 << 29) + 37, 1 << 32):
             lun = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=BLOCK, total_blocks=blocks)
             main_gpt, backup_gpt = lun.gpt()
             run("ufs-probed", struct.pack("<2Q", blocks, lun.data_pages) + main_gpt[BLOCK:] + backup_gpt

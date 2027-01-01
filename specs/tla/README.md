@@ -4,10 +4,13 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 | 规约 | 核心建模对象 | 关键 Safety / Liveness 完备性判据 |
 | --- | --- | --- |
-| [UfsPartitionSafety.tla](./UfsPartitionSafety.tla) · [TLC 配置](./UfsPartitionSafety.cfg) | 独占 LUN 0、稀疏首装与重试、仅更新 ESP、旧版独立和双系统写保护 | `PartitionSafety`、`MaximalData`、`LegacySafety`、`SpiNorBootloaderImmutable`、`DualBootUbuntuImmutable`、`EarlyLoggerBounded`、`RootImageImmutableAtRuntime`、`EspMountSectorSize512`、`LoopDetachedOnPowerCycle`、`BackupBeforeMutate`、`LogIsolation`、`AccessCoverage`、`DeploymentSafety`、`SparseSafety`、`UpdateIdentity`、`PublicationOrder` 及下表两项活性 |
+| [StorageInstall.tla](./StorageInstall.tla) · [TLC 配置](./StorageInstall.cfg) | UFS LUN 0 与 J3 的 V2 首装、更新、同版 EFI 修复，覆盖 TCP4 和 EDL | `Geometry`、`TargetBinding`、`WriteBoundary`、`ExistingData`、`Publication`、`Acceptance`、`TransferOrder`、`Resolves` |
+| [CableInstall.tla](./CableInstall.tla) · [TLC 配置](./CableInstall.cfg) | USB 线刷、V2 直接交接、板端制卷和自动 Finish | `Safe`、`WriteBoundary`、`Publication`、`Handoff`、`FinishOnce`、`WriteOrder`、`Resolves` |
+| [RecoveryInstall.tla](./RecoveryInstall.tla) · [TLC 配置](./RecoveryInstall.cfg) | 外部离线恢复、逐片核对、写入与重试 | `Geometry`、`TargetIsolation`、`ExistingData`、`WindowSafety`、`SegmentSafety`、`ControlWrites`、`Publication`、`Acceptance`、`Resolves` |
+| [UfsPartitionSafety.tla](./UfsPartitionSafety.tla) · [TLC 配置](./UfsPartitionSafety.cfg) | LUN 0 动态边界、归档包稀疏首装与重试、仅更新 ESP、旧版独立和双系统写保护 | `PartitionSafety`、`MaximalData`、`LegacySafety`、`SpiNorBootloaderImmutable`、`DualBootUbuntuImmutable`、`EarlyLoggerBounded`、`RootImageImmutableAtRuntime`、`EspMountSectorSize512`、`LoopDetachedOnPowerCycle`、`BackupBeforeMutate`、`LogIsolation`、`AccessCoverage`、`DeploymentSafety`、`SparseSafety`、`UpdateIdentity`、`PublicationOrder` 及下表两项活性 |
 | [UfsOwnershipHandoff.tla](./UfsOwnershipHandoff.tla) | UFSHC `0x01d84000` 权属交接、`apps_smmu` 1 MiB `CB[0]` 旁路、`BootLog` 与 panic 导出时序 | `MutualExclusionOwner`、`QuiesceBeforeRebind`、`SmmuBypassPreserved`、`PanicFlushOrder`、`NoCrashdumpWarmReset`、`EventuallyPersistsOnPanic` |
 | [NvmeBootStorage.tla](./NvmeBootStorage.tla) · [TLC 配置](./NvmeBootStorage.cfg) | 独立 NVMe 首装、UEFI 与 XNU 同盘交接、可选管理命令、首错停机、APFS 持久化、正常关机通知及冷启健康回执 | `Geometry`、`Publication`、`ControllerSafety`、`BootDiskBinding`、`ShutdownSafety`、`FirstError`、`WriteIsolation`、`Persistence`、`RaceCoverage`、`AccessOrder`、`Resolves` |
-| [RecoveryDataReset.tla](./RecoveryDataReset.tla) · [TLC 配置](./RecoveryDataReset.cfg) | 已安装 J3 的 Data 重建、断电重试、普通启动拦截和独立确认完成 | `TypeOK`、`WriteBoundary`、`ExplicitConsent`、`MediaBinding`、`PreparedFirst`、`ReadyOnly`、`BootGuard`、`WriteOrder`、`Resolves` |
+| [RecoveryDataReset.tla](./RecoveryDataReset.tla) · [TLC 配置](./RecoveryDataReset.cfg) | 单槽 UFS LUN 0 和 J3 的 Data 重建、断电重试、普通启动拦截和独立确认完成 | `TypeOK`、`WriteBoundary`、`ExplicitConsent`、`MediaBinding`、`MarkerRouting`、`PreparedFirst`、`ReadyOnly`、`BootGuard`、`WriteOrder`、`Resolves` |
 | [BootSlotUpdate.tla](./BootSlotUpdate.tla) · [TLC 配置](./BootSlotUpdate.cfg) | A/B 启动载荷更新、限次试启动、用户空间回执和回退 | `TypeOK`、`TrialBudget`、`CommitIsolation`、`UserspaceReady`、`RollbackSafety`、`CommitOrder`、`Resolves` |
 | [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) · [TLC 配置](./BootPipelineLifecycle.cfg) | Docker/Host 构建、通用 ESP 按父盘交权、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`FixedWindowBudget`、`NativeBootPolicy`、`BootDiskBinding`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
 | [FastbootProtocol.tla](./FastbootProtocol.tla) | UEFI Fastboot 传输与状态机（`Idle`→`HandshakeOK`→`Downloading`→`ReadyToFlash`→`Flashing`→`ActionPending`）、任意断连恢复、`boot` 不覆写 `kernel.macho`、仅用 `ColdReset` | `NoPartialFlashCommit`、`NoStaleDownloadAfterDisconnect`、`KernelGoodPreservedOnRamBoot`、`ColdResetOnly`、`AlwaysReturnsToIdleOrAction` |
@@ -31,7 +34,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 原生 GPU 常驻自动启动的 12,256 MiB 窗口要求 `window-auto=0`，并与同容量试启动共用 [FIXED_WINDOW_ARGS](../../scripts/lib/display_log_decoder.py) 中的四项预算。每个键仅出现一次且值正确才算匹配。`RetryCoverage` 枚举 16 种内存预算组合和 32 种存储参数组合，再逐项注入不兼容的输入。`FixedWindowBudget` 要求内存和存储条件全部满足才能自动交权。小窗口与双系统沿用各自的打包规则。见[常驻参数校验](../../scripts/lib/resident_package_policy.py)和 [ESP 打包校验](../../scripts/lib/mk_esp_image.py)。
 
-[正式板配置](../../configs/radxa-q8b-macos_defconfig) 指向 `radxa-q8b-macos`。[UFS 打包器](../../scripts/lib/mk_edl_bundle.py) 从 [ufs_config](../../scripts/lib/board_config.py) 取得 LUN 0 几何。两种安装器使用同一份 ESP。打包器核对加载器的 ASCII 标识 `[Q8BStart] storage=auto`，将共享暂存区的参数复制到 FAT 镜像时加入唯一的 `q8b-disk=auto`。`esp.json` 的 `storage` 只含 `transport="auto"`、`data_mode="native-apfs"` 和 `kernel_sha256`。
+[正式板配置](../../configs/radxa-q8b-macos_defconfig) 指向 `radxa-q8b-macos`。[统一打包器](../../scripts/30-storage/build-storage-kit.py) 在 `os-package` 中发布通用 ESP、同版 `SYSTEM.IDX`、首装交接文件和接收程序。System XZ 独立发布。[ESP 打包器](../../scripts/lib/mk_esp_image.py) 核对加载器的 ASCII 标识 `[Q8BStart] storage=auto`，将共享暂存区的参数复制到 FAT 镜像时加入唯一的 `q8b-disk=auto`。`esp.json` 的 `storage` 只含 `transport="auto"`、`data_mode="native-apfs"` 和 `kernel_sha256`。
 
 `BootDiskBinding` 在常驻直启和 USB 临启失败回退时都从加载 ESP 的父设备路径匹配唯一句柄。正常场景让另一种盘先枚举。TLC 分别注入父盘缺失、同路径重复句柄、同布局异盘、异种盘、NSID 失配、布局错误、换盘、重复选择器、混入旧版 `q8b-nvme` 和预填 `q8b-nsid`。每次拒绝都进入 Fastboot，保留原计数和尝试 ID。
 
@@ -64,13 +67,34 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 模型假设单写者、同目录改名原子可见，已同步的发布与经确认的删除在正常冷重启后有效。格式、压缩和校验按成功或错误结果抽象。字节级解析、FAT 断电持久性及实际硬件交接需单独验证。双系统下若删除失败或 USB 救援优先，Ubuntu 默认引导会绕过残留的 `FBBOOT.LZ4`。后续人工重选 Q8BStart 仍可能遇到该文件，超出本次普通重启的检查范围。
 
-## UFS 分区与安装
+## 统一安装、更新与同版修复
 
-[UfsPartitionSafety](./UfsPartitionSafety.tla) 的 `NativeAPFS` 对应 [adreno-metal 正式安装](../../README.md#安装与更新)。布局版本为 3，SHNGROOT 镜像格式为 2。首装独占 LUN 0，重建 GPT 并写入空白 APFS 容器。旧布局迁移走首装。
+[安装器](../../scripts/lib/storage_kit.py) 按 `--storage ufs|nvme` 选择介质。UFS 用 4096 B 的 LUN 0，J3 用命名空间报告的 512 B 或 4096 B。令 `scale = 4096 / sector_size`，Data 的结束位置为 `(sector_count // (256 × scale) - 1) × 256 - LogPages`，单位为 4 KiB 块，区间右端开。按整 MiB 划分分区，保留 32 MiB 日志和至少 1 MiB 尾部空间。备 GPT 头仍在原生扇区 `sector_count - 1`。模型取最小可用 Data 和带余数的盘尾，[一致性校验](../../scripts/lib/verify_recovery_install.py) 另覆盖超过 32 位的 NVMe 原生 LBA。
+
+[V2 计划](../../scripts/lib/storage_plan.py) 的 72 B 小端头使用 `<8sIIIIQII32s>`，绑定 `Q8BINS02`、操作、记录数、提交下标、原生扇区大小与数量、介质、布局版本 3 和 32 B 指纹。每条 `<QII32s>` 记录为 48 B，包含原生 LBA、字节数、操作和摘要。System 的 2098 个完整分片各 8 MiB，末片 4 MiB。模型合并同类连续片，保留首片、正文、尾片和所有跨区边界。静态检查逐条解码真实计划。
+
+| 操作 | 提交前 | 提交后 |
+| --- | --- | --- |
+| `install` | 2099 个 System 分片按 `WRITE/ZERO` 比对或写入，再将 Data 前一页 4 KiB 事务记录置零。提交下标 2100 | 64 个首装 EFI 分片，随后备 GPT、主 GPT。总计 2166 条。首次启动后由板端创建 Data |
+| `update`、`repair` | `CHECK` 主 GPT、备 GPT 和 2099 个 System 分片。提交下标 2101 | 64 个正式 EFI 分片。总计 2165 条。复核双 GPT 及操作前保存的完整 NXSB |
+
+[TCP4](../../scripts/lib/storage_tcp.py) 通过 54572 端口使用 `H/1` 核对指纹和计划摘要。已匹配的范围返回 `S`。接收端只为差异 `WRITE` 请求负载。`R` 后主机复核输入并确认摘要，接收端再次核对设备，才可发布缓冲的 EFI 和首装 GPT。刷盘与回读成功后，`F` 携带的实际写入字节数必须等于应答累计值。收尾回执丢失或计数错误进入 `Unacknowledged`。模型用 512 B 单位避免完整 System 字节数超出 TLC 整数范围。原版 `Q8BNVI01` 的预制 Data 只用于 J3 兼容安装。
+
+[EDL](../../scripts/lib/storage_edl.py) 在独占 Firehose 会话里执行本地计划。缺少 XZ 的复用路径先只读核对全部 System 分片，任一不符即停止。TCP4 首装拒绝这种只读前缀。两种路径的 V2 首装均只写 System、单个事务页、EFI 和双 GPT，更新与修复的写入范围仅为 EFI。两条维护路径读到 `Q8BREC01` 时均在写入前停止，保留续装入口。
+
+### 首装交接与自动 Finish
+
+`StorageInstall.Published` 交接给 `CableInstall` 的 V2 入口。主机已把板端制卷程序作为 `CABLE.EFI` 写入首装 EFI，并直接放入 `CABLE.RDY`。USB 路径从 Firehose 或 RAM Fastboot 发布带 `CABLE.IDX` 的 EFI。RAM Fastboot 最后发布缓存的 EFI 首片。重启后主机核对介质和会话，System 末片写完并同步成功才将索引改名为 `CABLE.RDY`。见[交接文件](../../scripts/lib/install_boot.py)和 [USB 写入服务](../../firmware/fastboot/usb/cable.c)。
+
+加载器依据同盘标记启动制卷工具。空事务页配合原始 `CABLE.RDY` 才能开始，先写 `PREPARED`，再使旧 NXSB 失效并在 Data 窗口制卷。中断后仍为 `PREPARED` 时停止自动处理。板端封卷并回读 `READY` 后，恢复工具先写入、同步并复核索引消费标记，再自动 Finish、清事务页并删除标记。已消费状态遇到断电只继续完成或删除。模型用区域表示文件操作和制卷的授权范围，具体写入量由设备回读确认。
+
+## 归档 UFS 分区与安装
+
+[UfsPartitionSafety](./UfsPartitionSafety.tla) 的原版 XML 包使用[归档几何](../../scripts/lib/legacy_ufs.py)。布局版本为 3，SHNGROOT 镜像格式为 2。该包首装独占 LUN 0，重建 GPT 并写入预制的空白 APFS 容器。运行期的 `Use` 另检查动态容量下的分区和日志边界。
 
 ### LUN 0 写入边界
 
-`PartitionSafety` 和 [PersistentDataBoot](./PersistentDataBoot.tla) 的 `WindowSafety` 按 4096 B 块计算。下表 LBA 含首尾。全盘 31,246,336 块，首尾各留 1 MiB。保护 MBR 和主 GPT 占 0..5，早期日志占 16..255，备 GPT 占 31246331..31246335。
+`PartitionSafety` 和 [PersistentDataBoot](./PersistentDataBoot.tla) 的 `WindowSafety` 按 4096 B 块计算。下表为历史样本，LBA 含首尾。该盘共 31,246,336 块，首尾各留 1 MiB。保护 MBR 和主 GPT 占 0..5，早期日志占 16..255，备 GPT 占 31246331..31246335。
 
 | GPT v3 分区 | LBA | 内容 |
 | --- | --- | --- |
@@ -96,17 +120,17 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 [RecoveryInstall](./RecoveryInstall.tla) 与 [TLC 配置](./RecoveryInstall.cfg) 覆盖介质选择、授权、内容核验、Data 初始化、EFI 和双 GPT 发布、故障停止与重试。[实现对照](../../scripts/lib/verify_recovery_install.py) 检查 EFI、制卷工具和分区脚本使用的一致边界。故意削弱写入或发布顺序的反例见[回归测试](../../scripts/50-verify/test_recovery_install_tla.py)。独立 EFI 启动与真实写入量另用 [QEMU](../../scripts/50-verify/verify-qemu-provision.py) 检查。
 
-UFS 覆盖原盘和增加 269 个 4 KiB 块的 LUN 0。后一种布局给 Data 增加 256 块，盘尾多出 13 块，备 GPT 随物理末扇区移动。J3 覆盖同容量的 512 B 和 4Kn。模型中的分片确认对应首装逐片复用或写后回读，跨重启发布通过同盘事务复核索引及 System 首尾。
+UFS 覆盖原盘和增加 269 个 4 KiB 块的 LUN 0。后一种布局给 Data 增加 256 块，盘尾多出 13 块，备 GPT 随物理末扇区移动。J3 覆盖 512 B 和 4Kn。外部离线首装会先使旧 EFI 首块失效，核验或写入 System，清早期日志和启动日志各一页。写入事务页和 Data 首块后，板端创建并核验卷。重新进入恢复环境后复核索引、System 首尾和同盘事务，发布 EFI 与双 GPT，最后清事务页。`ControlWrites` 分别约束这些单页写入。
 
-### 已安装 J3 的 Data 重建
+### 单槽 UFS 和 J3 的 Data 重建
 
-`RecoveryDataReset` 以 512,110,190,592 B 的 J3 为样本，分别检查 512 B 和 4Kn。写入范围只有 Data 和紧邻其前的 4 KiB 事务页。两类调用各自校验范围，4Kn 下 Data 起点前移一个扇区即使落在事务页也必须拒绝。A/B 槽绑定 APFS 容器 UUID，内置重置工具发现任一状态文件、槽文件或探测错误即停。见[重置入口](../../firmware/recovery/media.c)和[绑定校验](../../firmware/loader/slot_manager.c)。
+`RecoveryDataReset` 按配置容量推导 UFS LUN 0 和两种原生扇区 J3 的写入窗口。内盘工具从加载它的 ESP 锁定唯一父盘。`CABLE.RDY` 存在时交接自动恢复，明确缺失时进入手动菜单，读取异常时停止。重建仅写 Data 和紧邻其前的 4 KiB 事务页。两类调用各自校验范围，4Kn 下 Data 起点前移一个扇区即使落在事务页也必须拒绝。A/B 槽绑定 APFS 容器 UUID，内置重置工具发现任一状态文件、槽文件或探测错误即停。见[重置入口](../../firmware/recovery/media.c)和[绑定校验](../../firmware/loader/slot_manager.c)。
 
-| 事务页 | 重置工具允许的操作 | 普通 NVMe 启动 |
+| 事务页 | 重置工具允许的操作 | 普通 UFS 或 NVMe 启动 |
 | --- | --- | --- |
-| 全零 | 已安装且核验通过时可只读检查，或依次确认 `J3`、`RESET`、`Y` | 允许继续读日志 |
+| 全零 | 已安装且核验通过时可只读检查，或确认目标 `UFS0` 或 `J3` 后依次确认 `RESET`、`Y` | 允许继续读日志 |
 | `PREPARED` | 盘、双 GPT、System 和事务校验均匹配后，可重新确认并以当前内置包发起快速格式化 | `EFI_NOT_READY` |
-| `READY` | 可只读检查，或另次确认 `J3`、`FINISH`，复核 NXSB 后清除事务页，再检查双 GPT 和 NXSB | 清页前返回 `EFI_NOT_READY` |
+| `READY` | 可只读检查，或另次确认目标 `UFS0` 或 `J3` 及 `FINISH`，复核 NXSB 后清除事务页，再检查双 GPT 和 NXSB | 清页前返回 `EFI_NOT_READY` |
 | 魔数完整、正文撕裂 | 拒绝 | `EFI_NOT_READY` |
 | 旧盘其他非零字节，魔数不匹配 | 拒绝 | 允许继续读日志 |
 | 事务页读取失败 | 拒绝 | 传播读取错误，停止启动 |
@@ -134,7 +158,7 @@ UFS 覆盖原盘和增加 269 个 4 KiB 块的 LUN 0。后一种布局给 Data �
 | 选盘 | 以 J3、NSID 1 为样例，绑定控制器路径、命名空间、介质身份、块长和容量。允许另一条路径上存在同布局 SSD 或 UFS。按句柄计数，同一路径的重复句柄、多个活动命名空间、缺盘和换盘均停止操作。所有写命令都须指向原 NVMe，禁止写入 UFS 和 SPI。见 [ESP 父盘定位](../../firmware/loader/boot_log_reader.h)。 |
 | 布局 | Data 从 17,305 MiB 延伸至整盘向下对齐 MiB 后减 33 MiB，随后是 32 MiB 的日志。512 B 与 4Kn 的主表含保护 MBR，分别占 34、6 个扇区，备表占 33、5 个扇区，表头位于物理末 LBA。写前拒绝尾部截断、越过隔离带、RAW 越界、容量不符和 32 位后端无法寻址的计划。见 [NVMe 布局](../../scripts/lib/nvme_layout.py)与 [UEFI 2.11 §5.3](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html)。 |
 | 首装 | 验证系统、早期日志头和启动日志头后使 Data 首块失效，校验其余 RAW 区段后提交 NXSB，依次写入 ESP、备 GPT、主 GPT。每步须同步并回读。逐步注入回读失败，另在备表完成后断电，此时 UEFI 拒绝从单表启动。 |
-| 有线提交与更新 | [主机](../../scripts/lib/nvme_tcp.py)与[板端](../../firmware/installer/nvme_install.c)核对目标指纹和计划。更新只读检查两份 GPT、NXSB 与完整系统后才可写 ESP。模型覆盖计划失配、旧数据异常、提交前断线、输入更换和 ESP 回读失败，约束更新中的安装写入范围仅为 ESP。 |
+| 原版 J3 有线提交与更新 | [主机](../../scripts/lib/storage_tcp.py)与[板端](../../firmware/installer/nvme_install.c)核对目标指纹和计划。更新只读检查两份 GPT、NXSB 与完整系统后才可写 ESP。模型覆盖计划失配、旧数据异常、提交前断线、输入更换和 ESP 回读失败，约束更新中的安装写入范围仅为 ESP。 |
 | 交接 | UEFI 在选中盘的 ESP 记录启动尝试。退出启动服务后先停用旧队列。使用 ASM1182 时，依次恢复并回读上行口和下行口的总线主控位，任一跳失败均终止接管。根桥与端点确认后再建立 XNU 队列。Identify、双份 GPT、根卷父盘、NXSB 容量和唯一可写卷均须匹配。见 [UEFI 2.11 §7.4.6](https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html)、[控制器](../../board/package/Q8BNvmeHostController.h)、[上游队列交接设计与许可](https://github.com/Ken-u/UniXNU-orangepi5/blob/729ba25f4d67225ff3853ba1e435b95af97e59e3/package/Rk3588Nvme/NvmeHost.h)与 [XNU 分区校验](../../board/drivers/ShengUfs/RootLayout.h)。 |
 | 可选管理命令 | 以 IDENTIFY 和建队后的 HCTM 温控命令、[请求持锁期间](../../board/package/Q8BNvmeHost.cpp)的台架 SMART 采样各代表一次管理队列操作。完成项的相位、CID、SQID、SQHD 须匹配。成功可继续，状态码为 `0x1`、`0x2`、`0x109` 或 `0x10e` 时还须满足 `RDY=1` 且 `CFS=0`。传输错误、完成项错配、超时或控制器失联均触发[首错停机](../../board/package/Q8BNvmeHostController.h)。 |
 | 首错停机 | `FirstError` 检查 Data 提交门铃次数。门铃前失联（`LostBefore`）为零次，门铃后等待完成时失联（`LostWait`）为一次。控制器进入 `Retired` 后拒绝后续请求，`AccessOrder` 冻结最后的写命令、门铃计数、持久化确认和回执。门铃后失联时，介质实际写入结果未知。 |
@@ -291,7 +315,10 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 # 相对项目根目录，使用本地 TLC
 python3.13 ./scripts/lib/verify_tla_conformance.py
 
-# 只运行独立 NVMe 模型
+# 分别运行统一部署、线刷交接、离线恢复与独立 NVMe 模型
+python3 -B ./scripts/lib/verify_tla_conformance.py --model StorageInstall
+python3 -B ./scripts/lib/verify_tla_conformance.py --model CableInstall
+python3 -B ./scripts/lib/verify_tla_conformance.py --model RecoveryInstall
 python3 -B ./scripts/lib/verify_tla_conformance.py --model NvmeBootStorage
 
 # 分别运行 Data 重建和启动槽更新，再验证源码变体与模型反例
@@ -308,11 +335,11 @@ make Q8B_BACKEND=docker verify-tla
 
 每次检查在独立临时目录中运行模型和配置副本，状态与反例随该次运行回收。入口启用 TLC 默认死锁检查，并保留既有静态一致性检查。
 
-下表记录宿主按 `--model` 单独运行的 TLC 结果和[静态检查](../../scripts/lib/verify_tla_conformance.py)范围。
+下表保留早期宿主按 `--model` 单独运行的历史计数和[静态检查](../../scripts/lib/verify_tla_conformance.py)范围。动态容量、扩展写入范围和新增模型的计数以本次统一验收输出为准。
 
 | 模型 | generated | distinct | 静态检查 |
 | --- | ---: | ---: | --- |
-| `UfsPartitionSafety` | 3790 | 1875 | `check_ufs_plan` 核对正式配置、主备 GPT 与 CRC、两份 rawprogram、空补丁、Data 独立打包、SHNGROOT v2、LUN 0 与板端建账。 |
+| `UfsPartitionSafety` | 3790 | 1875 | `check_ufs_plan` 核对归档 XML 配置、主备 GPT 与 CRC、两份 rawprogram、空补丁、Data 独立打包、SHNGROOT v2、LUN 0 与板端建账。 |
 | `NvmeBootStorage` | 32533 | 28790 | `check_nvme_plan` 核对两种原生扇区、四组容量、物理末 LBA、APFS 几何、首装发布顺序、有线更新提交、XNU 命名空间绑定、历史日志读取和 GPT 复核失败后的写入保护。关机顺序由 TLC 检查，源码顺序人工核对。 |
 | `RecoveryDataReset` | 3694 | 3322 | `check_recovery_data_reset` 核对同盘 ESP、System 首片与完整检查的选择、事务页和 Data 范围、板端制卷和封卷顺序，以及普通启动的事务页检查。 |
 | `BootSlotUpdate` | 5588 | 5368 | `check_boot_slot_update` 核对离线维护条件、载荷和版本绑定、双页提交、试启动预算、双回执及回退。 |

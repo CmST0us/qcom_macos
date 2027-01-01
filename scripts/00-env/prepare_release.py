@@ -36,11 +36,11 @@ def board_files(transport="edl"):
     intel = runpy.run_path(str(ROOT / "board/scripts/q8b_ax210_fw.py"))["AX210_BLOBS"]
     files = {
         **{Path("q8b-adreno") / name: pin for name, (_, pin) in adreno_firmware.FIRMWARE.items()},
-        **{Path("q8b-ax210") / intel[k][0]: intel[k][1] for k in ("ucode", "pnvm")},
+        **{Path("q8b-ax210") / name: pin for name, pin in intel.values()},
         Path("q8b-video") / iris_firmware.NAME: iris_firmware.SHA256,
         **{Path("q8b-usb") / name: pin for name, (_, pin) in usb.items()},
     }
-    if transport == "edl":
+    if transport != "tcp":
         files[Path("q8b-261015") / LOADER] = TOOL_PINS[LOADER]
     return files
 
@@ -141,7 +141,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--firmware-dir", required=True, type=Path)
     parser.add_argument("--system-dir", required=True, type=Path)
-    parser.add_argument("--transport", choices=("edl", "tcp"), default="edl")
+    parser.add_argument("--transport", choices=("edl", "cable", "tcp"), default="edl")
     args = parser.parse_args()
     if sys.platform != "darwin" or sys.version_info < (3, 11):
         raise ValueError("请在 macOS 上使用 Python 3.11+ 运行准备命令，推荐 Q8B_PYTHON=python3.13")
@@ -149,7 +149,7 @@ def main():
     downloads = Path(os.environ.get("Q8B_DL_DIR") or ROOT / "dl").resolve()
     import_files(args.firmware_dir, downloads, board_files(args.transport))
     dependencies.prepare_dependencies()
-    if args.transport == "edl":
+    if args.transport != "tcp":
         prepare_edl()
     # Import the pinned upstream Python modules only after source verification.
     sys.path.insert(0, str(ROOT / UNIXNU / "scripts"))
@@ -158,6 +158,17 @@ def main():
         prepare_system(args.system_dir)
     except Error as error:
         raise ValueError(str(error)) from error
+    # A small, clean RAM workspace belongs to Recovery. Only the board formats the real Data volume.
+    seed = Path("q8b-data-seed/data.dbr")
+    if not (downloads / seed).is_file():
+        if (args.firmware_dir / seed).is_file():
+            source = args.firmware_dir / seed
+            import_files(args.firmware_dir, downloads, {seed: Digests().file(source, source.stat())})
+        else:
+            env = dict(os.environ, Q8B_DL_DIR=str(downloads), Q8B_PYTHON=sys.executable)
+            for key in ("Q8B_DATA_RAMDISK", "Q8B_LAB_USER", "Q8B_LAB_PASSWORD", "Q8B_DATA_GIB"):
+                env.pop(key, None)
+            subprocess.run(["bash", "scripts/30-storage/make-data-seed.sh"], env=env, check=True)
     print(f"[prepare] PASS  transport={args.transport}")
 
 

@@ -13,13 +13,13 @@ from recovery_content import CHUNK, INDEX, SYSTEM_BYTES, SystemReader
 from recovery_fat import StreamFile, write_image
 from recovery_usb import NVME_TARGET, UNIVERSAL_TARGET, UFS_LOADER_MARKERS, media_magic
 from shngroot import IMAGE_SHA256
-from ufs_layout import BLOCK, FULL, LAYOUT_VERSION
+from ufs_layout import BLOCK, EFI_BLOCKS, LAYOUT_VERSION
 from ufs_sparse import CHUNK as FILE_BYTES
 
 
 LOADER = "EFI/BOOT/BOOTAA64.EFI"
 SYSTEM_INDEX_SHA256 = "043253b8efad44296ed65cfe0b53cdc0a0363c82f80e0376470b35d08ef67178"
-BOOT_BYTES = FULL.efi_blocks * BLOCK
+BOOT_BYTES = EFI_BLOCKS * BLOCK
 INDEX_BYTES = (SYSTEM_BYTES + CHUNK - 1) // CHUNK * 32
 HEADER = Struct("<8sIIQQQII32s32s32s")
 EXTENT = Struct("<QII32s")

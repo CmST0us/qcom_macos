@@ -5,7 +5,7 @@ import json
 import struct
 from uuid import UUID
 
-from ufs_layout import BLOCK, FULL
+from ufs_layout import BLOCK, ROOT_BLOCKS
 
 WINDOWS = ("OS", "SystemOS", "App")
 MIB = 1 << 20
@@ -56,7 +56,7 @@ def layout(windows):
                          sector, flags, bytes.fromhex(sha))
         entries.append(dict(name=name, offset=offset, size=size, sha256=sha))
         offset += (size + MIB - 1) // MIB * MIB
-    if offset != FULL.root_blocks * BLOCK:
+    if offset != ROOT_BLOCKS * BLOCK:
         raise ValueError("SHNGROOT layout does not match the Q8B system image capacity")
     struct.pack_into("<8sIIQ", header, 0, b"SHNGROOT", 2, len(entries), offset)
     header[-32:] = hashlib.sha256(header[:-32]).digest()

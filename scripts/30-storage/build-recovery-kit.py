@@ -27,7 +27,7 @@ from shngroot import IMAGE, IMAGE_SHA256  # noqa: E402
 from ufs_layout import BLOCK, DATA_IMAGE  # noqa: E402
 
 
-MODULES = ("recovery_kit", "nvme_tcp", "nvme_stream", "nvme_install", "nvme_layout", "storage_geometry",
+MODULES = ("recovery_kit", "storage_plan", "storage_tcp", "nvme_install", "nvme_layout", "storage_geometry",
            "apfs_partition", "shngroot", "ufs_layout", "ufs_sparse")
 LICENSES = {"UniXNU": "third_party/UniXNU/LICENSE", "DarwinBoot": "third_party/UniXNU/drivers/DarwinBoot/LICENSE",
             "lz4": "third_party/lz4/lib/LICENSE"}
@@ -168,7 +168,7 @@ def stage(directory, system, esp, recovery_efi, data_image, layout, copy_system)
     _check_inputs(staged)
 
 
-def build(out, *, system, esp, recovery_efi, data_image, layout=kit.SN530, copy_system=False):
+def build(out, *, system, esp, recovery_efi, data_image, layout, copy_system=False):
     sources = (system, esp, esp.with_suffix(".json"), recovery_efi, data_image)
     if out.is_symlink() or any(path.resolve().is_relative_to(out.resolve()) for path in sources):
         raise ValueError("Choose a separate Recovery kit output directory")
@@ -188,9 +188,8 @@ def main():
     parser.add_argument("--esp", type=Path, required=True, help="production esp.img with adjacent esp.json")
     parser.add_argument("--recovery-efi", type=Path, required=True, help="production Q8BRecovery.efi")
     parser.add_argument("--data-image", type=Path, required=True, help="matching unconfigured APFS simg")
-    parser.add_argument("--sector-size", type=int, default=kit.SN530.sector_size, choices=(512, 4096))
-    parser.add_argument("--sector-count", type=int, default=kit.SN530.sector_count,
-                        help="exact native sector count (default: WD PC SN530 512 GB)")
+    parser.add_argument("--sector-size", type=int, required=True, choices=(512, 4096))
+    parser.add_argument("--sector-count", type=int, required=True, help="exact native sector count for the V1 kit")
     parser.add_argument("--copy-system", action="store_true", help="skip filesystem cloning and copy raw SHNGROOT")
     args = parser.parse_args()
     try:

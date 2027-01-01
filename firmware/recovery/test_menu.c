@@ -301,14 +301,14 @@ static void test_onboard(void) {
            strstr(f.text, "Data LBA   4430080 - 16768767 (inclusive)"));
     assert(strstr(f.text, "Erasing UFS LUN 0") && strstr(f.text, "Type UFS0") &&
            strstr(f.text, "Erase UFS LUN 0 and install now?") && !strstr(f.text, "NSID") &&
-           !strstr(f.text, "J3") && !strstr(f.text, "TCP4"));
+           !strstr(f.text, "J3") && strstr(f.text, "TCP4 (54572)"));
     setup("5679UR\r");
     expect(&ufs, 3, Q8B_RECOVERY_PROBE);
-    assert(!strstr(f.text, "[5]") && !strstr(f.text, "[6]") && !strstr(f.text, "[7]") &&
+    assert(strstr(f.text, "[5]") && strstr(f.text, "[6]") && !strstr(f.text, "[7]") &&
            !strstr(f.text, "[9]") && !strstr(f.text, "[U]") && !strstr(f.text, "[R]"));
     setup("23456789UR\r");
     expect(&ufs, 0, Q8B_RECOVERY_PROBE);
-    assert(strstr(f.text, "Offline media unavailable") && !strstr(f.text, "TCP4") &&
+    assert(strstr(f.text, "Offline media unavailable") && strstr(f.text, "TCP4") &&
            !strstr(f.text, "[2]") && !strstr(f.text, "[3]") && !strstr(f.text, "[4]"));
     struct q8b_recovery_disk blocked = ufs;
     blocked.slot_media = 1;
@@ -322,11 +322,18 @@ static void test_onboard(void) {
         assert(!strstr(f.text, "[2]") && !strstr(f.text, "[3]") && !strstr(f.text, "[4]") &&
                !strstr(f.text, "[8]") && !strstr(f.text, "[U]") && !strstr(f.text, "[R]"));
     }
-    for (int local = Q8B_RESET_ALLOWED; local <= Q8B_RESET_BLOCKED; ++local) {
-        setup("289\r");
-        expect(&ufs, local, Q8B_RECOVERY_PROBE);
-        assert(!strstr(f.text, "Reset") && !strstr(f.text, "[8]"));
-    }
+    setup("9\rUFS0\rRESET\rY\r");
+    expect(&ufs, Q8B_RESET_ALLOWED, Q8B_RECOVERY_RESET_DATA);
+    assert(strstr(f.text, "Erase all UFS Data") && !strstr(f.text, "J3") &&
+           !strstr(f.text, "[5]") && !strstr(f.text, "[6]"));
+    setup("9\rUFS0\rRESET\rY\r");
+    expect(&ufs, Q8B_RESET_RETRY, Q8B_RECOVERY_RESET_DATA);
+    setup("8\rUFS0\rFINISH\r");
+    expect(&ufs, Q8B_RESET_READY, Q8B_RECOVERY_FINISH);
+    assert(strstr(f.text, "Finish Data reset") && !strstr(f.text, "J3"));
+    setup("289\r");
+    expect(&ufs, Q8B_RESET_BLOCKED, Q8B_RECOVERY_PROBE);
+    assert(!strstr(f.text, "[9]") && !strstr(f.text, "[8]"));
     setup("4\rufs0\refi\r");
     expect(&ufs, 2, Q8B_RECOVERY_REPAIR);
     assert(!strstr(f.text, "[3]") && !strstr(f.text, "J3"));
@@ -371,6 +378,7 @@ static void test_wired(void) {
     assert(!memcmp(f.choice.peer_ip, u"10.0.2.2", sizeof(u"10.0.2.2")));
     assert(!memcmp(f.choice.digest, u"" PLAN, sizeof(f.choice.digest)));
     assert(strstr(f.text, "10.0.2.2 -> 10.0.2.15") && strstr(f.text, "Plan       " PLAN));
+    assert(strstr(f.text, "--storage nvme --disk 512:134217728:12ab"));
     run("6\n10.0.2.16\b5\n10.0.2.3\1772\n" PLAN "\nj3\nefi\n", Q8B_RECOVERY_TCP_UPDATE);
     assert(strstr(f.text, "10.0.2.2 -> 10.0.2.15") && strstr(f.text, "Confirm EFI only"));
     run("5\r10.0.2.256\r0\r", Q8B_RECOVERY_EXIT);
@@ -382,6 +390,39 @@ static void test_wired(void) {
     assert(strstr(f.text, "64-digit hexadecimal"));
     run("5\r" NETWORK "J3\rERASE\r\0334\rJ3\rEFI\r", Q8B_RECOVERY_REPAIR);
     run("6\r" ADDRESSES "\0330\r", Q8B_RECOVERY_EXIT);
+
+    setup("5\r" NETWORK "UFS0\rERASE\rY\r");
+    expect(&ufs, 0, Q8B_RECOVERY_TCP_INSTALL);
+    assert(strstr(f.text, "--storage ufs --disk 4096:16777219:ef34") &&
+           strstr(f.text, "Type UFS0") && strstr(f.text, "Erase UFS LUN 0 and install now?") &&
+           !strstr(f.text, "J3"));
+    setup("6\r" NETWORK "UFS0\rEFI\r");
+    expect(&ufs, 3, Q8B_RECOVERY_TCP_UPDATE);
+    assert(strstr(f.text, "Wired update/repair") && strstr(f.text, "Confirm EFI only") &&
+           !strstr(f.text, "Type ERASE"));
+    setup("5\r" NETWORK "J3\r0\r");
+    expect(&ufs, 0, Q8B_RECOVERY_EXIT);
+    assert(strstr(f.text, "Not confirmed") && !strstr(f.text, "Type ERASE"));
+    struct q8b_recovery_disk retry = ufs;
+    retry.installed = 0;
+    retry.recovery_pending = 1;
+    setup("5\r" NETWORK "UFS0\rERASE\rY\r");
+    expect(&retry, 0, Q8B_RECOVERY_TCP_INSTALL);
+    assert(strstr(f.text, "unfinished job") && !strstr(f.text, "[6]"));
+    retry.installed = 1;
+    setup("6\r");
+    expect(&retry, 3, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "[5]") && !strstr(f.text, "[6]"));
+    struct q8b_recovery_disk slots = disk;
+    slots.slot_disk = 1;
+    setup("56\r");
+    expect(&slots, 0, Q8B_RECOVERY_PROBE);
+    assert(strstr(f.text, "A/B target") && !strstr(f.text, "[5]") && !strstr(f.text, "[6]"));
+    slots.slot_disk = 0;
+    slots.active_release = 42;
+    setup("56\r");
+    expect(&slots, 2, Q8B_RECOVERY_PROBE);
+    assert(!strstr(f.text, "[5]") && !strstr(f.text, "[6]"));
 }
 
 static void test_console_failures(void) {
@@ -585,7 +626,7 @@ static void test_graphics(void) {
     assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 1 && !f.allocated);
     graphics(NULL);
     f.tablet = 1;
-    click(54, 166);  /* UFS Offline repair */
+    click(54, 145);  /* UFS Offline repair */
     click(259, 228);
     click(202, 178); /* U */
     click(132, 193); /* F */

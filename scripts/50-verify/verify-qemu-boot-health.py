@@ -23,7 +23,7 @@ from mk_esp_image import AUTO_STORAGE_MARKER, read_adreno_esp  # noqa: E402
 from resident_package_policy import (  # noqa: E402
     AUTO_DISK_ARG, NVME_ARG, validate_adreno_handoff, validate_boot_args, validate_storage_args,
 )
-from ufs_layout import FULL  # noqa: E402
+from legacy_ufs import FULL
 
 SECTOR = 512
 BLOCK = 4096

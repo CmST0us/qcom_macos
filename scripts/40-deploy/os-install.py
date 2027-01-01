@@ -15,7 +15,8 @@ sys.path[:0] = [
     for path in (ROOT / "scripts/lib", ROOT / "scripts/40-deploy", ROOT / "package")
     if path.is_dir()
 ]
-from ufs_layout import BLOCK, FULL  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import BLOCK  # noqa: E402
 from ufs_sparse import Media  # noqa: E402
 
 install = importlib.import_module("install-ufs")

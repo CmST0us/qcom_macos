@@ -1,4 +1,4 @@
-"""Q8B shared partition map and production UFS LUN 0. Layout LBAs use 4 KiB."""
+"""Q8B GPT v3 partition sizes and encoding. Layout LBAs use 4 KiB."""
 from dataclasses import dataclass
 import struct
 from uuid import UUID, uuid5
@@ -16,6 +16,9 @@ EFI_ID = UUID("B8A21CC3-FF53-4AF4-ADB3-672415B8DBDA")
 ALIGN = (1 << 20) // BLOCK
 EARLY_LOG = 16
 ROOT_GUARD = 4 * ALIGN
+EFI_BLOCKS = 512 * ALIGN
+ROOT_BLOCKS = 4_297_728  # SHNGROOT v2 for 26C5035r
+LOG_BLOCKS = 32 * ALIGN
 ARCHIVE = "edl-ng-dist-v1.6.0.zip"
 LOADER = "prog_firehose_ddr.elf"
 TOOL_PINS = {
@@ -25,7 +28,7 @@ TOOL_PINS = {
 PACKAGE_FILES = ("LICENSE.lz4", "gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawprogram0.xml",
                  "patch0.xml", "flash-edl.sh", "flash-fastboot.sh", "esp.img", "userdata-root.img",
                  "rawprogram-install.xml", DATA_IMAGE, "install-ufs.py", "q8b_edl.py", "ufs_layout.py",
-                 "ufs_sparse.py", "apfs_partition.py", *TOOL_PINS)
+                 "ufs_sparse.py", "apfs_partition.py", "legacy_ufs.py", *TOOL_PINS)
 
 
 class PartitionLayout:
@@ -168,14 +171,13 @@ class Layout(PartitionLayout):
         return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
 
 
-# 26C5035r SHNGROOT v2. Pin the system slot so a new image cannot move live Data.
-FULL = Layout(total=31_246_336, efi_blocks=512 * ALIGN, root_blocks=4_297_728, log_blocks=32 * ALIGN)
 NO_PATCH = b'<?xml version="1.0" encoding="utf-8"?>\n<patches/>\n'
 
 
 if __name__ == "__main__":
     import json
     import sys
+    from legacy_ufs import FULL
     if sys.argv[1:] == ["--data-bytes"]:
         print(FULL.data_bytes)
     elif not sys.argv[1:]:

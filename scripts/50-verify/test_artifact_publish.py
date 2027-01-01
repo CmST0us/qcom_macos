@@ -16,6 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts" / name) for name in ("lib", "30-storage", "50-verify")]
 import artifact_publish as publish  # noqa: E402
+import legacy_ufs  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
 from ufs_sparse import BLOCK, Media  # noqa: E402
 
@@ -104,7 +105,7 @@ class PublicationTests(unittest.TestCase):
         config = edl.image_config(verifier.LEGACY_CONFIG, 3)
         config["Q8B_EFI_LAST_LBA"] = config["Q8B_EFI_FIRST_LBA"]
         self.image.write_bytes(b"SHNGROOT".ljust(24, b"\0") + b"OS".ljust(BLOCK - 24, b"\0"))
-        storage = edl.FULL.store()
+        storage = legacy_ufs.FULL.store()
         meta = dict(image=self.esp.name, layout_version=edl.LAYOUT_VERSION, bytes=BLOCK, sectors_4k=1, mib=0,
                     sha256=edl.sha256_file(self.esp), usb_fastboot=True, boot_mode="auto", fat_bps=512,
                     flag_file="AUTO_BOOT.FLAG", has_data_ramdisk=False, native_graphics={},
@@ -121,7 +122,7 @@ class PublicationTests(unittest.TestCase):
 
         with patch.object(edl, "image_config", return_value=config), patch.object(edl, "validate_adreno_esp"), \
                 patch.object(edl, "write_install_files", return_value=[]), patch.object(edl, "TOOL_PINS", {}), \
-                patch.object(edl, "FULL", root_blocks=1) as layout, \
+                patch.object(legacy_ufs, "FULL", root_blocks=1) as layout, \
                 patch.object(verifier, "verify_release", side_effect=reject), \
                 self.assertRaisesRegex(ValueError, "invalid staged release"):
             layout.store.return_value = storage
@@ -134,7 +135,7 @@ class PublicationTests(unittest.TestCase):
         self.media.write_bytes(b"old")
         self.index.write_text("{")
         old = snapshot(self.out)
-        with patch.object(packer, "FULL", root_blocks=1), redirect_stdout(io.StringIO()):
+        with patch.object(packer, "ROOT_BLOCKS", 1), redirect_stdout(io.StringIO()):
             with patch.object(Path, "write_text", lambda path, text, **kw: path.write_bytes(b"{")), \
                     self.assertRaisesRegex(OSError, "readback"):
                 packer.build(self.image, self.out, self.sha, 1)
@@ -196,7 +197,7 @@ class PublicationTests(unittest.TestCase):
         with patch.object(verifier, "verify_release", return_value=(info, True)), \
                 patch.object(kit, "PACKAGE_FILES", ("esp.img", "userdata-root.img", kit.DATA_IMAGE)), \
                 patch.object(kit, "KIT_FILES", ()), patch.object(kit, "FULL", root_blocks=1), \
-                patch.object(packer, "FULL", root_blocks=1), patch.object(kit.subprocess, "run", dry_run), \
+                patch.object(packer, "ROOT_BLOCKS", 1), patch.object(kit.subprocess, "run", dry_run), \
                 redirect_stdout(io.StringIO()):
             kit.build(self.release, self.out, pack=pack)
 

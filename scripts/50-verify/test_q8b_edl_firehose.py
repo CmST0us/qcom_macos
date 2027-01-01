@@ -14,11 +14,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import q8b_edl as edl
+from legacy_ufs import FULL
+from ufs_layout import BLOCK
 
 RUN = subprocess.run
 
-BLOCK = 4096
-TOTAL = 31_246_336
+TOTAL = FULL.total
 MAC = dict(idVendor=0x05c6, idProduct=0x9008, locationID=42, IORegistryEntryID=7)
 STORAGE = dict(mem_type="UFS", block_size=BLOCK, total_blocks=TOTAL, serial_num=123456789)
 READ_ACK = "Final ACK received for Read operation."
@@ -283,7 +284,7 @@ else:
                 self.assertFalse(self.dest.exists())
 
     def test_invalid_geometry_blocks_first_write(self):
-        for change in (dict(total_blocks=TOTAL - 1), dict(total_blocks=float(TOTAL)),
+        for change in (dict(total_blocks=TOTAL - 1), dict(total_blocks=float(TOTAL)), dict(lun=1),
                        dict(block_size="4096"), dict(mem_type="eMMC"), dict(serial_num=0),
                        dict(serial_num=True), dict(serial_num=None)):
             self.storage = dict(STORAGE, **change)
@@ -314,9 +315,9 @@ else:
                     log + "[WARN] NAK", log + "[WARN] using default sector size",
                     "\n".join(reversed(log.splitlines())), log + log):
                 with self.assertRaises(edl.FirehoseError):
-                    edl._receipt(bad.encode(), 4, 2, writing)
+                    edl.Firehose._parse_receipt(bad.encode(), 4, 2, writing)
             with self.assertRaises(edl.FirehoseError):
-                edl._receipt(log.encode() + b"\xff", 4, 2, writing)
+                edl.Firehose._parse_receipt(log.encode() + b"\xff", 4, 2, writing)
 
     def test_short_long_and_unsuccessful_reads_discard_partial_files(self):
         for self.length_change, self.status in ((-1, 0), (1, 0), (0, 1)):

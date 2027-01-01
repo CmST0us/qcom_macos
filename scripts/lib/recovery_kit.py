@@ -10,9 +10,9 @@ import sys
 from apfs_partition import validate_image
 from nvme_install import _check_inputs, _digest, _open_input, _revision
 from nvme_layout import NvmeLayout
-import nvme_stream
-import nvme_tcp
 from shngroot import IMAGE, IMAGE_SHA256
+import storage_plan
+import storage_tcp
 from ufs_layout import BLOCK, DATA_IMAGE, LAYOUT_VERSION
 
 
@@ -23,7 +23,6 @@ RECOVERY = "Q8BRecovery.efi"
 ESP = "esp.img"
 PAYLOADS = (RECOVERY, DATA_IMAGE, ESP, IMAGE)
 BUILD = "26C5035r"
-SN530 = NvmeLayout(512, 1_000_215_216)
 
 
 def manifest(layout, files):
@@ -82,7 +81,7 @@ def _verify(directory, layout, files, action):
 
 
 def _progress(message):
-    # nvme_tcp.transfer selects the actual route and NAT peer. Present its
+    # storage_tcp.transfer selects the actual route and NAT peer. Present its
     # approval fields in Recovery menu order instead of the legacy shell syntax.
     if message == "Run this command in the target board's UEFI Shell":
         return
@@ -95,14 +94,14 @@ def _progress(message):
 
 
 def _ready():
-    if input(f"Press Enter when Recovery displays 'Q8B listening {nvme_tcp.PORT}', or type anything to cancel: "):
+    if input(f"Press Enter when Recovery displays 'Q8B listening {storage_tcp.PORT}', or type anything to cancel: "):
         raise RuntimeError("Cancelled before TCP connection")
 
 
 def run(directory, layout, files, args):
     identity = None
     if args.tcp is not None:
-        probed, identity = nvme_tcp.target(args.tcp, args.disk, args.peer_ip)
+        probed, identity = storage_tcp.target(args.tcp, args.disk, args.peer_ip)
         if probed != layout:
             raise ValueError(f"J3 geometry mismatch: kit requires {layout.sector_size}:{layout.sector_count} "
                              f"(Data {layout.data_bytes} bytes), got {probed.sector_size}:{probed.sector_count}")
@@ -121,9 +120,9 @@ def run(directory, layout, files, args):
         # Rehearse every record without printing a digest for use on the board.
         _progress("Rehearsing the packaged geometry with a simulated Disk ID.")
         identity = hashlib.sha256(b"Q8B offline rehearsal only").digest()
-    plan = nvme_stream.build_plan(layout, identity, directory / IMAGE, directory / ESP,
-                                  None if update else directory / DATA_IMAGE,
-                                  update=update, verified_inputs=inputs)
+    plan = storage_plan.build_plan(layout, identity, directory / IMAGE, directory / ESP,
+                                   None if update else directory / DATA_IMAGE,
+                                   update=update, verified_inputs=inputs)
     _progress(f"Verified {len(plan.records)} records, EFI begins at record {plan.commit + 1}.")
     if update:
         _progress("UPDATE: verify both GPTs, System and the APFS Data header. Replace EFI only. "
@@ -139,7 +138,7 @@ def run(directory, layout, files, args):
     if input(f"Match the board and Disk ID. Type {confirmation} to continue: ") != confirmation:
         raise RuntimeError("Cancelled before connecting")
     plan.check_inputs()
-    result = nvme_tcp.transfer(args.tcp, plan, _progress, peer_ip=args.peer_ip, ready=_ready)
+    result = storage_tcp.transfer(args.tcp, plan, _progress, peer_ip=args.peer_ip, ready=_ready)
     _progress("PASS  UEFI verified {records} records, {written} bytes written, {matched} matched, "
               "{sent} sent in {elapsed} s. Remove Recovery media and cold boot.".format(**result))
 

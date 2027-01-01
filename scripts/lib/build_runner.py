@@ -79,7 +79,7 @@ class Runner:
                                                   optional=retired_data_files(directory) if native else ()) as staged:
             if kit:
                 for path in task.outputs:
-                    if path.name not in receipts and path.is_file() and not path.is_symlink():
+                    if path.name.startswith("macos-system-") and path.is_file() and not path.is_symlink():
                         try:
                             os.link(path, staged / path.name)
                         except OSError:

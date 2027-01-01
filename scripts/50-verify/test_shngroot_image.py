@@ -38,8 +38,7 @@ class RootBuild(unittest.TestCase):
         stack.enter_context(patch.object(build, "inputs", return_value=(profile, windows, {})))
         stack.enter_context(patch.object(build.ipsw, "Ipsw", side_effect=AssertionError("IPSW access")))
         stack.enter_context(patch("subprocess.Popen", side_effect=AssertionError("device or shell access")))
-        full = SimpleNamespace(root_blocks=7 * 256, system_first=256, store_first=12 * 256)
-        stack.enter_context(patch.object(shngroot, "FULL", full))
+        stack.enter_context(patch.object(shngroot, "ROOT_BLOCKS", 7 * 256))
         self.header, _ = shngroot.layout(windows)
         digest = hashlib.sha256(self.header.ljust(shngroot.MIB, b"\0"))
         for name in shngroot.WINDOWS:

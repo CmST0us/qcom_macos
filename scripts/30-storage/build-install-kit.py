@@ -5,16 +5,15 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
-import shutil
-import stat
 import subprocess
 import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts" / name) for name in ("lib", "30-storage", "50-verify")]
-from artifact_publish import file_revision, media_writer, publication, write_receipt  # noqa: E402
-from ufs_layout import BLOCK, DATA_IMAGE, FULL, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
+from artifact_publish import add_zip_file as add, file_revision, media_writer, publication, write_receipt  # noqa: E402
+from legacy_ufs import FULL
+from ufs_layout import BLOCK, DATA_IMAGE, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
 from ufs_sparse import Media  # noqa: E402
 from mk_esp_image import sha256_file  # noqa: E402
 
@@ -23,23 +22,6 @@ KIT_FILES = (
     "third_party/UniXNU/LICENSE",
     "third_party/UniXNU/drivers/DarwinBoot/LICENSE",
 )
-
-
-def add(kit, name, source):
-    entry = zipfile.ZipInfo(name)
-    entry.compress_type = zipfile.ZIP_DEFLATED
-    if isinstance(source, bytes):
-        kit.writestr(entry, source)
-        return
-    info = source.lstat()
-    if stat.S_ISDIR(info.st_mode):
-        entry.filename += "/"
-        kit.writestr(entry, b"")
-    elif stat.S_ISREG(info.st_mode):
-        with source.open("rb") as stream, kit.open(entry, "w") as target:
-            shutil.copyfileobj(stream, target, 1 << 20)
-    else:
-        raise ValueError("Only files and directories may enter the installation kit")
 
 
 def build(release, out, *, pack=False):

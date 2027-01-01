@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import ctypes
 import errno
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -9,10 +10,28 @@ import shutil
 import stat
 import sys
 import tempfile
+import zipfile
 
 
 class RecoveryError(RuntimeError):
     """The previous files must be retained for manual recovery."""
+
+
+def add_zip_file(archive, name, source):
+    """Stream a regular file or bytes using a deterministic ZIP timestamp."""
+    entry = zipfile.ZipInfo(name)
+    entry.compress_type = zipfile.ZIP_DEFLATED
+    if isinstance(source, bytes):
+        archive.writestr(entry, source)
+        return hashlib.sha256(source).hexdigest()
+    if not stat.S_ISREG(source.lstat().st_mode):
+        raise ValueError(f"Expected a regular installation file: {source}")
+    digest = hashlib.sha256()
+    with source.open("rb") as stream, archive.open(entry, "w") as target:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+            target.write(chunk)
+    return digest.hexdigest()
 
 
 def file_revision(path):

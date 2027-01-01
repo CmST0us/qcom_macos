@@ -1,4 +1,4 @@
-"""独立 Data 重建和 A/B 启动试用的 TLC 配置及源码约束。"""
+"""统一安装、独立 Data 重建和 A/B 启动试用的 TLC 配置及固件约束。"""
 from __future__ import annotations
 
 import re
@@ -16,21 +16,148 @@ MENU_STATE = (
 )
 
 
-def _config(model: str, constants: dict[str, int], invariants: str, properties: str) -> None:
+def _config(model: str, constants: dict[str, int], invariants: str, properties: str,
+            *, samples: tuple[str, ...] = ()) -> dict[str, int]:
     from verify_tla_conformance import SPECS_DIR
 
     text = (SPECS_DIR / f"{model}.cfg").read_text(encoding="utf-8")
     text = re.sub(r"\\\*[^\n]*|\(\*.*?\*\)", "", text, flags=re.S)
     header, _, checks = text.partition("INVARIANTS")
     safety, _, progress = checks.partition("PROPERTIES")
-    # Accept only the finite configuration. Extra constraints or disabling
-    # deadlocks could hide a path even with all the property names present.
-    declarations = ["SPECIFICATION", "Spec", "CONSTANTS"]
-    for name, value in constants.items():
-        declarations.extend((name, "=", str(value)))
-    if (header.split() != declarations or set(safety.split()) != set(invariants.split())
-            or set(progress.split()) != set(properties.split())):
+    # Capacities are finite witnesses. Only ABI parameters have prescribed
+    # values. Reject extra constraints, overrides and disabled deadlock checks.
+    tokens = header.replace("=", " = ").split()
+    values = {}
+    for name, equal, value in zip(tokens[3::3], tokens[4::3], tokens[5::3]):
+        if equal == "=" and value.isdecimal():
+            values[name] = int(value)
+    if (tokens[:3] != ["SPECIFICATION", "Spec", "CONSTANTS"] or len(tokens) != 3 + 3 * len(values)
+            or values.keys() != constants.keys() | set(samples)
+            or any(values[name] != value for name, value in constants.items())
+            or any(values[name] <= 0 for name in samples)
+            or sorted(safety.split()) != sorted(invariants.split())
+            or sorted(progress.split()) != sorted(properties.split())):
         raise ValueError(f"{model}.cfg must enable the release constants, invariants, progress and deadlock checks")
+    return values
+
+
+def check_storage_receiver() -> None:
+    """Bind the wire ABI and the final Block I/O write fence to StorageInstall."""
+    from verify_tla_conformance import REPO_ROOT, source_order_checker
+
+    errors = []
+    ordered = source_order_checker("StorageInstall", REPO_ROOT, errors)
+    installer = "firmware/installer/nvme_install.c"
+    plan = "firmware/installer/nvme_plan.h"
+    # A second raw call can bypass write_allowed while all expected calls
+    # still occur in order. The wired path has a single verified write site.
+    source = (REPO_ROOT / installer).read_text(encoding="utf-8")
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+    calls = re.findall(r"\b(WriteBlocks|write_part|recovery_write_verified)\s*\(", source)
+    if (calls != ["WriteBlocks", "write_part", "recovery_write_verified", "write_part", "write_part"]
+            or re.search(r"\bblocks\s*\([^;{}]*,\s*1\s*\)", source)):
+        raise ValueError("StorageInstall unexpected raw installer write in nvme_install.c")
+    ordered(plan, "NVME_CHUNK (8u << 20)", "struct nvme_plan_header_v2 {", "uint8_t magic[8]",
+            "uint32_t mode, count, commit, sector_size", "uint64_t sector_count",
+            "uint32_t medium, layout_version", "uint8_t fingerprint[32]",
+            "sizeof(struct nvme_plan_header_v2) == 72", "offsetof(struct nvme_plan_header_v2, fingerprint) == 40",
+            "sizeof(struct nvme_part) == 48", "NVME_PLAN_INSTALL = 1, NVME_PLAN_UPDATE = 2, NVME_PLAN_REPAIR = 3",
+            "NVME_PLAN_UFS = 1, NVME_PLAN_NVME = 2, NVME_PLAN_LAYOUT = 3",
+            "NVME_PLAN_CHECK = 2, NVME_PLAN_WRITE = 3, NVME_PLAN_ZERO = 4",
+            "return part->lba == lba && part->size == size && part->op == op",
+            "return op == NVME_PLAN_WRITE || op == NVME_PLAN_ZERO",
+            "bytes == header_size + count * sizeof(struct nvme_part)",
+            "part->lba != lba || part->size != n * NVME_PLAN_BLOCK",
+            "check_only ? part->op != NVME_PLAN_CHECK : !nvme_plan_write_op(part->op)", "lba += n * scale")
+    ordered(plan, "static inline int nvme_plan_records(", "commit >= count", "NVME_PLAN_BLOCK / sector_size",
+            "backup = sector_count - backup_size / sector_size", "count - commit != efi_parts + (update ? 0u : 2u)",
+            "if (update)", "commit != 2 + root_parts", "parts, 0, primary_size, NVME_PLAN_CHECK",
+            "parts + 1, backup, backup_size, NVME_PLAN_CHECK", "else if (v2)", "commit != root_parts + 1",
+            "parts + root_parts, data_lba - scale, NVME_PLAN_BLOCK, NVME_PLAN_ZERO",
+            "parts + count - 2, backup, backup_size, NVME_PLAN_WRITE",
+            "parts + count - 1, 0, primary_size, NVME_PLAN_WRITE",
+            "nvme_plan_image(parts + (update ? 2 : 0), root_lba, Q8B_ROOT_BLOCKS, scale, update)",
+            "nvme_plan_image(parts + commit, efi_lba, efi_blocks, scale, 0)",
+            "static inline int nvme_plan_v2_valid(", "header->sector_size != sector_size",
+            "header->sector_count != sector_count", "header->medium != medium",
+            "header->layout_version != NVME_PLAN_LAYOUT", "medium == NVME_PLAN_UFS && (sector_size != NVME_PLAN_BLOCK",
+            "header->mode != NVME_PLAN_REPAIR", '"Q8BINS02"', "header->mode != NVME_PLAN_INSTALL, 1)")
+    ordered("firmware/installer/nvme_install.h", "nvme_shell_parse(", 'nvme_argument(name, u"q8bnvmeinstall.efi")',
+            "request->legacy = 1", 'nvme_argument(argv[1], u"ufs")', "request->ufs = 1",
+            '!nvme_argument(argv[1], u"nvme")', "if (argc == action) return 1",
+            'u"install")) request->mode = NVME_PLAN_INSTALL', 'u"update")) request->mode = NVME_PLAN_UPDATE',
+            '!request->legacy && nvme_argument(argv[action], u"repair")) request->mode = NVME_PLAN_REPAIR',
+            "request->board = argv[action + 1]", "request->host = argv[action + 2]", "request->digest = argv[action + 3]")
+    ordered("firmware/installer/nvme_tcp.c", ".StationPort = 54572")
+    ordered("scripts/10-firmware/build-uefi-apps.sh", "--storage-installer", "app=Q8BInstall",
+            "--nvme-installer", "app=Q8BNvmeInstall", "nvme_install.c", "nvme_tcp.c")
+    ordered(installer, "static int same_disk(", "current->MediaId == media.MediaId",
+            "current->BlockSize == media.BlockSize", "current->LastBlock == media.LastBlock",
+            "static EFI_STATUS blocks(", "length / media.BlockSize <= media.LastBlock + 1 - lba",
+            "if (!same_disk()) return BOOT_LOG_MEDIA_CHANGED", "disk->WriteBlocks(disk, media.MediaId, lba, bytes, buffer)",
+            "lba += bytes / media.BlockSize", "target_ufs ? recovery_ufs_lun0(&candidate)",
+            "nvme_j3_namespace(&candidate, &nsid)", "if (found != 1) return EFI_NOT_FOUND",
+            "sector != NVME_PLAN_BLOCK || media.RemovableMedia", "identity.sectors = sectors",
+            "identity.sector = sector", "identity.nsid = nsid", "identity.path)",
+            "recovery_ufs_identify(", "identity.primary)", "identity.backup)",
+            "nvme_digest(&identity, sizeof(identity), fingerprint)", "selected->ufs != target_ufs",
+            "generation != media.MediaId", "selected->nsid != target_nsid", "selected->sector != media.BlockSize",
+            "selected->sectors != media.LastBlock + 1", "!boot_log_equal(selected->fingerprint, fingerprint, 32)",
+            "--storage ufs --disk ", "--storage nvme --disk ", "number(selected->sector)",
+            "number(selected->sectors)", "hex_digest(selected->fingerprint)")
+    ordered(installer, "static int write_allowed(", "length > media.LastBlock + 1 - lba",
+            "lba >= edges[Q8B_EFI] && lba < edges[Q8B_SYSTEM] && length <= edges[Q8B_SYSTEM] - lba",
+            "if (job.mode != NVME_PLAN_INSTALL) return 0",
+            "expected_gpt.backup_lba, expected_gpt.backup_bytes, NVME_PLAN_WRITE",
+            "0, expected_gpt.primary_bytes, NVME_PLAN_WRITE",
+            "lba >= edges[Q8B_SYSTEM] && lba < root_end && length <= root_end - lba",
+            "if (job.v2)", "return nvme_plan_exact(part, edges[Q8B_DATA] - scale, NVME_PLAN_BLOCK, NVME_PLAN_ZERO)",
+            "return !target_ufs &&", "static EFI_STATUS write_part(", "REQUIRE(write_allowed(part) && matches(",
+            "TRY(recovery_write_verified(&io, part->lba, part->size, data))", "written += part->size")
+    ordered("firmware/recovery/layout.h", "static inline EFI_STATUS recovery_write_verified(",
+            "io->transfer(lba, bytes, data, 1)", "if (!status) status = io->flush()",
+            "if (!status) status = io->transfer(lba, bytes, io->readback, 0)", "if (status) return status",
+            "boot_log_equal(data, io->readback, bytes) ? EFI_SUCCESS : EFI_DEVICE_ERROR")
+    ordered(installer, "static EFI_STATUS check_plan_layout(", "matches(expected_gpt.primary,",
+            "matches(expected_gpt.backup,", "data_lba == (Q8B_RECOVERY_TXN_BLOCK + 1) * scale",
+            "if (install && job.v2)", "job.parts + job.commit - 1",
+            "nvme_plan_exact(transaction, data_lba - scale, NVME_PLAN_BLOCK, NVME_PLAN_ZERO)",
+            "matches(incoming, NVME_PLAN_BLOCK, transaction->sha)", "if (!recovery_known_controller(",
+            "if (part->op != NVME_PLAN_CHECK) REQUIRE(write_allowed(part))",
+            "static EFI_STATUS receive_plan(", "TRY(message('H', 1))", "nvme_tcp_send(fingerprint,",
+            "nvme_tcp_send(approved,", "matches(&plan, bytes, approved)", '"Q8BNVI01"', "REQUIRE(!target_ufs",
+            "plan.header.fingerprint, fingerprint", "nvme_plan_valid(", "target_ufs ? NVME_PLAN_UFS : NVME_PLAN_NVME",
+            "nvme_plan_length(bytes, sizeof(*header), header->count)", "boot_log_equal(header->fingerprint, fingerprint",
+            "nvme_plan_v2_valid(header, plan.v2.parts, medium, media.BlockSize, media.LastBlock + 1)",
+            "job.mode == NVME_PLAN_UPDATE || job.mode == NVME_PLAN_REPAIR", "REQUIRE(job.mode == mode)",
+            "TRY(check_plan_layout())")
+    ordered(installer, "static EFI_STATUS receive_record(", "TRY(read_part(part))", "if (matches(readback,",
+            "return message('S', index)", "if (part->op == NVME_PLAN_CHECK) return EFI_DEVICE_ERROR",
+            "if (index >= job.commit)", "if (part->op == NVME_PLAN_ZERO)", "memset(data, 0, part->size)",
+            "TRY(message('D', index))", "if (index < job.commit)", "TRY(write_part(part, data))",
+            "REQUIRE(matches(data, part->size, part->sha))", "return message('V', index)",
+            "static EFI_STATUS data_check(", "nvme_nxsb_valid(readback, data_pages)",
+            "memcpy(data_header, readback, sizeof(data_header))", "boot_log_equal(data_header, readback, sizeof(data_header))",
+            "static EFI_STATUS transfer(", "TRY(receive_plan(mode))", "mode = job.mode",
+            "onboard = job.v2 && mode == NVME_PLAN_INSTALL", "TRY(revalidate(selected))", "TRY(require_single_slot(0))",
+            "if (!onboard) TRY(require_idle())", "if (mode != NVME_PLAN_INSTALL) TRY(data_check(1))",
+            "TRY(receive_record(i))", "if (!onboard) TRY(data_check(mode == NVME_PLAN_INSTALL))",
+            "if (mode != NVME_PLAN_INSTALL) TRY(verify_gpt())", "TRY(require_single_slot(1))",
+            "TRY(message('R', job.count))", "boot_log_equal(confirmed, approved", "TRY(revalidate(selected))",
+            "if (onboard)", "TRY(verify_part(job.parts + job.commit - 1))", "TRY(require_idle())", "TRY(data_check(0))",
+            "i = job.commit; i < job.count; ++i", "if (stage->zero)", "TRY(write_part(part, data))",
+            "TRY(verify_part(part))", "TRY(disk->FlushBlocks(disk))", "TRY(verify_gpt())",
+            "if (onboard) TRY(verify_part(job.parts + job.commit - 1))", "else TRY(data_check(0))",
+            "TRY(message('F', job.count))", "nvme_tcp_send(&written, sizeof(written))")
+    ordered(installer, "nvme_shell_parse(shell->argc, shell->argv, &request)", "probe_target(request.ufs, &selected)",
+            "if (!request.mode) return EFI_SUCCESS", "wired(&selected, request.mode, request.legacy",
+            "q8b_recovery_menu(", "TRY(revalidate(&selected))", "pending != selected.recovery_pending",
+            "Q8B_RECOVERY_TCP_INSTALL ? NVME_PLAN_INSTALL : WIRED_UPDATE_OR_REPAIR", "return wired(&selected, mode,")
+    ordered("firmware/recovery/menu.c", *MENU_STATE, "int wired = disk && !internal && !pending",
+            "[Q8B_RECOVERY_TCP_INSTALL] = wired,", "[Q8B_RECOVERY_TCP_UPDATE] = wired && maintenance",
+            "if (!wired_source(&ui, &request)) continue", "if (!confirm_write(&ui, target, &request)) continue")
+    if errors:
+        raise ValueError("\n".join(errors))
 
 
 def check_boot_slot_update() -> None:
@@ -214,24 +341,31 @@ def _guard_status(reader: Path) -> None:
 
 
 def check_recovery_data_reset() -> None:
-    from nvme_layout import NvmeLayout
-    from ufs_layout import BLOCK, FULL
+    from storage_geometry import native_layout
+    from ufs_layout import ALIGN, BLOCK, EFI_BLOCKS, LOG_BLOCKS, ROOT_BLOCKS, ROOT_GUARD
     from verify_tla_conformance import REPO_ROOT, source_order_checker
 
-    # Same J3 capacity as RecoveryInstall, expressed in each native sector size.
-    for sector in (512, 4096):
-        disk = NvmeLayout(sector, 512_110_190_592 // sector)
-        _config("RecoveryDataReset", dict(SystemEnd=FULL.system_first + FULL.root_blocks,
-                                          TxnBlock=disk.store_first - 1, DataFirst=disk.store_first,
-                                          LogFirst=disk.log_first),
-                "TypeOK WriteBoundary ExplicitConsent MediaBinding PreparedFirst ReadyOnly BootGuard",
-                "WriteOrder Resolves")
+    system_end = ALIGN + EFI_BLOCKS + ROOT_BLOCKS
+    first = system_end + ROOT_GUARD
+    config = _config("RecoveryDataReset", dict(SystemEnd=system_end, TxnBlock=first - 1,
+                                               DataFirst=first, LogPages=LOG_BLOCKS),
+                     "TypeOK WriteBoundary ExplicitConsent MediaBinding MarkerRouting PreparedFirst ReadyOnly BootGuard",
+                     "WriteOrder Resolves", samples=("UfsPages", "J3Sectors512"))
+    for storage, sector, count in (("ufs", BLOCK, config["UfsPages"]),
+                                   ("ufs", BLOCK, config["UfsPages"] + ALIGN + 13),
+                                   ("nvme", 512, config["J3Sectors512"]),
+                                   ("nvme", BLOCK, config["J3Sectors512"] // (BLOCK // 512))):
+        disk = native_layout(storage, sector, count)
+        aligned = count // ((1 << 20) // sector) * ALIGN
+        if (disk.store_first != config["DataFirst"] or disk.store_first - 1 != config["TxnBlock"]
+                or disk.log_first != aligned - ALIGN - config["LogPages"]):
+            raise ValueError("RecoveryDataReset Data window does not match the selected disk")
 
     errors = []
     ordered = source_order_checker("RecoveryDataReset", REPO_ROOT, errors)
     media = "firmware/recovery/media.c"
     _reset_calls(REPO_ROOT / media)
-    ordered("board/package/Q8BRecoveryTransaction.h", f"Q8B_RECOVERY_TXN_BLOCK UINT64_C({FULL.store_first - 1})",
+    ordered("board/package/Q8BRecoveryTransaction.h", f"Q8B_RECOVERY_TXN_BLOCK UINT64_C({first - 1})",
             'Q8B_RECOVERY_MAGIC "Q8BREC01"', "Q8B_RECOVERY_PREPARED 1u", "Q8B_RECOVERY_READY 2u",
             "struct q8b_recovery_transaction {", "uint8_t magic[8];", f"sizeof(q8b_recovery_transaction) == {BLOCK}",
             f"sizeof(struct q8b_recovery_transaction) == {BLOCK}")
@@ -270,28 +404,34 @@ def check_recovery_data_reset() -> None:
             "if (writing)", "scale = NVME_PLAN_BLOCK / media.BlockSize",
             "REQUIRE(length == NVME_PLAN_BLOCK && (lba == data_lba || lba == data_lba - scale))", "#endif",
             "if (!same_disk()) return BOOT_LOG_MEDIA_CHANGED", "disk->WriteBlocks(disk, media.MediaId,",
+            "!boot_log_same_parent(candidate.path, &reset_esp)", "recovery_ufs_lun0(&candidate)",
             "nvme_j3_namespace(&candidate, &nsid)", "if (found != 1) return EFI_NOT_FOUND",
             "first = q8b_full[Q8B_DATA].first_4k", "data_pages = (full_mib - 33) * 256 - first;",
             "data_lba = first * (4096 / sector);", "static EFI_STATUS revalidate(", "TRY(identify())",
             "generation != media.MediaId", "selected->nsid != target_nsid",
             "selected->sector != media.BlockSize", "selected->sectors != media.LastBlock + 1",
             "selected->data_blocks != data_pages", "!boot_log_equal(selected->fingerprint, fingerprint, 32)",
-            "#ifdef Q8B_RECOVERY_RESET", "recovery_reset_probe(bs, image, &selected, &io)", "q8b_recovery_menu(",
+            "static EFI_STATUS reset_target(", "boot_log_path(bs, loaded->DeviceHandle, &reset_esp)",
+            "parent.hd = NULL", "probe_target(recovery_ufs_lun0(&parent), selected)", "CABLE.RDY",
+            "if (status == EFI_NOT_FOUND) {", "*marker = NULL", "return close;", "return status ? status : close;",
+            "reset_target(image, &selected, &marker)", "if (marker) {", "recovery_cable(", "return status;",
+            "recovery_reset_probe(bs, image, &selected, &io)", "q8b_recovery_menu(",
             "TRY(revalidate(&selected))", "#ifdef Q8B_RECOVERY_RESET",
             "recovery_reset_data(system_table, image, choice.mode, local, &selected, &io)", "return result;", "#else")
     ordered("firmware/recovery/menu.c", *MENU_STATE,
             "[Q8B_RECOVERY_CHECK] = disk && !interrupted && "
             "(offline || local == Q8B_RESET_ALLOWED || local == Q8B_RESET_READY)",
             "[Q8B_RECOVERY_FINISH] = disk && pending",
-            "[Q8B_RECOVERY_RESET_DATA] = j3 && ((installed && local == Q8B_RESET_ALLOWED) "
+            "[Q8B_RECOVERY_RESET_DATA] = disk && ((installed && local == Q8B_RESET_ALLOWED) "
             "|| local == Q8B_RESET_RETRY)",
             "static int confirm(", "if (!read_line(ui, prompt, reply,", "if (ch != expected[i]) return 0;",
-            "static int confirm_write(", "if (!confirm(ui,", 'u"J3", 0)) return 0;',
+            "static int confirm_write(", "if (!confirm(ui,", 'ui->ufs ? u"UFS0" : u"J3", 0)) return 0;',
             "if (request->mode == Q8B_RECOVERY_RESET_DATA)", "if (!confirm(ui,", 'u"RESET", 0)) return 0;',
             "return confirm(", 'u"Y", 1);', "if (request->mode == Q8B_RECOVERY_FINISH)",
             "return confirm(", 'u"FINISH", 1);', "select_action(&ui, target, local)",
             "mode == Q8B_RECOVERY_FINISH || mode == Q8B_RECOVERY_RESET_DATA",
-            "if (!confirm_write(&ui, target, &request)) continue", "*choice = request")
+            "if (!confirm_write(&ui, target, &request)) continue", "*choice = request",
+            forbidden=r"if\s*\(\s*ufs\s*&&\s*local\s*>=\s*Q8B_RESET_ALLOWED")
     ordered("firmware/recovery/transaction.h", "job->phase = Q8B_RECOVERY_PREPARED;", "job->attempt = attempt;",
             "job->nsid = disk->nsid;", "job->controller, id->controller", "job->primary, id->primary",
             "job->backup, id->backup", "job->system_index, system_index", "job->boot_index, boot_index",
@@ -362,10 +502,13 @@ def check_recovery_data_reset() -> None:
             "!release_data(s)", "static bool close_job(", "!current_grant(s)", "!volume_unmounted(s)",
             'success ? CFSTR("Q8BRecoveryComplete")', "static int run_data(", "result = install(s, &stage)",
             "if (!result && !s->request.image && (!s->provider || !close_job(s, true)))")
-    ordered("board/drivers/ShengUfs/Q8BRecoveryStorage.h", '{ "q8b-ufs-lun", nvme ? nullptr : "0" }',
+    ordered("board/drivers/ShengUfs/Q8BRecoveryStorage.h", "Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystemLast",
+            "Q8B_RECOVERY_TXN_BLOCK + 1 == q8bV3::kDataFirst", '{ "q8b-ufs-lun", nvme ? nullptr : "0" }',
             "static bool matchesController (", "hostQueryReadDesc (5, index, descriptor,",
             "matchesDigest (descriptor + 2, descriptor[0] - 2, prepared.controller)",
             "static bool matchesDisk (", "prepared.nsid != boot.nsid",
+            "prepared.sectors != (boot.nsid ? gNvme.sectorCount : q8bV3::lunBlocks)",
+            "prepared.first != q8bV3::kDataFirst || prepared.blocks != q8bV3::dataBlocks ()",
             "hostLun0Blocks () != q8bV3::lunBlocks", "static bool prepare (",
             "prepared.phase == Q8B_RECOVERY_PREPARED", "prepared.attempt == boot.attempt",
             "matchesDigest (&prepared,", "matchesDisk (scratch)", "static bool unchanged (",
@@ -381,7 +524,7 @@ def check_recovery_data_reset() -> None:
             "gUfsReceiptIssued = true", "putBe32 (cdb + 2, Q8B_RECOVERY_TXN_BLOCK)", "cdb[8] = 1",
             "hostScsiDir (slot, 0, cdb", "hostFlushLun0 ()")
     ordered("board/drivers/ShengUfs/NativeUfs.cpp", "static bool enableWrites (",
-            "unchanged (block) &&", "hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())",
+            "unchanged (block) &&", "hostStoreOpen (q8bV3::kDataFirst, q8bV3::dataBlocks ())",
             "static bool confirm (", "if (gHostPanic || gStoreOpen || gLogOpen", "!validApfsSuperblock (block)",
             "if (!unchanged (block)) return false;", "ready->phase = Q8B_RECOVERY_READY;",
             "memcpy (ready->nxsb, nxsb, sizeof (nxsb))", "digest (ready,",
@@ -392,7 +535,7 @@ def check_recovery_data_reset() -> None:
             "static const char *openNativeApfs (", "if (native_data_persist_gpt)",
             "hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, block) != kIOReturnSuccess",
             'if (!memcmp (block, Q8B_RECOVERY_MAGIC, sizeof (Q8B_RECOVERY_MAGIC) - 1)) return "Recovery pending";',
-            "hostRead4k (0, q8bV3::kData.first, 1, block)", "hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())")
+            "hostRead4k (0, q8bV3::kDataFirst, 1, block)", "hostStoreOpen (q8bV3::kDataFirst, q8bV3::dataBlocks ())")
     if errors:
         raise ValueError("\n".join(errors))
 

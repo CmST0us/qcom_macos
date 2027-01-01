@@ -309,6 +309,32 @@ static void test_installer(void) {
     assert(!nvme_nxsb_valid((const UINT8 *)block, 120588288));
 }
 
+static void test_shell(void) {
+    struct nvme_shell_request request;
+    CHAR16 *args[] = {u"fs0:\\Q8BInstall.efi", u"ufs", u"install", u"10.0.2.15", u"10.0.2.2",
+                      u"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"};
+    assert(!nvme_shell_parse(1, args, &request));
+    assert(nvme_shell_parse(2, args, &request) && request.ufs && !request.mode && !request.legacy);
+    assert(!nvme_shell_parse(5, args, &request));
+    assert(nvme_shell_parse(6, args, &request) && request.ufs && request.mode == NVME_PLAN_INSTALL);
+    assert(request.board == args[3] && request.host == args[4] && request.digest == args[5]);
+    args[2] = u"repair";
+    assert(nvme_shell_parse(6, args, &request) && request.mode == NVME_PLAN_REPAIR);
+    args[1] = u"nvme";
+    assert(nvme_shell_parse(2, args, &request) && !request.ufs && !request.mode && !request.legacy);
+    args[2] = u"update";
+    assert(nvme_shell_parse(6, args, &request) && !request.ufs && request.mode == NVME_PLAN_UPDATE);
+    args[1] = u"ufs1";
+    assert(!nvme_shell_parse(6, args, &request));
+    args[1] = u"Q8BInstall.efi";
+    assert(!nvme_shell_parse(5, args + 1, &request));
+    args[1] = u"FS0:\\EFI\\Q8BNVMEINSTALL.EFI";
+    assert(nvme_shell_parse(1, args + 1, &request) && request.legacy && !request.ufs && !request.mode);
+    assert(nvme_shell_parse(5, args + 1, &request) && request.legacy && request.mode == NVME_PLAN_UPDATE);
+    args[2] = u"repair";
+    assert(!nvme_shell_parse(5, args + 1, &request));
+}
+
 static void test_paths(void) {
     HARDDRIVE_DEVICE_PATH hd = {0};
     setup();
@@ -411,6 +437,7 @@ static void test_replies(void) {
 
 int main(void) {
     test_installer();
+    test_shell();
     test_controllers();
     test_q8b_controller_prefix();
     test_paths();

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import resident_package_policy
 from artifact_publish import media_writer, publication, write_receipt
-from ufs_layout import BLOCK, FULL
+from ufs_layout import ALIGN, BLOCK, LOG_BLOCKS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UNIXNU_DIR = REPO_ROOT / "third_party" / "UniXNU"
@@ -339,7 +339,7 @@ def build_stage(args, out_dir, *, resident, native):
             resident_package_policy.validate_auth_kernel(kernel)
         if any(a.startswith(("data-reset=", "log-reserve=")) for a in args.boot_args.split()):
             raise SystemExit("Data reset and log reserve overrides are forbidden")
-        reserve = FULL.log_reserve_mib if native else 1024
+        reserve = LOG_BLOCKS // ALIGN if native else 1024
         args.boot_args += f" log-reserve={reserve} apfs-boot-shim=1"
         if resident:
             resident_package_policy.validate_kernel(kernel, usb_host=args.usb_host, gpu_mode=gpu_mode,

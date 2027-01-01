@@ -77,7 +77,7 @@ class TrialTests(unittest.TestCase):
             self.assertRegex(error.getvalue(), "together|uint64|install or rescue")
 
     def test_require_ufs_rejects_nvme_only_modes_before_opening_inputs(self):
-        for kind, extra in (("minimal", []), ("rescue", ["--boot-version", "1", "--manager", "efi"]),
+        for kind, extra in (("rescue", ["--boot-version", "1", "--manager", "efi"]),
                             ("install", ["--data-image", "data"])):
             argv = ["builder", kind, "--require-ufs", "--loader", "loader", "--out", "out", *extra]
             with self.subTest(kind=kind), patch.object(sys, "argv", argv), \

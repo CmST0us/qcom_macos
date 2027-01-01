@@ -20,7 +20,9 @@ import display_log_decoder as graphics  # noqa: E402
 import packed_ramdisk  # noqa: E402
 from mk_esp_image import run_mtools  # noqa: E402
 from apfs_partition import validate_superblock  # noqa: E402
-from ufs_layout import BLOCK, FULL, LAYOUT_VERSION  # noqa: E402
+from nvme_layout import NvmeLayout  # noqa: E402
+from storage_geometry import ufs_layout_from_probe  # noqa: E402
+from ufs_layout import BLOCK, EFI_BLOCKS, LAYOUT_VERSION, PartitionLayout  # noqa: E402
 
 BOOT_HEALTH = runpy.run_path(str(Path(__file__).with_name("verify-qemu-boot-health.py")))
 READER = runpy.run_path(str(ROOT / "third_party/UniXNU-sheng/scripts/read-sheng-log.py"))
@@ -29,7 +31,7 @@ LEGACY = SimpleNamespace(data_bytes=10 << 30, data_pages=(10 << 30) // BLOCK, st
 OVERLAY = SimpleNamespace(data_bytes=109_801_422_848, data_pages=26_806_988, store_first=4_430_080,
                           metadata_blocks=820, log_first=31_237_888, log_reserve_mib=32)
 OVERLAYS = {layout.data_bytes: layout for layout in (LEGACY, OVERLAY)}
-ESP_BYTES = 512 << 20
+ESP_BYTES = EFI_BLOCKS * BLOCK
 SIZES = {"esp.img": (ESP_BYTES,), "logwin.bin": (graphics.LOG_BLOCKS * BLOCK,),
          "store.bin": (BLOCK, *(layout.metadata_blocks * BLOCK for layout in OVERLAYS.values())),
          "early.bin": (240 * BLOCK,)}
@@ -83,15 +85,24 @@ def read_esp(image):
         raise Invalid("mtools 读取 ESP 失败") from exc
 
 
-def preboot(files, layout, *, nsid=None):
+def boot_attempt(files):
     if files["AUTO_BOOT.FLAG"] != b"1":
         raise Invalid("AUTO_BOOT.FLAG 无效")
     try:
         # Q8BStart logs the effective count after acknowledging the last boot, then
         # persists the pending count and the CRC with its own field zeroed.
-        attempt = BOOT_HEALTH["read_attempt"](files["BOOT_FAIL.CNT"], 1)
+        return BOOT_HEALTH["read_attempt"](files["BOOT_FAIL.CNT"], 1)
     except ValueError:
         raise Invalid("BOOT_FAIL.CNT 格式、计数、掩码或 CRC 无效") from None
+
+
+def preboot(files, layout, *, nsid=None):
+    attempt = boot_attempt(files)
+    accepted, words = check_handoff(files, layout, attempt, nsid=nsid)
+    return attempt, accepted, words
+
+
+def check_handoff(files, layout, attempt, *, nsid=None):
     raw = files["BOOT_ARGS.TXT"]
     # Match load_boot_args(), including the order of trimming and ASCII conversion.
     if raw[990:].strip(b" \t\r\n\0"):
@@ -103,9 +114,10 @@ def preboot(files, layout, *, nsid=None):
                 "log=1", "log-display=1", "q8b-usb=1", "native-ufs-root=1", "native-ufs-coherent=0"}
     forbidden = {"q8b-boot", "q8b-nsid", "build-tag", "q8s", "q8b-ram", "data-reset", "passcode-reset", "autoreset",
                  "q8b-uart", "q8b-login-trace", "armcpu-spi-ipi"}
-    if nsid is not None and (layout is not FULL or not 0 < nsid < 0xffffffff):
+    if (isinstance(layout, NvmeLayout) != (nsid is not None)
+            or nsid is not None and (type(nsid) is not int or not 0 < nsid < 0xffffffff)):
         raise Invalid("Invalid NVMe namespace or Data layout")
-    if layout is FULL:
+    if isinstance(layout, PartitionLayout):
         required.add("q8b-apfs=1")
         forbidden.add("data-init-empty")
         ramdisk = "none"
@@ -141,7 +153,7 @@ def preboot(files, layout, *, nsid=None):
             raise Invalid(f"XNU_PREBOOT.LOG 的 {key} 与常驻交权不符")
     if lines[-1:] != ["Calling Loader->Boot()..."] or lines.count("Calling Loader->Boot()...") != 1:
         raise Invalid("XNU_PREBOOT.LOG 交权记录不完整")
-    return attempt, accepted, words
+    return accepted, words
 
 
 def check_store(store, layout, extents):
@@ -163,9 +175,10 @@ def check_store(store, layout, extents):
     return generation, bitmap, present
 
 
-def check_exports(h, layout):
-    # The log window starts at the same LBA on both disks. The old export
-    # buffers below it would overlap macos-data on v2, even if still empty.
+def check_log_layout(h, layout):
+    if h["first_lba"] != layout.log_first:
+        raise Invalid("SHLOG001 日志起点与分区布局不符")
+    # Only the original overlay reserved export buffers below the log.
     blocks = graphics.EXPORT_BLOCKS if layout is LEGACY else 0
     if h["export_blocks"] != blocks or h["export_below"] != blocks:
         raise Invalid("SHLOG001 导出区与 Data 布局冲突")
@@ -180,6 +193,13 @@ def check_exports(h, layout):
 
 
 def check_receipt(window, attempt, layout):
+    receipt = read_receipt(window, attempt)
+    check_log_layout(receipt[0], layout)
+    return receipt
+
+
+def read_receipt(window, attempt):
+    """先验证 QBH1 和消息环边界，再从本轮已提交消息读取 UFS 几何。"""
     magic, required, current, ready, state, observed, crc = HEALTH.unpack_from(window, 256)
     if magic != b"QBH1" or zlib.crc32(window[:284]) != crc:
         raise Invalid("QBH1 标识或 CRC 无效")
@@ -189,11 +209,10 @@ def check_receipt(window, attempt, layout):
         raise Invalid(f"QBH1 健康掩码异常 required={required} observed={observed}")
     h = READER["header"](window)
     if (h["magic"] != b"SHLOG001" or h["version"] != 5 or h["header_bytes"] != 168 or not h["boot_id"]
-            or h["first_lba"] != layout.log_first or h["window_blocks"] != graphics.LOG_BLOCKS
+            or h["window_blocks"] != graphics.LOG_BLOCKS
             or (h["msg_first"], h["msg_blocks"], h["slot_first"], h["slot_blocks"], h["slot_count"])
             != (1, 1024, 1025, 16, 447)):
         raise Invalid("SHLOG001 v5 布局错误")
-    check_exports(h, layout)
     if h["state"] != 2 or h["write_errors"] or h["gpt_open"] or h["gpt_last"]:
         raise Invalid(f"SHLOG001 state={h['state']} write_errors={h['write_errors']} "
                       f"gpt={h['gpt_open']}/{h['gpt_last']}")
@@ -218,6 +237,37 @@ def check_messages(data, attempt):
                                         b"offline scratch Data mount failed", b"persistent store refused:",
                                         b"Q8B native APFS Data refused:", b"Q8B APFS shutdown synchronization failed")):
         raise Invalid("内核报告 panic、持久化或启动任务失败")
+
+
+def native_ufs_layout(messages):
+    """依据 NativeUfs::startRoot 记录的 LUN 0 原始块数核对 Data 和日志。"""
+    if b"Q8B NVMe layout v3" in messages:
+        raise Invalid("UFS 采集包含 NVMe 启动布局")
+    # The kernel can replay the same line when it resynchronizes its message ring.
+    rows = set(re.findall(rb"Q8B UFS layout v3[^\r\n]*", messages))
+    if len(rows) > 1:
+        raise Invalid("UFS 启动日志包含冲突的分区几何")
+    report = None
+    if rows:
+        report = re.fullmatch(rb"Q8B UFS layout v3: (?:lun0=([1-9][0-9]{0,9}) )?"
+                              rb"data=([1-9][0-9]{0,9}) log=([1-9][0-9]{0,9})", rows.pop())
+        if not report:
+            raise Invalid("UFS 启动日志的分区几何无效")
+    if report and report[1]:
+        try:
+            layout = ufs_layout_from_probe(mem_type="ufs", lun=0, block_size=BLOCK, total_blocks=int(report[1]))
+        except ValueError:
+            raise Invalid("UFS LUN 0 块数与 GPT v3 布局不符") from None
+        source = "boot-log"
+    else:
+        # Older captures lack the unrounded LUN size. The historical geometry
+        # must still match SHLOG001, NXSB and every recorded Data sample.
+        from legacy_ufs import FULL
+        layout = FULL
+        source = "legacy-ufs"
+    if report and (int(report[2]), int(report[3])) != (layout.data_pages, layout.log_first):
+        raise Invalid("UFS 启动日志的 Data 容量或日志起点与 LUN 0 不符")
+    return layout, source
 
 
 def check_early(raw, attempt, *, empty_log_header=False):
@@ -254,7 +304,7 @@ def data_sample(slot, state, present, layout):
     data = dict(field.split("=", 1) for field in fields)
     if (len(fields) != len(data) or data["er"] != "0"
             or any(not re.fullmatch(r"[0-9]{1,20}", data[key]) for key in ("pres", "wr", "cm"))
-            or int(data["pres"]) > (0 if layout is FULL else present)):
+            or int(data["pres"]) > (0 if present is None else present)):
         raise Invalid("Data 计数重复、越界或出现写入错误")
     lba, pages = f"{layout.store_first:x}", str(layout.data_pages)
     if data["st"] == "0":
@@ -307,8 +357,8 @@ def check_slots(window, h, state, present, layout, detailed):
 def capture(directory):
     before = snapshot(directory)
     files = read_esp(directory / "esp.img")
-    layout = FULL
-    if "scratch-data.img" in files:
+    native = "scratch-data.img" not in files
+    if not native:
         try:
             size, extents = packed_ramdisk.regions(files["scratch-data.img"])
         except ValueError:
@@ -316,15 +366,21 @@ def capture(directory):
         layout = OVERLAYS.get(size)
         if layout is None:
             raise Invalid("DBRDISK1 逻辑容量与已知 UFS 布局不符")
-    attempt, accepted, words = preboot(files, layout)
+    attempt = boot_attempt(files)
     window = (directory / "logwin.bin").read_bytes()
     if "early.bin" in before:
         check_early((directory / "early.bin").read_bytes(), attempt, empty_log_header=not any(window[:BLOCK]))
     store = (directory / "store.bin").read_bytes()
     if len(store) != before["store.bin"][2]:
         raise Invalid("store.bin 读取长度与采集记录不符")
-    h, ready, state, required, observed = check_receipt(window, attempt, layout)
-    if layout is FULL:
+    h, ready, state, required, observed = read_receipt(window, attempt)
+    messages = READER["messages"](window, h)
+    check_messages(messages, attempt)
+    if native:
+        layout, geometry_source = native_ufs_layout(messages)
+    check_log_layout(h, layout)
+    accepted, words = check_handoff(files, layout, attempt)
+    if native:
         try:
             validate_superblock(store, layout.data_pages)
         except ValueError:
@@ -340,7 +396,6 @@ def capture(directory):
         version = 1 if layout is LEGACY else 2
         if state == 3 and (generation != 1 or accepted):
             raise Invalid("Fresh 代次或上轮回执异常")
-    check_messages(READER["messages"](window, h), attempt)
     details = check_slots(window, h, state, present, layout, detailed="log-sys=1" in words)
     if snapshot(directory) != before:
         raise Invalid("核验期间采集文件发生变化")
@@ -357,8 +412,9 @@ def capture(directory):
                    generation=generation, present=present, early="early.bin" in before,
                    commission="q8b-commission=1" in words, log_sys="log-sys=1" in words,
                    exec_log="exec-log=1" in words, **details)
-    if layout is FULL:
-        summary.update(data_mode="native-apfs", xid=struct.unpack_from("<Q", store, 16)[0])
+    if native:
+        summary.update(data_mode="native-apfs", xid=struct.unpack_from("<Q", store, 16)[0],
+                       geometry_source=geometry_source, sector_size=BLOCK, sector_count=layout.total)
     return summary, identity, bitmap
 
 
@@ -378,6 +434,8 @@ def verify(directory, previous=None, expect=None):
         if header != prior_header:
             raise Invalid("续启改变了 Data 身份或代次")
         if bits is None:
+            if current["sector_count"] != prior["sector_count"]:
+                raise Invalid("两轮采集的 UFS LUN 0 块数不一致")
             if current["xid"] < prior["xid"]:
                 raise Invalid("APFS 容器事务号回退")
         else:

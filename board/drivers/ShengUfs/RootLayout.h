@@ -68,49 +68,51 @@ static bool rootEntryNamed (const uint8_t *entry, const char *name)
 }
 
 namespace q8bV3 {
-// Published reference image for the compile-time layout assertions below.
-// The live Data and log bounds come from the selected device.
-constexpr uint64_t kLunBlocks = 31246336, kRootBlocks = 4297728, kDataBlocks = 26807808;
+// The release fixes the ESP, System image and its guard. Data fills the
+// remaining aligned space before the log on the selected device.
+constexpr uint64_t kRootBlocks = 4297728;
 constexpr uint32_t kBlockBytes = 4096;
 constexpr uint64_t kLogBlocks = 8192;
 constexpr uint64_t kMiBBlocks = (1U << 20) / kBlockBytes;
+constexpr uint64_t kEfiBlocks = 512 * kMiBBlocks;
+constexpr uint64_t kGuardBlocks = 4 * kMiBBlocks;
+constexpr uint64_t kEfiFirst = kMiBBlocks;
+constexpr uint64_t kSystemFirst = kEfiFirst + kEfiBlocks;
+constexpr uint64_t kDataFirst = kSystemFirst + kRootBlocks + kGuardBlocks;
+constexpr uint64_t kSystemLast = kDataFirst - 1;
 static uint64_t lunBlocks;
 constexpr uint32_t kTableBlocks = 4;
-constexpr size_t kTableBytes = kTableBlocks * 4096;
+constexpr size_t kTableBytes = kTableBlocks * kBlockBytes;
 constexpr size_t kCheckBytes = 2 * kTableBytes + 3 * kBlockBytes;
+static_assert (kTableBlocks + 2 <= kMiBBlocks && kDataFirst % kMiBBlocks == 0 && kLogBlocks % kMiBBlocks == 0,
+               "GPT must fit the margins and Data and log must be MiB-aligned");
 static_assert (kDataMax >= kCheckBytes, "GPT tables must fit in the root scratch buffer");
 
 // GUIDs in GPT byte order. A role is identified by all its fields and its slot.
 struct Partition {
   char name[16];
-  uint64_t first, last;
   uint8_t type[16], guid[16];
 };
 constexpr Partition kPartitions[] = {
-  { "efi", 256, 131327,
+  { "efi",
     { 0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b },
     { 0xc3, 0x1c, 0xa2, 0xb8, 0x53, 0xff, 0xf4, 0x4a, 0xad, 0xb3, 0x67, 0x24, 0x15, 0xb8, 0xdb, 0xda } },
-  { "macos-system", 131328, 4430079,
+  { "macos-system",
     { 0x88, 0xb9, 0x59, 0x5d, 0x56, 0xf3, 0xc0, 0x5b, 0x89, 0x7b, 0xdc, 0x32, 0xe8, 0xb6, 0x98, 0xde },
     { 0xf9, 0x04, 0xd7, 0xe5, 0x0c, 0x4d, 0x18, 0x5c, 0x9e, 0x4f, 0x2a, 0x93, 0x4a, 0x36, 0x9d, 0x89 } },
-  { "macos-data", 4430080, 31237887,
+  { "macos-data",
     { 0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac },
     { 0x25, 0xa1, 0x5c, 0x5f, 0x68, 0xa7, 0x51, 0x52, 0x8f, 0x14, 0x8f, 0x43, 0x1f, 0x07, 0xcd, 0x73 } },
-  { "q8b-log", 31237888, 31246079,
+  { "q8b-log",
     { 0x7e, 0x5b, 0xda, 0x51, 0x33, 0xaf, 0xe7, 0x58, 0x8b, 0x27, 0x68, 0x3b, 0xbe, 0xf0, 0x4f, 0x77 },
     { 0xf0, 0x7f, 0x12, 0x8f, 0x61, 0x8f, 0xb4, 0x55, 0xab, 0x10, 0xe6, 0x8c, 0x04, 0xac, 0xbb, 0x6a } }
 };
-constexpr auto &kSystem = kPartitions[1], &kData = kPartitions[2], &kLog = kPartitions[3];
-static_assert (kPartitions[0].last + 1 == kSystem.first &&
-               kSystem.first + kRootBlocks + 1024 == kSystem.last + 1 && kSystem.last + 1 == kData.first &&
-               kData.first + kDataBlocks == kData.last + 1 && kData.last + 1 == kLog.first &&
-               kLog.first + kLogBlocks == kLog.last + 1 && kLog.last + 257 == kLunBlocks,
-               "Q8B root, guard, APFS, log and GPT margins must be disjoint and contiguous");
+constexpr size_t kPartitionCount = sizeof (kPartitions) / sizeof (kPartitions[0]);
 
 // Even one leftover role in a legacy table makes it unsafe to infer a writable userdata tail.
 static bool hasRole (const uint8_t *entry)
 {
-  for (unsigned i = 1; i < 4; ++i) {
+  for (size_t i = 1; i < kPartitionCount; ++i) {
     const auto &role = kPartitions[i];
     if (!memcmp (entry, role.type, 16) || !memcmp (entry + 16, role.guid, 16) || rootEntryNamed (entry, role.name)) return true;
   }
@@ -122,13 +124,13 @@ static bool hasRole (const uint8_t *entry)
 static uint64_t logFirst ()
 {
   const uint64_t end = gNvme.active () ? gNvme.alignedBlocks () : lunBlocks & ~(kMiBBlocks - 1);
-  return end > kData.first + kMiBBlocks + kLogBlocks ? end - kMiBBlocks - kLogBlocks : 0;
+  return end > kDataFirst + kMiBBlocks + kLogBlocks ? end - kMiBBlocks - kLogBlocks : 0;
 }
 
 static uint64_t dataBlocks ()
 {
   const uint64_t first = logFirst ();
-  return first ? first - kData.first : 0;
+  return first ? first - kDataFirst : 0;
 }
 
 static bool validUfsGeometry ()
@@ -138,18 +140,20 @@ static bool validUfsGeometry ()
 
 static bool matchesEntries (const uint8_t *entries, uint32_t scale, uint64_t logStart)
 {
-  for (const auto &role : kPartitions) {
-    const uint64_t first = &role == &kLog ? logStart : role.first;
-    uint64_t end = role.last + 1;
-    if (&role == &kData) end = logStart;
-    if (&role == &kLog) end = logStart + kLogBlocks;
+  // Adjacent edges describe half-open ranges in 4 KiB blocks. Convert to
+  // native sectors before taking the inclusive last LBA of each GPT entry.
+  const uint64_t edges[] = { kEfiFirst, kSystemFirst, kDataFirst, logStart, logStart + kLogBlocks };
+  static_assert (sizeof (edges) / sizeof (edges[0]) == kPartitionCount + 1, "GPT slot boundaries");
+  for (size_t slot = 0; slot < kPartitionCount; ++slot) {
+    const auto &role = kPartitions[slot];
+    const uint64_t first = edges[slot], end = edges[slot + 1];
     if (memcmp (entries, role.type, 16) || memcmp (entries + 16, role.guid, 16) ||
         le64 (entries + 32) != first * scale || le64 (entries + 40) != end * scale - 1 || le64 (entries + 48) ||
         !rootEntryNamed (entries, role.name)) return false;
     for (size_t i = 56 + 2 * strlen (role.name); i < 128; ++i) if (entries[i]) return false;
     entries += 128;
   }
-  for (size_t i = 0; i < kTableBytes - 4 * 128; ++i) if (entries[i]) return false;
+  for (size_t i = 0; i < kTableBytes - kPartitionCount * 128; ++i) if (entries[i]) return false;
   return true;
 }
 
@@ -159,7 +163,7 @@ static bool matches (const uint8_t *header, const uint8_t *entries)
     0x38, 0x51, 0x4e, 0x8a, 0x00, 0x42, 0x41, 0x4d, 0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32
   };
   if (!validUfsGeometry () || le32 (header + 12) != 92 || le64 (header + 32) != lunBlocks - 1 ||
-      le64 (header + 40) != kPartitions[0].first || le64 (header + 48) != logFirst () + kLogBlocks - 1 ||
+      le64 (header + 40) != kEfiFirst || le64 (header + 48) != logFirst () + kLogBlocks - 1 ||
       memcmp (header + 56, diskId, sizeof (diskId)) || le64 (header + 72) != 2 || le32 (header + 80) != 128) return false;
   return matchesEntries (entries, 1, logFirst ());
 }
@@ -205,7 +209,7 @@ static bool readNvmeGpt (uint8_t *scratch)
   if (memcmp (header, "EFI PART", 8) || le32 (header + 8) != 0x10000 || le32 (header + 12) != 92 ||
       rootCrc32 (header, 92, true) != le32 (header + 16) || le32 (header + 20) ||
       le64 (header + 24) != 1 || le64 (header + 32) != last ||
-      le64 (header + 40) != kPartitions[0].first * scale ||
+      le64 (header + 40) != kEfiFirst * scale ||
       le64 (header + 48) != (logFirst () + kLogBlocks) * scale - 1 ||
       memcmp (header + 56, diskId, sizeof (diskId)) || le64 (header + 72) != 2 ||
       le32 (header + 80) != 128 || le32 (header + 84) != 128 ||
@@ -261,8 +265,8 @@ static bool findRootPartition (RootLayout *layout, const char **why)
       return false;
     }
     layout->q8bV3 = true;
-    layout->userdataFirst = q8bV3::kSystem.first;
-    layout->userdataLast = q8bV3::kSystem.last;
+    layout->userdataFirst = q8bV3::kSystemFirst;
+    layout->userdataLast = q8bV3::kSystemLast;
     return true;
   }
 #endif
@@ -277,8 +281,8 @@ static bool findRootPartition (RootLayout *layout, const char **why)
     layout->gptEntriesLba = 2;
     layout->gptEntryCount = 128;
     layout->q8bV3 = true;
-    layout->userdataFirst = q8bV3::kSystem.first;
-    layout->userdataLast = q8bV3::kSystem.last;
+    layout->userdataFirst = q8bV3::kSystemFirst;
+    layout->userdataLast = q8bV3::kSystemLast;
     return true;
   }
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
@@ -359,8 +363,8 @@ static bool findRootPartition (RootLayout *layout, const char **why)
       return false;
     }
     layout->q8bV3 = true;
-    layout->userdataFirst = q8bV3::kSystem.first;
-    layout->userdataLast = q8bV3::kSystem.last;
+    layout->userdataFirst = q8bV3::kSystemFirst;
+    layout->userdataLast = q8bV3::kSystemLast;
   } else if (!found) {
     *why = "no userdata partition";
     return false;

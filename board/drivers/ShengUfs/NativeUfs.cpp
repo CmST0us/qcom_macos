@@ -2068,8 +2068,8 @@ static bool snapshotSelected ()
 static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
 {
 #if __has_include(<Q8BRecoveryBuild.h>)
-  if (!q8bRecovery::validGeometry () || !layout.q8bV3 || layout.userdataFirst != q8bV3::kSystem.first ||
-      layout.userdataLast != q8bV3::kSystem.last || storeMode () || snapshotSelected () ||
+  if (!q8bRecovery::validGeometry () || !layout.q8bV3 || layout.userdataFirst != q8bV3::kSystemFirst ||
+      layout.userdataLast != q8bV3::kSystemLast || storeMode () || snapshotSelected () ||
       reserveBlocks () != kLogReserveBlocks) {
     *why = "Recovery requires the selected System and volatile Data";
     return false;
@@ -2289,7 +2289,7 @@ static bool enableWrites (uint8_t *block)
   IOLockLock (gStoreGptLock);
   const bool ok = claimed && !gHostPanic && !gNvme.writeProtected () && !gLogOpen && !hostSnapshotMode () &&
                   unchanged (block) &&
-                  hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ());
+                  hostStoreOpen (q8bV3::kDataFirst, q8bV3::dataBlocks ());
   IOLockUnlock (gStoreGptLock);
   return ok;
 }
@@ -2299,7 +2299,7 @@ static bool enableWrites (uint8_t *block)
 static bool confirm (uint8_t *block)
 {
   if (gHostPanic || gStoreOpen || gLogOpen || !claimed || hostSnapshotMode () || gNvme.writeProtected () ||
-      hostRead4k (0, q8bV3::kData.first, 1, block) != kIOReturnSuccess || !validApfsSuperblock (block)) return false;
+      hostRead4k (0, q8bV3::kDataFirst, 1, block) != kIOReturnSuccess || !validApfsSuperblock (block)) return false;
   uint8_t nxsb[32];
   digest (block, q8bV3::kBlockBytes, nxsb);
   if (!unchanged (block)) return false;
@@ -2347,15 +2347,15 @@ static const char *openNativeApfs (uint8_t *block)
   if (native_data_persist_gpt) return "GPT changed before NXSB";
   // An older ESP can still enter XNU after Recovery restarts. Keep Data
   // closed until FINISH has checked and cleared the transaction on disk.
-  static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystem.last, "Recovery guard page");
+  static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystemLast, "Recovery guard page");
   if (hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, block) != kIOReturnSuccess) return "Recovery guard read failed";
   if (!memcmp (block, Q8B_RECOVERY_MAGIC, sizeof (Q8B_RECOVERY_MAGIC) - 1)) return "Recovery pending";
-  if (hostRead4k (0, q8bV3::kData.first, 1, block) != kIOReturnSuccess) return "NXSB read failed";
+  if (hostRead4k (0, q8bV3::kDataFirst, 1, block) != kIOReturnSuccess) return "NXSB read failed";
   if (!validApfsSuperblock (block)) return "invalid APFS superblock or capacity";
   native_data_persist_gpt_after = native_ufs_store_gpt_check ();
   if (native_data_persist_gpt_after) return "GPT changed after NXSB";
-  if (!hostStoreOpen (q8bV3::kData.first, q8bV3::dataBlocks ())) return "Data window refused";
-  gStoreRegionFirst = q8bV3::kData.first;
+  if (!hostStoreOpen (q8bV3::kDataFirst, q8bV3::dataBlocks ())) return "Data window refused";
+  gStoreRegionFirst = q8bV3::kDataFirst;
   __atomic_store_n (&gStoreRegionBlocks, q8bV3::dataBlocks (), __ATOMIC_RELEASE);
   native_data_persist_first_lba = gStoreRegionFirst;
   native_data_persist_pages = gStoreRegionBlocks;
@@ -2404,7 +2404,7 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
       // Keep the final admission check serialized with a concurrent GPT
       // recheck. The NVMe path takes this lock inside hostWrite4k.
       if (!gNvme.active ()) IOLockLock (gStoreGptLock);
-      const IOReturn result = hostWrite4k (0, q8bV3::kData.first + block, chunk, stage, fua);
+      const IOReturn result = hostWrite4k (0, q8bV3::kDataFirst + block, chunk, stage, fua);
       if (!gNvme.active ()) IOLockUnlock (gStoreGptLock);
       if (result != kIOReturnSuccess) return kIOReturnIOError;
 #else
@@ -2415,7 +2415,7 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
 #endif
     } else {
 #if __has_include(<Q8BRecoveryBuild.h>)
-      if (hostRead4k (0, q8bV3::kData.first + block, chunk, stage) != kIOReturnSuccess) return kIOReturnIOError;
+      if (hostRead4k (0, q8bV3::kDataFirst + block, chunk, stage) != kIOReturnSuccess) return kIOReturnIOError;
 #else
       if (!native_ufs_store_read (block, chunk, stage)) return kIOReturnIOError;
 #endif

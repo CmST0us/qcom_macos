@@ -1,19 +1,24 @@
 ------------------------ MODULE RecoveryDataReset ------------------------
 EXTENDS Naturals
 
-\* Installed J3 only. A checked write represents an entire class of native
+\* Single-slot UFS LUN 0 or J3. A checked write represents a class of native
 \* sector transfers. Firmware invalidates only the 4 KiB filesystem signature.
 \* One interruption can reopen PREPARED, then READY needs a separate visit.
-CONSTANTS SystemEnd, TxnBlock, DataFirst, LogFirst
-VARIABLES sector, initial, request, scenario,
+CONSTANTS SystemEnd, TxnBlock, DataFirst, LogPages, UfsPages, J3Sectors512
+VARIABLES target, initial, request, scenario,
           phase, job, volume, visit, consent, issued, cmd
 
-fixed == <<sector, initial, request, scenario>>
+Disk(bus, id, bps, count) == [bus |-> bus, unit |-> id, sector |-> bps, count |-> count]
+Targets == {Disk("UFS", 0, 4096, UfsPages), Disk("UFS", 0, 4096, UfsPages + 269),
+            Disk("J3", 1, 512, J3Sectors512), Disk("J3", 7, 4096, J3Sectors512 \div 8)}
+Ufs == target.bus = "UFS"
+sector == target.sector
+fixed == <<target, initial, request, scenario>>
 fault == scenario[1]
 site == scenario[2]
 state == <<phase, job, volume, visit, consent, issued, cmd>>
 vars == <<fixed, state>>
-Terminal == {"Done", "Checked", "Blocked", "Cancelled", "LogAllowed"}
+Terminal == {"Done", "Checked", "Blocked", "Cancelled", "LogAllowed", "Cable"}
 Jobs == {"Empty", "PREPARED", "READY", "Torn", "NoMagic"}
 DataOps == {"Header", "Format"}
 RecordOps == {"Prepare", "Seal", "Close"}
@@ -27,15 +32,15 @@ BadJob == {"Controller", "Namespace", "MissingBundle", "OtherSystem", "OldPrimar
 Allowed == {<<"Empty", "Reset">>, <<"PREPARED", "Reset">>, <<"READY", "Finish">>,
             <<"Empty", "Check">>, <<"READY", "Check">>}
 RecoveryCases ==
-  {<<"OK", "None">>}
+  {<<"OK", "None">>} \cup ({"ReadyMarker", "MarkerError", "CloseError"} \X {"Open"})
   \cup IF <<initial, request>> \notin Allowed THEN {} ELSE
-      ({"OtherESP", "SlotFiles", "ESPReadFail", "UnknownJ3", "BadGPT"} \X {"Probe"})
+      ({"OtherESP", "SlotFiles", "ESPReadFail", "UnknownController", "BadGPT"} \X {"Probe"})
       \cup ({"System", "RecordChanged"} \X {"Inspect"})
       \cup (IF initial = "Empty" THEN {<<"Uninstalled", "Probe">>} ELSE BadJob \X {"Probe"})
       \cup (IF initial = "READY" THEN {"BadNXSB", "OtherBundle"} \X {"Probe"} ELSE {})
       \cup (IF initial = "PREPARED" THEN {<<"NewBundle", "Probe">>} ELSE {})
       \cup IF request = "Check" THEN {} ELSE
-          ({"NoTarget", "Cancel"} \X {"Menu"})
+          ({"NoTarget", "WrongMedium", "Cancel"} \X {"Menu"})
           \cup ({"FinalGPT", "FinalNXSB"} \X {"VerifyClose"})
           \cup IF request = "Finish" THEN
               {"Swap", "FlushFail", "ReadFail", "ChangedNXSB"} \X {"Close"}
@@ -51,6 +56,8 @@ Cases == IF request = "Boot"
          ELSE RecoveryCases
 
 Scale == 4096 \div sector
+SectorCount == target.count
+LogFirst == (SectorCount \div (256 * Scale) - 1) * 256 - LogPages
 Span(lo, hi) == [first |-> lo, limit |-> hi]
 Blocks(lo, hi) == Span(lo * Scale, hi * Scale)
 Data == Blocks(DataFirst, LogFirst)
@@ -73,11 +80,11 @@ InBounds(r) ==
   ELSE Data.first <= r.first /\ r.first < r.limit /\ r.limit <= Data.limit
 
 Init ==
-  /\ sector \in {512, 4096}
+  /\ target \in Targets
   /\ initial \in Jobs
   /\ request \in {"Check", "Finish", "Reset", "Boot"}
   /\ scenario \in Cases
-  /\ phase = IF request = "Boot" THEN "BootGPT" ELSE "Probe"
+  /\ phase = IF request = "Boot" THEN "BootGPT" ELSE "Open"
   /\ job = initial /\ visit = "First"
   /\ volume = CASE initial = "PREPARED" -> "Partial"
                 [] initial = "READY" -> "APFS"
@@ -86,9 +93,16 @@ Init ==
   /\ cmd = [op |-> "None", span |-> Span(0, 0), sameDisk |-> FALSE]
 
 Move(p) == phase' = p /\ UNCHANGED <<job, volume, visit, consent, issued, cmd>>
+\* Only EFI_NOT_FOUND opens the manual menu. A present CABLE.RDY is
+\* handed to CableInstall, which validates the index and consumes READY.
+Open ==
+  /\ phase = "Open"
+  /\ CASE fault = "ReadyMarker" -> Move("Cable")
+       [] fault \in {"MarkerError", "CloseError"} -> Move("Blocked")
+       [] OTHER -> Move("Probe")
 Mode == IF visit = "Finish" THEN "Finish" ELSE request
 Matching ==
-  /\ fault \notin {"OtherESP", "UnknownJ3", "BadGPT"}
+  /\ fault \notin {"OtherESP", "UnknownController", "BadGPT"}
   /\ fault \notin {"SlotFiles", "ESPReadFail"}
   /\ ~(visit = "Retry" /\ fault = "RetrySwap")
   /\ CASE job = "Empty" -> fault # "Uninstalled" /\ volume = "Old"
@@ -102,14 +116,16 @@ Probe ==
                       [] OTHER -> job # "READY"
      THEN Move("Review") ELSE Move("Blocked")
 
-ResetKeys == <<"J3", "RESET", "Y">>
-FinishKeys == <<"J3", "FINISH">>
+TargetKey == IF Ufs THEN "UFS0" ELSE "J3"
+ResetKeys == <<TargetKey, "RESET", "Y">>
+FinishKeys == <<TargetKey, "FINISH">>
 Required == CASE Mode = "Reset" -> ResetKeys [] Mode = "Finish" -> FinishKeys [] OTHER -> <<>>
 Reply ==
   CASE fault = "NoTarget" -> <<"Other">>
-    [] fault = "NoReset" -> <<"J3", "Y">>
+    [] fault = "WrongMedium" -> [Required EXCEPT ![1] = IF Ufs THEN "J3" ELSE "UFS0"]
+    [] fault = "NoReset" -> <<TargetKey, "Y">>
     [] fault = "Cancel" \/ (visit = "Retry" /\ fault = "RetryCancel")
-       \/ (visit = "Finish" /\ fault = "FinishCancel") -> <<"J3">>
+       \/ (visit = "Finish" /\ fault = "FinishCancel") -> <<TargetKey>>
     [] OTHER -> Required
 Review ==
   /\ phase = "Review"
@@ -121,10 +137,9 @@ Review ==
 \* Explicit Check compares the entire installed System.
 Inspect ==
   /\ phase = "Inspect"
-  /\ CASE fault \in {"System", "RecordChanged"} -> Move("Blocked")
-       [] Mode = "Check" -> Move("Checked")
-       [] Mode = "Finish" -> Move("Close")
-       [] OTHER -> Move("Prepare")
+  /\ IF fault \in {"System", "RecordChanged"} THEN Move("Blocked")
+     ELSE IF Mode = "Check" THEN Move("Checked")
+     ELSE IF Mode = "Finish" THEN Move("Close") ELSE Move("Prepare")
 
 \* Data is writable only after readback of PREPARED. Format summarizes
 \* newfs writes within Data, template restoration and closing the window.
@@ -162,7 +177,7 @@ VerifyClose ==
   /\ phase = "VerifyClose"
   /\ IF fault \in {"FinalGPT", "FinalNXSB"} THEN Move("Blocked") ELSE Move("BootGPT")
 
-\* Probe ordinary NVMe boot on its own, at a cut, after READY and after FINISH.
+\* Probe ordinary boot on its own, at a cut, after READY and after FINISH.
 \* Torn retains the magic, NoMagic has unknown bytes without that prefix.
 \* Reaching the log only means this guard allowed the next read.
 Boot ==
@@ -170,7 +185,7 @@ Boot ==
      /\ IF fault = "BadGPT" THEN Move("Blocked") ELSE Move("ReadGuard")
   \/ /\ phase = "ReadGuard"
      /\ CASE fault = "GuardReadFail" -> Move("Blocked")
-          [] job \in {"PREPARED", "READY", "Torn"} -> Move("NotReady")
+          [] fault # "GuardReadFail" /\ job \in {"PREPARED", "READY", "Torn"} -> Move("NotReady")
           [] OTHER -> Move("ReadLog")
   \/ /\ phase = "NotReady"
      /\ IF request = "Boot" THEN Move("Blocked") ELSE Move("Reopen")
@@ -179,36 +194,42 @@ Boot ==
 Reopen ==
   /\ phase = "Reopen"
   /\ visit' = IF job = "READY" THEN "Finish" ELSE "Retry"
-  /\ phase' = "Probe" /\ consent' = <<>>
+  /\ phase' = "Open" /\ consent' = <<>>
   /\ UNCHANGED <<job, volume, issued, cmd>>
 
 Next ==
   /\ UNCHANGED fixed
-  /\ \/ Probe \/ Review \/ Inspect \/ Issue \/ Flush \/ Readback \/ VerifyClose \/ Boot \/ Reopen
+  /\ \/ Open \/ Probe \/ Review \/ Inspect \/ Issue \/ Flush \/ Readback \/ VerifyClose \/ Boot \/ Reopen
      \/ /\ phase \in Terminal /\ UNCHANGED state
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 TypeOK ==
-  /\ phase \in Terminal \cup Writes \cup {"Probe", "Review", "Inspect", "Flush", "Readback", "Reopen",
+  /\ phase \in Terminal \cup Writes \cup {"Open", "Probe", "Review", "Inspect", "Flush", "Readback", "Reopen",
                                           "VerifyClose", "BootGPT", "ReadGuard", "NotReady", "ReadLog"}
   /\ job \in Jobs /\ volume \in {"Old", "Partial", "APFS"}
   /\ visit \in {"First", "Retry", "Finish"} /\ issued \subseteq Writes
 WriteBoundary ==
   /\ SystemEnd <= TxnBlock /\ TxnBlock + 1 = DataFirst /\ DataFirst < LogFirst
+  /\ Data.limit + (LogPages + 256) * Scale = SectorCount - (SectorCount % (256 * Scale))
   /\ (phase = "Flush" /\ cmd.op = "Header" => cmd.span = Blocks(DataFirst, DataFirst + 1))
   /\ (phase = "Flush" =>
        IF cmd.op \in RecordOps THEN cmd.span = Span(Data.first - Scale, Data.first)
        ELSE Data.first <= cmd.span.first /\ cmd.span.first < cmd.span.limit /\ cmd.span.limit <= Data.limit)
 ExplicitConsent ==
-  /\ (phase \in {"Probe", "Review"} => consent = <<>>)
-  /\ (request = "Check" => issued = {})
+  /\ (phase \in {"Open", "Probe", "Review"} => consent = <<>>)
+  /\ (request = "Check" \/ fault = "WrongMedium" => issued = {})
   /\ (phase = "Flush" => consent = Reply /\ consent = IF cmd.op = "Close" THEN FinishKeys ELSE ResetKeys)
 MediaBinding ==
-  /\ (fault \in {"SlotFiles", "ESPReadFail"} => phase \in {"Probe", "Blocked"})
+  /\ (IF Ufs THEN target.unit = 0 /\ sector = 4096 ELSE target.bus = "J3" /\ target.unit > 0)
+  /\ (fault \in {"SlotFiles", "ESPReadFail"} => phase \in {"Open", "Probe", "Blocked"})
   /\ (phase = "Flush" => cmd.sameDisk /\ fault \notin BadJob \cup
-        {"OtherESP", "UnknownJ3", "BadGPT", "BadNXSB", "OtherBundle", "Uninstalled", "System", "RecordChanged"}
+        {"OtherESP", "UnknownController", "BadGPT", "BadNXSB", "OtherBundle", "Uninstalled", "System", "RecordChanged"}
         /\ ~(visit = "Retry" /\ fault = "RetrySwap"))
   /\ (phase = "Flush" /\ cmd.op = "Close" => fault # "ChangedNXSB")
+MarkerRouting ==
+  /\ (fault \in {"ReadyMarker", "MarkerError", "CloseError"} =>
+       phase \in {"Open", "Cable", "Blocked"} /\ issued = {} /\ consent = <<>>)
+  /\ (phase = "Cable" => fault = "ReadyMarker")
 PreparedFirst ==
   /\ (phase = "Flush" /\ cmd.op \in DataOps \cup {"Seal"} => job = "PREPARED" /\ "Prepare" \in issued)
   /\ (phase = "Flush" /\ cmd.op = "Format" => volume = "Partial" /\ "Header" \in issued)
@@ -226,7 +247,8 @@ BootGuard ==
 WriteOrder ==
   [][ /\ (phase' = "Readback" => phase = "Flush")
       /\ (job' # job \/ volume' # volume => phase = "Readback")
-      /\ (phase = "Reopen" => phase' = "Probe" /\ consent' = <<>>)
+      /\ (phase = "Reopen" => phase' = "Open" /\ consent' = <<>>)
+      /\ (phase' = "Probe" => phase = "Open")
       /\ (phase' = "Header" => phase = "Readback" /\ cmd.op = "Prepare")
       /\ (phase' = "Format" => phase = "Readback" /\ cmd.op = "Header")
       /\ (phase' = "VerifyClose" => phase = "Readback" /\ cmd.op = "Close")
@@ -235,12 +257,13 @@ WriteOrder ==
       /\ (phase' = "Done" => phase = "ReadLog")
     ]_vars
 Expected ==
-  CASE request = "Boot" -> IF fault = "OK" /\ initial \in {"Empty", "NoMagic"} THEN "LogAllowed" ELSE "Blocked"
-    [] <<initial, request>> \notin Allowed -> "Blocked"
-    [] fault \in {"NoTarget", "NoReset", "Cancel", "RetryCancel", "FinishCancel"} -> "Cancelled"
-    [] fault \notin {"OK", "Cut", "NewBundle"} -> "Blocked"
-    [] request = "Check" -> "Checked"
-    [] OTHER -> "Done"
+  IF request = "Boot" THEN
+    IF fault = "OK" /\ initial \in {"Empty", "NoMagic"} THEN "LogAllowed" ELSE "Blocked"
+  ELSE IF fault = "ReadyMarker" THEN "Cable"
+  ELSE IF <<initial, request>> \notin Allowed THEN "Blocked"
+  ELSE IF fault \in {"NoTarget", "WrongMedium", "NoReset", "Cancel", "RetryCancel", "FinishCancel"} THEN "Cancelled"
+  ELSE IF fault \notin {"OK", "Cut", "NewBundle"} THEN "Blocked"
+  ELSE IF request = "Check" THEN "Checked" ELSE "Done"
 Resolves ==
   /\ <>(phase = Expected)
   /\ (site \in Writes \cup {"Inspect", "VerifyClose", "ReadGuard"} => <>(phase = site))

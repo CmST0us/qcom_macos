@@ -28,7 +28,8 @@ from nvme_install import _data_runs, _digest, _open_input, _revision
 from nvme_layout import NvmeLayout
 from recovery_media import BOOT_BYTES, CHUNK, HEADER, INDEX_BYTES, LOADER, RUNTIME_ENTRY, RUNTIME_FILES, SYSTEM_BYTES
 from recovery_usb import open_release
-from ufs_layout import ALIGN, BLOCK, EARLY_LOG, FULL
+from legacy_ufs import FULL
+from ufs_layout import ALIGN, BLOCK, EARLY_LOG
 
 EFI = provision.EFI_START
 SYSTEM = FULL.system_first * BLOCK

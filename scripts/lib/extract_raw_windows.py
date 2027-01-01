@@ -18,6 +18,7 @@ UNIXNU = PROJECT / "third_party/UniXNU"
 BOARD = PROJECT / "board"
 sys.path[:0] = [str(LIB), str(UNIXNU / "scripts")]
 import shngroot  # noqa: E402
+from ufs_layout import ALIGN, EFI_BLOCKS, ROOT_GUARD  # noqa: E402
 from unixnu import ipsw, root_policies, udif  # noqa: E402
 from unixnu.util import Error, sha256_file  # noqa: E402
 
@@ -122,8 +123,9 @@ def assemble(work, profile, images, objects):
     builder["image_size"] = lambda path: path.stat().st_size
     builder["disk_blocks"] = lambda path, size: udif.Image(path).blocks()
     builder["log"] = lambda message: None  # The generic helper prints a legacy userdata flash command.
-    layout = dict(profile["userdata"], first_lba=shngroot.FULL.system_first,
-                  last_lba=shngroot.FULL.store_first - 1, lba_bytes=shngroot.BLOCK)
+    first = ALIGN + EFI_BLOCKS
+    layout = dict(profile["userdata"], first_lba=first,
+                  last_lba=first + shngroot.ROOT_BLOCKS + ROOT_GUARD - 1, lba_bytes=shngroot.BLOCK)
     ctx = SimpleNamespace(work=work, board={"userdata": layout}, args=SimpleNamespace(object=objects))
     builder["build"](ctx)
 

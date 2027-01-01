@@ -1,4 +1,4 @@
-"""Q8B NVMe 安装核心。调用方负责锁定命名空间、授权和核验发布物及 EFI 配置。
+"""Q8B 通用块传输与旧版 NVMe 安装。调用方负责选盘、授权和核验发布物及 EFI 配置。
 
 会话按原生扇区寻址，write 返回时须已完成写入和同步，传输失败须抛出异常。
 分区与 APFS 沿用 4 KiB 块。GPT 发布顺序见 UEFI 2.11 §5.3.2。
@@ -32,7 +32,7 @@ def _identity(info):
 def _revision(path, size=None):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or (size is not None and info.st_size != size):
-        raise ValueError(f"Invalid NVMe file type or size: {path.name}")
+        raise ValueError(f"Invalid installation file type or size: {path.name}")
     return _identity(info)
 
 
@@ -58,7 +58,7 @@ def _digest(stream, size, *, aggregate=None, output=None):
     while size:
         block = stream.read(min(size, BUFFER))
         if not block:
-            raise ValueError("Truncated NVMe transfer")
+            raise ValueError("Truncated storage transfer")
         size -= len(block)
         digest.update(block)
         if aggregate is not None:
@@ -119,13 +119,13 @@ class _Target:
         # binds the exact last LBA, even when a change would round to the same MiB.
         current = getattr(self.session, "namespace", None)
         if current != self.namespace or (current is not None and current.layout != self.layout):
-            raise ValueError("NVMe namespace or geometry changed")
+            raise ValueError(f"{self.layout.medium} namespace or geometry changed")
 
     def _sectors(self, lba, size):
         self._check_namespace()
         count, remainder = divmod(size, self.layout.sector_size)
         if remainder or not 0 < size <= CHUNK or lba < 0 or lba + count > self.layout.sector_count:
-            raise ValueError(f"Invalid NVMe transfer at LBA {lba}, {size} bytes")
+            raise ValueError(f"Invalid {self.layout.medium} transfer at LBA {lba}, {size} bytes")
         return count
 
     @contextmanager
@@ -143,7 +143,7 @@ class _Target:
         with self.read(lba, size) as stream:
             data = stream.read(size)
             if len(data) != size:
-                raise ValueError(f"Truncated NVMe readback at LBA {lba}")
+                raise ValueError(f"Truncated {self.layout.medium} readback at LBA {lba}")
             return data
 
     def _write(self, lba, size):

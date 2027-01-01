@@ -10,7 +10,8 @@ typedef struct {
     char name[36];
     EFI_HANDLE handle;
     EFI_BLOCK_IO_PROTOCOL *bio;
-    UINT64 size_bytes;
+    EFI_BLOCK_IO_MEDIA media;
+    UINT64 first_lba, size_bytes;
     const char *type;
 } fb_gpt_part_t;
 
@@ -22,6 +23,8 @@ typedef struct {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs;
     EFI_FILE_PROTOCOL *root;
     EFI_BLOCK_IO_PROTOCOL *lun0_disk;
+    EFI_BLOCK_IO_MEDIA lun0_media;
+    int legacy_earlylog;
     EFI_BLOCK_IO_PROTOCOL *part_efi;
     EFI_BLOCK_IO_PROTOCOL *part_userdata;
     fb_gpt_part_t parts[FB_MAX_GPT_PARTS];

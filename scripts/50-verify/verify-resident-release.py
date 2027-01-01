@@ -11,7 +11,7 @@ import runpy
 import stat
 import struct
 import sys
-from uuid import UUID
+from uuid import uuid5
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,7 +23,7 @@ import resident_package_policy as policy  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
 import mk_esp_image as esp  # noqa: E402
 import shngroot  # noqa: E402
-from ufs_layout import DATA_IMAGE, FULL, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
+from ufs_layout import DATA_IMAGE, DISK_ID, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
 
 CONFIG = ROOT / "configs" / board_config.RESIDENT
 LEGACY_CONFIG = ROOT / "configs" / board_config.LEGACY_RESIDENT
@@ -84,6 +84,7 @@ class PlanXML(dict):
 
 
 def install_plan(cfg, info):
+    from legacy_ufs import FULL
     # Never take the reference geometry or the amount written from the release itself.
     cfg = board_config.ufs_config(cfg)
     total = int(cfg["Q8B_LUN0_TOTAL_SECTORS"])
@@ -231,7 +232,7 @@ def verify_boot(image, info, mib, *, root_policies=None, nvme=False):
     start = edl.read_start(image, info["storage"].get("transport"))
     health = b"BootHealth: accepted" in start
     if info.get("layout_version") == LAYOUT_VERSION:
-        log_guid = UUID(FULL.partitions()[-1]["guid"]).bytes_le
+        log_guid = uuid5(DISK_ID, "part-log").bytes_le
         if log_guid not in start or not health:
             raise ValueError("GPT v3 需要能读取独立日志分区的 QBH1 引导器")
         if root_policies is None:
@@ -254,6 +255,7 @@ def verify_boot(image, info, mib, *, root_policies=None, nvme=False):
 
 
 def verify_release(release):
+    from legacy_ufs import FULL
     before = snapshot(release)
     info = read_manifest(release)
     config = CONFIG if info["storage"].get("transport") == "auto" else LEGACY_CONFIG
@@ -278,6 +280,7 @@ def verify_release(release):
 
 
 def main(argv=None):
+    from legacy_ufs import FULL
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--release", required=True, type=Path, metavar="DIR")
     parser.add_argument("--shared-esp", type=Path, help="双介质发布时核对 UFS 包与通用启动镜像")

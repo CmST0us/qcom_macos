@@ -78,6 +78,9 @@ class PrepareReleaseTests(unittest.TestCase):
         tcp = prepare.board_files("tcp")
         self.assertEqual(set(edl) - set(tcp), {Path("q8b-261015") / prepare.LOADER})
         self.assertEqual({name: edl[name] for name in tcp}, tcp)
+        self.assertEqual(prepare.board_files("cable"), edl)
+        self.assertIn(Path("q8b-ax210/ibt-0041-0041.sfi"), tcp)
+        self.assertIn(Path("q8b-ax210/ibt-0041-0041.ddc"), tcp)
 
 if __name__ == "__main__":
     unittest.main()

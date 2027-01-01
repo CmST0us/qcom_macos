@@ -6,38 +6,38 @@ import shutil
 import sys
 
 import install_options
+import storage_kit
 from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT, PREVIOUS_RELEASE,
                           RESIDENT, STORAGE, config_path, parse_kv_config, read_selection)
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
 from resident_package_policy import resident_runtime_name
-from shngroot import IMAGE_SHA256
 from ufs_layout import ARCHIVE, DATA_IMAGE, LOADER, PACKAGE_FILES
 
 
-PRODUCT = {"USB_HOST": "1", "Q8B_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_CODEC": "1",
-           "GPU_MODE": "4", "Q8B_COPY_USERDATA": "1"}
-BUNDLES = {"ufs-release", "release", "edl-bundle", "fastboot-bundle"}
+PRODUCT = {"USB_HOST": "1", "Q8B_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_CODEC": "1", "GPU_MODE": "4"}
+BUNDLES = {"release", "edl-bundle", "fastboot-bundle"}  # explicit development / archived XML targets
+DISTRIBUTIONS = {"os-release", "ufs-release", "nvme-release"}
+PACKAGES = DISTRIBUTIONS | {"os-package", "cable-release"}
+KIT_CHECKS = {"verify-release", "verify-ufs-release", "verify-nvme-release"}
 NVME_PRODUCERS = {"nvme-esp", "nvme-release", "qemu-nvme"}
 NVME_TARGETS = NVME_PRODUCERS | {"nvme-commissioning-esp", "nvme-audio-esp", "verify-nvme-release"}
 OFFLINE_RECOVERY = {"recovery-media", "recovery-rescue"}
 RECOVERY_IMAGES = OFFLINE_RECOVERY | {"recovery-kit", "boot-slots", "boot-update"}
-NVME_DEVICE = {"nvme-probe", "nvme-install", "nvme-update", "nvme-capture"}
-UFS_DEVICE = {"ufs-install", "ufs-update", "flash-edl", "flash-fastboot", "flash-adb-dev"}
-CONSUMERS = {"os-package", "verify-ufs-release", "rehearse-install", "rehearse-esp-upgrade",
+NVME_DEVICE = {"nvme-probe", "nvme-capture"} | {"nvme-" + action for action in install_options.ACTIONS}
+UFS_DEVICE = {"flash-edl", "flash-fastboot", "flash-adb-dev"} | {"ufs-" + action for action in install_options.ACTIONS}
+CONSUMERS = {"verify-ufs-release", "rehearse-install", "rehearse-esp-upgrade",
              "qemu-ufs", "ufs-commissioning-esp"}
-DEPLOY = {"install", "update", "os-install", "os-update"}
+DEPLOY = {prefix + action for prefix in ("", "os-") for action in install_options.ACTIONS}
 DEVICE = NVME_DEVICE | UFS_DEVICE | DEPLOY | {"usb-smoke", "usb-boot-smoke"}
 STORAGE_GOALS = {
-    "os-release": "{}-release",
     "commissioning-esp": "{}-commissioning-esp",
-    "verify-release": "verify-{}-release",
     "qemu-boot-health": "qemu-{}",
     **{name: "{}-" + name.removeprefix("os-") for name in DEPLOY},
 }
-UFS_GOALS = BUNDLES | CONSUMERS | UFS_DEVICE | {"ufs-esp", "apfs-data"}
-NVME_GOALS = NVME_TARGETS | NVME_DEVICE | (RECOVERY_IMAGES - OFFLINE_RECOVERY) | {"nvme-installer", "qemu-nvme-installer"}
-ESP_PRODUCERS = BUNDLES | {"cable-release", "esp-image", "boot-image", "ufs-esp", "nvme-esp", "nvme-release", "qemu-smoke"}
+UFS_GOALS = BUNDLES | CONSUMERS | UFS_DEVICE | {"ufs-release", "ufs-esp", "apfs-data"}
+NVME_GOALS = NVME_TARGETS | NVME_DEVICE | (RECOVERY_IMAGES - OFFLINE_RECOVERY) | {"nvme-installer"}
+ESP_PRODUCERS = BUNDLES | PACKAGES | {"esp-image", "boot-image", "ufs-esp", "nvme-esp", "qemu-smoke"}
 ESP_BUILD_GOALS = ESP_PRODUCERS | RECOVERY_IMAGES | {"qemu-ufs", "qemu-nvme"}
 UNIXNU = Path("third_party/UniXNU")
 PROFILE = "macos-27.3-26C5035r"
@@ -100,6 +100,8 @@ def resolve_goals(goals, config, preference, storage):
         choice = "both"
     elif requested:
         choice = requested.pop()
+    if goals & DISTRIBUTIONS:
+        goals.update(OFFLINE_RECOVERY, ("recovery-minimal",))
     return goals, choice
 
 
@@ -117,14 +119,13 @@ class Target:
     network: bool
     bluetooth: bool
     full: bool
-    copy: bool
     gpu: str
 
     @classmethod
     def resolve(cls, goals, env, name):
-        product = bool(goals & (NVME_TARGETS | NVME_DEVICE | RECOVERY_IMAGES | {"ufs-release", "ufs-esp", "boot-image", "cable-release"}))
-        consuming = bool(goals & (CONSUMERS | {"ufs-install", "ufs-update"})) and not goals & BUNDLES
-        standalone = bool(goals & (BUNDLES | NVME_TARGETS | RECOVERY_IMAGES | {"stage", "esp-image", "boot-image", "cable-release", "ufs-esp",
+        product = bool(goals & (NVME_TARGETS | NVME_DEVICE | RECOVERY_IMAGES | PACKAGES | {"ufs-esp", "boot-image"}))
+        consuming = bool(goals & (CONSUMERS | KIT_CHECKS | {"ufs-install", "ufs-update", "ufs-repair"})) and not goals & BUNDLES
+        standalone = bool(goals & (BUNDLES | PACKAGES | NVME_TARGETS | RECOVERY_IMAGES | {"stage", "esp-image", "boot-image", "ufs-esp",
                                              "qemu-smoke", "qemu-fastboot",
                                              "qemu-usb-boot", "usb-smoke", "usb-boot-smoke",
                                              "flash-edl", "flash-fastboot"}))
@@ -176,16 +177,14 @@ class Target:
         if goals & BUNDLES and cfg["Q8B_FLASH_LAYOUT"] != "standalone":
             raise ValueError("EDL bundles require a standalone layout")
         full = native and host and usb and dpu == 3 and video
-        if goals & BUNDLES and goals & CONSUMERS and not full:
+        if goals & BUNDLES and goals & (CONSUMERS | KIT_CHECKS) and not full:
             raise ValueError("verify-release and os-package require the full Adreno USB DPU_MODE=3 VIDEO_CODEC=1 release")
-        if full and values["Q8B_COPY_USERDATA"] == "0" and "Q8B_COPY_USERDATA" in env:
-            raise ValueError("The resident installer requires Q8B_COPY_USERDATA=1")
         target = release_target(cfg, usb_host=host, usb_fastboot=usb, dpu_mode=dpu, video=video)
         stage = release_target({"Q8B_TARGET_NAME": profile}, usb_host=host, usb_fastboot=False,
                                dpu_mode=dpu, video=video)
         return cls(path, profile, cfg["Q8B_BOOT_MODE"], stage, target, usb, host, dpu, video,
                    cfg.get("Q8B_NETWORK") == "1", host and cfg.get("Q8B_BLUETOOTH") == "1",
-                   full, full or values["Q8B_COPY_USERDATA"] == "1", gpu)
+                   full, gpu)
 
 
 class Workspace:
@@ -193,6 +192,9 @@ class Workspace:
 
     def __init__(self, goals, env):
         selected, preference = read_selection()
+        # The old J3-only kit is selected solely by its explicit Data and disk arguments.
+        if "recovery-kit" in goals and not (env.get("Q8B_RECOVERY_DATA") or env.get("Q8B_RECOVERY_DISK")):
+            goals = (set(goals) - {"recovery-kit"}) | {"os-package"}
         config = config_path(env.get("Q8B_CONFIG") or selected).name
         # A temporary development profile has its own UFS-only layout.
         if config != selected and config not in (RESIDENT, LEGACY_RESIDENT):
@@ -234,26 +236,29 @@ class Workspace:
             self.ufs_release = local_path(env["RESIDENT_RELEASE"])
         if env.get("Q8B_INPUT_RELEASE"):
             # A single universal ESP supplies both offline installation targets.
-            offline = bool(self.goals & OFFLINE_RECOVERY) and not self.goals & (UFS_GOALS | NVME_GOALS)
+            offline = bool(self.goals & OFFLINE_RECOVERY) and not self.goals & (UFS_GOALS | NVME_GOALS | KIT_CHECKS)
             if (self.storage == "both" and not offline) or self.goals & ESP_PRODUCERS:
                 raise ValueError("--release-dir requires a single existing release")
-            if self.goals & {"ufs-install", "ufs-update"}:
-                raise ValueError("UFS install and update require --install-dir for an existing ZIP")
+            if self.goals & {"ufs-install", "ufs-update", "ufs-repair", "nvme-repair"}:
+                raise ValueError("Use --install-dir for a portable installation kit")
             existing = local_path(env["Q8B_INPUT_RELEASE"])
-            if self.storage == "nvme" or offline:
+            if self.storage == "nvme" or offline or not (existing / "build-info.json").is_file():
                 self.esp = existing / "esp.img"
             if self.storage == "ufs":
                 self.ufs_release = existing
-        if self.storage == "nvme" and env.get("OS_INSTALL_DIR_EXPLICIT") == "1":
-            raise ValueError("Use --release-dir for the NVMe ESP and --install-dir for the UFS ZIP")
-        self.release = self.esp.parent if self.storage == "nvme" else self.ufs_release
+        if env.get("Q8B_INPUT_RELEASE") and env.get("OS_INSTALL_DIR_EXPLICIT") == "1":
+            raise ValueError("Choose either --release-dir or --install-dir")
+        self.archived = bool(self.goals & BUNDLES or (env.get("RESIDENT_RELEASE") and not self.goals & PACKAGES)
+                             or (env.get("Q8B_INPUT_RELEASE") and (self.ufs_release / "build-info.json").is_file()
+                                 and self.storage == "ufs"))
+        self.release = self.ufs_release if self.archived and self.storage == "ufs" else self.esp.parent
         self.kit = local_path(env.get("OS_INSTALL_DIR") or self.out / "install/q8b-macos27")
 
 
 class Plan(Workspace):
     def __init__(self, goals, env, *, device_args=None):
         super().__init__(goals, env)
-        if self.goals & {"ufs-release", "os-package"}:
+        if self.goals & PACKAGES:
             if any(path.is_relative_to(self.kit) or self.kit.is_relative_to(path)
                    for path in (self.ufs_release, self.esp.parent)):
                 raise ValueError("Choose separate release and installer directories")
@@ -263,6 +268,7 @@ class Plan(Workspace):
         self.kernels()
         self.graphics()
         self.images()
+        self.package()
         self.consumers(device_args)
         self.recovery()
         self.tasks = self.select()
@@ -293,7 +299,8 @@ class Plan(Workspace):
                  sources=("firmware/loader", "firmware/probe", "firmware/fastboot",
                           "board/package/Q8BBootHealth.h", transaction, lz4, publication),
                  backend=self.backend, tools=("cc", *efi_tools))
-        installer = ("firmware/installer", "firmware/probe/uefi.h", "firmware/loader/boot_log_reader.h", transaction,
+        installer = ("firmware/installer", "firmware/recovery", "firmware/probe/uefi.h", "firmware/loader/boot_log_reader.h", transaction,
+                     "firmware/loader/slot_extents.c", "firmware/loader/slot_extents.h",
                      "firmware/fastboot/fb_uefi_ext.h", UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.cpp",
                      UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.h", publication)
         self.add("fastboot-test-efi", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-fastboot"],
@@ -301,6 +308,9 @@ class Plan(Workspace):
                  backend=self.backend, tools=efi_tools)
         self.add("nvme-installer", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--nvme-installer"],
                  [fw / "Q8BNvmeInstall.efi"], sources=installer, backend=self.backend, tools=efi_tools)
+        self.add("storage-installer", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--storage-installer"],
+                 [fw / storage_kit.RECEIVER], sources=installer,
+                 backend=self.backend, tools=efi_tools)
         self.add("ram-fastboot", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--ram-fastboot"],
                  [fw / "Q8BRamFastboot.efi"], sources=(*installer, "firmware/fastboot", "firmware/recovery",
                                                        "firmware/loader", "board/package/Q8BBootHealth.h"),
@@ -341,7 +351,7 @@ class Plan(Workspace):
     def storage_recipes(self):
         self.add("userdata", ["bash", "scripts/30-storage/build-userdata.sh"],
                  files(ROOT_DISK, ("userdata-root.img", "userdata-root.json")), sources=ROOT_POLICY,
-                 backend="host" if self.goals & (RECOVERY_IMAGES | {"ufs-release", "nvme-release"}) else self.backend)
+                 backend="host" if self.goals & (RECOVERY_IMAGES | PACKAGES) else self.backend)
         self.add("policies", ["bash", "scripts/30-storage/build-policies.sh"],
                  files(Path("build/root-policies") / PROFILE, ("OS/hashes.bin", "SystemOS/hashes.bin", "App/hashes.bin")),
                  sources=ROOT_POLICY, backend=self.backend)
@@ -359,7 +369,7 @@ class Plan(Workspace):
         self.add("test-ramblock-store", ["bash", "scripts/20-kernel/prepare-ramblock.sh"],
                  ["build/data-boot/RamBlock"], sources=(UNIXNU / "drivers/RamBlock", "board/patches/ramblock",
                  "board/scripts/test_q8b_ram_trial.cpp", "third_party/lz4/lib", "scripts/lib/artifact_publish.py"),
-                 tools=("cc", "c++", "patch"), backend="host" if "ufs-release" in self.goals else self.backend)
+                 tools=("cc", "c++", "patch"), backend="host" if self.goals & PACKAGES else self.backend)
 
     def ax210_inputs(self, names, *, required=False):
         # Optional firmware is consumed as a matching pair.
@@ -558,12 +568,16 @@ class Plan(Workspace):
                 "--userdata-image", ROOT_DISK / "userdata-root.img", "--out-dir", self.ufs_release, *flags]
         if t.usb:
             args.append("--usb-fastboot")
-        if t.copy:
-            args.append("--copy-userdata")
+        if self.goals & BUNDLES:
+            copy = self.env.get("Q8B_COPY_USERDATA", "1" if t.full or t.config.name == RESIDENT else "0")
+            if copy not in ("0", "1") or (t.full and copy == "0"):
+                raise ValueError("Q8B_COPY_USERDATA must be 0 or 1 and must be 1 for a complete XML bundle")
+            if copy == "1":
+                args.append("--copy-userdata")
         self.esp_readers = (*modules, "scripts/lib/mk_esp_image.py", "scripts/lib/mk_edl_bundle.py")
         self.esp_validation = (*ROOT_POLICY, *policy, *self.esp_readers,
                                "scripts/50-verify/verify-resident-release.py", "scripts/10-firmware/usb-fastboot.py")
-        self.validation = (*self.esp_validation, "scripts/lib/ufs_sparse.py", "scripts/lib/q8b_edl.py",
+        self.validation = (*self.esp_validation, "scripts/lib/legacy_ufs.py", "scripts/lib/ufs_sparse.py", "scripts/lib/q8b_edl.py",
                            "scripts/40-deploy/install-ufs.py")
         inputs = [*self.validation, "third_party/lz4/lib/LICENSE"]
         bundle_deps = ["esp-image", "userdata"]
@@ -576,6 +590,36 @@ class Plan(Workspace):
         self.bundle = files(self.ufs_release, (*RECEIPTS, *(PACKAGE_FILES if native else PACKAGE_FILES[:10])))
         self.add("edl-bundle", args, self.bundle, needs=bundle_deps, sources=inputs,
                  backend=self.backend, tools=ESP_READ_TOOLS, publish=(self.ufs_release, "--out-dir", RECEIPTS[::-1]))
+
+    def package(self):
+        """Publish once. The board's disk geometry only exists at deployment."""
+        receiver = self.recipes["storage-installer"].outputs[0]
+        system = self.recipes["userdata"].outputs[0]
+        command = [self.builder_python, "-I", "-B", "scripts/30-storage/build-storage-kit.py",
+                   "--esp", self.esp, "--system", system, "--receiver", receiver,
+                   "--recovery", "build/firmware/Q8BResetData.efi", "--out", self.kit]
+        sources = [*self.esp_validation, "scripts/30-storage/pack-system.py",
+                   "scripts/30-storage/build-recovery-kit.py", "scripts/30-storage/build-recovery-media.py",
+                   "scripts/40-deploy/install-nvme.py", "scripts/lib/recovery_kit.py",
+                   "scripts/lib/recovery_fat.py", "scripts/lib/recovery_media.py",
+                   UNIXNU / "LICENSE", UNIXNU / "drivers/DarwinBoot/LICENSE", "third_party/lz4/lib/LICENSE"]
+        dependencies = ["esp-image", "userdata", "recovery-reset", "storage-installer"]
+        if self.goals & DISTRIBUTIONS:
+            command.extend(("--recovery-dir", self.out / "recovery"))
+            dependencies.extend(("recovery-writer", "recovery-minimal", "recovery-media", "recovery-rescue"))
+        # The build-time ESP verifier imports the two Firehose modules even for a TCP-only build.
+        modules = (*storage_kit.MODULES, *storage_kit.USB_MODULES)
+        sources.extend(Path("scripts/lib") / (name + ".py") for name in modules)
+        loader = self.dl / "q8b-261015" / LOADER
+        tools = Path("docker/vendor") / ARCHIVE
+        if "cable-release" in self.goals or (loader.is_file() and tools.is_file()):
+            command.extend(("--loader", loader))
+            sources.extend((loader, tools))
+        receipts = (storage_kit.KIT, "release.json", "SHA256SUMS")
+        media = Path(storage_kit.SYSTEM)
+        outputs = files(self.kit, (*receipts, storage_kit.RECEIVER, storage_kit.RESET, media, media.with_suffix(".json")))
+        self.add("os-package", command, outputs, needs=dependencies,
+                 backend=self.backend, sources=sources, tools=ESP_READ_TOOLS, publish=(self.kit, "--out", receipts))
 
     def recovery(self):
         from recovery_media import INDEX, RUNTIME_FILES
@@ -596,7 +640,7 @@ class Plan(Workspace):
         storage = files("scripts/lib", ("recovery_fat.py", "nvme_layout.py", "storage_geometry.py", "nvme_install.py",
                                        "ufs_sparse.py", "apfs_partition.py", "ufs_layout.py", "shngroot.py",
                                        "artifact_publish.py"))
-        media = (*storage, "scripts/lib/recovery_media.py", "scripts/lib/recovery_content.py")
+        media = (*storage, "scripts/lib/recovery_media.py", "scripts/lib/recovery_content.py", "scripts/lib/recovery_usb.py")
         # Runtime generation reads the device tree and runs UniXNU scripts directly,
         # even when a kernel rebuild produces byte-identical artifacts.
         self.add("recovery-runtime", [KERNEL_PYTHON / "bin/python3", "-I", "-B",
@@ -646,12 +690,14 @@ class Plan(Workspace):
             self.add(goal, command, [binary], needs=dependencies, sources=slot_inputs, tools=tools)
 
         shared = (suite, *media, *self.esp_readers, "scripts/lib/recovery_kit.py",
-                  "scripts/lib/nvme_stream.py", "scripts/lib/nvme_tcp.py")
+                  "scripts/lib/storage_plan.py", "scripts/lib/storage_tcp.py")
         needs = ["recovery", *esp_needs]
         sources = [*shared, *self.esp_validation, *esp_inputs, "scripts/40-deploy/install-nvme.py",
-                   "scripts/lib/nvme_edl.py", "scripts/lib/q8b_edl.py"]
+                   "scripts/lib/storage_firehose.py", "scripts/lib/q8b_edl.py"]
         raw = self.recipes["userdata"].outputs[0]
         source = local_path(self.env["Q8B_RECOVERY_SOURCE"]) if self.env.get("Q8B_RECOVERY_SOURCE") else raw
+        if self.goals & DISTRIBUTIONS and source in self.recipes["os-package"].outputs:
+            source = raw
         if source.name == INDEX and "recovery-media" in self.goals:
             raise ValueError(f"{INDEX} is only valid for recovery-rescue or recovery-reset")
         reset_raw = "recovery-reset" in self.goals and "recovery-media" not in self.goals and source == raw
@@ -659,6 +705,12 @@ class Plan(Workspace):
         raw_inputs = () if raw_needs else (raw,)
 
         def system_for(goal):
+            # The release itself builds its reset application. Its source must
+            # precede the ZIP, even when the USB disk consumes the resulting XZ.
+            if goal == "recovery-reset" and self.goals & PACKAGES:
+                if "recovery-media" in self.goals and source == raw:
+                    return root / "install" / INDEX, ("recovery-media",), ()
+                return raw, ("userdata",), ()
             # Only index consumers can reuse the install disk's authenticated sidecar.
             if goal != "recovery-media" and goal in self.goals:
                 if "recovery-media" in self.goals:
@@ -668,7 +720,7 @@ class Plan(Workspace):
             if source == raw:
                 return raw, raw_needs, raw_inputs
             if source.suffix == ".xz":
-                if self.goals & {"os-package", "ufs-release"} and source in self.recipes["os-package"].outputs:
+                if self.goals & PACKAGES and source in self.recipes["os-package"].outputs:
                     return source, ("os-package",), ()
                 return source, (), (source, source.with_suffix(".json"))
             return source, (), (source,)
@@ -680,7 +732,8 @@ class Plan(Workspace):
                  sources=(*embedded, *reset_inputs), backend=self.backend, tools=recovery.tools)
 
         data = local_path(self.env["Q8B_RECOVERY_DATA"]) if self.env.get("Q8B_RECOVERY_DATA") else None
-        require_ufs = self.env.get("Q8B_STORAGE") in ("ufs", "both") and bool(self.goals & OFFLINE_RECOVERY)
+        require_ufs = bool(self.goals & DISTRIBUTIONS or
+                           (self.env.get("Q8B_STORAGE") in ("ufs", "both") and self.goals & OFFLINE_RECOVERY))
         if require_ufs and (version or (data and "recovery-media" in self.goals)):
             raise ValueError("UFS Recovery requires a single-slot ESP and on-board APFS formatting")
         data_needs, data_inputs = (), ()
@@ -704,7 +757,7 @@ class Plan(Workspace):
                 inputs = (*inputs, *system_inputs)
             self.add(goal, args, files(directory, outputs), needs=dependencies, sources=inputs, tools=tools)
 
-        add_disk("recovery-minimal", "minimal", (), ("recovery",), shared, ())
+        add_disk("recovery-minimal", "minimal", ("--require-ufs",), ("recovery",), shared, ())
         dependencies, inputs, tools = list(needs), list(sources), ESP_READ_TOOLS
         options = []
         if version:
@@ -758,20 +811,25 @@ class Plan(Workspace):
         if not producing:
             inputs.extend(self.bundle)
         release = ["--release", self.ufs_release]
-        pair = ["--shared-esp", self.esp] if "verify-nvme-release" in self.goals else []
-        self.add("verify-ufs-release", [python, "-B", verify / "verify-resident-release.py", *release, *pair],
+        self.add("verify-archive", [python, "-B", verify / "verify-resident-release.py", *release],
                  needs=upstream, backend=self.backend)
+        self.add("verify-release", [self.python, "-I", "-B", self.kit / storage_kit.KIT, "verify",
+                                    "--media", self.kit / storage_kit.SYSTEM],
+                 needs=("os-package",) if self.goals & PACKAGES else ())
         nvme_install = [self.python, "-I", "-B", "scripts/40-deploy/install-nvme.py"]
         nvme_files = ["--esp", self.esp, "--system", ROOT_DISK / "userdata-root.img"]
         builds_esp = not existing and self.goals & ESP_BUILD_GOALS
         nvme_upstream = ("esp-image",) if builds_esp else ()
         root_upstream = ("userdata",) if self.goals & (BUNDLES | {"nvme-release", "userdata"}) else ()
-        self.add("verify-nvme-release", [*nvme_install, "update", *nvme_files, "--dry-run"],
+        self.add("verify-boot-image", [*nvme_install, "update", *nvme_files, "--dry-run"],
                  needs=nvme_upstream + root_upstream)
         commissioning = [self.python, "-B", "scripts/30-storage/build-commissioning-esp.py"]
-        self.add("ufs-commissioning-esp", [*commissioning, *release],
-                 ["build/commissioning/bench-esp.img"], needs=("commissioning-kernel", *upstream), sources=inputs)
         nvme_inputs = () if nvme_upstream else self.recipes["esp-image"].outputs
+        archive_copy = self.archived or env.get("RESIDENT_RELEASE") and "ufs-commissioning-esp" in self.goals
+        self.add("ufs-commissioning-esp", [*commissioning, "--release", self.ufs_release if archive_copy else self.esp.parent],
+                 ["build/commissioning/bench-esp.img"],
+                 needs=("commissioning-kernel", *(upstream if archive_copy else nvme_upstream)),
+                 sources=inputs if archive_copy else (*self.esp_validation, *nvme_inputs), tools=ESP_READ_TOOLS)
         self.add("nvme-commissioning-esp", [*commissioning, "--release", self.esp.parent, "--nvme"],
                  ["build/commissioning/nvme-esp.img"], needs=("commissioning-kernel", *nvme_upstream),
                  sources=(*self.esp_validation, *nvme_inputs), tools=("mcopy", "mdir"))
@@ -782,24 +840,16 @@ class Plan(Workspace):
                  sources=(*self.esp_validation, *nvme_inputs, "scripts/lib/oneshot_bundle.py",
                           UNIXNU / "scripts/unixnu/devicetree.py"),
                  tools=("mcopy", "mdir"))
-        media = f"macos-system-{IMAGE_SHA256}.simg"
-        kit = files(self.kit, ("Q8B-Install.zip", "SHA256SUMS", media + ".xz", media + ".json"))
-        self.add("os-package", [python, "-I", "-B", "scripts/30-storage/build-install-kit.py", *release,
-                                "--out", self.kit, "--pack"], kit, needs=upstream, backend=self.backend,
-                 sources=(*inputs, "scripts/30-storage/pack-system.py", "scripts/30-storage/installer-main.py",
-                          "scripts/40-deploy/os-install.py", UNIXNU / "LICENSE", UNIXNU / "drivers/DarwinBoot/LICENSE"),
-                 tools=ESP_READ_TOOLS, publish=(self.kit, "--out", ("Q8B-Install.zip", "SHA256SUMS")))
-        archived_ufs = existing or (env.get("RESIDENT_RELEASE") and not producing)
-        boot_source = release if archived_ufs else ["--esp", self.esp]
+        boot_source = release if self.archived else ["--esp", self.esp]
         self.add("qemu-ufs", [python, "-B", verify / "verify-qemu-boot-health.py", *boot_source],
-                 needs=("verify-ufs-release",) if archived_ufs else ("esp-image",), backend=self.backend)
+                 needs=("verify-archive",) if self.archived else (() if existing else ("esp-image",)), backend=self.backend)
         for goal in ("rehearse-install", "rehearse-esp-upgrade"):
             args = [python, "-B", verify / "rehearse-ufs-install.py", *release]
             if goal == "rehearse-esp-upgrade" and goal in self.goals:
                 if not env.get("UPGRADE_BASELINE"):
                     raise ValueError("rehearse-esp-upgrade requires UPGRADE_BASELINE")
                 args.extend(("--baseline", local_path(env["UPGRADE_BASELINE"])))
-            self.add(goal, args, needs=("verify-ufs-release",), backend=self.backend)
+            self.add(goal, args, needs=("verify-archive",), backend=self.backend)
         qemu = ["bash", "scripts/40-deploy/qemu-smoke.sh", "--profile", self.target.profile, *self.graphics_flags]
         self.add("qemu-smoke", [*qemu, "--esp-image", self.esp, "--boot-mode", self.target.boot_mode],
                  needs=("esp-image",), backend=self.backend)
@@ -812,23 +862,22 @@ class Plan(Workspace):
             device = next(iter(self.goals & DEVICE))
             flags = shlex.split(env.get("FLASH_ARGS", "")) if device_args is None else device_args
             action = device.split("-")[-1]
-            if action in ("install", "update"):
+            if action in install_options.ACTIONS:
                 self.transport, flags = install_options.resolve(self.storage, action, flags)
-            if self.transport in ("cable", "ram-fastboot"):
-                if self.transport == "cable":
-                    bootstrap = ["--loader", self.dl / "q8b-261015" / LOADER]
-                else:
-                    bootstrap = ["--ram-efi", "build/firmware/Q8BRamFastboot.efi"]
+            if self.transport == "ram-fastboot":
                 self.add(device, [self.python, "-I", "-B", "scripts/40-deploy/install-cable.py",
-                                  "--storage", self.storage, *nvme_files, *bootstrap,
+                                  "--storage", self.storage, *nvme_files, "--ram-efi", "build/firmware/Q8BRamFastboot.efi",
                                   "--recovery", "build/firmware/Q8BResetData.efi", *flags])
-            elif device in NVME_DEVICE:
+            elif device in NVME_DEVICE and (action in ("probe", "capture") or existing or "--data-image" in flags):
+                if self.transport == "cable" or "--media" in flags:
+                    raise ValueError("Use --install-dir for portable installation media")
                 loader = []
                 if self.transport != "tcp" and "--dry-run" not in flags:
                     loader = ["--loader", self.dl / "q8b-261015" / LOADER]
                 self.add(device, [*nvme_install, action, *nvme_files, *loader, *flags])
-            elif device in ("ufs-install", "ufs-update"):
-                self.add(device, [self.python, "-I", "-B", self.kit / "Q8B-Install.zip", "--" + action, *flags])
+            elif action in install_options.ACTIONS:
+                self.add(device, [self.python, "-I", "-B", self.kit / storage_kit.KIT, action,
+                                  "--storage", self.storage, "--transport", self.transport, *flags])
             for action in ("flash-edl", "flash-fastboot"):
                 self.add(action, ["bash", self.ufs_release / (action + ".sh"), *flags])
             self.add("flash-adb-dev", ["bash", "scripts/40-deploy/flash-esp.sh", "--profile", self.target.profile, *flags])
@@ -837,26 +886,31 @@ class Plan(Workspace):
             self.add("usb-boot-smoke", [*test, "--boot", env.get("ADB_SERIAL", "")])
 
     def aliases(self):
-        return {"cable-release": ("esp-image", "recovery-reset", "userdata"),
+        check = "verify-archive" if self.archived else "verify-release"
+        return {**{name: ("os-package",) for name in PACKAGES},
+                "verify-release": (check,), "verify-ufs-release": (check,),
+                "verify-nvme-release": ("verify-boot-image",) if self.env.get("Q8B_INPUT_RELEASE") else ("verify-release",),
                 "firmware": ("build-uefi", "build-darwinboot"), "kernel": (self.kernel(),),
                 # Ship the writer alongside each image. The ZIP itself is never read by the image builder.
                 **{name: ("recovery-writer", name) for name in ("recovery-minimal", "recovery-rescue", "recovery-media")},
                 "boot-image": ("esp-image",), "ufs-esp": ("esp-image",), "nvme-esp": ("esp-image",),
-                "nvme-release": ("esp-image", "userdata", "nvme-installer"),
                 "release": ("edl-bundle",), "fastboot-bundle": ("edl-bundle",),
-                "ufs-release": ("os-package",), "qemu-usb-boot": ("qemu-usb-boot", "qemu-usb-bad-crc")}
+                "qemu-usb-boot": ("qemu-usb-boot", "qemu-usb-bad-crc"),
+                "qemu-storage-installer": ("qemu-nvme-installer",)}
 
     def select(self):
         aliases = self.aliases()
         # A consumer explicitly named alongside a producer sees its new result,
         # independent of command line order or make -j. Device operations run last.
-        roots = []
+        roots = ["os-package"] if self.goals & PACKAGES else []
         for goal in sorted(self.goals - DEVICE):
+            if goal in PACKAGES:
+                continue
             roots.extend(aliases.get(goal, (goal,)))
         tasks = ordered_tasks(self.recipes, [*roots, *sorted(self.goals & DEVICE)])
         variants = {"adreno-kernel", "video-kernel", "radio-kernel"} & {task.name for task in tasks}
         if len(variants) > 1:
             raise ValueError(f"These variants share one kernel tree, select one: {sorted(variants)}")
-        if self.goals & {"ufs-install", "ufs-update"} and self.goals & BUNDLES and "os-package" not in roots:
+        if self.goals & {"ufs-install", "ufs-update", "ufs-repair"} and self.goals & BUNDLES and "os-package" not in roots:
             raise ValueError("Use ufs-release or os-package to install a newly built bundle")
         return tasks

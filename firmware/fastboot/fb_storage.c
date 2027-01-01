@@ -223,8 +223,8 @@ static int read_bootfail_count(fb_storage_t *stor) {
     return v;
 }
 
-static int add_gpt_part(fb_storage_t *stor, const char *name, EFI_HANDLE handle,
-                        EFI_BLOCK_IO_PROTOCOL *bio, UINT64 size_bytes, const char *type) {
+static int add_gpt_part(fb_storage_t *stor, const char *name, const struct boot_log_partition *part,
+                        EFI_BLOCK_IO_PROTOCOL *bio, const char *type) {
     if (!name[0] || stor->part_count >= FB_MAX_GPT_PARTS) return 0;
     for (UINTN i = 0; i < stor->part_count; i++) {
         if (stor->parts[i].bio == bio || cstr_eq_ci(stor->parts[i].name, name)) return 0;
@@ -236,14 +236,16 @@ static int add_gpt_part(fb_storage_t *stor, const char *name, EFI_HANDLE handle,
         j++;
     }
     dst->name[j] = '\0';
-    dst->handle = handle;
+    dst->handle = part->handle;
     dst->bio = bio;
-    dst->size_bytes = size_bytes;
+    dst->media = *bio->Media;
+    dst->first_lba = part->hd->PartitionStart;
+    dst->size_bytes = part->hd->PartitionSize * bio->Media->BlockSize;
     dst->type = type;
     return 1;
 }
 
-enum { GPT_ENTRY_BYTES = 128, GPT_TABLE_BYTES = BOOT_LOG_GPT_ENTRIES * GPT_ENTRY_BYTES };
+enum { GPT_ENTRY_BYTES = sizeof(struct boot_gpt_entry), GPT_TABLE_BYTES = BOOT_GPT_BYTES };
 
 static int gpt_header_ok(EFI_BOOT_SERVICES *bs, UINT8 *hdr, const UINT8 *entries,
                          UINT64 current, UINT64 alternate, UINT64 table) {
@@ -286,32 +288,17 @@ static int full_type_matches(const UINT8 *entry, UINTN slot) {
 }
 
 static int matches_full_layout(const UINT8 *hdr, const UINT8 *entries,
-                               const EFI_BLOCK_IO_MEDIA *media, const struct boot_log_partition *esp) {
-    const UINT64 scale = 4096 / media->BlockSize;
-    const UINT64 blocks = media->LastBlock + 1;
-    /* Only native UFS LUN 0 v3 extends the original fixed-size image contract. */
-    if (blocks != Q8B_LUN_BLOCKS * scale) {
-        struct boot_log_media source = {.automatic = 1};
-        const UINT8 *data = entries + Q8B_DATA * GPT_ENTRY_BYTES;
-        if (media->BlockSize != 4096 || media->RemovableMedia || media->LastBlock > UINT32_MAX ||
-            !boot_log_namespace(esp, &source) || source.nvme || source.virtio ||
-            !boot_log_equal(hdr + 56, &q8b_ufs_disk_guid, sizeof(EFI_GUID)) ||
-            !boot_log_equal(data, &q8b_full[Q8B_DATA].type, sizeof(EFI_GUID))) return 0;
-    }
+                               const EFI_BLOCK_IO_MEDIA *media) {
+    UINT64 edges[Q8B_PARTITIONS + 1];
+    if (!boot_log_full_edges(media->BlockSize, media->LastBlock, edges) ||
+        rd_u64_le(hdr + 40) != edges[Q8B_EFI] || rd_u64_le(hdr + 48) != edges[Q8B_PARTITIONS] - 1 ||
+        !boot_log_equal(hdr + 56, &q8b_ufs_disk_guid, sizeof(EFI_GUID))) return 0;
 
-    /* Only the partition area rounds down. gpt_header_ok pins the backup to LastBlock. */
-    const UINT64 mib = 256 * scale;
-    const UINT64 aligned_end = blocks / mib * mib;
-    const UINT64 log_blocks = q8b_full[Q8B_LOG].blocks_4k * scale;
-    const UINT64 data_first = q8b_full[Q8B_DATA].first_4k * scale;
-    if (aligned_end <= data_first + log_blocks + mib ||
-        rd_u64_le(hdr + 40) != q8b_full[Q8B_EFI].first_4k * scale ||
-        rd_u64_le(hdr + 48) != aligned_end - mib - 1 || mem_is_zero16(hdr + 56))
-        return 0;
-    const UINT64 edges[Q8B_PARTITIONS + 1] = {
-        q8b_full[Q8B_EFI].first_4k * scale, q8b_full[Q8B_SYSTEM].first_4k * scale,
-        data_first, aligned_end - mib - log_blocks, aligned_end - mib
-    };
+    /* The old differential Data layout ended exactly one MiB before
+     * the physical end. Only APFS permits a fractional MiB beyond it. */
+    const UINT8 *data = entries + Q8B_DATA * GPT_ENTRY_BYTES;
+    if (!boot_log_equal(data, &q8b_full[Q8B_DATA].type, sizeof(EFI_GUID)) &&
+        media->LastBlock + 1 - edges[Q8B_PARTITIONS] != (1U << 20) / media->BlockSize) return 0;
     for (UINTN i = 0; i < Q8B_PARTITIONS; i++) {
         const UINT8 *entry = entries + i * GPT_ENTRY_BYTES;
         const struct q8b_partition *part = &q8b_full[i];
@@ -347,7 +334,10 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
     EFI_BOOT_SERVICES *bs = stor->bs;
     const EFI_BLOCK_IO_MEDIA media = *disk->Media;
     const UINT32 block = media.BlockSize;
-    if ((block != 512 && block != 4096) || !disk->ReadBlocks) return;
+    struct boot_log_media source = {.automatic = 1};
+    if ((block != 512 && block != 4096) || !disk->ReadBlocks || media.RemovableMedia ||
+        esp->hd->PartitionNumber != 1 || !boot_log_namespace(esp, &source) || source.nvme ||
+        (!source.virtio && (block != 4096 || media.LastBlock > UINT32_MAX))) return;
     const UINT64 scale = 4096 / block;
     const UINT64 last = media.LastBlock;
     const UINTN bytes = block + GPT_TABLE_BYTES;
@@ -360,9 +350,8 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
     if (q8b_io_buffer(bs, stride + bytes, alignment, &base, &buffer) != EFI_SUCCESS) return;
     UINT8 *hdr = buffer, *entries = hdr + block, *mirror = hdr + stride;
     const UINT64 backup = last - GPT_TABLE_BYTES / block;
-    const UINT32 id = media.MediaId;
-    if (disk->ReadBlocks(disk, id, 1, bytes, hdr) != EFI_SUCCESS ||
-        disk->ReadBlocks(disk, id, backup, bytes, mirror) != EFI_SUCCESS ||
+    if (boot_log_disk_read(disk, &media, 1, bytes, hdr) != EFI_SUCCESS ||
+        boot_log_disk_read(disk, &media, backup, bytes, mirror) != EFI_SUCCESS ||
         !gpt_header_ok(bs, hdr, entries, 1, last, 2) ||
         !gpt_header_ok(bs, mirror + GPT_TABLE_BYTES, mirror, last, 1, backup) ||
         !boot_log_equal(hdr + 40, mirror + GPT_TABLE_BYTES + 40, 32) ||
@@ -371,7 +360,7 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
     const UINT64 first_usable = rd_u64_le(hdr + 40), last_usable = rd_u64_le(hdr + 48);
     if (first_usable < 2 + GPT_TABLE_BYTES / block || last_usable >= backup || first_usable > last_usable)
         goto done;
-    const int full = matches_full_layout(hdr, entries, &media, esp);
+    const int full = matches_full_layout(hdr, entries, &media);
     const int legacy = !full && legacy_layout(entries, scale);
     /* Match each HD() to its actual entry on the ESP's parent, including
      * media geometry. Any duplicate or stale handle invalidates the scan. */
@@ -400,9 +389,11 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
         const char *type = is_esp ? "vfat" : "raw";
         if (full && hd->PartitionNumber == Q8B_DATA + 1 &&
             boot_log_equal(entry, &q8b_full[Q8B_DATA].type, sizeof(EFI_GUID))) type = "apfs";
-        if (!add_gpt_part(stor, name, part.handle, io, hd->PartitionSize * block, type)) goto ambiguous;
+        if (!add_gpt_part(stor, name, &part, io, type)) goto ambiguous;
         if (is_esp && (full || legacy)) stor->part_efi = io;
         if (full && hd->PartitionNumber == Q8B_SYSTEM + 1) stor->part_userdata = io;
+        /* These are the two existing Linux userdata extents. They never
+         * determine the Data or log boundary of a four-partition disk. */
         if (legacy && boot_log_equal(entry, &linux_type, sizeof(EFI_GUID)) &&
             ((hd->PartitionNumber == 2 && entry_matches(entry, "userdata", &q8b_userdata_guid,
                                                         131328 * scale, 31114752 * scale)) ||
@@ -410,8 +401,11 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
                                                         23658752 * scale, 7587328 * scale))))
             stor->part_userdata = io;
     }
-    if (stor->part_efi) stor->lun0_disk = disk;
-    else stor->part_userdata = NULL;
+    if (stor->part_efi) {
+        stor->lun0_disk = disk;
+        stor->lun0_media = media;
+        stor->legacy_earlylog = legacy && !source.virtio && stor->part_userdata;
+    } else stor->part_userdata = NULL;
     goto done;
 
 ambiguous:
@@ -552,6 +546,19 @@ void fb_storage_list_partitions(void *user, fb_part_emit_fn emit, void *emit_ctx
     }
 }
 
+/* The partition and its parent must still be the media on which the two
+ * matching GPTs and HD() extents were observed. */
+static const fb_gpt_part_t *live_partition(const fb_storage_t *stor, const EFI_BLOCK_IO_PROTOCOL *io) {
+    if (!io || !stor->lun0_disk ||
+        boot_log_media_status(stor->lun0_disk->Media, &stor->lun0_media) != EFI_SUCCESS) return NULL;
+    for (UINTN i = 0; i < stor->part_count; ++i) {
+        const fb_gpt_part_t *part = &stor->parts[i];
+        if (part->bio == io && boot_log_media_status(io->Media, &part->media) == EFI_SUCCESS)
+            return part;
+    }
+    return NULL;
+}
+
 /* The flash and erase callbacks share the same write policy. getvar
  * retains the legacy EFI and userdata aliases even on a recovery ESP. */
 static EFI_BLOCK_IO_PROTOCOL *update_target(fb_storage_t *stor, const char *target) {
@@ -564,18 +571,10 @@ static EFI_BLOCK_IO_PROTOCOL *update_target(fb_storage_t *stor, const char *targ
         fb_gpt_part_t *system = find_gpt_part(stor, target);
         if (system && system->bio == stor->part_userdata) io = system->bio;
     }
-    if (!io || !io->WriteBlocks || !io->Media || !io->Media->MediaPresent ||
-        !io->Media->LogicalPartition || io->Media->ReadOnly) return NULL;
-    const EFI_BLOCK_IO_MEDIA *media = io->Media;
-    if ((media->BlockSize != 4096 && media->BlockSize != 512) ||
-        media->LastBlock >= UINT64_MAX / media->BlockSize) return NULL;
-    const EFI_BLOCK_IO_MEDIA *parent = stor->lun0_disk ? stor->lun0_disk->Media : NULL;
-    if (!parent || !parent->MediaPresent || parent->ReadOnly || parent->BlockSize != media->BlockSize)
-        return NULL;
-    fb_gpt_part_t *part = find_gpt_part(stor, target);
-    if (!part && io == stor->part_userdata) part = find_gpt_part(stor, "macos-system");
-    if (part && (part->bio != io || part->size_bytes != (media->LastBlock + 1) * media->BlockSize))
-        return NULL;
+    const fb_gpt_part_t *part = live_partition(stor, io);
+    if (!part || !io->WriteBlocks || io->Media->ReadOnly || stor->lun0_disk->Media->ReadOnly) return NULL;
+    const fb_gpt_part_t *named = find_gpt_part(stor, target);
+    if (named && named != part) return NULL;
     return io;
 }
 
@@ -608,12 +607,17 @@ static int update_partition(fb_storage_t *stor, const char *target, const UINT8 
     }
     if (is_esp) fb_storage_close(stor);
     for (UINTN off = 0; off < size; off += chunk) {
+        if (update_target(stor, target) != io) {
+            status = BOOT_LOG_MEDIA_CHANGED;
+            break;
+        }
         UINTN step = size - off < chunk ? size - off : chunk;
         if (erase) __builtin_memset(buffer, 0, step);
         else __builtin_memcpy(buffer, data + off, step);
         status = io->WriteBlocks(io, id, off / block, step, buffer);
         if (status != EFI_SUCCESS) break;
     }
+    if (status == EFI_SUCCESS && !live_partition(stor, io)) status = BOOT_LOG_MEDIA_CHANGED;
     if (status == EFI_SUCCESS && io->FlushBlocks) status = io->FlushBlocks(io);
     stor->bs->FreePool(base);
     if (is_esp && stor->sfs) (void)stor->sfs->OpenVolume(stor->sfs, &stor->root);
@@ -659,6 +663,26 @@ int fb_storage_flash_target(void *user, const char *target, const uint8_t *data,
     return update_partition(stor, target, data, size, 0, err, err_cap);
 }
 
+/* The early logger occupies the gap after the primary GPT and before the
+ * ESP. Its erase operation belongs only to the two legacy userdata layouts.
+ * The macos-system alias alone never grants access to this raw write. */
+static int earlylog_window(fb_storage_t *stor, int erase, UINT64 *first, UINT64 *limit) {
+    const fb_gpt_part_t *esp = live_partition(stor, stor->part_efi);
+    if (!esp) return 0;
+    const UINT32 sector = stor->lun0_media.BlockSize;
+    const UINT64 scale = 4096 / sector;
+    *first = 16 * scale;
+    *limit = esp->first_lba;
+    if (*first < 2 + GPT_TABLE_BYTES / sector || *limit != 256 * scale ||
+        *limit > stor->lun0_media.LastBlock + 1) return 0;
+    if (!erase) return 1;
+    if (!stor->legacy_earlylog || sector != 4096 || stor->lun0_disk->Media->ReadOnly ||
+        !stor->lun0_disk->WriteBlocks) return 0;
+    const fb_gpt_part_t *userdata = live_partition(stor, stor->part_userdata);
+    return userdata && userdata == find_gpt_part(stor, "userdata") &&
+           userdata->first_lba + userdata->media.LastBlock + 1 == stor->lun0_media.LastBlock + 1 - 256;
+}
+
 int fb_storage_erase_target(void *user, const char *target, char *err, size_t err_cap) {
     fb_storage_t *stor = (fb_storage_t *)user;
     if (cstr_eq_ci(target, "bootfail")) {
@@ -677,9 +701,8 @@ int fb_storage_erase_target(void *user, const char *target, char *err, size_t er
     if (cstr_eq_ci(target, "earlylog")) {
         /* The legacy 4K logger owns only LBA 16..255, before the ESP. */
         EFI_BLOCK_IO_PROTOCOL *disk = stor->lun0_disk;
-        if (!disk || !disk->Media || disk->Media->BlockSize != 4096 || !disk->Media->MediaPresent ||
-            disk->Media->LastBlock != Q8B_LUN_BLOCKS - 1 || disk->Media->ReadOnly || !disk->WriteBlocks ||
-            !stor->part_efi || !stor->part_userdata || !find_gpt_part(stor, "userdata")) {
+        UINT64 first, limit;
+        if (!earlylog_window(stor, 1, &first, &limit)) {
             set_err(err, err_cap, "earlylog erase unavailable");
             return -1;
         }
@@ -690,11 +713,13 @@ int fb_storage_erase_target(void *user, const char *target, char *err, size_t er
         }
         for (UINTN i = 0; i < 4096; i++) ((UINT8 *)zero)[i] = 0;
         EFI_STATUS st = EFI_SUCCESS;
-        const UINT32 id = disk->Media->MediaId;
-        for (UINT64 lba = 16; lba <= 255; lba++) {
-            st = disk->WriteBlocks(disk, id, lba, 4096, zero);
+        for (UINT64 lba = first; lba < limit; lba++) {
+            st = boot_log_media_status(disk->Media, &stor->lun0_media);
+            if (st != EFI_SUCCESS) break;
+            st = disk->WriteBlocks(disk, stor->lun0_media.MediaId, lba, 4096, zero);
             if (st != EFI_SUCCESS) break;
         }
+        if (st == EFI_SUCCESS) st = boot_log_media_status(disk->Media, &stor->lun0_media);
         if (st == EFI_SUCCESS && disk->FlushBlocks) st = disk->FlushBlocks(disk);
         stor->bs->FreePool(pool);
         if (st != EFI_SUCCESS) {
@@ -748,9 +773,8 @@ int fb_storage_oem_cmd(void *user, const char *args, fb_info_fn info, void *info
             set_err(err, err_cap, "lun0 BlockIO not found");
             return -1;
         }
-        /* The system alias on a resized v3 disk does not identify a legacy log. */
-        if (disk->Media->BlockSize == 4096 && disk->Media->LastBlock != Q8B_LUN_BLOCKS - 1 &&
-            !find_gpt_part(stor, "userdata")) {
+        UINT64 lba, limit;
+        if (!earlylog_window(stor, 0, &lba, &limit)) {
             set_err(err, err_cap, "earlylog read unavailable");
             return -1;
         }
@@ -759,8 +783,7 @@ int fb_storage_oem_cmd(void *user, const char *args, fb_info_fn info, void *info
             set_err(err, err_cap, "cannot allocate aligned log buffer");
             return -1;
         }
-        const UINT64 lba = 16 * (4096 / disk->Media->BlockSize);
-        EFI_STATUS st = disk->ReadBlocks(disk, disk->Media->MediaId, lba, 4096, buffer);
+        EFI_STATUS st = boot_log_disk_read(disk, &stor->lun0_media, lba, 4096, buffer);
         if (st != EFI_SUCCESS) {
             stor->bs->FreePool(pool);
             set_err(err, err_cap, "read LBA 16 failed");

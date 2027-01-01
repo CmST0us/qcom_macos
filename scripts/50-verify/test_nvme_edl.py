@@ -10,8 +10,8 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
 import build_cli
-import nvme_edl
 import q8b_edl
+import storage_firehose
 
 
 class NvmeTransportTests(unittest.TestCase):
@@ -33,7 +33,7 @@ class NvmeTransportTests(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def session(self):
-        return nvme_edl.NvmeFirehose(self.work / "edl", self.work / "loader", location=self.port)
+        return storage_firehose.NvmeFirehose(self.work / "edl", self.work / "loader", location=self.port)
 
     def command(self, args, timeout, *, pass_fds=()):
         self.assertEqual(args[3:7], ["--memory", "Nvme", "--slot", "0"])
@@ -81,7 +81,7 @@ class NvmeTransportTests(unittest.TestCase):
         self.assertNotIn("write-sector", self.calls)
 
     def test_write_binds_the_opened_source_to_the_file_before_probe(self):
-        write = q8b_edl.Firehose.write
+        write = q8b_edl.FirehoseSession.write
 
         def replace():
             other = self.work / "replacement"
@@ -107,7 +107,7 @@ class NvmeTransportTests(unittest.TestCase):
             with self.subTest(when=when), self.session() as session:
                 self.calls.clear()
                 session.probe(self.work)
-                with patch.object(q8b_edl, "_run", probe), patch.object(q8b_edl.Firehose, "write", before_open):
+                with patch.object(q8b_edl, "_run", probe), patch.object(q8b_edl.FirehoseSession, "write", before_open):
                     with self.assertRaises(q8b_edl.FirehoseError):
                         session.write(1, self.source)
                 self.assertEqual(self.calls, ["read-sector", "read-sector"])
@@ -160,18 +160,23 @@ class NvmeTransportTests(unittest.TestCase):
         trace = self.command([None] * 3 + ["--memory", "Nvme", "--slot", "0"] + [None] * 6 +
                              ["read-sector", "0", "1", self.work / "fake", "--lun", "0"], 1)
         with self.assertRaises(q8b_edl.FirehoseError):
-            nvme_edl._nvme_receipt(trace + b"Failed to get the block size for the namespace 1\n", 0, 1, False)
+            storage_firehose._nvme_receipt(trace + b"Failed to get the block size for the namespace 1\n", 0, 1, False)
 
     def test_commands_keep_probe_and_deployment_separate(self):
-        for args, expected in ((["nvme-probe"], []), (["nvme-update"], ["--dry-run"]),
-                               (["nvme-install", "--location", "0x20120000", "--yes"],
-                                ["--location", "0x20120000", "--yes"])):
+        with patch.object(build_cli, "show_command") as show:
+            build_cli.dispatch(["nvme-probe", "--commands"], {})
+            probe = show.call_args.args[1]
+            self.assertEqual(probe.name, "nvme-probe")
+            self.assertIn("probe", probe.command)
+            self.assertEqual(probe.command.index("--loader") + 2, len(probe.command))
+        for action, flags in (("update", []), ("repair", []), ("install", ["--location", "0x20120000", "--yes"])):
             with patch.object(build_cli, "show_command") as show:
-                build_cli.dispatch([*args, "--commands"], {})
+                name = "nvme-" + action
+                build_cli.dispatch([name, *flags, "--commands"], {})
                 task = show.call_args.args[1]
-                self.assertEqual(task.name, args[0])
-                last_file = "--system" if args[0] == "nvme-update" else "--loader"
-                self.assertEqual(list(task.command[task.command.index(last_file) + 2:]), expected)
+                self.assertEqual(task.name, name)
+                expected = [action, "--storage", "nvme", "--transport", "edl"]
+                self.assertEqual(list(task.command[task.command.index(action):]), expected + (flags or ["--dry-run"]))
         with self.assertRaisesRegex(ValueError, "separately"):
             build_cli.dispatch(["build", "nvme-install"], {})
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 from display_log_decoder import FIXED_WINDOW_ARGS
-from ufs_layout import FULL
+from ufs_layout import ALIGN, LOG_BLOCKS
 
 AUTO_DISK_ARG = "q8b-disk=auto"
 NVME_ARG = "q8b-nvme=1"
@@ -254,7 +254,7 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     if any(word.partition("=")[0] in NETWORK_KEYS and word not in NETWORK_ARGS for word in words):
         raise SystemExit("Invalid resident network option")
     if gpu_mode == 4 and not legacy:
-        storage = f"q8b-apfs=1 log-reserve={FULL.log_reserve_mib}"
+        storage = f"q8b-apfs=1 log-reserve={LOG_BLOCKS // ALIGN}"
         forbidden.add("data-init-empty")
     else:
         storage = "data-init-empty=1 log-reserve=1024"

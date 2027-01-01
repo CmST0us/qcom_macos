@@ -1,4 +1,4 @@
-"""Single-board Q8B LUN 0 transport for the standalone edl-ng v1.6.0 bundle."""
+"""Q8B USB ownership, edl-ng exchanges and the archived UFS installer transport."""
 import fcntl
 import json
 import os
@@ -13,8 +13,6 @@ import threading
 from xml.parsers.expat import ExpatError
 
 
-BLOCK = 4096
-TOTAL = 31_246_336
 _SYSFS = Path(os.sep, "sys", "bus", "usb", "devices")
 # All copies of the installer must contend on the same inode, even with different TMPDIRs.
 _LOCK = Path(os.sep, "tmp", "q8b-edl.lock")
@@ -91,22 +89,6 @@ def _unique(pairs):
     return result
 
 
-def _storage(payload):
-    try:
-        info = json.loads(payload, object_pairs_hook=_unique)["storage_info"]
-        size, count = info["block_size"], info["total_blocks"]
-        serial = info["serial_num"]
-        memory = info["mem_type"]
-    except (ValueError, TypeError, KeyError, RecursionError):
-        raise FirehoseError("Invalid Firehose storage_info") from None
-    if (type(size) is not int or size != BLOCK or type(count) is not int or count != TOTAL
-            or not isinstance(memory, str) or memory.upper() != "UFS"):
-        raise FirehoseError("Expected UFS LUN 0 with 31246336 blocks of 4096 bytes")
-    if type(serial) is not int or not 0 < serial < (1 << 63):
-        raise FirehoseError("Missing UFS identity")
-    return serial, BLOCK
-
-
 _DEBUG = re.compile(r"(?:[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} )?\[DEBUG\] (.*)")
 _STORAGE = "DEVPRG LOG: INFO: "
 _CONFIG_ACK = "Configure command ACKed."
@@ -117,7 +99,7 @@ _WRITE_RAW = "Program command ACKed, raw mode enabled."
 _REENUMERATED = "Connecting to re-enumerated device in Firehose mode..."
 
 
-def _receipt(output, lba, blocks, writing, *, memory="UFS", storage=_storage):
+def _receipt(output, lba, blocks, writing, *, memory, storage):
     # edl-ng may exit successfully after a missing read ACK or a geometry fallback.
     # Accept only the library's own ordered debug records, never a DEVPRG echo.
     events = []
@@ -175,16 +157,8 @@ def _receipt(output, lba, blocks, writing, *, memory="UFS", storage=_storage):
     return serial, reenumerated
 
 
-def _bounds(lba, blocks):
-    if type(lba) is not int or type(blocks) is not int or lba < 0 or blocks <= 0 or lba + blocks > TOTAL:
-        raise ValueError("Invalid Q8B LUN 0 sector range")
-
-
-class Firehose:
-    """Use one context per installation. The caller owns the plan and immutable source files."""
-
-    _sector_size = BLOCK
-    _check_range = staticmethod(_bounds)
+class FirehoseSession:
+    """One exclusive USB connection. The selected transport supplies native bounds and receipts."""
 
     def __init__(self, edl: Path, loader: Path, *, location=None):
         self._edl = edl.absolute()
@@ -243,10 +217,7 @@ class Firehose:
             raise FirehoseError("A valid exclusive Firehose context is required")
 
     def _transfer(self, lba, blocks, path, *, source_fd=None):
-        args = [self._edl, "--loader", self._loader, "--memory", "UFS"]
-        return self._exchange(args, lba, blocks, path, source_fd, _receipt)
-
-    def _exchange(self, args, lba, blocks, path, source_fd, receipt):
+        args = [self._edl, "--loader", self._loader, *self._memory_args]
         self._failed = True
         self._check_device()
         writing = source_fd is not None
@@ -258,7 +229,7 @@ class Firehose:
         output = _run([*args, "--vid", "05c6", "--pid", "9008", "--loglevel", "Debug",
                        *command, path.absolute(), "--lun", "0"],
                       120 + blocks * self._sector_size // (1 << 20), pass_fds=fds)
-        serial, reenumerated = receipt(output, lba, blocks, writing)
+        serial, reenumerated = self._parse_receipt(output, lba, blocks, writing)
         self._check_device(reenumerated=reenumerated)
         if self._serial is not None and serial != self._serial:
             raise FirehoseError("Storage identity changed during EDL session")
@@ -307,3 +278,41 @@ class Firehose:
                 or before.st_ctime_ns != after.st_ctime_ns or before.st_mtime_ns != after.st_mtime_ns):
             raise FirehoseError("Source changed during Firehose write")
         self._failed = False
+
+
+class Firehose(FirehoseSession):
+    """Compatibility entry point for install-ufs.py and its fixed-layout XML archive."""
+
+    _sector_size = 4096
+    _memory_args = ("--memory", "UFS")
+
+    @staticmethod
+    def _check_range(lba, blocks):
+        from legacy_ufs import FULL
+
+        if (type(lba) is not int or type(blocks) is not int or lba < 0 or blocks <= 0
+                or lba + blocks > FULL.total):
+            raise ValueError("Invalid Q8B LUN 0 sector range")
+
+    @classmethod
+    def _storage(cls, payload):
+        from legacy_ufs import FULL
+
+        try:
+            info = json.loads(payload, object_pairs_hook=_unique)["storage_info"]
+            size, count = info["block_size"], info["total_blocks"]
+            serial = info["serial_num"]
+            memory = info["mem_type"]
+            lun = info.get("lun", 0)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise FirehoseError("Invalid Firehose storage_info") from None
+        if (type(size) is not int or size != cls._sector_size or type(count) is not int or count != FULL.total
+                or type(lun) is not int or lun != 0 or not isinstance(memory, str) or memory.upper() != "UFS"):
+            raise FirehoseError("UFS LUN 0 geometry differs from the archived installation layout")
+        if type(serial) is not int or not 0 < serial < (1 << 63):
+            raise FirehoseError("Missing UFS identity")
+        return serial, size
+
+    @classmethod
+    def _parse_receipt(cls, output, lba, blocks, writing):
+        return _receipt(output, lba, blocks, writing, memory="UFS", storage=cls._storage)
