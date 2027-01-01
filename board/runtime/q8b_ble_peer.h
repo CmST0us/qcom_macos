@@ -6,6 +6,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __OBJC__
+#import <CoreBluetooth/CoreBluetooth.h>
+#include <uuid/uuid.h>
+
+// CoreBluetooth takes the canonical UUID byte order, opposite to AD and ATT.
+static inline CBUUID *q8b_ble_uuid(const uint8_t little_endian[16]) {
+    uuid_t bytes;
+    for (size_t i = 0; i < sizeof bytes; ++i) bytes[i] = little_endian[sizeof bytes - 1 - i];
+    return [CBUUID UUIDWithNSUUID:[[NSUUID alloc] initWithUUIDBytes:bytes]];
+}
+#endif
+
 enum { Q8B_BLE_NONCE_SIZE = 16 };
 
 // 85E02EA3-08B2-400B-9BB3-902D5D39BFFA. Look for a 16-byte entry in
@@ -20,7 +32,7 @@ static const uint8_t q8b_ble_service_uuid_le[16] = {
 //   Read By Type Response  09 12 <nonzero handle LE16> <16 opaque bytes>
 //   Write Request          12 <same handle LE16> <same bytes in order>
 //   Write Response         13
-// CoreBluetooth exposes values and offsets. The central checks the actual
+// CoreBluetooth exposes values and offsets. The USB central checks the actual
 // opcodes, lengths and final response before disconnecting.
 static const uint8_t q8b_ble_characteristic_uuid_le[16] = {
     0xfa, 0xbf, 0x39, 0x5d, 0x2d, 0x90, 0xb3, 0x9b,

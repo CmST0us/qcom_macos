@@ -1,26 +1,29 @@
 // SPDX-License-Identifier: MIT
-// The early H4 relay owns USB. The launchd job checks networking separately.
+// The mount task starts the USB H4 relay. Diagnostic images also run a job.
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
-#include "q8b_login_trial.h"
 #include "q8b_radio_trial.h"
 #include "q8b_btusb.h"
 #include "q8b_bt_h4.h"
-#include "q8b_bt_compat.h"
 #include "q8b_btusb_internal.h"
 #include "../package/Q8BBtAddress.h"
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#if !Q8B_H4_RELAY_ONLY
+#include <pthread.h>
+#include "q8b_bt_compat.h"
 #include "q8b_radio_net.h"
 #include "q8b_radio_cw.h"
 #include "q8b_cw_log.h"
+extern int q8b_bt_publish(uint64_t interface_id);
+extern void q8b_bt_observe(unsigned seconds, const volatile sig_atomic_t *cancel, uint64_t ready_ms);
+#endif
 
 extern const uint8_t mtk_fw_bt[];
 extern const unsigned mtk_fw_bt_len;
@@ -28,8 +31,6 @@ extern const uint8_t ax210_fw_bt_sfi[];
 extern const unsigned ax210_fw_bt_sfi_len;
 extern const uint8_t ax210_fw_bt_ddc[];
 extern const unsigned ax210_fw_bt_ddc_len;
-extern int q8b_bt_publish(uint64_t interface_id);
-extern void q8b_bt_observe(unsigned seconds, const volatile sig_atomic_t *cancel, uint64_t ready_ms);
 static volatile sig_atomic_t stop_requested;
 static int report_error;
 
@@ -63,6 +64,12 @@ void q8b_radio_note(const char *format, ...)
         __atomic_store_n(&report_error, errno, __ATOMIC_RELAXED);
 }
 
+static uint64_t uptime(void)
+{
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_SEC;
+}
+
+#if !Q8B_H4_RELAY_ONLY
 static void *network(void *unused)
 {
     (void)unused;
@@ -91,11 +98,6 @@ static void *corewlan(void *context)
         q8b_cw_log(&stop_requested, deadline);
     }
     return NULL;
-}
-
-static uint64_t uptime(void)
-{
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_SEC;
 }
 
 static void *commission_wifi(void *unused)
@@ -169,29 +171,7 @@ static int usb_bluetooth(unsigned seconds, struct q8b_radio_options options)
     }
     return rc;
 }
-
-static bool nvme_resident_radio_boot(void)
-{
-    char args[2048];
-    size_t size = sizeof args;
-    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size > sizeof args ||
-        strnlen(args, size) != size - 1)
-        return false;
-    bool nvme = false, apfs = false, persist2 = false, radio = false, usb = false;
-    char *cursor = args, *value;
-    while ((value = strsep(&cursor, " \t\r\n"))) {
-        const char *key = strsep(&value, "=");
-        if (!strcmp(key, "q8b-ram") || !strcmp(key, "autoreset") || !strcmp(key, "q8s") ||
-            !strcmp(key, "data-reset") || !strcmp(key, "data-init-empty"))
-            return false;
-        if (!strcmp(key, "q8b-nvme")) { if (nvme || !value || strcmp(value, "1")) return false; nvme = true; }
-        else if (!strcmp(key, "q8b-apfs")) { if (apfs || !value || strcmp(value, "1")) return false; apfs = true; }
-        else if (!strcmp(key, "data-persist")) { if (persist2 || !value || strcmp(value, "2")) return false; persist2 = true; }
-        else if (!strcmp(key, "q8b-radio")) { if (radio || !value || strcmp(value, "1")) return false; radio = true; }
-        else if (!strcmp(key, "q8b-usb")) { if (usb || !value || strcmp(value, "1")) return false; usb = true; }
-    }
-    return nvme && apfs && persist2 && radio && usb;
-}
+#endif
 
 static int h4_bluetooth(unsigned seconds)
 {
@@ -201,15 +181,20 @@ static int h4_bluetooth(unsigned seconds)
     signal(SIGTERM, stop);
     signal(SIGINT, stop);
     q8b_radio_note("[q8b-bt] relay=1");
-    const unsigned min_uptime = seconds ? 18u : 6u;
-    while (!stop_requested && uptime() < min_uptime) usleep(50000);
+    while (seconds && !stop_requested && uptime() < 18) usleep(50000);
+    // Try immediately. On an early mount, allow the xHCI worker and its hub
+    // to enumerate through the previous six-second startup point.
+    uint64_t open_deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2ull * NSEC_PER_SEC;
+    if (seconds) open_deadline = 75ull * NSEC_PER_SEC;
+    else if (open_deadline < 6ull * NSEC_PER_SEC) open_deadline = 6ull * NSEC_PER_SEC;
     struct q8b_btusb bt = {0};
     struct q8b_btusb_setup setup = {0};
     int rc = -ENODEV;
     while (!stop_requested && (!seconds || uptime() + 35 < seconds)) {
         rc = q8b_btusb_open(&bt);
-        if (bt.open_cleanup_error || (rc != -ENODEV && rc != -EBUSY) || uptime() >= 75) break;
-        usleep(seconds ? 2000000 : 500000);
+        if (bt.open_cleanup_error || (rc != -ENODEV && rc != -EBUSY) ||
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= open_deadline) break;
+        usleep(seconds ? 2000000 : 250000);
     }
     if (rc) return rc;
     bt.cancel = &stop_requested;
@@ -230,10 +215,10 @@ static int h4_bluetooth(unsigned seconds)
         q8b_radio_note("[q8b-bt] system=reopen rc=%d", rc);
     }
     if (!rc) {
-        uint64_t begin = now_ms(&bt);
+        uint64_t begin = seconds ? now_ms(&bt) : 0;
         rc = q8b_btusb_resume_hci(&bt, &setup);
         q8b_radio_note("[q8b-bt] system=resume rc=%d stage=%s", rc, setup.stage);
-        if (!rc) {
+        if (!rc && seconds) {
             uint64_t resumed = now_ms(&bt);
             int control_rc;
             int check = q8b_btusb_check_version(&bt, &setup.version, false, &control_rc);
@@ -276,7 +261,8 @@ static int h4_bluetooth(unsigned seconds)
     q8b_radio_note("[q8b-bt] system=h4 rc=%d hci=%u vendor=%u", rc, setup.version.hci,
                    setup.version.manufacturer);
     if (!rc) {
-        if (stop_requested || __atomic_load_n(&report_error, __ATOMIC_RELAXED) ||
+        // Only the timed trial requires the diagnostic sysctl to be available.
+        if (stop_requested || (seconds && __atomic_load_n(&report_error, __ATOMIC_RELAXED)) ||
             write(STDOUT_FILENO, "R", 1) != 1) rc = -EIO;
         close(STDOUT_FILENO);
         if (!rc) {
@@ -296,9 +282,11 @@ static int h4_bluetooth(unsigned seconds)
     }
     int closed = q8b_btusb_close(&bt);
     if (!rc) rc = closed;
-    return rc ?: __atomic_load_n(&report_error, __ATOMIC_RELAXED);
+    if (!rc && seconds) rc = __atomic_load_n(&report_error, __ATOMIC_RELAXED);
+    return rc;
 }
 
+#if !Q8B_H4_RELAY_ONLY
 static int run(unsigned seconds, struct q8b_radio_options options)
 {
     signal(SIGTERM, stop);
@@ -352,25 +340,22 @@ static int preload(bool auto_usb)
         rc = q8b_bt_publish(result.interface_id);
     return rc || !result.interface_id || __atomic_load_n(&report_error, __ATOMIC_RELAXED) ? 3 : 0;
 }
+#endif
 
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        enum q8b_login_volume volume;
-        unsigned seconds = q8b_login_trial_options(&volume);
-        const bool resident_nvme = !seconds && nvme_resident_radio_boot();
-        if ((!seconds || volume == Q8B_RESUME_UFS) && !resident_nvme) return 64;
-        char args[2048];
-        size_t size = sizeof args;
         struct q8b_radio_options options;
-        if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size > sizeof args ||
-            strnlen(args, size) != size - 1 || !q8b_radio_args(args, &options))
-            return 64;
-        if (argc == 2 && !strcmp(argv[1], "--preload") && options.wmt_only && !resident_nvme && uptime() < 30)
+        if (!q8b_radio_boot(&options)) return 64;
+        if (argc == 2 && !strcmp(argv[1], "--relay") && options.h4 && (options.resident || uptime() < 30))
+            return h4_bluetooth(options.seconds) ? 3 : 0;
+#if !Q8B_H4_RELAY_ONLY
+        if (options.resident)
+            return argc == 1 && options.commissioning ? commission_networks(options) : 64;
+        if (argc == 2 && !strcmp(argv[1], "--preload") && options.wmt_only && uptime() < 30)
             return preload(options.auto_usb);
-        if (argc == 2 && !strcmp(argv[1], "--relay") && options.h4 && (resident_nvme || uptime() < 30))
-            return h4_bluetooth(resident_nvme ? 0 : seconds) ? 3 : 0;
-        if (resident_nvme) return argc == 1 ? commission_networks(options) : 64;
-        return argc == 1 ? run(seconds, options) : 64;
+        if (argc == 1) return run(options.seconds, options);
+#endif
+        return 64;
     }
 }

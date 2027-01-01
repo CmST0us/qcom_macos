@@ -88,7 +88,8 @@ def _board_fields(layout: str, profile: str) -> dict[str, str]:
     return fields
 
 
-BOARD_KEYS = {"Q8B_TARGET_NAME", "Q8B_FLASH_LAYOUT", "Q8B_BOOT_PROFILE", "Q8B_NETWORK",
+CAPABILITY_KEYS = {"Q8B_NETWORK", "Q8B_BLUETOOTH"}
+BOARD_KEYS = {"Q8B_TARGET_NAME", "Q8B_FLASH_LAYOUT", "Q8B_BOOT_PROFILE", *CAPABILITY_KEYS,
               *_board_fields("standalone", "adreno-metal")}
 
 
@@ -153,9 +154,10 @@ def parse_kv_config(path: Path) -> dict[str, str]:
         fields = {"Q8B_BOOT_MODE": "auto", "Q8B_ESP_SIZE_MIB": "512", "Q8B_WANT_DATA_RAMDISK": "0"}
     else:
         fields = _board_fields(layout, profile)
-    if cfg.get("Q8B_NETWORK", "0") not in ("0", "1"):
-        raise ValueError(f"{path}: Q8B_NETWORK must be 0 or 1")
-    unknown = cfg.keys() - selectors - fields.keys() - {"Q8B_NETWORK"}
+    for key in CAPABILITY_KEYS:
+        if cfg.get(key, "0") not in ("0", "1"):
+            raise ValueError(f"{path}: {key} must be 0 or 1")
+    unknown = cfg.keys() - selectors - fields.keys() - CAPABILITY_KEYS
     if unknown:
         raise ValueError(f"{path}: unknown keys for {profile}: {', '.join(sorted(unknown))}")
     # Compare canonical decimal strings directly so signs, padding and alternate

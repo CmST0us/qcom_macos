@@ -180,6 +180,9 @@ class UnixnuTests(unittest.TestCase):
             self.assertEqual(plan["esp"], "out/release/radxa-q8b-macos/esp.img")
             stage = next(row for row in plan["tasks"] if row["name"] == "stage")
             self.assertIn("--network", stage["command"])
+            self.assertIn("--bluetooth", stage["command"])
+            runtime = next(row for row in plan["tasks"] if row["name"] == "adreno-runtime")
+            self.assertIn("--bluetooth", runtime["command"])
             if storage != "both":
                 self.assertEqual(plan, json.loads(self.invoke("plan", storage + "-release",
                                                              "--backend", "docker", "--json")))

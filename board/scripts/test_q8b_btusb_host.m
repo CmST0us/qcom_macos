@@ -159,6 +159,7 @@ void q8b_radio_note(const char *format, ...)
     IOUSBHostCompletionHandler _completion;
 }
 @property BOOL fail;
+@property BOOL completeOnEnqueue;
 @property unsigned aborts;
 @property uint8_t address;
 - (void)complete:(IOReturn)status bytes:(NSUInteger)length;
@@ -183,6 +184,10 @@ void q8b_radio_note(const char *format, ...)
     }
     _packet = data;
     _completion = [handler copy];
+    if (_completeOnEnqueue) {
+        _completeOnEnqueue = NO;
+        [self complete:kIOReturnSuccess bytes:7];
+    }
     return YES;
 }
 
@@ -391,6 +396,22 @@ static void check_probe(int protocol, enum close_fault failure, int expected, co
     assert(notes == 4 && !strncmp(lines[3], prefix, strlen(prefix)));
 }
 
+static void check_first_bulk_read(void)
+{
+    start_case(Attached, Clean);
+    struct q8b_btusb bt = {0};
+    assert(!q8b_btusb_open(&bt));
+    Q8BBluetoothUSB *host = (__bridge Q8BBluetoothUSB *)bt.io.context;
+    PacketPipe *acl = (PacketPipe *)host->aclIn;
+    acl.completeOnEnqueue = YES;
+    uint8_t packet[Q8B_BTUSB_PACKET] = {0};
+    assert(bt.io.bulk(bt.io.context, true, packet, sizeof packet, 0) == 7 && packet[6] == 0x5a);
+    assert(bt.io.bulk(bt.io.context, true, packet, sizeof packet, 0) == -ETIMEDOUT);
+    [acl complete:kIOReturnSuccess bytes:9];
+    assert(bt.io.bulk(bt.io.context, true, packet, sizeof packet, 0) == 9 && packet[8] == 0x5a);
+    assert(!q8b_btusb_close(&bt) && acl.aborts == 1 && aborts == 2);
+}
+
 static void check_close(enum close_fault failure, bool resync_first, int expected)
 {
     start_case(Attached, failure);
@@ -582,6 +603,7 @@ int main(void)
         assert(!bt.io.context && opens == 1 && destroys == 1 && aborts == 1);
         start_case(Missing, Clean);
         assert(q8b_btusb_open(&bt) == -ENODEV && !bt.open_cleanup_error);
+        check_first_bulk_read();
         check_close(Clean, false, 0);
         check_close(FailedAbort, false, -ENODEV);
         check_close(AbortException, false, -EIO);

@@ -1534,3 +1534,18 @@ QEMU 使用 TCP 代替 USB，执行同一份[分区与写入逻辑](../firmware/
 | 22:24:07 | `QBH1 attempt=0x000000000f76612f ready=16 rounds=17 observed=15 data=2 hdr=0 uptime=32` |
 
 本轮回执覆盖系统初始化、Data、图形和 USB。此时的旧正式镜像仅带 `ethernet=1`，没有启用 PCIe 网卡。用户反馈 AX210 和 TC9563 均不可用。后续修复将网络能力与启动盘选择拆开。
+
+## AX210 在 UFS 常驻系统上的蓝牙接管与 BLE 读写
+
+2027-01-02，上海时间。Q8B 使用 128 GB UFS、Intel AX210 和 macOS 27.3 `26C5035r`。[通用板型](../configs/radxa-q8b-macos_defconfig) 独立选择 USB 蓝牙与 PCIe 网络。[中继](../board/runtime/q8b_radio.m) 由挂载助手启动，USB 识别实际控制器并在接口 0 收发。移除了常驻接管对 NVMe 和 Wi-Fi 的依赖。Bulk IN 在第一次提交前开启接收，避免同步完成的首包被丢弃。
+
+本轮在 EDL 更新 UFS LUN 0 的 EFI 分区（4 KiB LBA 256–131327）。装机版和正式版各回读 536,870,912 字节，摘要分别匹配，两次更新前后的 APFS 容器首块均逐字节一致。装机版使用正式版的蓝牙中继和系统组件，另带串口诊断内核和手动启动的 CoreBluetooth 客户端。
+
+| 启动 | 实机证据 |
+| --- | --- |
+| 装机版 `0f689e96` | 登录 Finder 后，从终端启动[中央设备客户端](../board/runtime/q8b_ble_central.m)，允许该终端使用蓝牙。CoreBluetooth 依次报告 `POWERED_ON`、`DISCOVERED`、`CONNECTED`、`READ bytes=16`、`WRITE_ACK`、`DISCONNECTED`、`PASS`。 |
+| 同一轮的测试 Mac | [CoreBluetooth 外设](../board/runtime/q8b_ble_peer.m) 依次报告 `READY`、`READ`、`PASS`，退出码 0。同一中央设备读到随机值，写回内容与本轮 16 字节完全一致。 |
+| 系统视图 | `system_profiler` 报告 `controller_state=attrib_on`、`controller_transport=UART`、`controller_chipset=THIRD_PARTY_DONGLE`。UART 对应系统的 H4 前端，底层使用网卡的 USB 接口。 |
+| 正式版 `0f6924ab` | 正式 EFI 恢复后只读串口。蓝牙 `ready=1 open=1 hci=13 vendor=2 tx=829 rx=1832 reset=1 version=1 fail=0`。Wi-Fi 在信道 11 自动加入，`joins=1 state=5 result=0 link=1 port=1`。TC9563 端口 1 为 1000 Mb/s。启动回执 `ready=9 rounds=10 observed=15 data=2 hdr=0 uptime=18`。 |
+
+正式 ESP SHA-256 为 `6cdc8ba0dbf707c8054fe6d9ca38792dc46fc871038b1f9c65c7dd427e7b7b42`，装机 ESP 为 `4b3012bc82a846b3c582ae61ae09cc7c6082f3d4c60d3282ecb31e6835fefd7f`。[复现命令](./ethernet-wifi-bluetooth.md#用-corebluetooth-验证-gatt-双向读写)使用项目专用服务。本轮验证的是 BLE 连接和 GATT 收发。键鼠配对、跨启动记忆与自动重连、耳机音频和通话仍待实机验证。

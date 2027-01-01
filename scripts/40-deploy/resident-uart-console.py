@@ -196,6 +196,15 @@ def lan_evidence(data):
     return report["stage"] != "path_changed" or report["probes"] > 0
 
 
+def bluetooth_evidence(text):
+    match = re.fullmatch(r"ready=([01]) open=([01]) hci=(\d{1,3}) vendor=(\d{1,5}) "
+                         r"tx=(\d{1,20}) rx=(\d{1,20}) reset=(\d{1,10}) version=(\d{1,10}) fail=(\d{1,10})", text)
+    if not match:
+        return False
+    _, _, hci, vendor, tx, rx, reset, version, fail = map(int, match.groups())
+    return hci < 256 and vendor < 65536 and max(tx, rx) < 1 << 64 and max(reset, version, fail) <= MAX_SEQ
+
+
 def radio_evidence(text):
     # _status verifies a successful trial. A resident sample can also report
     # failed initialization (stages 2/3), a failed scan submission or shutdown.
@@ -285,6 +294,7 @@ def net_evidence(text):
 
 
 WIRELESS_REPORTS = {
+    b"[q8b-bt]": bluetooth_evidence,
     b"[q8b-radio]": radio_evidence,
     b"[q8b-wlan]": wlan_evidence,
     b"[q8b-wifi-client]": wifi_client_evidence,
@@ -551,6 +561,8 @@ class Console:
         if receipt:
             return self.receipt(row, receipt)
         if not tagged:
+            if not self.tag and row.startswith(b"Q8B [q8b-bt] ") and wireless_evidence(row[4:]):
+                self.record(row)
             return
         tag, body = tagged.groups()
         prefix = b"Q8B " + tag + b" "

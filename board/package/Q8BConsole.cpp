@@ -26,6 +26,8 @@ extern "C" volatile uint32_t q8b_iris_frames[4], vt_paravirt_stage, vt_paravirt_
 #endif
 #ifdef Q8B_BUILD_RADIO
 extern "C" unsigned q8b_radio_status(char *, unsigned);
+extern "C" void q8b_bt_note(const char *);
+extern "C" unsigned q8b_bt_status(char *, unsigned);
 extern "C" unsigned q8b_wifi_status(char *, unsigned);
 extern "C" unsigned q8b_wifi_client_status(char *, unsigned);
 extern "C" unsigned q8b_lan_status(char *, unsigned);
@@ -198,6 +200,7 @@ void sendNetworkReceipt() {
     unsigned radio = 0;
     if (PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1 &&
         q8b_radio_status(row, sizeof row)) send();
+    if (q8b_bt_status(row, sizeof row)) send();
     if (q8b_lan_status(row, sizeof row)) send();
 }
 
@@ -609,6 +612,7 @@ void console(void *, wait_result_t) {
                 if (!failures && q8b_lan_status(message, sizeof message)) line(message);
 #ifdef Q8B_BOOT_BENCH
                 if (!failures && commissioning) {
+                    if (q8b_bt_status(message, sizeof message)) line(message);
                     if (q8b_wifi_status(message, sizeof message)) line(message);
                     if (q8b_wifi_client_status(message, sizeof message)) line(message);
                     sendNetworkReports();
@@ -676,6 +680,12 @@ extern "C" void q8b_nvme_early_message(const char *message) {
 // BootDiagExport has already checked the reporting process, printable bytes
 // and row length. Never do serial I/O from a sysctl handler.
 extern "C" void q8b_console_network_note(const char *row) {
+#ifdef Q8B_BUILD_RADIO
+    if (!strncmp(row, "[q8b-bt] ", 9)) {
+        q8b_bt_note(row + 9);
+        return;
+    }
+#endif
 #if defined(Q8B_BOOT_BENCH) && defined(Q8B_BUILD_RADIO)
     if (!commissioning) return;
     // Do not relay arbitrary helper output or free-form diagnostics.

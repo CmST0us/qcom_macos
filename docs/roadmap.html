@@ -506,11 +506,12 @@ const evidence = {
     result: "0f35b9ab 手动连接信道 64，en0 单次下行约 17.8 Mb/s、上行约 25.3 Mb/s。0f35b9ac 冷启自动连接信道 161。0f38c0bc 和 0f32135b 自动连接信道 64，四次主动扫描各返回 6 项，缓存峰值分别为 27 和 31 条。"
   },
   bt: {
-    title: "蓝牙控制器上电，外设待配对", kind: "部分验证",
-    fact: "第 186、188 轮系统 bluetoothd 经 H4 上电通过。第 187 轮 BLE 助手与宿主完成 GATT 读写，这两种启动模式各有独立证据。",
-    gap: "日常配对、重连、音频需分别验证。当前 H4 转发器仅接收 Command 和 ACL，通话还需补齐相应语音传输路径。",
-    refs: ["系统蓝牙 749–755|./milestones.md","传输类型 201–210|../board/runtime/q8b_bt_h4.c","验收定义 91–98|./ethernet-wifi-bluetooth.md"],
-    command: "make radio-verify CAPTURE_TAG=m3b-c3c1d3c6 RADIO_GOAL=system", result: "PASS · 系统控制器上电与 H4 通信。"
+    title: "AX210 已通过系统蓝牙和 BLE 双向读写", kind: "部分验证",
+    fact: "UFS 装机版由系统 CoreBluetooth 发现并连接测试 Mac，读出随机值并原样写回。正式版启动时 bluetoothd 已接管 AX210，Wi-Fi 同时自动重连，千兆有线已起链路。",
+    gap: "待验收实体键鼠配对、跨启动记忆与自动重连、耳机播放。当前 H4 转发器接收 Command 和 ACL，通话还需补齐语音传输路径。",
+    refs: ["真机记录|./milestones.md#ax210-在-ufs-常驻系统上的蓝牙接管与-ble-读写","中央设备|../board/runtime/q8b_ble_central.m","验收步骤|./ethernet-wifi-bluetooth.md#用-corebluetooth-验证-gatt-双向读写"],
+    command: "make ble-host-peer\n./build/radio/q8b-ble-peer --timeout 180",
+    result: "0f689e96 双端通过 16 字节读写并断开。0f6924ab 正式版报告 HCI 13、厂商 2、复位和版本查询各成功 1 次，初始化错误为 0。"
   },
   display: {
     title: "固定单屏和实体输入已验证", kind: "真机通过",

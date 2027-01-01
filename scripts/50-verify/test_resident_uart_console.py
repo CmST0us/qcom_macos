@@ -581,6 +581,16 @@ class ResidentUartConsoleTests(unittest.TestCase):
             self.assertFalse(console.keys)
             self.assertEqual(output.getvalue().count("账户已锁定"), 1)
 
+    def test_bluetooth_receipt_before_health_and_during_interactive_boot(self):
+        bt = "[q8b-bt] ready=1 open=1 hci=13 vendor=2 tx=40 rx=88 reset=1 version=1 fail=0"
+        self.replay(f"Q8B {bt}\r\nQ8B {FRESH}\r\n".encode())
+        self.assertIn(bt, self.log)
+        self.assertFalse(self.interactive)
+        self.replay(live(), row(bt), row(bt + " name=private"), row(bt.replace("hci=13", "hci=256")),
+                    row(bt.replace("rx=88", "rx=18446744073709551616")), "quit\n")
+        self.assertEqual(self.log.count("[q8b-bt]"), 1)
+        self.assertNotIn("private", self.log)
+
     def test_wireless_driver_heartbeats_and_failures(self):
         idle = ("[q8b-radio] stage=0 rc=0 scans=0 fail=0 bss=0 beacon=0 events=0 joins=0 state=0 "
                 "result=0 ch=0 link=0 port=0 ptk=0 eapol=0/0/0/0 tx=0 rx=0 freed=0 bad=0 mcu=0")

@@ -8,6 +8,25 @@
 
 系统通过 `/arm-io/wlan` 发布无线接口。`airportd` 负责原生扫描和连接，`awdl=1` 使系统可以启动 `wifip2pd`。登录前，`q8b-network` 按实际接口和类型补齐当前网络位置中缺失的服务，尊重已有手动配置和停用状态。DHCP、已知网络、服务优先级由 macOS 管理。串口只读输出启动时的驱动和链路摘要。
 
+## 正式系统的蓝牙
+
+板型的 `Q8B_BLUETOOTH=1` 配合 USB 主控制器启用蓝牙。Wi-Fi 和蓝牙各自由自己的总线枚举，启动盘选择由引导器处理。AX210 的 USB 设备 `8087:0032` 需要配置 1 才会发布接口 0。构建前将 `ibt-0041-0041.sfi` 和 `ibt-0041-0041.ddc` 放入 `dl/q8b-ax210/`。正式构建会[核对两份固件](../board/scripts/q8b_ax210_fw.py)，同时打入 MT7925 的 WMT 固件。
+
+挂载助手启动 [USB 中继](../board/runtime/q8b_radio.m) 的 `--relay` 模式。中继按控制器型号选择 Intel 或 MediaTek 初始化流程，重新打开接口后执行复位、读取版本与硬件地址，再发布 H4 就绪信号。系统的 `bluetoothd` 通过 `/dev/cu.BLTH` 发出命令并接收事件。串口回执中的 `ready` 表示控制器已就绪，`open` 表示系统进程已打开端口，`tx/rx` 统计对端实际读到的字节，`reset/version` 统计收到成功应答的两类初始化命令。应用层收发需要另行使用外设验证。
+
+### 用 CoreBluetooth 验证 GATT 双向读写
+
+在构建 Mac 上执行以下命令。将 `--storage` 设为实际启动盘。装机镜像附带手动启动的[中央设备客户端](../board/runtime/q8b_ble_central.m)，正式版只包含日常运行所需组件。
+
+```sh
+./unixnu build boot-image commissioning-kernel --storage ufs --backend host
+python3.13 -B scripts/30-storage/build-commissioning-esp.py \
+    --release out/release/radxa-q8b-macos --ble-central
+make ble-host-peer
+```
+
+用 `build/commissioning/bluetooth-esp.img` 启动 Q8B 并登录桌面。Mac 运行 `./build/radio/q8b-ble-peer --timeout 120`，看到 `Q8B_BLE_PEER READY` 后，在 Q8B 终端运行 `/Library/PrivilegedHelperTools/q8b-ble-central`。首次使用时按系统提示允许蓝牙访问。客户端只查找[测试服务](../board/runtime/q8b_ble_peer.h)。两端都输出 `PASS` 表示同一个中央设备读出了本次随机生成的 16 字节、原样写回、收到写入应答并断开连接。蓝牙键鼠配对、跨启动重连和音频分别验收。
+
 ## NVMe 常驻系统的有线网络
 
 在已有 [NVMe 发布物](../README.md#j3-nvme-系统盘) 的主机上构建带 AX210、MT7925 和板载 TC9563 的装机诊断镜像。运行目录为仓库根。
@@ -184,7 +203,7 @@ make display-verify CAPTURE_TAG="$tag"
 | [BLE 中央设备](../board/runtime/q8b_btusb_peer.c)与 [CoreBluetooth 外设](../board/runtime/q8b_ble_peer.m) | 仅连接约定服务，按同一读取者验证随机值，成功或故障后收尾。 |
 | [无线验收](../scripts/lib/mt7925_radio_verify.py)与 [TLA+](../specs/tla/WirelessRadioHandoff.tla) | 从同一启动中核对硬件与主机证据。形式化模型检查所有权、故障恢复和有序停机。 |
 
-[构建器](../board/scripts/q8b_radio.py)使用 WTLWireless 的固定提交，在隔离目录应用[板级补丁](../board/patches/radio/)，分别检查 MT7925 三个固件的 SHA-256；[AX210 固件打包器](../board/scripts/q8b_ax210_fw.py)以固定 SHA-256 校验本地 `dl/q8b-ax210/` 内的 `iwlwifi-ty-a0-gf-a0-72.ucode`、`iwlwifi-ty-a0-gf-a0.pnvm`、`ibt-0041-0041.sfi` 和 `ibt-0041-0041.ddc`（缺省固件时在离线 CI 中以空桩构建，不向仓库提交任何固件二进制）。来源和版权归属见固定检出的 `third_party/WTLWireless/NOTICE.md` 及 `LICENSES/`。`radio-h4` 与独立 NVMe 精简版 `resident-radio-h4` 复用了固定检出 `third_party/QcaBluetooth`（见[版本清单](../third_party/pins.json)）的 macOS 27.3 `26C5035r` type-0 蓝牙能力适配脚本，并由本地提取的同版本 `bluetoothd` 构建签名，不向仓库提交任何 Apple 二进制。独立 NVMe 装机诊断无线镜像由 `scripts/30-storage/build-commissioning-esp.py --release <nvme-dir> --nvme --radio` 生成，注入 `/arm-io/wlan` 与 `/arm-io/bluetooth` 设备树节点并保持启动参数总长低于 1024 B。板级 PCIe 时序参考 Linux 的 `pcie-qcom.c`、`phy-qcom-qmp-pcie.c`、`gcc-sc8280xp.c` 与 OpenBSD `if_iwx.c`，蓝牙装载顺序对照 `btmtk.c`、`btintel.c` 和 `btusb.c`。
+[构建器](../board/scripts/q8b_radio.py)使用 WTLWireless 的固定提交，在隔离目录应用[板级补丁](../board/patches/radio/)，分别检查 MT7925 三个固件的 SHA-256；[AX210 固件打包器](../board/scripts/q8b_ax210_fw.py)以固定 SHA-256 校验本地 `dl/q8b-ax210/` 内的 `iwlwifi-ty-a0-gf-a0-72.ucode`、`iwlwifi-ty-a0-gf-a0.pnvm`、`ibt-0041-0041.sfi` 和 `ibt-0041-0041.ddc`。离线诊断构建允许使用空桩，正式 H4 中继要求两份 Intel 蓝牙固件齐全。来源和版权归属见固定检出的 `third_party/WTLWireless/NOTICE.md` 及 `LICENSES/`。正式 H4 中继、RAM 试验 `radio-h4` 与装机诊断版 `resident-radio-h4` 复用了固定检出 `third_party/QcaBluetooth`（见[版本清单](../third_party/pins.json)）的 macOS 27.3 `26C5035r` type-0 蓝牙能力适配脚本，并由本地提取的同版本 `bluetoothd` 构建签名，不向仓库提交任何 Apple 二进制。独立 NVMe 装机诊断无线镜像由 `scripts/30-storage/build-commissioning-esp.py --release <nvme-dir> --nvme --radio` 生成，复用或补齐 `/arm-io/wlan` 与 `/arm-io/bluetooth` 设备树节点并保持启动参数总长低于 1024 B。板级 PCIe 时序参考 Linux 的 `pcie-qcom.c`、`phy-qcom-qmp-pcie.c`、`gcc-sc8280xp.c` 与 OpenBSD `if_iwx.c`，蓝牙装载顺序对照 `btmtk.c`、`btintel.c` 和 `btusb.c`。
 
 ```sh
 python3.13 -B board/scripts/test_q8b_radio.py

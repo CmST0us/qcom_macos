@@ -401,7 +401,6 @@ void ax210TimerFired(OSObject *owner, IOTimerEventSource *sender) {
 // It can synchronously re-enter the network controller's work loop.
 void worker(void *, wait_result_t) {
     record(1);
-    if (h4) q8b_bt_serial_init();
     // Let USB/GPU finish their GCC votes and publish the TimeSync interface.
     IOSleep(3000);
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -709,11 +708,17 @@ extern "C" void q8b_radio_init() {
         return PE_parse_boot_argn(key, &value, sizeof value) && value == 1;
     };
     const bool radio = enabled("q8b-radio");
-    if (!radio && !enabled("q8b-lan")) return;
+    const bool serial = enabled("q8b-usb") && enabled("bt-transport-override") && enabled("no-lc");
+    if (!serial && !radio && !enabled("q8b-lan")) return;
     if (__atomic_exchange_n(&active, 1u, __ATOMIC_ACQ_REL)) return;
+    // The USB controller can serve H4 even with the PCIe station disabled.
+    if (serial) {
+        OSSharedPtr<IORegistryEntry> node(IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane), OSNoRetain);
+        h4 = node && node->propertyExists("transport-encoding") && node->propertyExists("transport-speed");
+        if (h4) q8b_bt_serial_init();
+    }
     if (radio) {
         nativeWifi = enabled("q8b-wlan");
-        h4 = enabled("bt-transport-override") && enabled("q8b-usb");
         // Requests and console sampling can start before the station is published.
         __atomic_store_n(&sampleLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
         thread_t thread = nullptr;

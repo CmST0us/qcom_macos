@@ -3,7 +3,7 @@
 // Copyright (c) 2026, UniXNU contributors. See ../UNIXNU-LICENSE.
 //
 // The front endpoint belongs to the system HCI transport. The other end
-// belongs exclusively to the MT7925 USB worker after WMT initialization.
+// belongs exclusively to the USB worker after controller initialization.
 // This driver transports bytes only. It never generates a controller reply.
 #ifndef Q8B_SERIAL_TEST
 #include <sys/param.h>
@@ -19,6 +19,7 @@
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <kern/locks.h>
+#include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
 #endif
 #include "Q8BBtAddress.h"
@@ -41,7 +42,12 @@ struct endpoint {
 static struct endpoint side[2];
 static struct user_termios settings;
 static int modem;
-static bool stopping, quiesced;
+static bool registered, stopping, quiesced;
+static struct h4_session {
+    int relay_pid;
+    bool published, bluetoothd;
+    unsigned hci, vendor, reset, version, failed;
+} h4;
 static unsigned epoch, unknown_ioctls;
 static LCK_GRP_DECLARE(serial_group, "q8b.blth");
 static LCK_MTX_DECLARE(serial_lock, &serial_group);
@@ -81,18 +87,19 @@ static int serial_open(dev_t dev, int flags, int type, struct proc *p)
 {
     unsigned index = (unsigned)minor(dev);
     if (index > Transport) return ENXIO;
-    if (index == Transport) {
-        char process[32] = {0};
-        proc_name(proc_pid(p), process, sizeof(process));
-        if (strcmp(process, "q8b-radio")) return EPERM;
-    }
+    char process[32] = {0};
+    proc_name(proc_pid(p), process, sizeof(process));
+    if (index == Transport && strcmp(process, "q8b-radio")) return EPERM;
     lck_mtx_lock(&serial_lock);
     struct endpoint *ep = &side[index];
     int rc = 0;
     if (stopping || (index == System && quiesced)) rc = ENXIO;
     else if (ep->opened || side[index ^ 1].disconnected) rc = EBUSY;
     else {
-        if (index == Transport) quiesced = false;
+        if (index == Transport) {
+            quiesced = false;
+            h4 = (struct h4_session){.relay_pid = proc_pid(p)};
+        }
         ep->opened = true;
         ep->disconnected = false;
         ep->received = ep->sent = 0;
@@ -109,6 +116,7 @@ static int serial_open(dev_t dev, int flags, int type, struct proc *p)
                 if (!rc && (!side[Transport].opened || ep->disconnected || stopping)) rc = ENXIO;
                 if (rc == EWOULDBLOCK) rc = ETIMEDOUT;
             }
+            h4.bluetoothd = !rc && !strcmp(process, "bluetoothd");
         }
         if (rc) {
             ep->opened = false;
@@ -130,6 +138,7 @@ static int serial_close(dev_t dev, int flags, int type, struct proc *p)
     struct endpoint *peer = &side[index ^ 1];
     const uint64_t received = ep->received, sent = ep->sent;
     ep->opened = ep->disconnected = false;
+    if (index == System) h4.bluetoothd = false;
     if (index == Transport && quiesced) {
         ep->head = ep->length = 0;
         bzero(ep->input, sizeof(ep->input));
@@ -148,6 +157,49 @@ static int serial_close(dev_t dev, int flags, int type, struct proc *p)
 static bool ended(const struct endpoint *ep)
 {
     return stopping || !ep->opened || ep->disconnected;
+}
+
+// The relay already matches Reset and Read Local Version completions to
+// outstanding commands and validates the controller version on the USB side.
+void q8b_bt_note(const char *note)
+{
+    unsigned hci = 0, vendor = 0, opcode = 0, status = 0;
+    char extra;
+    const bool identity = sscanf(note, "system=h4 rc=0 hci=%3u vendor=%5u%c", &hci, &vendor, &extra) == 2 &&
+                          hci <= 255 && vendor <= 65535;
+    const bool response = strlen(note) == sizeof("h4 opcode=0x0000 status=0x00") - 1 &&
+                          sscanf(note, "h4 opcode=0x%4x status=0x%2x%c", &opcode, &status, &extra) == 2;
+    if (!identity && !response) return;
+
+    lck_mtx_lock(&serial_lock);
+    if (h4.published && !quiesced && !ended(&side[Transport]) && proc_selfpid() == h4.relay_pid) {
+        if (identity) {
+            h4.hci = hci;
+            h4.vendor = vendor;
+        } else if (h4.bluetoothd && !ended(&side[System]) && side[Transport].received) {
+            if (status) ++h4.failed;
+            else if (opcode == 0x0c03) ++h4.reset;
+            else if (opcode == 0x1001) ++h4.version;
+        }
+    }
+    lck_mtx_unlock(&serial_lock);
+}
+
+unsigned q8b_bt_status(char *row, unsigned cap)
+{
+    if (!__atomic_load_n(&registered, __ATOMIC_ACQUIRE)) return 0;
+    lck_mtx_lock(&serial_lock);
+    const struct h4_session sample = h4;
+    const unsigned ready = sample.published && !quiesced && !ended(&side[Transport]);
+    const unsigned open = sample.bluetoothd && !quiesced && !ended(&side[System]);
+    // Count bytes consumed by the opposite endpoint, excluding queued or flushed writes.
+    const uint64_t tx = open ? side[Transport].received : 0;
+    const uint64_t rx = open ? side[System].received : 0;
+    lck_mtx_unlock(&serial_lock);
+    int n = snprintf(row, cap, "[q8b-bt] ready=%u open=%u hci=%u vendor=%u tx=%llu rx=%llu reset=%u version=%u fail=%u",
+                     ready, open, sample.hci, sample.vendor, (unsigned long long)tx, (unsigned long long)rx,
+                     sample.reset, sample.version, sample.failed);
+    return n > 0 && (unsigned)n < cap ? (unsigned)n : 0;
 }
 
 // A writer appends to its peer's queue. A reader consumes its own. Keep
@@ -280,7 +332,10 @@ static int serial_ioctl(dev_t dev, u_long command, caddr_t data, int flags, stru
         // Keep it outside the FIFO lock. The backend fd pins this session.
         lck_mtx_unlock(&serial_lock);
         if (index != Transport) return ENOTTY;
-        return q8b_bt_publish_h4((const struct q8b_bt_address *)data);
+        rc = q8b_bt_publish_h4((const struct q8b_bt_address *)data);
+        lck_mtx_lock(&serial_lock);
+        if (!rc) h4.published = true;
+        break;
     }
     case Q8B_BT_H4_QUIESCE:
         if (index != Transport) rc = ENOTTY;
@@ -370,6 +425,7 @@ void q8b_bt_serial_init(void)
         if (back) devfs_remove(back);
         cdevsw_remove(number, &transport_device);
     }
+    __atomic_store_n(&registered, front != NULL, __ATOMIC_RELEASE);
     printf("[q8b-blth] register=%u\n", front != NULL);
 }
 

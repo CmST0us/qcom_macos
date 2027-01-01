@@ -73,6 +73,8 @@ NETWORK_FILES = {
 }
 NETWORK_ARGS = ("q8b-radio=1", "q8b-wlan=1", "q8b-lan=1", "awdl=1")
 NETWORK_KEYS = {word.partition("=")[0] for word in NETWORK_ARGS}
+BLUETOOTH_ARGS = ("bt-transport-override=1", "no-lc=1")
+BLUETOOTH_KEYS = {word.partition("=")[0] for word in BLUETOOTH_ARGS}
 VIDEO_JOB = "org.unixnu.q8b.video"
 VIDEO_PROGRAM = "Library/PrivilegedHelperTools/q8b-video"
 VIDEO_FILES = {VIDEO_PROGRAM.encode(), f"Library/LaunchDaemons/{VIDEO_JOB}.plist".encode()}
@@ -150,8 +152,13 @@ RADIO_BT = {"probe": None, "usb": "usb", "load": "usb", "auto": "usb", "h4": "h4
 RADIO_PRELOAD = ("load", "auto")
 
 
-def resident_file_count(network):
-    return len(NATIVE_FILES) + (len(NETWORK_FILES) if network else 0)
+def resident_runtime_name(network, bluetooth):
+    return "-".join(name for name, enabled in (("network", network), ("bluetooth", bluetooth)) if enabled)
+
+
+def resident_file_count(network, bluetooth=False):
+    # The mount helper starts the H4 relay. It has no launchd probe job.
+    return len(NATIVE_FILES) + len(NETWORK_FILES) * network + (1 + len(RADIO_H4_FILES)) * bluetooth
 
 
 def parse_standalone_args(parser):
@@ -184,18 +191,21 @@ def hardware_selectors(dpu_mode, bluetooth=False):
 
 def scanout_args(dpu_mode, *, bluetooth=False):
     # NativeLegacyDisplay defaults to transfer=1.
-    transfer = " ".join(hardware_selectors(dpu_mode, bluetooth)) or "offline-legacy-transfer=1"
+    selectors = hardware_selectors(dpu_mode, bluetooth)
+    if not dpu_mode:
+        selectors.append("offline-legacy-transfer=1")
+    transfer = " ".join(selectors)
     return f"{transfer} vsync=60 dpu-scanout=0 gop-hw-vblank={int(dpu_mode == 3)}"
 
 
-def graphics_args(gpu_mode, dpu_mode):
+def graphics_args(gpu_mode, dpu_mode, *, bluetooth=False):
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4)
     metal = "q8b-gpu=4 q8b-metal=2" if gpu_mode == 4 else "q8b-metal=1"
     memory = " ".join(FIXED_WINDOW_ARGS) + " " if gpu_mode == 4 else ""
     return memory + (
         "offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 "
         "offline-legacy-gop=1 offline-legacy-cpu-present=1 offline-legacy-pm=1 "
-        f"offline-legacy-validate=1 {scanout_args(dpu_mode)} fb-gpu=0 fb-half=2 backlight-control=0 "
+        f"offline-legacy-validate=1 {scanout_args(dpu_mode, bluetooth=bluetooth)} fb-gpu=0 fb-half=2 backlight-control=0 "
         f"ethernet=1 log-display=1 gpu-addon=1 {metal} log-gpu=1 ci-mps=0 "
         "q8b-hid=1 aks-keybag=1 data-fua=1 launchdsuffix=release"
     )
@@ -231,11 +241,16 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     keys = {word.partition("=")[0] for word in words}
     if type(gpu_mode) is not int or gpu_mode not in RESIDENT_PROFILES.values():
         raise SystemExit("Unsupported resident graphics mode")
-    graphics = graphics_args(gpu_mode, dpu_mode)
+    bluetooth = "bt-transport-override=1" in words
+    graphics = graphics_args(gpu_mode, dpu_mode, bluetooth=bluetooth)
     forbidden = {"autoreset", "q8b-shot", "build-tag", "data-reset", "passcode-reset", "armcpu-spi-ipi",
                  "exc-name", "q8b-ram", "q8b-commission", "q8b-login-trace",
                  "login-log", "q8b-audio", "lab"} | RADIO_SELECTORS
     forbidden -= NETWORK_KEYS
+    if bluetooth:
+        if "q8b-usb=1" not in words or not set(BLUETOOTH_ARGS).issubset(words):
+            raise SystemExit("Bluetooth H4 requires USB host and its transport arguments")
+        forbidden -= BLUETOOTH_KEYS
     if any(word.partition("=")[0] in NETWORK_KEYS and word not in NETWORK_ARGS for word in words):
         raise SystemExit("Invalid resident network option")
     if gpu_mode == 4 and not legacy:
@@ -252,7 +267,9 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
     if dpu_mode:
         forbidden.add("offline-legacy-transfer")
     else:
-        forbidden.update(("q8b-dpu", "vmm-hide"))
+        forbidden.add("q8b-dpu")
+        if not bluetooth:
+            forbidden.add("vmm-hide")
     if gpu_mode == 4:
         allowed = {"q8b-gpu", "q8b-metal", "q8b-usb", "q8b-hid", "q8b-dpu", "q8b-apfs", "q8b-nvme", "q8b-disk"}
         allowed.update(NETWORK_KEYS)
@@ -276,6 +293,12 @@ def validate_boot_args(args: str, *, usb_host=None, gpu_mode=0, dpu_mode=0, vide
         "aks-data-identity=2 data-persist=2 log=1 apfs-boot-shim=1 "
     ) + graphics
     missing = set(required.split()).difference(words)
+    # Both options default to 1 in NativeLegacyDisplay. Keep accepting older
+    # images that spell out these defaults and reject conflicting values.
+    if gpu_mode == 4:
+        for option in ("offline-legacy-pm", "offline-legacy-validate"):
+            if option not in keys:
+                missing.discard(option + "=1")
     if missing:
         raise SystemExit(f"Missing resident boot arguments: {sorted(missing)}")
 
@@ -339,6 +362,12 @@ def validate_auth_kernel(kernel: bytes):
         raise SystemExit("Rebuild data-kernel with loginlog diagnostics")
 
 
+def validate_h4_kernel(kernel: bytes):
+    for marker in (b"cu.BLTH\0", b"q8b-bth4\0", b"[q8b-blth] register=", b"q8b_bt_h4_ready", b"no-lc\0"):
+        if marker not in kernel:
+            raise SystemExit("BT_MODE=h4 requires the cu.BLTH transport, H4 readiness sysctl and no-lc")
+
+
 def validate_radio_kernel(kernel: bytes, *, wlan=False, h4=False, lan=False):
     required = (b"[q8b-radio] stage=", b"[q8b-mtmcu]", b"MT7925-PCIe", b"q8b_radio_note", b"q8b_bt_handoff",
                 b"WIFI_MT7925_PATCH_MCU_1_1_hdr.bin", b"WIFI_RAM_CODE_MT7925_1_1.bin")
@@ -348,8 +377,8 @@ def validate_radio_kernel(kernel: bytes, *, wlan=False, h4=False, lan=False):
         raise SystemExit("WLAN_PROBE=1 requires an radio-kernel with Q8BWifiInterface")
     if lan and b"[q8b-lan] bridge=" not in kernel:
         raise SystemExit("LAN_PROBE=1 requires an radio-kernel with [q8b-lan] bridge= support")
-    if h4 and any(marker not in kernel for marker in (b"cu.BLTH\0", b"q8b-bth4\0", b"[q8b-blth] register=", b"q8b_bt_h4_ready", b"no-lc\0")):
-        raise SystemExit("BT_MODE=h4 requires an radio-kernel with the cu.BLTH transport, H4 readiness sysctl and no-lc")
+    if h4:
+        validate_h4_kernel(kernel)
 
 
 def radio_trial(trial):
@@ -479,8 +508,8 @@ def validate_gpu_addon(files, gpu, *, resident=False, motion=False, radio=False,
         raise SystemExit("Motion requires a native Metal RAM trial")
     if type(radio) is not bool or (radio and (gpu != 4 or resident or motion)):
         raise SystemExit("RADIO_TRIAL requires a native Metal RAM trial without motion")
-    if type(h4) is not bool or (h4 and not radio):
-        raise SystemExit("BT_MODE=h4 userland addon requires RADIO_TRIAL")
+    if type(h4) is not bool or (h4 and not (radio or resident)):
+        raise SystemExit("H4 userland requires a resident or radio runtime")
     if gpu not in ADRENO_FILES:
         if (files & METAL_TEST_FILES or TURNIP_DRIVER in files or NATIVE_PUBLISH in files
                 or any(path.startswith(b"GPUBundles/NativeAdrenoMetal.bundle/") for path in files)):
@@ -497,6 +526,8 @@ def validate_gpu_addon(files, gpu, *, resident=False, motion=False, radio=False,
         expected = expected | RADIO_FILES
     if h4:
         expected = expected | RADIO_H4_FILES.keys()
+        if resident:
+            expected = expected | {RADIO_PROGRAM.encode()}
     if files != expected:
         raise SystemExit(f"GPU_MODE={gpu} addon entries mismatch: {sorted(files ^ expected)}")
 
@@ -717,6 +748,14 @@ def _check_nvme_load(entries):
     return _probe_cdhash(binary, NVME_LOAD_ID, signature, limit)
 
 
+def _check_h4_relay(entries):
+    mode, binary = entries.pop(RADIO_PROGRAM.encode())
+    start, limit, signature, _ = _probe_commands(binary)
+    if mode != 0o755 or not all(marker in binary[start:limit] for marker in (b"--relay\0", b"/dev/q8b-bth4\0")):
+        raise SystemExit("Missing executable Bluetooth H4 relay")
+    return _probe_cdhash(binary, RADIO_JOB, signature, limit)
+
+
 def _check_radio_h4(entries):
     try:
         type0_mode, type0 = entries.pop(RADIO_H4_TYPE0)
@@ -827,7 +866,7 @@ def _check_mount_helper(entries, trust, *, dpu_mode, usb_bt=False, preload=False
     # Earlier helpers also set the compression preference, but only for modes 1 and 2.
     if dpu_mode == 3 and b"\0gop-hw-vblank\0" not in body:
         raise SystemExit("Rebuild adreno-runtime for DPU_MODE=3 (missing gop-hw-vblank in the signed APFS mount helper)")
-    if usb_bt and dpu_mode and b"WindowServer,bluetoothd\0" not in body:
+    if usb_bt and dpu_mode and b"WindowServer,bluetoothd\0" not in body and b"WindowServer\0" not in body:
         raise SystemExit("Rebuild radio-runtime for wireless scanout (missing WindowServer,bluetoothd)")
     if preload and b"--preload\0" not in body:
         raise SystemExit("Rebuild radio-runtime for WMT preload in the signed APFS mount helper")
@@ -905,7 +944,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if type(gpu_mode) is not int or gpu_mode not in range(5) or (gpu_mode and not (auth or resident)):
         raise SystemExit("GPU_MODE requires a valid mode and the auth diagnostic runtime")
     require_renderer = require_renderer or resident
-    h4_userland = radio and bt == "h4"
+    h4_userland = bt == "h4"
     entries = {}
     files = addon_files(addon, diagnostics=entries, renderer=require_renderer, gpu_mode=gpu_mode)
     if commissioning_login and not commissioning_lan:
@@ -970,6 +1009,8 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
             if commissioning_lan and b"[q8b-lan] port=%u service=" not in signed:
                 raise SystemExit("Rebuild radio-runtime with NVMe Ethernet service support")
         helpers.append(_check_diagnostic(entries, RADIO_JOB, RADIO_PROGRAM))
+    elif h4_userland:
+        probes.append(_check_h4_relay(entries))
     if h4_userland:
         probes.extend(_check_radio_h4(entries))
     if commissioning_audio:
@@ -985,7 +1026,9 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if probes and not metal:
         raise SystemExit("RAM diagnostics require the Metal runtime")
     graphics_hashes = 1 if gpu_mode == 4 else 6
-    extra_hashes = (len(RADIO_H4_FILES) if h4_userland else 0) + 2 * int(commissioning_audio)
+    extra_hashes = 2 * int(commissioning_audio)
+    if h4_userland:
+        extra_hashes += len(RADIO_H4_FILES) + int(not radio)
     modules, expected = (5, graphics_hashes + len(helpers) + extra_hashes) if metal else (4, 1)
     if len(set(probes)) != len(probes):
         raise SystemExit("M4 helpers must have distinct CDHashes")
@@ -1032,10 +1075,10 @@ def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=Non
     return len(files)
 
 
-def validate_runtime(stage: Path, original_path: Path, *, gpu_mode=0, dpu_mode=0, network=False):
+def validate_runtime(stage: Path, original_path: Path, *, gpu_mode=0, dpu_mode=0, network=False, bluetooth=False):
     trust = (stage / "kernel.macho.trustcache").read_bytes()
     validate_renderer((stage / "kernel.macho.gpuaddon").read_bytes(), trust, gpu_mode=gpu_mode,
-                      resident=True, dpu_mode=dpu_mode, network=network)
+                      resident=True, dpu_mode=dpu_mode, network=network, bt="h4" if bluetooth else "probe")
     original_trust = hashlib.sha256(original_path.read_bytes()).hexdigest()
     validate_original_trust(trust, original_trust)
     return original_trust

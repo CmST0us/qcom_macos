@@ -214,11 +214,19 @@ static void inspect_faults(void) {
     memcpy(tree, original, sizeof original);
     seal(Q8B_SLOT_ADT);
     const char *bad[] = {
+        "bt-transport-override=1", "no-lc=1", "bt-transport-override=1 no-lc=1",
         "q8b-disk=auto", "q8b-nvme=0", "q8b-nsid=1", "q8b-boot=1", "q8b-rtc=1", "q8b-ram=0",
         "q8b-recovery=1", "log-sys=1", "q8b-commission=1", "data-reset=0", "data-init-empty=1",
         "armcpu-spi-ipi=1", "native-ufs-probe=1", "serial=3", "lab=1", "unknown", "\t", "\n"
     };
     char args[1024];
+    const char *pm = strstr(release_args, "offline-legacy-pm=1");
+    const char *sync = strstr(release_args, "vsync=60");
+    assert(pm && sync);
+    snprintf(args, sizeof args, "%.*sq8b-dpu=3 vmm-hide=WindowServer,bluetoothd "
+             "bt-transport-override=1 no-lc=1 %s", (int)(pm - release_args), release_args, sync);
+    arguments(args);
+    assert(!q8b_slot_inspect(slot, Q8B_SLOT_BYTES, &out));
     for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
         snprintf(args, sizeof args, "%s %s", bad[i], release_args);
         arguments(args);

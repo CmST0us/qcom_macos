@@ -52,6 +52,8 @@ struct proc {
 
 static struct proc clients[] = {{101, "bluetoothd"}, {102, "q8b-radio"}, {103, "q8b-radio-test"}};
 
+static int reporter = 102;
+static int proc_selfpid(void) { return reporter; }
 static int proc_pid(struct proc *p) { return p->pid; }
 
 static void proc_name(int pid, char *name, int size)
@@ -169,6 +171,7 @@ static int uiomove(char *buffer, int count, struct uio *uio)
 
 int q8b_bt_publish_h4(const struct q8b_bt_address *address)
 {
+    assert(!locked);
     return address && address->bytes[5] == 1 ? 0 : EINVAL;
 }
 
@@ -242,6 +245,60 @@ static int interrupted(void) { return EINTR; }
 static int bad_address(void) { return EFAULT; }
 static int close_worker(void) { return close_end(Transport); }
 static int start_worker(void) { return open_end(Transport); }
+
+static void expect_status(const char *expected)
+{
+    char row[192];
+    assert(q8b_bt_status(row, sizeof row) == strlen(expected));
+    assert(!strcmp(row, expected));
+    assert(!q8b_bt_status(row, (unsigned)strlen(expected)));
+}
+
+static void test_receipt(void)
+{
+    const char *idle = "[q8b-bt] ready=0 open=0 hci=0 vendor=0 tx=0 rx=0 reset=0 version=0 fail=0";
+    struct q8b_bt_address address = {{2, 0, 0, 0, 0, 1}};
+    uint8_t buf[32];
+    char row[192];
+    assert(!q8b_bt_status(row, sizeof row));
+    registered = true;
+    assert(!open_end(Transport));
+    assert(control(Transport, Q8B_BT_H4_READY, NULL) == EINVAL);
+    q8b_bt_note("system=h4 rc=0 hci=13 vendor=70");
+    expect_status(idle);
+    assert(!control(Transport, Q8B_BT_H4_READY, &address));
+    q8b_bt_note("system=h4 rc=0 hci=12 vendor=2");
+    q8b_bt_note("system=h4 rc=0 hci=13 vendor=70 extra");
+    q8b_bt_note("h4 opcode=0x0c03 status=0x00");
+    expect_status("[q8b-bt] ready=1 open=0 hci=12 vendor=2 tx=0 rx=0 reset=0 version=0 fail=0");
+
+    assert(!open_end(System));
+    const uint8_t requests[] = {1, 3, 0x0c, 0, 1, 1, 0x10, 0};
+    const uint8_t replies[] = {4, 0x0e, 4, 1, 3, 0x0c, 0,
+                               4, 0x0e, 12, 1, 1, 0x10, 0, 12, 0, 0, 12, 2, 0, 0, 0};
+    assert(put(System, requests, sizeof requests) == sizeof requests);
+    expect_status("[q8b-bt] ready=1 open=1 hci=12 vendor=2 tx=0 rx=0 reset=0 version=0 fail=0");
+    assert(take(Transport, buf, sizeof buf) == sizeof requests);
+    reporter = 103;
+    q8b_bt_note("h4 opcode=0x0c03 status=0x0c");
+    reporter = 102;
+    q8b_bt_note("h4 opcode=0x0c03");
+    q8b_bt_note("h4 opcode=0x0c03 status=0x00");
+    q8b_bt_note("h4 opcode=0x1001 status=0x00");
+    assert(put(Transport, replies, sizeof replies) == sizeof replies);
+    expect_status("[q8b-bt] ready=1 open=1 hci=12 vendor=2 tx=8 rx=0 reset=1 version=1 fail=0");
+    assert(take(System, buf, sizeof buf) == sizeof replies);
+    q8b_bt_note("h4 opcode=0x1002 status=0x0c");
+    expect_status("[q8b-bt] ready=1 open=1 hci=12 vendor=2 tx=8 rx=22 reset=1 version=1 fail=1");
+    assert(!control(Transport, Q8B_BT_H4_QUIESCE, NULL));
+    expect_status("[q8b-bt] ready=0 open=0 hci=12 vendor=2 tx=0 rx=0 reset=1 version=1 fail=1");
+    close_pair();
+
+    assert(!open_end(Transport));
+    assert(!serial_open(device(System), FREAD, S_IFCHR, &clients[2]));
+    expect_status(idle);
+    close_pair();
+}
 
 static void test_open(void)
 {
@@ -430,6 +487,7 @@ static void test_quiesce(void)
 int main(void)
 {
     alarm(20);
+    test_receipt();
     test_open();
     test_duplex();
     test_control();

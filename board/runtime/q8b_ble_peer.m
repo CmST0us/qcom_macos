@@ -24,12 +24,6 @@ static const char info_plist[] =
     "<string>Temporarily publish a BLE test service for a Q8B read and write check.</string>"
     "</dict></plist>";
 
-static CBUUID *host_uuid(const uint8_t little_endian[16]) {
-    uuid_t bytes;
-    for (size_t i = 0; i < sizeof bytes; ++i) bytes[i] = little_endian[sizeof bytes - 1 - i];
-    return [CBUUID UUIDWithNSUUID:[[NSUUID alloc] initWithUUIDBytes:bytes]];
-}
-
 // All callbacks, the deadline and shutdown run serially on the main queue.
 @interface Q8BBLEPeer : NSObject <CBPeripheralManagerDelegate> {
     CBPeripheralManager *_manager;
@@ -92,11 +86,11 @@ static CBUUID *host_uuid(const uint8_t little_endian[16]) {
             return;
     }
     if (_service) return;
-    _characteristicUUID = host_uuid(q8b_ble_characteristic_uuid_le);
+    _characteristicUUID = q8b_ble_uuid(q8b_ble_characteristic_uuid_le);
     CBMutableCharacteristic *echo = [[CBMutableCharacteristic alloc]
         initWithType:_characteristicUUID properties:CBCharacteristicPropertyRead | CBCharacteristicPropertyWrite
         value:nil permissions:CBAttributePermissionsReadable | CBAttributePermissionsWriteable];
-    _service = [[CBMutableService alloc] initWithType:host_uuid(q8b_ble_service_uuid_le) primary:YES];
+    _service = [[CBMutableService alloc] initWithType:q8b_ble_uuid(q8b_ble_service_uuid_le) primary:YES];
     _service.characteristics = @[echo];
     [manager addService:_service];
 }

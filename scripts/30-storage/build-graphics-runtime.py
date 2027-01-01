@@ -20,7 +20,8 @@ from resident_package_policy import (ACCOUNT_JOB, ACCOUNT_PROGRAM, AUDIO_BUNDLE,
                            LOGINLOG_JOB, LOGINLOG_PROGRAM, METAL_TEST_JOB, METAL_TEST_PROGRAM,
                            MOTION_JOB, MOTION_PROGRAM, NATIVE_PUBLISH, NETWORK_JOB, NETWORK_PROGRAM,
                            NVME_LOAD_ID, NVME_LOAD_PROGRAM,
-                           RADIO_JOB, RADIO_PROGRAM, VIDEO_ARGUMENTS, VIDEO_JOB, VIDEO_PROGRAM)
+                           RADIO_JOB, RADIO_PROGRAM, VIDEO_ARGUMENTS, VIDEO_JOB, VIDEO_PROGRAM,
+                           resident_runtime_name)
 
 TOOLS = TOP / "third_party/UniXNU/scripts"
 QCA_BT = TOP / "third_party/QcaBluetooth"
@@ -255,7 +256,25 @@ def write_video_variants(work, out, hashes, graphics, *, extra_dirs=()):
         write_runtime(work, out.with_name(out.name + suffix), hashes, graphics, extra_dirs=extra_dirs)
 
 
-def package(work, host, gpu=0, *, radio=False, video=False):
+def resident_services(work, graphics, hashes, *, network, bluetooth):
+    services = work / resident_runtime_name(network, bluetooth)
+    services.mkdir()
+    signed = list(hashes)
+    extra_dirs = []
+    if network:
+        flags = ["-DQ8B_NETWORK_SETUP=1", "-framework", "IOKit", "-framework", "SystemConfiguration",
+                 "-framework", "CoreFoundation"]
+        signed.append(diagnostic_service(services, NETWORK_JOB, NETWORK_PROGRAM, "q8b_radio_net.c", flags))
+    if bluetooth:
+        # The mount helper launches the relay before bluetoothd starts. Do not
+        # schedule the trial radio job or the interactive network probes.
+        signed.append(radio_service(services, relay_only=True))
+        extra_dirs, userland = radio_h4_userland(services)
+        signed.extend(userland)
+    write_runtime(services, GPU_OUTPUT[4] / services.name, signed, graphics, extra_dirs=extra_dirs)
+
+
+def package(work, host, gpu=0, *, radio=False, video=False, network=False, bluetooth=False):
     if gpu == 4:
         run("codesign", "--verify", "--strict", "--deep", NATIVE)
         dest = work / "GPUBundles" / NATIVE.name
@@ -268,13 +287,8 @@ def package(work, host, gpu=0, *, radio=False, video=False):
         marker.chmod(0o644)
         hashes = [cdhash(plugin)]
         write_runtime(work, GPU_OUTPUT[gpu], hashes, dest.parent)
-        if not radio and not video:
-            network = work / "network"
-            network.mkdir()
-            flags = ["-DQ8B_NETWORK_SETUP=1", "-framework", "IOKit", "-framework", "SystemConfiguration",
-                     "-framework", "CoreFoundation"]
-            helper = diagnostic_service(network, NETWORK_JOB, NETWORK_PROGRAM, "q8b_radio_net.c", flags)
-            write_runtime(network, GPU_OUTPUT[gpu] / "network", [*hashes, helper], dest.parent)
+        if network or bluetooth:
+            resident_services(work, dest.parent, hashes, network=network, bluetooth=bluetooth)
         write_variants(work, dest.parent, hashes, gpu, radio=radio, video=video)
         return
     with tarfile.open(source()) as release:
@@ -425,19 +439,23 @@ def radio_h4_userland(work):
     return [("lib", bt_lib), ("sbin", bt_sbin)], [cdhash(type0), cdhash(bluetool), cdhash(daemon)]
 
 
-def radio_service(work):
+def radio_service(work, *, relay_only=False):
     sys.path.insert(0, str(TOP / "board/scripts"))
     from q8b_radio import check_source, firmware_assembly
     from q8b_ax210_fw import ax210_firmware_assembly
     check_source()
     firmware = firmware_assembly(work, bluetooth=True)
-    ax210_bt = ax210_firmware_assembly(work, bluetooth=True, allow_missing=True)
-    support = [BOARD / name for name in ("q8b_btusb_host.m", "q8b_btusb_hci.c", "q8b_btusb_intel.c",
-                                         "q8b_btusb_peer.c", "q8b_bt_system.m", "q8b_bt_crash.m", "q8b_radio_net.c",
-                                         "q8b_radio_cw.m", "q8b_cw_log.m", "q8b_bt_h4.c", "q8b_bt_compat.c")]
+    ax210_bt = ax210_firmware_assembly(work, bluetooth=True, allow_missing=not relay_only)
     flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "IOKit", "-framework", "IOUSBHost",
-             "-framework", "SystemConfiguration", "-framework", "CoreFoundation", "-framework", "OSLog",
-             "-framework", "CoreWLAN", "-framework", "IOBluetooth", "-lresolv", *support, firmware, ax210_bt]
+             "-framework", "CoreFoundation", BOARD / "q8b_btusb_host.m", BOARD / "q8b_btusb_hci.c",
+             BOARD / "q8b_btusb_intel.c", BOARD / "q8b_bt_h4.c", firmware, ax210_bt]
+    if relay_only:
+        flags.extend(("-DQ8B_H4_RELAY_ONLY=1", "-Wl,-dead_strip"))
+        return diagnostic_program(work, RADIO_JOB, RADIO_PROGRAM, "q8b_radio.m", flags)
+    flags.extend(("-framework", "SystemConfiguration", "-framework", "OSLog", "-framework", "CoreWLAN",
+                  "-framework", "IOBluetooth", "-lresolv"))
+    flags.extend(BOARD / name for name in ("q8b_btusb_peer.c", "q8b_bt_system.m", "q8b_bt_crash.m",
+                                          "q8b_radio_net.c", "q8b_radio_cw.m", "q8b_cw_log.m", "q8b_bt_compat.c"))
     return diagnostic_service(work, RADIO_JOB, RADIO_PROGRAM, "q8b_radio.m", flags)
 
 
@@ -507,7 +525,7 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
             write_trial(auth, GPU_OUTPUT[gpu] / (prefix + "radio-h4"), [*base_hashes, *h4_hashes],
                         graphics, extra_dirs=h4_dirs)
             if not video:
-                # Resident NVMe radio-h4 carries only NativeAdrenoMetal, q8b-radio and H4 userland.
+                # Commissioning additionally starts the radio observation job.
                 resident_radio = work / "resident-radio-h4"
                 resident_radio.mkdir()
                 res_helper = radio_service(resident_radio)
@@ -551,8 +569,12 @@ if __name__ == "__main__":
     mode.add_argument("--host-test", action="store_true")
     mode.add_argument("--gpu", type=int, choices=(3, 4), default=0)
     parser.add_argument("--radio", action="store_true", help="MT7925 on the native Q8B RAM profile")
+    parser.add_argument("--network", action="store_true", help="Install the native network setup job")
+    parser.add_argument("--bluetooth", action="store_true", help="Install the USB H4 relay and Bluetooth runtime")
     parser.add_argument("--video", action="store_true", help="Iris hardware codec trial on the native Q8B RAM profile")
     args = parser.parse_args()
+    if (args.network or args.bluetooth) and (args.gpu != 4 or args.radio or args.video):
+        parser.error("The resident service bundle requires the native runtime")
     if args.radio and args.gpu != 4:
         parser.error("--radio requires --gpu 4")
     if args.video and args.gpu != 4:
@@ -560,4 +582,5 @@ if __name__ == "__main__":
     output = GPU_OUTPUT.get(args.gpu, OUT)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        package(Path(directory), args.host_test, args.gpu, radio=args.radio, video=args.video)
+        package(Path(directory), args.host_test, args.gpu, radio=args.radio, video=args.video,
+                network=args.network, bluetooth=args.bluetooth)

@@ -133,6 +133,11 @@ def parse_adt_node(buf: bytes, off: int = 0, depth=0):
 
 
 WLAN_NODE = ({"name": b"wlan\0", "compatible": b"radxa,q8b-wlan\0"}, [])
+# This node describes the host-facing H4 bridge. USB enumerates the card.
+BLUETOOTH_NODE = ({"name": b"bluetooth\0", "device_type": b"bluetooth\0",
+                   "compatible": b"radxa,q8b-bt-h4\0",
+                   "transport-encoding": struct.pack("<I", 1),
+                   "transport-speed": struct.pack("<I", 115200)}, [])
 
 
 def bluetooth_options(tree):
@@ -168,8 +173,13 @@ def radio_adt(adt, *, wlan, h4, auto_usb=False):
         raise SystemExit("Q8B radio requires a single arm-io bus in the staged device tree")
     children = buses[0][1]
     existing = [node for node in children if node[0].get("name") in (b"wlan\0", b"bluetooth\0")]
-    # A commissioning copy can add H4 to the production WLAN node.
-    if existing and not (wlan and h4 and existing == [WLAN_NODE]):
+    wanted = []
+    if wlan:
+        wanted.append(WLAN_NODE)
+    if h4:
+        wanted.append(BLUETOOTH_NODE)
+    # A commissioning copy may already carry either or both nodes.
+    if existing and not (wlan and h4 and existing in ([WLAN_NODE], [BLUETOOTH_NODE])):
         raise SystemExit("Q8B radio found a conflicting arm-io radio node")
 
     def encode(node):
@@ -182,26 +192,23 @@ def radio_adt(adt, *, wlan, h4, auto_usb=False):
         raise SystemExit("Cannot reproduce the staged device tree before adding radio nodes")
     if auto_usb:
         bluetooth_options(tree)
-    if wlan and not existing:
-        children.append(WLAN_NODE)
-    if h4:
-        # The host-facing serial endpoint defaults to 115200. The physical
-        # transport behind the existing USB hub still operates at USB speed.
-        children.append(({"name": b"bluetooth\0", "device_type": b"bluetooth\0",
-                          "compatible": b"mediatek,mt7925-bt\0",
-                          "transport-encoding": struct.pack("<I", 1),
-                          "transport-speed": struct.pack("<I", 115200)}, []))
+    children.extend(node for node in wanted if node not in existing)
     return encode(tree)
 
 
-def memory_map_keys(adt_bytes: bytes, memory_mib=None, *, native=False, legacy=False, network=False) -> set[str]:
+def memory_map_keys(adt_bytes: bytes, memory_mib=None, *, native=False, legacy=False, network=False,
+                    bluetooth=False) -> set[str]:
     tree, end = parse_adt_node(adt_bytes)
     if end != len(adt_bytes):
         raise RuntimeError(f"ADT trailing bytes: parsed {end}, total {len(adt_bytes)}")
-    if network:
+    if network or bluetooth:
         buses = [children for props, children in tree[1] if props.get("name") == b"arm-io\0"]
-        if len(buses) != 1 or [node for node in buses[0] if node[0].get("name") == b"wlan\0"] != [WLAN_NODE]:
-            raise RuntimeError("Resident network requires a unique /arm-io/wlan node")
+        if len(buses) != 1:
+            raise RuntimeError("Missing unique arm-io bus")
+        for enabled, required in ((network, WLAN_NODE), (bluetooth, BLUETOOTH_NODE)):
+            name = required[0]["name"]
+            if enabled and [node for node in buses[0] if node[0].get("name") == name] != [required]:
+                raise RuntimeError(f"Expected a unique /arm-io/{name[:-1].decode()} node")
     chosen = [node for node in tree[1] if node[0].get("name") == b"chosen\0"]
     if len(chosen) != 1:
         raise RuntimeError("ADT requires a unique /chosen node")
@@ -241,6 +248,7 @@ def main() -> int:
     ap.add_argument("--mount-runtime", type=Path, help="Q8B APFS helper and its matching trust bundle")
     ap.add_argument("--usb-host", action="store_true", help="Enable USB-A on the standalone graphics desktop")
     ap.add_argument("--network", action="store_true", help="Enable native Wi-Fi and the two TC9563 ports")
+    ap.add_argument("--bluetooth", action="store_true", help="Enable USB Bluetooth and the native H4 bridge")
     diagnostic = ap.add_mutually_exclusive_group()
     diagnostic.add_argument("--trial-bootlog", action="store_true", help="Stage the one-shot RAM log collector")
     diagnostic.add_argument("--trial-account", action="store_true", help="Stage the one-shot RAM account observer")
@@ -259,10 +267,12 @@ def main() -> int:
         raise SystemExit("q8b-apfs requires the resident adreno-metal profile")
     if args.video and not native:
         raise SystemExit("--video requires the resident adreno-metal profile")
-    if args.network:
+    if args.bluetooth and not args.usb_host:
+        raise SystemExit("--bluetooth requires --usb-host")
+    if args.network or args.bluetooth:
         if args.mount_runtime is None:
-            raise SystemExit("--network requires the network service runtime")
-        args.mount_runtime /= "network"
+            raise SystemExit("Missing resident service runtime")
+        args.mount_runtime /= resident_package_policy.resident_runtime_name(args.network, args.bluetooth)
     resident_package_policy.validate_dpu_mode(args.dpu, native=native)
     stage_name = args.profile
     if args.usb_host and (args.dpu or args.video):
@@ -338,16 +348,23 @@ def build_stage(args, out_dir, *, resident, native):
             args.boot_args = args.boot_args.replace("vc-text=1", "vc-text=0")
             if native:
                 args.boot_args = " ".join(word for word in args.boot_args.split() if word != "serial=3")
-            args.boot_args += " " + resident_package_policy.graphics_args(gpu_mode, args.dpu)
+            args.boot_args += " " + resident_package_policy.graphics_args(gpu_mode, args.dpu, bluetooth=args.bluetooth)
             if args.usb_host:
                 args.boot_args += " q8b-usb=1"
             if args.video:
                 args.boot_args += " q8v=1"
-            if args.network:
-                # The release uses BootWatchdogPolicy's stack and ACM defaults.
-                omit = {"acm_fastsim=1", "kernel_stack_pages=2", "-enable_kprintf_spam"}
+            if args.network or args.bluetooth:
+                # Use BootWatchdogPolicy and NativeLegacyDisplay defaults to leave
+                # room for the firmware's disk identity and boot receipt.
+                omit = {"acm_fastsim=1", "kernel_stack_pages=2", "-enable_kprintf_spam",
+                        "offline-legacy-pm=1", "offline-legacy-validate=1"}
                 words = [word for word in args.boot_args.split() if word not in omit]
-                args.boot_args = " ".join([*words, *resident_package_policy.NETWORK_ARGS])
+                if args.network:
+                    words.extend(resident_package_policy.NETWORK_ARGS)
+                if args.bluetooth:
+                    resident_package_policy.validate_h4_kernel(kernel)
+                    words.extend(resident_package_policy.BLUETOOTH_ARGS)
+                args.boot_args = " ".join(words)
             resident_package_policy.validate_boot_args(args.boot_args, usb_host=args.usb_host, gpu_mode=gpu_mode,
                                              dpu_mode=args.dpu, video=args.video)
     elif args.mount_runtime:
@@ -371,7 +388,8 @@ def build_stage(args, out_dir, *, resident, native):
         shutil.copyfile(args.trust_cache, trust_out)
         if resident:
             original_trust = resident_package_policy.validate_runtime(out_dir, runtime / "original.trustcache",
-                                                            gpu_mode=gpu_mode, dpu_mode=args.dpu, network=args.network)
+                                                            gpu_mode=gpu_mode, dpu_mode=args.dpu, network=args.network,
+                                                            bluetooth=args.bluetooth)
         elif runtime:
             original_trust = sha256_file(runtime / "original.trustcache")
             trust = trust_out.read_bytes()
@@ -434,13 +452,13 @@ def build_stage(args, out_dir, *, resident, native):
         addon=bool(runtime),
         root_policies=True,
     )
-    if args.network:
-        adt = radio_adt(adt, wlan=True, h4=False)
+    if args.network or args.bluetooth:
+        adt = radio_adt(adt, wlan=args.network, h4=args.bluetooth)
     adt_path = out_dir / "kernel.macho.adt"
     adt_path.write_bytes(adt)
 
     # Verify AdtSidecarConsistency invariant (BootPipelineLifecycle.tla)
-    mm_keys = memory_map_keys(adt, args.memory_mib, native=native, network=args.network)
+    mm_keys = memory_map_keys(adt, args.memory_mib, native=native, network=args.network, bluetooth=args.bluetooth)
     expected_keys = {"TrustCache", "RootPolicies"}
     if runtime:
         expected_keys.add("GpuAddon")
@@ -497,7 +515,8 @@ def build_stage(args, out_dir, *, resident, native):
         manifest["memory_mib"] = args.memory_mib
     if native:
         validate_adreno_inputs(args.unixnu_out, files)
-        manifest.update(gpu_mode=gpu_mode, addon_files=resident_package_policy.resident_file_count(args.network))
+        manifest.update(gpu_mode=gpu_mode,
+                        addon_files=resident_package_policy.resident_file_count(args.network, args.bluetooth))
         if args.dpu:
             manifest["dpu_mode"] = args.dpu
         if args.video:

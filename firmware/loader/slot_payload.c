@@ -67,11 +67,14 @@ static int word_is(const UINT8 *data, UINTN length, const char *word) {
  * token reordering, DPU 0/2/3 and optional Iris. A closed set also excludes
  * firmware-owned arguments and new lab switches by default. */
 static int valid_args(struct slot_view *view) {
-    enum { DPU2, DPU3, HIDE, TRANSFER, VBLANK0, VBLANK1 };
+    enum { DPU2, DPU3, DISPLAY, TRANSFER, VBLANK0, VBLANK1, H4, NO_LC, BLUETOOTH, BOTH };
     static const char *const optional[] = {
-        [DPU2] = "q8b-dpu=2", [DPU3] = "q8b-dpu=3", [HIDE] = "vmm-hide=WindowServer",
+        [DPU2] = "q8b-dpu=2", [DPU3] = "q8b-dpu=3", [DISPLAY] = "vmm-hide=WindowServer",
         [TRANSFER] = "offline-legacy-transfer=1", [VBLANK0] = "gop-hw-vblank=0",
         [VBLANK1] = "gop-hw-vblank=1",
+        [H4] = "bt-transport-override=1", [NO_LC] = "no-lc=1",
+        [BLUETOOTH] = "vmm-hide=bluetoothd", [BOTH] = "vmm-hide=WindowServer,bluetoothd",
+        "offline-legacy-pm=1", "offline-legacy-validate=1",
         "q8b-radio=1", "q8b-wlan=1", "q8b-lan=1", "awdl=1",
         "q8v=1", "native-ufs-probe=0",
         "-v", "debug=0x14e", "-enable_kprintf_spam", "kt_fixed_zones=120", "-no_slto_panic",
@@ -86,7 +89,7 @@ static int valid_args(struct slot_view *view) {
         "vm_compressor=2", "vm_compression_limit=294912", "vm_max_num_swap_files=1",
         "kern.compressor_pool_multiplier=3", "offline-mobile-graphics-load=1",
         "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1",
-        "offline-legacy-cpu-present=1", "offline-legacy-pm=1", "offline-legacy-validate=1",
+        "offline-legacy-cpu-present=1",
         "vsync=60", "dpu-scanout=0", "fb-gpu=0", "fb-half=2", "backlight-control=0",
         "ethernet=1", "log-display=1", "gpu-addon=1", "q8b-gpu=4", "q8b-metal=2",
         "log-gpu=1", "ci-mps=0", "q8b-hid=1", "aks-keybag=1", "data-fua=1",
@@ -120,8 +123,11 @@ static int valid_args(struct slot_view *view) {
     }
     for (UINTN i = DISK; i < COUNT; ++i)
         if (!seen[i]) return 0;
-    if (seen[DPU2] + seen[DPU3] + seen[TRANSFER] != 1 || seen[HIDE] == seen[TRANSFER] ||
+    if (seen[DPU2] + seen[DPU3] + seen[TRANSFER] != 1 ||
         seen[VBLANK1] != seen[DPU3] || seen[VBLANK0] == seen[VBLANK1]) return 0;
+    if (seen[DISPLAY] + seen[BLUETOOTH] + seen[BOTH] > 1 ||
+        seen[DISPLAY] + seen[BOTH] != !seen[TRANSFER] ||
+        seen[BLUETOOTH] + seen[BOTH] != seen[H4] || seen[NO_LC] != seen[H4]) return 0;
     const UINTN suffix = sizeof(RTC_ARG NSID_ARG BOOT_ARG) - 1 + 16 + 8 + 16;
     return length - sizeof(AUTO_DISK) + sizeof(NVME_DISK) + suffix < BOOT_ARGS_CAP;
 }

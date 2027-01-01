@@ -44,6 +44,8 @@ static void thread_terminate(thread_t) {}
 namespace {
 const std::string prefix = "Q8B q8b-1234abcd ";
 const char *radio = "[q8b-radio] stage=7 rc=0";
+const char *bluetooth = "[q8b-bt] ready=1 open=1 hci=12 vendor=2 tx=8 rx=22 reset=1 version=1 fail=0";
+std::string btNote;
 const char *lan = "[q8b-lan] stop=1 ready=3 idle=3 master=0";
 const char *graphics = "[q8b-gpu] mode=4 stage=92";
 const char *display = "[q8b-dpu] mode=3 rc=0";
@@ -92,6 +94,10 @@ extern "C" unsigned q8b_aks_event_after(unsigned last, char *out, unsigned cap) 
 #endif
 
 extern "C" unsigned q8b_radio_status(char *out, unsigned cap) { return snprintf(out, cap, "%s", radio); }
+extern "C" void q8b_bt_note(const char *note) { btNote = note; }
+extern "C" unsigned q8b_bt_status(char *out, unsigned cap) {
+    return btNote.empty() ? 0 : snprintf(out, cap, "%s", bluetooth);
+}
 extern "C" unsigned q8b_wifi_status(char *, unsigned) { return 0; }
 extern "C" unsigned q8b_wifi_client_status(char *, unsigned) { return 0; }
 extern "C" unsigned q8b_lan_stop_status(char *out, unsigned cap) {
@@ -258,11 +264,13 @@ static void checkAksReplay() {
     };
     args["login-log"] = 0;
     heartbeat();
+    assert(wire.find(row(bluetooth)) != std::string::npos);
     assert(wire.find(row("[q8b-nvme-health] seq=1") + row("[q8b-nvme-link] fault=1")) != std::string::npos);
     assert(!aksReads && wire.find("[q8b-aks]") == std::string::npos);
     args["login-log"] = 1;
     commissioning = false;
     heartbeat();
+    assert(wire.find("[q8b-bt]") == std::string::npos);
     assert(wire.find("[q8b-nvme-") == std::string::npos);
     assert(!aksReads && wire.find("[q8b-aks]") == std::string::npos);
     commissioning = true;
@@ -286,9 +294,14 @@ static void residentBoot() {
     args = {{"q8b-boot", 0x123456781234abcdull}, {"q8b-hid", 1}, {"data-persist", 2},
             {"q8b-apfs", 1}, {"data-fua", 1}, {"q8b-usb", 1}, {"log-display", 1}};
     assert(!configureConsole() && !tag[0] && !networkAllowed);
+    q8b_console_network_note("[q8b-bt] system=h4 rc=0 hci=12 vendor=2");
+    assert(btNote == "system=h4 rc=0 hci=12 vendor=2" && wire.empty());
     if (scenario == "resident") {
         assert(q8b_console_receipt("QBH1 test"));
-        assert(wire == "\r\nQ8B QBH1 test\r\n");
+        assert(wire == std::string("\r\nQ8B ") + bluetooth + "\r\n\r\nQ8B QBH1 test\r\n");
+        wire.clear();
+        assert(q8b_console_receipt("QBH1 retry"));
+        assert(wire == "\r\nQ8B QBH1 retry\r\n");
     }
 #ifdef Q8B_BOOT_BENCH
     q8b_nvme_early_message("not commissioned");

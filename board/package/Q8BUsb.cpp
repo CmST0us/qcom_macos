@@ -455,15 +455,14 @@ void worker(void *, wait_result_t) {
     Sample sample = {};
     sample.stage = 1;
     publish(sample);
-    // bluetoothd enumerates the physical USB transport early during boot.
-    // Finish hub enumeration before that pass on the MT7925 system profile.
+    // Start hub enumeration early for the H4 relay and the USB handoff trials.
     unsigned radio = 0, transport = ~0u, wmt = 0;
-    const bool bluetooth = PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1 &&
-        ((PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport) && transport <= 1) ||
-         (PE_parse_boot_argn("q8b-wmt", &wmt, sizeof wmt) && wmt == 1));
-    control.enabled = bluetooth && transport == 0 &&
-        PE_parse_boot_argn("q8b-wmt", &wmt, sizeof wmt) && wmt == 1;
-    IOSleep(bluetooth ? 1000 : 9000);
+    PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport);
+    const bool preload = PE_parse_boot_argn("q8b-wmt", &wmt, sizeof wmt) && wmt == 1;
+    const bool trial = PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1 &&
+        (transport == 0 || preload);
+    control.enabled = trial && transport == 0 && preload;
+    IOSleep((transport == 1 || trial) ? 1000 : 9000);
     sample.stage = observe(sample);
     publish(sample);
     __atomic_store_n(&workerDone, 1u, __ATOMIC_RELEASE);
@@ -483,17 +482,8 @@ extern "C" void q8b_usb_shutdown() {
 }
 
 extern "C" void q8b_usb_init() {
-    unsigned enabled = 0, ram = 0, persistent = 0, native = 0, initialize = 0;
-    if (!PE_parse_boot_argn("q8b-usb", &enabled, sizeof enabled) || enabled != 1 ||
-        !PE_parse_boot_argn("data-persist", &persistent, sizeof persistent)) return;
-    bool trial = PE_parse_boot_argn("q8b-ram", &ram, sizeof ram);
-    if (trial) {
-        if (ram != 1 || persistent) return;
-    } else if (persistent != 2 ||
-               !((PE_parse_boot_argn("q8b-apfs", &native, sizeof native) && native == 1) ||
-                 (PE_parse_boot_argn("data-init-empty", &initialize, sizeof initialize) && initialize == 1))) {
-        return;
-    }
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("q8b-usb", &enabled, sizeof enabled) || enabled != 1) return;
     if (__atomic_exchange_n(&requested, 1u, __ATOMIC_ACQ_REL)) return;
     IOSimpleLock *lock = IOSimpleLockAlloc();
     if (!lock) {

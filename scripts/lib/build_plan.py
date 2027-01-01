@@ -10,6 +10,7 @@ from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT, PREVIOUS
                           RESIDENT, STORAGE, config_path, parse_kv_config, read_selection)
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
+from resident_package_policy import resident_runtime_name
 from shngroot import IMAGE_SHA256
 from ufs_layout import ARCHIVE, DATA_IMAGE, LOADER, PACKAGE_FILES
 
@@ -114,6 +115,7 @@ class Target:
     dpu: int
     video: bool
     network: bool
+    bluetooth: bool
     full: bool
     copy: bool
     gpu: str
@@ -182,7 +184,8 @@ class Target:
         stage = release_target({"Q8B_TARGET_NAME": profile}, usb_host=host, usb_fastboot=False,
                                dpu_mode=dpu, video=video)
         return cls(path, profile, cfg["Q8B_BOOT_MODE"], stage, target, usb, host, dpu, video,
-                   cfg.get("Q8B_NETWORK") == "1", full, full or values["Q8B_COPY_USERDATA"] == "1", gpu)
+                   cfg.get("Q8B_NETWORK") == "1", host and cfg.get("Q8B_BLUETOOTH") == "1",
+                   full, full or values["Q8B_COPY_USERDATA"] == "1", gpu)
 
 
 class Workspace:
@@ -358,12 +361,12 @@ class Plan(Workspace):
                  "board/scripts/test_q8b_ram_trial.cpp", "third_party/lz4/lib", "scripts/lib/artifact_publish.py"),
                  tools=("cc", "c++", "patch"), backend="host" if "ufs-release" in self.goals else self.backend)
 
-    def ax210_inputs(self, names):
+    def ax210_inputs(self, names, *, required=False):
         # Optional firmware is consumed as a matching pair.
         override = self.env.get("Q8B_AX210_FIRMWARE")
         directory = local_path(override) if override else self.dl / "q8b-ax210"
         pair = files(directory, names)
-        return pair if all(path.is_file() for path in pair) else ()
+        return pair if required or all(path.is_file() for path in pair) else ()
 
     def kernels(self):
         source = ("scripts/20-kernel/prepare_unixnu.py", "scripts/20-kernel/kernel-workspace.sh",
@@ -387,7 +390,8 @@ class Plan(Workspace):
                  [adsp], tools=("curl",))
         for kind in ("data", "adreno", "radio", "video", "commissioning", "recovery"):
             gpu = kind not in ("data", "recovery")
-            radio = kind in ("radio", "video", "commissioning") or (kind == "adreno" and self.target.network)
+            radio = kind in ("radio", "video", "commissioning") or (
+                kind == "adreno" and (self.target.network or self.target.bluetooth))
             video = kind in ("video", "commissioning")
             full = kind == "commissioning" or (gpu and self.target.profile == "adreno-metal")
             inputs = list(source)
@@ -445,7 +449,7 @@ class Plan(Workspace):
                  sources=("board/runtime/q8b_shader_memory.h", "board/runtime/q8b-lavapipe.patch",
                           "third_party/xnulinux/gpu/xnu-cpu-metal/patches/mesa"), tools=(*tools, "cmake"))
         runtime = [self.python, "-B", "scripts/30-storage/build-graphics-runtime.py"]
-        bluetooth = self.ax210_inputs(("ibt-0041-0041.sfi", "ibt-0041-0041.ddc"))
+        bluetooth_files = ("ibt-0041-0041.sfi", "ibt-0041-0041.ddc")
         for name in ("adreno-runtime", "cpu-metal-runtime", "radio-runtime", "video-runtime"):
             args = runtime.copy()
             sources = ["board/runtime", "board/package/Q8BLoginLog.h", "board/package/Q8BBootLogSummary.h",
@@ -459,13 +463,24 @@ class Plan(Workspace):
                 driver = "turnip-driver" if turnip else "adreno-metal-bundle"
                 root = Path("build/adreno") / ("turnip-runtime" if turnip else "native-runtime")
                 args.extend(("--gpu", "3" if turnip else "4"))
-                variants = ("auth",) if turnip else ("", "network", "auth", "motion")
-                if name in ("radio-runtime", "video-runtime"):
-                    args.append("--radio")
+                variants = ("auth",) if turnip else ("", "auth", "motion")
+                resident = name == "adreno-runtime" and not turnip
+                resident_bt = resident and self.target.bluetooth
+                if resident_bt or name in ("radio-runtime", "video-runtime"):
                     sources.extend(("third_party/WTLWireless", "third_party/pins.json",
                                     "third_party/QcaBluetooth", "board/package/Q8BBtAddress.h",
                                     "board/scripts/q8b_radio.py", "board/scripts/q8b_ax210_fw.py",
-                                    IPSW / "141-22233-021.dmg", *bluetooth))
+                                    IPSW / "141-22233-021.dmg", *self.ax210_inputs(bluetooth_files, required=resident_bt)))
+                if resident:
+                    if self.target.network:
+                        args.append("--network")
+                    if resident_bt:
+                        args.append("--bluetooth")
+                    services = resident_runtime_name(self.target.network, resident_bt)
+                    if services:
+                        variants += (services,)
+                if name in ("radio-runtime", "video-runtime"):
+                    args.append("--radio")
                     sources.extend(("board/package/ShengAudioAbi.h", "board/package/Q8BAudioRing.h",
                                     "third_party/UniXNU-sheng/hal/ShengAudioVolume.h"))
                     variants = ("radio", "radio-h4", "resident-radio-h4", "commissioning-login", "commissioning-audio")
@@ -510,6 +525,8 @@ class Plan(Workspace):
             stage.extend(("--memory-mib", "12256"))
         if t.network:
             stage.append("--network")
+        if t.bluetooth:
+            stage.append("--bluetooth")
         if t.profile == "cpu-metal":
             deps.append("cpu-metal-runtime")
         if self.seed:

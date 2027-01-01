@@ -16,7 +16,7 @@ struct mock_bt {
     unsigned resets;
     unsigned versions;
     bool inject_sec_error;
-    bool inject_ddc_warm_reject;
+    uint8_t ddc_status;
     uint8_t intr_q[8192];
     size_t intr_len;
     uint8_t bulk_q[8192];
@@ -82,8 +82,7 @@ static int mock_control(void *ctx, uint8_t type, uint8_t req, uint16_t val, uint
     }
     if (op == 0xfc8b) {
         ++m->ddc_cmds;
-        uint8_t st = m->inject_ddc_warm_reject ? 0x0c : 0x00;
-        uint8_t evt[] = {0x0e, 4, 1, 0x8b, 0xfc, st};
+        uint8_t evt[] = {0x0e, 4, 1, 0x8b, 0xfc, m->ddc_status};
         push_q(m->intr_q, &m->intr_len, sizeof m->intr_q, evt, sizeof evt);
         return len;
     }
@@ -171,9 +170,11 @@ int main(int argc, char **argv)
     uint8_t bad_ddc[] = {0x10, 0x01};
     assert(q8b_btusb_intel_validate(sfi, sfi_len, bad_ddc, sizeof bad_ddc, NULL) == -EINVAL);
 
-    // 1. Cold ECDSA + RSA bootloader flows -> full HCI init + resume.
-    for (uint8_t sbe = 0; sbe <= 1; ++sbe) {
-        struct mock_bt m = {.img_type = 0x01, .sbe_type = sbe, .expected_boot_addr = boot_addr};
+    // Cold firmware startup and resume, including optional DDC rejection.
+    const struct { uint8_t sbe_type, ddc_status; } cold[] = {{0, 0}, {1, 0}, {1, 0x0c}};
+    for (size_t i = 0; i < sizeof cold / sizeof cold[0]; ++i) {
+        struct mock_bt m = {.img_type = 0x01, .sbe_type = cold[i].sbe_type,
+                            .expected_boot_addr = boot_addr, .ddc_status = cold[i].ddc_status};
         struct q8b_btusb bt = {
             .io = {
                 .context = &m, .control = mock_control, .interrupt = mock_intr,
@@ -185,14 +186,15 @@ int main(int argc, char **argv)
         struct q8b_btusb_setup setup = {0};
         assert(q8b_btusb_intel_setup(&bt, sfi, sfi_len, ddc, ddc_len, &setup, true) == 0);
         assert(!setup.warm && setup.sections == 2 && m.secure_cmds > 2000 && m.ddc_cmds == 2);
+        assert(setup.skipped == (m.ddc_status == 0x0c ? 2u : 0u));
         assert(m.seen_boot_addr == boot_addr && !setup.resets && !setup.versions);
         assert(q8b_btusb_intel_resume(&bt, &setup) == 0);
         assert(setup.resets == 1 && setup.versions == 1 && setup.version.manufacturer == 2 && setup.version.hci == 12);
     }
 
-    // 2. Warm boot skips SFI download and tolerates DDC 0x0c.
+    // Warm boot skips SFI download and tolerates only DDC Command Disallowed.
     {
-        struct mock_bt m = {.img_type = 0x03, .sbe_type = 0x01, .inject_ddc_warm_reject = true};
+        struct mock_bt m = {.img_type = 0x03, .sbe_type = 0x01, .ddc_status = 0x0c};
         struct q8b_btusb bt = {
             .io = {
                 .context = &m, .control = mock_control, .interrupt = mock_intr,
@@ -204,9 +206,15 @@ int main(int argc, char **argv)
         struct q8b_btusb_setup setup = {0};
         assert(q8b_btusb_intel_setup(&bt, sfi, sfi_len, ddc, ddc_len, &setup, false) == 0);
         assert(setup.warm == 1 && m.secure_cmds == 0 && m.ddc_cmds == 2 && setup.version.manufacturer == 2);
+        assert(setup.skipped == 2);
+
+        m.ddc_cmds = 0;
+        m.ddc_status = 0x12;
+        assert(q8b_btusb_intel_setup(&bt, sfi, sfi_len, ddc, ddc_len, &setup, false) == -EIO);
+        assert(setup.warm && !setup.skipped && m.ddc_cmds == 1 && !strcmp(setup.stage, "intel-ddc"));
     }
 
-    // 3. Secure Send Result error aborts immediately without issuing Intel Reset.
+    // Secure Send Result error aborts immediately without issuing Intel Reset.
     {
         struct mock_bt m = {.img_type = 0x01, .sbe_type = 0x01, .inject_sec_error = true};
         struct q8b_btusb bt = {

@@ -156,6 +156,7 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 | --- | --- |
 | `--firmware-dir` | [GPU](./docs/adreno-metal-display.md) 的 `q8b-adreno/a660_gmu.bin`、`q8b-adreno/a660_sqe.fw`、`q8b-adreno/qcdxkmsuc8280.mbn` |
 | | [Wi-Fi](./docs/ethernet-wifi-bluetooth.md) 的 `q8b-ax210/iwlwifi-ty-a0-gf-a0-72.ucode`、`q8b-ax210/iwlwifi-ty-a0-gf-a0.pnvm` |
+| | [蓝牙](./docs/ethernet-wifi-bluetooth.md#正式系统的蓝牙) 的 `q8b-ax210/ibt-0041-0041.sfi`、`q8b-ax210/ibt-0041-0041.ddc` |
 | | [视频](./docs/iris-video-codec.md) 的 `q8b-video/vpu20_p4_gen2_s6.mbn` |
 | | [USB 救援](#q8b-usb-fastboot)的 `q8b-usb/usb.efi`、`q8b-usb/usb.dtb` 和 EDL 的 `q8b-261015/prog_firehose_ddr.elf` |
 | `--system-dir` | `26C5035r` 的 OS、SystemOS 和 App 原盘 `141-22233-021.dmg`、`141-22145-021.dmg`、`141-22106-021.dmg` |
@@ -227,7 +228,7 @@ Q8B 已用 `NativeAdrenoMetal` 在真机上运行 WindowServer、Finder 和计�
 
 ## 有线以太网、Wi-Fi 与蓝牙
 
-[正式板型](./configs/radxa-q8b-macos_defconfig) 将网络作为独立能力。UFS 和 NVMe 共用带 Wi-Fi 和双口以太网的 EFI。PCIe4 按实际网卡选择 Intel AX210 或 MediaTek MT7925，PCIe3a 上的 TC9563 独立注册双口。[网络接入](./docs/ethernet-wifi-bluetooth.md#正式系统的网络)
+[正式板型](./configs/radxa-q8b-macos_defconfig) 分别声明网络和蓝牙能力。UFS 和 NVMe 共用同一份 EFI。Wi-Fi 按 PCIe4 枚举结果加载 Intel AX210 或 MediaTek MT7925，PCIe3a 上的 TC9563 独立注册双口。蓝牙通过 USB 识别实际控制器，加载对应固件后交给 macOS 的 `bluetoothd`。更换这两款网卡时可复用同一镜像。[网络接入与蓝牙验收](./docs/ethernet-wifi-bluetooth.md#正式系统的蓝牙)
 
 NVMe 装机版在 Intel AX210 上已通过控制中心列出热点、手动加入 WPA2 个人网络、CoreWLAN 主动扫描和冷启动自动重连。有线保持默认出口时，绑定无线接口的 DHCP、网关、HTTPS 和双向传输均有真机记录。使用 `./unixnu build nvme-audio-esp --backend host` 构建，见[原生 Wi-Fi 验收](./docs/ethernet-wifi-bluetooth.md#nvme-装机版原生-wi-fi)和[实测结果](./docs/milestones.md#ax210-原生扫描与自动加入)。
 

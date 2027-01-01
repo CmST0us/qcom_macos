@@ -77,6 +77,9 @@ def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0,
     resident_package_policy.validate_boot_args(args, usb_host=usb_host, gpu_mode=4, dpu_mode=dpu_mode,
                                                video=video, legacy=legacy, nvme=nvme, auto=auto)
     network = "q8b-radio=1" in args.split()
+    bluetooth = "bt-transport-override=1" in args.split()
+    if bluetooth:
+        resident_package_policy.validate_h4_kernel(kernel)
     if network:
         resident_package_policy.validate_radio_kernel(kernel, wlan=True, lan=True)
         if b"AX210-PCIe" not in kernel:
@@ -97,9 +100,11 @@ def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0,
     else:
         if data_uuid is not None or "scratch-data.img" in payload:
             raise SystemExit("Native APFS Data rejects a volume UUID or ramdisk")
-        memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True, network=network)
+        memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True,
+                        network=network, bluetooth=bluetooth)
     count = resident_package_policy.validate_renderer(addon, trust, resident=True, gpu_mode=4,
-                                                      dpu_mode=dpu_mode, network=network)
+                                                      dpu_mode=dpu_mode, network=network,
+                                                      bt="h4" if bluetooth else "probe")
     resident_package_policy.validate_original_trust(trust, original_trust)
     graphics = {
         "gpu_mode": 4, "memory_mib": resident_package_policy.ADRENO_MEMORY_MIB, "addon_files": count,

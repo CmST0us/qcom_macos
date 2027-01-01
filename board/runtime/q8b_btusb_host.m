@@ -135,6 +135,7 @@ static int usb_error(IOReturn code)
 - (int)close;
 @end
 
+#if !Q8B_H4_RELAY_ONLY
 // The Q8B card's sole function spans the HCI, SCO and (on MT7925) ISO interfaces.
 // Do not expose a function-level match for a multi-function composite.
 static bool bluetooth_function(const IOUSBDeviceDescriptor *device, const IOUSBConfigurationDescriptor *config)
@@ -179,6 +180,7 @@ static bool bluetooth_function(const IOUSBDeviceDescriptor *device, const IOUSBC
     }
     return defaults == 7;
 }
+#endif
 
 static bool valid_pipe(IOUSBHostPipe *pipe, uint8_t address, uint8_t type)
 {
@@ -479,9 +481,10 @@ static int bulk(void *ctx, bool input, uint8_t *data, uint16_t length, unsigned 
             if (!host->aclReader) {
                 Q8BEventReader *acl = [Q8BEventReader new];
                 if (!acl) return -ENOMEM;
+                // Bulk IN can complete during the first enqueue, even for Intel firmware replies.
+                [acl listen];
                 int rc = [acl start:host->aclIn];
                 if (rc) return rc;
-                [acl listen];
                 host->aclReader = acl;
             }
             return [host->aclReader receive:data capacity:length timeout:ms];
@@ -611,6 +614,7 @@ int q8b_btusb_reopen(struct q8b_btusb *bt)
     return 0;
 }
 
+#if !Q8B_H4_RELAY_ONLY
 static int run_session(const uint8_t *fw, size_t length, struct q8b_btusb_result *result,
                        const volatile sig_atomic_t *cancel, bool handoff)
 {
@@ -690,3 +694,4 @@ int q8b_btusb_run(const uint8_t *fw, size_t length, struct q8b_btusb_result *res
 {
     return q8b_btusb_run_cancelable(fw, length, result, NULL);
 }
+#endif

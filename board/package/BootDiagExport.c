@@ -685,24 +685,17 @@ static int unixnu_require_root(const struct sysctl_req *req) {
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
 
-static bool q8b_nvme_radio_active(void) {
-  unsigned radio = 0, nvme = 0, apfs = 0, persist = 0, usb = 0, unused = 0;
-  if (!PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) || radio != 1 ||
-      !PE_parse_boot_argn("q8b-nvme", &nvme, sizeof nvme) || nvme != 1 ||
-      !PE_parse_boot_argn("q8b-apfs", &apfs, sizeof apfs) || apfs != 1 ||
-      !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist != 2 ||
-      !PE_parse_boot_argn("q8b-usb", &usb, sizeof usb) || usb != 1)
-    return false;
-  if (PE_parse_boot_argn("q8b-ram", &unused, sizeof unused) ||
-      PE_parse_boot_argn("autoreset", &unused, sizeof unused))
-    return false;
-  return true;
+static bool q8b_usb_h4_enabled(void) {
+  unsigned usb = 0, transport = 0;
+  return PE_parse_boot_argn("q8b-usb", &usb, sizeof usb) && usb == 1 &&
+         PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport) && transport == 1;
 }
 
 static int q8b_trial_client(const char *selector, const char *program) {
   unsigned enabled = 0, ram = 0, persist = 1;
-  const bool nvme_radio = !strcmp(selector, "q8b-radio") && q8b_nvme_radio_active();
-  if (!nvme_radio &&
+  // The USB relay shares its status channel with the timed radio trials.
+  const bool relay = !strcmp(selector, "q8b-radio") && q8b_usb_h4_enabled();
+  if (!relay &&
       (!PE_parse_boot_argn(selector, &enabled, sizeof enabled) || enabled != 1 ||
        !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
        !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist))
@@ -754,7 +747,7 @@ static int q8b_radio_note SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   return q8b_trial_note(req, false);
 }
-static const char d_q8b_radio_note[] BDE_DC = "Q8B radio trial progress";
+static const char d_q8b_radio_note[] BDE_DC = "Q8B radio progress";
 SYSCTL_PROC(_kern, OID_AUTO, q8b_radio_note, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
             NULL, 0, q8b_radio_note, "S", d_q8b_radio_note);
 
@@ -784,26 +777,19 @@ static int q8b_bt_handoff SYSCTL_HANDLER_ARGS {
   if (!result) q8b_bt_mark_ready();
   return result;
 }
-static const char d_q8b_bt_handoff[] BDE_DC = "Publish the initialized MT7925 USB HCI";
+static const char d_q8b_bt_handoff[] BDE_DC = "Publish the initialized USB Bluetooth controller";
 SYSCTL_PROC(_kern, OID_AUTO, q8b_bt_handoff, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, q8b_bt_handoff, "S", d_q8b_bt_handoff);
 
 static int q8b_bt_h4_ready SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) return EPERM;
-  unsigned radio = 0, ram = 0, persist = 1, transport = 0;
-  const bool nvme_radio = q8b_nvme_radio_active();
-  if (!PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport) || transport != 1 ||
-      (!nvme_radio &&
-       (!PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) || radio != 1 ||
-        !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
-        !PE_parse_boot_argn("data-persist", &persist, sizeof persist) || persist)))
-    return ENOTSUP;
+  if (!q8b_usb_h4_enabled()) return ENOTSUP;
   if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
   int value = __atomic_load_n(&q8b_bt_ready_ms, __ATOMIC_ACQUIRE) ? 0 : EAGAIN;
   return SYSCTL_OUT(req, &value, sizeof value);
 }
-static const char d_q8b_bt_h4_ready[] BDE_DC = "MT7925 H4 bridge readiness for BlueTool";
+static const char d_q8b_bt_h4_ready[] BDE_DC = "USB Bluetooth H4 bridge readiness for BlueTool";
 SYSCTL_PROC(_kern, OID_AUTO, q8b_bt_h4_ready, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, q8b_bt_h4_ready, "I", d_q8b_bt_h4_ready);
 

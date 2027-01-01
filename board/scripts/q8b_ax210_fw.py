@@ -61,7 +61,8 @@ def ax210_firmware_assembly(work, *, bluetooth=False, elf=False, allow_missing=F
     assembly = [".section .rodata" if elf else ".section __TEXT,__const"]
     present = has_ax210_firmware(bluetooth=bluetooth)
     if not present and not allow_missing:
-        verify_blob(kinds[0])
+        for kind in kinds:
+            verify_blob(kind)
     for kind in kinds:
         label = prefix + "ax210_fw_" + kind
         if present:

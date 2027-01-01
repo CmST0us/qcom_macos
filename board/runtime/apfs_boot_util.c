@@ -378,6 +378,14 @@ static void prepare_template(const char *phase, const struct statfs *system,
             run.copied, run.skipped, run.failed, run.first_step, run.first_error);
 }
 
+static bool includes_window_server(char *consumers)
+{
+    char *name;
+    while ((name = strsep(&consumers, ",")) != NULL)
+        if (!strcmp(name, "WindowServer")) return true;
+    return false;
+}
+
 // WindowServer chooses compression before loading the Metal plug-in. MDSS0
 // needs plain BGRA. Install the default before cfprefsd starts, once only.
 static bool linear_display(void)
@@ -385,12 +393,12 @@ static bool linear_display(void)
     char args[2048];
     if (!read_boot_string("kern.bootargs", args, sizeof(args)))
         return false;
-    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, APFS, NVME, TIMER, VSYNC, SCANOUT, VBLANK, RADIO, BT, WMT, COUNT };
+    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, APFS, TIMER, VSYNC, SCANOUT, VBLANK, COUNT };
     static const char *const keys[COUNT] = {
-        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "q8b-apfs", "q8b-nvme",
-        "autoreset", "vsync", "dpu-scanout", "gop-hw-vblank", "q8b-radio", "bt-transport-override", "q8b-wmt"
+        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "q8b-apfs",
+        "autoreset", "vsync", "dpu-scanout", "gop-hw-vblank"
     };
-    const char *value[COUNT] = {0};
+    char *value[COUNT] = {0};
     char *cursor = args, *word;
     while ((word = strsep(&cursor, " \t\r\n")) != NULL) {
         const char *key = strsep(&word, "=");
@@ -404,18 +412,8 @@ static bool linear_display(void)
             value[i] = word;
         }
     }
-    // The loader removes q8b-disk=auto on UFS. Scanout is identical on both media.
-    if (value[NVME] && strcmp(value[NVME], "1") && strcmp(value[NVME], "0"))
-        return false;
-    if (value[RADIO] && strcmp(value[RADIO], "1"))
-        return false;
-    if (value[BT] && (!value[RADIO] || (strcmp(value[BT], "0") && strcmp(value[BT], "1"))))
-        return false;
-    if (value[WMT] && (!value[RADIO] || strcmp(value[WMT], "1") || (value[BT] && strcmp(value[BT], "0"))))
-        return false;
-    const char *consumers = (value[BT] || value[WMT]) ? "WindowServer,bluetoothd" : "WindowServer";
     if (!value[DPU] || !value[GPU] || strcmp(value[GPU], "4") || !value[METAL] || strcmp(value[METAL], "2") ||
-        !value[DISPLAY] || strcmp(value[DISPLAY], consumers) || !value[PERSIST])
+        !includes_window_server(value[DISPLAY]) || !value[PERSIST])
         return false;
     if (!strcmp(value[DPU], "3")) {
         if (!value[VSYNC] || strcmp(value[VSYNC], "60") || !value[SCANOUT] || strcmp(value[SCANOUT], "0") ||
@@ -461,10 +459,33 @@ static void prepare_scanout(const fsid_t *data)
     close(dir);
 }
 
-// Run the existing signed WMT loader during the RAM boot, before the
-// system can claim interface zero. Mount completion must stay bounded
-// even if the USB hub or a user-space framework is unavailable.
-static void load_radio_firmware(const fsid_t *data, bool relay, bool nvme_radio)
+static void mark_bluetool_option(int dir, const char *name)
+{
+    int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static bool prepare_bluetool(const fsid_t *data, bool h4)
+{
+    int etc = open(DATA_VOLUME "/private/etc", O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (etc < 0) return false;
+    if (!check_filesystem(etc, data) && (!mkdirat(etc, "bluetool", 0755) || errno == EEXIST)) {
+        int dir = openat(etc, "bluetool", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir >= 0) {
+            if (!check_filesystem(dir, data)) {
+                mark_bluetool_option(dir, "SkipBluetoothAutomaticFirmwareUpdate");
+                if (h4) mark_bluetool_option(dir, "SkipBluetoothFirmwareBoot");
+            }
+            close(dir);
+        }
+    }
+    close(etc);
+    return true;
+}
+
+// Start the signed USB owner before system discovery. The relay acknowledges
+// a live H4 controller and stays up after this mount task exits.
+static void load_radio_firmware(const fsid_t *data, bool relay, bool resident)
 {
     static const char helper[] = DATA_VOLUME "/Library/PrivilegedHelperTools/q8b-radio";
     int fd = open(helper, O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
@@ -498,7 +519,7 @@ static void load_radio_firmware(const fsid_t *data, bool relay, bool nvme_radio)
         return;
     }
     const uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t budget = nvme_radio ? UINT64_C(30000000000) : UINT64_C(14000000000);
+    const uint64_t budget = resident ? UINT64_C(30000000000) : UINT64_C(14000000000);
     for (;;) {
         pid_t result = waitpid(child, NULL, WNOHANG);
         if (result == child || (result < 0 && errno != EINTR)) {
@@ -510,6 +531,8 @@ static void load_radio_firmware(const fsid_t *data, bool relay, bool nvme_radio)
             ssize_t n = read(ready[0], &byte, 1);
             if (n == 1 && byte == 'R') {
                 close(ready[0]);
+                // Persist the firmware handoff only for a working controller.
+                if (resident) prepare_bluetool(data, true);
                 return;
             }
             if (n >= 0 || (errno != EINTR && errno != EAGAIN)) break;
@@ -522,57 +545,13 @@ static void load_radio_firmware(const fsid_t *data, bool relay, bool nvme_radio)
     while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
 }
 
-static void mark_bluetool_option(int dir, const char *name)
-{
-    int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
-    if (fd >= 0) close(fd);
-}
-
-static bool nvme_resident_radio(const char *bootargs)
-{
-    char copy[2048];
-    if (strlcpy(copy, bootargs, sizeof copy) >= sizeof copy) return false;
-    bool nvme = false, apfs = false, persist2 = false;
-    char *cursor = copy, *word;
-    while ((word = strsep(&cursor, " \t\r\n")) != NULL) {
-        const char *key = strsep(&word, "=");
-        if (!strcmp(key, "q8b-ram") || !strcmp(key, "autoreset") || !strcmp(key, "q8s") ||
-            !strcmp(key, "data-reset") || !strcmp(key, "data-init-empty"))
-            return false;
-        if (!strcmp(key, "q8b-nvme")) { if (nvme || !word || strcmp(word, "1")) return false; nvme = true; }
-        else if (!strcmp(key, "q8b-apfs")) { if (apfs || !word || strcmp(word, "1")) return false; apfs = true; }
-        else if (!strcmp(key, "data-persist")) { if (persist2 || !word || strcmp(word, "2")) return false; persist2 = true; }
-    }
-    return nvme && apfs && persist2;
-}
-
-// Q8B loads the card's Bluetooth firmware. The H4 endpoint also owns
-// firmware boot and only admits data after a real Reset and version read.
 static void prepare_radio(const fsid_t *data)
 {
-    char args[2048];
-    enum q8b_login_volume volume;
     struct q8b_radio_options options;
-    if (!read_boot_string("kern.bootargs", args, sizeof args)) return;
-    const bool ram_trial = q8b_login_trial_options(&volume) && volume != Q8B_RESUME_UFS;
-    const bool nvme_radio = !ram_trial && nvme_resident_radio(args);
-    if ((!ram_trial && !nvme_radio) || !q8b_radio_args(args, &options) || !options.system_bt) return;
-    if (nvme_radio && !options.h4) return;
-
-    int etc = open(DATA_VOLUME "/private/etc", O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
-    if (etc < 0) return;
-    if (!check_filesystem(etc, data) && (!mkdirat(etc, "bluetool", 0755) || errno == EEXIST)) {
-        int dir = openat(etc, "bluetool", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (dir >= 0) {
-            if (!check_filesystem(dir, data)) {
-                mark_bluetool_option(dir, "SkipBluetoothAutomaticFirmwareUpdate");
-                if (options.h4) mark_bluetool_option(dir, "SkipBluetoothFirmwareBoot");
-            }
-            close(dir);
-        }
-    }
-    close(etc);
-    if (options.wmt_only || options.h4) load_radio_firmware(data, options.h4, nvme_radio);
+    if (!q8b_radio_boot(&options) || !options.system_bt) return;
+    if (options.resident && !options.h4) return;
+    if (!options.resident && !prepare_bluetool(data, options.h4)) return;
+    if (options.wmt_only || options.h4) load_radio_firmware(data, options.h4, options.resident);
 }
 
 #if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)

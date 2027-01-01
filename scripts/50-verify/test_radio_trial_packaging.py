@@ -598,6 +598,23 @@ class RadioTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(SystemExit):
                 runtime.validate_sidecars(addon_fixture(self.root / "addon", damaged, renderer=False), trust, **options)
 
+    def test_resident_h4_runs_without_network_or_a_diagnostic_job(self):
+        files, cache = self.radio_fixture(b"", resident=True)
+        files, trust = self.radio_h4_fixture(files, cache)
+        options = dict(gpu_mode=4, resident=True, dpu_mode=3, bt="h4")
+
+        def validate(entries):
+            addon = addon_fixture(self.root / "addon", entries, renderer=False)
+            return runtime.validate_renderer(addon, trust, **options)
+
+        with self.assertRaisesRegex(SystemExit, "addon entries"):
+            validate(files)
+        del files[JOB]
+        self.assertEqual(validate(files), runtime.resident_file_count(False, True))
+        del files[PROGRAM]
+        with self.assertRaisesRegex(SystemExit, "addon entries"):
+            validate(files)
+
     def test_radio_h4_requires_signed_userland_and_union_mounts(self):
         def validate(files, cache=self.h4_cache, **changes):
             payload = addon_fixture(self.root / "addon", files, renderer=False)

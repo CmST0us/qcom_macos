@@ -276,7 +276,8 @@ static int secure_send(struct q8b_btusb *bt, uint8_t frag_type, const uint8_t *d
     return 0;
 }
 
-static int load_ddc(struct q8b_btusb *bt, const uint8_t *ddc, size_t ddc_len)
+static int load_ddc(struct q8b_btusb *bt, const uint8_t *ddc, size_t ddc_len,
+                    struct q8b_btusb_setup *out)
 {
     size_t pos = 0;
     while (pos < ddc_len) {
@@ -290,8 +291,10 @@ static int load_ddc(struct q8b_btusb *bt, const uint8_t *ddc, size_t ddc_len)
             if (n < 0) return n;
             if (event[0] == 0x10) return -EIO;
             if (event[0] != 0x0e || n < 6 || get_le16(event + 3) != OpWriteDdc) continue;
-            // Warm operational controllers may reject duplicate DDC writes with 0x0c.
-            if (event[5] && event[5] != 0x0c) return -EIO;
+            // DDC is optional. Count Command Disallowed separately from the
+            // warm flag, which comes from the initial Intel image type.
+            if (event[5] == 0x0c) ++out->skipped;
+            else if (event[5]) return -EIO;
             break;
         }
         pos += plen;
@@ -415,7 +418,7 @@ int q8b_btusb_intel_setup(struct q8b_btusb *bt, const uint8_t *sfi, size_t sfi_l
 
     if (ddc_len) {
         out->stage = "intel-ddc";
-        rc = load_ddc(bt, ddc, ddc_len);
+        rc = load_ddc(bt, ddc, ddc_len, out);
         if (rc) return rc;
     }
 

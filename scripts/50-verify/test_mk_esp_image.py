@@ -109,6 +109,7 @@ class AdrenoEspTests(unittest.TestCase):
         kernel = self.payload["kernel.macho"] + b"q8b-commission\0q8b-boot\0QBH1 attempt= RESTART ERR"
         policies = self.commissioning_kernel(kernel)
         info = dict(meta, sha256={"esp.img": meta["sha256"]})
+        (self.image.parent / "build-info.json").write_text(json.dumps(info))
         with patch.dict(bench.RELEASE, verify_release=lambda release: (info, True)):
             bench.build(self.image.parent)
             self.assertEqual(esp.sha256_file(self.image), meta["sha256"])
@@ -136,7 +137,8 @@ class AdrenoEspTests(unittest.TestCase):
     def test_auto_fat_and_commissioning_copies_keep_one_selector_and_the_shared_stage(self):
         config = ROOT / "configs/radxa-q8b-macos_defconfig"
         self.assertEqual(esp.image_config(config, 3), dict(
-            Q8B_TARGET_NAME="radxa-q8b-macos", Q8B_NETWORK="1", Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto",
+            Q8B_TARGET_NAME="radxa-q8b-macos", Q8B_NETWORK="1", Q8B_BLUETOOTH="1",
+            Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto",
             Q8B_BOOT_PROFILE="adreno-metal", Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0"))
         self.stage_with_nvme()
         meta = self.build_native_image(auto=True)
@@ -155,12 +157,10 @@ class AdrenoEspTests(unittest.TestCase):
         kernel = self.payload["kernel.macho"] + b"q8b-commission\0QBH1 attempt= RESTART ERR"
         self.commissioning_kernel(kernel)
         bench.build(self.image.parent, nvme=True)
-        info = dict(meta, sha256={"esp.img": meta["sha256"]}, storage={**meta["storage"], **FULL.store()})
-        with patch.dict(bench.RELEASE, verify_release=lambda release: (info, True)):
+        bench.build(self.image.parent)
+        self.commissioning_kernel(kernel.replace(b"q8b-nsid", b"missing"))
+        with self.assertRaisesRegex(ValueError, "NVMe 或 PCIe"):
             bench.build(self.image.parent)
-            self.commissioning_kernel(kernel.replace(b"q8b-nsid", b"missing"))
-            with self.assertRaisesRegex(ValueError, "NVMe 或 PCIe"):
-                bench.build(self.image.parent)
         for image, nvme in ((bench.OUTPUT, False), (bench.OUT / "nvme-esp.img", True)):
             copied = esp.read_adreno_esp(image, usb_fastboot=True)
             self.assertEqual(copied["kernel.macho"], kernel)
@@ -233,6 +233,24 @@ class AdrenoEspTests(unittest.TestCase):
         policy.validate_boot_args(limit, auto=True, **options)
         with self.assertRaisesRegex(SystemExit, "NSID"):
             policy.validate_boot_args(limit + "a", auto=True, **options)
+
+    def test_resident_bluetooth_uses_usb_with_or_without_pcie_networking(self):
+        omit = {"offline-legacy-pm=1", "offline-legacy-validate=1", "acm_fastsim=1",
+                "kernel_stack_pages=2", "-enable_kprintf_spam"}
+        base = self.manifest["boot_args"].replace("vmm-hide=WindowServer", "vmm-hide=WindowServer,bluetoothd")
+        base = [word for word in base.split() if word not in omit]
+        options = dict(usb_host=True, gpu_mode=4, dpu_mode=3, video=True, auto=True)
+        for network in ((), policy.NETWORK_ARGS):
+            words = [*base, *network, *policy.BLUETOOTH_ARGS, "q8b-disk=auto"]
+            args = " ".join(words)
+            policy.validate_boot_args(args, **options)
+            for radio in (False, True):
+                copy = bench.commissioning_args(args, nvme=False, radio=radio)
+                for word in policy.BLUETOOTH_ARGS:
+                    self.assertEqual(copy.split().count(word.encode()), 1)
+            for missing in ("q8b-usb=1", "no-lc=1", "vmm-hide=WindowServer,bluetoothd"):
+                with self.subTest(missing=missing), self.assertRaises(SystemExit):
+                    policy.validate_boot_args(args.replace(missing, ""), **options)
 
     def test_auto_diagnostic_and_audio_budgets_follow_the_nvme_handoff(self):
         base = self.manifest["boot_args"] + " q8b-disk=auto"
@@ -335,7 +353,7 @@ class AdrenoEspTests(unittest.TestCase):
                   + b" ".join(bench.NVME_MARKERS))
         for suffix, missing in ((b" Q8B-HDMI-AUDIO-10\0 kernel_stack_pages=2\0", "Q8B-HDMI-AUDIO-1"),
                                 (b" Q8B-HDMI-AUDIO-1\0", "kernel_stack_pages=2")):
-            with self.subTest(missing=missing), patch.object(bench, "nvme_receipt", return_value=receipt):
+            with self.subTest(missing=missing), patch.object(bench, "boot_image_receipt", return_value=receipt):
                 self.commissioning_kernel(kernel + suffix)
                 image = bench.OUT / "nvme-audio-esp.img"
                 image.write_bytes(b"previous")

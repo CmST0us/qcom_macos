@@ -9,6 +9,8 @@ import re
 import runpy
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,8 +37,6 @@ def check_options(nvme, radio, login_log, audio):
         raise ValueError("--audio 需要 --nvme --radio --login-log")
     if login_log and not (nvme and radio):
         raise ValueError("--login-log 需要 --nvme --radio")
-    if radio and not nvme:
-        raise ValueError("--radio 装机诊断仅支持独立 NVMe 模式")
 
 
 def commissioning_args(boot_args, *, nvme, radio=False, login_log=False, audio=False):
@@ -48,22 +48,25 @@ def commissioning_args(boot_args, *, nvme, radio=False, login_log=False, audio=F
         raise ValueError("正式参数包含 login-log 或 q8b-audio 诊断开关")
     if "log-sys" in keys or "q8b-commission" in keys or "exec-log" in keys:
         raise ValueError("正式参数已包含 log-sys、q8b-commission 或 exec-log")
+    if "bt-transport-override" in keys:
+        args = args.replace(b" offline-legacy-cpu-present=1 ", b" ")
     if radio:
         # Omit display options whose defaults in NativeLegacyDisplay/NativeGOPPresenter
         # match these exact values, leaving room for radio + H4 + NVME_SUFFIX < 1024 B.
         for token in DEFAULT_LEGACY_ARGS:
             args = args.replace(token, b" ")
-        if b"vmm-hide=WindowServer " not in args:
-            raise ValueError("NVMe 正式参数缺少 vmm-hide=WindowServer")
         args = args.replace(b"vmm-hide=WindowServer ", b"vmm-hide=WindowServer,bluetoothd ", 1)
+        if b"vmm-hide=WindowServer,bluetoothd" not in args.split():
+            raise ValueError("装机参数缺少 WindowServer 与 bluetoothd")
         # bsd_init gates the display probe before driver defaults take effect.
-        for option in (b"offline-legacy-register", b"q8b-lan", b"q8b-radio", b"q8b-wlan", b"awdl"):
+        for option in (b"offline-legacy-register", b"q8b-lan", b"q8b-radio", b"q8b-wlan", b"awdl",
+                       b"bt-transport-override", b"no-lc"):
             selected = [word for word in args.split() if word.partition(b"=")[0] == option]
             if not selected:
                 args += b" " + option + b"=1"
             elif selected != [option + b"=1"]:
                 raise ValueError(f"装机参数冲突或重复: {option.decode()}")
-        args += b" bt-transport-override=1 no-lc=1 log-wifi=1"
+        args += b" log-wifi=1"
     args += b" q8b-commission=1 log-sys=1"
     if login_log:
         args += b" login-log=1"
@@ -83,45 +86,61 @@ def commissioning_args(boot_args, *, nvme, radio=False, login_log=False, audio=F
     return args + b"\n"
 
 
-def nvme_receipt(original):
+def boot_image_receipt(original, *, nvme):
     receipt = original.with_suffix(".json")
     if any(not stat.S_ISREG(path.lstat().st_mode) for path in (original, receipt)):
-        raise ValueError("NVMe 发布镜像和清单必须是普通文件")
+        raise ValueError("发布镜像和清单必须是普通文件")
     info = json.loads(receipt.read_bytes(), object_pairs_hook=RELEASE["unique_object"])
     cfg = esp.image_config(RELEASE["CONFIG"], RELEASE["PROFILE"]["dpu_mode"])
     size = int(cfg["Q8B_ESP_SIZE_MIB"]) << 20
     if original.stat().st_size != size:
-        raise ValueError("NVMe 发布镜像尺寸与板型配置不符")
+        raise ValueError("发布镜像尺寸与板型配置不符")
     try:
-        RELEASE["edl"].validate_esp_receipt(original, info, size=size, usb_fastboot=True, nvme=True)
+        RELEASE["edl"].validate_esp_receipt(original, info, size=size, usb_fastboot=True, nvme=nvme)
     except ValueError as error:
-        raise ValueError(f"NVMe 发布镜像与 esp.json 或原生 APFS 配置不符（{error}）") from error
+        raise ValueError(f"发布镜像与 esp.json 或原生 APFS 配置不符（{error}）") from error
     if not isinstance(info["native_graphics"].get("boot_args"), str):
-        raise ValueError("NVMe 发布镜像缺少启动参数")
+        raise ValueError("发布镜像缺少启动参数")
     return info
 
 
-def verify_nvme_copy(image, info, kernel, vroot):
+def verify_image_copy(image, info, kernel, vroot, *, nvme):
     from extract_raw_windows import inputs
 
     _, windows, policies = inputs()
     roots = windows, policies
-    if not RELEASE["verify_boot"](image, info, info["mib"], root_policies=roots, nvme=True):
-        raise ValueError("NVMe 装机诊断需要 QBH1 引导器")
+    if not RELEASE["verify_boot"](image, info, info["mib"], root_policies=roots, nvme=nvme):
+        raise ValueError("装机诊断需要 QBH1 引导器")
     RELEASE["verify_vroot"](roots, vroot, kernel)
 
 
-def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
+def add_ble_central(work, payload):
+    """Sign the manual CoreBluetooth client for this diagnostic copy only."""
+    tools = runpy.run_path(str(ROOT / "scripts/30-storage/build-graphics-runtime.py"))
+    program = "Library/PrivilegedHelperTools/q8b-ble-central"
+    digest = tools["diagnostic_program"](
+        work, "org.unixnu.q8b.ble-central", program, "q8b_ble_central.m",
+        ["-fobjc-arc", "-framework", "Foundation", "-framework", "CoreBluetooth"])
+    updates = []
+    for name, tool, extra in (
+        ("kernel.macho.gpuaddon", "addon-add-dir.py", [str(Path(program).parent), work / "helpers"]),
+        ("kernel.macho.trustcache", "trust-append-module.py", [digest]),
+    ):
+        source = work / name
+        source.write_bytes(payload[name])
+        result = source.with_suffix(".updated")
+        subprocess.run([sys.executable, "-B", tools["TOOLS"] / tool, source, result, *extra], check=True)
+        updates.append((name, result.read_bytes()))
+    return updates
+
+
+def build(release, *, nvme=False, radio=False, login_log=False, audio=False, ble_central=False):
     check_options(nvme, radio, login_log, audio)
     original = release / "esp.img"
-    if nvme:
-        info = nvme_receipt(original)
+    standalone = nvme or (original.with_suffix(".json").is_file() and not (release / "build-info.json").exists())
+    if standalone:
+        info = boot_image_receipt(original, nvme=nvme)
         source_sha = info["sha256"]
-        output = OUT / ("nvme-radio-esp.img" if radio else "nvme-esp.img")
-        if audio:
-            output = OUT / "nvme-audio-esp.img"
-        elif login_log:
-            output = OUT / "nvme-login-esp.img"
     else:
         info, health = RELEASE["verify_release"](release)
         if not health:
@@ -129,7 +148,15 @@ def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
         if info.get("layout_version") != esp.LAYOUT_VERSION:
             raise ValueError("装机诊断需要原生 APFS Data 发布包")
         source_sha = info["sha256"]["esp.img"]
-        output = OUTPUT
+    output = OUTPUT
+    if nvme:
+        output = OUT / ("nvme-radio-esp.img" if radio else "nvme-esp.img")
+        if audio:
+            output = OUT / "nvme-audio-esp.img"
+        elif login_log:
+            output = OUT / "nvme-login-esp.img"
+    if ble_central:
+        output = OUT / "bluetooth-esp.img"
     args = commissioning_args(info["native_graphics"]["boot_args"], nvme=nvme, radio=radio,
                               login_log=login_log, audio=audio)
     kernel = (WORK / "kernel/kernel.macho").read_bytes()
@@ -148,7 +175,11 @@ def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
             raise ValueError("装机内核缺少 Q8B-HDMI-AUDIO-1")
         if b" kernel_stack_pages=2\0" not in kernel:
             raise ValueError("装机内核缺少内建 kernel_stack_pages=2")
-    radio_updates = []
+    radio_updates = {}
+    if ble_central and b"bt-transport-override=1" not in args.split():
+        raise ValueError("BLE 实测需要带蓝牙的启动镜像")
+    if not radio and b"bt-transport-override=1" in args.split():
+        RELEASE["policy"].validate_h4_kernel(kernel)
     if radio:
         RELEASE["policy"].validate_radio_kernel(kernel, wlan=True, h4=True, lan=True)
         if b"AX210-PCIe" not in kernel:
@@ -168,7 +199,7 @@ def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
         if hashlib.sha256(orig_trust).hexdigest() != original_sha:
             raise ValueError("常驻无线运行时的 original.trustcache 与发布包不符")
         RELEASE["policy"].validate_original_trust(trust, original_sha)
-        radio_updates = [("kernel.macho.gpuaddon", addon), ("kernel.macho.trustcache", trust)]
+        radio_updates = {"kernel.macho.gpuaddon": addon, "kernel.macho.trustcache": trust}
 
     with tempfile.TemporaryDirectory(dir=OUT) as work:
         image = Path(work) / "esp.img"
@@ -176,17 +207,19 @@ def build(release, *, nvme=False, radio=False, login_log=False, audio=False):
         if esp.sha256_file(image) != source_sha:
             raise ValueError("复制期间发布镜像已改变")
         vroot = (WORK / "tree/build/sheng-source-storage/root-policies.bin").read_bytes()
-        if nvme:
-            verify_nvme_copy(image, info, kernel, vroot)
+        if standalone:
+            verify_image_copy(image, info, kernel, vroot, nvme=nvme)
         payload = esp.read_adreno_esp(image, usb_fastboot=True)
         if payload["kernel.macho.vroot"] != vroot:
             raise ValueError("装机内核与发布包的根卷策略不匹配")
-        if radio:
+        present = info["native_graphics"]["boot_args"].split()
+        if radio and not {"q8b-wlan=1", "bt-transport-override=1"}.issubset(present):
             from stage_payload import radio_adt
 
-            radio_updates.append(("kernel.macho.adt", radio_adt(
-                payload["kernel.macho.adt"], wlan=True, h4=True)))
-        for name, content in (("kernel.macho", kernel), ("BOOT_ARGS.TXT", args), *radio_updates):
+            radio_updates["kernel.macho.adt"] = radio_adt(payload["kernel.macho.adt"], wlan=True, h4=True)
+        if ble_central:
+            radio_updates.update(add_ble_central(Path(work), {**payload, **radio_updates}))
+        for name, content in (("kernel.macho", kernel), ("BOOT_ARGS.TXT", args), *radio_updates.items()):
             esp.run_mtools(["mcopy", "-o", "-i", str(image), "-", f"::/EFI/Q8B/{name}"], content)
             payload[name] = content
         if nvme and radio:
@@ -206,12 +239,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--release", type=Path, required=True)
     parser.add_argument("--nvme", action="store_true", help="从通用或旧版 NVMe 发布目录读取 esp.img 和 esp.json")
-    parser.add_argument("--radio", action="store_true", help="启用 NVMe 常驻无线 (Wi-Fi + H4 蓝牙) 装机诊断")
+    parser.add_argument("--radio", action="store_true", help="启用 Wi-Fi、H4 蓝牙和有线装机诊断")
+    parser.add_argument("--ble-central", action="store_true", help="附带手动运行的 CoreBluetooth GATT 客户端")
     parser.add_argument("--login-log", action="store_true", help="前十分钟回传本次启动的登录阶段与公开错误码")
     parser.add_argument("--audio", action="store_true", help="在 --nvme --radio --login-log 装机版启用 HDMI 音频 HAL")
     os.umask(0o077)
     try:
         options = parser.parse_args()
-        build(options.release, nvme=options.nvme, radio=options.radio, login_log=options.login_log, audio=options.audio)
+        build(options.release, nvme=options.nvme, radio=options.radio, login_log=options.login_log,
+              audio=options.audio, ble_central=options.ble_central)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         raise SystemExit(f"[Resident] {error}") from error

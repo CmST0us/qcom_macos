@@ -149,7 +149,7 @@ def check_ufs_plan() -> None:
     if board_config.RESIDENT != "radxa-q8b-macos_defconfig" or board_config.RESIDENT_NAME != "radxa-q8b-macos":
         raise ValueError("The resident build must select the shared Adreno defconfig and target")
     board = parse_kv_config(REPO_ROOT / "configs" / board_config.RESIDENT)
-    layout = {key: value for key, value in board.items() if key != "Q8B_NETWORK"}
+    layout = {key: value for key, value in board.items() if key not in board_config.CAPABILITY_KEYS}
     if layout != dict(Q8B_TARGET_NAME="radxa-q8b-macos", Q8B_FLASH_LAYOUT="standalone",
                      Q8B_BOOT_PROFILE="adreno-metal", Q8B_BOOT_MODE="auto",
                      Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0"):
@@ -693,7 +693,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             'if session in ("setup", "signin"):', '" ".join(FIXED_WINDOW_ARGS) if large else "vm_compressor=2"')
     ordered("scripts/lib/resident_package_policy.py", budget_import, '"adreno-metal": 4', "ADRENO_MEMORY_MIB = 12256", "def graphics_args(",
             '" ".join(FIXED_WINDOW_ARGS) + " " if gpu_mode == 4 else ""', "return memory +",
-            "def validate_boot_args(", "graphics = graphics_args(gpu_mode, dpu_mode)",
+            "def validate_boot_args(", "graphics = graphics_args(gpu_mode, dpu_mode, bluetooth=bluetooth)",
             "if len(keys) != len(words)", "raise SystemExit(", "window-auto=0", ") + graphics",
             "missing = set(required.split()).difference(words)", "if missing:", "raise SystemExit(")
     ordered("scripts/30-storage/stage-payload.sh", 'elif [ "$PROFILE" = adreno-metal ]', "base_profile=data-resume",

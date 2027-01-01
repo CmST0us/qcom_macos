@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "../runtime/q8b_bt_h4.h"
+#include "../runtime/q8b_radio_trial.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -234,6 +235,36 @@ static void check_forwarded(int fd, struct bytes ev, struct bytes data)
         advance(b, n);
     }
     expect_empty(fd);
+}
+
+static void test_relay_boot_args(void)
+{
+    struct q8b_radio_options options;
+    char usb_only[] = "q8b-usb=1 bt-transport-override=1 no-lc=1";
+    assert(q8b_radio_args(usb_only, &options));
+    assert(options.resident && options.system_bt && options.h4 && !options.wlan && !options.lan);
+    assert(!options.commissioning && !options.seconds);
+
+    char disabled[] = "q8b-usb=1 bt-transport-override=1 no-lc=1 q8b-radio=0 q8b-wlan=0 "
+                      "q8b-commission=0 data-persist=2 q8b-apfs=1";
+    assert(q8b_radio_args(disabled, &options) && options.resident && options.h4 && !options.commissioning);
+
+    char with_network[] = "q8b-nvme=1 q8b-usb=1 q8b-radio=1 q8b-wlan=1 q8b-lan=1 "
+                          "bt-transport-override=1 no-lc=1 data-persist=2 q8b-apfs=1";
+    assert(q8b_radio_args(with_network, &options));
+    assert(options.resident && options.h4 && options.wlan && options.lan && !options.commissioning);
+
+    char ram[] = "q8b-ram=1 data-persist=0 q8b-login-trace=1 autoreset=160 "
+                 "q8b-radio=1 q8b-usb=1 bt-transport-override=1";
+    assert(q8b_radio_args(ram, &options) && options.h4 && !options.resident);
+    char missing_usb[] = "q8b-apfs=1 data-persist=2 bt-transport-override=1";
+    char conflicting[] = "q8b-apfs=1 data-persist=2 q8b-usb=1 bt-transport-override=1 q8b-wmt=1";
+    char repeated[] = "q8b-apfs=1 data-persist=2 q8b-usb=1 bt-transport-override=1 q8b-usb=1";
+    char timed[] = "q8b-apfs=1 data-persist=2 q8b-usb=1 bt-transport-override=1 autoreset=160";
+    assert(!q8b_radio_args(missing_usb, &options));
+    assert(!q8b_radio_args(conflicting, &options));
+    assert(!q8b_radio_args(repeated, &options));
+    assert(!q8b_radio_args(timed, &options));
 }
 
 static void test_wire(void)
@@ -575,6 +606,7 @@ static void test_backpressure(void)
 int main(void)
 {
     alarm(15);
+    test_relay_boot_args();
     test_wire();
     test_init_replies();
     test_boot_wait();

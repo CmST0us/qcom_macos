@@ -1,6 +1,7 @@
 # Resident board profile. Installation media and disk geometry are resolved separately.
 Q8B_TARGET_NAME=radxa-q8b-macos
 Q8B_NETWORK=1
+Q8B_BLUETOOTH=1
 Q8B_FLASH_LAYOUT=standalone
 Q8B_BOOT_MODE=auto
 Q8B_BOOT_PROFILE=adreno-metal

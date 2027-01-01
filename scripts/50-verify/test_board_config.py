@@ -58,7 +58,7 @@ class BoardConfigTests(unittest.TestCase):
         self.path.write_text(neutral)
         cfg = board_config.parse_kv_config(self.path)
         old = board_config.parse_kv_config(CONFIGS / board_config.LEGACY_RESIDENT)
-        expected = dict(old, Q8B_TARGET_NAME=board_config.RESIDENT_NAME, Q8B_NETWORK="1")
+        expected = dict(old, Q8B_TARGET_NAME=board_config.RESIDENT_NAME, Q8B_NETWORK="1", Q8B_BLUETOOTH="1")
         self.assertEqual(board_config.ufs_config(cfg), expected)
         self.assertNotIn("Q8B_SECTOR_SIZE", cfg)
         for field in ("Q8B_FLASH_METHOD", "Q8B_UFS_LAYOUT", "Q8B_LUN0_TOTAL_SECTORS"):
