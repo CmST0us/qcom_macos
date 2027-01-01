@@ -39,6 +39,8 @@ esp-image + userdata + nvme-installer ──────────────
 
 NVMe 的 Fastboot 救援使用 USB 并传递 NVMe 选择器。USB 救援返回时交还 UEFI，UFS 可继续使用 TCP Fastboot。J3 有线首装和更新使用独立的 `Q8BNvmeInstall.efi`。核验归档 UFS 整包还要求包内安装脚本与对应源码版本逐字节匹配。
 
+[SN530 真机回归](./milestones.md#通用-esp-在-j3-nvme-上的真机回归)验证了自动选盘、相邻回执及正式版断电冷启。当前 UFS 仍限定原盘容量，有线安装器仍限定 J3。各层的固定值、六组容量对照和重构顺序见[安装通道与磁盘布局审查](./storage-installation.md)。
+
 ## 原生 APFS Data
 
 UFS 和 NVMe 均选用 GPT v3，`macos-data` 使用标准 APFS 类型。分区第一个块就是容器的第一个块。容量由 [LUN 0 布局](../scripts/lib/ufs_layout.py)或 [J3 布局](../scripts/lib/nvme_layout.py)确定，系统镜像使用 SHNGROOT v2。

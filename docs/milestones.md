@@ -1369,7 +1369,32 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 UFS 发布包通过 19 项摘要核验。等容量稀疏盘执行 7 项写入，回读两份 GPT、SHNGROOT、APFS 和日志头，再验证启动文件单比特损坏检测与恢复。NVMe 用真实系统和同容量 Data 预演了两种扇区大小的首装计划，各有 2,176 条记录，错配的 Data 在连接前被拒绝。另用合成系统内容在 QEMU 内运行有线安装器，512 B 和 4 KiB 两组均通过损坏注入、首装、EFI 更新和 Data 保留检查。
 
-QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘完成 16 次冷启动，覆盖连续失败后的救援和旧回执拒绝。NVMe 在三种容量、两种逻辑扇区下完成 18 次交权。双盘同时接入时，保持两块盘的 PCI 设备顺序、分区 GUID 和初始 ESP 一致，两次仅交换启动优先级。每次都由指定磁盘启动，并校验另一盘的 ESP 和日志首块摘要。实板两种介质此前分别使用固定启动参数完成验证，通用 ESP 的实板切换待复验。
+QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘完成 16 次冷启动，覆盖连续失败后的救援和旧回执拒绝。NVMe 在三种容量、两种逻辑扇区下完成 18 次交权。双盘同时接入时，保持两块盘的 PCI 设备顺序、分区 GUID 和初始 ESP 一致，两次仅交换启动优先级。每次都由指定磁盘启动，并校验另一盘的 ESP 和日志首块摘要。通用 ESP 的 UFS 实板启动与双盘换序待复验。
+
+## 通用 ESP 在 J3 NVMe 上的真机回归
+
+2027 年 1 月 1 日，上海时间。基线 `5731555`。Q8B 拔除 UFS，原厂 SPI UEFI 经 PCIe2a、两级 ASM1182 和 WD PC SN530 512 GB 启动。UEFI 和 XNU 均识别 NSID 1、512 B 扇区、1,000,215,216 个扇区，日志从第 125,018,368 个 4 KiB 块开始。使用[同一份通用 ESP](#ufs-与-nvme-共用启动镜像)及其装机副本，逐字节比较两份 `BOOTAA64.EFI`，核对两者各有一个 `q8b-disk=auto`。
+
+**保留 Data 的两次更新。** 通过 [UEFI TCP4](../README.md#j3-nvme-系统盘) 先部署 `./unixnu build nvme-audio-esp --backend host` 的装机副本，登录复验后运行 `./unixnu update --storage nvme --transport tcp` 更新正式版。每次先只读比对主备 GPT 和全部系统，共 2,101 条、17,603,528,192 字节，再核对 64 段 EFI。两次均收到 `Q8B result 0`。另从 UEFI Shell 独立读取 Data 的 4,096 字节 NXSB，每次更新前后逐字节相同。两次更新之间运行了 macOS，事务号随正常写入前进。
+
+| 目标 | 复用字节 | EFI 写入并回读字节 | TCP 载荷字节 | 传输与校验 | 更新前后 NXSB 事务号 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 装机版 | 17,746,134,528 | 394,264,576 | 394,264,576 | 158.25 秒 | 17647 |
+| 正式版 | 17,947,461,120 | 192,937,984 | 16,777,216 | 145.48 秒 | 18574 |
+
+正式版其余差异由板端写零。装机 ESP 的 SHA-256 为 `3a5bdfed2ba018b55371eb463e2dec150198877d1915cdb85ab9e35050cdcbf7`，正式 ESP 为 `772a417ae6258b706f14e76d05582ce17ab42ef1494f50d693c493b27c9c5880`。
+
+| 启动代号 | 启动方式 | EFI 报告 | QBH1 就绪轮次 / 总轮次 | 验收 |
+| --- | --- | --- | --- | --- |
+| `0f272cda` | 装机版，UEFI `reset -c` | `args=942 ack=0` | 14 / 15 | 原生密码登录，Finder 416、Dock 406。运行 `q8b-io run 16 4`，16 MiB 全量回读通过 |
+| `0f272cdb` | 同一装机版，UEFI `reset -c` | `args=942 ack=1` | 14 / 15 | 再次密码登录，Finder 410、Dock 402。`q8b-io check cc7171` 与样本清理均通过 |
+| `0f3a2437` | 正式版，在 UEFI 空闲时切断 C2 且确认断电，重新上电自动启动 | `args=946 ack=0` | 9 / 10 | XNU 接管 NSID 1，原生 APFS、显示、USB 和 init 就绪，`uptime=18`。正式版使用单向串口验收 |
+
+三次均为 `stage=log status=0x0000000000000000` 和 `observed=15 data=2 hdr=0`。两份装机版 `XNU_PREBOOT.LOG` 均有 `storage=auto`、`STANDALONE_AUTO` 和 `Ramdisk: none`，交权参数含 `q8b-nvme=1`、`q8b-nsid=0x00000001` 和对应的启动代号。第二轮有 `BootHealth: accepted`。另从日志分区回读首块，用[回执校验器](../scripts/50-verify/verify-resident-capture.py)核对第二轮代号、CRC、85 轮写入、85 个槽及零写错误。`ack` 表示接受上一轮的回执，替换整个 EFI 后首次启动从新计数开始。
+
+装机版两次 `df -H` 均报告 Data 挂载于 `/System/Volumes/Data`，总量 494 GB、可用 488 GB。共 99 份 LIVE 样本的根卷、Data 和日志错误计数均为零。SMART 介质错误为零，累计错误日志条目数保持 14。首次从旧装机版重启时串口记录 `GPU point=59` 并正常进入 UEFI，两次新装机版注销后重启均到达 `GPU point=55`。
+
+**回读注意事项。** 从待更新的 ESP 运行安装器并整卷换版后，同一 UEFI Shell 用 `type -a` 读取正式启动参数时只显示点号。装机版的 `BOOT_ARGS.TXT` 位于 FAT 簇 91762，该簇在正式镜像中为空闲，前 1,024 字节全零。正式版文件位于簇 50693。根据正式版 BPB 和 FAT 链，从整盘读取 ESP 相对扇区 407604、407605，内容与发布文件所在扇区逐字节一致，含 `q8b-disk=auto`。保护 MBR、主备 GPT 表头和 EFI 首扇区也分别匹配。旧目录缓存可以解释该现象，仍需重新挂载对照。整卷更新后应以底层回读及重新上电后的实际启动为准。见[安装审查与验收方案](./storage-installation.md)。
 
 ## 后续适配顺序
 
