@@ -1,0 +1,1977 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Q8B 安装与恢复路线图</title>
+<style>
+:root {
+  color-scheme: light;
+  --paper: var(--background, #fff);
+  --panel: var(--card, #fff);
+  --ink: var(--foreground, #111928);
+  --soft: var(--muted-foreground, #526078);
+  --line: var(--border, #dce2ec);
+  --pale: color-mix(in srgb, #6281ad 7%, var(--paper));
+  --field: color-mix(in srgb, #759bd4 5%, var(--paper));
+  --dot: color-mix(in srgb, #7193c5 34%, var(--field));
+  --blue: #155cf4;
+  --green: #138342;
+  --teal: #047c81;
+  --violet: #7737c6;
+  --orange: #c55207;
+  --warn: #bc4a16;
+  --stroke: #aebed5;
+  --edge: #3069ce;
+  --glow: 0 2px 4px #24385c06, 0 6px 14px #24385c0b;
+  --float: 0 1px 3px #24385c0a, 0 4px 11px #24385c0a;
+  --sans: Inter, var(--font-sans, -apple-system), BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --mono: "IBM Plex Mono", var(--font-mono, ui-monospace), "SFMono-Regular", Consolas, monospace;
+  --height: 876px;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    color-scheme: dark;
+    --paper: var(--background, #101722);
+    --panel: var(--card, #1b2637);
+    --ink: var(--foreground, #edf2ff);
+    --soft: var(--muted-foreground, #adbbd1);
+    --line: var(--border, #37445a);
+    --blue: #87aeff;
+    --green: #59d797;
+    --teal: #5ddbd7;
+    --violet: #bf96ff;
+    --orange: #ffa566;
+    --warn: #ff996d;
+    --stroke: #485a72;
+    --edge: #80a5ee;
+    --glow: 0 3px 10px #0003;
+    --float: 0 4px 12px #0002;
+  }
+}
+* { box-sizing: border-box }
+body { margin: 0; font: 14px/1.55 var(--sans); color: var(--ink); -webkit-font-smoothing: antialiased }
+button, input, select, textarea { font: inherit; color: inherit }
+button, select, label, summary { cursor: pointer }
+button { appearance: none; background: none; padding: 0; border: 0; border-radius: 8px }
+button:disabled { cursor: default; opacity: .46 }
+button, a, select { -webkit-tap-highlight-color: transparent; touch-action: manipulation }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px }
+a { color: var(--blue); text-decoration: none }
+a:hover { text-decoration: underline }
+h1,h2,h3,p,ul,ol { margin: 0 }
+svg { display: block; flex: none }
+[hidden] { display: none !important }
+kbd, code { font: .92em/1.4 var(--mono) }
+kbd { border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; color: var(--soft); background: var(--pale) }
+input[type=checkbox], input[type=radio] { flex: none; margin: 0; width: 16px; height: 16px; accent-color: var(--blue) }
+#app { display: flex; flex-direction: column; height: var(--height); position: relative; isolation: isolate }
+.flex, .btn, .icon-btn, .brand, .legend, .status, .bar, .nav, .search, .direction, .zoom {
+  display: flex; align-items: center; gap: 9px;
+}
+.bar { justify-content: space-between }
+.flex { flex-wrap: wrap }
+.icon { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+.icon-btn { justify-content: center; width: 36px; height: 36px; flex: none }
+.icon-btn:hover:not(:disabled), .plain:hover, .nav button:hover { background: var(--pale); color: var(--blue) }
+.btn { justify-content: center; padding: 8px 14px; font-weight: 560; line-height: 1.35; white-space: nowrap; border: 1px solid var(--line); min-height: 38px }
+.btn:hover:not(:disabled) { border-color: var(--blue); color: var(--blue) }
+.btn.primary { color: white; background: #145bf6; border-color: transparent; box-shadow: inset 0 1px 0 #ffffff25, 0 2px 5px #0e56ec18 }
+.btn.primary:hover:not(:disabled) { background: #0c48cf; color: white }
+header {
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px;
+  padding: 11px clamp(16px,1.8vw,32px); border-bottom: 1px solid var(--line);
+  position: relative; z-index: 3; user-select: none;
+}
+.brand { gap: 13px; white-space: nowrap }
+.brand b { font-size: 21px; letter-spacing: -.04em; line-height: 1.2 }
+.brand h1 { font-size: 19px; letter-spacing: -.035em; font-weight: 680; border-left: 1px solid var(--stroke); padding-left: 15px; line-height: 1.08 }
+.mark { display: flex; gap: 2px; transform: skew(-17deg); align-items: flex-end; margin: 0 3px; color: #1564ff }
+.mark i { width: 7px; height: 16px; background: currentColor; border-radius: 2.5px }
+.mark i:nth-child(2) { height: 22px }
+.mark i:nth-child(3) { height: 13px; opacity: .8 }
+.nav { border-radius: 11px; background: var(--pale); padding: 4px; gap: 1px; border: 1px solid color-mix(in srgb, var(--line) 46%, transparent) }
+.nav button { display: flex; align-items: center; justify-content: center; gap: 8px; font-weight: 560; padding: 7px clamp(15px, 1.65vw, 32px); color: var(--soft); white-space: nowrap; line-height: 21px }
+.nav button[aria-pressed=true] { background: var(--panel); box-shadow: 0 1px 5px #22366b20; color: var(--ink); font-weight: 660 }
+.actions { justify-content: flex-end; flex-wrap: nowrap; gap: 12px }
+.actions .btn { padding-inline: 16px; height: 40px }
+.search { width: clamp(170px, 16.6vw, 274px); border: 1px solid var(--line); background: var(--panel); box-shadow: 0 1px 2px #101b2c08; border-radius: 9px; padding: 0 10px; height: 39px; color: var(--soft); font-size: 14px }
+.search:hover { border-color: var(--stroke) }
+.search kbd { margin-left: auto; font-size: 12px; background: none }
+#workspace { flex: 1; min-height: 0; display: flex; position: relative; overflow: hidden }
+#main { flex: 1; min-width: 0; position: relative; overflow: hidden }
+#canvas {
+  position: absolute; inset: 0; background-color: var(--field); cursor: grab; outline-offset: -3px;
+  background-image: radial-gradient(circle, var(--dot) .85px, transparent 1px); background-size: 17px 17px;
+  overflow: clip; user-select: none; -webkit-user-select: none; touch-action: none; overscroll-behavior: contain;
+}
+#world { position: absolute; left: 0; top: 0; transform-origin: left top; will-change: transform }
+#edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none }
+.edge { color: var(--edge); transition: opacity .12s }
+.edge path { fill: none; stroke: currentColor; stroke-width: 2.45; stroke-linecap: round; stroke-linejoin: round }
+.edge circle { fill: currentColor; stroke: var(--field); stroke-width: 1.8 }
+.edge polygon { fill: currentColor }
+.edge.on { color: var(--blue) }
+.edge.successor { color: var(--violet) }
+.edge.on path,.edge.successor path { stroke-width: 3 }
+.edge.fade { opacity: .12 }
+#canvas.moving, #canvas.moving * { cursor: grabbing }
+.node {
+  --tone: var(--blue);
+  position: absolute; display: flex; flex-direction: column; text-align: left;
+  background: var(--panel); border: 1.4px solid var(--stroke); border-radius: 17px;
+  box-shadow: var(--glow); padding: 13px 17px 14px; touch-action: none;
+  transition: box-shadow .14s, border-color .14s, opacity .14s;
+}
+.green { --tone: var(--green) }
+.teal { --tone: var(--teal) }
+.violet { --tone: var(--violet) }
+.orange { --tone: var(--orange) }
+.blue { --tone: var(--blue) }
+.node.ready, .node.working { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 4%, var(--panel)); box-shadow: inset 0 0 0 .5px var(--blue), 0 4px 12px #1962ff0d }
+.node.final { color: white; background: #063482; border-color: #093784; --tone: white; box-shadow: 0 6px 17px #06265b19 }
+.node.final .hint, .node.final .status { color: #e5efff }
+.node.final .symbol { background: #286FE7; color: #fff }
+.node .bar { align-items: flex-start; width: 100%; flex: 1 }
+.node .status { margin-top: 4px }
+.overview:not(.medium) .node:not(.micro) .status { font-size: 15px }
+.overview:not(.medium) .node:not(.micro) .status::before { width: 12px; height: 12px }
+.symbol {
+  flex: none; display: grid; place-items: center; width: 52px; height: 50px;
+  background: color-mix(in srgb, var(--tone) 11%, var(--panel)); color: var(--tone); border-radius: 12px;
+}
+.symbol .icon { width: 34px; height: 34px; stroke-width: 1.85 }
+.node strong { display: block; width: 100%; font-size: 22px; letter-spacing: -.035em; line-height: 1.35; font-weight: 680 }
+.hint { color: var(--soft); font-size: 16px; margin-top: 3px; line-height: 1.5 }
+.node .hint { font-weight: 480; white-space: nowrap }
+.node.fade { opacity: .34 }
+.node:hover, .node.related { border-color: var(--blue) }
+.node.down { border-color: var(--violet) }
+.node.selected, .node:focus-visible { opacity: 1; outline: 3px solid var(--blue); outline-offset: 3px; box-shadow: 0 4px 20px #246eff20 }
+.node:hover { opacity: 1; box-shadow: 0 5px 20px #1856be24 }
+.status { font-size: 14px; color: var(--soft); font-weight: 530; white-space: nowrap; gap: 7px }
+.status::before { content: ""; flex: none; width: 10px; height: 10px; border: 1.8px solid currentColor; border-radius: 100%; box-sizing: border-box }
+.status.ready, .status.working { color: var(--blue) }
+.status.working::before { background: linear-gradient(to right, currentColor 50%, transparent 50%) }
+.status.ready::before, .status.done::before, .status.proven::before { background: currentColor }
+.status.proven, .status.done { color: var(--green) }
+.status.review, .status.unsupported { color: var(--warn) }
+.status.review::before { border-radius: 2px; transform: rotate(45deg) }
+#world.tasks .node { padding: 12px 15px; border-radius: 13px }
+#world.tasks .symbol { width: 32px; height: 32px; border-radius: 8px }
+#world.tasks .symbol .icon { width: 21px; height: 21px }
+#world.tasks .node strong { font-size: 18px }
+#world.tasks .node .hint { font-size: 13px }
+#world.tasks .node .status { font-size: 13px }
+#world .flag { position: absolute; top: -9px; left: -9px; border: 2px solid var(--panel); background: #165df2; color: #fff; padding: 4px; border-radius: 8px; box-shadow: var(--float) }
+#world .flag .icon { width: 14px; height: 14px }
+.node.micro { justify-content: center; align-items: center; gap: 5px; padding: 7px 4px; text-align: center; border-radius: 12px }
+.micro .bar { flex: none; justify-content: center; align-items: center }
+.micro .symbol { width: 30px; height: 29px; border-radius: 8px }
+.micro .symbol .icon { width: 21px; height: 21px }
+.micro .hint { display: none }
+.micro strong { font-size: 13px; letter-spacing: -.035em; line-height: 1.3; text-wrap: balance }
+.micro .status { position: absolute; display: block; font-size: 0; right: 7px; top: 4px }
+.micro .status::before { display: block; width: 8px; height: 8px }
+.floating { border: 1px solid var(--line); background: var(--panel); border-radius: 10px; box-shadow: var(--float) }
+#map-tools { position: absolute; top: 19px; left: 20px; right: 20px; align-items: flex-start; pointer-events: none; z-index: 2 }
+#map-tools > * { pointer-events: auto }
+#map-tools .flex { gap: 16px }
+#path-picker { display: flex; position: relative; max-width: 218px; align-items: center; color: var(--ink) }
+#path-picker svg { pointer-events: none; position: absolute; width: 19px; height: 19px; left: 13px }
+#path-picker .last { right: 12px; left: auto; width: 16px }
+#path-picker select {
+  width: 100%; min-width: 0; height: 42px; border: 0; appearance: none; background: transparent;
+  outline-offset: 2px; font-weight: 560; padding: 0 37px 0 41px; border-radius: 8px; font-size: 15px; text-overflow: ellipsis;
+}
+select option { color: var(--ink); background: var(--panel) }
+.legend { gap: 20px; height: 44px; padding: 0 16px; font-size: 14px }
+.legend .status { color: var(--ink); font-weight: 510 }
+.legend .status::before { width: 12px; height: 12px; color: var(--soft) }
+.legend .ready::before, .legend .working::before { color: var(--blue) }
+.legend .proven::before, .legend .done::before { color: var(--green) }
+.legend .review::before, .legend .unsupported::before { color: var(--warn) }
+.legend button { padding: 2px 5px; color: var(--blue); background: var(--pale); font-size: 12px; font-weight: 580 }
+.direction { font-size: 14px; color: var(--soft); height: 44px; white-space: nowrap }
+.direction.tracing span:first-child { color: var(--blue); font-weight: 620 }
+.direction.tracing span:last-of-type { color: var(--violet); font-weight: 620 }
+.direction .icon-btn { height: 38px; width: 38px; color: var(--ink); margin-left: 7px }
+#settings { position: absolute; right: 0; top: 49px; padding: 8px; width: 208px }
+#settings label { display: flex; align-items: center; gap: 10px; padding: 8px; font-size: 14px }
+#settings label:hover { background: var(--pale); border-radius: 6px }
+.zoom { position: absolute; bottom: 22px; left: 20px; z-index: 1; gap: 3px; padding: 3px 6px }
+#scale { font-variant-numeric: tabular-nums; width: 52px; font-size: 14px; font-weight: 580; height: 34px }
+.divider { height: 19px; width: 1px; background: var(--line); margin-inline: 4px }
+#tip { position: absolute; bottom: 29px; left: 50%; transform: translateX(-50%); color: var(--soft); font-size: 13px; white-space: nowrap; pointer-events: none }
+#mini { position: absolute; bottom: 20px; right: 20px; padding: 9px; touch-action: none; overflow: hidden; display: block; line-height: 0; cursor: crosshair }
+#mini svg { width: clamp(160px,15vw,250px); height: 88px; pointer-events: none }
+#mini rect { vector-effect: non-scaling-stroke }
+#mini .view { fill: #2672ff0a; stroke: var(--blue); stroke-width: 1.25 }
+
+/* 清单与任务抽屉共用同一份排期。 */
+.scroller { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--stroke) transparent }
+#list { position: absolute; inset: 0; padding: 0 clamp(14px, 4vw, 80px) 50px }
+.list-head, .list-body { max-width: 1080px; margin: 0 auto }
+.list-head { padding: 22px 0 15px; position: sticky; top: 0; z-index: 1; background: var(--paper); flex-wrap: wrap }
+.list-head h2 { font-size: 18px; letter-spacing: -.02em }
+.list-head select { border: 1px solid var(--line); background: var(--panel); border-radius: 7px; font-size: 14px; height: 36px; padding-inline: 9px; max-width: 100% }
+.list-title { display: flex; align-items: center; gap: 9px; padding: 20px 4px 10px; border-bottom: 1px solid var(--line); font-size: 15px; font-weight: 640 }
+.list-title .icon { color: var(--tone) }
+.list-title span:last-child { margin-left: auto; font-size: 12px; font-weight: 500; color: var(--soft) }
+.list-row { width: 100%; text-align: left; display: grid; grid-template-columns: minmax(155px, .8fr) 1.25fr 95px 58px 16px; align-items: center; gap: 16px; padding: 14px 8px; border-radius: 0; border-bottom: 1px solid var(--line) }
+.list-row:hover, .list-row.picked, .link-row:hover { background: var(--pale); color: var(--blue) }
+.list-row b { font-weight: 580 }
+.list-row .small { display: block; overflow-wrap: anywhere }
+.list-row .icon { width: 16px; color: var(--soft) }
+.small { font-size: 13px; color: var(--soft); line-height: 1.6 }
+.subtle { color: var(--soft) }
+.token { display: inline-block; font: 540 12px/1.3 var(--mono); padding: 2px 5px; border-radius: 5px; background: var(--pale); color: var(--soft); margin-right: 7px; vertical-align: 1px }
+.token.first { color: var(--blue); background: color-mix(in srgb,var(--blue) 9%,var(--panel)) }
+.empty { padding: 30px 6px; color: var(--soft); font-size: 14px }
+#panel {
+  width: clamp(352px, 28vw, 430px); background: var(--panel); border-left: 1px solid var(--line); z-index: 4;
+  display: flex; flex-direction: column; box-shadow: -4px 0 22px #17274a05;
+}
+.panel-head { flex: none; border-bottom: 1px solid var(--line); padding: 10px 16px; font-weight: 590; font-size: 14px }
+.panel-head .flex { flex-wrap: nowrap; min-width: 0; gap: 5px }
+.panel-head .flex > span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+#panel-body { padding: 22px 22px 30px; overflow-wrap: break-word }
+#panel-body h2, dialog h2 { font-size: 21px; font-weight: 680; line-height: 1.4; letter-spacing: -.02em }
+#panel-body h2 { margin: 13px 0 5px }
+#panel-body h3, dialog h3 { display: flex; align-items: center; justify-content: space-between; margin: 23px 0 8px; font-size: 14px; font-weight: 650 }
+#panel-body h3 small { color: var(--soft); font-size: 13px; font-weight: 480 }
+#panel-body .summary { color: var(--soft); line-height: 1.75; font-size: 14px }
+#panel-body .status { font-size: 13px; gap: 6px }
+#panel-body .symbol { width: 42px; height: 42px; border-radius: 11px }
+#panel-body .symbol .icon { width: 26px; height: 26px }
+#panel-body .wide { margin-top: 16px; width: 100% }
+#panel-body .pair { margin-top: 12px; align-items: stretch }
+#panel-body .pair > * { flex: 1; padding: 8px }
+.block { border: 1px solid var(--line); border-radius: 11px; overflow: hidden }
+.link-row, .checkline { display: flex; align-items: center; width: 100%; text-align: left; gap: 9px; padding: 11px 10px; font-size: 13px; border-radius: 0; line-height: 1.55 }
+.link-row + .link-row, .checkline + .checkline { border-top: 1px solid var(--line) }
+.link-row > span:first-child { flex: 1 }
+.link-row .icon { width: 15px; color: var(--soft) }
+.link-row .status { font-size: 12px !important; font-weight: 480; gap: 5px !important }
+.link-row .status::before { width: 8px; height: 8px; border-width: 1.5px }
+.checkline { align-items: flex-start; line-height: 1.65; padding: 11px 12px; cursor: default }
+label.checkline { cursor: pointer }
+.checkline input, .checkline svg { margin-top: 3px }
+.checkline svg { color: var(--green) }
+.basis { padding: 12px 14px; margin: 18px 0 10px; color: var(--soft); background: var(--pale); border-radius: 10px; font-size: 13px; line-height: 1.75 }
+.basis b { color: var(--ink); display: block; margin-bottom: 3px }
+.sources { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; margin-top: 7px }
+.sources a { display: inline-flex; align-items: center; gap: 3px }
+.sources .icon { width: 13px; height: 13px }
+.callout { margin-top: 10px; color: var(--soft); font-size: 13px; line-height: 1.65 }
+.note { width: 100%; resize: vertical; min-height: 86px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--paper); font-size: 14px; line-height: 1.6 }
+.warning { color: var(--warn) }
+.progress-bar { background: var(--pale); height: 6px; border-radius: 4px; overflow: hidden; margin: 10px 0 }
+.progress-bar i { display: block; height: 100%; background: var(--green); border-radius: inherit }
+.planning-row { display: flex; align-items: center; gap: 3px; border-bottom: 1px solid var(--line) }
+.planning-row .link-row { flex: 1; padding-left: 0; padding-right: 2px }
+.planning-row .icon-btn { width: 30px; color: var(--soft) }
+.plan-facts { margin-top: 20px; padding-bottom: 8px }
+.plain { font-size: 13px; color: var(--blue); padding: 4px 6px }
+dialog { border: 1px solid var(--line); color: var(--ink); background: var(--panel); width: min(530px, 94%); max-height: min(92%, 720px); border-radius: 17px; box-shadow: 0 24px 90px #13295526; padding: 0 }
+dialog::backdrop { background: #0e214337; backdrop-filter: blur(3px) }
+.modal-body { padding: 21px; font-size: 14px; line-height: 1.7 }
+.modal-body p { color: var(--soft); margin: 8px 0 }
+.shortcut { display: flex; justify-content: space-between; padding: 7px 0; gap: 16px; border-bottom: 1px solid var(--line) }
+#search-box { padding: 12px 15px; border-bottom: 1px solid var(--line); flex-wrap: nowrap }
+#search-box input { flex: 1; min-width: 0; padding: 8px 4px; outline: none; border: 0; background: transparent; font-size: 16px }
+#results { padding: 7px; max-height: 396px }
+#results .link-row { border: 0; border-radius: 8px }
+#results .active { background: color-mix(in srgb, var(--blue) 9%, var(--panel)); color: var(--blue) }
+#results small { display: block; font-size: 12px; color: var(--soft); margin-top: 3px }
+#toast { pointer-events: none; position: fixed; bottom: 23px; left: 50%; transform: translateX(-50%); color: white; background: #182b4a; padding: 10px 18px; border-radius: 10px; box-shadow: var(--glow); width: max-content; max-width: 90%; z-index: 9; font-size: 13px }
+@media (min-width:1400px) {
+  .brand b { font-size: 24px }
+  .brand h1 { font-size: 22px }
+  .brand { gap: 18px }
+  .mark i { width: 8px }
+  .nav button, .actions .btn, .search, .direction, .legend .status, #path-picker select { font-size: 16px }
+  .nav button { gap: 11px; padding-inline: 31px }
+  .actions .btn { height: 43px; padding-inline: 21px }
+  #tip { font-size: 15px }
+  #main:not(.narrow) #mini svg { width: 280px; height: 100px }
+}
+@media (max-width:1080px) {
+  .search { width: 39px; justify-content: center; padding: 0 }
+  .search span, .search kbd { display: none }
+  .brand { gap: 10px }
+  .actions { gap: 8px }
+  .nav button { padding-inline: 11px }
+  .brand h1 { font-size: 17px; padding-left: 10px }
+  .list-row { grid-template-columns: minmax(155px, 1fr) 1.2fr 83px 34px 14px; gap: 9px }
+}
+#main.narrow #tip, #main.compact .direction > span, #main.compact .direction > svg { display: none }
+#main.narrow #map-tools { inset: 12px 13px auto }
+#main.narrow #map-tools .flex { gap: 8px }
+#main.narrow .legend { padding: 0 11px; gap: 13px; height: 38px }
+#main.narrow .legend .status, #main.narrow #path-picker select, #main.narrow .direction { font-size: 13px }
+#main.narrow .direction, #main.narrow #path-picker select { height: 36px }
+#main.narrow .legend .status::before { width: 10px; height: 10px }
+#main.narrow .zoom { bottom: 13px; left: 13px }
+#main.narrow #mini { bottom: 13px; right: 13px; padding: 5px }
+#main.narrow #mini svg { width: 114px; height: 61px }
+#main.narrow .list-row { grid-template-columns: 1fr 85px 16px; font-size: 14px; gap: 7px }
+#main.narrow .list-row .dependency, #main.narrow .list-row .tag { display: none }
+#main.compact .legend { padding: 0 9px; gap: 10px }
+#main.compact .legend .status { font-size: 12px; gap: 4px }
+#main.compact #path-picker { max-width: 142px }
+#main.compact #path-picker svg { left: 8px; width: 16px }
+#main.compact #path-picker .last { right: 7px; left: auto; width: 14px }
+#main.compact #path-picker select { padding-inline: 30px 23px }
+#main.compact #map-tools { left: 9px; right: 9px; top: 10px }
+#main.compact .direction .icon-btn { margin-left: 0; width: 35px; height: 35px }
+#main.compact .zoom { left: 9px; bottom: 10px; padding: 2px 4px; gap: 0 }
+#main.compact .zoom .icon-btn { width: 31px; height: 34px }
+#main.compact #scale { width: 45px; font-size: 13px }
+#main.compact #mini { bottom: 10px; right: 9px; padding: 4px }
+#main.compact #mini svg { width: 87px; height: 45px }
+#main.compact .list-head { gap: 6px; padding: 9px 0 }
+#main.compact .list-head h2 { font-size: 16px }
+#main.compact .list-head select { max-width: 145px; font-size: 13px }
+@media (max-width:850px) {
+  header { grid-template-columns: 1fr auto; padding: 9px 14px; gap: 9px }
+  .nav { grid-column: 1 / -1; grid-row: 2; justify-self: center; width: min(100%,490px); padding: 3px }
+  .nav button { flex: 1; padding: 5px; font-size: 14px }
+  .brand b { font-size: 19px }
+  .actions .btn { font-size: 13px; height: 36px; min-height: 36px; padding: 7px 11px; gap: 6px }
+  .search { height: 36px; width: 36px }
+  #panel { position: absolute; width: min(400px, 92%); top: 0; bottom: 0; right: 0; box-shadow: -8px 0 24px #182b4a1a; border-bottom: 0 }
+}
+@media (max-width:560px) {
+  header { padding: 9px 10px 8px; gap: 8px }
+  .brand { gap: 7px }
+  .brand b { font-size: 17px }
+  .brand h1 { font-size: 15px; padding-left: 8px }
+  .mark { gap: 1.5px }
+  .mark i { width: 5px; height: 12px; border-radius: 1.5px }
+  .mark i:nth-child(2) { height: 16px }
+  .mark i:nth-child(3) { height: 10px }
+  .nav button { gap: 5px; font-size: 13px }
+  .nav button .icon { width: 16px }
+  .actions { gap: 4px }
+  .actions button.btn { padding-inline: 9px }
+  .actions .btn .icon { display: none }
+  .search { border: 0; box-shadow: none; background: none; width: 31px }
+  #panel { top: auto; left: 0; width: 100%; max-height: 72%; border-radius: 17px 17px 0 0; border: 1px solid var(--line); box-shadow: 0 -8px 32px #17264a25 }
+  #panel-body { padding: 16px 18px 30px }
+  .panel-head { padding: 6px 12px }
+  #settings { top: 42px }
+  #main.compact #map-tools .flex { gap: 6px }
+  #main.compact .legend { gap: 7px; padding-inline: 7px }
+  #main.compact .legend .status { font-size: 11px }
+  #main.compact .legend .status::before { width: 8px; height: 8px }
+  #main.compact #path-picker { max-width: 125px }
+  #main.compact #path-picker select { font-size: 12px; padding-left: 27px }
+}
+@media (max-width:365px) {
+  .brand { gap: 6px }
+  .brand h1 { font-size: 14px }
+  .brand b { font-size: 16px }
+  .actions button.btn { font-size: 12px; padding-inline: 7px }
+  .actions .search { width: 26px }
+  #main.compact .legend .status { gap: 2px; font-size: 10px }
+  #main.compact .legend { gap: 5px; padding-inline: 5px }
+  #main.compact #path-picker { max-width: 103px }
+}
+@media (prefers-reduced-motion:reduce) { * { transition: none !important; animation: none !important } }
+
+.edge .underlay { stroke: var(--field); stroke-width: 7 }
+#world.medium .node { padding: 9px 13px; border-radius: 13px }
+#world.medium .symbol { width: 36px; height: 34px; border-radius: 9px }
+#world.medium .symbol .icon { width: 23px; height: 23px }
+#world.medium .node strong { font-size: 19px }
+#world.medium .node .hint { font-size: 14px; margin-top: 1px }
+#world.medium .node .status { font-size: 14px }
+#world.vertical.overview .edge path:not(.underlay) { stroke-width: 2 }
+#world.vertical.overview .edge .underlay { stroke-width: 5 }
+#world.vertical.overview .edge circle { r: 3 }
+#world.vertical.overview .edge.fade { opacity: .16 }
+#main.short #tip, #main.short #mini { display: none }
+#main.short .zoom { bottom: 6px }
+#main.short #map-tools { top: 6px }
+@media (max-height:490px) and (min-width:620px) and (max-width:880px) {
+  header { grid-template-columns: auto 1fr auto; gap: 6px; padding: 6px 10px }
+  .brand h1 { font-size: 14px }
+  .brand b { font-size: 17px }
+  .nav { grid-column: 2; grid-row: 1; width: auto }
+  .nav button { font-size: 13px; padding: 5px 9px }
+  .actions .btn .icon,.nav .icon { display: none }
+}
+@media (max-width:569px) { :root { --height: 798px } }
+@media (min-width:881px) and (max-width:1200px) { :root { --height: 670px } }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><b>Q8B</b><h1>安装与恢复路线图</h1></div>
+    <nav class="nav" aria-label="视图">
+      <button data-view="overview" aria-pressed="true"><i data-icon="map"></i>交付主线</button>
+      <button data-view="tasks" aria-pressed="false"><i data-icon="tree"></i>任务依赖</button>
+      <button data-view="list" aria-pressed="false"><i data-icon="list"></i>任务清单</button>
+    </nav>
+    <div class="actions flex">
+      <button class="search" id="search" aria-label="搜索任务" title="搜索任务 (/)"><i data-icon="search"></i><span>搜索任务</span><kbd>/</kbd></button>
+      <button class="btn primary" id="plan"><i data-icon="calendar"></i>本轮计划</button>
+    </div>
+  </header>
+  <div id="workspace">
+    <main id="main">
+      <section id="canvas" tabindex="0" aria-label="交付依赖画布。方向键平移，加减键缩放，数字 0 适应全图">
+        <div id="world"><svg id="edges" aria-hidden="true"></svg><div id="nodes"></div></div>
+      </section>
+      <div id="map-ui">
+        <div id="map-tools" class="bar">
+          <div class="flex">
+            <div id="path-picker" class="floating">
+              <i data-icon="compass"></i>
+              <select id="path" aria-label="筛选交付路径"></select>
+              <i data-icon="chevronDown" class="last"></i>
+            </div>
+            <div class="legend floating" aria-label="状态图例" id="legend"></div>
+          </div>
+          <div class="direction">
+            <span>前置</span><i data-icon="arrow" id="axis-arrow"></i><span>后续</span>
+            <button class="icon-btn floating" id="options" title="画布选项" aria-label="画布选项" aria-expanded="false"><i data-icon="sliders"></i></button>
+          </div>
+          <div id="settings" class="floating" hidden>
+            <label><input type="checkbox" id="deep" checked>高亮整条依赖链</label>
+            <label><input type="checkbox" id="showMini" checked>显示缩略图</label>
+            <label><input type="checkbox" id="showPlan">标记本轮任务</label>
+          </div>
+        </div>
+        <div class="zoom floating" role="group" aria-label="画布控制">
+          <button class="icon-btn" id="less" title="缩小 (-)" aria-label="缩小"><i data-icon="minus"></i></button>
+          <button class="plain" id="scale" title="恢复 100% 缩放" aria-label="恢复 100% 缩放">100%</button>
+          <button class="icon-btn" id="more" title="放大 (+)" aria-label="放大"><i data-icon="plus"></i></button>
+          <span class="divider"></span>
+          <button class="icon-btn" id="fit" title="适应全图 (0)" aria-label="适应全图"><i data-icon="fit"></i></button>
+          <span class="divider"></span>
+          <button class="icon-btn" id="help" title="使用说明 (?)" aria-label="使用说明"><i data-icon="help"></i></button>
+        </div>
+        <div id="tip">拖动画布平移 · 滚轮缩放 · 点击节点查看依赖</div>
+        <button id="mini" class="floating" title="点击或拖动定位，回车适应全图" aria-label="全图缩略图"><svg aria-hidden="true"></svg></button>
+      </div>
+      <section id="list" class="scroller" aria-label="任务清单" hidden>
+        <div class="list-head bar">
+          <h2>任务清单 <span class="small" id="list-count"></span></h2>
+          <div class="flex">
+            <select id="list-status" aria-label="按进度筛选">
+              <option value="all">全部进度</option><option value="planned">本轮计划</option><option value="ready">可开始</option>
+              <option value="working">进行中</option><option value="pending">待前置</option><option value="review">待复核</option>
+              <option value="done">已验收</option><option value="unsupported">实测不支持</option><option value="proven">已验证基线</option>
+            </select>
+            <select id="list-group" aria-label="按交付节点筛选"></select>
+          </div>
+        </div>
+        <div id="rows" class="list-body"></div>
+      </section>
+    </main>
+    <aside id="panel" aria-label="详情与计划" hidden>
+      <div class="panel-head bar">
+        <div class="flex"><button id="back" class="icon-btn" aria-label="返回" title="返回"><i data-icon="back"></i></button><span id="panel-label"></span></div>
+        <button class="icon-btn" id="close" title="关闭 (Esc)" aria-label="关闭详情"><i data-icon="close"></i></button>
+      </div>
+      <div id="panel-body" class="scroller" tabindex="-1"></div>
+    </aside>
+  </div>
+</div>
+<dialog id="modal" aria-label="路线图工具"></dialog>
+<input type="file" id="upload" accept=".json,application/json" hidden>
+<div role="status" id="toast" hidden></div>
+<noscript>请在浏览器启用 JavaScript，打开路线图以查看依赖与验收条件。</noscript>
+<script>
+"use strict";
+
+// 交付主线按列和泳道定位。所有依赖、状态与筛选结果都由下方任务生成。
+const references = {
+  common: ["共用启动镜像", "./milestones.md#ufs-与-nvme-共用启动镜像"],
+  boot: ["通用 ESP 真机回归", "./milestones.md#通用-esp-在-j3-nvme-上的真机回归"],
+  account: ["UFS 原生建账", "./milestones.md#gpt-v3-真机首装与冷启动登录"],
+  nvme: ["J3 实机记录", "./milestones.md#j3-nvme-独立启动"],
+  apfs: ["Data 制卷边界", "./architecture.md#原生-apfs-data"],
+  build: ["构建与发布", "./architecture.md#从目标到交付件"],
+  runtime: ["启动盘识别", "./architecture.md#同一个-esp-如何选盘"],
+  capacity: ["六组容量对照", "./storage-installation.md#容量对照结果"],
+  wiring: ["安装通道审查", "./storage-installation.md#有线安装器为何只接了-nvme"],
+  layout: ["布局与安装顺序", "./storage-installation.md#建议的工程边界"],
+  limit: ["固定容量影响面", "./storage-installation.md#固定容量如何影响-ufs"],
+  update: ["启动确认与救援", "../README.md#常驻系统的启动确认与救援"],
+  host: ["unixnu 现有接口", "../README.md#选择存储介质"],
+  rescue: ["USB Fastboot", "../README.md#q8b-usb-fastboot"],
+  fabric: ["NVMe 有线安装", "./architecture.md#j3-nvme-有线安装与引导"],
+  store: ["分区与升级边界", "../README.md#独占-ufs-的-gpt-v3"],
+  daily: ["主力机路线图", "./roadmap.html"]
+};
+const groups = {
+  baseline: {
+    title: "Q8B 启动基线", subtitle: "通用 ESP · 原生登录", icon: "chip", tone: "green", column: 0, row: 1,
+    purpose: "复用 Q8B 上已经验证的启动、建账和交付能力。每项记录都限定了实际使用的介质与镜像。",
+    basis: "真机基线 · 2027-01-01", note: "macOS 27.3（26C5035r），GPT v3。通用 ESP 已在单盘 SN530 真机冷启。原容量 UFS 的建账记录来自此前的独占镜像，通用 ESP 的 UFS 和双盘实测仍在后续计划内。",
+    refs: ["common", "boot", "account", "nvme"]
+  },
+  recovery: {
+    title: "独立 Recovery", subtitle: "外部启动 · 维护入口", icon: "usb", tone: "blue", column: 1, row: 0,
+    purpose: "让空盘和启动区损坏的 Q8B 都能从同一张 U 盘进入维护菜单，使用实体键鼠选盘。",
+    basis: "先验证外部冷启", note: "正式 ESP 整卷更新会移除临时安装器。将恢复环境放到独立介质，原厂 SPI UEFI 负责引导。TCP4 收发前，板上必须已有运行中的接收器。",
+    refs: ["boot", "rescue", "fabric"]
+  },
+  apfs: {
+    title: "板端 APFS 制卷", subtitle: "原生格式化 · 恢复模板", icon: "database", tone: "blue", column: 1, row: 1,
+    purpose: "先用隔离文件后端证明板端能从空白介质制作可挂载的 Data。与外部启动实验并行，实盘写入在首装任务中单独验收。",
+    basis: "现状 · 宿主制卷", note: "目前依靠 Mac 的 newfs_apfs、mkbom、ditto 和 fsck_apfs。日常内核先验证等长的 APFS 容器头才开放 Data，首装环境需要专门的初始化入口。",
+    refs: ["apfs", "store", "account"]
+  },
+  release: {
+    title: "统一发布清单", subtitle: "同源系统 · 分段校验", icon: "box", tone: "blue", column: 1, row: 2,
+    purpose: "一次构建生成可搬走的发行目录。离线大包、联网小包和驱动更新包共享系统内容、版本与兼容性描述。",
+    basis: "离线验证 · 内容等价", note: "12.42 GB 压缩系统的 263 帧已展开，按 TCP4 粒度拆为 2,099 段，逐段比对原始系统一致。17 个大段中最大压缩段约 843 MiB。板端解码仍待实现。",
+    refs: ["common", "build", "layout"]
+  },
+  rescue: {
+    title: "安装与救援", subtitle: "SN530 · 保留数据修复", icon: "ring", tone: "teal", column: 2, row: 0,
+    purpose: "利用现有 TCP4 和精确匹配容量的预制 Data，提前走通 SN530 首装、两次正式更新、外部修复和登录。",
+    basis: "可提前交付的路径", note: "已有实测在装机版与正式版之间切换。新验收从外部介质执行，包含两次正式版更新和整块 EFI 系统分区（ESP）损坏后的恢复。无需等板端制卷完成。",
+    refs: ["nvme", "boot", "update"]
+  },
+  first: {
+    title: "空盘 NVMe 首装", subtitle: "拔盘建账 · 冷启登录", icon: "drive", tone: "teal", column: 2, row: 1,
+    purpose: "第一条完整用户路径。面对空白 J3 SSD，在 Q8B 屏幕上完成安装和制卷，拔掉 U 盘后进入 Apple 设置助理。",
+    basis: "与现有装机的差别", note: "SN530 512 GB 已经接管 493.93 GB 的原生 APFS Data。此次要求安装器按实盘几何自行创建 Data，断网完成首装、建账和第二次登录。",
+    refs: ["nvme", "apfs", "layout"]
+  },
+  layout: {
+    title: "动态布局与选盘", subtitle: "UFS / NVMe · 实际容量", icon: "layers", tone: "teal", column: 2, row: 2,
+    purpose: "按控制器、位置与设备身份选盘，再用真实容量生成 GPT。安装器、固件、XNU 和救援工具共享布局规格，各自核验边界。",
+    basis: "离线验证 · 固定容量限制", note: "UFS 目前只认 31,246,336 个 4 KiB 块。六组容量中仅原盘通过，增减 1 MiB 均在读取 GPT 前被拒绝。NVMe 另有主机接受、XNU 拒绝 16 TiB 加 1 MiB 的边界差异。",
+    refs: ["capacity", "limit", "layout"]
+  },
+  slots: {
+    title: "A/B 启动回退", subtitle: "同版双槽 · 失败回退", icon: "ab", tone: "violet", column: 3, row: 0,
+    purpose: "在同一个 macOS 系统版本下保留两套启动组件。只更新候选槽，确认新版本前始终能回到已知可用版本。",
+    basis: "离线试算与模型", note: "512 MiB ESP 副本可容纳两个 192 MiB 试算槽，余 72.93 MiB。候选槽首、中、尾试写均隔离。TLA+ 简化模型遍历 65 个状态，去掉版本或尝试代号校验均出现反例。实盘选槽、刷新与掉电待验。",
+    refs: ["update", "runtime", "boot"]
+  },
+  media: {
+    title: "跨平台安装盘", subtitle: "离线安装 · 多盘适配", icon: "disc", tone: "violet", column: 3, row: 1,
+    purpose: "Windows、Linux 和 macOS 用户拿到同一套发布物，都能制作离线 U 盘，并在 Q8B 图形界面选盘、安装、检查和修复。",
+    basis: "验收需要硬件矩阵", note: "当前实板记录覆盖单块 SN530。补上两种容量的 UFS、实体 4Kn NVMe、直连拓扑与双盘换序。同一张介质应能应对发布时未预制 Data 的容量。",
+    refs: ["common", "capacity", "layout"]
+  },
+  transport: {
+    title: "通用写盘通道", subtitle: "UEFI TCP4 · EDL", icon: "plug", tone: "violet", column: 3, row: 2,
+    purpose: "让有线传输与盘类型分别选择。离线和 TCP4 共用板端写入器，EDL 在主机执行同一套写入计划。",
+    basis: "当前支持边界", note: "SN530 的 TCP4 和原容量 UFS 的 EDL 已实测。UFS 的 TCP4 需要补接收器与实盘验证，NVMe 的 EDL 要单独核实 Firehose 能力。TCP Fastboot 与 TCP4 安装协议各自维护。",
+    refs: ["wiring", "host", "fabric"]
+  },
+  updates: {
+    title: "系统内更新", subtitle: "驱动更新 · 版本迁移", icon: "refresh", tone: "orange", column: 4, row: 0,
+    purpose: "用户在桌面检查驱动更新、安装小包并切回上一版本。跨 macOS 版本升级有独立的系统和数据兼容性要求。",
+    basis: "两种回退范围", note: "A/B 启动槽共用一份 System。跨系统回滚还需保留可引导的旧 System，并证明旧版能安全使用 Data。日常装机验收只依赖同版驱动更新。",
+    refs: ["store", "update"]
+  },
+  outcome: {
+    title: "独立装机与恢复", subtitle: "一张 U 盘 · 全程自助", icon: "flag", tone: "blue", column: 4, row: 1,
+    purpose: "普通用户只凭一张 U 盘，就能在受支持的空白 UFS 或 NVMe 上完成首装、建账、更新与故障恢复。",
+    basis: "最终按用户操作验收", note: "用户从制作安装盘开始，一直到重启后登录 Finder、打开工作文件。全程使用显示器和实体键鼠。启动健康回执与用户实际登录分别取证。",
+    refs: ["daily", "boot", "account"]
+  },
+  factory: {
+    title: "批量部署", subtitle: "多设备 · 可追溯验收", icon: "monitor", tone: "orange", column: 4, row: 2,
+    purpose: "开发和工厂共用 unixnu 命令、发布物与安装计划，按每台板的身份和能力选择传输通道，输出独立的验收报告。",
+    basis: "独立交付分支", note: "批量部署先开放真机验证过的组合。NVMe EDL 作为单独能力验收，普通用户离线安装与工厂已有通道可以分别交付。",
+    refs: ["host", "wiring", "layout"]
+  }
+};
+
+// id 用于持久化与跳转。lane 仅控制详细图的排布，needs 才表示验收依赖。
+// 已有实测使用 verified，其余验收勾选只保存在本地计划中。
+const tasks = [
+  {
+    id: "boot-proof", group: "baseline", lane: 1, verified: true, title: "通用 ESP 自动启动", needs: [],
+    goal: "核对同源 ESP、实际父盘和启动健康回执。",
+    checks: ["两个目标共用同一份 esp.img，启动参数为 q8b-disk=auto。", "单盘 SN530 装机版两次登录 Finder，正式版断电冷启收到 Data、图形与 USB 就绪回执。正式版该轮只测启动。"]
+  },
+  {
+    id: "account-proof", group: "baseline", lane: 2, verified: true, title: "原生建账与持久登录", needs: [],
+    goal: "确认板端已有从设置助理建账到冷启动后登录的能力。",
+    checks: ["原容量 UFS 清空 Data 后复用 17 段系统，装机版离线建账，Secure Token 已启用。", "SN530 经有线安装后在板端建账，冷启后原生登录，文件、属主与权限一致。"]
+  },
+  {
+    id: "media-proof", group: "baseline", lane: 4, verified: true, title: "两种介质的装机记录", needs: [],
+    goal: "提取已验证的安装通道、系统摘要与可复用资源。",
+    checks: ["原容量 UFS 走 EDL，J3 SN530 走 UEFI TCP4，均有回读记录。", "两个目标复用同一 SHNGROOT。通用 ESP 在发布目录、UFS 底层包和 ZIP 内的摘要一致。"]
+  },
+  {
+    id: "usb-boot", group: "recovery", lane: 1, priority: 0, title: "原厂 UEFI 外部冷启", needs: ["boot-proof"],
+    goal: "制作最小 FAT32 维护盘，验证原厂 UEFI 能在没有可用内盘启动文件时加载外部入口。",
+    checks: ["用 EFI/BOOT/BOOTAA64.EFI 冷启到维护界面，分别覆盖空盘和损坏的 ESP。", "屏幕有画面，实体键鼠可选择菜单，整个过程无需串口或手写 Shell 命令。", "只读识别 J3 的 SN530、扇区和命名空间，取消后目标盘无写入。"]
+  },
+  {
+    id: "recovery-menu", group: "recovery", lane: 1, priority: 0, title: "独立维护菜单", needs: ["usb-boot"],
+    goal: "把安装、只读检查、引导修复与启动选择放在可移动介质上，明确当前目标和操作范围。",
+    checks: ["列出插槽、型号、容量、已有系统及预计 Data，只有明确选盘后才可继续。", "从外部启动维护程序与有线接收器，更新内盘 ESP 后仍能重新进入菜单。", "卷头损坏时进入检查与修复流程，普通启动和取消操作均无格式化行为。"]
+  },
+  {
+    id: "apfs-lab", group: "apfs", lane: 2, priority: 0, title: "隔离环境原生制卷", needs: ["account-proof"],
+    goal: "以文件模拟空白 Data，让板端最小环境运行匹配版本的原生 APFS 工具。此任务与外部启动可同时开展。",
+    checks: ["没有预装 Data 和宿主制卷工具时，能运行匹配版本的 newfs_apfs 和 fsck_apfs。", "选取两个不同长度的隔离后端，容器块数都与目标长度一致。", "完成检查、卸载与只读重挂，验证检查点和 APFS 容器头。"]
+  },
+  {
+    id: "template", group: "apfs", lane: 2, priority: 0, title: "恢复 Data 目录模板", needs: ["apfs-lab"],
+    goal: "从 System 模板恢复首启所需文件与目录属性，创建干净的可写用户卷。",
+    checks: ["逐项核对可写目录、系统链接、属主、权限、ACL 和扩展属性。", "确认零预置个人账户，完整目录树通过现有模板核验。", "卸载后由正式挂载路径识别，模拟损坏卷头进入恢复。"]
+  },
+  {
+    id: "manifest", group: "release", lane: 4, priority: 1, title: "板型与版本清单", needs: ["media-proof"],
+    goal: "定义一个版本的物料、板级能力和兼容关系。介质、内容来源和传输通道分别描述。",
+    checks: ["清单记录板型、系统构建号、布局版本、驱动兼容范围、内容长度和摘要。", "同一构建可裁剪为离线安装盘、联网小包和驱动更新包，均引用同一系统身份。", "校验缺失文件、混用版本、错误型号和旧版包的兼容行为。"]
+  },
+  {
+    id: "chunks", group: "release", lane: 3, priority: 1, title: "统一系统分段索引", needs: ["manifest"],
+    goal: "从同一份系统内容按偏移和长度读取，支持 U 盘文件、网络片段与 EDL 大段。",
+    checks: ["由同一索引重建系统，17 个大段、263 个解码帧和 2,099 个传输片段与当前基线逐项一致。", "每个 FAT32 文件满足单文件上限，按需解码后校验摘要，损坏或截断时停止。", "同版更新仅携带索引和启动载荷也能复用原系统。"]
+  },
+  {
+    id: "portable-kit", group: "release", lane: 0, priority: 1, title: "可搬走的有线安装包", needs: ["manifest"],
+    goal: "先交付 SN530 可用的完整目录，过渡期按系统、布局、Data 精确字节数选择预制卷。",
+    checks: ["用相对路径封装主机工具、独立安装 EFI、启动载荷、系统和匹配的预制卷。", "在干净 Linux 主机移开源码树和构建缓存后预演通过。", "缺安装 EFI、选择错误容量或混用系统时，在写盘前报告具体原因。"]
+  },
+  {
+    id: "wired-install", group: "rescue", lane: 1, priority: 1, title: "SN530 外部有线安装", needs: ["recovery-menu", "portable-kit"],
+    goal: "先复用已验证的 TCP4 和匹配容量的空白卷，从独立维护盘运行接收器。",
+    checks: ["干净 Linux 主机参与，校验可清空的 SN530 身份和实盘几何后明确选择首装。", "写后刷新，回读全部系统、两份 GPT 和 Data 容器，核对版本。", "拔掉外部介质进入设置助理，完成登录并创建带权限和摘要的测试文件。"]
+  },
+  {
+    id: "repeat-update", group: "rescue", lane: 1, priority: 1, title: "正式版连续更新两次", needs: ["wired-install"],
+    goal: "验证每次更新完成后都能从外部介质再次维护正式版。",
+    checks: ["每次更新前后对比主备 GPT、System 和 APFS 首块，安装器仅写 EFI 授权区域。", "关闭文件句柄，分开验证块回读和重新挂载后的文件内容。", "每次冷启均能用原账户登录并核对样本、权限与设置。"]
+  },
+  {
+    id: "repair", group: "rescue", lane: 1, priority: 1, title: "外部重建受损 ESP", needs: ["repeat-update"],
+    goal: "整块 EFI 系统分区无法使用时，从外部介质按同版清单恢复已知可用的启动组件。",
+    checks: ["先在隔离副本验证入口损坏与完整 ESP 损坏，再用明确选定的实验盘复验。", "确认 System 身份和 Data 后只重建 EFI，保留 GPT、系统和用户卷。", "拔盘实测原生登录和文件权限，保留独立 USB Fastboot 的有限救援路径。"]
+  },
+  {
+    id: "data-window", group: "first", lane: 2, priority: 0, title: "首装专用 Data 窗口", needs: ["recovery-menu", "template"],
+    goal: "首次将两项优先实验合并。给明确选定的空白 J3 盘提供受限的初始化范围。",
+    checks: ["按实盘 NSID 与容量预演 GPT v3，显示 Data 起止和容量，选盘后再核对身份。", "只有首装模式可初始化指定 Data 窗口，换盘、越界和损坏的已有卷均停止写入。", "制卷工具访问范围受限，正式系统只接收已核验的等长 APFS。"]
+  },
+  {
+    id: "local-install", group: "first", lane: 2, priority: 0, title: "离线写入空白 SSD", needs: ["data-window", "chunks"],
+    goal: "以 SN530 为首个目标，脱离网络，在板上解码系统、制卷并发布启动文件。",
+    checks: ["同一张 U 盘提供恢复环境和分段系统，目标盘无既有分区和可复用内容。", "板端解码、写入并回读全部系统，动态创建原生 APFS、恢复模板和校验。", "系统与 Data 就绪后提交 EFI、备 GPT、主 GPT，复核分区与启动身份。"]
+  },
+  {
+    id: "first-login", group: "first", lane: 2, priority: 0, title: "拔盘后建账与登录", needs: ["local-install"],
+    goal: "按照普通用户的实际操作，从首装结束一直验证到第二次进入桌面。",
+    checks: ["移除安装盘，进入 Apple 设置助理，使用实体键鼠离线建账、设密和登录。", "核对 Secure Token、Finder、Dock 和 Data 容量，写入带权限的样本文件。", "正常关机后冷启，原密码登录并回读文件、属主和权限，同时归档独立的启动回执。"]
+  },
+  {
+    id: "identify", group: "layout", lane: 4, priority: 1, title: "只读识别与目标绑定", needs: ["manifest"],
+    goal: "分清启动时跟随 ESP 和安装时明确选盘。保存的偏好只影响预选。",
+    checks: ["返回插槽、控制器路径、设备身份、LUN 或 NSID、扇区大小和数量、两份 GPT 摘要。", "无 GPT 的 UFS 通过板级控制器与 LUN 0 正向确认，J3 校验直连或指定桥路径。", "同容量换盘、枚举换序、身份不清或多个候选时保持只读，确认后再次核对。"]
+  },
+  {
+    id: "geometry", group: "layout", lane: 4, priority: 1, title: "按实盘推导 GPT v3", needs: ["identify"],
+    goal: "用一个版本化规格描述布局，Python、UEFI、XNU 和救援各自按本地几何复算。",
+    checks: ["保留当前 512 MiB ESP、版本指定的 System、4 MiB 保护带和 32 MiB 日志，原生 APFS 使用剩余 Data。", "按 MiB 向下对齐布局，备 GPT 表头位于最后一个原生扇区，核对 512 B、4Kn 和尾部余量。", "原 UFS 已知布局及 XML 逐字节回归，校验原容量增减 1 MiB、旧日志位置和两份 GPT 冲突。"]
+  },
+  {
+    id: "limits", group: "layout", lane: 4, priority: 1, title: "统一容量与能力校验", needs: ["geometry"],
+    goal: "合并制卷、协议、传输、UEFI、XNU 各层限制，安装前给出该操作的实际支持范围。",
+    checks: ["逐层测试最小盘、乘法溢出、2 TiB 寻址边界、16 TiB 和超出 1 MiB 等向量。", "将 UFS 真实 LUN 0 容量同步用于驱动、日志回执与救援，拒绝错误 LUN 和旧日志。", "预演区分物料自检、连接探测与实盘计划，超出任一限制时写入计数为零。"]
+  },
+  {
+    id: "transaction", group: "layout", lane: 4, priority: 1, title: "通用安装事务", needs: ["limits"],
+    goal: "首装、更新和修复共用设备身份与分段摘要，分别列出写入范围、顺序和恢复点。",
+    checks: ["写前再次验证目标，双方按真实设备复算边界，完成后刷新并回读。", "首装最后发布 EFI、备 GPT 和主 GPT，更新只允许 EFI 差异写入，迁移需独立计划。", "模拟断电和混版，重试按已校验内容继续，非目标盘和非零 LUN 写入为零。"]
+  },
+  {
+    id: "slot-migration", group: "slots", lane: 1, priority: 2, title: "启动槽布局与迁移", needs: ["repair"],
+    goal: "把稳定入口、救援及两套配套载荷分开，旧设备具备外部重建能力后再迁移 EFI。",
+    checks: ["在 512 MiB ESP 验证 FAT32 每扇区 512 B，载荷连续、4 KiB 对齐且互不重叠，按版本检查空间。", "整套封装 DarwinBoot、内核、设备树、信任清单、根卷策略、图形组件和参数。", "迁移前验证旧版可恢复，迁移后 GPT、System 与 Data 一致，保留手动选择入口。"]
+  },
+  {
+    id: "candidate", group: "slots", lane: 1, priority: 2, title: "候选槽与双份状态", needs: ["slot-migration"],
+    goal: "保留已确认的 A 槽，排他更新候选 B 槽。写入、刷新和完整回读后才发布候选状态。",
+    checks: ["复核 FAT 簇链和目标边界，关闭文件句柄后排他操作，活动槽与公共文件逐字节一致。", "两份含代次和校验的状态分别落在不同的 4 KiB 块，可从一份损坏中恢复。", "清单与当前 System、管理器兼容版本相符，载荷校验失败时仍能启动旧槽。"]
+  },
+  {
+    id: "receipt", group: "slots", lane: 1, priority: 2, title: "绑定启动回执", needs: ["candidate"],
+    goal: "给每次试启动分配唯一代号，使用持久化尝试预算和用户空间就绪确认。",
+    checks: ["启动前记录尝试代号并扣减预算，只接受同盘、同槽、同版本、同次尝试的回执。", "注入旧回执、错盘回执与部分状态写入，均不能误确认新版本。", "分别核验 QBH1 和用户空间就绪，保留上一可用版直至下一次更新。"]
+  },
+  {
+    id: "power-loss", group: "slots", lane: 1, priority: 2, title: "掉电与自动回退", needs: ["receipt"],
+    goal: "覆盖写入候选、提交状态和首次试启动的中断。验证无人值守时仍有可启动版本。",
+    checks: ["从离线故障注入推进到真机掉电，分别复核候选槽、旧槽和冗余状态。", "候选连续三次未确认，下一次启动自动恢复旧版，手动选回也能登录。", "在回退后的正式版连续冷启十次，每次都能登录，样本文件与权限一致。"]
+  },
+  {
+    id: "media-tool", group: "media", lane: 0, priority: 2, title: "跨平台制作 U 盘", needs: ["first-login"],
+    goal: "在 Windows、Linux 和 macOS 上用同一份发行目录生成离线安装盘或联网启动盘。",
+    checks: ["三种干净主机均能选择介质、预览目标与容量，完成写入和回读校验。", "离线盘完整携带恢复环境和系统，联网盘可以启动独立接收器。", "安装用户无需取得源码、编译缓存或自行运行 Mac 制卷工具。"]
+  },
+  {
+    id: "local-writer", group: "media", lane: 2, priority: 2, title: "双介质离线写入器", needs: ["first-login", "transaction"],
+    goal: "将首个 NVMe 样机流程迁移到通用计划，复用相同内容来源与板端写入器。",
+    checks: ["一份介质按 UFS 和 NVMe 的实盘容量分别计算 Data，均在板端原生制卷。", "分段校验失败时安全停止，重新进入安装可根据回读继续。", "重建引导仅写选定的 ESP，校验和修复 APFS 需明确选择相应操作。"]
+  },
+  {
+    id: "installer-ui", group: "media", lane: 2, priority: 2, title: "图形化安装与修复", needs: ["local-writer"],
+    goal: "从欢迎界面到首装结束只使用 Q8B 显示器和键鼠。让用户清楚看到将写入的盘和保留范围。",
+    checks: ["图形界面区分首装、检查、修复和选启动版本，明确列出会清空的目标。", "展示空间预估、当前阶段、回读进度和失败后的恢复方式，确认前可退出。", "更换所选盘后要求重新确认，普通故障检查不会格式化用户卷。"]
+  },
+  {
+    id: "ufs-matrix", group: "media", lane: 2, priority: 2, title: "多容量 UFS 实测", needs: ["installer-ui"],
+    goal: "接回至少两种容量的 UFS，对照原盘与另一种实际 LUN 0 几何。",
+    checks: ["每盘完成首装、保留 Data 更新与至少四次冷启动，回执来自该盘的新日志位置。", "复核真实容量、APFS、账户与文件，非零 LUN、SPI-NOR 和原厂固件均无写入。", "验证空盘与已有 GPT 两种条件下的明确选盘和外部修复。"]
+  },
+  {
+    id: "nvme-matrix", group: "media", lane: 3, priority: 2, title: "NVMe 扇区与拓扑", needs: ["installer-ui"],
+    goal: "把已有模拟覆盖扩展到实体 512 B、4Kn SSD 和可用的直连、交换桥拓扑。",
+    checks: ["每种宣称支持的扇区与拓扑均有真机探测、安装、回读和启动证据。", "核对控制器、命名空间和真实末扇区，变更 NSID 或更换盘后旧计划失效。", "拔盘冷启完成登录、写回与读回，记录未获得硬件验证的组合。"]
+  },
+  {
+    id: "two-disks", group: "media", lane: 2, priority: 2, title: "双盘交叉启动", needs: ["ufs-matrix", "nvme-matrix"],
+    goal: "两盘同时存在时，安装只影响选中目标，启动只跟随实际加载 ESP 的父盘。",
+    checks: ["交换枚举顺序和启动优先级，分别从 UFS 与 NVMe 登录并核对实际 Data。", "覆盖同容量、相同分区 GUID 和无法唯一匹配的情况，身份不清时零写入。", "非目标盘在首装、更新和救援前后摘要一致，旧盘回执无效。"]
+  },
+  {
+    id: "tcp", group: "transport", lane: 4, priority: 1, title: "通用 UEFI TCP4 接收器", needs: ["transaction"],
+    goal: "把网络字节流和目标探测分开。协议描述介质、布局版本、目标身份、长度和摘要。",
+    checks: ["USB 本地来源和 TCP4 共享板端事务接口，盘访问由独立 Block I/O 层执行。", "现有 Q8BNVI01 仅保留原 NVMe 语义，新版本明确协商能力，混版拒写。", "回归 J3 首装与更新，区分 54572 安装协议和 5554 TCP Fastboot。"]
+  },
+  {
+    id: "ufs-tcp", group: "transport", lane: 4, priority: 1, title: "UFS 有线首装与更新", needs: ["tcp"],
+    goal: "让同一个接收器识别已确认的 UFS LUN 0，验证原厂 UEFI 的整盘读写和刷新。",
+    checks: ["只读验证私有设备路径、控制器及 LUN 0 归属，再验证已有盘仅更新 EFI。", "接着验证空盘首装、Flush、逐段回读、拔除维护盘后冷启与登录。", "多盘换序、无有效身份、旧 GPT 和其他 LUN 的写入范围均受校验。"]
+  },
+  {
+    id: "resume", group: "transport", lane: 4, priority: 1, title: "断网恢复与差量重试", needs: ["ufs-tcp"],
+    goal: "有线安装遇到掉线或中断后，重新绑定设备和版本，按盘上已核验内容恢复。",
+    checks: ["在系统写入、校验和提交前分别中断并重连，逐段回读决定复用范围。", "主机和接收器一致报告实际写入量、复用量与失败位置。", "换盘、换清单或摘要损坏时拒绝沿用旧进度，双盘非目标内容一致。"]
+  },
+  {
+    id: "edl", group: "transport", lane: 5, priority: 1, title: "EDL 主机事务适配", needs: ["transaction"],
+    goal: "由主机按通用计划执行 EDL，只使用已验证的 Firehose 加载器、物理接口和目标介质。",
+    checks: ["保留 UFS LUN 0 与 4096 B 扇区约束，原容量回归，新增容量按探测结果配置。", "预演、刷写和回读使用同一份计划，校验系统摘要、GPT 和 APFS 容器。", "通过同一目标的有线与 EDL 预演比较计划，验证仅允许已确认的写区。"]
+  },
+  {
+    id: "nvme-edl", group: "transport", lane: 6, priority: 2, title: "NVMe EDL 能力实测", needs: ["transaction"],
+    goal: "单独核实目标 Firehose 是否具备 NVMe 能力。此项独立排期，离线和有线交付可先行。",
+    checks: ["在目标板记录 Firehose 版本、只读枚举结果及能力证据。缺设备或探测超时仍待验证。", "发布清单、主机预演和界面展示的支持范围均与真机结论一致。"],
+    outcomes: {
+      supported: "支持。已核验唯一目标、扇区与寻址上限，受控首装、更新和回读均通过。",
+      unavailable: "实测不支持。已记录硬件限制，默认关闭此组合，并验证可以改走有线安装。"
+    }
+  },
+  {
+    id: "driver-update", group: "updates", lane: 1, priority: 3, title: "同版驱动包更新", needs: ["power-loss"],
+    goal: "在 macOS 内从本地小包更新驱动并安排受控切换，允许用户主动切回上版。离线即可验收。",
+    checks: ["按板型、System 摘要与入口版本筛选小包，向用户显示变更和回退目标。", "从正式版连续更新两次并切回上个可用版本，更新事务对 System 与 Data 零写入。", "三次均可用同一账户登录，工作文件、权限和设置一致。"]
+  },
+  {
+    id: "online-feed", group: "updates", lane: 1, priority: 3, title: "在线检查与分发", needs: ["driver-update"],
+    goal: "让用户从桌面查询可用版本，下载匹配的更新小包，并交给同一套同版更新流程。",
+    checks: ["服务端按板型、当前系统和驱动版本返回兼容清单与变更内容。", "下载中断可重试，混版或校验失败时当前可启动版本仍可用。", "用真实发布的小包完成在线更新、重启登录和手动回退。"]
+  },
+  {
+    id: "system-upgrade", group: "updates", lane: 0, priority: 3, title: "跨 macOS 版本升级", needs: ["driver-update"],
+    goal: "为新 System 单独定义容量、用户数据迁移和旧版本恢复策略。独立于同版装机验收。",
+    checks: ["升级前核验 System、启动组件、可用容量、账户、应用设置和 Data 双向兼容性。", "要支持跨版回滚时，保留独立可启动的旧 System，实测回退后数据可用。", "不兼容组合在迁移前明确停止。通过升级与恢复实测后再开放对应版本。"]
+  },
+  {
+    id: "user-install", group: "outcome", lane: 2, priority: 3, title: "普通用户离线首装", needs: ["two-disks", "media-tool"],
+    goal: "从下载到打开桌面，由用户拿同一份发布物在未预制过对应容量的受支持空盘上独立完成。",
+    checks: ["三种宿主都能制作安装介质。断开网络，在 Q8B 图形界面确认目标和可用空间。", "同一介质在两种盘上完成自动分区、系统回读、原生制卷、拔盘、设置助理建账和登录。", "全程仅用实体键鼠和显示器，记录安装日志及用户可理解的错误提示。"]
+  },
+  {
+    id: "daily-ready", group: "outcome", lane: 2, priority: 3, title: "日常更新与救援验收", needs: ["user-install", "driver-update"],
+    goal: "最后用正式版本证明从初装到故障恢复的完整用户体验。",
+    checks: ["核对交付版本的十次冷启动证据，启动回执与用户实际登录 Finder 分别有记录。", "系统内同版升级、失败自动回退和手动切换均保留账户、文件、权限和个人设置。", "模拟整个 ESP 不可用，从同一张 U 盘恢复后再次登录并核验工作文件。"]
+  },
+  {
+    id: "cli", group: "factory", lane: 4, priority: 2, title: "统一 unixnu 操作入口", needs: ["resume", "edl"],
+    goal: "让开发者用一致的构建、发布、探测、安装、更新、回退和恢复命令管理板卡。",
+    checks: ["定义 configure、build、release、probe、install、update、rollback、recover 的目标接口与能力预演。", "保留现有 target select、--storage、--transport 和兼容别名，--media 指定内容来源。", "保存偏好只做预选，写前绑定本次明确确认的目标。尚未具备的操作报告限制。"]
+  },
+  {
+    id: "batch", group: "factory", lane: 4, priority: 3, title: "多设备部署与报告", needs: ["cli"],
+    goal: "用同一发布清单在多台板卡并行部署，每台设备独立选路、校验和恢复。",
+    checks: ["按硬件身份与能力选择实测支持的 TCP4 或 EDL 组合，记录每台板的目标指纹及版本。", "一台中断时其余设备继续，重试不串盘，回读结果分别归档。", "报告包含安装计划、写入范围、摘要、启动回执、登录验收状态和失败原因。"]
+  }
+];
+const routes = {
+  all: ["全部路径", []],
+  first: ["空盘首次安装", ["first-login"]],
+  repair: ["外部救援", ["repair"]],
+  local: ["多盘离线安装", ["user-install"]],
+  fallback: ["启动回退", ["power-loss"]],
+  outcome: ["独立装机与恢复", ["daily-ready"]],
+  online: ["在线更新", ["online-feed"]],
+  upgrade: ["跨版本升级", ["system-upgrade"]],
+  tcp: ["UFS 有线安装", ["resume"]],
+  fleet: ["工厂批量部署", ["batch"]],
+  edl: ["NVMe EDL 实测", ["nvme-edl"]]
+};
+</script>
+<script>
+"use strict";
+
+const paths = {
+  map: "M12 8v4M5 16v-4h14v4 M10 3h4v5h-4z M3 16h5v5H3z M16 16h5v5h-5z",
+  tree: "M10 3h4v4h-4z M3 17h4v4H3z M17 17h4v4h-4z M12 7v4H5v6 M12 11h7v6 M10 17h4v4h-4z M12 11v6",
+  list: "M9 6h12M9 12h12M9 18h12 M3 6h1M3 12h1M3 18h1",
+  search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5",
+  calendar: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM7 3v4M17 3v4M3 10h18M9 15l2 2 4-4",
+  compass: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM16.5 7.5l-3 6-6 3 3-6 6-3Z",
+  chevronDown: "m5 9 7 7 7-7", chevron: "m9 5 7 7-7 7", arrow: "M3 12h18m-7-7 7 7-7 7",
+  sliders: "M3 7h3m4 0h11M3 17h11m4 0h3 M10 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM18 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z",
+  minus: "M5 12h14", plus: "M5 12h14M12 5v14", fit: "M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5",
+  help: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM9.5 9a2.5 2.5 0 0 1 5 .4c0 2.3-2.5 2.1-2.5 4.2M12 17h.01",
+  close: "M6 6l12 12M18 6 6 18", back: "M21 12H3l7-7m-7 7 7 7", check: "m5 12 4.5 4.5L19 7",
+  open: "M6 18 18 6M7 6h11v11", locate: "M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0ZM2 12h5m10 0h5M12 2v5m0 10v5",
+  chip: "M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3M19 8h3m-3 4h3m-3 4h3",
+  usb: "M12 2v17m-2-15 2-2 2 2M5 8v4l7 4m7-9v4l-7 3M6 8a1 1 0 1 1-2 0 1 1 0 0 1 2 0ZM18 5h2v2h-2zM13.5 20.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0Z",
+  database: "M20 5.5a8 3.5 0 1 1-16 0 8 3.5 0 0 1 16 0ZM4 5.5v13a8 3.5 0 0 0 16 0v-13M4 12a8 3.5 0 0 0 16 0",
+  box: "m12 2 9 5v10l-9 5-9-5V7l9-5Zm0 10 9-5M3 7l9 5v10",
+  ring: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM5 5l3.5 3.5m7 7L19 19M5 19l3.5-3.5m7-7L19 5",
+  drive: "M2 15 5 5a2 2 0 0 1 2-1h10a2 2 0 0 1 2 1l3 10M4 14h16a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-2a2 2 0 0 1 2-2ZM6 17h.1m3.4 0h.1",
+  layers: "m12 2 10 5-10 5L2 7l10-5ZM2 12l10 5 10-5M2 17l10 5 10-5",
+  ab: "M3 9A9.5 9.5 0 0 1 19 5l2 2m0-4v4h-4M21 15A9.5 9.5 0 0 1 5 19l-2-2m0 4v-4h4",
+  disc: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM14.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z",
+  plug: "m14 5 3-3 5 5-3 3m-7-4 6 6-9 9a2 2 0 0 1-3 0l-3-3a2 2 0 0 1 0-3l9-9ZM11 5l8 8m-2-8-.5.5M19 7l-.5.5",
+  refresh: "M3 11a9 9 0 0 1 15.4-5.4L21 8m0-5v5h-5M21 13a9 9 0 0 1-15.4 5.4L3 16m0 5v-5h5",
+  flag: "M5 22V3m0 1c6-5 9 5 16 0l-3 5 3 5c-7 5-10-5-16 0",
+  monitor: "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 18v3M7 21h10"
+};
+function icon(name, extra = "") {
+  const label = name === "ab" ? '<text x="12" y="15" stroke="none" fill="currentColor" text-anchor="middle" font-size="8.5" font-weight="700">A/B</text>' : "";
+  return `<svg class="icon ${extra}" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]}"/>${label}</svg>`;
+}
+const $ = id => document.getElementById(id);
+const escapeHTML = text => String(text).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+document.querySelectorAll("[data-icon]").forEach(holder => {
+  const template = document.createElement("template");
+  template.innerHTML = icon(holder.dataset.icon, holder.className);
+  if (holder.id) template.content.firstChild.id = holder.id;
+  holder.replaceWith(template.content);
+});
+
+const index = new Map(tasks.map(task => [task.id, task]));
+const ids = tasks.map(task => task.id);
+const levels = new Map();
+function depth(id, visiting = new Set()) {
+  if (levels.has(id)) return levels.get(id);
+  if (visiting.has(id) || !index.has(id)) throw new Error("无效任务依赖 " + id);
+  visiting.add(id);
+  const rank = Math.max(-1, ...index.get(id).needs.map(parent => depth(parent, visiting))) + 1;
+  visiting.delete(id);
+  levels.set(id, rank);
+  return rank;
+}
+if (index.size !== tasks.length) throw new Error("任务标识重复");
+ids.forEach(id => depth(id));
+const byRank = tasks.slice().sort((a,b) => levels.get(a.id) - levels.get(b.id) || a.lane - b.lane);
+const children = new Map(ids.map(id => [id, tasks.filter(task => task.needs.includes(id)).map(task => task.id)]));
+const members = name => tasks.filter(task => task.group === name);
+function closure(roots, neighbours) {
+  const seen = new Set(roots);
+  for (const id of seen) {
+    for (const neighbour of neighbours(id)) seen.add(neighbour);
+  }
+  return seen;
+}
+const upstream = roots => closure(roots, id => index.get(id).needs);
+const labels = {proven:"已验证", done:"已验收", ready:"可开始", working:"进行中", pending:"待前置", review:"待复核", unsupported:"不支持"};
+const key = "q8b-storage-plan-v1";
+function freshPlan() {
+  return { format: key, planned: ["usb-boot", "apfs-lab"], records: {} };
+}
+const blank = () => ({checks: [], note: "", accepted: false});
+function accepted(id, source = plan) {
+  return index.get(id).verified || source.records[id]?.accepted === true;
+}
+function ready(task, source = plan) {
+  return task.needs.every(id => accepted(id, source));
+}
+function checksPassed(task, entry) {
+  return entry?.checks.length === task.checks.length && (!task.outcomes || Object.hasOwn(task.outcomes, entry.outcome));
+}
+function readPlan(raw) {
+  const data = JSON.parse(raw);
+  if (!data || data.format !== key || !Array.isArray(data.planned) ||
+      !data.records || typeof data.records !== "object" || Array.isArray(data.records)) {
+    throw new Error("请选择此安装路线图导出的 JSON 计划。");
+  }
+  const writable = id => index.has(id) && !index.get(id).verified;
+  if (new Set(data.planned).size !== data.planned.length || !data.planned.every(writable)) {
+    throw new Error("本轮含重复或未知任务。");
+  }
+  const result = {format: key, planned: data.planned, records: {}};
+  for (const [id, entry] of Object.entries(data.records)) {
+    if (!writable(id) || !entry || typeof entry.note !== "string" || entry.note.length > 1200 ||
+        typeof entry.accepted !== "boolean" || !Array.isArray(entry.checks) ||
+        !entry.checks.every(i => Number.isInteger(i) && i >= 0 && i < index.get(id).checks.length) ||
+        new Set(entry.checks).size !== entry.checks.length) {
+      throw new Error("验收项或记录格式不匹配。");
+    }
+    const record = {checks: entry.checks, note: entry.note, accepted: entry.accepted};
+    if (entry.outcome !== undefined) {
+      const choices = index.get(id).outcomes;
+      if (typeof entry.outcome !== "string" || !choices || !Object.hasOwn(choices,entry.outcome)) {
+        throw new Error("实测结论与任务不匹配。");
+      }
+      record.outcome = entry.outcome;
+    }
+    result.records[id] = record;
+  }
+  for (const [id, record] of Object.entries(result.records)) {
+    if (record.accepted && (!ready(index.get(id), result) || !checksPassed(index.get(id), record))) {
+      throw new Error("计划中有任务缺少验收项或前置结果。");
+    }
+  }
+  return result;
+}
+let plan = freshPlan();
+let storageAvailable = true;
+let invalidStoredPlan = false;
+try {
+  const stored = localStorage.getItem(key);
+  if (stored) {
+    try { plan = readPlan(stored); } catch { invalidStoredPlan = true; }
+  }
+} catch { storageAvailable = false; }
+let toastTimer;
+function toast(message) {
+  clearTimeout(toastTimer);
+  $("toast").textContent = message;
+  $("toast").hidden = false;
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 3100);
+}
+function save() {
+  if (!invalidStoredPlan) {
+    try {
+      localStorage.setItem(key, JSON.stringify(plan));
+      storageAvailable = true;
+    } catch { storageAvailable = false; }
+  }
+  if (!storageAvailable || invalidStoredPlan) toast("本次进度仅在当前页面，建议导出计划。");
+}
+function record(id) {
+  if (!plan.records[id]) plan.records[id] = blank();
+  return plan.records[id];
+}
+function clearDependentApprovals() {
+  let revoked = 0;
+  for (const task of byRank) {
+    if (!task.verified && accepted(task.id) && !ready(task)) {
+      plan.records[task.id].accepted = false;
+      revoked++;
+    }
+  }
+  return revoked;
+}
+function taskState(task) {
+  if (task.verified) return "proven";
+  const entry = plan.records[task.id];
+  if (entry?.accepted) return entry.outcome === "unavailable" ? "unsupported" : "done";
+  if (checksPassed(task,entry)) return "review";
+  if (!ready(task)) return "pending";
+  return entry?.checks.length || entry?.outcome ? "working" : "ready";
+}
+function groupStatus(matching) {
+  const states = new Set(matching.map(taskState));
+  if (states.size === 1) return states.values().next().value;
+  if (states.delete("unsupported")) states.add("done");
+  if (states.size === 1) return "done";
+  if (states.has("working") || states.has("done")) return "working";
+  if (states.has("ready")) return "ready";
+  if (states.has("review")) return "review";
+  return "pending";
+}
+const stamp = value => `<span class="status ${value}">${labels[value]}</span>`;
+const symbol = group => `<span class="symbol ${group.tone}">${icon(group.icon)}</span>`;
+const priority = task => task.verified ? "" : `<span class="token ${task.priority === 0 ? "first" : ""}">P${task.priority}</span>`;
+const groupOf = id => groups[id] || groups[index.get(id).group];
+const titleOf = id => (groups[id] || index.get(id)).title;
+const included = id => groups[id] ? visibleMembers(id).some(task => plan.planned.includes(task.id)) : plan.planned.includes(id);
+
+let view = "overview";
+let route = "all";
+let focusGroup = "";
+let focusTasks = [];
+let selected = "";
+let historyStack = [];
+let overlayCamera = null;
+let graph = {nodes: [], edges: []};
+const cam = {x: 0, y: 0, scale: 1};
+const main = $("main");
+const canvas = $("canvas");
+const world = $("world");
+let autoFit = true;
+let vertical = false;
+let condensed = false;
+let frame;
+function taskScope() {
+  if (route === "all") return new Set(ids);
+  if (route === "group") return upstream(focusTasks);
+  if (route === "round") return upstream(plan.planned);
+  return upstream(routes[route][1]);
+}
+function visibleMembers(group) {
+  const all = members(group);
+  if (view === "list" || route === "all") return all;
+  const scope = taskScope();
+  return all.filter(t => scope.has(t.id));
+}
+function makeGraph() {
+  const scope = taskScope();
+  const overview = view === "overview";
+  const data = tasks.filter(task => scope.has(task.id));
+  const nodes = [];
+  const links = new Map();
+  if (overview) {
+    for (const [id, group] of Object.entries(groups)) {
+      const subset = data.filter(task => task.group === id);
+      if (subset.length) nodes.push({id, level: group.column, lane: group.row, state: groupStatus(subset), title: group.title, hint: group.subtitle});
+    }
+  } else {
+    for (const task of data) {
+      const tag = task.verified ? "实测" : "P" + task.priority;
+      nodes.push({id: task.id, level: levels.get(task.id), lane: task.lane, state: taskState(task),
+                  title: task.title, hint: tag + " · " + groups[task.group].title});
+    }
+  }
+  for (const task of data) {
+    for (const parent of task.needs) {
+      const from = overview ? index.get(parent).group : parent;
+      const to = overview ? task.group : task.id;
+      if (from !== to) links.set(from + "/" + to, {from, to});
+    }
+  }
+  const edges = [...links.values()];
+  const before = id => edges.filter(e => e.to === id).map(e => e.from);
+  const after = id => edges.filter(e => e.from === id).map(e => e.to);
+  return {nodes, edges, before, after};
+}
+
+// 纵向画布将依赖方向转 90 度，卡片文字始终保持水平。
+function arrange() {
+  const width = main.clientWidth;
+  const height = main.clientHeight;
+  const tasksView = view === "tasks";
+  const tiny = condensed && !tasksView;
+  const medium = !tiny && !tasksView && width < 1160;
+  world.classList.toggle("medium", medium);
+  let dimensions = [248, 142, 64, 39];
+  if (tasksView) dimensions = [222, 107, 60, 27];
+  else if (tiny && vertical) dimensions = height < 540 ? [109, 69, 32, 20] : [109, 79, 39, 20];
+  else if (tiny) dimensions = [124, 73, 36, 22];
+  else if (medium) dimensions = vertical ? [226, 103, 44, 30] : [205, 112, 52, 35];
+  const [w, h, gap, space] = dimensions;
+  const length = vertical ? h : w;
+  const breadth = vertical ? w : h;
+  const lanes = [...new Set(graph.nodes.map(node => node.lane))].sort((a,b) => a-b);
+  const depthCount = Math.max(0, ...graph.nodes.map(n => n.level));
+  const byId = new Map();
+  for (const node of graph.nodes) {
+    node.u = node.level * (length + gap);
+    node.v = lanes.indexOf(node.lane) * (breadth + space);
+    node.x = vertical ? node.v : node.u;
+    node.y = vertical ? node.u : node.v;
+    byId.set(node.id, node);
+  }
+  const along = depthCount * (length + gap) + length;
+  const across = Math.max(0, lanes.length - 1) * (breadth + space) + breadth;
+  graph.width = vertical ? across : along;
+  graph.height = vertical ? along : across;
+  graph.w = w;
+  graph.h = h;
+  graph.byId = byId;
+  const paddingX = condensed ? 10 : Math.min(width * .026, 32);
+  const top = height < 420 ? 50 : width <= 930 ? 62 : 82;
+  const bottom = height < 420 ? 50 : condensed ? 76 : width <= 930 ? 96 : Math.min(145, Math.max(122, height * .175));
+  frame = {width, height, left: paddingX, top, usableWidth: width - 2 * paddingX, usableHeight: Math.max(120, height - top - bottom)};
+  const point = (u, v) => vertical ? [v, u] : [u, v];
+  for (const edge of graph.edges) {
+    const a = byId.get(edge.from);
+    const b = byId.get(edge.to);
+    const sameColumn = a.level === b.level;
+    let start, end, bend;
+    if (sameColumn) {
+      start = point(a.u + length / 2, a.v + breadth);
+      end = point(b.u + length / 2, b.v);
+    } else {
+      const incoming = graph.before(b.id).map(id => byId.get(id))
+        .filter(node => node.level < b.level).sort((x,y) => x.v-y.v);
+      const straight = incoming.findIndex(node => node.v === b.v);
+      const port = incoming.indexOf(a) - (straight < 0 ? (incoming.length - 1) / 2 : straight);
+      const shift = port * (tiny ? 14 : 23);
+      const fromV = a.v + breadth / 2;
+      const toV = b.v + breadth / 2 + shift;
+      start = point(a.u + length, fromV);
+      end = point(b.u, toV);
+      // 不同来源的折线分道，跨多列的边沿空泳道走到最后一列再折弯。
+      const split = graph.edges.some(e => {
+        const start = byId.get(e.from);
+        return start.level === a.level && start.id !== a.id && (byId.get(e.to).v-start.v)*(b.v-a.v) < 0;
+      });
+      const fraction = split ? (a.v > b.v ? .67 : .39) : .56;
+      const corridor = b.u - gap * fraction;
+      if (fromV !== toV) bend = [point(corridor, fromV), point(corridor, toV)];
+    }
+    const down = vertical !== sameColumn;
+    const [x,y] = end;
+    const head = tiny ? 5 : vertical ? 7 : 9;
+    const tip = down ? [x, y - 3] : [x - 3, y];
+    const base = down ? [x, tip[1] - head] : [tip[0] - head, y];
+    edge.path = roundedPath([start, ...(bend || []), base], tiny ? 6 : 11);
+    edge.bridge = graph.edges.some(other => {
+      const from = byId.get(other.from);
+      const to = byId.get(other.to);
+      return to.level === b.level && a.v > Math.min(from.v,to.v) && a.v < Math.max(from.v,to.v);
+    });
+    if (a.v < b.v && graph.edges.some(other => byId.get(other.from).level === a.level &&
+        byId.get(other.from).v > a.v && byId.get(other.to).v < b.v)) edge.bridge = true;
+    edge.arrow = down ? `${tip} ${x-head*.66},${base[1]} ${x+head*.66},${base[1]}` :
+                        `${tip} ${base[0]},${y-head*.66} ${base[0]},${y+head*.66}`;
+    edge.x = x;
+    edge.y = y;
+    edge.distance = Math.abs(a.v - b.v);
+  }
+  graph.edges.sort((a,b) => b.distance - a.distance);
+}
+function roundedPath(points, maxRadius) {
+  let d = "M" + points[0];
+  for (let i=1; i<points.length-1; i++) {
+    const [x,y] = points[i];
+    const [px,py] = points[i-1];
+    const [nx,ny] = points[i+1];
+    const r = Math.min(maxRadius, Math.hypot(px-x, py-y)/2, Math.hypot(nx-x, ny-y)/2);
+    const before = [x + Math.sign(px-x)*r, y + Math.sign(py-y)*r];
+    const after = [x + Math.sign(nx-x)*r, y + Math.sign(ny-y)*r];
+    d += ` L${before} Q${x},${y} ${after}`;
+  }
+  return d + " L" + points[points.length-1];
+}
+function draw() {
+  if (view === "list") return drawList();
+  graph = makeGraph();
+  vertical = main.clientWidth <= (view === "overview" ? 880 : 650) && main.clientHeight > main.clientWidth * .72;
+  condensed = main.clientWidth < 570 || (!vertical && (main.clientWidth <= 880 || main.clientHeight < 420));
+  $("axis-arrow").style.transform = vertical ? "rotate(90deg)" : "";
+  world.className = view + (vertical ? " vertical" : "");
+  arrange();
+  const {w, h, width, height} = graph;
+  world.style.width = width + "px";
+  world.style.height = height + "px";
+  $("edges").setAttribute("width", width);
+  $("edges").setAttribute("height", height);
+  $("edges").innerHTML = graph.edges.map(e => `<g class="edge" data-from="${e.from}" data-to="${e.to}">
+      ${e.bridge ? `<path class="underlay" d="${e.path}"/>` : ""}<path d="${e.path}"/><polygon points="${e.arrow}"/>
+      <circle cx="${e.x}" cy="${e.y}" r="3.8"/></g>`).join("");
+  $("nodes").innerHTML = graph.nodes.map(node => {
+    const group = groupOf(node.id);
+    const micro = condensed && view === "overview";
+    const end = ["outcome", "daily-ready"].includes(node.id);
+    const mark = $("showPlan").checked && included(node.id);
+    return `<button class="node ${group.tone} ${node.state} ${micro ? "micro" : ""} ${end ? "final" : ""}"
+      data-id="${node.id}" style="left:${node.x}px;top:${node.y}px;width:${w}px;height:${h}px"
+      aria-label="${node.title}，${labels[node.state]}，${node.hint}${mark ? "，本轮" : ""}">
+      <span class="bar">${symbol(group)}${stamp(node.state)}</span>
+      <strong>${node.title}</strong><span class="hint">${node.hint}</span>
+      ${mark ? `<span class="flag">${icon("calendar")}</span>` : ""}
+    </button>`;
+  }).join("");
+  drawLegend();
+  drawMini();
+  highlight();
+}
+function drawLegend() {
+  const values = new Set(graph.nodes.map(n => n.state));
+  const display = Object.keys(labels).filter(value => values.has(value));
+  const capacity = main.clientWidth < 740 ? 3 : main.clientWidth < 1050 ? 5 : display.length;
+  const extra = display.length > capacity ? display.splice(capacity-1) : [];
+  $("legend").innerHTML = display.map(stamp).join("") + (extra.length ?
+    `<button data-action="legend" title="${extra.map(value => labels[value]).join("、")}" aria-label="查看全部状态">+${extra.length}</button>` : "");
+}
+function drawMini() {
+  $("mini").hidden = !$("showMini").checked;
+  const svg = $("mini").firstElementChild;
+  const colors = {proven: "var(--green)", done: "var(--green)", ready: "var(--blue)", working: "var(--blue)", review: "var(--warn)", unsupported: "var(--warn)", pending: "var(--stroke)"};
+  svg.setAttribute("viewBox", `-20 -20 ${graph.width + 40} ${graph.height + 40}`);
+  svg.innerHTML = `<g stroke="var(--edge)" opacity=".8" fill="none" stroke-width="5">
+    ${graph.edges.map(e => `<path d="${e.path}"/>`).join("")}</g>` +
+    graph.nodes.map(n => {
+      const end = n.id === "outcome" || n.id === "daily-ready";
+      return `<rect x="${n.x}" y="${n.y}" width="${graph.w}" height="${graph.h}" rx="12"
+        fill="${end ? "#145bf6" : colors[n.state]}" fill-opacity="${end ? 1 : .17}"
+        stroke="${colors[n.state]}" stroke-width=".9"/>`;
+    }).join("") + '<rect class="view" id="viewport" rx="8"/>';
+}
+function selectedNode() {
+  if (!selected || selected === "plan") return "";
+  if (view === "overview") return groups[selected] ? selected : index.get(selected).group;
+  return groups[selected] ? "" : selected;
+}
+function highlight() {
+  const id = selectedNode();
+  const deep = $("deep").checked;
+  const roots = groups[selected] && view === "tasks" ? members(selected).map(task => task.id) : id ? [id] : [];
+  const active = new Set(roots.filter(root => graph.byId.has(root)));
+  const lineage = (start, get) => deep ? closure(start, get) : new Set([...start, ...[...start].flatMap(get)]);
+  let before = lineage(active, graph.before);
+  let after = lineage(active, graph.after);
+  if (view === "overview" && index.has(selected)) {
+    // 单个任务只高亮该任务实际可达的交付组，避免把同组的可选工作算进主线。
+    const scope = taskScope();
+    const project = get => {
+      const related = lineage([selected],get);
+      return new Set([...related].filter(key => scope.has(key)).map(key => index.get(key).group));
+    };
+    before = project(key => index.get(key).needs);
+    after = project(key => children.get(key));
+  }
+  document.querySelector(".direction").classList.toggle("tracing", active.size > 0);
+  for (const button of $("nodes").children) {
+    const key = button.dataset.id;
+    const primary = active.has(key);
+    button.classList.toggle("selected", primary);
+    button.classList.toggle("related", !primary && before.has(key));
+    button.classList.toggle("down", !primary && after.has(key));
+    button.classList.toggle("fade", active.size > 0 && !before.has(key) && !after.has(key));
+    button.setAttribute("aria-pressed", String(primary));
+  }
+  for (const edge of $("edges").children) {
+    const {from, to} = edge.dataset;
+    const up = before.has(from) && before.has(to);
+    const down = after.has(from) && after.has(to);
+    edge.classList.toggle("on", up);
+    edge.classList.toggle("successor", down && !up);
+    edge.classList.toggle("fade", active.size > 0 && !up && !down);
+  }
+}
+function paint() {
+  const {x, y, scale} = cam;
+  world.style.transform = `translate3d(${x}px,${y}px,0) scale(${scale})`;
+  const step = 16 * scale * 2 ** (-Math.round(Math.log2(scale)));
+  canvas.style.backgroundSize = `${step}px ${step}px`;
+  canvas.style.backgroundPosition = `${x % step}px ${y % step}px`;
+  $("scale").textContent = Math.round(scale * 100) + "%";
+  $("more").disabled = scale >= 2.5;
+  $("less").disabled = scale <= .06;
+  const rect = $("viewport");
+  if (!rect) return;
+  const limit = (a,min,max) => Math.max(min, Math.min(a,max));
+  const left = limit(-x / scale, -14, graph.width + 2);
+  const top = limit(-y / scale, -14, graph.height + 2);
+  rect.setAttribute("x", left);
+  rect.setAttribute("y", top);
+  rect.setAttribute("width", Math.max(12, Math.min(graph.width+14, (frame.width-x) / scale) - left));
+  rect.setAttribute("height", Math.max(12, Math.min(graph.height+14, (frame.height-y) / scale) - top));
+}
+function centerOn(x,y,scale) {
+  cam.scale = scale;
+  cam.x = frame.width/2 - x * scale;
+  cam.y = frame.top + frame.usableHeight/2 - y * scale;
+  paint();
+}
+function fitAll() {
+  if (view === "list") return;
+  autoFit = true;
+  const scale = Math.floor(100 * Math.min(1.35, frame.usableWidth/graph.width, frame.usableHeight/graph.height))/100;
+  centerOn(graph.width/2, graph.height/2, Math.max(.06, scale));
+}
+function initialView() {
+  if (view === "list") return;
+  fitAll();
+  if (view === "tasks" && cam.scale < .72) {
+    const first = graph.nodes.find(n => n.state === "ready") || graph.nodes[0];
+    const scale = vertical ? Math.max(.64, Math.min(.96, frame.usableWidth / (graph.w*2+27))) :
+      Math.max(.76, Math.min(1, frame.usableHeight/graph.height));
+    const along = vertical ? frame.usableHeight : frame.usableWidth;
+    const across = vertical ? frame.usableWidth : frame.usableHeight;
+    const offset = vertical ? Math.min(first.v*scale, Math.max(0,graph.width*scale-across)) :
+      Math.max(first.v * scale - across * .44, 0);
+    cam.scale = scale;
+    cam.x = frame.left - (vertical ? offset : Math.max(0, first.u*scale - along*.35));
+    cam.y = frame.top - (vertical ? Math.max(0, first.u*scale - along*.35) : offset);
+    autoFit = false;
+    paint();
+  }
+}
+function reveal(id, center = true) {
+  const n = graph.byId.get(id);
+  if (!n) return;
+  const x = n.x * cam.scale + cam.x;
+  const y = n.y * cam.scale + cam.y;
+  if (!center && x >= 0 && y >= frame.top && x+graph.w*cam.scale <= frame.width && y+graph.h*cam.scale <= frame.top+frame.usableHeight) return;
+  autoFit = false;
+  const scale = Math.min(Math.max(cam.scale, .87), frame.usableWidth / graph.w);
+  centerOn(n.x + graph.w/2, n.y + graph.h/2, scale);
+}
+// 窄屏详情盖在画布上方，把选中项带到仍然可见的区域。
+function revealSelection() {
+  if (view === "list") return;
+  const id = selectedNode();
+  const node = graph.byId.get(id);
+  if (!node) return;
+  const panel = $("panel");
+  if (panel.hidden || getComputedStyle(panel).position !== "absolute") {
+    reveal(id,false);
+    return;
+  }
+  const bottomSheet = panel.offsetWidth === main.clientWidth;
+  const freeWidth = frame.width - (bottomSheet ? 0 : panel.offsetWidth);
+  const freeHeight = bottomSheet ? frame.height - frame.top - panel.offsetHeight : frame.usableHeight;
+  if (freeHeight < 58 || freeWidth < 108) return;
+  if (!overlayCamera) overlayCamera = {...cam, autoFit};
+  cam.scale = Math.min(Math.max(.9, cam.scale), (freeWidth-16)/graph.w, (freeHeight-16)/graph.h);
+  cam.x = freeWidth/2 - (node.x + graph.w/2)*cam.scale;
+  cam.y = frame.top + freeHeight/2 - (node.y + graph.h/2)*cam.scale;
+  paint();
+}
+function zoomTo(scale, x=frame.width/2, y=frame.height/2) {
+  autoFit = false;
+  const value = Math.min(2.5, Math.max(.06, scale));
+  const factor = value/cam.scale;
+  cam.x = x - (x - cam.x)*factor;
+  cam.y = y - (y - cam.y)*factor;
+  cam.scale = value;
+  paint();
+}
+function panBy(dx,dy) {
+  autoFit = false;
+  cam.x += dx;
+  cam.y += dy;
+  paint();
+}
+
+const pointers = new Map();
+let dragStart = null;
+let dragged = false;
+function pointerMetrics() {
+  const [first, second = first] = pointers.values();
+  const rect = canvas.getBoundingClientRect();
+  return { x: (first.x+second.x)/2 - rect.left, y: (first.y+second.y)/2 - rect.top,
+           gap: Math.hypot(first.x-second.x,first.y-second.y) };
+}
+canvas.addEventListener("pointerdown", e => {
+  if (e.button !== 0 && e.button !== 1) return;
+  if (!pointers.size) {
+    dragged = false;
+    dragStart = {x: e.clientX, y: e.clientY, id: e.target.closest(".node")?.dataset.id};
+  }
+  pointers.set(e.pointerId, {x:e.clientX,y:e.clientY});
+  if (pointers.size > 1 || e.button === 1) dragged = true;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return;
+  if (!dragged && Math.hypot(e.clientX-dragStart.x,e.clientY-dragStart.y) < 5) return;
+  dragged = true;
+  canvas.classList.add("moving");
+  const old = pointerMetrics();
+  pointers.set(e.pointerId, {x:e.clientX,y:e.clientY});
+  const next = pointerMetrics();
+  if (next.gap > 0 && old.gap > 0) zoomTo(cam.scale*next.gap/old.gap, old.x,old.y);
+  panBy(next.x-old.x,next.y-old.y);
+});
+function releasePointer(e) {
+  if (!pointers.delete(e.pointerId) || pointers.size) return;
+  canvas.classList.remove("moving");
+  if (e.type === "pointerup" && !dragged) {
+    if (dragStart.id) inspect(dragStart.id);
+    else closePanel();
+  }
+  dragStart = null;
+}
+for (const event of ["pointerup","pointercancel","lostpointercapture"]) canvas.addEventListener(event,releasePointer);
+canvas.addEventListener("click", e => {
+  const node = e.target.closest(".node");
+  if (node && e.detail === 0) inspect(node.dataset.id);
+});
+canvas.addEventListener("dblclick", e => {
+  if (!e.target.closest(".node") && !dragged) fitAll();
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const box = canvas.getBoundingClientRect();
+  const factor = e.deltaMode === 1 ? 16 : 1;
+  if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+    panBy(-(e.deltaX || e.deltaY) * factor, 0);
+  } else {
+    const rate = e.ctrlKey ? .012 : .002;
+    zoomTo(cam.scale * Math.exp(-e.deltaY*factor*rate), e.clientX-box.left, e.clientY-box.top);
+  }
+}, {passive:false});
+canvas.addEventListener("focusin", e => {
+  if (e.target.matches(".node:focus-visible") && !pointers.size) reveal(e.target.dataset.id, false);
+});
+function navigateMini(e) {
+  const svg = $("mini").firstElementChild;
+  const p = new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+  autoFit = false;
+  centerOn(Math.min(graph.width,Math.max(0,p.x)), Math.min(graph.height,Math.max(0,p.y)), cam.scale);
+}
+$("mini").addEventListener("pointerdown", e => {
+  $("mini").setPointerCapture(e.pointerId);
+  navigateMini(e);
+});
+$("mini").addEventListener("pointermove", e => {
+  if ($("mini").hasPointerCapture(e.pointerId)) navigateMini(e);
+});
+$("mini").addEventListener("click", e => { if (!e.detail) fitAll(); });
+$("less").onclick = () => zoomTo(cam.scale/1.23);
+$("more").onclick = () => zoomTo(cam.scale*1.23);
+$("fit").onclick = fitAll;
+$("scale").onclick = () => zoomTo(1);
+
+// 详情和排期
+const action = (name, title, glyph, primary=false) =>
+  `<button class="btn ${primary ? "primary" : ""}" data-action="${name}">${icon(glyph)}${title}</button>`;
+function taskLink(id) {
+  const task = index.get(id);
+  const subset = task ? [] : visibleMembers(id);
+  const state = task ? taskState(task) : groupStatus(subset.length ? subset : members(id));
+  return `<button class="link-row" data-inspect="${id}"><span>${task ? priority(task) : ""}${titleOf(id)}</span>${stamp(state)}${icon("chevron")}</button>`;
+}
+function links(title, linked) {
+  if (!linked.length) return "";
+  return `<h3>${title}<small>${linked.length} 项</small></h3><div class="block">${linked.map(taskLink).join("")}</div>`;
+}
+function basis(group) {
+  return `<div class="basis"><b>${group.basis}</b>${group.note}</div>
+    <div class="sources">${group.refs.map(key => {
+      const [label, href] = references[key];
+      return `<a target="_blank" href="${href}" rel="noopener">${label}${icon("open")}</a>`;
+    }).join("")}</div>`;
+}
+function progress(done,total) {
+  return `<div class="progress-bar" aria-hidden="true"><i style="width:${total ? 100*done/total : 0}%"></i></div>`;
+}
+function groupDetails(id) {
+  const group = groups[id];
+  const list = visibleMembers(id);
+  const count = list.filter(task => accepted(task.id)).length;
+  const scope = taskScope();
+  const externalGroups = related => [...new Set(related.filter(key => scope.has(key)).map(key => index.get(key).group))].filter(name => name !== id);
+  const before = externalGroups(list.flatMap(task => task.needs));
+  const after = externalGroups(list.flatMap(task => children.get(task.id)));
+  return `<div class="bar">${symbol(group)}${stamp(groupStatus(list))}</div>
+    <h2>${group.title}</h2>
+    <p class="summary">${group.purpose}</p>
+    <div class="flex pair">${action("expand","展开任务依赖","tree",true)}</div>
+    <h3>交付任务<small>${count} / ${list.length} 项已核验</small></h3>
+    ${progress(count, list.length)}
+    <div class="block">${list.map(task => taskLink(task.id)).join("")}</div>
+    ${links("直接前置", before)}
+    ${links("解锁后续", after)}
+    ${basis(group)}`;
+}
+function taskDetails(id) {
+  const task = index.get(id);
+  const group = groups[task.group];
+  const entry = plan.records[id] || blank();
+  const planned = included(id);
+  const checked = entry.checks.length;
+  const unmet = task.needs.filter(key => !accepted(key));
+  const complete = checksPassed(task,entry);
+  const choices = task.outcomes ? `<h3>实测结论<small>选择一项</small></h3><div class="block">
+    ${Object.entries(task.outcomes).map(([value,label]) => `<label class="checkline">
+      <input type="radio" name="outcome" value="${value}" ${entry.outcome === value ? "checked" : ""}>${label}
+    </label>`).join("")}</div>` : "";
+  const checks = task.checks.map((text,i) => {
+    if (task.verified) return `<div class="checkline">${icon("check")}<span>${text}</span></div>`;
+    return `<label class="checkline"><input type="checkbox" data-check="${i}" ${entry.checks.includes(i) ? "checked" : ""}><span>${text}</span></label>`;
+  }).join("");
+  const confirmLabel = entry.accepted ? "撤回本地验收" : "确认本地验收";
+  const why = unmet.length ? `还有 ${unmet.length} 项前置待完成，可先安排并行工作。` :
+    !complete ? (task.outcomes ? "勾选两项判据并选择实测结论后可确认。" : "勾选全部判据后可确认验收。") :
+    entry.accepted ? "撤回会将依赖该结果的已验收任务转为待复核。" : "本地验收由使用者手动确认。";
+  return `<div class="bar"><div class="flex">${symbol(group)}${priority(task)}</div>${stamp(taskState(task))}</div>
+    <h2>${task.title}</h2><p class="summary">${task.goal}</p>
+    <div class="flex pair">
+      ${task.verified ? "" : action("toggle",planned ? "移出本轮" : "加入本轮",planned ? "minus" : "plus", !planned)}
+      ${action("locate","图中定位","locate")}
+    </div>
+    <h3>${task.verified ? "已有实测" : "验收条件"}<small>${task.verified ? "项目记录" : checked + " / " + task.checks.length}</small></h3>
+    <div class="block">${checks}</div>${choices}
+    ${task.verified ? "" : `<p class="callout">${why}</p>
+      <button id="confirm-task" class="btn wide ${entry.accepted ? "" : "primary"}" data-action="confirm" ${!complete || unmet.length ? "disabled" : ""}>${confirmLabel}</button>
+      <h3><label for="note">安排与验收记录</label><small>${storageAvailable && !invalidStoredPlan ? "本机保存" : "仅当前页面"}</small></h3>
+      <textarea class="note" id="note" maxlength="1200" placeholder="负责人、计划日期、证据或待解决的问题">${escapeHTML(entry.note)}</textarea>`}
+    ${links("直接前置",task.needs)}
+    ${links("解锁后续",children.get(id))}
+    ${basis(group)}`;
+}
+function planDetails() {
+  const outstanding = tasks.filter(t => !t.verified);
+  const done = outstanding.filter(t => accepted(t.id)).length;
+  const available = outstanding.filter(t => ready(t) && !accepted(t.id) && !included(t.id));
+  const picks = plan.planned.map(id => `<div class="planning-row">${taskLink(id)}
+    <button class="icon-btn" data-remove="${id}" aria-label="移出本轮 ${titleOf(id)}" title="移出本轮">${icon("close")}</button></div>`).join("");
+  const waiting = plan.planned.filter(id => !ready(index.get(id))).length;
+  const checked = plan.planned.filter(id => accepted(id)).length;
+  return `<h2>本轮计划</h2>
+    <p class="summary">建议先并行验证外部冷启与隔离制卷，随后在空白 SN530 上汇合。</p>
+    <h3>本轮任务<small>${checked} / ${plan.planned.length} 项已验收</small></h3>
+    ${progress(checked,plan.planned.length)}
+    ${picks || '<p class="small">在任务详情中点击「加入本轮」即可安排。</p>'}
+    ${waiting ? `<p class="callout warning">${waiting} 项仍有未通过的前置，查看依赖可定位阻塞点。</p>` : ""}
+    <div class="flex pair">
+      <button class="btn primary" data-action="round" ${picks ? "" : "disabled"}>${icon("tree")}本轮依赖</button>
+      <button class="btn" data-action="brief" ${picks ? "" : "disabled"}>导出任务书</button>
+    </div>
+    ${links("可并行安排",available.sort((a,b) => a.priority-b.priority).map(t => t.id))}
+    <div class="bar plan-facts"><strong>全部新增任务</strong><span class="small">${done} / ${outstanding.length} 项已验收</span></div>
+    ${progress(done,outstanding.length)}
+    <p class="callout">${invalidStoredPlan ? "已有本地数据版本不匹配，暂时以当前页面为准。请导出备份。" :
+      storageAvailable ? "计划和验收只保存在当前浏览器。用 JSON 在其他设备上继续排期，用 Markdown 分发本轮任务书。" :
+      "当前环境无法持久保存，请在关闭页面前导出 JSON。"}</p>
+    <div class="flex pair">${action("download","导出计划","box") + action("import","导入计划","open")}</div>
+    <p class="callout">基线实测独立保留，计数只包含后续工作。与主力机路线图分开保存。</p>`;
+}
+function drawList() {
+  const choice = $("list-group").value;
+  const filter = $("list-status").value;
+  const list = tasks.filter(task => (choice === "all" || choice === task.group) &&
+    (filter === "all" || (filter === "planned" ? included(task.id) : taskState(task) === filter)));
+  $("list-count").textContent = `${list.length} / ${tasks.length} 项`;
+  const html = Object.entries(groups).map(([id, group]) => {
+    const subset = list.filter(task => task.group === id);
+    if (!subset.length) return "";
+    const rows = subset.map(task => {
+      const dependencies = task.needs.map(titleOf);
+      const text = dependencies.length ? "前置 · " + dependencies.join("、") : "实测基线";
+      return `<button class="list-row ${selected === task.id ? "picked" : ""}" data-inspect="${task.id}">
+        <span>${priority(task)}<b>${task.title}</b></span>
+        <span class="small dependency">${text}</span>${stamp(taskState(task))}
+        <span class="small tag">${included(task.id) ? "本轮" : ""}</span>${icon("chevron")}
+      </button>`;
+    }).join("");
+    return `<div class="list-title ${group.tone}">${icon(group.icon)}${group.title}<span>${subset.length} 项</span></div>${rows}`;
+  }).join("");
+  $("rows").innerHTML = html || '<div class="empty">这一筛选条件下没有任务。<button class="plain" data-action="clear">查看全部</button></div>';
+}
+function refreshPanel(keepPosition=false) {
+  if (!selected) return;
+  const body = $("panel-body");
+  const offset = keepPosition ? body.scrollTop : 0;
+  const group = groups[selected];
+  const planning = selected === "plan";
+  $("panel-label").textContent = planning ? "本地排期" : group ? "交付节点" : groupOf(selected).title;
+  $("back").hidden = !historyStack.length;
+  body.innerHTML = planning ? planDetails() : group ? groupDetails(selected) : taskDetails(selected);
+  body.scrollTop = offset;
+  $("panel").hidden = false;
+}
+function inspect(id, push = true) {
+  if (push && selected && id !== selected) historyStack.push(selected);
+  if (id !== "plan" && route !== "all" && view !== "list" &&
+      (groups[id] ? !visibleMembers(id).length : !taskScope().has(id))) {
+    chooseRoute("all");
+    draw();
+    initialView();
+  }
+  selected = id;
+  refreshPanel();
+  if (view === "list") drawList();
+  else {
+    highlight();
+    revealSelection();
+  }
+}
+function closePanel() {
+  if (!selected) return;
+  selected = "";
+  historyStack = [];
+  $("panel").hidden = true;
+  if (overlayCamera) {
+    const {x,y,scale} = overlayCamera;
+    autoFit = overlayCamera.autoFit;
+    overlayCamera = null;
+    Object.assign(cam,{x,y,scale});
+    if (autoFit) fitAll();
+    else paint();
+  }
+  if (view === "list") drawList();
+  else highlight();
+}
+function toggleRound(id) {
+  if (included(id)) plan.planned = plan.planned.filter(value => value !== id);
+  else plan.planned.push(id);
+  if (route === "round" && plan.planned.length === 0) chooseRoute("all");
+  updateRouteOptions();
+  $("showPlan").checked = true;
+  refreshPlan();
+}
+function refreshPlan() {
+  save();
+  refreshPanel(true);
+  draw();
+  if (view !== "list") {
+    if (route === "round") initialView();
+    else paint();
+  }
+}
+$("panel-body").addEventListener("input", e => {
+  if (e.target.id === "note") {
+    record(selected).note = e.target.value;
+    save();
+  }
+});
+$("panel-body").addEventListener("change", e => {
+  if (e.target.name === "outcome") {
+    const item = record(selected);
+    item.outcome = e.target.value;
+    item.accepted = false;
+    clearDependentApprovals();
+    refreshPlan();
+    $("panel-body").querySelector("input[name=outcome]:checked").focus({preventScroll:true});
+    return;
+  }
+  if (!e.target.matches("[data-check]")) return;
+  const entry = record(selected);
+  const i = Number(e.target.dataset.check);
+  if (e.target.checked) entry.checks.push(i);
+  else {
+    entry.checks = entry.checks.filter(value => value !== i);
+    entry.accepted = false;
+    const count = clearDependentApprovals();
+    if (count) toast(`${count} 项后续验收需要复核`);
+  }
+  refreshPlan();
+  $("panel-body").querySelector(`[data-check="${i}"]`).focus({preventScroll:true});
+});
+$("back").onclick = () => {
+  if (historyStack.length) inspect(historyStack.pop(),false);
+  else closePanel();
+};
+$("close").onclick = closePanel;
+$("plan").onclick = () => {
+  if (selected === "plan") closePanel();
+  else inspect("plan");
+};
+$("list-status").onchange = $("list-group").onchange = () => {
+  drawList();
+  $("list").scrollTop = 0;
+};
+function updateRouteOptions() {
+  const choices = {...routes};
+  if (route === "group") choices.group = [groups[focusGroup].title];
+  if (plan.planned.length) choices.round = ["本轮依赖"];
+  $("path").replaceChildren(...Object.entries(choices).map(([id,[title]]) => new Option(title,id)));
+  $("path").value = route;
+}
+function chooseRoute(value) {
+  route = value;
+  updateRouteOptions();
+}
+function setView(value, target = "") {
+  closePanel();
+  view = value;
+  if (view === "overview" && route === "group" && !target) chooseRoute("all");
+  if (target && !taskScope().has(target)) chooseRoute("all");
+  updateRouteOptions();
+  document.querySelectorAll("[data-view]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.view === view)));
+  $("map-ui").hidden = canvas.hidden = view === "list";
+  $("list").hidden = view !== "list";
+  hideOptions();
+  draw();
+  initialView();
+  if (target && view !== "list") reveal(target);
+}
+function locateTask(id) {
+  setView("tasks", id);
+  inspect(id, false);
+}
+$("path").onchange = () => {
+  chooseRoute($("path").value);
+  closePanel();
+  draw();
+  initialView();
+};
+$("list-group").replaceChildren(new Option("全部交付节点","all"), ...Object.entries(groups).map(([id,g]) => new Option(g.title,id)));
+document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => setView(b.dataset.view));
+$("deep").onchange = highlight;
+$("showMini").onchange = () => { $("mini").hidden = !$("showMini").checked; };
+$("showPlan").onchange = () => { draw(); paint(); };
+function hideOptions() {
+  $("settings").hidden = true;
+  $("options").setAttribute("aria-expanded","false");
+}
+$("options").onclick = () => {
+  $("settings").hidden = !$("settings").hidden;
+  $("options").setAttribute("aria-expanded", String(!$("settings").hidden));
+};
+document.addEventListener("pointerdown", e => {
+  if (!e.target.closest("#options,#settings")) hideOptions();
+});
+
+const modal = $("modal");
+function showModal(html, label) {
+  modal.setAttribute("aria-label", label);
+  modal.innerHTML = html;
+  if (!modal.open) modal.showModal();
+}
+const modalClose = () => `<button class="icon-btn" data-action="dismiss" aria-label="关闭">${icon("close")}</button>`;
+function help() {
+  showModal(`<div class="modal-body">
+    <div class="bar"><h2>使用路线图</h2>${modalClose()}</div>
+    <p>目标是在同一张 U 盘上完成空盘首装、同版更新和独立救援。基线为 2027 年 1 月 1 日的 Q8B，macOS 27.3。</p>
+    <h3>沿箭头读取验收顺序</h3>
+    <p>交付主线合并同组任务。两组之间有连线，表示后者至少有一项验收需要前者的结果。选中节点后，蓝色标出前置路径，紫色标出后续路径。任务依赖视图保留每一条直接关系。</p>
+    <p>路径选择器从交付目标反推所需前置，连同基线一起显示。组内有可启动任务时显示可开始。P0 至 P3 表示建议优先级，研发可并行，具体验收由前置关系决定。</p>
+    <p>绿色已验证来自既有工程记录。离线试算列入依据，实机验收单独安排。勾选任务判据后手动确认本地验收。撤回上游验收后，已确认的后续任务需重新复核。</p>
+    <h3>画布操作</h3>
+    <div class="shortcut">平移<span>拖动、方向键</span></div>
+    <div class="shortcut">以指针为中心缩放<span>滚轮、双指、<kbd>+</kbd> <kbd>−</kbd></span></div>
+    <div class="shortcut">适应全图<span>双击空白、<kbd>0</kbd></span></div>
+    <div class="shortcut">定位任务<span>搜索 <kbd>/</kbd> 或拖动缩略图</span></div>
+    <div class="shortcut">关闭面板或对话框<kbd>Esc</kbd></div>
+    <h3>工程分层</h3>
+    <p>图形界面与 unixnu 发起操作，编排层选择安装、更新或修复。发布清单描述内容，布局与事务限定写区，传输层提供数据，设备层识别 UFS 和 NVMe，板级支持管理 PCIe、时钟、电源与 SMMU。</p>
+    <div class="sources"><a href="./roadmap.html" target="_blank" rel="noopener">主力机路线图${icon("open")}</a>
+      <a href="./storage-installation.md" target="_blank" rel="noopener">安装与容量审查${icon("open")}</a>
+      <a href="./milestones.md" target="_blank" rel="noopener">真机记录${icon("open")}</a></div>
+    <p class="small">画布可单文件离线使用。资料链接指向仓库中的相邻文档。</p>
+  </div>`,"使用路线图");
+}
+$("help").onclick = help;
+function search() {
+  showModal(`<div id="search-box" class="flex">${icon("search")}
+    <input id="query" type="search" placeholder="搜索任务、交付节点或验收条件" autocomplete="off" aria-label="搜索任务">
+    ${modalClose()}</div><div class="scroller" id="results"></div>`,"搜索任务");
+  const input = $("query");
+  const results = $("results");
+  let active = 0;
+  function find() {
+    const terms = input.value.trim().toLowerCase().split(/\s+/);
+    const matches = tasks.map(task => {
+      const group = groups[task.group];
+      const text = [task.title,task.id,group.title,group.subtitle,task.goal,...task.checks,labels[taskState(task)],task.verified ? "" : "P"+task.priority].join(" ").toLowerCase();
+      const score = terms.reduce((n, term) => n + Number(task.title.toLowerCase().includes(term)),0);
+      return {task,score,text};
+    }).filter(row => terms.every(term => row.text.includes(term))).sort((a,b) => b.score-a.score);
+    active = 0;
+    results.innerHTML = matches.map(({task}, i) => `<button class="link-row ${i===0 ? "active" : ""}" data-result="${task.id}">
+      <span>${priority(task)}${task.title}<small>${groupOf(task.id).title}</small></span>${stamp(taskState(task))}${icon("chevron")}
+    </button>`).join("") || '<div class="empty">没有匹配的任务，请尝试其他关键词。</div>';
+    results.scrollTop = 0;
+  }
+  input.oninput = find;
+  input.onkeydown = e => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      modal.close();
+      return;
+    }
+    const rows = results.querySelectorAll("[data-result]");
+    if (!rows.length) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      rows[active].click();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      rows[active].classList.remove("active");
+      active = (active + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
+      rows[active].classList.add("active");
+      rows[active].scrollIntoView({block:"nearest"});
+    }
+  };
+  find();
+  input.focus();
+}
+$("search").onclick = search;
+modal.addEventListener("click", e => {
+  if (e.target === modal) {
+    const box = modal.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) modal.close();
+  }
+});
+
+function download(filename, type, contents) {
+  const url = URL.createObjectURL(new Blob([contents], {type}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+function exportBrief() {
+  const lines = ["# Q8B 安装与恢复 · 本轮任务书", "", "基线为 2027-01-01 的 Q8B，macOS 27.3。任务按依赖顺序排列。", ""];
+  for (const task of byRank.filter(t => included(t.id))) {
+    const entry = plan.records[task.id] || blank();
+    lines.push(`## ${task.title}`, "", `P${task.priority} · ${groupOf(task.id).title} · ${labels[taskState(task)]}`, "", task.goal, "");
+    const parents = task.needs.map(id => titleOf(id)+"（"+labels[taskState(index.get(id))]+"）");
+    lines.push("前置结果为"+parents.join("、")+"。", "");
+    for (const [i, check] of task.checks.entries()) {
+      lines.push(`- [${entry.checks.includes(i) ? "x" : " "}] ${check}`);
+    }
+    if (task.outcomes) {
+      lines.push("", "实测结论需选择一项。", "");
+      for (const [key,label] of Object.entries(task.outcomes)) {
+        lines.push(`- [${entry.outcome === key ? "x" : " "}] ${label}`);
+      }
+    }
+    lines.push("");
+    if (entry.note.trim()) {
+      for (const line of entry.note.trim().split(/\r?\n/)) lines.push("    " + line);
+      lines.push("");
+    }
+  }
+  download("Q8B-本轮装机任务.md", "text/markdown;charset=utf-8", lines.join("\n"));
+}
+$("upload").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    if (file.size > 512 * 1024) throw new Error("请选择小于 512 KiB 的路线图 JSON。");
+    const next = readPlan(await file.text());
+    const count = Object.values(next.records).filter(entry => entry.accepted).length;
+    showModal(`<div class="modal-body">
+      <div class="bar"><h2>导入计划</h2>${modalClose()}</div>
+      <p>该计划包含 ${next.planned.length} 项本轮安排、${count} 项本地验收。导入后将替换当前浏览器中的安排、勾选和记录。</p>
+      <div class="flex"><button class="btn" data-action="dismiss">取消</button><button class="btn primary" id="apply-plan">替换当前计划</button></div>
+    </div>`,"确认导入计划");
+    $("apply-plan").onclick = () => {
+      modal.close();
+      plan = next;
+      invalidStoredPlan = false;
+      chooseRoute("all");
+      save();
+      setView("overview");
+      inspect("plan");
+    };
+  } catch (err) {
+    toast(err instanceof SyntaxError ? "JSON 解析失败，原计划已保留。" : err.message);
+  }
+};
+const handlers = {
+  legend() {
+    showModal(`<div class="modal-body">
+      <div class="bar"><h2>任务状态</h2>${modalClose()}</div>
+      <div class="checkline">${stamp("proven")}已有工程实测记录</div>
+      <div class="checkline">${stamp("ready")}直接前置已通过，可以开始</div>
+      <div class="checkline">${stamp("pending")}等待前置任务验收</div>
+      <div class="checkline">${stamp("working")}已完成部分验收项</div>
+      <div class="checkline">${stamp("review")}需复核前置结果或手动确认</div>
+      <div class="checkline">${stamp("done")}本地计划中已确认验收</div>
+      <div class="checkline">${stamp("unsupported")}实测确认该硬件组合不可用</div>
+    </div>`, "任务状态");
+  },
+  expand() {
+    focusGroup = selected;
+    const groupTasks = visibleMembers(focusGroup);
+    focusTasks = groupTasks.map(task => task.id);
+    chooseRoute("group");
+    const first = groupTasks.find(t => !accepted(t.id)) || groupTasks[0];
+    setView("tasks");
+    reveal(first.id, false);
+  },
+  locate() { locateTask(selected); },
+  toggle() { toggleRound(selected); },
+  confirm() {
+    const task = index.get(selected);
+    const entry = record(selected);
+    if (!ready(task) || !checksPassed(task,entry)) return;
+    entry.accepted = !entry.accepted;
+    const count = clearDependentApprovals();
+    toast(entry.accepted ? "已确认本地验收" : count ? `已撤回，${count} 项后续验收需要复核` : "已撤回本地验收");
+    refreshPlan();
+  },
+  clear() {
+    $("list-status").value = "all";
+    $("list-group").value = "all";
+    drawList();
+  },
+  round() {
+    chooseRoute("round");
+    $("showPlan").checked = true;
+    setView("tasks");
+  },
+  brief: exportBrief,
+  download() { download("Q8B-安装与恢复计划.json","application/json",JSON.stringify(plan,null,2)+"\n"); },
+  import() { $("upload").click(); },
+  dismiss() { modal.close(); }
+};
+document.addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  const data = b.dataset;
+  if (data.inspect) inspect(data.inspect);
+  else if (data.remove) toggleRound(data.remove);
+  else if (data.action) handlers[data.action]();
+  else if (data.result) {
+    modal.close();
+    locateTask(data.result);
+  }
+});
+document.addEventListener("keydown", e => {
+  if (modal.open || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "Escape") {
+    if (!$("settings").hidden) hideOptions();
+    else closePanel();
+    return;
+  }
+  if (e.target.matches("input, select, textarea, [contenteditable]")) return;
+  if (e.key === "/" || e.key === "?") {
+    e.preventDefault();
+    if (e.key === "/") search();
+    else help();
+    return;
+  }
+  if (view === "list" || e.target.closest("#panel")) return;
+  const keys = {
+    ArrowLeft: () => panBy(68,0), ArrowRight: () => panBy(-68,0),
+    ArrowUp: () => panBy(0,68), ArrowDown: () => panBy(0,-68),
+    "+": () => zoomTo(cam.scale*1.23), "=": () => zoomTo(cam.scale*1.23),
+    "-": () => zoomTo(cam.scale/1.23), "0": fitAll
+  };
+  if (Object.hasOwn(keys, e.key)) {
+    e.preventDefault();
+    keys[e.key]();
+  }
+});
+
+// 单独打开时填满浏览器。嵌入文档时使用固定、可测的内容高度。
+function setHeight() {
+  if (window.self === window.top && (location.protocol === "file:" ||
+      (/^https?:$/.test(location.protocol) && !getComputedStyle(document.documentElement).getPropertyValue("--background")))) {
+    $("app").style.setProperty("--height", Math.max(280, window.innerHeight)+"px");
+  }
+}
+function resize() {
+  main.classList.toggle("short", main.clientHeight < 420);
+  main.classList.toggle("narrow", main.clientWidth <= 930);
+  main.classList.toggle("compact", main.clientWidth < 600);
+  const wasVertical = vertical;
+  const wasFit = autoFit;
+  draw();
+  if (view === "list") return;
+  if (wasFit || wasVertical !== vertical) initialView();
+  else paint();
+  if (selected) revealSelection();
+}
+window.addEventListener("resize", setHeight);
+setHeight();
+updateRouteOptions();
+resize();
+new ResizeObserver(resize).observe(main);
+</script>
+</body>
+</html>

@@ -6,6 +6,8 @@ Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 2
 
 ## 安装与更新
 
+[安装与恢复路线图](./docs/storage-roadmap.html) 可直接在浏览器离线打开。选择交付目标查看前置任务，点击节点查看实测依据和验收条件，在「本轮计划」安排工作。当前可用的安装入口见下文。
+
 ### 选择存储介质
 
 UFS 和 J3 NVMe 共用 [Adreno 板型](./configs/q8b_macos27_adreno_defconfig)、XNU、SHNGROOT 和同一份常驻 `esp.img`。`--storage` 选择构建与安装所用的介质，`--transport` 选择写盘通道。每次开机，Q8BStart 沿 UEFI 实际加载 ESP 的设备路径核验父盘，绑定本次启动的系统卷、Data 和日志。
