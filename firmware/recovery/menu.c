@@ -157,6 +157,7 @@ static void disk_info(struct console *ui, const struct q8b_recovery_disk *disk) 
 static int wait_for_input(struct console *ui) {
     EFI_BOOT_SERVICES *bs = ui->system->BootServices;
     struct menu_graphics *g = &ui->graphics;
+    if (g->usb.io) return bs->Stall(16000) == EFI_SUCCESS;
     EFI_EVENT events[3];
     UINTN count = 0, index;
     if (ui->in) events[count++] = ui->in->WaitForKey;
@@ -326,7 +327,7 @@ static void draw_actions(struct console *ui, const int *enabled, UINT32 selected
         int length = 0;
         while (ui->notice[length] && ui->notice[length] != '.') ++length;
         lettering(g, 8, 206, CAUTION, ui->notice, 1, length + 1);
-    } else if (g->mouse || g->tablet) {
+    } else if (g->mouse || g->tablet || g->usb.io) {
         label(g, 8, 206, MUTED, u"Click an action, then click Next.");
     }
     draw_controls(g, 0, 0);
@@ -357,7 +358,9 @@ static UINT32 select_action(struct console *ui, const struct q8b_recovery_disk *
     for (;;) {
         screen(ui, u"Choose an action");
         disk_info(ui, disk);
-        if (local == Q8B_MEDIA_INCOMPATIBLE) {
+        if (!disk) {
+            show(ui, u"Reconnect a single J3 drive, then re-probe.\r\n\r\n");
+        } else if (local == Q8B_MEDIA_INCOMPATIBLE) {
             show(ui, u"A/B preflight failed. Check device identity or use single-slot media.\r\n\r\n");
         } else if (local == Q8B_MEDIA_INVALID) {
             show(ui, u"Invalid Recovery files. Verify the installation media.\r\n\r\n");
@@ -493,7 +496,7 @@ static void draw_input(struct console *ui, const CHAR16 *prompt, const CHAR16 *t
     int x = lettering(g, 8, 137, ACCENT, text, 1, 32);
     if (length > 32) x = label(g, 8, 146, ACCENT, text + 32);
     rectangle(g, x + 1, length > 32 ? 146 : 137, 1, 8, ACCENT);
-    if (g->mouse || g->tablet) draw_keyboard(g);
+    if (g->mouse || g->tablet || g->usb.io) draw_keyboard(g);
     else label(g, 8, 171, MUTED, u"Type your answer, then press Enter. Esc cancels.");
     draw_controls(g, 1, final);
 }
@@ -637,7 +640,7 @@ int q8b_recovery_menu(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *
     if (!valid_disk(target)) target = NULL;
     if (target) describe_disk(&ui, target);
     graphics_open(&ui.graphics, system);
-    if (!ui.in && !ui.graphics.mouse && !ui.graphics.tablet) {
+    if (!ui.in && !ui.graphics.mouse && !ui.graphics.tablet && !ui.graphics.usb.io) {
         show(&ui, u"Q8B Recovery needs a keyboard, serial input or a pointer with GOP.\r\n");
         if (ui.graphics.pixels) {
             draw_disk(&ui);

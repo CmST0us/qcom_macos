@@ -171,22 +171,32 @@ class Console:
             self.written = writes
 
 
-def verify_writes(work, targets, written):
-    """Check actual I/O even for same-value writes to an already zero sector."""
+@contextmanager
+def monitor(work):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(5)
         sock.connect(str(work / "monitor.sock"))
         with sock.makefile("rb") as stream:
             if "QMP" not in json.loads(stream.readline()):
                 raise RuntimeError("Missing QMP greeting")
-            for command in ("qmp_capabilities", "query-blockstats"):
-                sock.sendall(json.dumps({"execute": command}).encode() + b"\n")
+            def execute(command, **arguments):
+                request = {"execute": command, "arguments": arguments}
+                sock.sendall(json.dumps(request).encode() + b"\n")
                 response = json.loads(stream.readline())
                 while "event" in response:
                     response = json.loads(stream.readline())
                 if "return" not in response:
                     raise RuntimeError(f"QMP {command} failed: {response}")
-    stats = {item["device"]: item["stats"] for item in response["return"]}
+                return response["return"]
+
+            execute("qmp_capabilities")
+            yield execute
+
+
+def verify_writes(work, targets, written):
+    """Check actual I/O even for same-value writes to an already zero sector."""
+    with monitor(work) as execute:
+        stats = {item["device"]: item["stats"] for item in execute("query-blockstats")}
     devices = {"fat": 0}
     for i in range(len(targets)):
         devices[f"ssd{i}"] = written if i == 0 else 0
@@ -199,17 +209,22 @@ def verify_writes(work, targets, written):
 
 
 @contextmanager
-def boot(work, bios, image, targets):
+def boot(work, bios, image, targets, *, usb=False):
     sparse(work / "vars.fd", 64 << 20)
     machine = "virt,accel=hvf:tcg" if sys.platform == "darwin" else "virt"
     argv = ["qemu-system-aarch64", "-M", machine, "-cpu", "max", "-m", "1536",
-            "-nodefaults", "-nic", "none", "-nographic", "-monitor", "none",
+            "-nodefaults", "-nic", "none", "-display", "none", "-monitor", "none",
             "-qmp", "unix:monitor.sock,server=on,wait=off",
             "-serial", "stdio", "-no-reboot",
             "-drive", f"if=pflash,format=raw,readonly=on,file={bios.replace(',', ',,')}",
             "-drive", "if=pflash,format=raw,file=vars.fd",
-            "-drive", f"if=none,id=fat,format=raw,readonly=on,file={image.name}",
-            "-device", "virtio-blk-pci,drive=fat,bootindex=1"]
+            "-drive", f"if=none,id=fat,format=raw,readonly=on,file={image.name}"]
+    if usb:
+        argv += ["-device", "virtio-gpu-pci,xres=1920,yres=1080",
+                 "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0",
+                 "-device", "usb-mouse,bus=xhci.0", "-device", "usb-storage,bus=xhci.0,drive=fat,bootindex=1"]
+    else:
+        argv += ["-device", "virtio-blk-pci,drive=fat,bootindex=1"]
     for i, (path, layout) in enumerate(targets):
         size = layout.sector_size
         # EDK II connects the controllers on its boot list before starting FAT.
@@ -233,6 +248,47 @@ def boot(work, bios, image, targets):
                     vm.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     vm.kill()
+
+
+def verify_usb_input(work, bios, image, target):
+    """Boot from xHCI mass storage. Use the serial console only for observation."""
+    with boot(work, bios, image, [target], usb=True) as ui, monitor(work) as execute:
+        ui.menu(BLANK_DISK, "Offline FAT")
+        # The serial text precedes the GOP blit and the next QEMU refresh.
+        deadline = time.monotonic() + 8
+        while True:
+            execute("screendump", filename="menu.ppm")
+            frame = (work / "menu.ppm").read_bytes()
+            if (frame.startswith(b"P6\n1920 1080\n255\n") and bytes.fromhex("6ae4cc") * 32 in frame
+                    and bytes.fromhex("ff968a") in frame):
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError("Missing 1080p graphical Recovery menu")
+            time.sleep(0.1)
+
+        def click(dx, dy):
+            execute("input-send-event", events=[
+                {"type": "rel", "data": {"axis": "x", "value": dx}},
+                {"type": "rel", "data": {"axis": "y", "value": dy}}])
+            for down in (True, False):
+                time.sleep(0.2)
+                execute("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
+
+        # Start at the center. Select offline install, open the confirmation
+        # page and use its software keyboard to type the drive label.
+        click(-100, 85)
+        ui.menu(BLANK_DISK, "> [3] Offline install")
+        click(420, 298)
+        ui.expect("Type J3 > ")
+        click(-172, -118)
+        ui.expect("J")
+        click(-378, -108)
+        ui.expect("3")
+        click(550, 223)
+        ui.expect("Type ERASE > ")
+        execute("send-key", keys=[{"type": "qcode", "data": "esc"}])
+        ui.menu(BLANK_DISK, "Cancelled. No changes made.")
+    print("[qemu-recovery] PASS USB storage, 1080p GOP, USB mouse, on-screen keys, USB Esc and zero writes", flush=True)
 
 
 def verify_menu(work, bios, image, targets):
@@ -366,6 +422,7 @@ def verify(work, loader):
     verify_menu(work, bios, menu, targets)
     print("[qemu-recovery] Building sparse install and EFI rescue media", flush=True)
     full, rescue, offsets, data, data_bytes = fixture(work, loader, targets[0][1])
+    verify_usb_input(work, bios, full, targets[0])
     for target in targets:
         verify_install(work, bios, full, target, offsets, data_bytes)
         verify_disk(target, data)

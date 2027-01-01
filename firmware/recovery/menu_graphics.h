@@ -3,6 +3,7 @@
 
 #include "menu_efi.h"
 #include "menu_font.h"
+#include "menu_usb_mouse.h"
 
 /* All layout and hit testing use the same grid. Only the final transfer and
  * the cursor use physical pixels. Keep the firmware's current video mode. */
@@ -21,6 +22,7 @@ struct menu_graphics {
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop;
     struct menu_pointer *mouse;
     struct menu_absolute *tablet;
+    struct menu_usb_mouse usb;
     UINT32 *pixels;
     int width, height, scale, left, top, columns;
     int x, y, positioned, pressed;
@@ -73,9 +75,11 @@ static void graphics_open(struct menu_graphics *g, EFI_SYSTEM_TABLE *system) {
                       g->tablet->mode->max_x <= g->tablet->mode->min_x ||
                       g->tablet->mode->max_y <= g->tablet->mode->min_y))
         g->tablet = NULL;
+    mouse_discover(&g->usb, bs);
 }
 
 static void graphics_close(struct menu_graphics *g, EFI_BOOT_SERVICES *bs) {
+    mouse_release(&g->usb);
     if (g->pixels) bs->FreePool(g->pixels);
     g->pixels = NULL;
     g->mouse = NULL;
@@ -240,6 +244,27 @@ static int absolute_axis(UINT64 value, UINT64 low, UINT64 high, int extent) {
 }
 
 static int poll_pointer(struct menu_graphics *g) {
+    if (g->usb.io) {
+        UINT8 report[3];
+        if (!mouse_report(&g->usb, report)) {
+            if (g->held == &g->usb) {
+                g->held = NULL;
+                g->pressed = 0;
+            }
+            mouse_release(&g->usb);
+        } else if (g->usb.await_release) {
+            g->usb.await_release = report[0] & 1;
+        } else {
+            int left = report[0] & 1;
+            if (left != g->usb.left || report[1] || report[2]) {
+                g->usb.left = left;
+                int x = relative_axis(g->x, (int8_t)report[1], g->width, 8);
+                int y = relative_axis(g->y, (int8_t)report[2], g->height, 8);
+                int key = pointer_event(g, &g->usb, x, y, left);
+                if (key) return key;
+            }
+        }
+    }
     if (g->mouse) {
         struct menu_pointer_state state = {0};
         EFI_STATUS status = g->mouse->get_state(g->mouse, &state);

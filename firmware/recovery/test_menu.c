@@ -6,6 +6,7 @@
 
 #include "menu.h"
 #include "menu_efi.h"
+#include "menu_usb_mouse.h"
 #include "../fastboot/fb_uefi_ext.h"
 
 #define PLAN "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF"
@@ -569,7 +570,111 @@ static void interrupted(const char *keys, int local, int mode) {
     }
 }
 
+static struct {
+    struct menu_usb_io io;
+    UINT32 owner;
+    UINT8 protocol, mode, report;
+    unsigned controls, allocations;
+    int detached;
+} hid;
+
+static EFI_STATUS hid_handles(EFI_LOCATE_SEARCH_TYPE type, EFI_GUID *guid, void *key,
+                              UINTN *count, EFI_HANDLE **handles) {
+    assert(type == ByProtocol && !key && guid_eq(guid, &gEfiUsbIoProtocolGuid));
+    *count = 1;
+    *handles = malloc(sizeof(EFI_HANDLE));
+    (*handles)[0] = &hid;
+    ++hid.allocations;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS hid_free(void *data) {
+    assert(data && hid.allocations);
+    --hid.allocations;
+    free(data);
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS hid_interface(EFI_HANDLE handle, EFI_GUID *guid, void **out) {
+    assert(handle == &hid && guid_eq(guid, &gEfiUsbIoProtocolGuid));
+    if (hid.detached) return EFI_NOT_FOUND;
+    *out = &hid.io;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS hid_owners(EFI_HANDLE handle, EFI_GUID *guid, struct menu_usb_owner **entries, UINTN *count) {
+    assert(handle == &hid && guid_eq(guid, &gEfiUsbIoProtocolGuid));
+    *entries = calloc(1, sizeof(**entries));
+    (*entries)->attributes = hid.owner;
+    *count = 1;
+    ++hid.allocations;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS hid_descriptor(struct menu_usb_io *io, struct menu_usb_interface *desc) {
+    assert(io == &hid.io);
+    *desc = (struct menu_usb_interface){9, 4, 3, 0, 1, 3, 1, hid.protocol, 0};
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS hid_control(struct menu_usb_io *io, struct menu_usb_request *req, UINT32 direction,
+                              UINT32 timeout, void *data, UINTN size, UINT32 *result) {
+    assert(io == &hid.io && req->index == 3 && timeout == 50 && req->length == size);
+    ++hid.controls;
+    *result = 0;
+    if (req->request == 11) {
+        assert(!size && !data && direction == 2 && req->type == 0x21 && req->value <= 1);
+        hid.mode = req->value;
+    } else {
+        assert(data && direction == 0 && req->type == 0xa1);
+        if (req->request == 3) {
+            assert(size == 1 && !req->value);
+            *(UINT8 *)data = hid.mode;
+        } else {
+            assert(!hid.mode && req->request == 1 && req->value == 256 && size == 3);
+            *(UINT8 *)data = hid.report;
+        }
+    }
+    return EFI_SUCCESS;
+}
+
+static void test_boot_mouse(void) {
+    EFI_BOOT_SERVICES bs = {.HandleProtocol = hid_interface, .OpenProtocolInformation = (void *)hid_owners,
+                            .LocateHandleBuffer = hid_handles, .Stall = stall, .FreePool = hid_free};
+    struct menu_usb_mouse input = {0};
+    hid.io.control = hid_control;
+    hid.io.interface_descriptor = hid_descriptor;
+    hid.protocol = 1; /* Never send a mouse request to a keyboard. */
+    mouse_discover(&input, &bs);
+    assert(!input.io && !hid.controls && !hid.allocations);
+    hid.protocol = 2;
+    hid.owner = 0x10;
+    mouse_discover(&input, &bs);
+    assert(!input.io && !hid.controls && !hid.allocations);
+    hid.owner = 0;
+    hid.mode = 1;
+    hid.report = 0xff;
+    mouse_discover(&input, &bs);
+    assert(!input.io && hid.mode == 1 && hid.controls == 4 && !hid.allocations);
+    hid.report = 1;
+    mouse_discover(&input, &bs);
+    assert(input.io == &hid.io && !hid.mode && input.await_release && !hid.allocations);
+    mouse_release(&input);
+    assert(!input.io && hid.mode == 1);
+    hid.mode = 0;
+    hid.report = 0;
+    mouse_discover(&input, &bs);
+    assert(input.io == &hid.io && !input.await_release && !hid.allocations);
+    hid.detached = 1;
+    unsigned before = hid.controls;
+    UINT8 report[3];
+    assert(!mouse_report(&input, report));
+    mouse_release(&input);
+    assert(!input.io && hid.controls == before);
+}
+
 int main(void) {
+    test_boot_mouse();
     test_menu();
     test_efi_rescue();
     test_onboard();
