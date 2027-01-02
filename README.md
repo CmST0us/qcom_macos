@@ -27,10 +27,10 @@ Qcom macOS 提供启动程序、硬件驱动和中文安装器。<br>
 
 | Finder | Safari |
 | :---: | :---: |
-| <a href="./docs/images/finder.webp"><img src="./docs/images/finder.webp" width="420" alt="Finder 以图标视图浏览照片的 AI 示意图"></a> | <a href="./docs/images/safari.webp"><img src="./docs/images/safari.webp" width="420" alt="Safari 播放海洋视频的 AI 示意图"></a> |
+| <a href="./docs/images/finder.webp"><img src="./docs/images/finder.webp" width="420" alt="Finder 以图标视图显示六张海岸照片"></a> | <a href="./docs/images/safari.webp"><img src="./docs/images/safari.webp" width="420" alt="Safari 正在播放座头鲸跃出海面的视频"></a> |
 | [开机登录后在 Finder 中核对文件](./docs/milestones.md#gpt-v3-真机首装与冷启动登录) | [在 Safari 中播放和暂停网页视频](./docs/milestones.md#safari-与-hdmi-同机播放) |
 
-<sub>配图均为 AI 生成的示意图。点击图片可放大，图下链接指向对应的真机测试记录。</sub>
+<sub>点击图片可放大，点击图下链接可查看真机测试记录。</sub>
 
 ## 支持设备
 

@@ -6,9 +6,9 @@ Qcom macOS 在这款主板上的设备代号是 `RadxaQ8B`。可以把 macOS 安
 
 [技术规格](#技术规格) · [支持状态](#支持状态) · [UFS 线刷](#独占-ufs) · [NVMe 安装](#j3-nvme-系统盘) · [构建输入](#构建输入) · [启动与救援](#启动与救援) · [存储测试](#存储测试)
 
-<a href="./images/dragon-q8b.webp"><img src="./images/dragon-q8b.webp" width="100%" alt="Radxa Dragon Q8B 主板与显示 macOS 桌面的外接显示器，AI 生成示意图"></a>
+<a href="./images/dragon-q8b.webp"><img src="./images/dragon-q8b.webp" width="100%" alt="Radxa Dragon Q8B 主板与显示 macOS 桌面的外接显示器"></a>
 
-<sub>主板与桌面为 AI 生成示意图 · <a href="https://docs.radxa.com/dragon/q8b">瑞莎官方规格与接口图</a></sub>
+<sub><a href="https://docs.radxa.com/dragon/q8b">瑞莎官方规格与接口图</a></sub>
 
 ## 技术规格
 
