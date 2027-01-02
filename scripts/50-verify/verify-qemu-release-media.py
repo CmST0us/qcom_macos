@@ -253,7 +253,7 @@ def verify(work, bios, loader, release, data, revision, layout, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recovery", type=Path, help="Q8BRecoveryTest.efi built with Q8B_RECOVERY_FULL_TEST=1")
-    parser.add_argument("release", type=Path, help="Directory containing Q8B-Recovery.img and both receipts")
+    parser.add_argument("release", type=Path, help="Directory containing the Recovery image, release.json and SHA256SUMS")
     parser.add_argument("data", type=Path, help="Validated blank macos-data.simg (e.g. 513 MiB expanded)")
     args = parser.parse_args()
     loader_revision = _revision(args.recovery)

@@ -485,7 +485,7 @@ const evidence = {
     title: "板端建账、Secure Token 与改密", kind: "部分验证",
     fact: "已在板端完成建账和首次设密。NVMe 装机版修正了用户认证请求误计入设备失败次数的问题。同卷冷启动后用密码进入 Finder，UID 501，Secure Token 已启用。",
     gap: "继续核对管理员授权弹窗、改密与登录钥匙串，并跟踪高写入量下的 NVMe 失联。独立用户密钥袋与 FileVault 仍需验证。",
-    command: "python3 -I -B Q8B-Install.zip install --storage ufs --dry-run\npython3 -B scripts/50-verify/test_q8b_keystore_fv.py",
+    command: "python3 -I -B ./out/install/q8b-macos27/qcom_macos-radxa_q8b-installer.zip install --storage ufs --dry-run\npython3 -B scripts/50-verify/test_q8b_keystore_fv.py",
     result: "旧版首次建账交接使设备失败数从 0 升至 4，恢复时升至 5。保卷修复后稳定在 5。新卷 0f3fa677 与 0f3fa678 两轮完成 2 次断电后登录、10 次锁屏解锁、3 次注销重登，设备与目录失败数均为 0。",
     refs: ["账户锁定实测|./milestones.md#nvme-账户锁定与密钥袋归属","装机诊断|./desktop-graphics-session.md#nvme-登录诊断","GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","板端制卷首装|../scripts/lib/storage_kit.py","KeyStore FV 服务|../board/package/Q8BKeyStoreEvents.cpp","GPT v2 改密实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_q8b_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
   },

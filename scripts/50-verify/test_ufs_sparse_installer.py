@@ -491,7 +491,7 @@ class NativeDataTests(unittest.TestCase):
         root.unlink()
         self.manifest()
         with patch.object(flash, "Firehose") as transport, patch.object(flash, "tools", return_value=(None, None)), \
-                patch.object(setup.os, "umask"), patch.object(sys, "argv", [str(self.work / "Q8B-Install.zip")]):
+                patch.object(setup.os, "umask"), patch.object(sys, "argv", [str(self.work / "qcom_macos-radxa_q8b-installer.zip")]):
             transport.return_value.__enter__.return_value = self.device
             args = ["--release", str(self.package), "--yes"]
             self.assertEqual(setup.main(["--install", "--dry-run", *args]), 0)

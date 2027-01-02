@@ -141,14 +141,14 @@ class KitTests(unittest.TestCase):
         self.assertEqual(sent, [("q8b-0001", bytes(piece)), ("q8b-0002", b"C" * piece)])
 
     def test_mixed_recovery_and_portable_efi_cannot_share_a_release(self):
-        (self.root / "Q8B-Recovery-USB.zip").write_bytes(b"writer")
+        (self.root / "qcom_macos-radxa_q8b-recovery_usb_writer.zip").write_bytes(b"writer")
         for kind in ("install", "minimal", "rescue"):
             folder = self.root / kind
             folder.mkdir()
             metadata = dict(kind=kind, installation_target=builder.UNIVERSAL_TARGET, layout_version=3,
                             system_build="26C5035r", data_mode="on-board" if kind == "install" else "none",
                             system_sha256=kit.IMAGE_SHA256, system_index_sha256=builder.SYSTEM_INDEX,
-                            boot_sha256="old" if kind == "rescue" else "current", image="Q8B-Recovery.img",
+                            boot_sha256="old" if kind == "rescue" else "current", image=builder.RECOVERY_IMAGES[kind],
                             sha256="image", bytes=123)
             (folder / "release.json").write_text(json.dumps(metadata))
         with self.assertRaisesRegex(ValueError, "rescue"):

@@ -180,19 +180,20 @@ def _storage_kit(ordered) -> None:
     # follows the imported API, including when it delegates serialization.
     import storage_kit
 
-    if (not {"storage_plan", "storage_tcp", "storage_geometry", "install_boot"} <= set(storage_kit.MODULES)
+    if (not {"storage_plan", "storage_tcp", "storage_geometry", "install_boot", "release_names"} <= set(storage_kit.MODULES)
             or "storage_firehose" not in storage_kit.USB_MODULES
             or "legacy_ufs" in (*storage_kit.MODULES, *storage_kit.USB_MODULES)):
         raise ValueError("StorageInstall package must ship the universal plan and transport modules")
     prebuilt = r"macos-data\.simg|--data-image|\b(?:DATA_IMAGE|DataImage|FULL|legacy_ufs|build_plan)\b"
     ordered("scripts/lib/build_plan.py", 'build-storage-kit.py"', '"--esp", self.esp', '"--system"',
-            '"--receiver"', '"--recovery"', 'self.add("os-package",', "storage_kit.KIT, action,",
+            '"--receiver"', '"--recovery"', 'self.add("os-package",', "installer = self.kit / storage_kit.KIT",
+            "installer, action,",
             '"--storage", self.storage, "--transport", self.transport')
     ordered("scripts/30-storage/build-storage-kit.py", "def publish(", "supports_ufs_esp(args.esp)",
             "build_handoff(args.esp, args.recovery, handoff)", "INDEX: table", "from storage_kit import main",
             "hashes[INDEX] != SYSTEM_INDEX", 'hashes["esp.img"]', "storage=list(kit.MEDIA)",
             "layout_version=LAYOUT_VERSION", 'data_mode="on-board"', "_check_inputs(revisions)", forbidden=prebuilt)
-    ordered("scripts/lib/storage_kit.py", 'RECEIVER = "Q8BInstall.efi"', 'command.add_argument("--storage"',
+    ordered("scripts/lib/storage_kit.py", "INSTALLER_EFI as RECEIVER", 'command.add_argument("--storage"',
             "required=True", "development=False", "def _unpack(", 'info["data_mode"] != "on-board"',
             'info["system"]["sha256"] != IMAGE_SHA256', "files[INDEX] != SYSTEM_INDEX",
             'if args.action in ("install", "verify")', "names.append(HANDOFF)", "def _system(",
@@ -245,7 +246,7 @@ def check_storage_install() -> None:
             '_message(connection, index, b"V")', "written += record.size", '_message(connection, count, b"R")',
             "plan.check_inputs()", "connection.sendall(digest)", '_message(connection, count, b"F")',
             "TOTAL.unpack(", "if written != actual:", "def transfer(", "Q8BNvmeInstall.efi",
-            "Q8BInstall.efi {plan.storage}", "plan.action", "{mode} {address} {peer} {digest}")
+            "{INSTALLER_EFI} {plan.storage}", "plan.action", "{mode} {address} {peer} {digest}")
     ordered("scripts/lib/q8b_edl.py", "def _transfer(", "*self._memory_args", '"--lun", "0"',
             "self._parse_receipt(output, lba, blocks, writing)", "serial != self._serial",
             "raise FirehoseError(", forbidden=r'''["']--lun["'](?!,\s*["']0["'])''')

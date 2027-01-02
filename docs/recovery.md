@@ -11,31 +11,39 @@
 | 空盘首装或整盘重装 | `install/` 完整盘，建议用 32 GB 以上 U 盘 | `3` 重建所选盘。板端制卷后重启，再选 `8` |
 | 检查已有安装、恢复损坏的 EFI 系统分区（ESP） | 同版 `rescue/` 或 `install/` | `2` 只读检查，`4` 重建整个 ESP |
 | 同一 System 下更新或切回启动组件 | 已初始化双槽的 J3 和同版 `rescue/` 或 `install/` | `U` 需要介质携带另一 `boot_version`，`R` 使用盘内保留版 |
-| 保留单槽启动环境，清除全部账户与文件 | 同版 `Q8BResetData.efi`，放在目标盘的 ESP 上 | `9` 重置 Data，重启后重开同一文件选 `8` |
-| 通过网络首装、更新或修复 | 板端 `minimal/`、`install/` 或 `rescue/`，主机 `Q8B-Install.zip`，首装另带 XZ | `5` 首装，`6` 更新或修复单槽 EFI |
+| 保留单槽启动环境，清除全部账户与文件 | 同版 `qcom_macos-reset_data.efi`，放在目标盘的 ESP 上 | `9` 重置 Data，重启后重开同一文件选 `8` |
+| 通过网络首装、更新或修复 | 板端 `minimal/`、`install/` 或 `rescue/`，主机 `qcom_macos-radxa_q8b-installer.zip`，首装另带 XZ | `5` 首装，`6` 更新或修复单槽 EFI |
 
 **`3` 与 `5` 重建所选盘的分区和 Data，`9` 清空 Data 中的账户与文件。** 要保留文件，可选 `4`、`6` 或双槽切换。
 
 ## 制作和启动维护盘
 
-把 `Q8B-Recovery-USB.zip` 和所选的 `install/`、`rescue/` 或 `minimal/` 目录并排放在电脑上。每个镜像目录都应含 `Q8B-Recovery.img`、`release.json` 和 `SHA256SUMS`。从 ZIP 所在目录用 Python 3.9+ 直接运行 ZIP。以下以 `install` 为例，制作其他盘时同步替换每条命令的 `--release` 值。
+把 `qcom_macos-radxa_q8b-recovery_usb_writer.zip` 和所选的镜像目录并排放在电脑上。每个目录需同时携带对应镜像、`release.json` 和 `SHA256SUMS`。
+
+| 用途 | 清单 `kind` | 镜像路径（相对 `./out/recovery/`） |
+| --- | --- | --- |
+| 完整安装盘 | `install` | `install/qcom_macos-radxa_q8b-recovery_install.img` |
+| 同版修复盘 | `rescue` | `rescue/qcom_macos-radxa_q8b-recovery_repair.img` |
+| 最小联网盘 | `minimal` | `minimal/qcom_macos-radxa_q8b-recovery_network.img` |
+
+在制盘 ZIP 所在目录用 Python 3.9+ 运行以下命令。`--release` 指向镜像目录。制作修复盘或联网盘时，将三条命令中的 `--release install` 分别换成 `--release rescue` 或 `--release minimal`。
 
 1. 先核对 `release.json` 的 `kind`、`system_build`、`data_mode`、`bytes` 和可选的 `boot_version`。运行离线校验，核对输出的镜像 SHA-256 和双槽版本号。
 
    ```sh
-   python3 -I -B Q8B-Recovery-USB.zip --release install --verify-only
+   python3 -I -B qcom_macos-radxa_q8b-recovery_usb_writer.zip --release install --verify-only
    ```
 
 2. 接入容量至少为 `bytes` 的外接可移动 USB 整盘，卸载其所有分区，保留连接。工具要求 512 B 逻辑扇区、唯一设备身份和独占读写权限。macOS 通过磁盘工具和 IOKit 确认设备，Linux 需要可解析的本机块设备及 `diskseq`，Windows 需要 RAW 无分区盘。预览只列出符合条件的设备。
 
    ```sh
-   python3 -I -B Q8B-Recovery-USB.zip --release install --dry-run
+   python3 -I -B qcom_macos-radxa_q8b-recovery_usb_writer.zip --release install --dry-run
    ```
 
 3. **写入会覆盖选中的 U 盘。** 对照型号、序列号和容量，将 `NAME`、`ID`、`BYTES` 分别换成本次预览中的整盘名、`id=` 值和整盘 `bytes=` 值。重新插拔或换镜像后重新预览。
 
    ```sh
-   python3 -I -B Q8B-Recovery-USB.zip --release install --write --target NAME --confirm-id ID --confirm-bytes BYTES
+   python3 -I -B qcom_macos-radxa_q8b-recovery_usb_writer.zip --release install --write --target NAME --confirm-id ID --confirm-bytes BYTES
    ```
 
 4. 工具按实盘容量重算保护 MBR、备 GPT 位置与校验值，刷新并回读。看到 `Verified all written bytes and both GPTs` 后安全弹出，接到 Q8B 的 USB 主机端口。在原厂 UEFI 中选择外部盘的 ARM64 默认入口 `EFI/BOOT/BOOTAA64.EFI`。若只枚举到内置 SSD，先检查外部介质识别和启动入口。
@@ -78,7 +86,7 @@ UFS 通过[设备路径及卡信息](../firmware/recovery/ufs_target.h)识别。
 
 适用于已安装的单槽 UFS 或 J3，要求双 GPT 完好、同版 System 和有效的原 NXSB。程序只处理同一父盘，写入范围限于 Data 与前一页的 4 KiB 事务记录。双槽绑定已有 APFS 身份，需用匹配的双槽介质进行维护。
 
-1. 将本次发布的 `Q8BResetData.efi` 放在目标盘的第一个分区（ESP）。从这个卷运行该程序。选择 `2` 可核验完整 System、GPT 和 Data 首块。
+1. 将本次发布的 `qcom_macos-reset_data.efi` 放在目标盘的第一个分区（ESP）。从这个卷运行该程序。选择 `2` 可核验完整 System、GPT 和 Data 首块。
 2. **确认清除全部账户和文件后**，选 `9`，输入目标标识（UFS 为 `UFS0`，NVMe 为 `J3`）、`RESET` 和 `Y`。程序写入 PREPARED，交给恢复内核快速格式化并恢复模板。空闲区可留有旧数据。
 3. 等待 READY 和重启，在同一 ESP 上重新执行该程序。看到 `Data ready` 后选 `8`，输入相同目标标识和 `FINISH`。程序对照原目标及 GPT，核对新卷并清理记录。成功后从该盘开机并重新建账。
 
@@ -99,16 +107,16 @@ UFS 通过[设备路径及卡信息](../firmware/recovery/ufs_target.h)识别。
 
 ## 有线安装与更新
 
-使用可达板端 TCP 54572 的电脑。接收器可从最小联网盘、完整安装盘、同版修复盘或 UEFI Shell 独立运行。当前指令使用 V2 通用计划。用户主机需要 Python 3.9+ 和 `Q8B-Install.zip`。首次安装将同版 `.simg.xz` 放在 ZIP 同目录。
+使用可达板端 TCP 54572 的电脑。接收器可从最小联网盘、完整安装盘、同版修复盘或 UEFI Shell 独立运行。当前指令使用 V2 通用计划。主机需要 Python 3.9+ 和 `qcom_macos-radxa_q8b-installer.zip`。首次安装将同版 `.simg.xz` 放在 ZIP 同目录。
 
-1. 连接有线网络，核对板端 IPv4。如果使用 UEFI Shell，运行 `connect -r` 和 `ifconfig -l`，按实际连接的网口设置地址。运行 `Q8BInstall.efi ufs` 或 `Q8BInstall.efi nvme` 只读探测。使用菜单时选择目标盘，记录显示的介质和完整 `--disk` 字段。
+1. 连接有线网络，核对板端 IPv4。如果使用 UEFI Shell，运行 `connect -r` 和 `ifconfig -l`，按实际连接的网口设置地址。运行 `qcom_macos-installer.efi ufs` 或 `qcom_macos-installer.efi nvme` 只读探测。使用菜单时选择目标盘，记录显示的介质和完整 `--disk` 字段。
 2. 下表示例选 UFS，J3 改为 `--storage nvme` 并使用对应盘的实际指纹。把 `BOARD_IP` 和 `SIZE:COUNT:FINGERPRINT` 换成板端本次报告的值。存在地址转换时加 `--peer-ip HOST_IP`，填写板端看到的主机 IPv4。按目的执行一条命令。
 
    | 目的 | 主机命令 | 菜单操作 |
    | --- | --- | --- |
-   | 重建分区并首装 | `python3 -I -B Q8B-Install.zip install --storage ufs --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes` | `5`，目标标识 → `ERASE` → `Y` |
-   | 保留 Data 更新 EFI | `python3 -I -B Q8B-Install.zip update --storage ufs --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes` | `6`，目标标识 → `EFI` |
-   | 恢复同版 EFI | `python3 -I -B Q8B-Install.zip repair --storage ufs --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes` | `6`，目标标识 → `EFI` |
+   | 重建分区并首装 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip install --storage ufs --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes` | `5`，目标标识 → `ERASE` → `Y` |
+   | 保留 Data 更新 EFI | `python3 -I -B qcom_macos-radxa_q8b-installer.zip update --storage ufs --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes` | `6`，目标标识 → `EFI` |
+   | 恢复同版 EFI | `python3 -I -B qcom_macos-radxa_q8b-installer.zip repair --storage ufs --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT --yes` | `6`，目标标识 → `EFI` |
 
 3. 在 UEFI Shell 执行主机打印的完整命令。使用图形菜单时按提示输入板端地址、主机地址、64 位十六进制计划摘要与确认词，UFS 的目标标识为 `UFS0`，J3 为 `J3`。看到 `Q8B listening 54572` 后，在主机终端按回车。
 4. 板端确认回读并显示 `Q8B result 0` 后，从目标盘开机。首装会自动进入 Recovery、快速格式化 Data 并完成收尾。主机传输完成时，板端可能仍在制卷。遇到断线，先查看板端结果，再重新探测和生成计划。
@@ -125,13 +133,13 @@ UFS 通过[设备路径及卡信息](../firmware/recovery/ufs_target.h)识别。
 ./unixnu build recovery-media recovery-rescue --backend host --boot-version 2027010101
 ```
 
-- [构建计划](../scripts/lib/build_plan.py)会为以上两种镜像和 `recovery-minimal` 自动构建 `recovery-writer`，输出 `./out/recovery/Q8B-Recovery-USB.zip`。单独取制盘工具时运行 `./unixnu build recovery-writer --backend host`。
+- [构建计划](../scripts/lib/build_plan.py)会为以上两种镜像和 `recovery-minimal` 自动构建 `recovery-writer`，输出 `./out/recovery/qcom_macos-radxa_q8b-recovery_usb_writer.zip`。单独取制盘工具时运行 `./unixnu build recovery-writer --backend host`。
 - 默认单槽清单省略 `boot_version`。显式传入 `--boot-version N` 时用非零无符号 64 位整数标识启动组件。完整盘和修复盘均内置双槽 `Q8B/BOOT.IMG`、`Q8B/SLOTS.IDX` 和 192 MiB 的 `Q8B/UPDATE.BIN`。发下一版时用新版本号构建 `recovery-rescue` 即可供 `U` 使用。
 - `--release-dir` 可复用含 `esp.img`、`esp.json` 的正式发布目录。已有同版系统分段目录或配有同名 `.simg.json` 索引的 `.simg.xz` 时，指定 `--recovery-source` 即可省去构建机上的原始 SHNGROOT。完整盘默认包含板端制卷环境，J3 还可用 `--recovery-data` 指定匹配容量的预制空白卷。
 - `--storage both` 或 `--storage ufs` 要求具备动态 UFS 支持的单槽物料。通用盘头为 `Q8BMED03`，旧版 J3 单槽和双槽分别沿用 `Q8BMED01` 与 `Q8BMED02`。最终目标在板端选择。
 - `install/SYSTEM.IDX` 是从完整盘同步导出的 67,168 字节分片摘要表。一起构建时，修复盘和重置工具自动复用这份索引。单独迭代时用下面的命令直接指定索引。制作 U 盘只需要镜像和两份回执。
 
-最小盘输出到 `./out/recovery/minimal/`。两个单文件程序分别输出到 `./build/firmware/Q8BApfsLab.efi` 和 `./build/firmware/Q8BResetData.efi`。单独生成的 `./out/recovery/slots/esp.img` 和 `./out/recovery/slots/UPDATE.BIN` 供开发者核对。用户制盘使用上面的三文件目录和制盘 ZIP。
+最小盘输出到 `./out/recovery/minimal/`。三种镜像都将 `./build/firmware/qcom_macos-recovery.efi` 放到 `EFI/BOOT/BOOTAA64.EFI`。RAM 实验和重置程序分别输出到 `./build/firmware/Q8BApfsLab.efi` 和 `./build/firmware/qcom_macos-reset_data.efi`。单独生成的 `./out/recovery/slots/esp.img` 和 `./out/recovery/slots/UPDATE.BIN` 供开发者核对。
 
 ```sh
 ./unixnu build recovery-minimal --backend host
@@ -140,7 +148,9 @@ UFS 通过[设备路径及卡信息](../firmware/recovery/ufs_target.h)识别。
 ./unixnu build boot-slots boot-update --backend host --boot-version 2027010101
 ```
 
-执行 `./unixnu build release` 生成全套介质和 `./out/install/q8b-macos27/` 下的通用安装器。只需主机包时执行 `./unixnu build os-package`。旧版 `recovery-kit --recovery-disk SECTOR:COUNT --recovery-data SIMG` 用于归档 J3 格式，独立 ZIP 的新入口为 `Q8B-Install.zip`。
+执行 `./unixnu build release` 生成全套介质。`./out/install/q8b-macos27/` 下的 `qcom_macos-radxa_q8b-installer.zip`、压缩系统、`qcom_macos-installer.efi` 和 `qcom_macos-reset_data.efi` 也可用 `./unixnu build os-package` 单独生成。
+
+仅归档 J3 V1 时使用 `./unixnu build recovery-kit --recovery-disk SECTOR:COUNT --recovery-data SIMG`。归档包 `qcom_macos-radxa_q8b-recovery_nvme_tcp.zip` 和配套文件输出到 `./out/recovery/wired/`。
 
 ### 验证范围
 

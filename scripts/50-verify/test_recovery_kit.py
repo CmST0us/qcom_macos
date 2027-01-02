@@ -141,7 +141,7 @@ class RecoveryKitTests(unittest.TestCase):
 
     def test_only_production_recovery_and_dedicated_output(self):
         self.efi.write_bytes(recovery_image()[:-32])
-        with self.assertRaisesRegex(ValueError, "Q8BRecovery.efi"):
+        with self.assertRaisesRegex(ValueError, r"qcom_macos-recovery\.efi"):
             self.build()
         self.assertFalse(self.out.exists())
         self.efi.write_bytes(recovery_image())

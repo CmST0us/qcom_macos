@@ -6,15 +6,15 @@ Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 2
 
 ## 安装与更新
 
-正式板型执行一次 `./unixnu build release`，在 `./out/install/q8b-macos27/` 交付通用安装包，在 `./out/recovery/` 交付同版 USB 维护盘。构建机生成一份启动镜像。安装时选择目标盘和传输通道，实际容量决定 GPT 与 APFS Data 的边界。
+正式板型执行一次 `./unixnu build release`，在 `./out/install/q8b-macos27/` 交付安装 ZIP、压缩系统和两个独立 EFI，在 `./out/recovery/` 交付制盘工具和[三种 USB 镜像](./docs/recovery.md#制作和启动维护盘)。UFS 和 NVMe 共用一份启动镜像。安装时选择目标盘和传输通道，实际容量决定 GPT 与 APFS Data 的边界。
 
 | 用户需要做什么 | 随身携带的文件 |
 | --- | --- |
-| 空盘首装 | `Q8B-Install.zip` 和同目录的 `macos-system-<SHA256>.simg.xz` |
-| 同版更新或修复 EFI | `Q8B-Install.zip` |
-| 通过 UEFI Shell 有线部署 | 另将 `Q8BInstall.efi` 放到板端可读取的 FAT 卷，或从 `minimal/` 维护盘启动 |
-| 重置已安装的单槽系统 | 同版 `Q8BResetData.efi`，从目标盘自己的 ESP 运行 |
-| 离线 U 盘安装或修复 | `Q8B-Recovery-USB.zip` 和 `install/` 或 `rescue/` 目录 |
+| 从主机向空盘安装 | `qcom_macos-radxa_q8b-installer.zip` 和同目录的 `macos-system-<SHA256>.simg.xz` |
+| 从主机更新或修复同版 EFI | `qcom_macos-radxa_q8b-installer.zip` |
+| 通过 UEFI Shell 有线部署 | 另将 `qcom_macos-installer.efi` 放到板端可读取的 FAT 卷 |
+| 重置已安装的单槽系统 | 同版 `qcom_macos-reset_data.efi`，从目标盘自己的 ESP 运行 |
+| 制作 USB 维护盘 | `qcom_macos-radxa_q8b-recovery_usb_writer.zip` 和所选目录，完整安装用 `install/`，修复用 `rescue/`，联网启动用 `minimal/` |
 
 `release.json` 记录适用介质、可用通道、启动镜像与 System 摘要、USB 盘身份。`SHA256SUMS` 列出交付文件的摘要。主机端使用 Python 3.9+ 直接运行安装 ZIP。USB 线刷使用 macOS 或 Linux，`cable` 首装还需 Android platform-tools 的 `fastboot`。用户拿到发行包后可以脱离源码目录操作。
 
@@ -35,15 +35,15 @@ Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 2
 ### 独占 UFS
 
 1. 下载口接入主机。在 Q8B 的 UEFI 倒计时按 F2，选择“重启到 EDL/9008 模式”。主机自动选择唯一的 `05c6:9008`。需要指定 USB 物理口时才传 `--location`。
-2. 在安装包目录按目的选择下表的一条命令。源码树内也可将 `python3 -I -B Q8B-Install.zip` 替换为 `./unixnu`。
+2. 在安装包目录按目的选择下表的一条命令。源码树内也可将 `python3 -I -B qcom_macos-radxa_q8b-installer.zip` 替换为 `./unixnu`。
 3. 线刷首装经 Firehose 写入启动文件和分区表，再由常驻 USB Fastboot 接收 System。保持供电，等待板端 Recovery 快速制卷和自动收尾。进入 Apple 设置助理后用实体键鼠建账。
 
 | 操作 | 安装主机命令 |
 | --- | --- |
-| USB-C 首装 | `python3 -I -B Q8B-Install.zip install --storage ufs --transport cable --yes` |
-| 通过 EDL 首装或同版重装 | `python3 -I -B Q8B-Install.zip install --storage ufs --transport edl --yes` |
-| 更新启动组件 | `python3 -I -B Q8B-Install.zip update --storage ufs --transport edl --yes` |
-| 同版 EFI 修复 | `python3 -I -B Q8B-Install.zip repair --storage ufs --transport edl --yes` |
+| USB-C 首装 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip install --storage ufs --transport cable --yes` |
+| 通过 EDL 首装或同版重装 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip install --storage ufs --transport edl --yes` |
+| 更新启动组件 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip update --storage ufs --transport edl --yes` |
+| 同版 EFI 修复 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip repair --storage ufs --transport edl --yes` |
 
 EDL 首装可以复用已匹配的 System。只带 ZIP 重装时，盘上 System 的 2,099 个分片须全部匹配。更新与修复核对双 GPT、完整 System 和原生 APFS 容器首块，只写 EFI。支持的命令和已验证的硬件范围见[安装通道](./docs/storage-installation.md)和[历史线刷记录](./docs/milestones.md#ufs-正式-usb-c-线刷)。
 
@@ -57,7 +57,7 @@ J3 的 `install`、`update`、`repair` 与 UFS 使用同一份 ZIP。桥接 SN53
 
 ### UEFI TCP4 有线安装
 
-1. 从 UEFI Shell 运行 `Q8BInstall.efi ufs` 或 `Q8BInstall.efi nvme`。也可从外部 Recovery 启动后选目标盘。核对屏幕给出的盘类型、扇区大小和数量，记录整段 `--disk`。在 UEFI 配置有线 IPv4，主机需可访问板端 TCP 54572。
+1. 从 UEFI Shell 运行 `qcom_macos-installer.efi ufs` 或 `qcom_macos-installer.efi nvme`。也可从外部 Recovery 启动后选目标盘。核对屏幕给出的盘类型、扇区大小和数量，记录整段 `--disk`。在 UEFI 配置有线 IPv4，主机需可访问板端 TCP 54572。
 2. 将板端地址和本次探测输出分别赋给 `Q8B_IP` 与 `Q8B_DISK`。在主机执行下列示例中的一条，按目标替换 `--storage`。有源地址转换时加 `--peer-ip` 指定板端看到的主机地址。
 3. 主机打印板端命令。使用 Shell 时执行该命令，使用 Recovery 菜单时选择 `5` 首装或 `6` 更新与修复，按提示输入地址和计划摘要。出现 `Q8B listening 54572` 后在主机按回车。完成后从目标盘启动。首装交由板端制卷并完成首次设置。
 
@@ -124,7 +124,7 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 
 `build` 默认展开 `os-release`。`ufs-release`、`nvme-release` 与 `release` 共用正式构建图。Mac 编译板级内核、签名运行组件并准备系统内容。选择 Docker 后，容器可构建 UEFI、救援环境、载荷、ESP 与安装包。USB 维护盘使用同一份 System 和通用 ESP。完整交付时，安装盘导出 `SYSTEM.IDX`，供修复盘和板端制卷应用复用。
 
-`install`、`update`、`repair` 接受 `--install-dir` 指向交付目录，`--media` 指定已有的 XZ。`os-`、`ufs-`、`nvme-` 前缀保留原有命令习惯。直接运行 `Q8B-Install.zip` 时使用无前缀的操作名和 `--storage`。旧版 XML、预制卷及旧 J3 计划只供归档兼容。
+`install`、`update`、`repair` 接受 `--install-dir` 指向交付目录，`--media` 指定已有的 XZ。`os-`、`ufs-`、`nvme-` 前缀保留原有命令习惯。直接运行 `qcom_macos-radxa_q8b-installer.zip` 时使用无前缀的操作名和 `--storage`。旧版 XML、预制卷及旧 J3 计划只供归档兼容。
 
 ### 选择组件与排查重建
 

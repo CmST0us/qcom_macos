@@ -11,6 +11,7 @@ from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT, PREVIOUS
                           RESIDENT, STORAGE, config_path, parse_kv_config, read_selection)
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
+from release_names import PREVIOUS_INSTALLER, RECOVERY_EFI, RECOVERY_IMAGES as RECOVERY_FILES, USB_WRITER
 from resident_package_policy import resident_runtime_name
 from ufs_layout import ARCHIVE, DATA_IMAGE, LOADER, PACKAGE_FILES
 
@@ -289,6 +290,7 @@ class Plan(Workspace):
         fw = Path("build/firmware")
         lz4 = Path("third_party/lz4/lib")
         publication = "scripts/lib/artifact_publish.py"
+        efi_publish = (publication, "scripts/lib/release_names.py")
         # boot_log_reader.h also interprets the on-disk Recovery transaction.
         transaction = "board/package/Q8BRecoveryTransaction.h"
         efi_tools = ("clang", "lld-link", "file")
@@ -297,12 +299,12 @@ class Plan(Workspace):
         self.add("build-uefi", ["bash", "scripts/10-firmware/build-uefi-apps.sh"],
                  files(fw, ("Q8BStart.efi", "Q8BFastboot.efi", "Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi")),
                  sources=("firmware/loader", "firmware/probe", "firmware/fastboot",
-                          "board/package/Q8BBootHealth.h", transaction, lz4, publication),
+                          "board/package/Q8BBootHealth.h", transaction, lz4, *efi_publish),
                  backend=self.backend, tools=("cc", *efi_tools))
         installer = ("firmware/installer", "firmware/recovery", "firmware/probe/uefi.h", "firmware/loader/boot_log_reader.h", transaction,
                      "firmware/loader/slot_extents.c", "firmware/loader/slot_extents.h",
                      "firmware/fastboot/fb_uefi_ext.h", UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.cpp",
-                     UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.h", publication)
+                     UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.h", *efi_publish)
         self.add("fastboot-test-efi", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-fastboot"],
                  [fw / "Q8BFastbootTest.efi"], sources=self.recipes["build-uefi"].inputs,
                  backend=self.backend, tools=efi_tools)
@@ -328,13 +330,13 @@ class Plan(Workspace):
         self.add("qemu-nvme-installer", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-nvme-installer"],
                  backend=self.backend, tools=("clang", "lld-link", "qemu-system-aarch64", "mcopy", "mformat"))
         self.add("recovery", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--recovery"],
-                 [fw / "Q8BRecovery.efi"], sources=(*self.recipes["slot-manager"].inputs, "firmware/recovery"),
+                 [fw / RECOVERY_EFI], sources=(*self.recipes["slot-manager"].inputs, "firmware/recovery"),
                  backend=self.backend, tools=efi_tools)
         self.add("qemu-recovery", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-recovery"],
                  backend=self.backend, tools=("clang", "lld-link", "qemu-system-aarch64", "mcopy", "mformat"))
         self.add("ufs-inventory", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--ufs-inventory"],
                  [fw / "Q8BUfsInventory.efi"], sources=("firmware/recovery/ufs_probe.h",
-                 "firmware/recovery/test_ufs_probe.c", "firmware/probe/uefi.h", publication),
+                 "firmware/recovery/test_ufs_probe.c", "firmware/probe/uefi.h", *efi_publish),
                  backend=self.backend, tools=("clang", "lld-link"))
         self.add("build-darwinboot", ["bash", "scripts/10-firmware/build-darwinboot.sh"], [fw / "DarwinBoot.efi"],
                  sources=(UNIXNU / "build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi", publication),
@@ -574,7 +576,8 @@ class Plan(Workspace):
                 raise ValueError("Q8B_COPY_USERDATA must be 0 or 1 and must be 1 for a complete XML bundle")
             if copy == "1":
                 args.append("--copy-userdata")
-        self.esp_readers = (*modules, "scripts/lib/mk_esp_image.py", "scripts/lib/mk_edl_bundle.py")
+        self.esp_readers = (*modules, "scripts/lib/mk_esp_image.py", "scripts/lib/mk_edl_bundle.py",
+                            "scripts/lib/release_names.py")
         self.esp_validation = (*ROOT_POLICY, *policy, *self.esp_readers,
                                "scripts/50-verify/verify-resident-release.py", "scripts/10-firmware/usb-fastboot.py")
         self.validation = (*self.esp_validation, "scripts/lib/legacy_ufs.py", "scripts/lib/ufs_sparse.py", "scripts/lib/q8b_edl.py",
@@ -597,7 +600,7 @@ class Plan(Workspace):
         system = self.recipes["userdata"].outputs[0]
         command = [self.builder_python, "-I", "-B", "scripts/30-storage/build-storage-kit.py",
                    "--esp", self.esp, "--system", system, "--receiver", receiver,
-                   "--recovery", "build/firmware/Q8BResetData.efi", "--out", self.kit]
+                   "--recovery", Path("build/firmware") / storage_kit.RESET, "--out", self.kit]
         sources = [*self.esp_validation, "scripts/30-storage/pack-system.py",
                    "scripts/30-storage/build-recovery-kit.py", "scripts/30-storage/build-recovery-media.py",
                    "scripts/40-deploy/install-nvme.py", "scripts/lib/recovery_kit.py",
@@ -626,12 +629,11 @@ class Plan(Workspace):
         from recovery_kit import ARCHIVE as wired_zip, MANIFEST, PAYLOADS, SUMS
 
         root = self.out / "recovery"
-        loader = Path("build/firmware/Q8BRecovery.efi")
-        writer = "Q8B-Recovery-USB.zip"
+        loader = self.recipes["recovery"].outputs[0]
         self.add("recovery-writer", [self.python, "-I", "-B", "scripts/40-deploy/write-recovery-usb.py",
-                                     "--package", root], [root / writer],
-                 sources=("scripts/lib/recovery_usb.py", "scripts/lib/artifact_publish.py"),
-                 publish=(root, "--package", (writer,)))
+                                     "--package", root], [root / USB_WRITER],
+                 sources=("scripts/lib/recovery_usb.py", "scripts/lib/release_names.py", "scripts/lib/artifact_publish.py"),
+                 publish=(root, "--package", (USB_WRITER,)))
         runtime = Path("build/recovery/runtime")
         seed = self.seed or self.dl / "q8b-data-seed/data.dbr"
         base = [self.python, "-I", "-B"]
@@ -640,7 +642,8 @@ class Plan(Workspace):
         storage = files("scripts/lib", ("recovery_fat.py", "nvme_layout.py", "storage_geometry.py", "nvme_install.py",
                                        "ufs_sparse.py", "apfs_partition.py", "ufs_layout.py", "shngroot.py",
                                        "artifact_publish.py"))
-        media = (*storage, "scripts/lib/recovery_media.py", "scripts/lib/recovery_content.py", "scripts/lib/recovery_usb.py")
+        media = (*storage, "scripts/lib/recovery_media.py", "scripts/lib/recovery_content.py",
+                 "scripts/lib/recovery_usb.py", "scripts/lib/release_names.py")
         # Runtime generation reads the device tree and runs UniXNU scripts directly,
         # even when a kernel rebuild produces byte-identical artifacts.
         self.add("recovery-runtime", [KERNEL_PYTHON / "bin/python3", "-I", "-B",
@@ -728,7 +731,7 @@ class Plan(Workspace):
         reset_source, reset_needs, reset_inputs = system_for("recovery-reset")
         reset_args = () if reset_source == raw else ("--source", reset_source)
         self.add("recovery-reset", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--recovery-reset", *reset_args],
-                 ["build/firmware/Q8BResetData.efi"], needs=("recovery-runtime", *reset_needs),
+                 [Path("build/firmware") / storage_kit.RESET], needs=("recovery-runtime", *reset_needs),
                  sources=(*embedded, *reset_inputs), backend=self.backend, tools=recovery.tools)
 
         data = local_path(self.env["Q8B_RECOVERY_DATA"]) if self.env.get("Q8B_RECOVERY_DATA") else None
@@ -745,7 +748,7 @@ class Plan(Workspace):
         def add_disk(goal, kind, options, dependencies, inputs, tools):
             directory = root / kind
             args = [*base, programs / "build-recovery-media.py", kind, "--loader", loader, "--out", directory, *options]
-            outputs = ("Q8B-Recovery.img", "release.json", "SHA256SUMS")
+            outputs = (RECOVERY_FILES[kind], "release.json", "SHA256SUMS")
             if kind == "install":
                 outputs += (INDEX,)
             if kind != "minimal":
@@ -813,7 +816,10 @@ class Plan(Workspace):
         release = ["--release", self.ufs_release]
         self.add("verify-archive", [python, "-B", verify / "verify-resident-release.py", *release],
                  needs=upstream, backend=self.backend)
-        self.add("verify-release", [self.python, "-I", "-B", self.kit / storage_kit.KIT, "verify",
+        installer = self.kit / storage_kit.KIT
+        if not self.goals & PACKAGES and not installer.exists() and (self.kit / PREVIOUS_INSTALLER).is_file():
+            installer = self.kit / PREVIOUS_INSTALLER
+        self.add("verify-release", [self.python, "-I", "-B", installer, "verify",
                                     "--media", self.kit / storage_kit.SYSTEM],
                  needs=("os-package",) if self.goals & PACKAGES else ())
         nvme_install = [self.python, "-I", "-B", "scripts/40-deploy/install-nvme.py"]
@@ -867,7 +873,7 @@ class Plan(Workspace):
             if self.transport == "ram-fastboot":
                 self.add(device, [self.python, "-I", "-B", "scripts/40-deploy/install-cable.py",
                                   "--storage", self.storage, *nvme_files, "--ram-efi", "build/firmware/Q8BRamFastboot.efi",
-                                  "--recovery", "build/firmware/Q8BResetData.efi", *flags])
+                                  "--recovery", Path("build/firmware") / storage_kit.RESET, *flags])
             elif device in NVME_DEVICE and (action in ("probe", "capture") or existing or "--data-image" in flags):
                 if self.transport == "cable" or "--media" in flags:
                     raise ValueError("Use --install-dir for portable installation media")
@@ -876,7 +882,7 @@ class Plan(Workspace):
                     loader = ["--loader", self.dl / "q8b-261015" / LOADER]
                 self.add(device, [*nvme_install, action, *nvme_files, *loader, *flags])
             elif action in install_options.ACTIONS:
-                self.add(device, [self.python, "-I", "-B", self.kit / storage_kit.KIT, action,
+                self.add(device, [self.python, "-I", "-B", installer, action,
                                   "--storage", self.storage, "--transport", self.transport, *flags])
             for action in ("flash-edl", "flash-fastboot"):
                 self.add(action, ["bash", self.ufs_release / (action + ".sh"), *flags])

@@ -18,6 +18,7 @@ from pathlib import Path
 import board_config
 import resident_package_policy
 from artifact_publish import file_revision, publication, write_receipt
+from release_names import INSTALLER_ZIP
 from ufs_layout import ARCHIVE, BLOCK, DATA_IMAGE, LAYOUT_VERSION, LOADER, NO_PATCH, TOOL_PINS
 from mk_esp_image import (AUTO_STORAGE_MARKER, NVME_LICENSE, adreno_metadata, image_config, read_adreno_esp,
                           run_mtools, sha256_file)
@@ -269,7 +270,7 @@ INSTALL_FASTBOOT_SH = r'''#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
 echo "Q8B GPT v3: EFI rescue only. Use the release matching the installed system and native APFS layout."
-echo "Full installation via EDL: python3 -I -B Q8B-Install.zip --install --dry-run"
+echo "Full installation via EDL: python3 -I -B @INSTALLER@ --install --dry-run"
 case "$#:${1-}" in
   0:|1:--dry-run)
     echo "DRY-RUN: ANDROID_SERIAL=tcp:<host>:<port> ./flash-fastboot.sh --yes restores esp.img to efi."
@@ -410,11 +411,12 @@ def install_files():
 
     sizes = {p["label"]: p["sectors"] * BLOCK for p in FULL.partitions()}
     primary, backup = FULL.gpt()
+    fastboot = INSTALL_FASTBOOT_SH.replace("@SIZES@", repr(sizes)).replace("@INSTALLER@", INSTALLER_ZIP)
     return {"gpt_main0.bin": primary, "gpt_backup0.bin": backup, "zero_4k.bin": bytes(BLOCK),
             "rawprogram0.xml": FULL.xml(first_install=False),
             "rawprogram-install.xml": FULL.xml(first_install=True), "patch0.xml": NO_PATCH,
             "flash-edl.sh": INSTALL_EDL_SH.encode(),
-            "flash-fastboot.sh": INSTALL_FASTBOOT_SH.replace("@SIZES@", repr(sizes)).encode(),
+            "flash-fastboot.sh": fastboot.encode(),
             **{name: path.read_bytes() for name, path in INSTALL_SCRIPTS.items()}}
 
 

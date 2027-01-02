@@ -149,8 +149,8 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(result("plan", "qemu-smoke", "--target", CPU)["storage"], "ufs")
         self.assertEqual(result("plan")["storage"], "nvme")
         self.assertEqual(result("plan", "verify-release")["tasks"][-1]["name"], "verify-release")
-        self.assertIn("Q8B-Install.zip install --storage nvme", self.invoke("install", "--commands"))
-        self.assertIn("Q8B-Install.zip", self.invoke("update", "--storage", "ufs", "--commands"))
+        self.assertIn("qcom_macos-radxa_q8b-installer.zip install --storage nvme", self.invoke("install", "--commands"))
+        self.assertIn("qcom_macos-radxa_q8b-installer.zip", self.invoke("update", "--storage", "ufs", "--commands"))
         self.assertIn("--transport edl", self.invoke("prepare", "--dry-run"))
         self.assertIn("--transport edl", self.invoke("prepare", "--transport", "edl", "--dry-run"))
         self.env["Q8B_STORAGE"] = "ufs"
@@ -249,7 +249,7 @@ class UnixnuTests(unittest.TestCase):
         # The stub prints argv, including spaces and quotes, and can never touch hardware.
         kit = self.root / "local kit"
         kit.mkdir()
-        with zipfile.ZipFile(kit / "Q8B-Install.zip", "w") as stub:
+        with zipfile.ZipFile(kit / "qcom_macos-radxa_q8b-installer.zip", "w") as stub:
             stub.writestr("__main__.py", "import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
         self.env["FLASH_ARGS"] = "--yes --location stale"
         media = "external drive/system's image.simg.xz"
@@ -262,8 +262,17 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(json.loads(update.splitlines()[-1]),
                          ["update", "--storage", "ufs", "--transport", "edl", "--location", "test-port", "--yes"])
         preview = self.invoke("os-install", *args, "--commands", "--media", media)
-        self.assertIn("local kit/Q8B-Install.zip", shlex.split(preview))
+        self.assertIn("local kit/qcom_macos-radxa_q8b-installer.zip", shlex.split(preview))
         self.assertEqual(shlex.split(preview)[-2:], [media, "--dry-run"])
+
+    def test_existing_installer_before_and_after_rename(self):
+        directory = self.root / "existing"
+        directory.mkdir()
+        (directory / "Q8B-Install.zip").touch()
+        args = ("update", "--install-dir", "existing", "--commands")
+        self.assertIn("existing/Q8B-Install.zip", shlex.split(self.invoke(*args)))
+        (directory / "qcom_macos-radxa_q8b-installer.zip").touch()
+        self.assertIn("existing/qcom_macos-radxa_q8b-installer.zip", shlex.split(self.invoke(*args)))
 
     def test_nvme_device_commands_are_isolated_from_ufs_install_flags(self):
         self.env["FLASH_ARGS"] = "--yes --location stale"
@@ -310,7 +319,7 @@ class UnixnuTests(unittest.TestCase):
                 self.assertIn("--yes", write)
                 self.assertIn("port", write)
                 self.assertNotIn("--loader", write)
-                self.assertTrue(write[3].endswith("/Q8B-Install.zip"))
+                self.assertTrue(write[3].endswith("/qcom_macos-radxa_q8b-installer.zip"))
                 self.assertEqual(write[4:9], [action, "--storage", disk, "--transport", "edl"])
                 self.invoke(*base, "--transport", "edl", *tcp, success=False)
                 self.invoke(*base, "--transport", "tcp", *edl, success=False)
@@ -358,7 +367,7 @@ class UnixnuTests(unittest.TestCase):
             self.assertIn("--ram-manifest vendor/bsp.json", launch)
             self.assertNotIn("--loader", launch)
             cable = self.invoke("install", *flags, "--transport", "cable")
-            self.assertIn("Q8B-Install.zip install", cable)
+            self.assertIn("qcom_macos-radxa_q8b-installer.zip install", cable)
             self.assertIn("--transport cable", cable)
             self.assertNotIn("--loader", cable)
             self.assertNotIn("--ram-efi", cable)

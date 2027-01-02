@@ -27,6 +27,7 @@ import recovery_usb
 from recovery_content import SystemReader
 from recovery_fat import write_image
 from recovery_media import BOOT_BYTES, CHUNK, LOADER, SYSTEM_BYTES
+from release_names import INSTALLER_EFI
 from storage_geometry import ufs_layout_from_probe
 from test_apfs_partition import template_digest
 from test_ufs_sparse_installer import apfs_image, superblock
@@ -119,7 +120,7 @@ def boot(work, efi, bios, layout, *, storage=None, plan=None, fault=None):
         temp.bind(("127.0.0.1", 0))
         port = temp.getsockname()[1]
     mode = "probe"
-    application = "Q8BInstall.efi" if storage else "Q8BNvmeInstall.efi"
+    application = INSTALLER_EFI if storage else "Q8BNvmeInstall.efi"
     command = f"{application} {storage}" if storage else application
     if plan:
         mode = plan.action

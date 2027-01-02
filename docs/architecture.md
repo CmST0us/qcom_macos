@@ -24,7 +24,7 @@ flowchart TD
     S[SHNGROOT] --> U[完整安装盘与 SYSTEM.IDX]
     B --> U
     R[恢复内核和 APFS 工具] --> U
-    R --> F[Q8BResetData.efi]
+    R --> F[qcom_macos-reset_data.efi]
     U --> F
     B --> D[同版 EFI 修复盘]
     U --> D
@@ -38,7 +38,7 @@ flowchart TD
     D --> K
 ```
 
-完整发布时，[打包器](../scripts/30-storage/build-storage-kit.py)对齐各份 USB 镜像和 ZIP 的 System、EFI、板型及版本信息，写入 `release.json`。ZIP 内含正式 EFI、首装差异、2,099 项摘要和分帧索引。完整系统单独交付，更新或修复只需要 ZIP。只交付主机安装器时，`os-package` 可直接从原始 System 生成制卷入口。
+完整发布时，[打包器](../scripts/30-storage/build-storage-kit.py)核对 System、EFI、板型及版本信息，将制盘工具和[三种 USB 镜像](./recovery.md#制作和启动维护盘)的文件名、大小及摘要写入安装包的 `release.json`。`qcom_macos-radxa_q8b-installer.zip` 内含正式 EFI、首装差异、2,099 项摘要和分帧索引。完整系统单独交付，更新或修复只需要 ZIP。只交付主机安装器时，`os-package` 可直接从原始 System 生成制卷入口。
 
 ## 同一个 ESP 如何选盘
 
@@ -60,7 +60,7 @@ UFS 和 NVMe 共用 GPT v3，`macos-data` 使用标准 APFS 类型。实际盘�
 
 ## UFS 与 NVMe 有线安装
 
-J3 和 UFS LUN 0 由同一份 `Q8BInstall.efi` 接收。旧 `Q8BNvmeInstall.efi` 的 V1 命令限定于历史 J3 套件。
+J3 和 UFS LUN 0 由同一份 `qcom_macos-installer.efi` 接收。旧 `Q8BNvmeInstall.efi` 的 V1 命令限定于历史 J3 套件。
 
 1. [固件](../firmware/installer/nvme_install.c) 按 `ufs` 或 `nvme` 选择整盘。目标身份绑定介质、设备路径、盘标识、原生扇区及 GPT 现状。Shell 和图形入口展示 `--disk SIZE:COUNT:FINGERPRINT`。
 2. [安装计划](../scripts/lib/storage_plan.py) 使用 `Q8BINS02`。72 字节头记录操作、记录数、提交边界、实际扇区大小和数量、介质、布局版本与指纹。每条 48 字节记录包含原生 LBA、长度、操作及 SHA-256。

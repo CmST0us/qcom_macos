@@ -20,6 +20,7 @@ from recovery_content import SYSTEM_BYTES, SystemReader
 from recovery_fat import write_image
 from recovery_media import INDEX, INDEX_BYTES, LOADER, RUNTIME_FILES, SYSTEM_INDEX_SHA256, UFS_REQUIREMENT, make_image
 from recovery_usb import NVME_TARGET, UNIVERSAL_TARGET, WIRED_UFS_MARKERS
+from release_names import PREVIOUS_IMAGE, RECOVERY_IMAGES
 from shngroot import IMAGE_SHA256
 from ufs_layout import BLOCK, LAYOUT_VERSION
 
@@ -127,8 +128,8 @@ def build(args):
     sources = [*revisions, source] if source else revisions
     if out.is_symlink() or any(path.resolve().is_relative_to(out.resolve()) for path in sources):
         raise ValueError("Choose a separate Recovery destination")
-    outputs = ("Q8B-Recovery.img", "release.json", "SHA256SUMS")
-    with media_writer(out), publication(out, commit_last=outputs[1:]) as staged:
+    outputs = (RECOVERY_IMAGES[args.kind], "release.json", "SHA256SUMS")
+    with media_writer(out), publication(out, commit_last=outputs[1:], optional=(PREVIOUS_IMAGE,)) as staged:
         image = staged / outputs[0]
         if args.kind == "minimal":
             info = write_image(image, {LOADER: args.loader})
@@ -181,7 +182,7 @@ def build(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("kind", choices=("minimal", "rescue", "install"))
+    parser.add_argument("kind", choices=RECOVERY_IMAGES)
     parser.add_argument("--loader", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--esp", type=Path)

@@ -31,7 +31,7 @@ class BuildTests(unittest.TestCase):
         self.firmware = self.build / "firmware"
         self.unixnu = self.root / "third_party/UniXNU"
         self.driver = self.unixnu / DRIVER
-        for name in (RAMBLOCK, UEFI, DARWIN, "lib/common.sh", "lib/artifact_publish.py"):
+        for name in (RAMBLOCK, UEFI, DARWIN, "lib/common.sh", "lib/artifact_publish.py", "lib/release_names.py"):
             target = self.root / "scripts" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(SCRIPTS / name, target)

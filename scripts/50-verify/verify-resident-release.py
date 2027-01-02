@@ -22,6 +22,7 @@ import board_config  # noqa: E402
 import resident_package_policy as policy  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
 import mk_esp_image as esp  # noqa: E402
+from release_names import INSTALLER_ZIP, PREVIOUS_INSTALLER  # noqa: E402
 import shngroot  # noqa: E402
 from ufs_layout import DATA_IMAGE, DISK_ID, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
 
@@ -145,6 +146,11 @@ def verify_files(release, hashes, plan):
         if digest != hashes[name]:
             raise ValueError(f"{name} SHA-256 不匹配")
         if name in plan and digest != hashlib.sha256(plan[name]).hexdigest():
+            if name == "flash-fastboot.sh":
+                # The previous published script printed the former ZIP name in its help.
+                previous = plan[name].replace(INSTALLER_ZIP.encode(), PREVIOUS_INSTALLER.encode())
+                if digest == hashlib.sha256(previous).hexdigest():
+                    continue
             raise ValueError(f"{name} 与固定 LUN0 4K 安装计划不符")
 
 

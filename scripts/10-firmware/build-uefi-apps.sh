@@ -13,6 +13,7 @@ FASTBOOT="$FIRMWARE_DIR/fastboot"
 SLOTS=("$LOADER/slot_manager.c" "$LOADER/boot_slots.c" "$LOADER/slot_extents.c" "$LOADER/slot_payload.c")
 SHA_DIR="$UNIXNU_DIR/drivers/Adreno740"
 emulation=0
+efi_role=standard
 mkdir -p "$BUILD_DIR"
 work="$(mktemp -d "$BUILD_DIR/.uefi.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -28,6 +29,20 @@ build_efi() {
   if [ "$#" -gt 1 ]; then
     common+=(-ffunction-sections -I"$LZ4")
   fi
+  case "$efi_role" in
+    reset|recovery)
+      common+=(-DQ8B_RECOVERY)
+      if [ "$efi_role" = reset ]; then common+=(-DQ8B_RECOVERY_RESET); fi
+      if [ "$emulation" = 1 ] && [ "${Q8B_RECOVERY_FULL_TEST:-0}" != 1 ]; then
+        common+=(-DQ8B_RECOVERY_ZERO_FIXTURE)
+      fi
+      ;;
+    ram-fastboot)
+      common+=(-DQ8B_RECOVERY -DQ8B_RAM_FASTBOOT -Wno-unused-function)
+      if [ "$emulation" = 1 ]; then common+=(-DQ8B_NVME_EMULATION -DQ8B_FASTBOOT_QEMU_SLIRP=1); fi
+      ;;
+    qemu-fastboot) common+=(-DQ8B_FASTBOOT_QEMU_SLIRP=1) ;;
+  esac
   log "编译 UEFI 应用: $name ($# sources)"
   for src in "$@"; do
     obj="$work/${name}_${#objs[@]}_$(basename "${src%.*}").o"
@@ -35,20 +50,8 @@ build_efi() {
     if [[ "$src" == *.cpp ]]; then
       flags+=(-fno-rtti -fno-exceptions -I"$INSTALLER/freestanding" -I"$SHA_DIR")
     fi
-    if [[ "$name" == Q8BResetData* ]]; then flags+=(-DQ8B_RECOVERY_RESET); fi
-    if [[ "$name" == Q8BRamFastboot* ]]; then
-      flags+=(-DQ8B_RECOVERY -DQ8B_RAM_FASTBOOT -Wno-unused-function)
-      if [ "$emulation" = 1 ]; then flags+=(-DQ8B_NVME_EMULATION -DQ8B_FASTBOOT_QEMU_SLIRP=1); fi
-    fi
-    if [ "$name" = Q8BFastbootTest ]; then flags+=(-DQ8B_FASTBOOT_QEMU_SLIRP=1); fi
     if [[ "$src" == *.S ]]; then flags+=(-I"$work"); fi
     if [ "$emulation" = 1 ] && [ "$src" = "$LOADER/slot_manager.c" ]; then flags+=(-DQ8B_NVME_EMULATION); fi
-    if [[ "$name" == Q8BRecovery* || "$name" == Q8BResetData* ]]; then
-      flags+=(-DQ8B_RECOVERY)
-      if [ "$emulation" = 1 ] && [ "${Q8B_RECOVERY_FULL_TEST:-0}" != 1 ]; then
-        flags+=(-DQ8B_RECOVERY_ZERO_FIXTURE)
-      fi
-    fi
     if [ "$src" = "$INSTALLER/nvme_install.c" ] || [ "$src" = "$RECOVERY/media.c" ]; then
       flags+=(-Wno-unused-function)
       if [ "$emulation" = 1 ]; then
@@ -116,7 +119,7 @@ case "${1:-}" in
       transport="$FASTBOOT/fb_tcp.c"
       emulation=1
     fi
-    build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
+    efi_role=ram-fastboot build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
       "$FASTBOOT/fb_proto.c" "$FASTBOOT/ram_install.c" "$transport"
     if [ "$emulation" = 1 ]; then
       "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-ram-fastboot.py" "$work/$app.efi"
@@ -139,7 +142,7 @@ case "${1:-}" in
     shift
     ;;
   --qemu-fastboot)
-    build_tcp_fastboot Q8BFastbootTest
+    efi_role=qemu-fastboot build_tcp_fastboot Q8BFastbootTest
     shift
     ;;
   --recovery-lab|--recovery-reset|--qemu-reset)
@@ -151,7 +154,7 @@ case "${1:-}" in
       build_efi Q8BApfsLab "$RECOVERY/lab.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c" \
         "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" "$work/embedded.S"
     else
-      app=Q8BResetData
+      app=qcom_macos-reset_data
       if [ "$1" = --qemu-reset ]; then
         app=Q8BResetDataTest
         emulation=1
@@ -163,7 +166,7 @@ case "${1:-}" in
       else
         "${embed[@]}" --system "$UNIXNU_WORK/userdata/userdata-root.img"
       fi
-      build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
+      efi_role=reset build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
         "$RECOVERY/menu.c" "$RECOVERY/media.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c" "$work/embedded.S"
       if [ "$emulation" = 1 ] && [ "${2:-}" != --check-only ]; then
         "$python" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-reset.py" "$work/$app.efi"
@@ -177,13 +180,13 @@ case "${1:-}" in
     shift
     ;;
   --recovery|--qemu-recovery|--recovery-test|--qemu-slot-update)
-    app=Q8BRecovery
+    app=qcom_macos-recovery
     if [ "$1" != --recovery ]; then
       emulation=1
       app=Q8BRecoveryTest
     fi
     [ -f "$SHA_DIR/NativeAdrenoSha256.cpp" ] || die "缺少锁定的 UniXNU 源码，请运行 ./unixnu fetch"
-    build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
+    efi_role=recovery build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
       "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
       "$RECOVERY/menu.c" "$RECOVERY/media.c" "$RECOVERY/runtime.c" "$LOADER/kernel_volume.c" \
       "$RECOVERY/slot_media.c" "$RECOVERY/slot_update.c" "${SLOTS[@]}"
@@ -202,7 +205,7 @@ case "${1:-}" in
     shift
     ;;
   --storage-installer|--nvme-installer|--qemu-nvme-installer)
-    app=Q8BInstall
+    app=qcom_macos-installer
     if [ "$1" = --nvme-installer ]; then app=Q8BNvmeInstall; fi
     if [ "$1" = --qemu-nvme-installer ]; then
       emulation=1
@@ -234,12 +237,15 @@ import sys
 
 sys.path.insert(0, sys.argv[1])
 from artifact_publish import media_writer, publication
+from release_names import previous_names
 
 output = Path(sys.argv[2])
 if output.is_symlink():
     raise SystemExit(f"Refusing redirected firmware directory: {output}")
-with media_writer(output), publication(output, commit_last=(Path(sys.argv[3]).name,)) as staged:
-    for image in map(Path, sys.argv[3:]):
+images = list(map(Path, sys.argv[3:]))
+retired = previous_names(image.name for image in images)
+with media_writer(output), publication(output, commit_last=(images[0].name,), optional=retired) as staged:
+    for image in images:
         shutil.move(image, staged / image.name)
 PY
 log "已发布 ${#images[@]} 个 UEFI 应用到 $OUT_FW"

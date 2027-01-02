@@ -311,7 +311,7 @@ static void test_installer(void) {
 
 static void test_shell(void) {
     struct nvme_shell_request request;
-    CHAR16 *args[] = {u"fs0:\\Q8BInstall.efi", u"ufs", u"install", u"10.0.2.15", u"10.0.2.2",
+    CHAR16 *args[] = {u"fs0:\\qcom_macos-installer.efi", u"ufs", u"install", u"10.0.2.15", u"10.0.2.2",
                       u"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"};
     assert(!nvme_shell_parse(1, args, &request));
     assert(nvme_shell_parse(2, args, &request) && request.ufs && !request.mode && !request.legacy);
@@ -326,7 +326,7 @@ static void test_shell(void) {
     assert(nvme_shell_parse(6, args, &request) && !request.ufs && request.mode == NVME_PLAN_UPDATE);
     args[1] = u"ufs1";
     assert(!nvme_shell_parse(6, args, &request));
-    args[1] = u"Q8BInstall.efi";
+    args[1] = u"qcom_macos-installer.efi";
     assert(!nvme_shell_parse(5, args + 1, &request));
     args[1] = u"FS0:\\EFI\\Q8BNVMEINSTALL.EFI";
     assert(nvme_shell_parse(1, args + 1, &request) && request.legacy && !request.ufs && !request.mode);

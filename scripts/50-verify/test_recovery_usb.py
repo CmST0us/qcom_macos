@@ -51,7 +51,7 @@ def sha(path):
 def receipts(folder, metadata):
     manifest = folder / usb.MANIFEST
     manifest.write_bytes((json.dumps(metadata) + "\n").encode())
-    sums = f"{metadata['sha256']}  {usb.IMAGE}\n{sha(manifest)}  {usb.MANIFEST}\n"
+    sums = f"{metadata['sha256']}  {metadata['image']}\n{sha(manifest)}  {usb.MANIFEST}\n"
     (folder / usb.SUMS).write_bytes(sums.encode("ascii"))
 
 
@@ -106,14 +106,14 @@ class ReleaseTests(unittest.TestCase):
         loader = cls.root / "boot.efi"
         cls.loader_bytes = firmware(ufs=True)
         loader.write_bytes(cls.loader_bytes)
-        cls.image = cls.folder / usb.IMAGE
+        cls.image = cls.folder / usb.RECOVERY_IMAGES["minimal"]
         if os.name == "nt":
             # The producer uses POSIX directory locking. The writer is portable.
             info = fat.write_image(cls.image, {media.LOADER: cls.loader_bytes})
             receipts(cls.folder, dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B",
                                       system_build="26C5035r", layout_version=3, kind="minimal",
                                       installation_target="J3 NVMe", logical_sector_bytes=512, data_mode="none",
-                                      data_bytes=0, firmware_sha256=sha(loader), image=usb.IMAGE,
+                                      data_bytes=0, firmware_sha256=sha(loader), image=cls.image.name,
                                       sha256=sha(cls.image), **info))
         else:
             cli(BUILDER, "minimal", "--loader", loader, "--out", cls.folder, cwd=cls.root)
@@ -125,13 +125,26 @@ class ReleaseTests(unittest.TestCase):
         archive = self.folder / "USB writer.zip"
         cli(WRITER, "--package", archive, cwd=self.root)
         with zipfile.ZipFile(archive) as bundle:
-            self.assertEqual(set(bundle.namelist()), {"__main__.py", "recovery_usb.py", WRITER.name})
+            self.assertEqual(set(bundle.namelist()), {"__main__.py", "recovery_usb.py", "release_names.py", WRITER.name})
             bundle.extractall(self.root / "tools")
         self.assertIn(self.meta["sha256"], cli(archive, "--verify-only", cwd=self.root))
         self.assertIn(self.meta["sha256"], cli(self.root / "tools" / WRITER.name, "--verify-only",
                                                "--release", self.folder, cwd=self.root))
         with self.assertRaises(subprocess.CalledProcessError):
             cli(WRITER, "--package", archive, cwd=self.root)
+
+    def test_previous_release_name_and_kind_specific_images(self):
+        self.assertEqual(self.meta["image"], "qcom_macos-radxa_q8b-recovery_network.img")
+        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+            folder = Path(temp)
+            legacy = folder / "Q8B-Recovery.img"
+            os.link(self.image, legacy)
+            receipts(folder, dict(self.meta, image=legacy.name))
+            with usb.open_release(folder) as release:
+                self.assertEqual(Path(release.image.name), legacy)
+            receipts(folder, dict(self.meta, image=usb.RECOVERY_IMAGES["install"]))
+            with self.assertRaisesRegex(ValueError, "filename"), usb.open_release(folder):
+                self.fail("Accepted an installer filename for a network image")
 
     def test_reject_inconsistent_receipts_before_probing(self):
         manifest = self.folder / usb.MANIFEST
@@ -335,10 +348,10 @@ class MediaTests(unittest.TestCase):
             with boot.open("wb") as stream:
                 stream.truncate(512 * MIB)
             metadata = dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B", system_build="26C5035r",
-                            layout_version=3, logical_sector_bytes=512, image=usb.IMAGE,
+                            layout_version=3, logical_sector_bytes=512,
                             firmware_sha256=sha(loader), system_sha256=system_sha, system_index_sha256=index,
                             boot_sha256=sha(boot))
-            image = root / usb.IMAGE
+            image = root / usb.RECOVERY_IMAGES["install"]
             data = root / "data"
             data.write_bytes(bytes(8192))
             runtime = {name: root / name for name in media.RUNTIME_FILES}
@@ -354,6 +367,7 @@ class MediaTests(unittest.TestCase):
                                                   ("install", "on-board", dict(runtime=runtime), True)):
                 with self.subTest(mode=mode, universal=universal), \
                         patch.object(media, "_extents", return_value=[(0, 4096, 0), (2, 4096, 4096)]):
+                    image = root / usb.RECOVERY_IMAGES[kind]
                     if mode == "on-board" and universal:
                         runtime["KERNEL.BIN"].write_bytes(b"kernel\0q8b-ufs-lun\0")
                     layout = media.make_image(image, loader=loader, boot=boot, system=source,
@@ -364,7 +378,8 @@ class MediaTests(unittest.TestCase):
                         header = usb._read(stream, layout["offsets"]["Q8B/MEDIA.BIN"], media.HEADER.size + 32)
                     self.assertEqual(header[:8], b"Q8BMED03" if universal else b"Q8BMED01")
                     self.assertEqual(header[-32:], hashlib.sha256(header[:-32]).digest())
-                    receipt = dict(metadata, kind=kind, data_mode=mode, data_bytes=kwargs.get("data_blocks", 0) * 4096,
+                    receipt = dict(metadata, kind=kind, image=image.name, data_mode=mode,
+                                   data_bytes=kwargs.get("data_blocks", 0) * 4096,
                                    sha256=sha(image), **layout)
                     if mode == "on-board":
                         entries = {name: {"bytes": path.stat().st_size, "sha256": sha(path)}
@@ -386,7 +401,7 @@ class TransferFailureTests(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         root = Path(work.name)
-        path = root / usb.IMAGE
+        path = root / usb.RECOVERY_IMAGES["minimal"]
         size = 3 * MIB
         data = bytes(size - usb.PRIMARY - usb.BACKUP)
         with path.open("wb") as stream:

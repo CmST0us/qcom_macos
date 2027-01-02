@@ -641,7 +641,7 @@ const tasks = [
   },
   {
     id: "portable-kit", group: "release", lane: 0, priority: 1, title: "独立通用安装包", needs: ["manifest"],
-    goal: "用一份与盘容量无关的安装包，支持脱离源码树操作 UFS 和 J3 NVMe。",
+    goal: "用同一份 qcom_macos-radxa_q8b-installer.zip 脱离源码树操作不同容量的 UFS 和 J3 NVMe。",
     checks: ["交付主机程序、接收 EFI、启动载荷、系统索引与板端制卷程序。", "在干净 Linux 主机移开源码树和构建缓存后预演通过。", "缺安装 EFI、选择错误容量或混用系统时，在写盘前报告具体原因。"]
   },
   {
@@ -716,7 +716,7 @@ const tasks = [
   },
   {
     id: "media-tool", group: "media", lane: 0, priority: 2, title: "跨平台制作 U 盘", needs: ["first-login"],
-    goal: "在 Windows、Linux 和 macOS 上用同一份发行目录生成离线安装盘或联网启动盘。",
+    goal: "在 Windows、Linux 和 macOS 上用 qcom_macos-radxa_q8b-recovery_usb_writer.zip 从 install/、rescue/ 或 minimal/ 制作安装盘、修复盘或联网盘。",
     checks: ["三种干净主机均能选择介质、预览目标与容量，完成写入和回读校验。", "离线盘完整携带恢复环境和系统，联网盘可以启动独立接收器。", "安装用户无需取得源码、编译缓存或自行运行 Mac 制卷工具。"]
   },
   {

@@ -13,7 +13,7 @@
 
 ## USB-C 线刷
 
-使用 `./unixnu install --storage ufs --transport cable` 或 `./unixnu install --storage nvme --transport cable` 预演。脱离源码树可直接运行 `python3 -I -B Q8B-Install.zip install --storage ufs --transport cable`。安装电脑需提供 Android platform-tools 的 `fastboot`。**添加 `--yes` 会重建所选盘的分区和 Data**。
+使用 `./unixnu install --storage ufs --transport cable` 或 `./unixnu install --storage nvme --transport cable` 预演。在安装包目录可直接运行 `python3 -I -B qcom_macos-radxa_q8b-installer.zip install --storage ufs --transport cable`。安装电脑需提供 Android platform-tools 的 `fastboot`。**添加 `--yes` 会重建所选盘的分区和 Data**。
 
 主机自动选择唯一的 9008 设备。`--location` 可指定 Mac 的 USB locationID 或 Linux 的 USB 端口。主机传输结束后继续供电，等待板端收尾和自动启动。[128 GB UFS 实测](./milestones.md#ufs-正式-usb-c-线刷) 使用原始 System 线刷。通用安装包在主机上直接按需解码 XZ，再交给同一套 Fastboot 写入服务。
 
@@ -52,7 +52,7 @@ Qualcomm 的 [qdl ks](https://github.com/qualcomm/qdl/blob/master/docs/kickstart
 | 用途 | 示例 |
 | --- | --- |
 | 本地布局预览 | `./unixnu layout --storage ufs --disk 4096:67108864` |
-| UEFI Shell 识盘 | `Q8BInstall.efi ufs` 或 `Q8BInstall.efi nvme` |
+| UEFI Shell 识盘 | `qcom_macos-installer.efi ufs` 或 `qcom_macos-installer.efi nvme` |
 | 有线首装预演 | `./unixnu install --storage ufs --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT` |
 | EFI 更新预演 | `./unixnu update --storage nvme --transport edl` |
 | EFI 修复预演 | `./unixnu repair --storage ufs --transport cable` |

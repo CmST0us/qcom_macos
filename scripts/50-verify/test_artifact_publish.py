@@ -55,7 +55,7 @@ class PublicationTests(unittest.TestCase):
         self.sha = edl.sha256_file(self.image)
         self.media = self.out / f"macos-system-{self.sha}.simg.xz"
         self.index = self.media.with_suffix(".json")
-        self.zip = self.out / "Q8B-Install.zip"
+        self.zip = self.out / "qcom_macos-radxa_q8b-installer.zip"
 
     def bundle(self, *flags):
         config = ROOT / "configs/q8b_macos27_edl_standalone_defconfig"

@@ -23,6 +23,7 @@ from mk_esp_image import sha256_file
 from nvme_install import _check_inputs, _revision
 from recovery_content import INDEX
 from recovery_usb import SYSTEM_INDEX, UNIVERSAL_TARGET
+from release_names import RECOVERY_IMAGES, USB_WRITER, previous_names
 from shngroot import IMAGE_SHA256
 import storage_kit as kit
 from ufs_layout import ARCHIVE, LAYOUT_VERSION, LOADER, TOOL_PINS
@@ -33,11 +34,11 @@ LICENSES = ("third_party/UniXNU/LICENSE", "third_party/UniXNU/drivers/DarwinBoot
 
 def recovery_receipts(directory, esp_digest):
     """Bind the separately downloadable USB images to the same EFI and System."""
-    writer = directory / "Q8B-Recovery-USB.zip"
+    writer = directory / USB_WRITER
     records = {writer.name: {"sha256": sha256_file(writer), "bytes": writer.stat().st_size}}
-    for kind in ("install", "rescue", "minimal"):
+    for kind, image in RECOVERY_IMAGES.items():
         receipt = json.loads((directory / kind / "release.json").read_bytes())
-        if (receipt["kind"] != kind or receipt["installation_target"] != UNIVERSAL_TARGET
+        if (receipt["kind"] != kind or receipt["image"] != image or receipt["installation_target"] != UNIVERSAL_TARGET
                 or receipt["layout_version"] != LAYOUT_VERSION or receipt["system_build"] != "26C5035r"
                 or (kind == "install" and receipt["data_mode"] != "on-board")):
             raise ValueError(f"Unexpected Recovery target: {kind}")
@@ -45,7 +46,7 @@ def recovery_receipts(directory, esp_digest):
                                   or receipt["system_index_sha256"] != SYSTEM_INDEX
                                   or receipt["system_sha256"] != IMAGE_SHA256):
             raise ValueError(f"Recovery {kind} uses a different boot image or System")
-        records[kind + "/" + receipt["image"]] = {key: receipt[key] for key in ("sha256", "bytes")}
+        records[f"{kind}/{image}"] = {key: receipt[key] for key in ("sha256", "bytes")}
     return records
 
 
@@ -64,7 +65,7 @@ def publish(args, staged):
         transports.extend(("edl", "cable"))
     revisions.update({path: _revision(path) for path in (*payload.values(), args.recovery)})
     binary = args.receiver.read_bytes()
-    if not binary.startswith(b"MZ") or "Q8BInstall.efi ufs|nvme".encode("utf-16le") not in binary:
+    if not binary.startswith(b"MZ") or f"{kit.RECEIVER} ufs|nvme".encode("utf-16le") not in binary:
         raise ValueError(f"Expected the UFS and NVMe TCP4 receiver {kit.RECEIVER}")
 
     media, sparse = importlib.import_module("pack-system").prepare_media(
@@ -108,7 +109,8 @@ def build(args):
     if args.out.resolve() in (args.esp.resolve().parent, args.system.resolve().parent):
         raise ValueError("Use a separate output directory for the portable installer")
     receipts = (kit.KIT, "release.json", "SHA256SUMS")
-    with media_writer(args.out), publication(args.out, commit_last=receipts, keep_media=True) as staged:
+    retired = previous_names((kit.KIT, kit.RECEIVER, kit.RESET))
+    with media_writer(args.out), publication(args.out, commit_last=receipts, keep_media=True, optional=retired) as staged:
         info = publish(args, staged)
     print(f"[install-kit] {args.out / kit.KIT}  UFS + NVMe  {', '.join(info['transports'])}  Data=on-board")
     print(f"[install-kit] {args.out / kit.SYSTEM}  {info['system']['compressed_bytes']} B")

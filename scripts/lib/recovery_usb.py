@@ -26,8 +26,9 @@ from uuid import UUID, uuid5
 import zipfile
 import zlib
 
+from release_names import PREVIOUS_IMAGE, RECOVERY_IMAGES, USB_WRITER
 
-IMAGE = "Q8B-Recovery.img"
+
 MANIFEST = "release.json"
 SUMS = "SHA256SUMS"
 LOADER = "EFI/BOOT/BOOTAA64.EFI"
@@ -116,21 +117,26 @@ def _gpt(size, capacity):
     return bytes(mbr) + header(1, last, 2) + table, bytes(table) + header(last, 1, last - 32)
 
 
-def _manifest(raw, sums, size):
+def _manifest(raw, sums):
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-    fixed = dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B", system_build="26C5035r",
-                 layout_version=3, logical_sector_bytes=SECTOR,
-                 image=IMAGE, bytes=size, esp_offset=MIB, esp_bytes=size - 2 * MIB)
-    _require(isinstance(data, dict) and all(type(data.get(k)) is type(v) and data[k] == v
-                                           for k, v in fixed.items()), "Incompatible release.json or image size")
-    _require(514 * MIB <= size <= (1 << 40) + 2 * MIB and size % MIB == 0, "Invalid Recovery size")
-    _require(isinstance(data.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", data["sha256"]),
-             "Invalid image SHA-256")
-    expected = f"{data['sha256']}  {IMAGE}\n{hashlib.sha256(raw).hexdigest()}  {MANIFEST}\n"
-    _require(sums == expected.encode("ascii"), "SHA256SUMS does not match release.json")
+    _require(isinstance(data, dict), "Invalid release.json")
     kind, mode = data.get("kind"), data.get("data_mode")
     _require((kind, mode) in (("minimal", "none"), ("rescue", "none"),
                               ("install", "prebuilt"), ("install", "on-board")), "Invalid Recovery kind or Data mode")
+    image = data.get("image")
+    _require(image in (RECOVERY_IMAGES[kind], PREVIOUS_IMAGE), "Recovery filename does not match the image kind")
+    size = data.get("bytes")
+    _require(type(size) is int and 514 * MIB <= size <= (1 << 40) + 2 * MIB and size % MIB == 0,
+             "Invalid Recovery size")
+    fixed = dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B", system_build="26C5035r",
+                 layout_version=3, logical_sector_bytes=SECTOR,
+                 esp_offset=MIB, esp_bytes=size - 2 * MIB)
+    _require(all(type(data.get(k)) is type(v) and data[k] == v for k, v in fixed.items()),
+             "Incompatible release.json or image size")
+    _require(isinstance(data.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", data["sha256"]),
+             "Invalid image SHA-256")
+    expected = f"{data['sha256']}  {image}\n{hashlib.sha256(raw).hexdigest()}  {MANIFEST}\n"
+    _require(sums == expected.encode("ascii"), "SHA256SUMS does not match release.json")
     target = data.get("installation_target")
     _require(target == NVME_TARGET or (target == UNIVERSAL_TARGET and "boot_version" not in data
                                        and (kind in ("minimal", "rescue") or mode == "on-board")),
@@ -453,18 +459,20 @@ def _hash_image(stream, metadata, files):
 @contextmanager
 def open_release(directory):
     directory = Path(directory).resolve(strict=True)
-    revisions = {directory / name: _revision((directory / name).lstat()) for name in (IMAGE, MANIFEST, SUMS)}
+    revisions = {}
     with ExitStack() as stack:
         def source(name):
             path = directory / name
+            revisions[path] = _revision(path.lstat())
             stream = stack.enter_context(path.open("rb", buffering=0))
             _require(_revision(os.fstat(stream.fileno())) == revisions[path], f"Release changed: {name}")
             return stream
 
-        image = source(IMAGE)
         raw = source(MANIFEST).read(MIB + 1)
         _require(len(raw) <= MIB, "Oversized release.json")
-        metadata = _manifest(raw, source(SUMS).read(4096), revisions[directory / IMAGE][2])
+        metadata = _manifest(raw, source(SUMS).read(4096))
+        image = source(metadata["image"])
+        _require(revisions[directory / metadata["image"]][2] == metadata["bytes"], "Recovery image size mismatch")
         files = _fat_files(image, metadata)
         _check_payload(image, metadata, files)
         release = Release(image, metadata, revisions, _hash_image(image, metadata, files))
@@ -886,7 +894,7 @@ def _release_details(info):
 
 def deploy(release, *, target=None, write=False, confirm_id=None, confirm_bytes=None):
     info = release.metadata
-    print(f"Verified {IMAGE}  {info['kind']}  Data={info['data_mode']}  {info['bytes']} bytes  "
+    print(f"Verified {info['image']}  {info['kind']}  Data={info['data_mode']}  {info['bytes']} bytes  "
           f"sha256={info['sha256']}{_release_details(info)}", flush=True)
     disks = inventory(release)
     if target is not None:
@@ -912,7 +920,7 @@ def deploy(release, *, target=None, write=False, confirm_id=None, confirm_bytes=
     release.check()
     _require(disk in inventory(release), "USB reconnected or became busy")
     with _exclusive(disk, release) as device:
-        print(f"Replacing {disk.name} with {IMAGE}", flush=True)
+        print(f"Replacing {disk.name} with {info['image']}", flush=True)
         _write(device, disk, release)
     print(f"Verified all written bytes and both GPTs on {disk.name}")
 
@@ -931,6 +939,7 @@ def _package(output):
     with zipfile.ZipFile(bundle, "w") as archive:
         entry = "from recovery_usb import main\nraise SystemExit(main())\n"
         archive.writestr(zipfile.ZipInfo("__main__.py"), entry)
+        archive.writestr(zipfile.ZipInfo("release_names.py"), module.with_name("release_names.py").read_bytes())
         archive.writestr(zipfile.ZipInfo("recovery_usb.py"), module.read_bytes())
         archive.writestr(zipfile.ZipInfo(wrapper.name), wrapper.read_bytes())
     stream = output.open("xb")
@@ -974,12 +983,13 @@ def main(argv=None):
         if args.package:
             target = args.package
             if target.is_dir() and not target.is_symlink():
-                target = target / "Q8B-Recovery-USB.zip"
+                target = target / USB_WRITER
             _package(target)
             return 0
         with open_release(args.release or Path(sys.argv[0]).resolve().parent) as release:
             if args.verify_only:
-                print(f"Verified {IMAGE}  sha256={release.metadata['sha256']}{_release_details(release.metadata)}")
+                info = release.metadata
+                print(f"Verified {info['image']}  sha256={info['sha256']}{_release_details(info)}")
             else:
                 deploy(release, target=args.target, write=args.write, confirm_id=args.confirm_id,
                        confirm_bytes=args.confirm_bytes)

@@ -616,7 +616,7 @@ static EFI_STATUS run(EFI_HANDLE image) {
     TRY(bs->HandleProtocol(image, &shell_guid, (void **)&shell));
     struct nvme_shell_request request;
     if (!shell || !nvme_shell_parse(shell->argc, shell->argv, &request)) {
-        print(u"Q8BInstall.efi ufs|nvme [install|update|repair BOARD_IP HOST_IP DIGEST]\r\n"
+        print(u"qcom_macos-installer.efi ufs|nvme [install|update|repair BOARD_IP HOST_IP DIGEST]\r\n"
               u"Q8BNvmeInstall.efi [install|update BOARD_IP HOST_IP DIGEST] (J3 V1)\r\n");
         return EFI_INVALID_PARAMETER;
     }

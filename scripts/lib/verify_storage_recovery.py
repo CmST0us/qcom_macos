@@ -43,6 +43,7 @@ def _config(model: str, constants: dict[str, int], invariants: str, properties: 
 
 def check_storage_receiver() -> None:
     """Bind the wire ABI and the final Block I/O write fence to StorageInstall."""
+    from release_names import INSTALLER_EFI
     from verify_tla_conformance import REPO_ROOT, source_order_checker
 
     errors = []
@@ -89,7 +90,7 @@ def check_storage_receiver() -> None:
             '!request->legacy && nvme_argument(argv[action], u"repair")) request->mode = NVME_PLAN_REPAIR',
             "request->board = argv[action + 1]", "request->host = argv[action + 2]", "request->digest = argv[action + 3]")
     ordered("firmware/installer/nvme_tcp.c", ".StationPort = 54572")
-    ordered("scripts/10-firmware/build-uefi-apps.sh", "--storage-installer", "app=Q8BInstall",
+    ordered("scripts/10-firmware/build-uefi-apps.sh", "--storage-installer", f"app={Path(INSTALLER_EFI).stem}",
             "--nvme-installer", "app=Q8BNvmeInstall", "nvme_install.c", "nvme_tcp.c")
     ordered(installer, "static int same_disk(", "current->MediaId == media.MediaId",
             "current->BlockSize == media.BlockSize", "current->LastBlock == media.LastBlock",

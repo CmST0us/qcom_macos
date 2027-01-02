@@ -10,16 +10,15 @@ import sys
 from apfs_partition import validate_image
 from nvme_install import _check_inputs, _digest, _open_input, _revision
 from nvme_layout import NvmeLayout
+from release_names import RECOVERY_ARCHIVE as ARCHIVE, RECOVERY_EFI as RECOVERY
 from shngroot import IMAGE, IMAGE_SHA256
 import storage_plan
 import storage_tcp
 from ufs_layout import BLOCK, DATA_IMAGE, LAYOUT_VERSION
 
 
-ARCHIVE = "Q8B-Recovery.zip"
 MANIFEST = "recovery.json"
 SUMS = "SHA256SUMS"
-RECOVERY = "Q8BRecovery.efi"
 ESP = "esp.img"
 PAYLOADS = (RECOVERY, DATA_IMAGE, ESP, IMAGE)
 BUILD = "26C5035r"
@@ -145,7 +144,7 @@ def run(directory, layout, files, args):
 
 def main(sector_size, sector_count, files):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                     epilog="Copy Q8BRecovery.efi to EFI/BOOT/BOOTAA64.EFI on the external "
+                                     epilog=f"Copy {RECOVERY} to EFI/BOOT/BOOTAA64.EFI on the external "
                                             "FAT volume. Obtain a fresh --disk from its J3 probe before each write.")
     parser.add_argument("action", choices=("verify", "install", "update"),
                         help="verify offline, install a blank system, or update only EFI on the same OS build")

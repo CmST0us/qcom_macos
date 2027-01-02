@@ -109,15 +109,39 @@ class GraphTests(unittest.TestCase):
         command = tuple(str(copies.get(Path(arg), arg)) for arg in writer.command)
         task = replace(writer, command=command, inputs=tuple(copies.values()))
         engine = Engine(self.cache, Runner(plan))
+        directory = task.outputs[0].parent
+        directory.mkdir(parents=True)
+        old = directory / "Q8B-Recovery-USB.zip"
+        old.write_bytes(b"previous writer")
+        unrelated = directory / "user.zip"
+        unrelated.write_bytes(b"user data")
         with redirect_stdout(io.StringIO()):
             engine.process([task])
-            for name in ("recovery_usb.py", "write-recovery-usb.py"):
+            self.assertFalse(old.exists())
+            self.assertEqual(unrelated.read_bytes(), b"user data")
+            for name in ("recovery_usb.py", "release_names.py", "write-recovery-usb.py"):
                 self.assertEqual(engine.process([task])[task.name], [])
                 source = self.work / name
                 source.write_bytes(source.read_bytes() + b"\n# updated\n")
                 self.assertEqual(engine.process([task])[task.name], [f"inputs: {source}"])
                 with zipfile.ZipFile(task.outputs[0]) as archive:
                     self.assertEqual(archive.read(name), source.read_bytes())
+
+    def test_release_outputs_are_distinct_by_purpose(self):
+        tasks = Plan({"os-release"}, {}).recipes
+        expected = {
+            "storage-installer": "qcom_macos-installer.efi",
+            "recovery-reset": "qcom_macos-reset_data.efi",
+            "recovery": "qcom_macos-recovery.efi",
+            "recovery-writer": "qcom_macos-radxa_q8b-recovery_usb_writer.zip",
+            "recovery-media": "qcom_macos-radxa_q8b-recovery_install.img",
+            "recovery-rescue": "qcom_macos-radxa_q8b-recovery_repair.img",
+            "recovery-minimal": "qcom_macos-radxa_q8b-recovery_network.img",
+            "os-package": "qcom_macos-radxa_q8b-installer.zip",
+        }
+        for task, filename in expected.items():
+            with self.subTest(task=task):
+                self.assertIn(filename, [path.name for path in tasks[task].outputs])
 
     def test_boot_packages_read_only_the_esp_and_signed_policies(self):
         for name in ("boot-update", "boot-slots"):
@@ -540,7 +564,7 @@ class MakeTests(unittest.TestCase):
         self.assertIn("video-kernel", names)
         self.assertIn("adreno-runtime", names)
         self.assertIn("usb-fastboot", names)
-        self.assertIn("out/qa/install/q8b-macos27/Q8B-Install.zip", first["tasks"][-1]["command"])
+        self.assertIn("out/qa/install/q8b-macos27/qcom_macos-radxa_q8b-installer.zip", first["tasks"][-1]["command"])
         self.assertNotIn("older", json.dumps(first))
         self.assertEqual(first["tasks"][-1]["backend"], "host")
         self.assertNotIn("--yes", json.dumps(first))
@@ -568,8 +592,8 @@ class MakeTests(unittest.TestCase):
             for mode in ("-n", "--dry-run", "--just-print"):
                 command = self.make(mode, "ufs-install", "os-package", f"Q8B_OUT_DIR={output}",
                                     "FLASH_ARGS=--yes", "Q8B_PYTHON=false").stdout
-                self.assertLess(command.index("build-storage-kit.py"), command.index("Q8B-Install.zip"))
-                self.assertIn("qa/install/q8b-macos27/Q8B-Install.zip", command)
+                self.assertLess(command.index("build-storage-kit.py"), command.index("qcom_macos-radxa_q8b-installer.zip"))
+                self.assertIn("qa/install/q8b-macos27/qcom_macos-radxa_q8b-installer.zip", command)
                 self.assertFalse(output.exists())
         self.assertNotEqual(self.make("os-update", "os-install", check=False).returncode, 0)
 

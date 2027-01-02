@@ -131,7 +131,7 @@ class SlotMediaTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.out = self.root / "release"
-        self.image = self.out / usb.IMAGE
+        self.image = self.out / usb.RECOVERY_IMAGES["rescue"]
         self.system = self.root / shngroot.IMAGE
         self.system.write_bytes(self.contents)
         paths = (self.system, self.esp, self.esp.with_suffix(".json"))
@@ -142,6 +142,7 @@ class SlotMediaTests(unittest.TestCase):
         self.enterContext(patch.object(installer, "runpy", SimpleNamespace(run_path=lambda path: slots.VERIFIER)))
 
     def publish(self, kind, *options, dual=True, raw=True):
+        self.image = self.out / usb.RECOVERY_IMAGES[kind]
         argv = ["builder", kind, "--loader", self.loader, "--esp", self.esp, "--out", self.out, *options]
         if raw:
             argv.extend(["--system", self.system])
@@ -155,7 +156,7 @@ class SlotMediaTests(unittest.TestCase):
             self.verify.assert_called_once_with(self.system, self.esp)
         else:
             self.verify.assert_not_called()
-        expected = {usb.IMAGE, usb.MANIFEST, usb.SUMS}
+        expected = {self.image.name, usb.MANIFEST, usb.SUMS}
         if kind == "install":
             expected.add(media.INDEX)
             self.assertEqual((self.out / media.INDEX).read_bytes(), bytes.fromhex(usb.SYSTEM_SHA))

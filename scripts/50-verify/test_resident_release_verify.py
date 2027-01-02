@@ -150,6 +150,18 @@ class Release(unittest.TestCase):
             with self.subTest(field=field), patch.dict(storage, {field: value}), self.assertRaises(ValueError):
                 release_verify.install_plan(cfg, self.info)
 
+    def test_archived_fastboot_help_recognizes_the_previous_installer_filename(self):
+        plan = edl.install_files()
+        name = "flash-fastboot.sh"
+        previous = plan[name].replace(b"qcom_macos-radxa_q8b-installer.zip", b"Q8B-Install.zip")
+        self.assertNotEqual(previous, plan[name])
+        (self.release / name).write_bytes(previous)
+        release_verify.verify_files(self.release, {name: hashlib.sha256(previous).hexdigest()}, plan)
+        changed = previous + b"exit 0\n"
+        (self.release / name).write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, "LUN0"):
+            release_verify.verify_files(self.release, {name: hashlib.sha256(changed).hexdigest()}, plan)
+
     def test_rehashed_programs_and_patches_cannot_change_writes(self):
         for name, replacements in (
             ("rawprogram0.xml", (
@@ -481,7 +493,7 @@ esac
             result = self.invoke(*args)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("EFI rescue only", result.stdout)
-            self.assertIn("Q8B-Install.zip --install --dry-run", result.stdout)
+            self.assertIn("qcom_macos-radxa_q8b-installer.zip --install --dry-run", result.stdout)
             self.assertIn("ANDROID_SERIAL=tcp:", result.stdout)
             self.assertEqual(self.calls, [])
         for args in (("--yes", "--dry-run"), ("--dry-run", "--yes"), ("--install",), ("--yes", "efi")):

@@ -772,7 +772,8 @@ def check_boot_pipeline_conformance() -> list[str]:
             '"scripts/lib/mk_esp_image.py"', '"--out", self.esp', "if self.universal:", 'args.append("--auto-storage")',
             'self.add("esp-image", args, [self.esp, self.esp.with_suffix(".json")]',
             'build-storage-kit.py"', '"--esp", self.esp, "--system"',
-            '"--receiver", receiver', '"--recovery"', 'self.add("os-package",', "storage_kit.KIT, action,",
+            '"--receiver", receiver', '"--recovery"', 'self.add("os-package",', "installer = self.kit / storage_kit.KIT",
+            "installer, action,",
             '"--storage", self.storage, "--transport", self.transport')
     ordered("scripts/lib/mk_esp_image.py", 'AUTO_STORAGE_MARKER = b"[Q8BStart] storage=auto"',
             "def adreno_metadata(", 'args = payload["BOOT_ARGS.TXT"]',
@@ -786,7 +787,8 @@ def check_boot_pipeline_conformance() -> list[str]:
             'staged["BOOT_ARGS.TXT"] = ', "{graphics['boot_args']} {selector}", "adreno_metadata(staged,",
             "nvme=nvme, auto=auto",
             'tmp_img = work / "esp.img"', "read_adreno_esp(tmp_img,", 'meta["layout_version"] = LAYOUT_VERSION',
-            'if auto:', 'storage = {"transport": "auto", "data_mode": "native-apfs"}',
+            "if auto or nvme:", 'storage = {"transport": "auto" if auto else "nvme", "data_mode": "native-apfs"}',
+            "else:", "from legacy_ufs import FULL", "storage = FULL.store()",
             'meta["storage"] = {**storage, "kernel_sha256": manifest["files"]["kernel.macho"]["sha256"]}',
             "elif persistent:")
     ordered("scripts/lib/mk_edl_bundle.py", "def read_start(", 'if read_efi_file(image, "BOOT/BOOTAA64.EFI") != start:',

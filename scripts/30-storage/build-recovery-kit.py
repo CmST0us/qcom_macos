@@ -23,11 +23,12 @@ from nvme_install import _check_inputs, _digest, _open_input, _revision  # noqa:
 from nvme_layout import NvmeLayout  # noqa: E402
 import recovery_kit as kit  # noqa: E402
 from recovery_media import SYSTEM_INDEX_SHA256  # noqa: E402
+from release_names import previous_names  # noqa: E402
 from shngroot import IMAGE, IMAGE_SHA256  # noqa: E402
 from ufs_layout import BLOCK, DATA_IMAGE  # noqa: E402
 
 
-MODULES = ("recovery_kit", "storage_plan", "storage_tcp", "nvme_install", "nvme_layout", "storage_geometry",
+MODULES = ("recovery_kit", "release_names", "storage_plan", "storage_tcp", "nvme_install", "nvme_layout", "storage_geometry",
            "apfs_partition", "shngroot", "ufs_layout", "ufs_sparse")
 LICENSES = {"UniXNU": "third_party/UniXNU/LICENSE", "DarwinBoot": "third_party/UniXNU/drivers/DarwinBoot/LICENSE",
             "lz4": "third_party/lz4/lib/LICENSE"}
@@ -37,7 +38,7 @@ OUTPUTS = (*kit.PAYLOADS, kit.ARCHIVE, kit.MANIFEST, kit.SUMS)
 def check_recovery(path, revision):
     """Reject other EFI programs and emulation builds without the production system pin."""
     if not 0 < revision[2] <= 8 << 20:
-        raise ValueError("Invalid Q8BRecovery.efi length")
+        raise ValueError(f"Invalid {kit.RECOVERY} length")
     with _open_input(path, revision) as stream:
         image = stream.read(revision[2])
     pe = int.from_bytes(image[60:64], "little")
@@ -46,7 +47,7 @@ def check_recovery(path, revision):
             or image[pe + 24:pe + 26] != b"\x0b\x02" or image[pe + 92:pe + 94] != b"\x0a\0"
             or any(marker.encode("utf-16le") not in image for marker in markers)
             or bytes.fromhex(SYSTEM_INDEX_SHA256) not in image):
-        raise ValueError(f"Expected the production AArch64 Q8BRecovery.efi for {kit.BUILD}")
+        raise ValueError(f"Expected the production AArch64 {kit.RECOVERY} for {kit.BUILD}")
 
 
 def check_data(path, revision, layout):
@@ -173,10 +174,12 @@ def build(out, *, system, esp, recovery_efi, data_image, layout, copy_system=Fal
     if out.is_symlink() or any(path.resolve().is_relative_to(out.resolve()) for path in sources):
         raise ValueError("Choose a separate Recovery kit output directory")
     with media_writer(out):
-        if out.exists() and any(path.name not in OUTPUTS or path.is_symlink() or not path.is_file()
+        retired = previous_names(OUTPUTS)
+        owned = set(OUTPUTS) | retired
+        if out.exists() and any(path.name not in owned or path.is_symlink() or not path.is_file()
                                 for path in out.iterdir()):
             raise ValueError("Recovery kit output contains unrelated files. Choose a dedicated directory.")
-        with publication(out, commit_last=(kit.ARCHIVE, kit.MANIFEST, kit.SUMS)) as directory:
+        with publication(out, commit_last=(kit.ARCHIVE, kit.MANIFEST, kit.SUMS), optional=retired) as directory:
             stage(directory, system, esp, recovery_efi, data_image, layout, copy_system)
     print(f"[Recovery] PASS  {out / kit.ARCHIVE}  Data {layout.data_bytes} bytes")
 
@@ -186,7 +189,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="dedicated portable output directory")
     parser.add_argument("--system", type=Path, required=True, help="complete raw userdata-root.img")
     parser.add_argument("--esp", type=Path, required=True, help="production esp.img with adjacent esp.json")
-    parser.add_argument("--recovery-efi", type=Path, required=True, help="production Q8BRecovery.efi")
+    parser.add_argument("--recovery-efi", type=Path, required=True, help=f"production {kit.RECOVERY}")
     parser.add_argument("--data-image", type=Path, required=True, help="matching unconfigured APFS simg")
     parser.add_argument("--sector-size", type=int, required=True, choices=(512, 4096))
     parser.add_argument("--sector-count", type=int, required=True, help="exact native sector count for the V1 kit")

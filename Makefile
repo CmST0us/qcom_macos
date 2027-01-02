@@ -60,7 +60,7 @@ help:
 	@echo "  install / update / repair  首装、更新或修复，Q8B_STORAGE 选盘，FLASH_ARGS 传通道和写入参数"
 	@echo "  ufs-install        UFS LUN 0 首装，支持 EDL、USB 线刷和 TCP4"
 	@echo "  nvme-release       兼容的通用发行入口"
-	@echo "  storage-installer  构建可在 UEFI Shell 选盘的 Q8BInstall.efi"
+	@echo "  storage-installer  构建可在 UEFI Shell 选盘的 qcom_macos-installer.efi"
 	@echo "  ram-fastboot       构建空盘安装用 Q8BRamFastboot.efi"
 	@echo "  cable-release      生成独立安装 ZIP 和 XZ，线刷由 EDL 引导"
 	@echo "  qemu-ram-fastboot  在虚拟 NVMe 上验收 Fastboot 首装引导阶段"

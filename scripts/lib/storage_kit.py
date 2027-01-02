@@ -18,17 +18,15 @@ from storage_plan import MEDIA, build_storage_plan
 from storage_tcp import storage_target, transfer
 from recovery_content import INDEX, SYSTEM_BYTES, SystemReader
 from recovery_usb import SYSTEM_INDEX
+from release_names import INSTALLER_EFI as RECEIVER, INSTALLER_ZIP as KIT, RESET_DATA_EFI as RESET
 from shngroot import IMAGE_SHA256
 from ufs_layout import ARCHIVE, LAYOUT_VERSION, LOADER, TOOL_PINS
 
 
 FORMAT = "q8b-storage-kit-v2"
-KIT = "Q8B-Install.zip"
-RECEIVER = "Q8BInstall.efi"
-RESET = "Q8BResetData.efi"
 HANDOFF = "handoff.bin"
 SYSTEM = f"macos-system-{IMAGE_SHA256}.simg.xz"
-MODULES = ("storage_kit", "install_options", "install_boot", "storage_plan", "storage_tcp", "nvme_layout",
+MODULES = ("storage_kit", "release_names", "install_options", "install_boot", "storage_plan", "storage_tcp", "nvme_layout",
            "nvme_install", "storage_geometry", "recovery_content", "recovery_usb", "shngroot",
            "ufs_layout", "ufs_sparse", "apfs_partition", "artifact_publish")
 USB_MODULES = ("q8b_edl", "storage_firehose", "storage_edl", "cable_edl", "cable_fastboot")

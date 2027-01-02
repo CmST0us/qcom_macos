@@ -11,6 +11,7 @@ import time
 
 from apfs_partition import MAX_BLOCKS
 from nvme_layout import NvmeLayout
+from release_names import INSTALLER_EFI
 from storage_geometry import NativeGeometry, native_layout
 from storage_plan import CHECK, MEDIA, WRITE, ZERO, Plan
 
@@ -56,7 +57,7 @@ def storage_target(storage: str, address: str, disk: str, peer_ip=None) -> tuple
     """Use the explicitly selected probe even when both media have 4 KiB sectors."""
     if storage not in MEDIA:
         raise ValueError("Specify --storage ufs or --storage nvme")
-    size, count, identity = _probe(address, disk, peer_ip, f"Q8BInstall.efi {storage}")
+    size, count, identity = _probe(address, disk, peer_ip, f"{INSTALLER_EFI} {storage}")
     return native_layout(storage, size, count), identity
 
 
@@ -152,7 +153,7 @@ def transmit(connection, plan: Plan, progress) -> dict:
 def transfer(address: str, plan: Plan, progress, *, peer_ip=None, ready=None) -> dict:
     """Only retry opening the socket. Re-running an interrupted operation needs local approval."""
     _require_tcp_plan(plan)
-    command = "Q8BNvmeInstall.efi" if plan.legacy else f"Q8BInstall.efi {plan.storage}"
+    command = "Q8BNvmeInstall.efi" if plan.legacy else f"{INSTALLER_EFI} {plan.storage}"
     mode = plan.action
     digest = hashlib.sha256(plan.manifest).hexdigest()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:

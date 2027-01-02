@@ -1556,7 +1556,7 @@ QEMU 使用 TCP 代替 USB，执行同一份[分区与写入逻辑](../firmware/
 
 ### 本次构建
 
-执行 `./unixnu build release --backend host` 与 `./unixnu build verify-release --storage both --backend host`。主机交付目录为 `./out/install/q8b-macos27/`，完整安装盘、最小联网盘和修复盘位于 `./out/recovery/`。以下摘要对应本次构建。
+执行 `./unixnu build release --backend host` 与 `./unixnu build verify-release --storage both --backend host`。主机交付目录为 `./out/install/q8b-macos27/`，完整安装盘、最小联网盘和修复盘位于 `./out/recovery/`。下表保留 `50ec21d` 的文件名和摘要，当前文件名见[安装与更新](../README.md#安装与更新)和[维护盘清单](./recovery.md#制作和启动维护盘)。
 
 | 文件 | 字节 | SHA-256 |
 | --- | ---: | --- |

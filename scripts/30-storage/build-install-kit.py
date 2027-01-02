@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts" / name) for name in ("lib", "30-storage", "50-verify")]
 from artifact_publish import add_zip_file as add, file_revision, media_writer, publication, write_receipt  # noqa: E402
 from legacy_ufs import FULL
+from release_names import INSTALLER_ZIP, PREVIOUS_INSTALLER
 from ufs_layout import BLOCK, DATA_IMAGE, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
 from ufs_sparse import Media  # noqa: E402
 from mk_esp_image import sha256_file  # noqa: E402
@@ -32,8 +33,9 @@ def build(release, out, *, pack=False):
 
 
 def publish(release, out, pack):
-    dest = out / "Q8B-Install.zip"
-    with publication(out, commit_last=(dest.name, "SHA256SUMS"), keep_media=True) as staged:
+    dest = out / INSTALLER_ZIP
+    with publication(out, commit_last=(dest.name, "SHA256SUMS"), keep_media=True,
+                     optional=(PREVIOUS_INSTALLER,)) as staged:
         size, media, media_size = stage_installer(release, out, staged / dest.name, pack)
     print(f"[install-kit] PASS  {dest} {size} B  {media} {media_size} B")
 

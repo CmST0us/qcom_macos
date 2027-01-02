@@ -28,7 +28,7 @@ class InstallBootTests(unittest.TestCase):
         stack.enter_context(patch.object(sys, "path", [str(SCRIPTS / "lib"), *sys.path]))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.esp = self.root / "esp.img"
-        self.recovery = self.root / "Q8BResetData.efi"
+        self.recovery = self.root / "qcom_macos-reset_data.efi"
         self.handoff = self.root / "handoff.bin"
         self.index = hashlib.shake_256(b"System").digest(len(range(0, SYSTEM_BYTES, CHUNK)) * 32)
         self.app = (b"MZ" + "CABLE.RDY".encode("utf-16le") + b"Q8BCableIndexV01" + self.index
@@ -59,7 +59,7 @@ class InstallBootTests(unittest.TestCase):
         session = secrets.token_hex(16)
         package = self.root / "install.zip"
         with zipfile.ZipFile(package, "x") as archive:
-            for module in ("install_boot.py", "ufs_layout.py", "recovery_usb.py"):
+            for module in ("install_boot.py", "ufs_layout.py", "recovery_usb.py", "release_names.py"):
                 archive.write(SCRIPTS / "lib" / module, module)
             archive.writestr("__main__.py", """\
 from pathlib import Path
