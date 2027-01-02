@@ -598,6 +598,30 @@ class RadioTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(SystemExit):
                 runtime.validate_sidecars(addon_fixture(self.root / "addon", damaged, renderer=False), trust, **options)
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires CoreAudio SDK and codesign")
+    def test_display_audio_is_a_signed_resident_service(self):
+        build = runpy.run_path(str(ROOT / "scripts/30-storage/build-graphics-runtime.py"))
+        bundle, digest = build["audio_hal"](self.root, resident=True)
+        record = struct.pack("<20sI", bytes.fromhex(digest), 2)
+        base, original = self.radio_fixture(b"", resident=True)
+        files, trust = self.radio_h4_fixture(base, original, record)
+        del files[JOB]
+        for path in (bundle / "Contents").rglob("*"):
+            if path.is_file():
+                name = f"{runtime.AUDIO_BUNDLE}/{path.relative_to(bundle)}"
+                files[name] = (0o755 if os.access(path, os.X_OK) else 0o644, path.read_bytes())
+        addon = addon_fixture(self.root / "addon", files, renderer=False)
+        options = dict(gpu_mode=4, resident=True, dpu_mode=3, bt="h4")
+        self.assertEqual(runtime.validate_renderer(addon, trust, display_audio=True, **options), len(files))
+        with self.assertRaisesRegex(SystemExit, "Unexpected display audio"):
+            runtime.validate_renderer(addon, trust, **options)
+        with self.assertRaisesRegex(SystemExit, "trust module"):
+            runtime.validate_renderer(addon, trust.replace(record, record[:20] + bytes(4)), display_audio=True, **options)
+        del files[runtime.AUDIO_PROGRAM.decode()]
+        with self.assertRaisesRegex(SystemExit, "signed resident HAL"):
+            runtime.validate_renderer(addon_fixture(self.root / "addon", files, renderer=False),
+                                      trust, display_audio=True, **options)
+
     def test_resident_h4_runs_without_network_or_a_diagnostic_job(self):
         files, cache = self.radio_fixture(b"", resident=True)
         files, trust = self.radio_h4_fixture(files, cache)

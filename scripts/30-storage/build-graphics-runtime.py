@@ -256,8 +256,8 @@ def write_video_variants(work, out, hashes, graphics, *, extra_dirs=()):
         write_runtime(work, out.with_name(out.name + suffix), hashes, graphics, extra_dirs=extra_dirs)
 
 
-def resident_services(work, graphics, hashes, *, network, bluetooth):
-    services = work / resident_runtime_name(network, bluetooth)
+def resident_services(work, graphics, hashes, *, network, bluetooth, display_audio):
+    services = work / resident_runtime_name(network, bluetooth, display_audio)
     services.mkdir()
     signed = list(hashes)
     extra_dirs = []
@@ -271,10 +271,14 @@ def resident_services(work, graphics, hashes, *, network, bluetooth):
         signed.append(radio_service(services, relay_only=True))
         extra_dirs, userland = radio_h4_userland(services)
         signed.extend(userland)
+    if display_audio:
+        bundle, audio_hash = audio_hal(services, resident=True)
+        extra_dirs = [*extra_dirs, (AUDIO_BUNDLE, bundle)]
+        signed.append(audio_hash)
     write_runtime(services, GPU_OUTPUT[4] / services.name, signed, graphics, extra_dirs=extra_dirs)
 
 
-def package(work, host, gpu=0, *, radio=False, video=False, network=False, bluetooth=False):
+def package(work, host, gpu=0, *, radio=False, video=False, network=False, bluetooth=False, display_audio=False):
     if gpu == 4:
         run("codesign", "--verify", "--strict", "--deep", NATIVE)
         dest = work / "GPUBundles" / NATIVE.name
@@ -287,8 +291,9 @@ def package(work, host, gpu=0, *, radio=False, video=False, network=False, bluet
         marker.chmod(0o644)
         hashes = [cdhash(plugin)]
         write_runtime(work, GPU_OUTPUT[gpu], hashes, dest.parent)
-        if network or bluetooth:
-            resident_services(work, dest.parent, hashes, network=network, bluetooth=bluetooth)
+        if network or bluetooth or display_audio:
+            resident_services(work, dest.parent, hashes, network=network, bluetooth=bluetooth,
+                              display_audio=display_audio)
         write_variants(work, dest.parent, hashes, gpu, radio=radio, video=video)
         return
     with tarfile.open(source()) as release:
@@ -333,6 +338,10 @@ def package(work, host, gpu=0, *, radio=False, video=False, network=False, bluet
         host_test(work, dest)
         return
     write_variants(work, dest.parent, hashes, gpu)
+    if display_audio:
+        bundle, audio_hash = audio_hal(work, resident=True)
+        write_runtime(work, OUT / resident_runtime_name(False, False, True), [*hashes, audio_hash],
+                      dest.parent, extra_dirs=[(AUDIO_BUNDLE, bundle)])
 
 
 def bluetoothd_arm64e(work, expected_sha256):
@@ -459,7 +468,7 @@ def radio_service(work, *, relay_only=False):
     return diagnostic_service(work, RADIO_JOB, RADIO_PROGRAM, "qcom_macos_radio.m", flags)
 
 
-def audio_hal(work):
+def audio_hal(work, *, resident=False):
     bundle = work / Path(AUDIO_BUNDLE).name
     contents = bundle / "Contents"
     executable = contents / "MacOS" / AUDIO_INFO["CFBundleExecutable"]
@@ -468,6 +477,7 @@ def audio_hal(work):
     run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
         "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-bundle", "-I", TOP / "board/package",
         "-framework", "CoreAudio", "-framework", "CoreFoundation", "-framework", "IOKit",
+        *(["-DQCOM_MACOS_DISPLAY_AUDIO=1"] if resident else []),
         f"-Wl,-exported_symbol,_{AUDIO_FACTORY}", BOARD / "RadxaQ8BAudioPlugIn.c", "-o", executable)
     sign(bundle, "--identifier", AUDIO_INFO["CFBundleIdentifier"])
     return bundle, cdhash(executable)
@@ -571,8 +581,11 @@ if __name__ == "__main__":
     parser.add_argument("--radio", action="store_true", help="MT7925 on the native Q8B RAM profile")
     parser.add_argument("--network", action="store_true", help="Install the native network setup job")
     parser.add_argument("--bluetooth", action="store_true", help="Install the USB H4 relay and Bluetooth runtime")
+    parser.add_argument("--display-audio", action="store_true", help="Install the HDMI and USB-C audio HAL")
     parser.add_argument("--video", action="store_true", help="Iris hardware codec trial on the native Q8B RAM profile")
     args = parser.parse_args()
+    if args.display_audio and (args.host_test or args.radio or args.video or args.gpu == 3):
+        parser.error("--display-audio requires a resident desktop runtime")
     if (args.network or args.bluetooth) and (args.gpu != 4 or args.radio or args.video):
         parser.error("The resident service bundle requires the native runtime")
     if args.radio and args.gpu != 4:
@@ -583,4 +596,4 @@ if __name__ == "__main__":
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as directory:
         package(Path(directory), args.host_test, args.gpu, radio=args.radio, video=args.video,
-                network=args.network, bluetooth=args.bluetooth)
+                network=args.network, bluetooth=args.bluetooth, display_audio=args.display_audio)

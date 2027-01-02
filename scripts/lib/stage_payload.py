@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import resident_package_policy
+from board_config import usb_device_ids
 from artifact_publish import media_writer, publication, write_receipt
 from ufs_layout import ALIGN, BLOCK, LOG_BLOCKS
 
@@ -249,6 +250,10 @@ def main() -> int:
     ap.add_argument("--usb-host", action="store_true", help="Enable USB-A on the standalone graphics desktop")
     ap.add_argument("--network", action="store_true", help="Enable native Wi-Fi and the two TC9563 ports")
     ap.add_argument("--bluetooth", action="store_true", help="Enable USB Bluetooth and the native H4 bridge")
+    ap.add_argument("--typec", action="store_true", help="Require the USB-C connector manager")
+    ap.add_argument("--usb-device-id", type=usb_device_ids, metavar="VVVV:PPPP",
+                    help="Board owner USB peripheral VID and PID")
+    ap.add_argument("--display-audio", action="store_true", help="Install the HDMI and USB-C audio HAL")
     diagnostic = ap.add_mutually_exclusive_group()
     diagnostic.add_argument("--trial-bootlog", action="store_true", help="Stage the one-shot RAM log collector")
     diagnostic.add_argument("--trial-account", action="store_true", help="Stage the one-shot RAM account observer")
@@ -267,12 +272,17 @@ def main() -> int:
         raise SystemExit("q8b-apfs requires the resident adreno-metal profile")
     if args.video and not native:
         raise SystemExit("--video requires the resident adreno-metal profile")
+    if (args.typec or args.display_audio) and not resident:
+        raise SystemExit("Board connector and audio capabilities require a desktop payload")
+    if args.usb_device_id and not args.typec:
+        raise SystemExit("--usb-device-id requires --typec")
     if args.bluetooth and not args.usb_host:
         raise SystemExit("--bluetooth requires --usb-host")
-    if args.network or args.bluetooth:
+    if args.network or args.bluetooth or args.display_audio:
         if args.mount_runtime is None:
             raise SystemExit("Missing resident service runtime")
-        args.mount_runtime /= resident_package_policy.resident_runtime_name(args.network, args.bluetooth)
+        args.mount_runtime /= resident_package_policy.resident_runtime_name(args.network, args.bluetooth,
+                                                                                  args.display_audio)
     resident_package_policy.validate_dpu_mode(args.dpu, native=native)
     stage_name = args.profile
     if args.usb_host and (args.dpu or args.video):
@@ -320,6 +330,10 @@ def build_stage(args, out_dir, *, resident, native):
         if not args.mount_runtime or args.trust_cache:
             raise SystemExit("Persistent Data requires the mount runtime and its own trust cache")
         kernel = args.kernel.read_bytes()
+        if args.typec and resident_package_policy.TYPEC_MARKER not in kernel:
+            raise SystemExit("The selected board requires the Type-C connector manager")
+        if args.display_audio and resident_package_policy.DISPLAY_AUDIO_MARKER not in kernel:
+            raise SystemExit("The selected board requires the display audio service")
         if not native:
             data_uuid = stage_packed_data(args, out_dir, kernel)
         gpu_mode = resident_package_policy.RESIDENT_PROFILES[args.profile] if resident else trial_gpu_runtime(args, kernel)
@@ -396,7 +410,7 @@ def build_stage(args, out_dir, *, resident, native):
         if resident:
             original_trust = resident_package_policy.validate_runtime(out_dir, runtime / "original.trustcache",
                                                             gpu_mode=gpu_mode, dpu_mode=args.dpu, network=args.network,
-                                                            bluetooth=args.bluetooth)
+                                                            bluetooth=args.bluetooth, display_audio=args.display_audio)
         elif runtime:
             original_trust = sha256_file(runtime / "original.trustcache")
             trust = trust_out.read_bytes()
@@ -439,6 +453,11 @@ def build_stage(args, out_dir, *, resident, native):
         local=None,
     )
     ctx = config.Context(ctx_args)
+    if args.usb_device_id:
+        vendor, product = args.usb_device_id
+        chosen = ctx.board["adt"]["chosen"]["u32"]
+        chosen["usb-device-vendor-id"] = vendor
+        chosen["usb-device-product-id"] = product
     if args.memory_mib:
         # The tested 16 GiB board has a separate bank at 0x800000000.
         # Use only the lower contiguous window. DarwinBoot constructs the
@@ -523,11 +542,16 @@ def build_stage(args, out_dir, *, resident, native):
     if native:
         validate_adreno_inputs(args.unixnu_out, files)
         manifest.update(gpu_mode=gpu_mode,
-                        addon_files=resident_package_policy.resident_file_count(args.network, args.bluetooth))
+                        addon_files=resident_package_policy.resident_file_count(args.network, args.bluetooth,
+                                                                                args.display_audio))
         if args.dpu:
             manifest["dpu_mode"] = args.dpu
         if args.video:
             manifest["video"] = True
+    if args.typec:
+        manifest["typec"] = True
+    if args.display_audio:
+        manifest["display_audio"] = True
     write_receipt(out_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
     return mm_keys
 

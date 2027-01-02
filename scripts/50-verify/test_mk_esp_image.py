@@ -139,6 +139,7 @@ class AdrenoEspTests(unittest.TestCase):
         config = ROOT / "configs/radxa-q8b-macos_defconfig"
         self.assertEqual(esp.image_config(config, 3), dict(
             QCOM_MACOS_TARGET_NAME="radxa-q8b-macos", QCOM_MACOS_NETWORK="1", QCOM_MACOS_BLUETOOTH="1",
+            QCOM_MACOS_TYPEC="1", QCOM_MACOS_DISPLAY_AUDIO="1",
             QCOM_MACOS_FLASH_LAYOUT="standalone", QCOM_MACOS_BOOT_MODE="auto",
             QCOM_MACOS_BOOT_PROFILE="adreno-metal", QCOM_MACOS_ESP_SIZE_MIB="512", QCOM_MACOS_WANT_DATA_RAMDISK="0"))
         self.stage_with_nvme()

@@ -29,6 +29,15 @@ static void IOSleep(unsigned ms);
 struct ShengAdspChannel {};
 namespace fixture {
 constexpr unsigned iova = 0x10000000, handle = 0x140;
+struct Expected {
+    unsigned dptx, stream, device, writer, logger, port, offset, bytes, oob, map;
+};
+constexpr Expected expected[] = {
+    {0, 0x4002, 0x4012, 0x6010, 0x6120, 0x10000000, 32768, 16384, 48128, 0x120},
+    {1, 0x4003, 0x4013, 0x6020, 0x6130, 0x10000001, 49152, 16384, 64512, 0x130},
+    {2, 0x4004, 0x4014, 0x6030, 0x6140, 0x2001, 0, 32768, 16384, handle}
+};
+unsigned selected = 2;
 alignas(16384) uint8_t dma[65536];
 int16_t samples[960];
 ShengAdspChannel transport;
@@ -67,64 +76,66 @@ void complete(Period p, uint32_t error = 0, unsigned high = 1, unsigned map = ha
 }
 
 // Independent offsets for the APM GRAPH_OPEN bodies, from the Q8B tplg
-// vendor tuples and DISPLAY_PORT_RX_2 Audio Mixer route.
+// vendor tuples and the three DISPLAY_PORT_RX Audio Mixer routes.
 void open(const uint8_t *cmd) {
-    const auto *p = dma + 16384;
+    const Expected &e = expected[selected];
+    const auto *p = dma + e.oob;
     bool fe = (opens++ % 2) == 0;
-    uint32_t sg = fe ? 0x4004 : 0x4014;
+    uint32_t sg = fe ? e.stream : e.device;
     uint32_t n = fe ? 6 : 2;
-    check(cmd, {iova + 16384, 1, handle, fe ? 496u : 320u});
+    check(cmd, {iova + e.oob, 1, e.map, fe ? 496u : 320u});
     check(p, {1, 0x08001001, 48, 0, 1, sg, 3, 0x0800100e, 4, 2, 0x0800100f, 4,
               fe ? 2u : 1u, 0x08001010, 4, 1});
     check(p + 64, {1, 0x08001000, 64, 0, 1, sg, 4, 0x08001011, 8, 1, fe ? 2u : 3u,
                    0x08001012, 4, 1, 0x08001013, 4, 8192, 0x08001014, 4, 2});
     check(p + 144, {1, 0x08001002, 16 + 8 * n, 0, 1, sg, sg, n});
     if (fe) {
-        check(p + 176, {0x07001000, 0x6030, 0x07001005, 0x6031, 0x07001003, 0x6032,
-                        0x0700101b, 0x6033, 0x07001015, 0x6034, 0x0700101a, 0x6035});
+        check(p + 176, {0x07001000, e.writer, 0x07001005, e.writer + 1, 0x07001003, e.writer + 2,
+                        0x0700101b, e.writer + 3, 0x07001015, e.writer + 4, 0x0700101a, e.writer + 5});
         check(p + 392, {1, 0x08001004, 88, 0, 5});
         for (unsigned j = 0; j < 5; ++j)
-            check(p + 412 + j * 16, {0x6030 + j, 1, 0x6031 + j, 2});
+            check(p + 412 + j * 16, {e.writer + j, 1, e.writer + 1 + j, 2});
     } else {
-        check(p + 176, {0x0700101a, 0x6140, 0x07001069, 0x6141});
-        check(p + 264, {1, 0x08001004, 40, 0, 2, 0x6035, 1, 0x6140, 2, 0x6140, 1, 0x6141, 2});
+        check(p + 176, {0x0700101a, e.logger, 0x07001069, e.logger + 1});
+        check(p + 264, {1, 0x08001004, 40, 0, 2, e.writer + 5, 1, e.logger, 2, e.logger, 1, e.logger + 1, 2});
     }
     const auto *props = p + 176 + n * 8;
     check(props, {1, 0x08001003, 8 + 24 * n, 0, n});
     for (unsigned j = 0; j < n; ++j) {
-        uint32_t iid = (fe ? 0x6030 : 0x6140) + j;
-        check(props + 20 + j * 24, {iid, 1, 0x08001015, 8, unsigned(iid != 0x6030), unsigned(iid != 0x6141)});
+        uint32_t iid = (fe ? e.writer : e.logger) + j;
+        check(props + 20 + j * 24, {iid, 1, 0x08001015, 8, unsigned(iid != e.writer), unsigned(iid != e.logger + 1)});
     }
 }
 
 void config(const uint8_t *p, uint32_t bytes, uint32_t destination) {
     check(p, {0, 0, 0, bytes - 16});
     p += 16;
+    const Expected &e = expected[selected];
     switch (configs++ % 4) {
     case 0:
         assert(destination == 1 && bytes == 160);
-        check(p, {0x6140, 0x08001026, 4, 0, 1});
-        check(p + 24, {0x6140, 0x08001031, 12, 0, 0x19ab, 1, 0});
-        check(p + 56, {0x6141, 0x08001017, 16, 0, 48000, 0x20010, 1, 0});
-        check(p + 88, {0x6141, 0x08001018, 8, 0, 1, 0});
-        check(p + 112, {0x6141, 0x08001154, 16, 0, 0, 0, 2, 0});
+        check(p, {e.logger, 0x08001026, 4, 0, 1});
+        check(p + 24, {e.logger, 0x08001031, 12, 0, 0x19ab, 1, 0});
+        check(p + 56, {e.logger + 1, 0x08001017, 16, 0, 48000, 0x20010, 1, 0});
+        check(p + 88, {e.logger + 1, 0x08001018, 8, 0, 1, 0});
+        check(p + 112, {e.logger + 1, 0x08001154, 16, 0, 0, 0, e.dptx, 0});
         break;
     case 1:
         assert(destination == 1 && bytes == 112);
         for (unsigned j = 0; j < 2; ++j)
-            check(p + 48 * j, {0x6031 + j, 0x08001008, 32, 0, 1, 0x09001000, 20,
+            check(p + 48 * j, {e.writer + 1 + j, 0x08001008, 32, 0, 1, 0x09001000, 20,
                                0x10010, 0xf0010, j ? 0x30001u : 0x10001u, 0x20000, 0x201});
         break;
     case 2:
         assert(destination == 1 && bytes == 128);
-        check(p, {0x6033, 0x08001035, 4, 0, 0x2000});
-        check(p + 24, {0x6034, 0x08001024, 12, 0, 48000, 0x20010, 0x20001});
-        check(p + 56, {0x6035, 0x08001026, 4, 0, 1});
-        check(p + 80, {0x6035, 0x08001031, 12, 0, 0x19af, 1, 0});
+        check(p, {e.writer + 3, 0x08001035, 4, 0, 0x2000});
+        check(p + 24, {e.writer + 4, 0x08001024, 12, 0, 48000, 0x20010, 0x20001});
+        check(p + 56, {e.writer + 5, 0x08001026, 4, 0, 1});
+        check(p + 80, {e.writer + 5, 0x08001031, 12, 0, 0x19af, 1, 0});
         break;
     case 3:
-        assert(destination == 0x6030 && bytes == 64);
-        check(p, {0x6030, 0x0800100c, 32, 0, 1, 0x09001000, 18, 48000, 0x10010, 0xf0010, 0x20001, 0x201});
+        assert(destination == e.writer && bytes == 64);
+        check(p, {e.writer, 0x0800100c, 32, 0, 1, 0x09001000, 18, 48000, 0x10010, 0xf0010, 0x20001, 0x201});
         break;
     }
 }
@@ -161,7 +172,8 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     check(b, {(length << 8) | 0x60, 0x302});
     uint32_t src = word(b, 2), dst = word(b, 3), id = word(b, 4), op = word(b, 5);
     const auto *payload = b + 24;
-    assert(id > lastToken && src == (dst == 1 ? 1 : 0x2001));
+    const Expected &e = expected[selected];
+    assert(id > lastToken && src == (dst == 1 ? 1 : e.port));
     lastToken = id;
     uint32_t error = 0;
     switch (op) {
@@ -172,21 +184,21 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     case 0x0100100c:
         ++maps;
         assert(length == 60 && dst == 1);
-        check(payload, {0x10003, 0, iova, 1, 65536});
+        check(payload, {0x10003, 0, iova + e.offset, 1, e.bytes});
         reply(dst, src, id, 0x02001005, {op, 0});
         reply(dst, src, id - 1, 0x02001001, {99});
         reply(dst, src + 1, id, 0x02001001, {99});
-        if (!loseMap) reply(dst, src, id, 0x02001001, {handle});
+        if (!loseMap) reply(dst, src, id, 0x02001001, {e.map});
         return 0;
     case 0x01001000:
         assert(length == 40 && dst == 1);
         open(payload);
         if (loseOpen) return 0;
-        if (badOob) dma[16384 + 12] = 3;
+        if (badOob) dma[e.oob + 12] = 3;
         break;
     case 0x01001006:
         config(payload, length - 24, dst);
-        if (failConfig && dst == 0x6030) error = 7;
+        if (failConfig && dst == e.writer) error = 7;
         break;
     case 0x01001001:
     case 0x01001002:
@@ -196,23 +208,24 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
         if (op == 0x01001004) ++closes;
         if (op == 0x01001003 && loseStop) return 0;
         if (badOob)
-            check(payload, {0, 0, 0, 24, 1, 0x08001005, 8, 0, 1, 0x4004});
+            check(payload, {0, 0, 0, 24, 1, 0x08001005, 8, 0, 1, e.stream});
         else if (op == 0x01001003 || op == 0x01001004)
-            check(payload, {0, 0, 0, 32, 1, 0x08001005, 16, 0, 2, 0x4004, 0x4014});
+            check(payload, {0, 0, 0, 32, 1, 0x08001005, 16, 0, 2, e.stream, e.device});
         else
-            check(payload, {0, 0, 0, 32, 1, 0x08001005, 16, 0, 2, 0x4014, 0x4004});
+            check(payload, {0, 0, 0, 32, 1, 0x08001005, 16, 0, 2, e.device, e.stream});
         break;
     case 0x0100100d:
-        assert(dst == 1 && length == 44 && word(payload, 0) == handle);
+        assert(dst == 1 && length == 44 && word(payload, 0) == e.map);
         ++unmaps;
         if (failUnmap) error = 5;
         break;
     case 0x0400100a: {
-        assert(dst == 0x6030 && length == 68);
+        assert(dst == e.writer && length == 68);
         if (failSend) return -1;
         const auto addr = word(payload, 0);
-        assert(addr >= iova && addr - iova < 8 * 1920 && (addr - iova) % 1920 == 0);
-        check(payload, {addr, 1, handle, 1920, 0, 0, 0xff00, 0, 0, 0, 0});
+        const auto base = iova + e.offset;
+        assert(addr >= base && addr - base < 8 * 1920 && (addr - base) % 1920 == 0);
+        check(payload, {addr, 1, e.map, 1920, 0, 0, 0xff00, 0, 0, 0, 0});
         assert(!memcmp(dma + (addr - iova), samples, 1920));
         writes[submitted++ % 16] = {id, addr};
         return 0;
@@ -225,6 +238,67 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     reply(dst + 1, src, id, 0x02001005, {op, 99});
     reply(dst, src, id, 0x02001005, {op, error});
     return 0;
+}
+
+static void finishPort(unsigned index, fixture::Period period, unsigned error = 0) {
+    const auto &e = fixture::expected[index];
+    fixture::reply(e.writer, e.port, period.id, 0x05001004,
+                   {period.address, 1, e.map, error, 0, 0, 0, 0});
+}
+
+static void coexistence() {
+    using namespace fixture;
+    assert(qcom_macos_reach_open_port(3, dma, iova) == -EINVAL);
+    assert(qcom_macos_reach_start_port(3) == -EINVAL);
+    assert(qcom_macos_reach_close_port(3) == -EINVAL);
+    Period pending[3] = {};
+    for (unsigned i : {2, 0, 1}) {
+        selected = i;
+        assert(!qcom_macos_reach_open_port(i, dma, iova));
+        assert(!qcom_macos_reach_start_port(i));
+        samples[0] = int16_t(100 + i);
+        assert(!qcom_macos_reach_write_port(i, samples, 480));
+        pending[i] = writes[(submitted - 1) % 16];
+        assert(pending[i].address == iova + expected[i].offset);
+    }
+    assert(registrations == 1);
+    for (unsigned i : {0, 1, 2}) assert((word(dma + expected[i].offset, 0) & 0xffff) == 100 + i);
+
+    // The wrong remote writer, reply port, handle or ring must not consume
+    // a slot, even with the right token. Complete DP1 before HDMI and DP0.
+    finishPort(1, pending[0]);
+    reply(0x6010, 0x10000001, pending[0].id, 0x05001004,
+          {pending[0].address, 1, 0x120, 0, 0, 0, 0, 0});
+    finishPort(1, pending[1]);
+    assert(!qcom_macos_reach_wait_port(1, 0));
+    assert(qcom_macos_reach_completed_port(1) == 1);
+    assert(!qcom_macos_reach_completed_port(0) && !qcom_macos_reach_completed());
+    selected = 0;
+    assert(!qcom_macos_reach_stop_port(0) && !qcom_macos_reach_close_port(0));
+    finishPort(2, pending[2]);
+    assert(qcom_macos_reach_completed() == 1);
+
+    assert(!qcom_macos_reach_open_port(0, dma, iova) && !qcom_macos_reach_start_port(0));
+    assert(!qcom_macos_reach_write_port(0, samples, 480));
+    const Period current = writes[(submitted - 1) % 16];
+    assert(current.address == pending[0].address);
+    finishPort(0, pending[0]);
+    assert(!qcom_macos_reach_completed_port(0));
+    finishPort(0, current, 4);
+    assert(qcom_macos_reach_error_port(0) == -EIO);
+    assert(!qcom_macos_reach_close_port(0));
+
+    selected = 1;
+    for (unsigned slot = 0; slot < 8; ++slot) assert(!qcom_macos_reach_write_port(1, samples, 480));
+    assert(qcom_macos_reach_write_port(1, samples, 480) == 1);
+    selected = 2;
+    assert(!qcom_macos_reach_write(samples, 480));
+    complete(writes[(submitted - 1) % 16]);
+    assert(qcom_macos_reach_completed() == 2);
+    selected = 1;
+    assert(!qcom_macos_reach_close_port(1));
+    selected = 2;
+    assert(!qcom_macos_reach_shutdown());
 }
 
 int main(int argc, char **argv) {
@@ -254,10 +328,20 @@ int main(int argc, char **argv) {
             assert(opens == unsigned(!loseMap));
         } else {
             assert(!strcmp(argv[1], "disconnect"));
-            assert(!qcom_macos_reach_init(dma, iova) && !qcom_macos_reach_start());
+            for (unsigned i : {2, 1, 0}) {
+                selected = i;
+                assert(!qcom_macos_reach_open_port(i, dma, iova));
+                assert(!qcom_macos_reach_start_port(i));
+                assert(!qcom_macos_reach_write_port(i, samples, 480));
+            }
             client.state(nullptr, 0);
             client.state(nullptr, 1);
-            assert(qcom_macos_reach_write(samples, 480) == -ENOTCONN);
+            for (unsigned i : {0, 1, 2}) {
+                finishPort(i, writes[2 - i]);
+                assert(qcom_macos_reach_error_port(i) == -ENOTCONN);
+                assert(qcom_macos_reach_write_port(i, samples, 480) == -ENOTCONN);
+                assert(!qcom_macos_reach_completed_port(i));
+            }
             assert(qcom_macos_reach_shutdown() < 0 && !unmaps);
         }
         printf("PASS AudioReach %s\n", argv[1]);
@@ -326,5 +410,6 @@ int main(int argc, char **argv) {
     assert(qcom_macos_reach_shutdown() < 0 && closes == 2 && unmaps == 2);
     failUnmap = false;
     assert(!qcom_macos_reach_shutdown() && closes == 2 && unmaps == 3);
-    puts("PASS Q8B MultiMedia4 to DP2, 10000 periods, queue ownership, restart and teardown");
+    coexistence();
+    puts("PASS Q8B MultiMedia2/3/4 to DP0/1/2, 10000 periods, isolated queues, restart and teardown");
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Q8B MDSS0 DP2 -> CH7218A. Register layout and packet formats follow Linux
-// v7.0 msm/dp/{dp_reg.h,dp_audio.c,dp_utils.c}, dispcc-sc8280xp and phy-qcom-edp.
+// Q8B MDSS0 DP0/1 -> USB-C, DP2 -> CH7218A. Register layout and packet
+// formats from Linux v7.0 msm/dp/{dp_reg.h,dp_audio.c,dp_utils.c}.
 #include "RadxaQ8BDpAudio.h"
 #include <stdint.h>
 #include <sys/errno.h>
@@ -8,12 +8,26 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/thread.h>
 #endif
 
 namespace {
 constexpr unsigned pageBytes = 0x4000;
-constexpr unsigned dpBase = 0x0ae9a000, pllBase = 0x0aec2000, dispBase = 0x0af00000;
-constexpr unsigned link = 0x400; // Third reg range in displayport-controller@ae9a000.
+constexpr unsigned dispBase = 0x0af00000, link = 0x400;
+
+// sc8280xp.dtsi and dispcc-sc8280xp.c, MDSS0 only. The two USB43DP PHYs
+// use qmp_combo_offsets_v5.dp_serdes (+0x2000). Their
+// HSCLK_SEL table is qmp_v4_dp_serdes_tbl_{rbr,hbr,hbr2,hbr3} in
+// phy-qcom-qmp-combo.c. DP2 has the separate phy-qcom-edp.c PLL.
+struct Layout {
+    unsigned controller, serdes, aux, linkClock, linkInterface, pixel;
+};
+constexpr Layout layouts[] = {
+    {0x0ae90000, 0x088eb000 + 0x2000, 0x206c, 0x205c, 0x2060, 0x2070},
+    {0x0ae98000, 0x08903000 + 0x2000, 0x20a0, 0x2084, 0x2088, 0x2078},
+    {0x0ae9a000, 0x0aec2000,          0x20a4, 0x2090, 0x2094, 0x207c}
+};
+static_assert(sizeof layouts / sizeof *layouts == RADXA_Q8B_DP_OUTPUTS);
 
 struct Window {
     IOMemoryMap *mapping;
@@ -56,7 +70,6 @@ struct Window {
     }
 };
 
-Window disp, dp, pll;
 IOLock *audioGate;
 
 // The board service is resident. Publish one mutex even on concurrent first opens.
@@ -97,7 +110,7 @@ struct Field {
     uint32_t mask = ~0u;
     uint32_t saved = 0;
 };
-Field fields[] = {
+constexpr Field packetFields[] = {
     {sdp, audioPackets, audioPackets}, {sdp2, 0, 3},
     {0x240, pair(0, 2)},    {0x244, pair(0, 1)},       // stereo
     {0x230, pair(0, 1)},    {0x234, pair(0x17, 0x44)}, // timestamp
@@ -106,24 +119,41 @@ Field fields[] = {
     {0x290, pair(0, 6)},    {isrcHigh, 0},             // preserve ISRC HB3
     {acr, 0}, {levels, 0, 0x1f}, {audioCfg, 1, 1}
 };
-unsigned applied;
-bool running;
-int result;
-unsigned failedReg;
-
 struct Sample {
     uint32_t version, clocks, hs, mhz, lanes, ctrl, ready;
     uint32_t targetAcr;
     uint32_t cfg, status, recovery, packets, sources, thresholds;
-} last;
+};
+
+struct Packetizer {
+    Window disp, dp, pll;
+    const Layout *layout;
+    Field fields[sizeof packetFields / sizeof *packetFields];
+    Sample last;
+    unsigned connection, serial;
+    unsigned applied, failedReg;
+    bool running;
+    int result;
+
+    bool clocksOn(Sample &s) const;
+    void readAudio(Sample &s) const;
+    int inspect(Sample &s) const;
+    bool matches(const Field &f, uint32_t value);
+    bool update(const Field &f, uint32_t current, uint32_t value);
+    int restore();
+    int start(const Layout &hw);
+    void closeIfIdle();
+};
+Packetizer outputs[RADXA_Q8B_DP_OUTPUTS] = {};
 
 // Read-only check. An unclocked access to LINK or the PHY can hang the NoC.
-bool clocksOn(Sample &s) {
+bool Packetizer::clocksOn(Sample &s) const {
     s.clocks = 0;
     uint32_t power = disp.read(0x3000);
     if (power == ~0u || !(power & (1u << 31))) return false;
     s.clocks = 1;
-    constexpr unsigned branches[] = {0x20bc, 0x20a4, 0x2090, 0x2094, 0x207c, 0x200c};
+    const unsigned branches[] = {0x20bc, layout->aux, layout->linkClock, layout->linkInterface,
+                                 layout->pixel, 0x200c};
     unsigned bit = 2;
     for (unsigned offset : branches) {
         uint32_t cbcr = disp.read(offset);
@@ -132,13 +162,13 @@ bool clocksOn(Sample &s) {
         bit <<= 1;
     }
     if (s.clocks != bit - 1) return false;
-    uint32_t ready = pll.read(0x178); // QSERDES v4 COM_C_READY_STATUS
+    uint32_t ready = pll.read(0x178); // QSERDES v4/v5 COM_C_READY_STATUS
     if (ready == ~0u || !(ready & 1)) return false;
     s.clocks |= bit;
     return true;
 }
 
-void readAudio(Sample &s) {
+void Packetizer::readAudio(Sample &s) const {
     s.cfg = dp.read(link + audioCfg);
     s.status = dp.read(link + audioStatus);
     s.recovery = dp.read(link + acr);
@@ -149,12 +179,13 @@ void readAudio(Sample &s) {
 
 // Use the running PHY's divider and controller lane count. The DTS lists
 // capabilities only. No AUX transaction or write to the video state machine.
-int inspect(Sample &s) {
+int Packetizer::inspect(Sample &s) const {
     if (!clocksOn(s)) return -EAGAIN;
     s.version = dp.read(0);
     if ((s.version >> 28) != 1) return -ENODEV;
     s.ctrl = dp.read(link);
     s.ready = dp.read(link + 0x40);
+    // Linux msm/dp/dp_reg.h, DP_MAINLINK_CTRL_MST_ACTIVE.
     constexpr unsigned enabled = 1, reset = 2, mst = 1u << 8;
     if ((s.ctrl & (enabled | reset | mst)) != enabled || !(s.ready & 1) || s.ready == ~0u)
         return -ENXIO;
@@ -174,13 +205,13 @@ int inspect(Sample &s) {
     return -EINVAL;
 }
 
-bool matches(const Field &f, uint32_t value) {
+bool Packetizer::matches(const Field &f, uint32_t value) {
     if (((dp.read(link + f.reg) ^ value) & f.mask) == 0) return true;
     failedReg = f.reg;
     return false;
 }
 
-bool update(const Field &f, uint32_t current, uint32_t value) {
+bool Packetizer::update(const Field &f, uint32_t current, uint32_t value) {
     uint32_t next = (current & ~f.mask) | (value & f.mask);
     if (current == next) return true;
     dp.write(link + f.reg, next);
@@ -189,7 +220,7 @@ bool update(const Field &f, uint32_t current, uint32_t value) {
 
 // Disable first. If a write sticks, retain the mapping and undo position
 // for a later stop. Never restore packet headers under a running engine.
-int restore() {
+int Packetizer::restore() {
     running = false;
     if (!clocksOn(last)) return -EAGAIN;
     while (applied) {
@@ -204,12 +235,13 @@ int restore() {
     return 0;
 }
 
-int start() {
+int Packetizer::start(const Layout &hw) {
     if (applied && !running) return -EBUSY;
     failedReg = 0;
     if (!running) {
         last = {};
-        if (!disp.open(dispBase) || !dp.open(dpBase) || !pll.open(pllBase)) return -ENOMEM;
+        layout = &hw;
+        if (!disp.open(dispBase) || !dp.open(hw.controller) || !pll.open(hw.serdes)) return -ENOMEM;
     }
     Sample now = {};
     int rc = inspect(now);
@@ -223,7 +255,9 @@ int start() {
     last = now;
     if (rc) return rc;
     if (last.cfg & 1) return -EBUSY;
-    for (Field &f : fields) {
+    for (const Field &setting : packetFields) {
+        Field &f = fields[applied];
+        f = setting;
         f.saved = dp.read(link + f.reg);
         if (f.reg == isrcHigh) f.value = pair(0x0f, uint8_t(f.saved >> 16));
         if (f.reg == acr) f.value = last.targetAcr;
@@ -239,60 +273,154 @@ int start() {
     return 0;
 }
 
-void closeIfIdle() {
+void Packetizer::closeIfIdle() {
     if (applied) return;
     pll.close();
     dp.close();
     disp.close();
 }
+
+// CTA-861 Basic Audio or an explicit LPCM SAD for the format this card
+// actually sends. See Linux drm_edid.c and snd_hdmi_eld_update_pcm_info().
+bool validBlock(const uint8_t *block) {
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 128; ++i) sum += block[i];
+    return sum == 0;
+}
+
+bool supportsPcm(const uint8_t *cta) {
+    if (cta[0] != 2 || cta[1] < 2 || !validBlock(cta)) return false;
+    const unsigned end = cta[2];
+    if (end && (end < 4 || end > 127)) return false;
+    if (cta[3] & 0x40) return true;
+    if (cta[1] < 3) return false;
+    for (unsigned pos = 4; pos < end;) {
+        const uint8_t header = cta[pos++];
+        const unsigned bytes = header & 31;
+        if (bytes > end - pos) return false;
+        if ((header >> 5) == 1 && bytes % 3 == 0) {
+            for (unsigned i = pos; i < pos + bytes; i += 3) {
+                const uint8_t *sad = cta + i;
+                if ((sad[0] >> 3) == 1 && (sad[0] & 7) >= 1 &&
+                    (sad[1] & 4) && (sad[2] & 1)) return true;
+            }
+        }
+        pos += bytes;
+    }
+    return false;
+}
 } // namespace
 
-extern "C" int radxa_q8b_dp_audio_start(void) {
+extern "C" bool radxa_q8b_dp_audio_supported(const uint8_t *edid, unsigned bytes) {
+    constexpr uint8_t header[] = {0, 255, 255, 255, 255, 255, 255, 0};
+    if (!edid || bytes < 256 || !validBlock(edid)) return false;
+    for (unsigned i = 0; i < sizeof header; ++i)
+        if (edid[i] != header[i]) return false;
+    for (unsigned i = 1; i <= edid[126] && i < bytes / 128; ++i)
+        if (supportsPcm(edid + i * 128)) return true;
+    return false;
+}
+
+extern "C" unsigned radxa_q8b_dp_audio_connection(unsigned index) {
+    if (index == RADXA_Q8B_DP_HDMI) return 1; // Firmware-owned, checked at each start.
+    if (index >= RADXA_Q8B_DP_OUTPUTS) return 0;
+    return __atomic_load_n(&outputs[index].connection, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void radxa_q8b_dp_audio_link(unsigned index, bool active) {
+    if (index >= RADXA_Q8B_DP_HDMI) return;
+    IOLock *lock = audioLock();
+    if (!lock) return;
+    Packetizer &out = outputs[index];
+    IOLockLock(lock);
+    if (active) {
+        if (!radxa_q8b_dp_audio_connection(index)) {
+            if (++out.serial == 0) ++out.serial;
+            __atomic_store_n(&out.connection, out.serial, __ATOMIC_RELEASE);
+        }
+    } else {
+        // Revoke future starts first. The worker retires writes and stops
+        // LPASS before waking us. Sleep releases the gate for all three ports.
+        __atomic_store_n(&out.connection, 0u, __ATOMIC_RELEASE);
+        while (out.running) IOLockSleep(lock, &out, THREAD_UNINT);
+        if (out.applied) {
+            // Last restore opportunity before the display owner cuts clocks.
+            // An old snapshot must never be written into a retrained link.
+            out.result = out.restore();
+            out.applied = 0;
+            out.closeIfIdle();
+        }
+    }
+    IOLockUnlock(lock);
+}
+
+extern "C" int radxa_q8b_dp_audio_start_port(unsigned index, unsigned connection) {
+    if (index >= RADXA_Q8B_DP_OUTPUTS) return -EINVAL;
     IOLock *lock = audioLock();
     if (!lock) return -ENOMEM;
     IOLockLock(lock);
-    int rc = start();
-    result = rc;
-    closeIfIdle();
-    IOLockUnlock(lock);
-    return rc;
-}
-
-extern "C" int radxa_q8b_dp_audio_stop(void) {
-    IOLock *lock = __atomic_load_n(&audioGate, __ATOMIC_ACQUIRE);
-    if (!lock) return 0;
-    IOLockLock(lock);
-    int rc = 0;
-    if (applied) {
-        failedReg = 0;
-        rc = restore();
-        result = rc;
-        closeIfIdle();
+    int rc = -ENOTCONN;
+    if (connection && connection == radxa_q8b_dp_audio_connection(index)) {
+        Packetizer &out = outputs[index];
+        rc = out.start(layouts[index]);
+        out.result = rc;
+        out.closeIfIdle();
     }
     IOLockUnlock(lock);
     return rc;
 }
 
-extern "C" void radxa_q8b_dp_audio_status(char *row, unsigned cap) {
-    if (!row || !cap) return;
+extern "C" int radxa_q8b_dp_audio_stop_port(unsigned index) {
+    if (index >= RADXA_Q8B_DP_OUTPUTS) return -EINVAL;
+    IOLock *lock = __atomic_load_n(&audioGate, __ATOMIC_ACQUIRE);
+    if (!lock) return 0;
+    IOLockLock(lock);
+    Packetizer &out = outputs[index];
+    int rc = 0;
+    if (out.applied) {
+        out.failedReg = 0;
+        rc = out.restore();
+        out.result = rc;
+        out.closeIfIdle();
+        IOLockWakeup(lock, &out, false);
+    }
+    IOLockUnlock(lock);
+    return rc;
+}
+
+extern "C" void radxa_q8b_dp_audio_status_port(unsigned index, char *row, unsigned cap) {
+    if (!row || !cap || index >= RADXA_Q8B_DP_OUTPUTS) return;
     IOLock *lock = __atomic_load_n(&audioGate, __ATOMIC_ACQUIRE);
     Sample s = {};
     unsigned state = 0, fault = 0;
     int rc = 0;
     if (lock) {
         IOLockLock(lock);
-        state = running ? 1 : applied ? 2 : 0;
-        rc = result;
-        fault = failedReg;
-        if (applied) {
-            int live = inspect(s);
+        const Packetizer &out = outputs[index];
+        state = out.running ? 1 : out.applied ? 2 : 0;
+        rc = out.result;
+        fault = out.failedReg;
+        if (out.applied && radxa_q8b_dp_audio_connection(index)) {
+            int live = out.inspect(s);
             if (!rc) rc = live;
         } else {
-            s = last;
+            s = out.last;
         }
         IOLockUnlock(lock);
     }
     snprintf(row, cap, "dp=%x/%d/%u/%x clk=%x/%x/%u/%u rb=%x/%x/%x/%x/%x/%x/%x/%x",
              s.version, rc, state, fault, s.clocks, s.hs, s.mhz, s.lanes, s.ctrl, s.ready,
              s.cfg, s.status, s.recovery, s.packets, s.sources, s.thresholds);
+}
+
+extern "C" int radxa_q8b_dp_audio_start(void) {
+    return radxa_q8b_dp_audio_start_port(RADXA_Q8B_DP_HDMI, radxa_q8b_dp_audio_connection(RADXA_Q8B_DP_HDMI));
+}
+
+extern "C" int radxa_q8b_dp_audio_stop(void) {
+    return radxa_q8b_dp_audio_stop_port(RADXA_Q8B_DP_HDMI);
+}
+
+extern "C" void radxa_q8b_dp_audio_status(char *row, unsigned cap) {
+    radxa_q8b_dp_audio_status_port(RADXA_Q8B_DP_HDMI, row, cap);
 }

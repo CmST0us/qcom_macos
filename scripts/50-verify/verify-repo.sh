@@ -146,6 +146,14 @@ mkdir -p "$BUILD_DIR/adreno"
   -o "$BUILD_DIR/adreno/test-dp-audio"
 "$BUILD_DIR/adreno/test-dp-audio"
 audio_src="$REPO_ROOT/third_party/UniXNU-sheng/package"
+"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror -pthread "$BOARD_DIR/scripts/test_radxa_q8b_usb_device.cpp" \
+  -o "$BUILD_DIR/adreno/test-usb-device"
+"$BUILD_DIR/adreno/test-usb-device"
+for part in session policy phy dp mirror; do
+  "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I"$audio_src" \
+    "$BOARD_DIR/scripts/test_radxa_q8b_typec_$part.cpp" -o "$BUILD_DIR/adreno/test-typec-$part"
+  "$BUILD_DIR/adreno/test-typec-$part"
+done
 for part in ShengGpr ShengAudioReach; do
   "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$audio_src/$part.c" -o "$BUILD_DIR/adreno/$part.o" -c
 done

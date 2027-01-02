@@ -58,7 +58,8 @@ class BoardConfigTests(unittest.TestCase):
         self.path.write_text(neutral)
         cfg = board_config.parse_kv_config(self.path)
         old = board_config.parse_kv_config(CONFIGS / board_config.LEGACY_RESIDENT)
-        expected = dict(old, QCOM_MACOS_TARGET_NAME=board_config.RESIDENT_NAME, QCOM_MACOS_NETWORK="1", QCOM_MACOS_BLUETOOTH="1")
+        expected = dict(old, QCOM_MACOS_TARGET_NAME=board_config.RESIDENT_NAME, QCOM_MACOS_NETWORK="1",
+                        QCOM_MACOS_BLUETOOTH="1", QCOM_MACOS_TYPEC="1", QCOM_MACOS_DISPLAY_AUDIO="1")
         self.assertEqual(board_config.ufs_config(cfg), expected)
         self.assertNotIn("QCOM_MACOS_SECTOR_SIZE", cfg)
         for field in ("QCOM_MACOS_FLASH_METHOD", "QCOM_MACOS_UFS_LAYOUT", "QCOM_MACOS_LUN0_TOTAL_SECTORS"):

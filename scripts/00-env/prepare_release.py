@@ -13,6 +13,7 @@ SCRIPTS = ROOT / "scripts"
 sys.path[:0] = [str(SCRIPTS / name) for name in ("00-env", "lib", "20-kernel")]
 
 import adreno_firmware
+import adsp_firmware
 import dependencies
 import iris_firmware
 import installer_tool_sources
@@ -148,7 +149,12 @@ def main():
         raise ValueError("请在 macOS 上使用 Python 3.11+ 运行准备命令，推荐 QCOM_MACOS_PYTHON=python3.13")
     os.chdir(ROOT)
     downloads = Path(os.environ.get("QCOM_MACOS_DL_DIR") or ROOT / "dl").resolve()
-    import_files(args.firmware_dir, downloads, board_files(args.transport))
+    inputs = board_files(args.transport)
+    adsp = Path("q8b-audio") / adsp_firmware.NAME
+    if (args.firmware_dir / adsp).is_file():
+        inputs[adsp] = adsp_firmware.SHA256
+    import_files(args.firmware_dir, downloads, inputs)
+    adsp_firmware.stage(downloads / adsp)
     dependencies.prepare_dependencies()
     if args.transport != "tcp":
         prepare_edl()

@@ -561,6 +561,7 @@ extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int reboot_kernel(int howto, char *message);
 extern void radxa_q8b_usb_shutdown(void);
+extern void radxa_q8b_typec_shutdown(void) __attribute__((weak_import));
 extern void qcom_macos_radio_shutdown(void) __attribute__((weak_import));
 extern void qcom_macos_console_radio_stop(void) __attribute__((weak_import));
 extern void radxa_q8b_gpu_shutdown(void) __attribute__((weak_import));
@@ -569,6 +570,8 @@ extern void radxa_q8b_audio_shutdown(void) __attribute__((weak_import));
 // The orderly reboot of autoreset-clean (below): RB_AUTOBOOT, not RB_QUICK, so every process gets SIGTERM before the restart.
 static void clean_reboot(void *arg, wait_result_t result) {
   (void)arg; (void)result;
+  // Drain USB-C display audio while AudioReach can still acknowledge it.
+  if (&radxa_q8b_typec_shutdown) radxa_q8b_typec_shutdown();
   if (&radxa_q8b_audio_shutdown) radxa_q8b_audio_shutdown();
   if (&qcom_macos_radio_shutdown) {
     qcom_macos_radio_shutdown();
@@ -1014,6 +1017,7 @@ extern unsigned radxa_q8b_dpu_pixels(char *, unsigned, unsigned *) __attribute__
 extern void radxa_q8b_dpu_pixels_commit(unsigned) __attribute__((weak_import));
 extern unsigned qcom_macos_input_status(char *, unsigned);
 extern unsigned radxa_q8b_usb_status(char *, unsigned);
+extern unsigned radxa_q8b_typec_status(unsigned, char *, unsigned) __attribute__((weak_import));
 extern unsigned qcom_macos_radio_status(char *, unsigned) __attribute__((weak_import));
 extern unsigned radxa_q8b_gpu_status(char *, unsigned) __attribute__((weak_import));
 extern void radxa_q8b_gpu_test_process(int, int, unsigned) __attribute__((weak_import));
@@ -1330,6 +1334,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
     if (has_dpu && vblank[0]) at = put(out, at, cap, vblank, sizeof vblank);
     if (qcom_macos_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (radxa_q8b_usb_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (&radxa_q8b_typec_status) {
+      for (unsigned i = 0; i < 2; ++i)
+        if (radxa_q8b_typec_status(i, row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    }
     if (&qcom_macos_radio_status && qcom_macos_radio_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (&radxa_q8b_gpu_status && radxa_q8b_gpu_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
     if (radxa_q8b_uart_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);

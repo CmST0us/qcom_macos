@@ -11,7 +11,9 @@
 // mappings until confirm succeeds, including across timeouts and GOP recovery.
 struct RadxaQ8BDpuPipe {
     static constexpr uint32_t sspp = 0x9000, ctl = 0x18000, lm = 0x47000, intf = 0x3b000;
-    static constexpr uint32_t gop = 0xc6200000, stride = 7680, bytes = stride * 1080;
+    static constexpr uint32_t width = 1920, height = 1080, size = (height << 16) | width;
+    static constexpr uint32_t gop = 0xc6200000, stride = width * 4, bytes = stride * height;
+    static constexpr uint32_t bgra = 0x237ff, unpack = 0x03020001, pixelExtension = 1u << 31;
     static constexpr uint32_t flushMask = 1u << 2; // VIG0..3 use bits 0, 1, 2, 18.
     enum Phase : unsigned {
         Cold, Version, Route, Layout, Link, Address, Busy, WaitingFrame, Ready, Submitted
@@ -46,6 +48,15 @@ struct RadxaQ8BDpuPipe {
         running = true;
         phase = Ready;
         return true;
+    }
+
+    // A hot-plug can land between almost every pair of IRQs during motion.
+    // Join the already fenced, mapped submission without consuming its edge.
+    template<class IO>
+    bool canMirror(IO &io, uint32_t address) const {
+        if (!running || !current || address != (pending ? pending : current)) return false;
+        RadxaQ8BDpuPipe sample;
+        return sample.matches(io, address, pending != 0);
     }
 
     // Only pass a prepared full-frame display IOVA, never a GPU VA or a CPU PA.
@@ -146,7 +157,7 @@ private:
     }
 
     template<class IO>
-    bool matches(IO &io, uint32_t source) {
+    bool matches(IO &io, uint32_t source, bool allowPosted = false) {
         phase = Version;
         if (io.read(0) != 0x80000000 || io.read(0x1000) != 0x80000000) return false;
 
@@ -166,11 +177,10 @@ private:
 
         // One unscaled, non-secure, linear plane, B,G,R,A in memory.
         phase = Layout;
-        constexpr uint32_t size = (1080u << 16) | 1920u;
         if (io.read(lm + 4) != size || io.read(sspp) != size || io.read(sspp + 8) ||
             io.read(sspp + 0x0c) != size || io.read(sspp + 0x10) ||
-            io.read(sspp + 0x24) != stride || io.read(sspp + 0x30) != 0x237ff ||
-            io.read(sspp + 0x34) != 0x03020001 || io.read(sspp + 0x38) != 0x80000000 ||
+            io.read(sspp + 0x24) != stride || io.read(sspp + 0x30) != bgra ||
+            io.read(sspp + 0x34) != unpack || io.read(sspp + 0x38) != pixelExtension ||
             io.read(sspp + 0x70) || io.read(sspp + 0x170)) return false;
 
         // This GOP reports COUNT_EN=0 while FRAME_COUNT advances at 60 Hz.
@@ -184,7 +194,7 @@ private:
         if (io.read(sspp + 0x14) != source) return false;
         phase = Busy;
         flush = io.read(ctl + 0x18);
-        if (flush & flushMask) return false;
+        if (flush == UINT32_MAX || (!allowPosted && (flush & flushMask))) return false;
         frame = io.read(intf + 0xac);
         phase = Link;
         return active(io);

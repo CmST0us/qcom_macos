@@ -17,6 +17,12 @@ unsigned radxa_q8b_dpu_generation();
 bool radxa_q8b_dpu_vblank_active();
 bool radxa_q8b_dpu_shutdown();
 
+// Sleepable DP worker, index 0 or 1. Train SST, configure 1080p60 RGB888,
+// wide bus (PIXEL0 = 74.25 MHz) and request SEND_VIDEO before enabling.
+// Disable before losing LINK, PIXEL0 or MDSS power, including on failed
+// enable. A false disable retains ownership and requires a clocked retry.
+bool radxa_q8b_typec_mirror(unsigned index, bool enable);
+
 // Called under the display work loop for a validated full-screen swap.
 // 1 confirmed, 2 queued on INTF6, 0 permits the firmware presenter.
 // kRadxaQ8BDpuQuiesced declines the request. Other negatives are errors and

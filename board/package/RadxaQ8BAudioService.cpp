@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Diagnostic, output-only ShengAudioAbi endpoint. The board owns playback timing.
+// Output-only ShengAudioAbi endpoint. The board owns playback timing.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
@@ -21,7 +21,6 @@ constexpr unsigned kFrames = SHENG_AUDIO_RING_FRAMES;
 constexpr size_t kFrameBytes = kChannels * sizeof(int16_t);
 constexpr size_t kRingBytes = kFrames * sizeof(RadxaQ8BAudioSlot);
 constexpr uint64_t kTicks = 24000000 / SHENG_AUDIO_RATE;
-constexpr unsigned kHardwareOnline = 1u << 5;
 static_assert(kChannels == 2 && kTicks == 500 && SHENG_AUDIO_RATE == 48000);
 
 // One writer. A new connection gets fresh pages even if old mappings survive close.
@@ -48,7 +47,8 @@ struct Counters {
 IOLock audioLock;
 Playback *writer;
 uint64_t anchor;
-bool serviceReady, online, running;
+bool serviceReady, running;
+unsigned onlineRoutes;
 Counters totals;
 enum class Phase : unsigned {
     None, Requested, Signed, Platform, Identified, Initialized, Attached,
@@ -81,7 +81,8 @@ bool audioHost(task_t task, bool opening = false) {
 
 void publishState() {
     unsigned state = ShengAudioOutputReady;
-    if (__atomic_load_n(&online, __ATOMIC_ACQUIRE)) state |= kHardwareOnline;
+    const unsigned routes = __atomic_load_n(&onlineRoutes, __ATOMIC_ACQUIRE);
+    if (routes) state |= RadxaQ8BAudioOnline | (routes << RadxaQ8BAudioRouteShift);
     if (__atomic_load_n(&running, __ATOMIC_RELAXED)) state |= ShengAudioOutputRunning;
     __atomic_store_n(&writer->control->state, state, __ATOMIC_RELEASE);
 }
@@ -323,7 +324,7 @@ OSDefineMetaClassAndStructors(RadxaQ8BAudio, IOService)
 OSDefineMetaClassAndStructors(RadxaQ8BAudioUserClient, IOUserClient)
 
 // Link the late object with __mod_init_func removed and the initializer above
-// globalized. Only the board's explicit diagnostic entry point calls this.
+// globalized. The board calls this once during its late probe.
 extern "C" int radxa_q8b_audio_service_start(void) {
     static bool attempted;
     if (__atomic_exchange_n(&attempted, true, __ATOMIC_ACQ_REL))
@@ -370,8 +371,8 @@ extern "C" unsigned radxa_q8b_audio_pull(int16_t *dest, unsigned frames, uint64_
     return result;
 }
 
-extern "C" void radxa_q8b_audio_online(bool enabled) {
-    if (__atomic_exchange_n(&online, enabled, __ATOMIC_ACQ_REL) == enabled) return;
+extern "C" void radxa_q8b_audio_routes(unsigned routes) {
+    if (__atomic_exchange_n(&onlineRoutes, routes, __ATOMIC_ACQ_REL) == routes) return;
     if (!__atomic_load_n(&serviceReady, __ATOMIC_ACQUIRE)) return;
     IOLockLock(&audioLock);
     if (writer) publishState();

@@ -1701,3 +1701,20 @@ QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模
 | 装机 EFI，发现进程名差异的版本 | `0acf30c8528cfdbe9f38b4460272a0abbd96844266e1746bdd0439e2b22a3851` |
 | 正式 EFI，含进程识别修正 | `f82d4c0566adc4afb6f6388f9de0d7a466e734538e3ee7a9ff5af3da6a03e0d1` |
 | QcomMacos-Installer.pyz | `1e6750ddb3ccee432ed369fc731e8f5722c8c38574ef7c4ab825760530ea6d31` |
+
+## 双 USB-C 数据、显示与音频
+
+2027-01-02，Radxa Dragon Q8B，macOS 27.3 `26C5035r`。[J15 与 J8](./hardware-inventory.md#双-usb-c-数据口)按端口独立处理插拔、方向、供电与数据角色。两路 DP 输出可镜像现有 1080p60 桌面，HDMI 和两路 DP 使用各自的音频队列。设备角色需要项目获配的 VID 和 PID。[连接和状态字段](./desktop-graphics-session.md#双-usb-c-的连接与显示)
+
+以 `9f7e07d` 为基线构建 `./unixnu build os-package verify-release --storage both --backend host`。常规包省略 USB 设备标识。台架包传入 `QCOM_MACOS_USB_DEVICE_ID=1209:0001`，这组[非唯一的私测编号](https://pid.codes/1209/0001/)仅用于内部测试。两份安装器已分别从归档核对 EFI 摘要，读取 FAT 内的设备树、内核、TrustCache 和 16 项运行组件，含显示音频 HAL。内核 SHA-256 均为 `5208fefa103070fc219e47554a10cb70283e3b8bed307e6f1bf0c3991ef90f15`。
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| 常规 Installer | 320,621,491 | `a893dcd1f2c02945e6433688b83b7a5b00dcdc2c0791f344c736d46a512eaf8c` |
+| 常规 EFI | 536,870,912 | `ee6094eac26f5a32cb9979f163bbbccb65f30553f66cf63e71495a77c82acb82` |
+| 台架 Installer | 320,621,522 | `cf0037cdeee5a4e395977bd1c2359c275e6e53bf6ac5b9a4ad60ceca00bf0662` |
+| 台架 EFI | 536,870,912 | `f4d16b2eebb67d5ec30ae457df1a27863eba5ce7537a459c40e2df94515cd160` |
+
+**软件验收。** 宿主用例覆盖 UCSI 与 PAN 通知、正反插、主机与设备切换、PHY 降速、DP 训练、双路锁存及拔插。三路 AudioReach 模拟 10,000 个周期。Python 共 1,293 项，按环境跳过 54 项，修正装机内核 ADSP 依赖的旧断言后定向复验通过。其余固件链接和 26 个 TLA+ 模型通过，[TypeCConnector](../specs/tla/TypeCConnector.tla) 遍历 32,800 个不同状态。补齐角色切换中断恢复和 UCSI 2.1 可选电压电流采样后，端口会话、策略、串口和源码顺序检查通过。
+
+**真机待验。** 尚需两口正反插、USB 3 存储读写、设备枚举、PD 电气测量、扩展坞并发、实际显示与扬声器输出。显示目前支持单流镜像，扩展桌面、MST 和 4K 输出待实现。

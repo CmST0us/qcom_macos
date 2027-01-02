@@ -20,6 +20,9 @@
 #include "QcomSmp2p.h"
 #include "ShengAdsp.h"
 #include "ShengScm.h"
+#ifdef QCOM_MACOS_BUILD_TYPEC
+#include "RadxaQ8BTypeCPolicy.h"
+#endif
 
 extern "C" {
 extern const unsigned char radxa_q8b_adsp_firmware[];
@@ -479,7 +482,7 @@ int copyImage() {
 // removes messages, so a pending head is stable while sending without a lock.
 IOLock *queueLock;
 ShengAdspChannel clients[QCOM_GLINK_MAX_CHANNELS];
-unsigned clientCount;
+unsigned clientCount, consumers;
 ShengAdspChannel *routerClient;
 QcomGlinkChannel *audioLink;
 uint32_t stoppedRxHead;
@@ -570,6 +573,9 @@ int bindClients() {
 }
 
 int startGlink() {
+#ifdef QCOM_MACOS_BUILD_TYPEC
+    radxa_q8b_typec_policy_start();
+#endif
     if (!routerClient) {
         const ShengAdspClient client = {routerState, routerReceive};
         routerClient = sheng_adsp_channel("IPCRTR", 1200, 8, 0, &client, nullptr);
@@ -620,6 +626,9 @@ int pump(bool &retry) {
 }
 
 int serviceLink() {
+#ifdef QCOM_MACOS_BUILD_TYPEC
+    uint64_t policyAt = 0;
+#endif
     const uint64_t end = deadline(5000);
     while (running()) {
         int rc = readSlave();
@@ -648,6 +657,14 @@ int serviceLink() {
         asm volatile("dmb osh" ::: "memory");
         rc = qcom_glink_poll(&glink);
         if (rc < 0) return rc;
+#ifdef QCOM_MACOS_BUILD_TYPEC
+        // AUX training and synchronous IOKit termination can both sleep.
+        // Keep the policy manager responsive on the GLINK worker itself.
+        if (mach_absolute_time() >= policyAt) {
+            radxa_q8b_typec_policy_poll();
+            policyAt = deadline(100);
+        }
+#endif
         bool retry = false;
         rc = pump(retry);
         if (rc) return rc;
@@ -850,9 +867,17 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     return 0;
 }
 
+// USB-C policy and AudioReach are independent clients of one PAS image.
 extern "C" void radxa_q8b_adsp_start(void) {
+    auto *lock = getLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    ++consumers;
     unsigned expected = Idle;
-    if (!__atomic_compare_exchange_n(&phase, &expected, Running, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    bool start = __atomic_compare_exchange_n(&phase, &expected, Running, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    IOLockUnlock(lock);
+    if (!start) return;
     stage(Thread);
     __atomic_store_n(&status.slave, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&status.link, 0u, __ATOMIC_RELAXED);
@@ -869,9 +894,16 @@ extern "C" void radxa_q8b_adsp_start(void) {
 }
 
 extern "C" void radxa_q8b_adsp_stop(void) {
+    auto *lock = __atomic_load_n(&queueLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    bool last = consumers && --consumers == 0;
     unsigned expected = Running;
-    if (__atomic_compare_exchange_n(&phase, &expected, Stopping, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        signalWorker();
+    bool stop = last && __atomic_compare_exchange_n(&phase, &expected, Stopping, false,
+                                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    IOLockUnlock(lock);
+    if (!last) return;
+    if (stop) signalWorker();
     if (__atomic_load_n(&owner, __ATOMIC_ACQUIRE) == current_thread()) return;
     const uint64_t end = deadline(6000);
     while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) == Stopping) {

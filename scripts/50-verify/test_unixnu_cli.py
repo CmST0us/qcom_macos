@@ -205,8 +205,11 @@ class UnixnuTests(unittest.TestCase):
             stage = next(row for row in plan["tasks"] if row["name"] == "stage")
             self.assertIn("--network", stage["command"])
             self.assertIn("--bluetooth", stage["command"])
+            self.assertIn("--typec", stage["command"])
+            self.assertIn("--display-audio", stage["command"])
             runtime = next(row for row in plan["tasks"] if row["name"] == "adreno-runtime")
             self.assertIn("--bluetooth", runtime["command"])
+            self.assertIn("--display-audio", runtime["command"])
             if storage != "both":
                 self.assertEqual(plan, json.loads(self.invoke("plan", storage + "-release",
                                                              "--backend", "docker", "--json")))

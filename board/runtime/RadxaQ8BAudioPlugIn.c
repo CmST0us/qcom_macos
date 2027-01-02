@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
-// Q8B diagnostic HAL output, adapted from UniXNU-sheng/hal/ShengAudioPlugIn.c.
+// Radxa Q8B HDMI and USB-C HAL output, adapted from UniXNU-sheng/hal/ShengAudioPlugIn.c.
 // CFPlugIn factory 7D6CF329-46EA-4C19-92F7-A644F1925D2F → RadxaQ8BAudioFactory.
 #include <CoreAudio/AudioHardware.h>
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -18,7 +18,7 @@
 #include "../../third_party/UniXNU-sheng/hal/ShengAudioVolume.h"
 
 enum { kPlugIn = kAudioObjectPlugInObject, kDevice, kStream, kVolume, kMute };
-enum { kDP2Online = 1u << 5, kTicksPerFrame = 500 };
+enum { kTicksPerFrame = 500 };
 #define QCOM_MACOS_BUNDLE "org.unixnu.RadxaQ8B.audio"
 #define QCOM_MACOS_UID QCOM_MACOS_BUNDLE ".output"
 #define GLOBAL(selector) { selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
@@ -54,7 +54,10 @@ static UInt32 endpointState(const ShengAudioControl *control) {
     if (!control) return 0;
     UInt32 state = __atomic_load_n(&control->state, __ATOMIC_ACQUIRE);
     if (!(state & ShengAudioOutputReady)) return 0;
-    return state & (ShengAudioOutputReady | kDP2Online);
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+    if (!(state & RadxaQ8BAudioOnline) || !(state & RadxaQ8BAudioRoutes)) return 0;
+#endif
+    return state & (ShengAudioOutputReady | RadxaQ8BAudioOnline | RadxaQ8BAudioRoutes);
 }
 
 static void unmap(io_connect_t connection, UInt32 type, void *address) {
@@ -131,7 +134,7 @@ static kern_return_t command(UInt32 selector) {
 
 static ULONG Release(void *self);
 
-// The service can appear after coreaudiod. The DP2 link can also change
+// The service can appear after coreaudiod. A display route can also change
 // independently of the endpoint. Notify outside gLock: the host may reenter.
 static void monitor(void *context) {
     (void)context;
@@ -287,7 +290,16 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
     bool input = address->mScope == kAudioObjectPropertyScopeInput;
     const ShengAudioControl *c = gControl;
     UInt32 state = endpointState(c);
-    bool hdmi = state & kDP2Online;
+    const UInt32 routes = state & RadxaQ8BAudioRoutes;
+    const bool dp = (routes & (RadxaQ8BAudioDP0 | RadxaQ8BAudioDP1)) != 0;
+    const bool hdmi = (routes & RadxaQ8BAudioDP2) != 0;
+    CFStringRef outputName = CFSTR("Radxa Q8B Display Audio");
+    if (routes == RadxaQ8BAudioDP0) outputName = CFSTR("Radxa Q8B USB-C 0");
+    if (routes == RadxaQ8BAudioDP1) outputName = CFSTR("Radxa Q8B USB-C 1");
+    if (routes == RadxaQ8BAudioDP2) outputName = CFSTR("Radxa Q8B HDMI");
+#ifndef QCOM_MACOS_DISPLAY_AUDIO
+    if (!routes) outputName = CFSTR("Radxa Q8B Audio Test");
+#endif
     if (address->mElement != kAudioObjectPropertyElementMain) {
         if ((object == kDevice || object == kStream) && !input &&
             selector == kAudioObjectPropertyElementName && address->mElement <= 2)
@@ -301,10 +313,10 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
         case kAudioObjectPropertyManufacturer: VALUE(CFStringRef, CFSTR("UniXNU"));
         case kAudioObjectPropertyCustomPropertyInfoList: return 0;
         case kAudioObjectPropertyName:
-            if (object == kPlugIn) VALUE(CFStringRef, CFSTR("Q8B Audio"));
+            if (object == kPlugIn) VALUE(CFStringRef, CFSTR("Radxa Q8B Audio"));
             if (object == kVolume) VALUE(CFStringRef, CFSTR("Volume"));
             if (object == kMute) VALUE(CFStringRef, CFSTR("Mute"));
-            VALUE(CFStringRef, hdmi ? CFSTR("Q8B HDMI") : CFSTR("Q8B Audio Test"));
+            VALUE(CFStringRef, outputName);
         case kAudioObjectPropertyOwnedObjects: {
             if (qualifierSize % sizeof(AudioClassID) || (qualifierSize && !qualifier))
                 return kAudioHardwareBadPropertySizeError;
@@ -339,8 +351,10 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
         switch (selector) {
             case kAudioDevicePropertyDeviceUID: VALUE(CFStringRef, CFSTR(QCOM_MACOS_UID));
             case kAudioDevicePropertyModelUID: VALUE(CFStringRef, CFSTR(QCOM_MACOS_BUNDLE ".model"));
-            case kAudioObjectPropertyModelName: VALUE(CFStringRef, hdmi ? CFSTR("Q8B HDMI") : CFSTR("Q8B Audio Test"));
-            case kAudioDevicePropertyTransportType: VALUE(UInt32, hdmi ? kAudioDeviceTransportTypeHDMI : kAudioDeviceTransportTypeVirtual);
+            case kAudioObjectPropertyModelName: VALUE(CFStringRef, outputName);
+            case kAudioDevicePropertyTransportType:
+                if (dp) VALUE(UInt32, kAudioDeviceTransportTypeDisplayPort);
+                VALUE(UInt32, hdmi ? kAudioDeviceTransportTypeHDMI : kAudioDeviceTransportTypeVirtual);
             case kAudioDevicePropertyRelatedDevices: VALUE(AudioObjectID, kDevice);
             case kAudioDevicePropertyIsHidden:
             case kAudioDevicePropertyClockDomain: VALUE(UInt32, 0);
@@ -393,7 +407,9 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
             case kAudioStreamPropertyDirection:
             case kAudioStreamPropertyLatency: VALUE(UInt32, 0);
             case kAudioStreamPropertyStartingChannel: VALUE(UInt32, 1);
-            case kAudioStreamPropertyTerminalType: VALUE(UInt32, hdmi ? kAudioStreamTerminalTypeHDMI : kAudioStreamTerminalTypeUnknown);
+            case kAudioStreamPropertyTerminalType:
+                if (dp) VALUE(UInt32, kAudioStreamTerminalTypeDisplayPort);
+                VALUE(UInt32, hdmi ? kAudioStreamTerminalTypeHDMI : kAudioStreamTerminalTypeUnknown);
             case kAudioStreamPropertyPhysicalFormat:
             case kAudioStreamPropertyVirtualFormat: VALUE(AudioStreamBasicDescription, kFormat);
             case kAudioStreamPropertyAvailablePhysicalFormats:

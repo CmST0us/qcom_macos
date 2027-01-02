@@ -20,9 +20,14 @@ adreno = os.getenv("QCOM_MACOS_BUILD_ADRENO") == "1"
 graphics_flags = ["-DQCOM_MACOS_BUILD_ADRENO=1"] if adreno else []
 radio = os.getenv("QCOM_MACOS_BUILD_RADIO") == "1"
 video = adreno and os.getenv("QCOM_MACOS_BUILD_VIDEO") == "1"
-audio = os.getenv("QCOM_MACOS_BUILD_AUDIO") == "1"
+typec = os.getenv("QCOM_MACOS_BUILD_TYPEC") == "1"
+display_audio = os.getenv("QCOM_MACOS_DISPLAY_AUDIO") == "1"
+audio = display_audio or os.getenv("QCOM_MACOS_BUILD_AUDIO") == "1"
+if typec:
+    graphics_flags.append("-DQCOM_MACOS_BUILD_TYPEC=1")
+if display_audio:
+    graphics_flags.append("-DQCOM_MACOS_DISPLAY_AUDIO=1")
 if audio:
-    require(video and radio and os.getenv("QCOM_MACOS_BOOT_BENCH") == "1", "Audio requires the NVMe commissioning profile")
     graphics_flags.append("-DQCOM_MACOS_BUILD_AUDIO=1")
 if os.getenv("QCOM_MACOS_BOOT_BENCH") == "1":
     require(adreno and video, "Commissioning requires the standalone Adreno + VPU build")
@@ -194,6 +199,12 @@ objects = [late, *relocated_bindings(OUT, "original", bindings)]
 sources = [KITS / name for name in ("RadxaQ8BDisplay.cpp", "QcomMacosSurface.cpp", "RadxaQ8BUart.cpp", "QcomMacosConsole.cpp")]
 if adreno:
     sources.append(KITS / "RadxaQ8BDpu.cpp")
+if typec:
+    sources.append(KITS / "RadxaQ8BTypeCDp.cpp")
+    if not adreno:
+        sources.append(KITS / "RadxaQ8BTypeCGop.cpp")
+if adreno or typec:
+    sources.append(KITS / "RadxaQ8BTypeCMirror.cpp")
 for source in sources:
     dest = OUT / (source.stem + ".o")
     compile_cpp(source, dest, graphics_flags)
@@ -233,9 +244,14 @@ objects.append(metal_late)
 hid_objects, hid_abi = build_input(OUT, BUILD, abi["kernelcache_sha256"], slide)
 objects.extend(hid_objects)
 sources.append(KITS / "QcomMacosInput.cpp")
-usb_objects, usb_abi = build_usb(OUT, BUILD, abi["kernelcache_sha256"], slide)
+usb_objects, usb_abi = build_usb(OUT, BUILD, abi["kernelcache_sha256"], slide, graphics_flags)
 objects.extend(usb_objects)
 sources.append(KITS / "RadxaQ8BUsb.cpp")
+if typec:
+    from radxa_q8b_usb_device import build_usb_device
+    device_objects, device_abi = build_usb_device(OUT, BUILD, abi["kernelcache_sha256"], slide)
+    objects.extend(device_objects)
+    sources.append(KITS / "RadxaQ8BUsbDevice.cpp")
 if adreno:
     from radxa_q8b_adreno import build_adreno
     objects.extend(build_adreno())
@@ -245,9 +261,9 @@ if radio:
 if video:
     from qcom_macos_video import build_video
     objects.extend(build_video())
-if audio:
-    from radxa_q8b_audio import build_audio
-    objects.extend(build_audio())
+if typec or audio:
+    from radxa_q8b_audio import build_adsp
+    objects.extend(build_adsp(graphics_flags, audio=audio, typec=typec, video=video, adreno=adreno))
 for obj in objects:
     member = obj.read_bytes()
     check_object(member, obj.name)
@@ -276,8 +292,10 @@ if radio:
     inputs.append(ROOT / "build/qcom-macos-radio/build-report.json")
 if video:
     inputs.append(ROOT / "build/radxa-q8b-video/build-report.json")
-if audio:
+if typec or audio:
     inputs.append(ROOT / "build/radxa-q8b-audio/build-report.json")
+if adreno or typec:
+    inputs += sorted((ROOT / "kits/RadxaQ8B").glob("RadxaQ8BTypeC*.h"))
 report = {
     "archive_sha256": digest(archive),
     "source_sha256": {str(path.relative_to(ROOT)): digest(path) for path in inputs},
@@ -286,5 +304,7 @@ report = {
     "hid_abi_sha256": digest(hid_abi),
     "usb_abi_sha256": digest(usb_abi),
 }
+if typec:
+    report["usb_device_abi_sha256"] = digest(device_abi)
 (OUT / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
 print(f"PASS: Q8B display ({len(slots)} slots, {len(bindings)} bindings, DPU={int(adreno)})")

@@ -43,10 +43,25 @@
 | PCIe3a | PARF `0x01c10000`，QMP `0x01c14000` | 双通道 Gen3 | Linux 域 `0004`，实测 8 GT/s × 2。DBI `0x34000000`，iATU `0x34001000`，ECAM `0x480000000`。两级 `1179:0623` 交换桥为 `01:00.0` 和 `02:03.0` |
 | TC9563 双口以太网 | `0004:03:00.0` 和 `.1`，`1179:0220` | XGMAC2，版本 `0x7630` | PF0/1 的 BAR0 分别为 `0x491400000`、`0x491410000`，BAR2 为 `0x491000000`、`0x491200000`，BAR4 为 `0x490000000`、`0x490800000`。两口共用 PF0 的地址转换表，主机 DMA 为 36 位 |
 | 两颗 QCA8081 | PHY ID `0x004dd101` | 各自 MDIO 地址 `0x1c` | SGMII，复位分别接 TC9563 的 GPIO 0、1。Ubuntu 7.0.11+ 对照中 `eth1` 协商到 1000 Mbps 全双工，`eth0` 无载波。端口对应关系按物理功能号判断，BSD 名称由系统分配 |
-| USB 主口（Linux `usb_0`） | `0x0a600000` | SPI 803，INTID 835 | SID `0x820`，ADB 和 Fastboot UDC |
-| USB 副口（Linux `usb_1`） | `0x0a800000` | SPI 810，INTID 842 | SID `0x860`，独立控制器 |
+| J15 USB-C0（Linux `usb_0`） | `0x0a600000` | SPI 803，INTID 835 | SID `0x820`，总线 1，DP0，固件下载口 |
+| J8 USB-C1（Linux `usb_1`） | `0x0a800000` | SPI 810，INTID 842 | SID `0x860`，总线 2，DP1 |
 | MDSS0 / DPU 8.0 | `0x0ae00000` / `0x1000`（主体 `0x0ae01000/0x8f000`） | SPI `0x53`（83） | Apps SMMU `SMR[4]=0x84021000`（SID `0x1000`、掩码 `0x402`），独占 CB4，固件初始 `SCTLR=0xe0` |
 | 固件 HDMI 管线 | VIG2 `+0x9000`、CTL2 `+0x18000`、LM2 `+0x47000`、INTF6 `+0x3b000` | 轮询物理帧计数 | 相对 MDSS0。PP2 经 DP2 输出，源地址 `+0x9014`，刷新 `+0x18018` 的 bit 2，帧计数 `+0x3b0ac`。第 103 轮实测 59.999 Hz |
+
+## 双 USB-C 数据口
+
+主板的 20 V 供电口独立。J15 与 J8 各有一组 DWC3、HS PHY、USB3/DP 组合 PHY 和 SBU 开关。接口定义见 [Radxa USB 说明](https://docs.radxa.com/en/dragon/q8b/hardware-use/usb)、[板级设备树](https://github.com/radxa/kernel/blob/d054b30afa13c93b0488f3eed1b8a8927c7f4fc1/arch/arm64/boot/dts/qcom/sc8280xp-radxa-dragon-q8b.dts)和 [V1.30 原理图](https://dl.radxa.com/dragon/q8b/hw/radxa_dragon_q8b_schematic_v1.30.pdf)。
+
+| 资源 | J15 · C0 | J8 · C1 |
+| --- | --- | --- |
+| GCC / QSCRATCH | `0x0010f000` / `0x0a6f8800` | `0x00110000` / `0x0a8f8800` |
+| USB2 / USB3+DP | `0x088e5000` / `0x088eb000` | `0x08902000` / `0x08903000` |
+| CC_DIR 高电平表示 CC2 | GPIO166 | GPIO49 |
+| SBU OE_N / SEL | GPIO101 / 164 | GPIO48 / 47 |
+| 显示通路 | DP0 · DMA0 · CTL0 · LM0 · INTF0 | DP1 · DMA1 · CTL1 · LM1 · INTF4 |
+| 音频通路 | MultiMedia2 · DAI 104 | MultiMedia3 · DAI 129 |
+
+[PMIC GLINK](../board/package/RadxaQ8BTypeCPolicy.cpp) 从 ADSP 接收 UCSI 供电、数据角色及 DP 通知。供电合同和 VBUS 由端口固件管理。[端口管理器](../board/package/RadxaQ8BUsb.cpp)让两路 USB-C 和 USB-A 使用独立中断与 DMA 域。接口使用与实物验收方法见[双 USB-C 的连接与显示](./desktop-graphics-session.md#双-usb-c-的连接与显示)。
 
 ## J3 NVMe
 

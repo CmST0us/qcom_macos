@@ -139,6 +139,19 @@ class ResidentUartConsoleTests(unittest.TestCase):
             self.assertFalse(self.packets)
             self.assertFalse(self.interactive)
 
+    def test_typec_receipts_are_independent_of_network_and_wifi(self):
+        status = ("[q8b-typec] port=0 glink=1 known=1 connected=1 cc=2 role=1 source=0 power=3 rdo=330011 "
+                  "data=1 pin=4 lanes=2 hpd=1 phy=0 dma=0 cb=56 fsr=0 usb=0 hs=3 ss=5 irq=20 src=7 "
+                  "dp=0 video=1 events=3")
+        second = status.replace("port=0", "port=1").replace("dp=0 video=1", "dp=-5 video=0")
+        second += " vbus_mv=5000 avg_ma=900 peak_ma=1500"
+        self.replay(f"Q8B {status} extra\nQ8B {status}\nQ8B {second}\nQ8B {RECEIPT}\n".encode())
+        self.assertEqual(self.log.splitlines(), ["Q8B " + status, "Q8B " + second, "Q8B " + RECEIPT])
+        self.assertFalse(self.packets)
+        self.replay(live(), row(second), row(status.replace("port=0", "port=2")), "quit\n")
+        self.assertIn(second, self.log)
+        self.assertNotIn("port=2", self.log)
+
     def test_health_rejects_malformed_or_inconsistent_fields(self):
         for old, new in (("abcd", "ABCD"), ("123456780000abcd", "0000000000000000"),
                          ("observed=15", "observed=13"), ("hdr=0", "hdr=1"), ("data=2", "data=3"),

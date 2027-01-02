@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Armbian qcom/sc8280xp/SC8280XP-Radxa-Dragon-Q8B-tplg.bin
 // SHA-256 737787a3b6a52ff9b66e1f5208e98c6491180130ffbff4a770c40cca34f63ee6
-// MultiMedia4 (3) -> DISPLAY_PORT_RX_2 (130). Wire layout and order follow
-// Linux sound/soc/qcom/qdsp6/{topology,audioreach,q6apm,q6apm-dai,q6apm-lpass-dais}.c.
+// Same blob as linux-firmware 466e500db134, qcom/sc8280xp/radxa/dragon-q8b.
+// Board routes from linux-msm/audioreach-topology v1.0.5,
+// SC8280XP-Radxa-Dragon-Q8B.m4 and the stream-vol-playback and
+// device-display-port-playback subgraphs. Wire layout and order follow Linux
+// v7.0 sound/soc/qcom/qdsp6/{topology,audioreach,q6apm,q6apm-dai,q6apm-lpass-dais}.c.
 #include "RadxaQ8BAudioReach.h"
+#include "RadxaQ8BDpAudio.h"
 #include "ShengAdsp.h"
 #include "ShengAudioOob.h"
 #include "ShengAudioStream.h"
@@ -18,14 +22,31 @@
 namespace {
 constexpr uint32_t kPage = 16384, kBytes = 4 * kPage;
 constexpr uint32_t kRate = 48000, kFrames = 480, kPeriod = kFrames * 2 * sizeof(int16_t);
-constexpr uint32_t kPort = 0x2001, kStream = 0x4004, kDevice = 0x4014;
-constexpr uint32_t kWriter = 0x6030, kDecoder = 0x6031, kConverter = 0x6032;
-constexpr uint32_t kVolume = 0x6033, kMfc = 0x6034, kStreamLog = 0x6035;
-constexpr uint32_t kDeviceLog = 0x6140, kSink = 0x6141;
+constexpr uint32_t kDpSink = 0x07001069;
+
+// Local reply ports are GPR APPS addresses, independent of LPASS DAIs.
+// Use the dynamic range from drivers/soc/qcom/apr.c for USB-C. Keep DP2's
+// existing client port, PCM base and graph-open offset.
+struct Path {
+    uint32_t dptx, stream, device, writer, deviceLog, port, offset, bytes;
+    constexpr uint32_t decoder() const { return writer + 1; }
+    constexpr uint32_t converter() const { return writer + 2; }
+    constexpr uint32_t volume() const { return writer + 3; }
+    constexpr uint32_t mfc() const { return writer + 4; }
+    constexpr uint32_t streamLog() const { return writer + 5; }
+    constexpr uint32_t sink() const { return deviceLog + 1; }
+    constexpr uint32_t scratch() const { return bytes == kPage ? AR_STREAM_SLOTS * kPeriod : kPage; }
+};
+constexpr Path paths[] = {
+    // DPTX, FE SG, BE SG, WR_SH, BE LOG, APPS port, DMA offset, MAP bytes
+    {0, 0x4002, 0x4012, 0x6010, 0x6120, 0x10000000, 2 * kPage, kPage},     // MM2, RX_0 (104)
+    {1, 0x4003, 0x4013, 0x6020, 0x6130, 0x10000001, 3 * kPage, kPage},     // MM3, RX_1 (129)
+    {2, 0x4004, 0x4014, 0x6030, 0x6140, 0x2001,              0, 2 * kPage} // MM4, RX_2 (130)
+};
+static_assert(sizeof paths / sizeof *paths == RADXA_Q8B_DP_OUTPUTS);
 // q6apm-dai uses SID_MASK_DEFAULT (0xf) for the address tag. The SMMU
 // still matches the complete SID. No carries into the tag are permitted.
 constexpr uint64_t kTag = uint64_t(0xc01 & 0xf) << 32;
-static_assert(AR_STREAM_SLOTS * kPeriod <= kPage);
 static_assert(GPR_MAX_PACKET <= SHENG_ADSP_MAX_MESSAGE);
 
 // Each OPEN has one subgraph and one container. Parameter lengths include
@@ -60,26 +81,46 @@ constexpr Open<N, L> graph(uint32_t sg, uint32_t direction, uint32_t capability,
     for (unsigned i = 0; i < N; ++i) {
         const auto id = modules[i].instance;
         p.modules[i] = modules[i];
-        p.ports[i] = {id, 1, 0x08001015, 8, id == kWriter ? 0u : 1u, id == kSink ? 0u : 1u};
+        p.ports[i] = {id, 1, 0x08001015, 8, modules[i].id == AR_MOD_WR_SHMEM ? 0u : 1u,
+                      modules[i].id == kDpSink ? 0u : 1u};
     }
     for (unsigned i = 0; i < L; ++i) p.edges[i] = edges[i];
     return p;
 }
 
-constexpr Module kPlaybackModules[] = {
-    {AR_MOD_WR_SHMEM, kWriter}, {AR_MOD_PCM_DEC, kDecoder}, {AR_MOD_PCM_CNV, kConverter},
-    {0x0700101b, kVolume}, {0x07001015, kMfc}, {0x0700101a, kStreamLog}
+struct Graphs {
+    Open<6, 5> playback;
+    Open<2, 2> device;
 };
-constexpr Edge kPlaybackLinks[] = {
-    {kWriter, 1, kDecoder, 2}, {kDecoder, 1, kConverter, 2}, {kConverter, 1, kVolume, 2},
-    {kVolume, 1, kMfc, 2}, {kMfc, 1, kStreamLog, 2}
-};
-// The mixer adds the cross-graph connection to the destination's OPEN.
-constexpr Module kDpModules[] = {{0x0700101a, kDeviceLog}, {0x07001069, kSink}};
-constexpr Edge kDpLinks[] = {{kStreamLog, 1, kDeviceLog, 2}, {kDeviceLog, 1, kSink, 2}};
-constexpr auto kPlayback = graph(kStream, 2, 2, kPlaybackModules, kPlaybackLinks);
-constexpr auto kDp = graph(kDevice, 1, 3, kDpModules, kDpLinks);
-static_assert(sizeof(kPlayback) == 496 && sizeof(kDp) == 320);
+constexpr Graphs makeGraphs(const Path &p) {
+    const Module playback[] = {
+        {AR_MOD_WR_SHMEM, p.writer}, {AR_MOD_PCM_DEC, p.decoder()}, {AR_MOD_PCM_CNV, p.converter()},
+        {0x0700101b, p.volume()}, {0x07001015, p.mfc()}, {0x0700101a, p.streamLog()}
+    };
+    const Edge links[] = {
+        {p.writer, 1, p.decoder(), 2}, {p.decoder(), 1, p.converter(), 2},
+        {p.converter(), 1, p.volume(), 2}, {p.volume(), 1, p.mfc(), 2}, {p.mfc(), 1, p.streamLog(), 2}
+    };
+    // The mixer adds the cross-graph connection to the destination's OPEN.
+    const Module device[] = {{0x0700101a, p.deviceLog}, {kDpSink, p.sink()}};
+    const Edge outputs[] = {{p.streamLog(), 1, p.deviceLog, 2}, {p.deviceLog, 1, p.sink(), 2}};
+    return {graph(p.stream, 2, 2, playback, links), graph(p.device, 1, 3, device, outputs)};
+}
+constexpr Graphs graphs[] = {makeGraphs(paths[0]), makeGraphs(paths[1]), makeGraphs(paths[2])};
+static_assert(sizeof(Graphs::playback) == 496 && sizeof(Graphs::device) == 320);
+// One DSP MAP per endpoint. Even an unacknowledged OPEN leaves the other
+// two rings and scratch areas available for streaming and hotplug.
+constexpr bool disjointRegions() {
+    for (const Path &p : paths) {
+        if (p.offset + p.bytes > kBytes || p.scratch() < AR_STREAM_SLOTS * kPeriod ||
+            p.scratch() + sizeof(Graphs::playback) > p.bytes) return false;
+        for (const Path &other : paths)
+            if (p.dptx != other.dptx && p.offset < other.offset + other.bytes &&
+                other.offset < p.offset + p.bytes) return false;
+    }
+    return true;
+}
+static_assert(disjointRegions());
 
 enum Stage : int {
     Register = 1, Link, Framework, Map, OpenStream, OpenDevice, DeviceFormat,
@@ -91,9 +132,9 @@ struct Status {
     uint32_t dsp, queued, completed;
 };
 
-// Only the owner thread issues commands and touches DMA. The ADSP thread
-// may respond before sheng_adsp_send returns. Never send or sleep with the
-// lock held. The lock and channel have the same lifetime as the ADSP client.
+// The control worker owns one synchronous request at a time. WRITE_DONE
+// can arrive for any live port, even before sheng_adsp_send returns. Never
+// send or sleep with this lock held.
 IOSimpleLock lock;
 bool lockReady;
 struct Guard {
@@ -105,20 +146,48 @@ struct {
     unsigned generation;
     GprCommand expected;
     uint32_t status, value;
+} bus;
+
+struct Receiver {
     ArStream stream;
     int fault;
     Status diag;
-} rx;
+};
 
 ShengAdspChannel *channel;
 uint32_t token;
-struct {
+struct Mapping {
     unsigned generation;
     uint8_t *dma;
     uint64_t base;
     uint32_t handle;
     bool streamOpen, deviceOpen, ready, started, uncertain;
-} route;
+};
+
+struct Endpoint {
+    const Path path;
+    Mapping route = {};
+    Receiver rx = {};
+
+    void stage(Stage step);
+    int fail(Stage step, int rc, uint32_t dsp = 0);
+    int command(Stage step, uint32_t bytes, uint32_t expected = GPR_OP_BASIC_RESULT,
+                uint32_t *value = nullptr, unsigned timeout = 1000);
+    int connect();
+    int openGraph(Stage step, const void *data, uint32_t size, bool &opened);
+    template<unsigned N>
+    int configure(Stage step, const ArParam (&params)[N], uint32_t target = GPR_PORT_APM);
+    int formats();
+    int setup();
+    int manage(Stage step, uint32_t opcode);
+    int init(void *dma, uint32_t iova);
+    int start();
+    int write(const int16_t *samples, unsigned frames);
+    int waitDone(unsigned timeout);
+    int stop();
+    int close();
+};
+Endpoint endpoints[] = {{paths[0]}, {paths[1]}, {paths[2]}};
 
 uint64_t deadline(unsigned ms) {
     uint64_t end;
@@ -134,12 +203,12 @@ void barrier() {
 #endif
 }
 
-void stage(Stage step) {
+void Endpoint::stage(Stage step) {
     Guard guard;
     if (!rx.diag.rc) rx.diag.stage = step;
 }
 
-int fail(Stage step, int rc, uint32_t dsp = 0) {
+int Endpoint::fail(Stage step, int rc, uint32_t dsp) {
     Guard guard;
     rx.diag.stage = -int(step);
     rx.diag.rc = rc;
@@ -149,9 +218,11 @@ int fail(Stage step, int rc, uint32_t dsp = 0) {
 
 void state(void *, int up) {
     Guard guard;
-    rx.up = up != 0;
-    if (!up) {
-        ++rx.generation;
+    bus.up = up != 0;
+    if (up) return;
+    ++bus.generation;
+    for (Endpoint &output : endpoints) {
+        Receiver &rx = output.rx;
         rx.fault = -ENOTCONN;
         if (rx.diag.stage == Playing || rx.diag.stage == Ready)
             rx.diag = {-Link, rx.fault, 0, rx.diag.queued, rx.diag.completed};
@@ -163,8 +234,14 @@ void receive(void *, const uint8_t *data, uint32_t length) {
     ArAnswer a;
     if (ar_parse(data, length, &a) <= ArUnknown) return;
     Guard guard;
-    if (!rx.up) return;
+    if (!bus.up) return;
     if (a.kind == ArWriteDone || (a.kind == ArBasicResult && a.result_opcode == AR_OP_WRITE)) {
+        Receiver *receiver = nullptr;
+        for (Endpoint &output : endpoints)
+            if (a.src_port == output.path.writer && a.dst_port == output.path.port)
+                receiver = &output.rx;
+        if (!receiver) return;
+        Receiver &rx = *receiver;
         uint32_t slot;
         int result = ar_stream_error(&rx.stream, &a) ? -1 : 0;
         // WRITE_DONE_V2 includes all four metadata words even for PCM.
@@ -179,35 +256,40 @@ void receive(void *, const uint8_t *data, uint32_t length) {
         }
         return;
     }
-    if (rx.answered || !ar_answer_matches(&rx.expected, &a)) return;
+    if (bus.answered || !ar_answer_matches(&bus.expected, &a)) return;
     if (a.kind == ArBasicResult) {
         // A basic success alone supplies neither a handle nor SPF state.
-        if (!a.status && rx.expected.expected_opcode != GPR_OP_BASIC_RESULT) return;
-        rx.status = a.status;
+        if (!a.status && bus.expected.expected_opcode != GPR_OP_BASIC_RESULT) return;
+        bus.status = a.status;
     } else {
         if (a.payload_bytes != 4 || (a.kind != ArFrameworkState && a.kind != ArMapped)) return;
-        rx.value = a.kind == ArMapped ? a.handle : a.status;
+        bus.value = a.kind == ArMapped ? a.handle : a.status;
     }
-    rx.answered = true;
+    bus.answered = true;
 }
 
 uint32_t nextToken() {
-    // Never allow a late completion to acquire a new identity after restart.
-    return token == UINT32_MAX ? 0 : ++token;
+    // The PCM and control workers share the token sequence across restarts.
+    uint32_t current = __atomic_load_n(&token, __ATOMIC_RELAXED);
+    while (current != UINT32_MAX) {
+        if (__atomic_compare_exchange_n(&token, &current, current + 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return current + 1;
+    }
+    return 0;
 }
 
 uint8_t packet[GPR_MAX_PACKET];
-int command(Stage step, uint32_t bytes, uint32_t expected = GPR_OP_BASIC_RESULT,
-            uint32_t *value = nullptr, unsigned timeout = 1000) {
+int Endpoint::command(Stage step, uint32_t bytes, uint32_t expected,
+                      uint32_t *value, unsigned timeout) {
     stage(step);
     GprCommand request;
     if (gpr_command_init(&request, packet, bytes, expected) != GprOk || !request.token)
         return fail(step, -EINVAL);
     {
         Guard guard;
-        rx.expected = request;
-        rx.answered = false;
-        rx.status = rx.value = 0;
+        bus.expected = request;
+        bus.answered = false;
+        bus.status = bus.value = 0;
     }
     const auto end = deadline(timeout);
     bool sent = false;
@@ -216,13 +298,13 @@ int command(Stage step, uint32_t bytes, uint32_t expected = GPR_OP_BASIC_RESULT,
     for (;;) {
         {
             Guard guard;
-            if (!rx.up || rx.generation != route.generation) {
+            if (!bus.up || bus.generation != route.generation) {
                 rc = -ENOTCONN;
                 break;
             }
-            if (sent && rx.answered) {
-                status = rx.status;
-                if (value) *value = rx.value;
+            if (sent && bus.answered) {
+                status = bus.status;
+                if (value) *value = bus.value;
                 rc = status ? -EIO : 0;
                 break;
             }
@@ -248,14 +330,14 @@ int command(Stage step, uint32_t bytes, uint32_t expected = GPR_OP_BASIC_RESULT,
     return rc ? fail(step, rc, status) : 0;
 }
 
-int connect() {
+int Endpoint::connect() {
     stage(Link);
     const auto end = deadline(6000);
     for (;;) {
         {
             Guard guard;
-            if (rx.up) {
-                route.generation = rx.generation;
+            if (bus.up) {
+                route.generation = bus.generation;
                 rx.fault = 0;
                 break;
             }
@@ -287,15 +369,15 @@ int connect() {
     return fail(Framework, -ETIMEDOUT);
 }
 
-int openGraph(Stage step, const void *graphData, uint32_t size, bool &opened) {
+int Endpoint::openGraph(Stage step, const void *graphData, uint32_t size, bool &opened) {
     // The 536-byte in-band FE request exceeds the 512-byte GPR codec limit.
-    // Keep the entire second page exclusive until the basic result arrives.
+    // Reserve the tail of this endpoint's mapping until the terminal result.
     const auto *input = static_cast<const uint8_t *>(graphData);
-    auto *scratch = route.dma + kPage;
+    auto *scratch = route.dma + path.scratch();
     memcpy(scratch, input, size);
     barrier();
     const auto n = ar_oob_command(packet, sizeof packet, GPR_PORT_APM, nextToken(), AR_OP_GRAPH_OPEN,
-                                  route.base + kPage, route.handle, size);
+                                  route.base + path.scratch(), route.handle, size);
     int rc = command(step, n);
     if (rc) return rc;
     opened = true;
@@ -309,36 +391,36 @@ ArParam param(uint32_t instance, uint32_t id, const T &body) {
 }
 
 template<unsigned N>
-int configure(Stage step, const ArParam (&params)[N], uint32_t target = GPR_PORT_APM) {
-    const auto port = target == GPR_PORT_APM ? GPR_PORT_APM : kPort;
+int Endpoint::configure(Stage step, const ArParam (&params)[N], uint32_t target) {
+    const auto port = target == GPR_PORT_APM ? GPR_PORT_APM : path.port;
     return command(step, ar_set_cfg(packet, sizeof packet, port, nextToken(), target, params, N));
 }
 
-int formats() {
+int Endpoint::formats() {
     constexpr uint32_t enable = 1;
     constexpr uint32_t deviceLog[] = {0x19ab, 1, 0}, streamLog[] = {0x19af, 1, 0};
     struct Hardware { uint32_t rate; uint16_t bits, channels; uint32_t format, pad; };
     constexpr Hardware hw = {kRate, 16, 2, 1, 0};
     constexpr uint32_t factor[] = {1, 0};
-    constexpr uint32_t dp[] = {0, 0, 2, 0}; // stereo CA, MST, DPTX, alignment
+    const uint32_t dp[] = {0, 0, path.dptx, 0}; // stereo CA, MST, DPTX, alignment
     const ArParam device[] = {
-        param(kDeviceLog, 0x08001026, enable), param(kDeviceLog, 0x08001031, deviceLog),
-        param(kSink, 0x08001017, hw), param(kSink, 0x08001018, factor), param(kSink, 0x08001154, dp)
+        param(path.deviceLog, 0x08001026, enable), param(path.deviceLog, 0x08001031, deviceLog),
+        param(path.sink(), 0x08001017, hw), param(path.sink(), 0x08001018, factor), param(path.sink(), 0x08001154, dp)
     };
     int rc = configure(DeviceFormat, device);
     if (rc) return rc;
 
     constexpr ArFormat pcm = {kRate, 16, 2};
     rc = command(PcmFormat, ar_config_playback_stream_ids(packet, sizeof packet, GPR_PORT_APM,
-                                                         nextToken(), kDecoder, kConverter, &pcm));
+                                                         nextToken(), path.decoder(), path.converter(), &pcm));
     if (rc) return rc;
 
     struct MfcFormat { uint32_t rate; uint16_t bits, channels, left, right; };
     constexpr MfcFormat mfc = {kRate, 16, 2, 1, 2};
     constexpr uint32_t unity = 0x2000; // Q13 master gain, reserved high half
     const ArParam stream[] = {
-        param(kVolume, 0x08001035, unity), param(kMfc, 0x08001024, mfc),
-        param(kStreamLog, 0x08001026, enable), param(kStreamLog, 0x08001031, streamLog)
+        param(path.volume(), 0x08001035, unity), param(path.mfc(), 0x08001024, mfc),
+        param(path.streamLog(), 0x08001026, enable), param(path.streamLog(), 0x08001031, streamLog)
     };
     rc = configure(StreamFormat, stream);
     if (rc) return rc;
@@ -352,37 +434,38 @@ int formats() {
     };
     constexpr WriterFormatData input = {1, 0x09001000, 18, kRate, 16, 1, 16, 15, 1, 2, 1, 2, {}};
     static_assert(sizeof(input) == 32);
-    const ArParam writer[] = {param(kWriter, 0x0800100c, input)};
-    return configure(WriterFormat, writer, kWriter);
+    const ArParam writer[] = {param(path.writer, 0x0800100c, input)};
+    return configure(WriterFormat, writer, path.writer);
 }
 
-int setup() {
+int Endpoint::setup() {
     int rc = connect();
     if (rc) return rc;
-    rc = command(Map, ar_map(packet, sizeof packet, GPR_PORT_APM, nextToken(), route.base, kBytes),
+    rc = command(Map, ar_map(packet, sizeof packet, GPR_PORT_APM, nextToken(), route.base, path.bytes),
                  AR_OP_MEM_MAP_DONE, &route.handle);
     if (rc) return rc;
     if (!route.handle) {
         route.uncertain = true;
         return fail(Map, -EPROTO);
     }
-    rc = openGraph(OpenStream, &kPlayback, sizeof kPlayback, route.streamOpen);
+    const Graphs &pair = graphs[path.dptx];
+    rc = openGraph(OpenStream, &pair.playback, sizeof pair.playback, route.streamOpen);
     if (rc) return rc;
-    rc = openGraph(OpenDevice, &kDp, sizeof kDp, route.deviceOpen);
+    rc = openGraph(OpenDevice, &pair.device, sizeof pair.device, route.deviceOpen);
     return rc ? rc : formats();
 }
 
-int manage(Stage step, uint32_t opcode) {
+int Endpoint::manage(Stage step, uint32_t opcode) {
     // Prepare the sink first. Retire the source first on STOP/CLOSE.
-    constexpr uint32_t forward[] = {kDevice, kStream};
-    constexpr uint32_t reverse[] = {kStream, kDevice};
+    const uint32_t forward[] = {path.device, path.stream};
+    const uint32_t reverse[] = {path.stream, path.device};
     const auto *order = step == Stop || step == Close ? reverse : forward;
     const unsigned count = route.deviceOpen ? 2 : 1;
     return command(step, ar_graph_command_list(packet, sizeof packet, GPR_PORT_APM, nextToken(),
                                                opcode, order, count));
 }
 
-int stop() {
+int Endpoint::stop() {
     if (!route.started) return 0;
     {
         Guard guard;
@@ -397,39 +480,28 @@ int stop() {
     stage(Ready);
     return 0;
 }
-} // namespace
 
-extern "C" int qcom_macos_reach_register(void) {
-    if (channel) return 0;
-    if (!__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) {
-        IOSimpleLockInit(&lock);
-        __atomic_store_n(&lockReady, true, __ATOMIC_RELEASE);
-    }
-    static const ShengAdspClient client = {state, receive};
-    stage(Register);
-    channel = sheng_adsp_channel("adsp_apps", GPR_MAX_PACKET, 20, 0, &client, nullptr);
-    return channel ? 0 : fail(Register, -ENOMEM);
-}
-
-extern "C" int qcom_macos_reach_init(void *dma, uint32_t iova) {
+int Endpoint::init(void *dma, uint32_t iova) {
     if (!dma || ((reinterpret_cast<uintptr_t>(dma) | iova) & (kPage - 1)) ||
         iova > UINT32_MAX - (kBytes - 1)) return -EINVAL;
     int rc = qcom_macos_reach_register();
     if (rc) return rc;
+    auto *region = static_cast<uint8_t *>(dma) + path.offset;
+    const uint64_t base = (kTag | iova) + path.offset;
     if (route.dma) {
-        if (route.dma != dma || route.base != (kTag | iova) || !route.ready) return -EBUSY;
+        if (route.dma != region || route.base != base || !route.ready) return -EBUSY;
         Guard guard;
-        return rx.up && rx.generation == route.generation ? 0 : -ENOTCONN;
+        return bus.up && bus.generation == route.generation ? 0 : -ENOTCONN;
     }
     {
         Guard guard;
         rx.diag = {};
     }
-    route.dma = static_cast<uint8_t *>(dma);
-    route.base = kTag | iova;
+    route.dma = region;
+    route.base = base;
     rc = setup();
     if (rc) {
-        qcom_macos_reach_shutdown();
+        close();
         return rc;
     }
     route.ready = true;
@@ -437,7 +509,7 @@ extern "C" int qcom_macos_reach_init(void *dma, uint32_t iova) {
     return 0;
 }
 
-extern "C" int qcom_macos_reach_start(void) {
+int Endpoint::start() {
     if (!route.ready) return -ENXIO;
     if (route.started) {
         Guard guard;
@@ -457,24 +529,24 @@ extern "C" int qcom_macos_reach_start(void) {
         return rc;
     }
     Guard guard;
-    if (!rx.up || rx.generation != route.generation) return -ENOTCONN;
+    if (!bus.up || bus.generation != route.generation) return -ENOTCONN;
     if (!ar_stream_begin(&rx.stream, route.base, kPeriod, AR_STREAM_SLOTS,
-                         route.handle, kPort, kWriter, 0)) return -EINVAL;
+                         route.handle, path.port, path.writer, 0)) return -EINVAL;
     rx.diag.stage = Playing;
     return 0;
 }
 
-extern "C" int qcom_macos_reach_write(const int16_t *samples, unsigned frames) {
+int Endpoint::write(const int16_t *samples, unsigned frames) {
     if (!samples || frames != kFrames) return -EINVAL;
     if (!route.started || !route.ready) return -ENXIO;
     uint32_t slot;
-    if (token == UINT32_MAX) return fail(Write, -EOVERFLOW);
     uint32_t id;
     {
         Guard guard;
         if (rx.fault) return rx.fault;
         if (rx.stream.pending == rx.stream.slots) return 1;
         id = nextToken();
+        if (!id) return -EOVERFLOW;
         if (!ar_stream_reserve(&rx.stream, id, &slot)) return 1;
     }
     const uint32_t offset = slot * kPeriod;
@@ -487,12 +559,14 @@ extern "C" int qcom_macos_reach_write(const int16_t *samples, unsigned frames) {
     GprPacket write = {};
     write.src_domain = GPR_DOMAIN_APPS;
     write.dst_domain = GPR_DOMAIN_ADSP;
-    write.src_port = kPort;
-    write.dst_port = kWriter;
+    write.src_port = path.port;
+    write.dst_port = path.writer;
     write.token = id;
     write.opcode = AR_OP_WRITE;
-    const auto size = gpr_encode(packet, sizeof packet, &write, body, sizeof body);
-    const int rc = sheng_adsp_send(channel, packet, size);
+    // The control worker can be waiting on another port's command.
+    uint8_t data[GPR_HEADER_BYTES + sizeof body];
+    const auto size = gpr_encode(data, sizeof data, &write, body, sizeof body);
+    const int rc = sheng_adsp_send(channel, data, size);
     Guard guard;
     if (rc) ar_stream_cancel(&rx.stream, slot);
     else ++rx.diag.queued;
@@ -501,7 +575,7 @@ extern "C" int qcom_macos_reach_write(const int16_t *samples, unsigned frames) {
     return rc ? -EIO : 0;
 }
 
-extern "C" int qcom_macos_reach_wait_done(unsigned timeout_ms) {
+int Endpoint::waitDone(unsigned timeout_ms) {
     if (!route.started || !route.ready) return -ENXIO;
     const auto end = deadline(timeout_ms);
     for (;;) {
@@ -515,11 +589,7 @@ extern "C" int qcom_macos_reach_wait_done(unsigned timeout_ms) {
     }
 }
 
-extern "C" int qcom_macos_reach_stop(void) {
-    return stop();
-}
-
-extern "C" int qcom_macos_reach_shutdown(void) {
+int Endpoint::close() {
     if (!route.dma) return 0;
     if (route.uncertain) return -EBUSY;
     route.ready = false;
@@ -539,18 +609,107 @@ extern "C" int qcom_macos_reach_shutdown(void) {
     return 0;
 }
 
-extern "C" uint32_t qcom_macos_reach_completed(void) {
-    if (!__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) return 0;
-    Guard guard;
-    return rx.diag.completed;
+} // namespace
+
+extern "C" int qcom_macos_reach_register(void) {
+    if (channel) return 0;
+    if (!__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) {
+        IOSimpleLockInit(&lock);
+        __atomic_store_n(&lockReady, true, __ATOMIC_RELEASE);
+    }
+    static const ShengAdspClient client = {state, receive};
+    for (Endpoint &output : endpoints) output.stage(Register);
+    channel = sheng_adsp_channel("adsp_apps", GPR_MAX_PACKET, 20, 0, &client, nullptr);
+    if (channel) return 0;
+    for (Endpoint &output : endpoints) output.fail(Register, -ENOMEM);
+    return -ENOMEM;
 }
 
-extern "C" void qcom_macos_reach_status(char *row, unsigned cap) {
-    if (!row || !cap) return;
+extern "C" int qcom_macos_reach_open_port(unsigned index, void *dma, uint32_t iova) {
+    return index < RADXA_Q8B_DP_OUTPUTS ? endpoints[index].init(dma, iova) : -EINVAL;
+}
+
+extern "C" int qcom_macos_reach_start_port(unsigned index) {
+    return index < RADXA_Q8B_DP_OUTPUTS ? endpoints[index].start() : -EINVAL;
+}
+
+extern "C" int qcom_macos_reach_write_port(unsigned index, const int16_t *samples, unsigned frames) {
+    return index < RADXA_Q8B_DP_OUTPUTS ? endpoints[index].write(samples, frames) : -EINVAL;
+}
+
+extern "C" int qcom_macos_reach_wait_port(unsigned index, unsigned timeout_ms) {
+    return index < RADXA_Q8B_DP_OUTPUTS ? endpoints[index].waitDone(timeout_ms) : -EINVAL;
+}
+
+extern "C" int qcom_macos_reach_stop_port(unsigned index) {
+    return index < RADXA_Q8B_DP_OUTPUTS ? endpoints[index].stop() : -EINVAL;
+}
+
+extern "C" int qcom_macos_reach_close_port(unsigned index) {
+    return index < RADXA_Q8B_DP_OUTPUTS ? endpoints[index].close() : -EINVAL;
+}
+
+extern "C" int qcom_macos_reach_error_port(unsigned index) {
+    if (index >= RADXA_Q8B_DP_OUTPUTS) return -EINVAL;
+    if (!__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) return -ENOTCONN;
+    Guard guard;
+    const Endpoint &output = endpoints[index];
+    if (!bus.up) return -ENOTCONN;
+    if (!output.route.dma) return 0;
+    if (output.route.generation != bus.generation) return -ENOTCONN;
+    if (output.route.uncertain) return -EBUSY;
+    return output.rx.fault;
+}
+
+extern "C" uint32_t qcom_macos_reach_completed_port(unsigned index) {
+    if (index >= RADXA_Q8B_DP_OUTPUTS || !__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) return 0;
+    Guard guard;
+    return endpoints[index].rx.diag.completed;
+}
+
+extern "C" void qcom_macos_reach_status_port(unsigned index, char *row, unsigned cap) {
+    if (!row || !cap || index >= RADXA_Q8B_DP_OUTPUTS) return;
     Status status = {};
     if (__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) {
         Guard guard;
-        status = rx.diag;
+        status = endpoints[index].rx.diag;
     }
     snprintf(row, cap, "%d/%d/%u/%u/%u", status.stage, status.rc, status.dsp, status.queued, status.completed);
+}
+
+extern "C" int qcom_macos_reach_shutdown(void) {
+    int result = 0;
+    for (Endpoint &output : endpoints) {
+        const int rc = output.close();
+        if (!result) result = rc;
+    }
+    return result;
+}
+
+extern "C" int qcom_macos_reach_init(void *dma, uint32_t iova) {
+    return qcom_macos_reach_open_port(RADXA_Q8B_DP_HDMI, dma, iova);
+}
+
+extern "C" int qcom_macos_reach_start(void) {
+    return qcom_macos_reach_start_port(RADXA_Q8B_DP_HDMI);
+}
+
+extern "C" int qcom_macos_reach_write(const int16_t *samples, unsigned frames) {
+    return qcom_macos_reach_write_port(RADXA_Q8B_DP_HDMI, samples, frames);
+}
+
+extern "C" int qcom_macos_reach_wait_done(unsigned timeout_ms) {
+    return qcom_macos_reach_wait_port(RADXA_Q8B_DP_HDMI, timeout_ms);
+}
+
+extern "C" int qcom_macos_reach_stop(void) {
+    return qcom_macos_reach_stop_port(RADXA_Q8B_DP_HDMI);
+}
+
+extern "C" uint32_t qcom_macos_reach_completed(void) {
+    return qcom_macos_reach_completed_port(RADXA_Q8B_DP_HDMI);
+}
+
+extern "C" void qcom_macos_reach_status(char *row, unsigned cap) {
+    qcom_macos_reach_status_port(RADXA_Q8B_DP_HDMI, row, cap);
 }

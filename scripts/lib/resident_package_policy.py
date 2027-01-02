@@ -153,14 +153,19 @@ RADIO_BT = {"probe": None, "usb": "usb", "load": "usb", "auto": "usb", "h4": "h4
 RADIO_PRELOAD = ("load", "auto")
 
 
-def resident_runtime_name(network, bluetooth):
-    return "-".join(name for name, enabled in (("network", network), ("bluetooth", bluetooth)) if enabled)
+TYPEC_MARKER = b"[q8b-typec] port="
+DISPLAY_AUDIO_MARKER = b"RadxaQ8B display audio DP0/DP1/HDMI"
 
 
-def resident_file_count(network, bluetooth=False):
+def resident_runtime_name(network, bluetooth, display_audio=False):
+    components = (("network", network), ("bluetooth", bluetooth), ("display-audio", display_audio))
+    return "-".join(name for name, enabled in components if enabled)
+
+
+def resident_file_count(network, bluetooth=False, display_audio=False):
     # The mount helper starts the H4 relay. It has no launchd probe job.
     return (len(NATIVE_FILES) + len(DESKTOP_SCRIPTS) + len(NETWORK_FILES) * network
-            + (1 + len(RADIO_H4_FILES)) * bluetooth)
+            + (1 + len(RADIO_H4_FILES)) * bluetooth + len(AUDIO_FILES) * display_audio)
 
 
 def parse_standalone_args(parser):
@@ -928,7 +933,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
                       radio=False, usb_bt=False, trial_flags=None, require_renderer=False, gpu_mode=0, resident=False,
                       dpu_mode=0, bt="probe", lan=False, video=False, video_4k60=False,
                       video_hdr10=False, commissioning_lan=False, commissioning_login=False,
-                      commissioning_audio=False, network=False) -> set[bytes]:
+                      commissioning_audio=False, network=False, display_audio=False) -> set[bytes]:
     """Validate the exact bytes going into the image, including all trial-only jobs."""
     validate_dpu_mode(dpu_mode, native=gpu_mode == 4, trial=auth and not resident)
     if type(video_4k60) is not bool or (video_4k60 and not video):
@@ -959,6 +964,13 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
             if body != source.read_bytes():
                 raise SystemExit(f"Desktop command differs from its source: {name.decode()}")
         files = files - desktop
+    audio_files = files & AUDIO_FILES.keys()
+    if display_audio:
+        if not resident or commissioning_lan or audio_files != AUDIO_FILES.keys():
+            raise SystemExit("Display audio requires the signed resident HAL bundle")
+        files = files - audio_files
+    elif audio_files and not commissioning_audio:
+        raise SystemExit("Unexpected display audio HAL in this runtime")
     if commissioning_login and not commissioning_lan:
         raise SystemExit("Login diagnostics require the NVMe commissioning profile")
     if type(commissioning_audio) is not bool or (commissioning_audio and not commissioning_login):
@@ -1025,8 +1037,9 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
         probes.append(_check_h4_relay(entries))
     if h4_userland:
         probes.extend(_check_radio_h4(entries))
-    if commissioning_audio:
+    if commissioning_audio or display_audio:
         probes.append(_check_audio(entries))
+    if commissioning_audio:
         probes.append(_check_nvme_load(entries))
     if entries:
         raise SystemExit("RAM diagnostic helper and job do not match the selected trial")
@@ -1038,7 +1051,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if probes and not metal:
         raise SystemExit("RAM diagnostics require the Metal runtime")
     graphics_hashes = 1 if gpu_mode == 4 else 6
-    extra_hashes = 2 * int(commissioning_audio)
+    extra_hashes = 2 * int(commissioning_audio) + int(display_audio)
     if h4_userland:
         extra_hashes += len(RADIO_H4_FILES) + int(not radio)
     modules, expected = (5, graphics_hashes + len(helpers) + extra_hashes) if metal else (4, 1)
@@ -1073,24 +1086,27 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
             trial_flags.update(VIDEO_4K60 if video_4k60 else VIDEO_1080P)
         if radio:
             trial_flags["radio_test"] = True
-    return files | desktop
+    return files | desktop | audio_files
 
 
 def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None, gpu_mode=0, resident=False,
                       dpu_mode=0, motion=False, radio=False, usb_bt=False, bt="probe", lan=False, video=False,
-                      video_4k60=False, video_hdr10=False, network=False) -> int:
+                      video_4k60=False, video_hdr10=False, network=False, display_audio=False) -> int:
     """Check the selected graphics runtime and return the expected BootLog A files count."""
     files = validate_sidecars(addon, trust, auth=auth, trial_flags=trial_flags,
                               require_renderer=True, gpu_mode=gpu_mode, resident=resident, dpu_mode=dpu_mode,
                               motion=motion, radio=radio, usb_bt=usb_bt, bt=bt, lan=lan, video=video,
-                              video_4k60=video_4k60, video_hdr10=video_hdr10, network=network)
+                              video_4k60=video_4k60, video_hdr10=video_hdr10, network=network,
+                              display_audio=display_audio)
     return len(files)
 
 
-def validate_runtime(stage: Path, original_path: Path, *, gpu_mode=0, dpu_mode=0, network=False, bluetooth=False):
+def validate_runtime(stage: Path, original_path: Path, *, gpu_mode=0, dpu_mode=0, network=False,
+                     bluetooth=False, display_audio=False):
     trust = (stage / "kernel.macho.trustcache").read_bytes()
     validate_renderer((stage / "kernel.macho.gpuaddon").read_bytes(), trust, gpu_mode=gpu_mode,
-                      resident=True, dpu_mode=dpu_mode, network=network, bt="h4" if bluetooth else "probe")
+                      resident=True, dpu_mode=dpu_mode, network=network, bt="h4" if bluetooth else "probe",
+                      display_audio=display_audio)
     original_trust = hashlib.sha256(original_path.read_bytes()).hexdigest()
     validate_original_trust(trust, original_trust)
     return original_trust

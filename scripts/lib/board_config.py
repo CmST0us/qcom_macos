@@ -16,6 +16,16 @@ STORAGE = ("ufs", "nvme")
 DEFAULT_STORAGE = "ufs"
 
 
+def usb_device_ids(value):
+    """USB peripheral descriptor supplied by the product owner."""
+    if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}", value):
+        raise ValueError("QCOM_MACOS_USB_DEVICE_ID must be VVVV:PPPP")
+    vendor, product = (int(field, 16) for field in value.split(":"))
+    if vendor in (0, 0xffff) or product in (0, 0xffff):
+        raise ValueError("QCOM_MACOS_USB_DEVICE_ID needs allocated vendor and product IDs")
+    return vendor, product
+
+
 def config_path(name):
     if name.startswith("q8b_macos27_"):
         name = "radxa_" + name
@@ -93,7 +103,8 @@ def _board_fields(layout: str, profile: str) -> dict[str, str]:
     return fields
 
 
-CAPABILITY_KEYS = {"QCOM_MACOS_NETWORK", "QCOM_MACOS_BLUETOOTH"}
+CAPABILITY_KEYS = {"QCOM_MACOS_NETWORK", "QCOM_MACOS_BLUETOOTH",
+                   "QCOM_MACOS_TYPEC", "QCOM_MACOS_DISPLAY_AUDIO"}
 # Environment validation needs field names, never the geometry of an archived release.
 BOARD_KEYS = {"QCOM_MACOS_TARGET_NAME", "QCOM_MACOS_FLASH_LAYOUT", "QCOM_MACOS_BOOT_PROFILE", *CAPABILITY_KEYS,
               "QCOM_MACOS_BOOT_MODE", "QCOM_MACOS_FLASH_METHOD", "QCOM_MACOS_WANT_DATA_RAMDISK", "QCOM_MACOS_LUN0_TOTAL_SECTORS",

@@ -100,7 +100,8 @@ def install_plan(cfg, info):
         raise ValueError("Adreno 独立包混入 cpu_graphics 配置")
     graphics = info["native_graphics"]
     args = graphics.get("boot_args", "").split()
-    addon_files = policy.resident_file_count("q8b-radio=1" in args, "bt-transport-override=1" in args)
+    addon_files = policy.resident_file_count("q8b-radio=1" in args, "bt-transport-override=1" in args,
+                                             graphics.get("display_audio", False))
     check_fields(graphics, "native_graphics.", gpu_mode=policy.RESIDENT_PROFILES["adreno-metal"],
                  memory_mib=policy.ADRENO_MEMORY_MIB, addon_files=addon_files, **PROFILE)
     if "layout_version" in info:

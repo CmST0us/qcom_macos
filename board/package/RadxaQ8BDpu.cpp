@@ -6,6 +6,11 @@
 #include "RadxaQ8BDpuMisr.h"
 #include "RadxaQ8BDpuSmmu.h"
 #include "RadxaQ8BScanout.h"
+#include "RadxaQ8BTypeCMirror.h"
+#ifdef RADXA_Q8B_DPU_ASYNC_TEST
+// The standalone host peer includes this driver as a single translation unit.
+#include "RadxaQ8BTypeCMirror.cpp"
+#endif
 #ifndef RADXA_Q8B_DPU_ASYNC_TEST
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
@@ -52,6 +57,9 @@ struct Window {
 #endif
 
 Window mdss;
+Window pingpong, vbif;
+using Mirror = RadxaQ8BTypeCMirror;
+Mirror mirrors[] = {Mirror(0), Mirror(1)};
 unsigned mode, version, initial, pitch, offered;
 extern "C" volatile uint32_t native_legacy_formats[10];
 
@@ -325,6 +333,14 @@ int startInterrupts() {
 // Serialize the MMIO trigger and IRQ baseline. The ISR must never observe
 // the new address with the previous generation's ownership record.
 int submitFlip(Slot &next, PresentTimes &times) {
+    // A port that lost its timing must stop fetching before a new arm.
+    // Keep all potentially sleeping operations outside the ISR lock.
+    for (unsigned i = 0; i < Mirror::count; ++i) {
+        const bool active = mirrors[i].running();
+        if (!mirrors[i].prepare(pipe.current)) return 60;
+        if (active && !mirrors[i].running())
+            IOLog("[Q8B] DPU DP%u lost scanout before flip=%u\n", i, submitted + 1);
+    }
     const bool async = mode == 3;
     const auto flags = async ? IOSimpleLockLockDisableInterrupt(irqLock) : 0;
     int result = 0;
@@ -333,6 +349,7 @@ int submitFlip(Slot &next, PresentTimes &times) {
     } else if (!pipe.submit(mdss, next.iova)) {
         result = 23;
     } else {
+        for (auto &mirror : mirrors) mirror.arm(next.iova);
         ++submitted;
         pending = &next;
         if (async) {
@@ -413,6 +430,12 @@ bool waitLatch() {
 
 bool restore() {
     if (!attached) return !uncertain;
+    // Quiesce both readers, even when only one failed. A failed stop
+    // retains CB4 and both producer leases for a later clocked retry.
+    bool quiet = true;
+    for (auto &mirror : mirrors)
+        if (!mirror.disable()) quiet = false;
+    if (!quiet) return false;
     // A timeout, cancellation or shutdown can race a posted trigger. Do not
     // overwrite a live FLUSH. Retain both leases through the GOP drain.
     if (pipe.pending && pipe.pending != RadxaQ8BDpuPipe::gop) {
@@ -504,6 +527,14 @@ void sampleOutput(bool captured) {
 }
 
 int promote(Slot &next) {
+    // The INTF6 edge only authorizes retiring HDMI. The two other timing
+    // engines can have different phases, even at exactly the same rate.
+    for (unsigned i = 0; i < Mirror::count; ++i) {
+        const bool active = mirrors[i].running();
+        if (!mirrors[i].retire(next.iova)) return 61;
+        if (active && !mirrors[i].running())
+            IOLog("[Q8B] DPU DP%u isolated on flip=%u\n", i, submitted);
+    }
     if (!dma.ready()) return 24;
     if (front && !releaseSlot(*front)) return 25;
     front = &next;
@@ -593,7 +624,77 @@ bool drainFlips() {
     }
     return flipsDrained();
 }
+
+// Start a new independent timing engine near the end of the HDMI scan.
+// This reduces the chance of having to wait for it in promote(). It is
+// only a scheduling hint. Retirement always checks each hardware frame.
+// Release the display lock between samples so a queued flip can finish
+// or shutdown can take over. Recheck the port request before programming.
+unsigned mirrorRequest[Mirror::count];
+void alignMirrorStart() {
+    constexpr unsigned intf = RadxaQ8BDpuPipe::intf;
+    constexpr unsigned lines = 1125, lead = lines * 60 * 2 / 1000; // 2 ms
+    const uint32_t start = mdss.read(intf + 0xac);
+    for (unsigned i = 0; i < 17; ++i) {
+        if (mdss.read(intf + 0xb0) >= lines - lead || mdss.read(intf + 0xac) != start) break;
+        IOLockUnlock(displayLock);
+        IOSleep(1);
+        IOLockLock(displayLock);
+        if (!attached || failure || closing || stopped) break;
+    }
+}
 } // namespace
+
+bool RadxaQ8BTypeCMirror::open() {
+    constexpr unsigned base = 0x0ae00000;
+    return (pingpong.mapping || pingpong.open(base + ppWindow, 0x4000)) &&
+           (vbif.mapping || vbif.open(base + vbifWindow, 0x4000));
+}
+
+uint32_t RadxaQ8BTypeCMirror::read(unsigned offset) {
+    if (offset >= vbifWindow) return vbif.read(offset - vbifWindow);
+    if (offset >= ppWindow) return pingpong.read(offset - ppWindow);
+    return mdss.read(offset);
+}
+
+void RadxaQ8BTypeCMirror::write(unsigned offset, uint32_t value) {
+    if (offset >= vbifWindow) vbif.write(offset - vbifWindow, value);
+    else if (offset >= ppWindow) pingpong.write(offset - ppWindow, value);
+    else mdss.write(offset, value);
+}
+
+void RadxaQ8BTypeCMirror::sleepMs() { IOSleep(1); }
+void RadxaQ8BTypeCMirror::delay10us() { IODelay(10); }
+
+extern "C" bool radxa_q8b_typec_mirror(unsigned index, bool enable) {
+    if (index >= Mirror::count) return false;
+    if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) < 2) return !enable;
+    IOLockLock(displayLock);
+    auto &mirror = mirrors[index];
+    const unsigned request = ++mirrorRequest[index];
+    if (enable && mode == 3 && !mirror.owned() && attached && !failure && !closing && !stopped)
+        alignMirrorStart();
+    bool ok = false;
+    if (!enable) {
+        ok = mirror.disable();
+    } else if (request == mirrorRequest[index] && attached && !failure && !uncertain && !closing && !stopped &&
+               (mode != 3 || radxa_q8b_dpu_vblank_active())) {
+        const Slot *image = pending ? pending : front;
+        const uint32_t iova = image ? image->iova : RadxaQ8BDpuPipe::gop;
+        const bool mapped = image
+            ? iova == RadxaQ8BDpuSmmu::slotIova(unsigned(image - slots)) &&
+              dma.verify(unsigned(image - slots), image->pages, kPageCount)
+            : dma.ready();
+        if (mapped && pipe.canMirror(mdss, iova) && mirror.enable(iova)) {
+            ok = dma.ready();
+            if (!ok) mirror.disable();
+        }
+    }
+    IOLog("[Q8B] DPU DP%u mirror=%u ok=%u owned=%u flip=%u/%u\n",
+          index, unsigned(enable), unsigned(ok), unsigned(mirror.owned()), submitted, latched);
+    IOLockUnlock(displayLock);
+    return ok;
+}
 
 // Preserve the original console while the display bank is reconfigured. The
 // first map outside GOP is published only after an actual WindowServer write.

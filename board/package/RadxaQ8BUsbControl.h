@@ -34,8 +34,8 @@ struct RadxaQ8BUsbControl {
             inspect(hw);
             if (!slot) return;
         }
-        for (unsigned i = 0; i < 2; ++i) {
-            const unsigned intr = hw.runtime + (i + 1) * 0x20;
+        for (unsigned i = 0; i < 2 && i < hw.sources; ++i) {
+            const unsigned intr = hw.interrupter(i);
             const uint64_t end = reg64(hw, intr + 0x18) & ~15ULL;
             if (!end || end == cursor[i]) continue;
             const bool first = !cursor[i];

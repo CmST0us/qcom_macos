@@ -9,7 +9,7 @@ import install_options
 import installer_tool_sources
 import storage_kit
 from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT,
-                          RESIDENT, STORAGE, config_path, parse_kv_config, read_selection)
+                          RESIDENT, STORAGE, config_path, parse_kv_config, read_selection, usb_device_ids)
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
 from release_names import RECOVERY_EFI, RECOVERY_IMAGES as RECOVERY_FILES, USB_WRITER
@@ -118,6 +118,8 @@ class Target:
     video: bool
     network: bool
     bluetooth: bool
+    typec: bool
+    display_audio: bool
     full: bool
     gpu: str
 
@@ -184,6 +186,7 @@ class Target:
                                dpu_mode=dpu, video=video)
         return cls(path, profile, cfg["QCOM_MACOS_BOOT_MODE"], stage, target, usb, host, dpu, video,
                    cfg.get("QCOM_MACOS_NETWORK") == "1", host and cfg.get("QCOM_MACOS_BLUETOOTH") == "1",
+                   cfg.get("QCOM_MACOS_TYPEC") == "1", cfg.get("QCOM_MACOS_DISPLAY_AUDIO") == "1",
                    full, gpu)
 
 
@@ -414,8 +417,18 @@ class Plan(Workspace):
                          QCOM_MACOS_NATIVE_APFS=str(int(full)))
             if kind == "recovery":
                 flags["QCOM_MACOS_RECOVERY_BUILD"] = "1"
-            if kind == "commissioning" and "nvme-audio-esp" in self.goals:
+            # Recovery uses the firmware's USB services. Desktop kernels
+            # discover their connectors and audio paths on the board.
+            typec = self.target.typec and kind != "recovery"
+            display_audio = self.target.display_audio and kind != "recovery"
+            audio_trial = kind == "commissioning" and "nvme-audio-esp" in self.goals
+            if typec:
+                flags["QCOM_MACOS_BUILD_TYPEC"] = "1"
+            if display_audio:
+                flags["QCOM_MACOS_DISPLAY_AUDIO"] = "1"
+            if audio_trial:
                 flags["QCOM_MACOS_BUILD_AUDIO"] = "1"
+            if typec or display_audio or audio_trial:
                 needs.append("adsp-firmware")
                 inputs.append("scripts/20-kernel/adsp_firmware.py")
             artifacts = [*outputs, ".config", "tree/build/xnu/owner-data-volume.h"]
@@ -458,9 +471,15 @@ class Plan(Workspace):
             sources = ["board/runtime", "board/package/QcomMacosLoginLog.h", "board/package/QcomMacosBootLogSummary.h",
                        "scripts/lib/activation_diagnostics.py", "scripts/lib/resident_package_policy.py",
                        UNIXNU / "scripts", "third_party/xnulinux/gpu"]
+            if self.target.display_audio or name in ("radio-runtime", "video-runtime"):
+                sources.extend(("board/package/ShengAudioAbi.h", "board/package/RadxaQ8BAudioRing.h",
+                                "third_party/UniXNU-sheng/hal/ShengAudioVolume.h"))
             if name == "cpu-metal-runtime":
                 driver, root = "lavapipe-driver", Path("build/cpu-metal/runtime")
                 variants = ("", "auth", "activation", "login")
+                if self.target.display_audio:
+                    args.append("--display-audio")
+                    variants += (resident_runtime_name(False, False, True),)
             else:
                 turnip = name == "adreno-runtime" and self.target.gpu == "3"
                 driver = "turnip-driver" if turnip else "adreno-metal-bundle"
@@ -479,13 +498,13 @@ class Plan(Workspace):
                         args.append("--network")
                     if resident_bt:
                         args.append("--bluetooth")
-                    services = resident_runtime_name(self.target.network, resident_bt)
+                    if self.target.display_audio:
+                        args.append("--display-audio")
+                    services = resident_runtime_name(self.target.network, resident_bt, self.target.display_audio)
                     if services:
                         variants += (services,)
                 if name in ("radio-runtime", "video-runtime"):
                     args.append("--radio")
-                    sources.extend(("board/package/ShengAudioAbi.h", "board/package/RadxaQ8BAudioRing.h",
-                                    "third_party/UniXNU-sheng/hal/ShengAudioVolume.h"))
                     variants = ("radio", "radio-h4", "resident-radio-h4", "commissioning-login", "commissioning-audio")
                 if name == "video-runtime":
                     args.append("--video")
@@ -532,6 +551,14 @@ class Plan(Workspace):
             stage.append("--network")
         if t.bluetooth:
             stage.append("--bluetooth")
+        if t.display_audio:
+            stage.append("--display-audio")
+        if t.typec:
+            stage.append("--typec")
+            usb_id = self.env.get("QCOM_MACOS_USB_DEVICE_ID")
+            if usb_id:
+                usb_device_ids(usb_id)
+                stage.extend(("--usb-device-id", usb_id))
         if t.profile == "cpu-metal":
             deps.append("cpu-metal-runtime")
         if self.seed:

@@ -104,9 +104,10 @@ def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0,
             raise SystemExit("Native APFS Data rejects a volume UUID or ramdisk")
         memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True,
                         network=network, bluetooth=bluetooth)
+    display_audio = resident_package_policy.DISPLAY_AUDIO_MARKER in kernel
     count = resident_package_policy.validate_renderer(addon, trust, resident=True, gpu_mode=4,
                                                       dpu_mode=dpu_mode, network=network,
-                                                      bt="h4" if bluetooth else "probe")
+                                                      bt="h4" if bluetooth else "probe", display_audio=display_audio)
     resident_package_policy.validate_original_trust(trust, original_trust)
     graphics = {
         "gpu_mode": 4, "memory_mib": resident_package_policy.ADRENO_MEMORY_MIB, "addon_files": count,
@@ -117,6 +118,10 @@ def adreno_metadata(payload, original_trust, data_uuid, *, usb_host, dpu_mode=0,
         "vroot_sha256": hashlib.sha256(vroot).hexdigest(),
         "adt_sha256": hashlib.sha256(adt).hexdigest(),
     }
+    if resident_package_policy.TYPEC_MARKER in kernel:
+        graphics["typec"] = True
+    if display_audio:
+        graphics["display_audio"] = True
     if dpu_mode:
         graphics["dpu_mode"] = dpu_mode
     if video:
@@ -135,6 +140,9 @@ def adreno_stage_metadata(staged, manifest, *, usb_host, dpu_mode, video=False):
             or manifest["flag_file"] != "AUTO_BOOT.FLAG" or manifest["boot_args"] != graphics["boot_args"]
             or sorted(manifest["adt_memory_map"]) != sorted(resident_package_policy.GRAPHICS_MEMORY_MAP)):
         raise SystemExit("Inconsistent standalone Adreno manifest")
+    for key in ("typec", "display_audio"):
+        if manifest.get(key, False) is not graphics.get(key, False):
+            raise SystemExit(f"Inconsistent board capability {key}")
     for key in ("gpu_mode", "memory_mib", "addon_files", "dpu_mode"):
         if key in graphics or key in manifest:
             if type(manifest.get(key)) is not int or manifest[key] != graphics.get(key):
@@ -314,7 +322,9 @@ def assemble_esp(args, work):
     if not native and b"[q8b-gpu]" in staged["kernel.macho"]:
         raise SystemExit("The Adreno kernel requires the adreno-metal standalone profile")
     if not native and "kernel.macho.gpuaddon" in staged:
-        resident_package_policy.validate_sidecars(staged["kernel.macho.gpuaddon"], staged["kernel.macho.trustcache"])
+        resident_package_policy.validate_sidecars(
+            staged["kernel.macho.gpuaddon"], staged["kernel.macho.trustcache"],
+            resident=profile == "cpu-metal", display_audio=manifest.get("display_audio", False))
     if args.usb_host and not resident:
         raise SystemExit("USB host requires a standalone graphics image")
     if resident and (not persistent or boot_mode != "auto" or cfg["QCOM_MACOS_FLASH_LAYOUT"] != "standalone"):

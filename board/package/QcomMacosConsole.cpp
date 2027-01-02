@@ -20,6 +20,9 @@ extern "C" void qcom_macos_live_memory(char *, unsigned);
 extern "C" bool radxa_q8b_audio_status(char *, unsigned);
 #endif
 extern "C" void radxa_q8b_usb_live(char *, unsigned);
+#ifdef QCOM_MACOS_BUILD_TYPEC
+extern "C" unsigned radxa_q8b_typec_status(unsigned, char *, unsigned);
+#endif
 #ifdef QCOM_MACOS_BUILD_VIDEO
 extern "C" volatile int32_t native_video_stats[24];
 extern "C" volatile uint32_t radxa_q8b_iris_frames[4], vt_paravirt_stage, vt_paravirt_messages, vt_host_errors;
@@ -184,9 +187,9 @@ bool line(const char *message, bool shutdown = false) {
     return !interrupted;
 }
 
-#ifdef QCOM_MACOS_BUILD_RADIO
+#if defined(QCOM_MACOS_BUILD_RADIO) || defined(QCOM_MACOS_BUILD_TYPEC)
 // The log writer may retry QBH1. Sample the drivers only on the first TX turn.
-void sendNetworkReceipt() {
+void sendPeripheralReceipt() {
     static bool attempted;
     if (attempted) return;
     attempted = true;
@@ -197,11 +200,17 @@ void sendNetworkReceipt() {
         if (n > 0 && unsigned(n) < sizeof text)
             sendBytes(reinterpret_cast<const uint8_t *>(text), unsigned(n), true);
     };
+#ifdef QCOM_MACOS_BUILD_TYPEC
+    for (unsigned i = 0; i < 2; ++i)
+        if (radxa_q8b_typec_status(i, row, sizeof row)) send();
+#endif
+#ifdef QCOM_MACOS_BUILD_RADIO
     unsigned radio = 0;
     if (PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1 &&
         qcom_macos_radio_status(row, sizeof row)) send();
     if (qcom_macos_bt_status(row, sizeof row)) send();
     if (radxa_q8b_lan_status(row, sizeof row)) send();
+#endif
 }
 
 #ifdef QCOM_MACOS_BOOT_BENCH
@@ -585,7 +594,13 @@ void console(void *, wait_result_t) {
                 snprintf(message, sizeof message, "LIVE %u %s%s frame=%u %s%s",
                          sequence, ui, usb, radxa_q8b_display_generation(), memory, net);
                 failures = line(message) ? 0 : failures + 1;
-#ifdef QCOM_MACOS_BUILD_AUDIO
+#if defined(QCOM_MACOS_BUILD_TYPEC) && defined(QCOM_MACOS_BOOT_BENCH)
+                if (!failures && commissioning) {
+                    for (unsigned i = 0; i < 2; ++i)
+                        if (radxa_q8b_typec_status(i, message, sizeof message)) line(message);
+                }
+#endif
+#if defined(QCOM_MACOS_BUILD_AUDIO) && defined(QCOM_MACOS_BOOT_BENCH)
                 if (!failures && commissioning && radxa_q8b_audio_status(message, sizeof message)) line(message);
 #endif
 #ifdef QCOM_MACOS_BOOT_BENCH
@@ -771,8 +786,8 @@ extern "C" int qcom_macos_console_receipt(const char *message) {
     }
 #endif
     if (tag[0] || !radxa_q8b_uart_init_tx()) return 0;
-#ifdef QCOM_MACOS_BUILD_RADIO
-    sendNetworkReceipt();
+#if defined(QCOM_MACOS_BUILD_RADIO) || defined(QCOM_MACOS_BUILD_TYPEC)
+    sendPeripheralReceipt();
 #endif
     char text[256];
     int n = snprintf(text, sizeof text, "\r\nQ8B %s\r\n", message);

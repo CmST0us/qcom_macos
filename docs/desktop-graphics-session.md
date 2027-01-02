@@ -166,6 +166,29 @@ make signin-pair-verify SIGNIN_FIRST="$SIGNIN_FIRST" SIGNIN_SECOND="$SIGNIN_SECO
 - 首轮账户观察器先查到空记录、再核对唯一管理员，正常退出码为 0。续启时第一次查询就应通过主目录属主、管理员组、认证节点 GUID 和策略核验，退出码为 18。两轮均需桌面验收通过，且第二轮有直接登录证据。目录记录存在只证明账户建立进度。
 - 设备回读比较种子、卷 UUID、代次、启动顺序、Ubuntu 引导标识和两轮全区摘要。首轮结束与次轮开始的摘要必须完全一致。只读卷核验将 `volume-state.json` 放在该轮采集目录，记录主目录 UID、GID、权限、APFS 文件标识、初装标记、模板和服务文件状态。它需要当前板端与对应采集一致。双轮验收还校验主目录文件标识和已提交页位图，防止把重建的主目录当作原目录复用。
 
+## 双 USB-C 的连接与显示
+
+`radxa-q8b-macos` 在板型配置中分别声明 `QCOM_MACOS_TYPEC=1` 和 `QCOM_MACOS_DISPLAY_AUDIO=1`。安装到 UFS 或 NVMe 都会构建同一套 USB-C 驱动、ADSP 固件和 CoreAudio 插件。供电口位置与 GPIO 对照见[硬件清单](./hardware-inventory.md#双-usb-c-数据口)。
+
+- **USB 外设**　J15 对应 C0，J8 对应 C1。两个口通过 CC_DIR 或方向通知选择正反插通道，按 UCSI 报告的数据角色接管 USB 设备。带电扩展坞的供电方向和主机角色独立判断。USB-A 的 `q8b-usb` 开关只控制固定主机，两个 USB-C 由板级能力启用。主板使用单独的 20 V 供电口。
+- **视频**　两个口各自读取 DPCD 和 EDID，训练单流 DP 链路。当前输出镜像已有的 1920 × 1080、60 Hz、RGB 8 位桌面。DP 分配两条高速通道时保留 USB 3，分配四条时 USB 数据走 USB 2。HPD 暂时下降只撤销该路视频和音频。独立扩展桌面、MST 和 4K 输出还有待实现。
+- **音频**　HDMI 与两路 USB-C 共用一个 48 kHz、双声道、16 位输出。插件按实际就绪的显示器更新名称，多路就绪时播放相同音频。USB-C 还要求 EDID 支持相应 PCM 格式。USB 音箱和耳麦使用各自的类驱动。
+- **连接电脑**　系统的 USB 设备角色由 AppleUSBXDCI 接管。构建时可用 `QCOM_MACOS_USB_DEVICE_ID=VVVV:PPPP` 传入项目获配的 16 位十六进制 VID 和 PID。未提供这组编号时，系统只提供主机、显示和音频路径。编号写入设备树，USB 配置由系统提供。J15 的 EDL 和 UEFI Fastboot 由固件单独提供。
+
+使用 SSH 登录后可直接查看两个口的状态，免接调试串口。
+
+```sh
+ioreg -p IOService -r -n IOResources -d 1 -l | grep 'RadxaQ8B-USB-C'
+ioreg -p IOUSB -w 0
+system_profiler SPAudioDataType
+```
+
+`glink=1 known=1` 表示已取得本口策略状态。`cc=1/2` 是正反插，`role=0/1/2` 分别代表空闲、主机和设备模式。`source` 是供电方向，`power=3` 表示 PD 模式，`rdo` 为协商请求对象。确认对端 PDO 后才能计算请求功率。支持 UCSI 2.1 的端口固件在测量就绪时会额外报告 `vbus_mv`（毫伏）、`avg_ma` 和 `peak_ma`（平均和峰值电流，毫安）。缺少这三项表示当前没有有效采样。
+
+根端口的 `hs=3` 代表 High Speed，`ss=4/5` 代表 SuperSpeed / SuperSpeedPlus 速率编号。`lanes` 表示分配给 DP 的通道数，`hpd=1` 为显示器在线，`video=1` 为链路训练和画面启动成功。实测速率、屏幕图像、扬声器出声需分别核对。
+
+实物验收时先记录 USB-A 键鼠与蓝牙，两个口分别正反插同一个 USB 3 存储设备，核对读写与安全弹出。再接支持 DP Alt Mode 的显示器和带 USB 3 的扩展坞，同时读盘、播放音视频。拔插任一端后检查另一端和 USB-A 的连续性。用功率表确认实际电压电流。连接电脑时从对端检查设备描述符和可用配置。
+
 ## USB-A 主机和实体键鼠
 
 完成主机准备，连接调试串口和 USB-A 键鼠。双系统台架以 `USB_HOST=1` 在一次性 RAM 试验中启用原生 xHCI。默认值为 0。可选目标为 `display` 和 `desktop`，使用串口，关闭 `RAM_SNAPSHOT`。后者先按[独立 RAM 卷复现桌面](#独立-ram-卷复现桌面)创建本地试验种子。每条命令独立执行。
@@ -177,7 +200,7 @@ make QCOM_MACOS_BACKEND=docker bench-trial TRIAL_GOAL=desktop USB_HOST=1 TRIAL_J
     RAM_DATA_SEED="$trial_seed" ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3 RADXA_Q8B_UART="$RADXA_Q8B_UART"
 ```
 
-USB-A 接在 `0x0a400000` 的固定 Host。主控沿用固件开启的电源与 PHY，通过 INTID 165 处理主中断，在工作循环分派另外两个事件环的待处理中断。仅将 SID `0x800` 从共享 CB6 切到独立上下文，页表覆盖 XNU 接管的 RAM。USB-C 的 Fastboot 和 ADB 使用另一颗控制器。对应地址见[硬件清单](./hardware-inventory.md)。
+USB-A 接在 `0x0a400000` 的固定 Host。主控沿用固件开启的电源与 PHY，通过 INTID 165 处理主中断，在工作循环分派另外两个事件环的待处理中断。SID `0x800` 使用独立上下文，页表覆盖 XNU 接管的 RAM。USB-C 的两个 SID 分别按连接状态接管。对应地址见[硬件清单](./hardware-inventory.md)。
 
 1. 串口出现 `USB point=1..15` 记录控制器复位、元类注册、DMA、设备发布和电源请求。等 `LIVE` 的 `usb=10 uerr=0`，核对 `udev`、`ukbd`、`umouse`、`uopen`。台架的 `1915:1025` 复合接收器应有 `urx=1`、两类键鼠各 1 个、打开接口 2 个。
 2. 在界面可见时用实体鼠标移动、点击，按方向键切换选项，或登录后在 Finder 按 ⌘N。通过控制台 `small` 或 `frame` 对比操作前后画面。登录密码输入期间暂停预览。实体输入窗口内只发预览命令。核对 `uke`、`upe` 增量和 `[q8b-hid]` 的串口报告计数。事件取自该主控下的 HID 服务客户端队列，随客户端退出而重置，记录入队计数扣除丢弃数后的值。日志仅保留统计信息。

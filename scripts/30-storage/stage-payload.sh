@@ -18,14 +18,14 @@ while [ "$#" -gt 0 ]; do
       [[ -z "$dpu_mode" && "$2" = [023] ]] || die "独立包仅允许指定一次 --dpu 0、2 或 3"
       dpu_mode="$2"
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --trial-bootlog|--trial-account|--trial-auth|--usb-host|--video|--network|--bluetooth) EXTRA_ARGS+=("$1"); shift ;;
+    --trial-bootlog|--trial-account|--trial-auth|--usb-host|--video|--network|--bluetooth|--typec|--display-audio) EXTRA_ARGS+=("$1"); shift ;;
     --kernel|--vroot|--unixnu-out)
       custom_kernel_paths=1
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --data-ramdisk)
       custom_ramdisk=1
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --trust-cache|--unique-chip-id|--out-dir|--mount-runtime|--memory-mib)
+    --trust-cache|--unique-chip-id|--usb-device-id|--out-dir|--mount-runtime|--memory-mib)
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     *) die "未知参数: $1" ;;
   esac

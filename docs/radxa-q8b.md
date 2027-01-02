@@ -38,6 +38,7 @@ Qcom macOS 在这款主板上的设备代号是 `RadxaQ8B`。可以把 macOS 安
 | 🟡 [Wi-Fi](./ethernet-wifi-bluetooth.md#nvme-装机版原生-wi-fi) | AX210 可在控制中心加入 WPA2 网络并自动重连。MT7925 已联网，通过控制中心选网仍待复测。 |
 | 🟡 [蓝牙](./milestones.md#ax210-在-ufs-常驻系统上的蓝牙接管与-ble-读写) | AX210 能通过低功耗蓝牙与测试设备互传数据。键鼠配对、自动重连和耳机播放待验证。 |
 | 🟡 [HDMI 音频](./milestones.md#safari-与-hdmi-同机播放) | 从 NVMe 启动的测试系统已发送 48 kHz 双声道音频。显示器是否出声、音画是否同步仍待确认。 |
+| ⚪ [双 USB-C](./desktop-graphics-session.md#双-usb-c-的连接与显示) | 已构建 J15 和 J8 的主机与设备角色、DP 1080p60 镜像和双声道音频。设备角色需要构建时指定 USB 标识。实物插拔、速率、PD 和音视频待验证。 |
 | ⚪ [显示与电源](./roadmap.html) | 4K 和 HDR 输出、多屏、运行中插拔显示器、整机睡眠与唤醒待验证。 |
 
 ## 安装与更新
@@ -112,6 +113,7 @@ python3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport edl --so
 | | [Wi-Fi](./ethernet-wifi-bluetooth.md) 的 `q8b-ax210/iwlwifi-ty-a0-gf-a0-72.ucode`、`q8b-ax210/iwlwifi-ty-a0-gf-a0.pnvm` |
 | | [蓝牙](./ethernet-wifi-bluetooth.md#正式系统的蓝牙) 的 `q8b-ax210/ibt-0041-0041.sfi`、`q8b-ax210/ibt-0041-0041.ddc` |
 | | [视频](./iris-video-codec.md) 的 `q8b-video/vpu20_p4_gen2_s6.mbn` |
+| | USB-C 与显示音频共用 `q8b-audio/qcadsp8280.mbn`。本地缺少时，[构建脚本](../scripts/20-kernel/adsp_firmware.py)从瑞莎固件仓库下载锁定的版本并核对摘要。 |
 | | [USB 救援](#qcommacos-usb-fastboot)使用 `q8b-usb/usb.efi`、`q8b-usb/usb.dtb` ，EDL 刷写程序为 `q8b-261015/prog_firehose_ddr.elf` |
 | `--system-dir` | `26C5035r` 的 OS、SystemOS 和 App 原始镜像分别为 `141-22233-021.dmg`、`141-22145-021.dmg`、`141-22106-021.dmg` |
 

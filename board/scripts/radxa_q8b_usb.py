@@ -101,7 +101,7 @@ def xhci_bindings(raw, abi, slide):
     return {name: bindings[name] + slide for name in used}
 
 
-def build_usb(output, build, kernel_hash, slide):
+def build_usb(output, build, kernel_hash, slide, flags=()):
     require(build == "26C5035r", "Q8B USB host requires macOS 26C5035r")
     abi_path = DEVICE.parent / "third_party/UniXNU-sheng/scripts" / f"usb-xhci-{build}.json"
     data = abi_path.read_bytes()
@@ -111,7 +111,7 @@ def build_usb(output, build, kernel_hash, slide):
             "Q8B USB host ABI and kernel collection mismatch")
     (output / "OriginalUsbXhciABI.h").write_text(xhci_header(abi))
     obj = output / "RadxaQ8BUsb.o"
-    compile_cpp(KITS / "RadxaQ8BUsb.cpp", obj, ("-I", str(output), "-I", str(KITS)))
+    compile_cpp(KITS / "RadxaQ8BUsb.cpp", obj, ("-I", str(output), "-I", str(KITS), *flags))
     bindings = xhci_bindings(obj.read_bytes(), abi, slide)
     late = output / "RadxaQ8BUsb.late.o"
     run([llvm / "llvm-objcopy", "--remove-section=__DATA,__mod_init_func",

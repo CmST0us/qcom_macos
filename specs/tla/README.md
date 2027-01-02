@@ -26,6 +26,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 | [AdrenoGpuLifecycle.tla](./AdrenoGpuLifecycle.tla) · [TLC 配置](./AdrenoGpuLifecycle.cfg) | GPU 上电、认证、按任务切换页表、完成回读和关机排空 | `Authentication`、`Isolation`、`Lifetime`、`HardwareProof`、`DrainBeforeSleep`、`PowerSequence`、`Recover` |
 | [DpuDirectScanout.tla](./DpuDirectScanout.tla) · [TLC 配置](./DpuDirectScanout.cfg) | WindowServer 写完成、CB4 映射、重复呈现、翻页与停机归还 | `ProbeSafety`、`ProducerSafety`、`ScanLifetime`、`SwapOwnership`、`Confirmation`、`Admission`、`RaceCoverage`、`RepeatHold`、`ReturnOrder`、`CB4Order`、`FaultRetention`、`Resolves` |
 | [DpuAsyncVBlank.tla](./DpuAsyncVBlank.tla) · [TLC 配置](./DpuAsyncVBlank.cfg) | INTF6 中断采样、单笔异步翻页、IOMFB 队首完成与停机竞态 | `ScanLifetime`、`Confirmation`、`QueueOwnership`、`RetirementOrder`、`WorkerCoverage`、`RaceCoverage`、`RecoveryCoverage`、`Resolves` |
+| [TypeCConnector.tla](./TypeCConnector.tla) · [TLC 配置](./TypeCConnector.cfg) | J15 与 J8 独立插拔、同口 USB/DP 复用、音频先停、撤销数据角色后切换方向和通道、关机排空。 |
 | [WirelessRadioHandoff.tla](./WirelessRadioHandoff.tla) · [TLC 配置](./WirelessRadioHandoff.cfg) | MT7925 固件、DMA 所有权、关联与网络验收、USB 接管和 H4 双向传输 | `Ownership`、`H4Safety`、`FailClosed`、`Acceptance`、`USBOrder`、`H4Order`、`Cleanup` |
 | [DualPortEthernet.tla](./DualPortEthernet.tla) · [TLC 配置](./DualPortEthernet.cfg) | TC9563 共享地址转换、双口独立运行与有线验收 | `DMAOwnership`、`Retention`、`Acceptance`、`DMAOrder`、`EvidenceOrder`、`Resolves` |
 | [IrisVideoCodec.tla](./IrisVideoCodec.tla) · [TLC 配置](./IrisVideoCodec.cfg) | Iris 乱序回调、HDR10 码流检查、逐帧验收、异常停机与 DMA 持有 | `Ownership`、`Order`、`HDR`、`Acceptance`、`Resolves` |

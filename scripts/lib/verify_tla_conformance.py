@@ -48,6 +48,7 @@ SPECS = (
     "AdrenoGpuLifecycle",
     "DpuDirectScanout",
     "DpuAsyncVBlank",
+    "TypeCConnector",
     "WirelessRadioHandoff",
     "DualPortEthernet",
     "IrisVideoCodec",
@@ -1031,6 +1032,21 @@ def check_radio_conformance() -> list[str]:
     return errors
 
 
+def check_typec_conformance() -> list[str]:
+    errors = []
+    ordered = source_order_checker("TypeCConnector", REPO_ROOT / "board/package", errors)
+    ordered("RadxaQ8BTypeCSession.h", "bool apply(", "port.audio(false)", "port.display(flipped, 0, false)",
+            "port.detach()", "port.isolate()", "port.route(", "port.attach(wanted)",
+            "port.display(flipped, lanes", "port.audio(true)")
+    ordered("RadxaQ8BUsb.cpp", "int route(", "phy.power(", "bus.hw.takeOver(", "phy.prepare(", "pins.sbu(")
+    ordered("RadxaQ8BUsb.cpp", "int attach(", "dma.prepare(", "phy.role(", "startController(bus)")
+    ordered("BootLog.c", "static void clean_reboot(", "radxa_q8b_typec_shutdown();",
+            "radxa_q8b_audio_shutdown();", "radxa_q8b_usb_shutdown();")
+    if not errors:
+        print("[tla-check] PASS TypeCConnector source order (GLINK, mux, DMA, display and audio)")
+    return errors
+
+
 def check_lan_conformance() -> list[str]:
     errors = []
     ordered = source_order_checker("DualPortEthernet", REPO_ROOT, errors)
@@ -1216,6 +1232,8 @@ def main() -> int:
         errs.extend(check_console_conformance())
     if "WirelessRadioHandoff" in specs:
         errs.extend(check_radio_conformance())
+    if "TypeCConnector" in specs:
+        errs.extend(check_typec_conformance())
     if "DualPortEthernet" in specs:
         errs.extend(check_lan_conformance())
     if not model:

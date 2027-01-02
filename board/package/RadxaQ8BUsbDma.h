@@ -2,6 +2,9 @@
 // Copyright (c) 2026, UniXNU contributors. See ../UNIXNU-LICENSE.
 // Stage 1 programming follows UniXNU/QcomDwc3 (7a21e1b4), QcomDwc3.cpp
 // smmuIdentity(), and ../drivers/ShengUfs/SmmuTakeover.h. ARM IHI 0062D.c.
+// Stream matching: IHI 0062D.c §§2.3.4, 2.3.7 and Linux v6.18
+// drivers/iommu/arm/arm-smmu/arm-smmu.c (arm_smmu_find_sme, arm_smmu_write_sme)
+// and arm-smmu-qcom.c (qcom_smmu_cfg_probe, qcom_smmu_write_s2cr).
 #pragma once
 
 #ifndef QCOM_MACOS_USB_DMA_TEST
@@ -14,9 +17,11 @@ extern "C" unsigned long gPhysBase, gPhysSize;
 extern "C" void radxa_q8b_usb_point(unsigned);
 #endif
 
-// USB MP must be halted throughout prepare() and restore(). The caller owns
-// the controller. Keep the register mapping and wired tables until reboot.
+// One instance per halted, drained xHCI. Serialize setup with other Apps SMMU
+// users. restore() is for early rollback while powered. On shutdown keep the
+// route, bank, MMIO mapping and wired tables until platform reset.
 struct RadxaQ8BUsbDma {
+    static constexpr unsigned kNoBank = 0xff; // No firmware route for this SID.
     unsigned slot = 0, bank = 0, previousBank = 0, previousSctlr = 0, previousCba2r = 0;
     unsigned mismatchOffset = 0, mismatchExpected = 0, mismatchActual = 0, mismatchMask = 0;
 
@@ -24,21 +29,23 @@ struct RadxaQ8BUsbDma {
     RadxaQ8BUsbDma(const RadxaQ8BUsbDma &) = delete;
     RadxaQ8BUsbDma &operator=(const RadxaQ8BUsbDma &) = delete;
 
-    int prepare() {
+    // Success keeps the SID claimed. -10 means rollback is incomplete:
+    // retain this instance and retry restore() before leaving early setup.
+    int prepare(unsigned sid = 0x800) {
         Guard guard;
         if (!guard.held || state != Idle) return -1;
+        slot = bank = previousBank = previousSctlr = previousCba2r = 0;
         mismatchOffset = mismatchExpected = mismatchActual = mismatchMask = 0;
         mismatchRecorded = false;
+        stream = nullptr;
+        for (auto &candidate : streams)
+            if (candidate.sid == sid) stream = &candidate;
+        if (!stream) return -3;
+        if (stream->held.bank) return -1;
         if (!regs) regs = reinterpret_cast<volatile uint32_t *>(ml_io_map(0x15000000, 0x100000));
         if (!regs || !geometry()) return -2;
-        slot = kSlot;
-        oldRoute = read(kRoute);
-        previousBank = oldRoute & 255;
-        if (!check(kRoute, kShared, oldRoute, kType | 255)) return -3;
-        previousSctlr = read(context(kShared));
-        previousCba2r = read(cba2r(kShared));
         Usage used = {};
-        if (!inspect(oldRoute, used)) return -3;
+        if (!findRoute() || !inspect(used)) return -3;
         if (!selectBank(used)) return -5;
         if (!root && !buildTables()) return -4;
 
@@ -49,7 +56,8 @@ struct RadxaQ8BUsbDma {
         for (unsigned i = 0; i < kFields; ++i) saved[i] = read(cb + offsets[i]);
         // Building the table can sleep. Recheck ownership before the first write.
         point(4);
-        if (!isolated(oldRoute) || !idle(bank) || !matches(cb, savedControl)) return -5;
+        if (!isolated() || !idle(bank) || !matches(cb, savedControl)) return -5;
+        stream->held = {slot, bank, previousBank, asid};
         state = Configuring;
         if (!set(cb, 0, 1) || !set(cba2r(bank), 1, 1) || !installCbar() || !installTables())
             return rollback(-6);
@@ -59,9 +67,8 @@ struct RadxaQ8BUsbDma {
         state = Enabled;
         if (!set(cb, kControl, kControlMask) || !matches(cb + kFsr, 0, kFaults)) return rollback(-8);
         point(7);
-        if (!isolated(oldRoute)) return rollback(-8);
-        // SMR[8] stays valid. Change only its translation context index.
-        if (!set(kRoute, route()) || !isolated(route()) || !matches(cb + kFsr, 0, kFaults))
+        if (!isolated() || !matchesRoot()) return rollback(-8);
+        if (!attach() || !isolated() || !matches(cb + kFsr, 0, kFaults))
             return rollback(-9);
         state = Attached;
         return 0;
@@ -84,11 +91,25 @@ private:
         ~Guard() { if (held) __atomic_clear(&busy, __ATOMIC_RELEASE); }
     };
 
-    static constexpr unsigned kSlot = 8, kShared = 6, kSid = 0x800;
+    // Linux v6.18 arch/arm64/boot/dts/qcom/sc8280xp.dtsi, usb_{2,0,1}_dwc3.
+    // Keep reservations across calls, including a partially detached route.
+    // An unrouted firmware bank must remain available for its owner's rollback.
+    struct Reservation {
+        unsigned slot, bank, previousBank, asid;
+    };
+    struct Stream {
+        unsigned sid;
+        Reservation held;
+    };
+    inline static Stream streams[] = {{0x800, {}}, {0x820, {}}, {0x860, {}}};
+    Stream *stream = nullptr;
+
     // qcom_smmu_cfg_probe and ShengUfs cap the firmware-visible SMR/S2CR
     // pairs at 128. IDR0.NUMSMRG includes unreliable extra groups.
     static constexpr unsigned kBanks = 110, kGroups = 128, kType = 3u << 16;
-    static constexpr unsigned kRoute = 0xc00 + 4 * kSlot;
+    static constexpr uint32_t kValid = 1u << 31, kBypass = 1u << 16, kFault = 2u << 16;
+    static constexpr unsigned smr(unsigned i) { return 0x800 + 4 * i; }
+    static constexpr unsigned s2cr(unsigned i) { return 0xc00 + 4 * i; }
     static constexpr unsigned kFsr = 0x58, kTlbiAsid = 0x610, kSync = 0x7f0, kStatus = 0x7f4;
     static constexpr uint32_t kFaults = 0xc00001fe; // exclude FORMAT and reserved bits
     static constexpr unsigned context(unsigned b) { return (128 + b) * 4096; }
@@ -109,7 +130,10 @@ private:
     volatile uint32_t *regs = nullptr;
     IOBufferMemoryDescriptor *tables = nullptr;
     uint64_t root = 0;
-    uint32_t oldRoute = 0, asid = 0, savedControl = 0, savedCbar = 0, savedCba2r = 0;
+    struct Route {
+        uint32_t match, target;
+    } original = {}, current = {};
+    uint32_t asid = 0, savedControl = 0, savedCbar = 0, savedCba2r = 0;
     uint32_t saved[kFields] = {};
 
 #ifdef QCOM_MACOS_USB_DMA_TEST
@@ -118,7 +142,9 @@ private:
     void write(unsigned offset, uint32_t value);
     static void clean(void *, unsigned);
 #else
-    static void point(unsigned value) { radxa_q8b_usb_point(value); }
+    void point(unsigned value) const {
+        if (stream->sid == 0x800) radxa_q8b_usb_point(value);
+    }
     uint32_t read(unsigned offset) const { return regs[offset / 4]; }
     void write(unsigned offset, uint32_t value) {
         regs[offset / 4] = value;
@@ -169,20 +195,82 @@ private:
         bool asid[256];
     };
 
-    bool inspect(uint32_t expected, Usage &used) {
-        if (!geometry() || !matches(0x800 + 4 * kSlot, 0x80000000u | kSid) ||
-            !matches(kRoute, expected) || !matches(context(kShared), previousSctlr) ||
-            !matches(cba2r(kShared), previousCba2r)) return false;
-        // A masked alias also owns MP.
+    bool covers(uint32_t match) const {
+        const uint32_t mask = (match >> 16) & 0x7fff;
+        return !((match ^ stream->sid) & 0x7fff & ~mask);
+    }
+
+    static bool reserved(unsigned index) {
+        for (const auto &other : streams)
+            if (other.held.bank && other.held.slot == index) return true;
+        return false;
+    }
+
+    bool findRoute() {
+        slot = kGroups;
+        uint32_t vacantType = kType;
         for (unsigned i = 0; i < kGroups; ++i) {
-            if (i == kSlot) continue;
-            const uint32_t smr = read(0x800 + 4 * i);
-            if (!(smr & 0x80000000u)) continue;
-            if (!((smr ^ kSid) & 0x7fff & ~(smr >> 16))) return false;
-            const uint32_t s2cr = read(0xc00 + 4 * i);
-            if (s2cr & kType) continue;
-            if ((s2cr & 255) >= kBanks) return false;
-            used.bank[s2cr & 255] = true;
+            const uint32_t match = read(smr(i));
+            if (match & kValid) {
+                if (!covers(match)) continue;
+                // A masked group may also carry non-USB traffic. inspect()
+                // checks the rest of the table for duplicates and aliases.
+                if (reserved(i) || !check(smr(i), kValid | stream->sid, match, ~0u)) return false;
+                slot = i;
+                original = {match, read(s2cr(i))};
+                break;
+            }
+            // Prefer a vacant TRANS pair over one requiring firmware-specific
+            // BYPASS/FAULT handling. Never allocate a reserved S2CR type.
+            if (!vacantType || reserved(i)) continue;
+            const uint32_t target = read(s2cr(i));
+            if ((target & kType) >= vacantType) continue;
+            vacantType = target & kType;
+            slot = i;
+            original = {match, target};
+        }
+        if (slot == kGroups) return false;
+        current = original;
+        previousBank = kNoBank;
+        if (original.match & kValid) {
+            if (!check(s2cr(slot), 0, original.target, kType)) return false;
+            previousBank = original.target & 255;
+            if (previousBank >= kBanks) return false;
+            previousSctlr = read(context(previousBank));
+            previousCba2r = read(cba2r(previousBank));
+        }
+        return true;
+    }
+
+    bool sameRoute() {
+        return matches(smr(slot), current.match) && matches(s2cr(slot), current.target);
+    }
+
+    bool inspect(Usage &used) {
+        if (!geometry() || !sameRoute()) return false;
+        if (previousBank != kNoBank) {
+            if (!matches(context(previousBank), previousSctlr) ||
+                !matches(cba2r(previousBank), previousCba2r)) return false;
+            used.bank[previousBank] = true;
+        }
+        for (const auto &other : streams) {
+            const Reservation &held = other.held;
+            if (&other == stream || !held.bank) continue;
+            if (previousBank == held.bank) return false;
+            used.bank[held.bank] = true;
+            if (held.previousBank != kNoBank) used.bank[held.previousBank] = true;
+            used.asid[held.asid] = true;
+        }
+        for (unsigned i = 0; i < kGroups; ++i) {
+            if (i == slot) continue;
+            const uint32_t match = read(smr(i));
+            if (!(match & kValid)) continue;
+            if (covers(match)) return false;
+            const uint32_t target = read(s2cr(i));
+            if ((target & kType) == kType) return false;
+            if (target & kType) continue;
+            if ((target & 255) >= kBanks) return false;
+            used.bank[target & 255] = true;
         }
         // Reserve both possible TTBR ASIDs and short-descriptor CONTEXTIDR.
         for (unsigned b = 0; b < kBanks; ++b) {
@@ -196,9 +284,9 @@ private:
         return true;
     }
 
-    bool isolated(uint32_t expected) {
+    bool isolated() {
         Usage used = {};
-        return bank && bank != kShared && bank < kBanks && inspect(expected, used) &&
+        return bank && bank < kBanks && inspect(used) &&
                !used.bank[bank] && !used.asid[asid];
     }
 
@@ -210,14 +298,53 @@ private:
     bool selectBank(const Usage &used) {
         for (asid = 255; asid && used.asid[asid]; --asid) {}
         if (!asid) return false;
-        // Leave CB0, the shared USB context and the top nine UFS/bypass
-        // candidates out of the allocation, even if a stream is temporarily idle.
+        // Leave CB0 and the top nine UFS/bypass candidates out of the pool.
         for (bank = kBanks - 10; bank; --bank)
-            if (bank != kShared && !used.bank[bank] && idle(bank)) return true;
+            if (!used.bank[bank] && idle(bank)) return true;
         return false;
     }
 
-    uint32_t route() const { return (oldRoute & ~255u) | bank; }
+    // Advance the image only on confirmed stores. A dropped write can be
+    // retried, but a third image is never ours to overwrite.
+    bool changeMatch(uint32_t value) {
+        if (!sameRoute() || !set(smr(slot), value)) return false;
+        current.match = value;
+        return true;
+    }
+
+    bool changeTarget(uint32_t value) {
+        if (!sameRoute()) return false;
+        const unsigned offset = s2cr(slot);
+        write(offset, value);
+        uint32_t actual = read(offset);
+        // Some Qualcomm firmware ignores FAULT stores and substitutes FAULT
+        // for BYPASS. Only restore this way on our verified, invalid SMR.
+        if ((value & kType) == kFault && actual == current.target && !(current.match & kValid)) {
+            if (!sameRoute()) return false;
+            const uint32_t request = (value & ~kType) | kBypass;
+            write(offset, request);
+            actual = read(offset);
+            if (actual == request) current.target = request;
+        }
+        if (!check(offset, value, actual, ~0u)) return false;
+        current.target = value;
+        return true;
+    }
+
+    bool attach() {
+        // An existing exact translation retains all attributes except CBNDX.
+        if (original.match & kValid) return changeTarget((original.target & ~255u) | bank);
+        // Inactive pairs can contain stale attributes. Install TRANS with
+        // default attributes, check the unmasked ID, then publish VALID last.
+        return changeTarget(bank) && changeMatch(stream->sid) && isolated() &&
+               changeMatch(kValid | stream->sid);
+    }
+
+    bool detach() {
+        if (current.match != original.match && !changeMatch(original.match)) return false;
+        if (current.target != original.target && !changeTarget(original.target)) return false;
+        return sameRoute();
+    }
 
     bool installCbar() {
         // S1_TRANS_S2_BYPASS, WB-RWA. SC8280XP has no S2TS. Permit the
@@ -243,6 +370,11 @@ private:
         return true;
     }
 
+    bool matchesRoot() {
+        return matches(context(bank) + 0x20, uint32_t(root)) &&
+               matches(context(bank) + 0x24, uint32_t(root >> 32) | (asid << 16));
+    }
+
     bool invalidate() {
         const unsigned cb = context(bank);
         write(cb + kTlbiAsid, asid);
@@ -259,15 +391,15 @@ private:
     bool restoreLocked() {
         if (state == Idle) return true;
         const unsigned cb = context(bank);
-        const uint32_t current = read(kRoute);
-        if ((current != route() && current != oldRoute) || !isolated(current)) return false;
-        if (state == Attached && (!matches(cb, kControl, kControlMask) ||
-            !matches(cb + 0x20, uint32_t(root)) ||
-            !matches(cb + 0x24, uint32_t(root >> 32) | (asid << 16)))) return false;
+        if (!isolated()) return false;
+        if (state == Attached && !matches(cb, kControl, kControlMask)) return false;
+        if (state == Configuring) {
+            if (!matches(cb, 0, 1)) return false;
+        } else if (!matchesRoot()) return false;
         // Detach first. Never disable or reclaim a bank still visible to a stream.
-        if (current != oldRoute && !set(kRoute, oldRoute)) return false;
+        if (!detach()) return false;
         if (state == Attached) state = Enabled;
-        if (!isolated(oldRoute) || !set(cb, 0, 1)) return false;
+        if (!isolated() || !set(cb, 0, 1)) return false;
         if (state == Enabled && !invalidate()) return false;
         if (!matches(cb + kStatus, 0, 1)) return false;
         state = Configuring;
@@ -279,6 +411,7 @@ private:
         for (unsigned i = 0; i < kFields; ++i)
             if (!set(cb + offsets[i], saved[i], masks[i])) return false;
         if (!set(cb, savedControl, kControlMask)) return false;
+        stream->held = {};
         state = Idle;
         return true;
     }

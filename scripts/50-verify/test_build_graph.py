@@ -635,6 +635,31 @@ class MakeTests(unittest.TestCase):
         self.assertIn("repair", ufs["tasks"][-1]["command"])
         self.assertNotEqual(self.make("-n", "install", "QCOM_MACOS_STORAGE=both", options, check=False).returncode, 0)
 
+    def test_usb_device_id_is_an_optional_board_descriptor(self):
+        # Private test values, not unique and not for production devices.
+        key = "QCOM_MACOS_USB_DEVICE_ID"
+        custom = Plan({"boot-image"}, {key: "1209:0001"})
+        stage = custom.recipes["stage"].command
+        self.assertEqual(stage[stage.index("--usb-device-id") + 1], "1209:0001")
+        self.assertNotIn("--usb-device-id", Plan({"boot-image"}, {}).recipes["stage"].command)
+        for text in ("FFFF:0001", "1234:0000", "0000:2222", "none", "1234:ab1!"):
+            with self.assertRaisesRegex(ValueError, key):
+                Plan({"boot-image"}, {key: text})
+
+    def test_typec_and_display_audio_use_one_adsp_on_both_media(self):
+        for medium in ("ufs", "nvme"):
+            plan = Plan({"boot-image"}, {"QCOM_MACOS_STORAGE": medium})
+            for name in ("video-kernel", "commissioning-kernel", "adreno-kernel"):
+                recipe = plan.recipes[name]
+                self.assertEqual(recipe.environment["QCOM_MACOS_BUILD_TYPEC"], "1")
+                self.assertEqual(recipe.environment["QCOM_MACOS_DISPLAY_AUDIO"], "1")
+                self.assertEqual(recipe.dependencies.count("adsp-firmware"), 1)
+            runtime = plan.recipes["adreno-runtime"]
+            self.assertIn(Path("board/package/RadxaQ8BAudioRing.h"), runtime.inputs)
+            self.assertIn(Path("build/adreno/native-runtime/network-bluetooth-display-audio/kernel.macho.gpuaddon"),
+                          runtime.outputs)
+            self.assertNotIn("adsp-firmware", plan.recipes["recovery-kernel"].dependencies)
+
     def test_audio_diagnostics_track_firmware_and_use_the_signed_radio_runtime(self):
         plan = Plan({"nvme-audio-esp"}, {})
         kernel = plan.recipes["commissioning-kernel"]
@@ -673,7 +698,8 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(plan, json.loads(cli))
         release = "out/qa/release/radxa-q8b-macos"
         self.assertEqual(plan["release"], release)
-        self.assertEqual([row["name"] for row in plan["tasks"]], ["xnu-headers", "commissioning-kernel", goal])
+        self.assertEqual([row["name"] for row in plan["tasks"]],
+                         ["xnu-headers", "adsp-firmware", "commissioning-kernel", goal])
         kernel, image = plan["tasks"][-2:]
         self.assertEqual(kernel["environment"]["QCOM_MACOS_BOOT_BENCH"], "1")
         self.assertEqual(kernel["environment"]["QCOM_MACOS_NATIVE_APFS"], "1")

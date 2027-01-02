@@ -548,10 +548,10 @@ const evidence = {
     refs: ["平台 5–14|./hardware-inventory.md","图形窗口 204–207|../scripts/lib/stage_payload.py","板钟 128|./milestones.md","Radxa 硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info"]
   },
   io: {
-    title: "HDMI 音频已随 Safari 视频启动", kind: "部分验证",
-    fact: "NVMe 联网装机版将 Q8B HDMI 设为 48 kHz 双声道默认输出。Safari 播放 B 站 HEVC 与 AAC 分轨到 07:32，丢帧 3/13,531。暂停后 DSP 与视频计数同时停止，恢复后每秒约 100 包、30 帧。",
-    gap: "需在常驻版验证 HDMI 接收端出声、音画偏差和长时间播放。标准 USB 耳麦、摄像头和移动盘仍需单独实测。",
-    refs: ["Safari 与 HDMI 同机播放|./milestones.md#safari-与-hdmi-同机播放","硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info","USB 主机 136–154|./desktop-graphics-session.md","USB 初始化|../board/package/RadxaQ8BUsb.cpp"]
+    title: "双 USB-C、显示音频与 USB 外设", kind: "部分验证",
+    fact: "NVMe 联网装机版将 Q8B HDMI 设为 48 kHz 双声道默认输出。Safari 播放 B 站 HEVC 与 AAC 分轨到 07:32，丢帧 3/13,531。暂停后 DSP 与视频计数同时停止，恢复后每秒约 100 包、30 帧。双 USB-C 已完成构建，主机模拟覆盖两口独立插拔、DP 镜像及三路音频。",
+    gap: "双 USB-C 已接入 USB、DP 镜像和显示音频。待验证正反插、扩展坞读盘与显示并发、设备枚举、PD 实际功率、显示器出声和 USB 耳麦。",
+    refs: ["Safari 与 HDMI 同机播放|./milestones.md#safari-与-hdmi-同机播放","硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info","双口软件验收|./milestones.md#双-usb-c-数据显示与音频","双 USB-C 连接|./desktop-graphics-session.md#双-usb-c-的连接与显示","USB 初始化|../board/package/RadxaQ8BUsb.cpp"]
   }
 };
 
@@ -670,7 +670,8 @@ task("UI-4", "4K 与 HDR 显示", "UI-2 IO-3", "display video",
 
 task("IO-1", "外设与端口清单", "APP-1", "io display",
   "列出日常要用的移动盘、耳麦、摄像头、扩展坞和其他 USB 外设。按实际物理端口逐一记录速度、驱动、供电与角色。", [
-  "每台必需设备都有明确端口、枚举结果、系统驱动和复现步骤。",
+  "J15、J8 正反插均识别，核对实际速率、供电、设备角色与启动时已接入的外设。",
+  "USB-C 双通道 DP 与 USB 3 并发，四通道 DP 与 USB 2 并发，逐口断连后其余端口继续工作。",
   "选择一套可组合验证的 USB 音频、移动存储和键鼠；列出端口冲突与替代接法。"]);
 task("IO-2", "声麦与移动盘", "IO-1 UI-1", "io",
   "优先验证 USB UAC 耳麦和外置盘。用系统声音设置、录音工具和 Finder 走普通用户路径，检查设备切换和安全弹出。", [

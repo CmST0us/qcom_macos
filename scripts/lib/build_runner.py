@@ -130,6 +130,7 @@ class Runner:
         # different kernel via variables inherited from a diagnostic session.
         for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "QCOM_MACOS_DATA_RAMDISK",
                     "QCOM_MACOS_BUILD_VIDEO", "QCOM_MACOS_BUILD_RADIO", "QCOM_MACOS_BUILD_AUDIO", "QCOM_MACOS_BUILD_ADRENO",
+                    "QCOM_MACOS_BUILD_TYPEC", "QCOM_MACOS_DISPLAY_AUDIO",
                     "QCOM_MACOS_BOOT_BENCH", "QCOM_MACOS_NATIVE_APFS", "QCOM_MACOS_RECOVERY_BUILD"):
             child.pop(key, None)
         child.update(env)

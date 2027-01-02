@@ -136,6 +136,12 @@ UI_KEYS = set(b"ws login setup finder dock systemui render chooser usb uerr udev
               b"createerr geterr acctdone acctstatus".split())
 STOP_KEYS = set(b"mode stage stop ack irq reply power rsc reset gxstop retain drained errors last rc "
                 b"detail base flip copy err pin vb".split())
+TYPEC = re.compile(
+    rb"\[q8b-typec\] port=[01] glink=[01] known=[01] connected=[01] cc=[012] role=[012] source=[01] "
+    rb"power=[0-7] rdo=[0-9a-f]{1,8} data=[01] pin=[03456] lanes=[024] hpd=[01] "
+    rb"phy=-?\d{1,10} dma=-?\d{1,10} cb=\d{1,3} fsr=[0-9a-f]{1,8} usb=-?\d{1,10} "
+    rb"hs=\d{1,2} ss=\d{1,2} irq=\d{1,10} src=[0-9a-f]{1,8} dp=-?\d{1,10} video=[01] events=\d{1,10}"
+    rb"(?: vbus_mv=\d{1,7} avg_ma=\d{1,7} peak_ma=\d{1,7})?")
 LAN_PREFIX = b"[q8b-lan] "
 # RadxaQ8BLan.cpp also reports the fixed failure strings from RadxaQ8BLanPcie and RadxaQ8BLanLink.
 LAN_STATES = {
@@ -561,7 +567,8 @@ class Console:
         if receipt:
             return self.receipt(row, receipt)
         if not tagged:
-            if not self.tag and row.startswith(b"Q8B [q8b-bt] ") and wireless_evidence(row[4:]):
+            if not self.tag and row.startswith(b"Q8B ") and (
+                    TYPEC.fullmatch(row[4:]) or (row.startswith(b"Q8B [q8b-bt] ") and wireless_evidence(row[4:]))):
                 self.record(row)
             return
         tag, body = tagged.groups()
@@ -648,7 +655,7 @@ class Console:
             if lan_evidence(body[len(LAN_PREFIX):]):
                 self.record(row)
             return
-        if wireless_evidence(body):
+        if TYPEC.fullmatch(body) or wireless_evidence(body):
             self.record(row)
             return
         ack = ACK.fullmatch(body)
