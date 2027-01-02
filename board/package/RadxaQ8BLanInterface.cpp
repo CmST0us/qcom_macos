@@ -97,6 +97,20 @@ bool registerClass()
 
 } // namespace
 
+class RadxaQ8BLanInterface : public IOEthernetInterface {
+    OSDeclareDefaultStructors(RadxaQ8BLanInterface)
+
+public:
+    IOReturn attachToDataLinkLayer(IOOptionBits options, void *parameter) override
+    {
+        const IOReturn result = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
+        if (result == kIOReturnSuccess) setProperty(kIOPrimaryInterface, getUnitNumber() == 0);
+        return result;
+    }
+};
+
+OSDefineMetaClassAndStructors(RadxaQ8BLanInterface, IOEthernetInterface)
+
 class RadxaQ8BLanController : public IOEthernetController {
     OSDeclareDefaultStructors(RadxaQ8BLanController)
     friend bool radxa_q8b_lan_link(unsigned, unsigned, unsigned *);
@@ -160,8 +174,8 @@ bool RadxaQ8BLanController::publishMedia()
 
 IONetworkInterface *RadxaQ8BLanController::createInterface()
 {
-    auto *nic = IOEthernetController::createInterface();
-    if (nic && (!nic->setProperty(kIOPrimaryInterface, false) ||
+    auto *nic = OSTypeAlloc(RadxaQ8BLanInterface);
+    if (nic && (!nic->init(this) || !nic->setProperty(kIOBuiltin, true) ||
                 !nic->setProperty("QcomMacosTransport", transport()))) OSSafeReleaseNULL(nic);
     return nic;
 }

@@ -16,6 +16,7 @@
 using UInt32 = uint32_t;
 using UInt64 = uint64_t;
 using IOMediumType = unsigned;
+using IOOptionBits = uint32_t;
 using IOReturn = int;
 constexpr int kIOReturnSuccess = 0, kIOReturnError = -1, kIOReturnBadArgument = -2;
 constexpr int kOSReturnSuccess = 0, MBUF_DONTWAIT = 1;
@@ -158,7 +159,7 @@ struct IONetworkMedium : Object {
 static bool qcom_macos_load_network_family() { return model::familyReady; }
 struct IOService : Object {
     std::string tag, location;
-    bool primary = true, builtin = false, registered = false;
+    bool primary = false, builtin = false, registered = false;
     static IOService *getResourceService() { static IOService provider; return &provider; }
     bool init(void *) { return true; }
     bool attach(IOService *) { retain(); return true; }
@@ -183,8 +184,12 @@ struct IOService : Object {
 struct IOEthernetAddress { uint8_t bytes[6]; };
 struct IONetworkInterface : IOService {
     unsigned state = kIONetworkInterfaceRegisteredState, delivered = 1;
+    unsigned unit = 0;
     std::vector<uint8_t> last;
+    bool init(void *) { return true; }
+    unsigned getUnitNumber() const { return unit; }
     unsigned getInterfaceState() const { return state; }
+    virtual IOReturn attachToDataLinkLayer(IOOptionBits, void *) { return kIOReturnSuccess; }
     unsigned inputPacket(mbuf_t m, unsigned n)
     {
         assert(!model::spinning && n == m->bytes.size());
@@ -193,6 +198,7 @@ struct IONetworkInterface : IOService {
         return delivered;
     }
 };
+struct IOEthernetInterface : IONetworkInterface {};
 struct IOEthernetController : IOService {
     OSDictionary *dict = nullptr;
     IONetworkInterface *nic = nullptr;
@@ -275,7 +281,10 @@ void publication()
         assert(radxa_q8b_lan_publish(i, mac[i]) && !radxa_q8b_lan_publish(i, mac[1 - i]));
         assert(device == ports[i].device && device->registered && device->builtin && !device->rate);
         assert(device->tag == (i ? "TC9563-1" : "TC9563-0") && device->location == (i ? "1" : "0"));
-        assert(device->nic->registered && !device->nic->primary && device->nic->tag == device->tag);
+        assert(device->nic->registered && device->nic->builtin && device->nic->tag == device->tag);
+        device->nic->unit = i;
+        assert(device->nic->attachToDataLinkLayer(0, nullptr) == kIOReturnSuccess);
+        assert(device->nic->primary == (i == 0));
         IOEthernetAddress address;
         assert(!device->getHardwareAddress(&address) && !memcmp(address.bytes, mac[i], 6));
         assert(device->getHardwareAddress(nullptr) == kIOReturnBadArgument);

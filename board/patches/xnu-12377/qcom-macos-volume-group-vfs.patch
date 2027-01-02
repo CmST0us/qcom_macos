@@ -1,0 +1,711 @@
+Enable full VFS Volume Group semantics for the owner macOS System + Data pair.
+
+CarbonCore (_IsPairedBootVolume, FileIDTree) and LaunchServices
+([LSApplicationRecord enumeratorOnVolumeAtURL:@"/"]) require VOL_CAP_FMT_VOL_GROUPS
+on both "/" and "/System/Volumes/Data", MNT_EXT_ROOT_DATA_VOL and MNT_DONTBROWSE
+on Data, unified dev/fsid (Data's fsid) on non-realdev file queries, and collision-free
+64-bit inode numbers across System and Data. Without these, LaunchServices splits
+/System/Volumes/Data into a separate non-root container and appstoreagent's root-volume
+enumeration returns zero App Store apps immediately after installd finishes.
+
+The lower System union layer already uses 0x0fffffff_xxxxxxxx inodes and Data uses
+0x00000000_xxxxxxxx inodes; tagging non-root upper SystemCryptex inodes with
+0x0ffffffe_00000000 and Data's VROOT with 0x0fffffff_00000002 keeps all three layers
+strictly disjoint while resolving cross-volume fsgetpath / volfs / VFS_VGET lookups.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10785,6 +10785,8 @@
+ 		    sys_mount != NULL ? vfs_statfs(sys_mount)->f_mntfromname : NULL,
+ 		    base_mount != NULL ? vfs_statfs(base_mount)->f_mntfromname : NULL,
+ 		    vfs_statfs(data_mount)->f_mntfromname);
++		extern void native_owner_vg_enable(mount_t data_mp);
++		native_owner_vg_enable(data_mount);
+ 	}
+ 	if (!error) native_owner_macos_hardware_volume(p, scratch);
+ 	if (!error) native_owner_macos_vm_volume(p, scratch);
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4937,6 +4937,16 @@
+ bool native_is_owner_data_mount(mount_t scan);
+ bool native_owner_root_space(mount_t mp, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail);
+ void native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap);
++bool native_owner_vg_active(void);
++bool native_owner_vg_is_sys_upper(mount_t mp);
++bool native_owner_vg_data_fsid(mount_t mp, fsid_t *out);
++uint64_t native_owner_vg_tag_sys_ino(uint64_t ino);
++uint64_t native_owner_vg_pack_ino(mount_t mp, vnode_t vp, uint64_t ino);
++void native_owner_vg_activate(mount_t data_mp);
++void native_owner_vg_enable(mount_t data_mp);
++void native_owner_vg_deactivate(void);
++int native_owner_vg_vget(mount_t mp, uint64_t objid, vfs_context_t ctx,
++    int realfsid, vnode_t *vpp, int *handled);
+ #endif
+ 
+ static int
+@@ -13769,4 +13779,203 @@
+ 	}
+ 	vfs_unbusy(dmp);
+ }
++
++/*
++ * VFS volume-group unification for the owner macOS System + Data pair.
++ *
++ * macOS CoreServices (CarbonCore _IsPairedBootVolume, FileIDTree) and LaunchServices
++ * (LSApplicationRecord enumeratorOnVolumeAtURL:@"/" used by appstoreagent) require
++ * VOL_CAP_FMT_VOL_GROUPS on "/" and "/System/Volumes/Data", MNT_EXT_ROOT_DATA_VOL and
++ * MNT_DONTBROWSE on Data, a unified dev/fsid (Data's fsid) on non-realdev file attributes,
++ * and disjoint 64-bit inode numbers across System and Data.
++ *
++ * Here the lower root APFS volume (base_mp) already uses high-tagged 0x0fffffff_xxxxxxxx
++ * inodes and Data uses low 32-bit 0x00000000_xxxxxxxx inodes; only the covering SystemCryptex
++ * union layer (sys_mp) uses low 32-bit inodes. Tagging non-root sys_mp inodes with
++ * 0x0ffffffe_00000000 and Data's VROOT with 0x0fffffff_00000002 keeps all three layers
++ * collision-free while allowing cross-volume VFS_VGET / fsgetpath / volfs resolution.
++ */
++#define NATIVE_VG_SYS_INO_TAG   0x0ffffffe00000000ULL
++#define NATIVE_VG_DATA_ROOT_INO 0x0fffffff00000002ULL
++
++static uint64_t native_owner_vg_data_fsid_raw;
++
++void
++native_owner_vg_activate(mount_t data_mp)
++{
++	if (data_mp == NULL) {
++		return;
++	}
++	fsid_t fsid = data_mp->mnt_vfsstat.f_fsid;
++	uint64_t raw = ((uint64_t)(uint32_t)fsid.val[0]) |
++	    (((uint64_t)(uint32_t)fsid.val[1]) << 32);
++	__atomic_store_n(&native_owner_vg_data_fsid_raw, raw, __ATOMIC_RELEASE);
++}
++
++void
++native_owner_vg_enable(mount_t data_mp)
++{
++	if (data_mp == NULL) {
++		return;
++	}
++	mount_lock(data_mp);
++	data_mp->mnt_flag |= MNT_DONTBROWSE;
++	data_mp->mnt_kern_flag |= MNTK_SYSTEMDATA;
++	mount_unlock(data_mp);
++	native_owner_vg_activate(data_mp);
++}
++
++void
++native_owner_vg_deactivate(void)
++{
++	__atomic_store_n(&native_owner_vg_data_fsid_raw, 0ULL, __ATOMIC_RELEASE);
++}
++
++bool
++native_owner_vg_active(void)
++{
++	return __atomic_load_n(&native_owner_vg_data_fsid_raw, __ATOMIC_ACQUIRE) != 0ULL;
++}
++
++bool
++native_owner_vg_is_sys_upper(mount_t mp)
++{
++	return native_owner_vg_active() && native_is_owner_system_root(mp);
++}
++
++bool
++native_owner_vg_data_fsid(mount_t mp, fsid_t *out)
++{
++	uint64_t raw = __atomic_load_n(&native_owner_vg_data_fsid_raw, __ATOMIC_ACQUIRE);
++	if (raw == 0ULL || mp == NULL || !native_is_owner_system_root(native_union_identity(mp))) {
++		return false;
++	}
++	if (out != NULL) {
++		out->val[0] = (int32_t)(uint32_t)(raw & 0xffffffffULL);
++		out->val[1] = (int32_t)(uint32_t)(raw >> 32);
++	}
++	return true;
++}
++
++uint64_t
++native_owner_vg_tag_sys_ino(uint64_t ino)
++{
++	return (ino != 2ULL && (ino >> 32) == 0ULL) ? (ino | NATIVE_VG_SYS_INO_TAG) : ino;
++}
++
++uint64_t
++native_owner_vg_pack_ino(mount_t mp, vnode_t vp, uint64_t ino)
++{
++	if (native_owner_vg_is_sys_upper(mp)) {
++		return native_owner_vg_tag_sys_ino(ino);
++	}
++	if (native_owner_vg_active() && mp != NULL &&
++	    (mp->mnt_kern_flag & MNTK_SYSTEMDATA) &&
++	    vp != NULL && (vp->v_flag & VROOT) && ino == 2ULL) {
++		return NATIVE_VG_DATA_ROOT_INO;
++	}
++	return ino;
++}
++
++static int
++native_owner_vg_fetch_kind(mount_t held_mp, int kind, bool want_root,
++    ino64_t ino, vfs_context_t ctx, vnode_t *vpp)
++{
++	mount_t target = NULL;
++	mount_t scan;
++	int err;
++
++	if ((kind == 0 && native_is_owner_system_root(held_mp)) ||
++	    (kind == 2 && (held_mp->mnt_kern_flag & MNTK_SYSTEMDATA))) {
++		err = want_root ? VFS_ROOT(held_mp, vpp, ctx) : VFS_VGET(held_mp, ino, vpp, ctx);
++		vfs_unbusy(held_mp);
++		return err;
++	}
++
++	mount_list_lock();
++	if (kind == 0) {
++		TAILQ_FOREACH(scan, &mountlist, mnt_list) {
++			if (native_is_owner_system_root(scan)) {
++				target = scan;
++				break;
++			}
++		}
++	} else if (kind == 1) {
++		mount_t sys_mp = rootvnode != NULLVP ? rootvnode->v_mount : NULL;
++		mount_t want = (sys_mp != NULL && (sys_mp->mnt_flag & MNT_UNION) &&
++		    sys_mp->mnt_vnodecovered != NULLVP) ? sys_mp->mnt_vnodecovered->v_mount : sys_mp;
++		TAILQ_FOREACH(scan, &mountlist, mnt_list) {
++			if (scan == want) {
++				target = scan;
++				break;
++			}
++		}
++	} else {
++		TAILQ_FOREACH(scan, &mountlist, mnt_list) {
++			if (native_is_owner_data_mount(scan)) {
++				target = scan;
++				break;
++			}
++		}
++	}
++	if (target != NULL && target != held_mp && mount_iterref(target, 1) != 0) {
++		target = NULL;
++	}
++	mount_list_unlock();
++
++	if (target == held_mp) {
++		err = want_root ? VFS_ROOT(held_mp, vpp, ctx) : VFS_VGET(held_mp, ino, vpp, ctx);
++		vfs_unbusy(held_mp);
++		return err;
++	}
++
++	vfs_unbusy(held_mp);
++	if (target == NULL) {
++		return ENOENT;
++	}
++	if (vfs_busy(target, LK_NOWAIT) != 0) {
++		mount_iterdrop(target);
++		return ENOENT;
++	}
++	mount_iterdrop(target);
++	err = want_root ? VFS_ROOT(target, vpp, ctx) : VFS_VGET(target, ino, vpp, ctx);
++	vfs_unbusy(target);
++	return err;
++}
++
++int
++native_owner_vg_vget(mount_t mp, uint64_t objid, vfs_context_t ctx,
++    int realfsid, vnode_t *vpp, int *handled)
++{
++	*handled = 0;
++	if (realfsid || !native_owner_vg_active() || mp == NULL ||
++	    !(native_is_owner_system_root(mp) || (mp->mnt_kern_flag & MNTK_SYSTEMDATA))) {
++		return 0;
++	}
++
++	*handled = 1;
++	if (objid == 2ULL) {
++		return native_owner_vg_fetch_kind(mp, 0, true, 2, ctx, vpp);
++	}
++	if (objid == NATIVE_VG_DATA_ROOT_INO) {
++		if (mp->mnt_kern_flag & MNTK_SYSTEMDATA) {
++			return native_owner_vg_fetch_kind(mp, 2, true, 2, ctx, vpp);
++		}
++		vfs_unbusy(mp);
++		return ENOENT;
++	}
++	if ((objid >> 32) == 0x0ffffffeULL) {
++		return native_owner_vg_fetch_kind(mp, 0, false, (ino64_t)(objid & 0xffffffffULL), ctx, vpp);
++	}
++	if ((objid >> 32) == 0x0fffffffULL) {
++		return native_owner_vg_fetch_kind(mp, 1, false, (ino64_t)objid, ctx, vpp);
++	}
++	if ((objid >> 32) == 0ULL) {
++		return native_owner_vg_fetch_kind(mp, 2, false, (ino64_t)objid, ctx, vpp);
++	}
++
++	int err = VFS_VGET(mp, (ino64_t)objid, vpp, ctx);
++	vfs_unbusy(mp);
++	return err;
++}
+ #endif /* XNU_TARGET_OS_OSX */
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -364,6 +364,17 @@
+ 		ctx = vfs_context_current();
+ 	}
+ 
++#if XNU_TARGET_OS_OSX
++	extern bool native_owner_vg_active(void);
++	extern bool native_owner_vg_is_sys_upper(mount_t mp);
++	if (native_owner_vg_is_sys_upper(mp) && (((uint64_t)ino >> 32) == 0x0ffffffeULL)) {
++		ino = (ino64_t)((uint64_t)ino & 0xffffffffULL);
++	} else if (native_owner_vg_active() && (mp->mnt_kern_flag & MNTK_SYSTEMDATA) &&
++	    (uint64_t)ino == 0x0fffffff00000002ULL) {
++		ino = 2;
++	}
++#endif
++
+ 	error = (*mp->mnt_op->vfs_vget)(mp, ino, vpp, ctx);
+ 
+ 	return error;
+@@ -791,6 +802,17 @@
+ 	if ((error = VFS_GETATTR(mp, vfa, ctx)) != 0) {
+ 		return error;
+ 	}
++
++#if XNU_TARGET_OS_OSX
++	extern bool native_owner_vg_active(void);
++	extern bool native_is_owner_system_root(mount_t mp);
++	if (native_owner_vg_active() &&
++	    (native_is_owner_system_root(mp) || (mp->mnt_kern_flag & MNTK_SYSTEMDATA)) &&
++	    VFSATTR_IS_SUPPORTED(vfa, f_capabilities)) {
++		vfa->f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++		vfa->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++	}
++#endif
+ 
+ 	/*
+ 	 * If we have a filesystem create time, use it to default some others.
+@@ -3158,18 +3180,44 @@
+ 	 * could not place those files (FileIDTreeGetVRefNumForDevice returned -36 a thousand times a boot, macOS run37/run38). A caller
+ 	 * that asks for the real fsid (VA_REALFSID) gets it.
+ 	 */
+-	if (!(vap->va_vaflags & VA_REALFSID) && vp->v_mount != NULL) {
++	if (vp->v_mount != NULL) {
++		extern uint64_t native_owner_vg_pack_ino(mount_t mp, vnode_t vp, uint64_t ino);
++		extern bool native_owner_vg_data_fsid(mount_t mp, fsid_t *out);
+ 		extern mount_t native_union_identity(mount_t mp);
+-		mount_t top = native_union_identity(vp->v_mount);
+-		if (top != vp->v_mount) {
+-			if (VATTR_IS_ACTIVE(vap, va_fsid)) {
+-				VATTR_RETURN(vap, va_fsid, top->mnt_vfsstat.f_fsid.val[0]);
+-			}
+-			if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+-				vap->va_fsid64 = top->mnt_vfsstat.f_fsid;
+-			}
+-			if (VATTR_IS_SUPPORTED(vap, va_devid)) {
+-				vap->va_devid = top->mnt_vfsstat.f_fsid.val[0];
++		if (VATTR_IS_SUPPORTED(vap, va_fileid)) {
++			vap->va_fileid = native_owner_vg_pack_ino(vp->v_mount, vp, vap->va_fileid);
++		}
++		if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
++			vap->va_linkid = native_owner_vg_pack_ino(vp->v_mount, vp, vap->va_linkid);
++		}
++		if (VATTR_IS_SUPPORTED(vap, va_parentid)) {
++			vap->va_parentid = native_owner_vg_pack_ino(vp->v_mount, vp, vap->va_parentid);
++		}
++		if (!(vap->va_vaflags & VA_REALFSID)) {
++			fsid_t vg_fsid = {{0}};
++			if (native_owner_vg_data_fsid(vp->v_mount, &vg_fsid)) {
++				if (VATTR_IS_ACTIVE(vap, va_fsid)) {
++					VATTR_RETURN(vap, va_fsid, vg_fsid.val[0]);
++				}
++				if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
++					vap->va_fsid64 = vg_fsid;
++				}
++				if (VATTR_IS_SUPPORTED(vap, va_devid)) {
++					vap->va_devid = vg_fsid.val[0];
++				}
++			} else {
++				mount_t top = native_union_identity(vp->v_mount);
++				if (top != vp->v_mount) {
++					if (VATTR_IS_ACTIVE(vap, va_fsid)) {
++						VATTR_RETURN(vap, va_fsid, top->mnt_vfsstat.f_fsid.val[0]);
++					}
++					if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
++						vap->va_fsid64 = top->mnt_vfsstat.f_fsid;
++					}
++					if (VATTR_IS_SUPPORTED(vap, va_devid)) {
++						vap->va_devid = top->mnt_vfsstat.f_fsid.val[0];
++					}
++				}
+ 			}
+ 		}
+ 	}
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -1614,8 +1614,11 @@
+ 	}
+ #endif /* !XNU_TARGET_OS_OSX */
+ #if XNU_TARGET_OS_OSX
+-	/* A file of the root volume under the union is on the union (native_union_identity). */
+-	if (native_union_identity(vp->v_mount) != vp->v_mount) {
++	/* A file of the root volume under the union is on the union (native_union_identity),
++	 * unless the active volume group already reported Data's device id via vnode_getattr. */
++	extern bool native_owner_vg_data_fsid(mount_t mp, fsid_t *out);
++	if (native_union_identity(vp->v_mount) != vp->v_mount &&
++	    (needsrealdev || !native_owner_vg_data_fsid(vp->v_mount, NULL))) {
+ 		dev_t root_dev = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
+ 		if (isstat64 != 0) {
+ 			sb64->st_dev = root_dev;
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -254,6 +254,8 @@
+ #if XNU_TARGET_OS_OSX
+ extern mount_t native_union_identity(mount_t mp);
+ extern void native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap);
++extern bool native_owner_vg_data_fsid(mount_t mp, fsid_t *out);
++extern uint64_t native_owner_vg_pack_ino(mount_t mp, vnode_t vp, uint64_t ino);
+ 
+ /*
+  * The union that stands in for the volume of the object being packed (native_union_identity), or NULL: from the mount the file
+@@ -1812,7 +1814,10 @@
+ #endif
+ #if XNU_TARGET_OS_OSX
+ 	/* A file of the root volume under the union is on the union, in every form of the device id and fsid (also the "real" ones). */
++	const mount_t real_mp = mp != NULL ? mp : (vp != NULL ? vp->v_mount : current_uthread()->uu_native_union_bulk);
+ 	const mount_t union_top = native_union_pack_top(mp, vp);
++	fsid_t vg_fsid = {{0}};
++	const bool use_vg_fsid = (mp == NULL && native_owner_vg_data_fsid(real_mp, &vg_fsid));
+ #endif
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+ #if !XNU_TARGET_OS_OSX
+@@ -1822,7 +1827,10 @@
+ 		} else
+ #endif
+ #if XNU_TARGET_OS_OSX
+-		if (union_top) {
++		if (use_vg_fsid) {
++			ATTR_PACK4((*abp), vg_fsid.val[0]);
++			abp->actual.commonattr |= ATTR_CMN_DEVID;
++		} else if (union_top) {
+ 			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else
+@@ -1853,7 +1861,10 @@
+ 		} else
+ #endif
+ #if XNU_TARGET_OS_OSX
+-		if (union_top) {
++		if (use_vg_fsid) {
++			ATTR_PACK8((*abp), vg_fsid);
++			abp->actual.commonattr |= ATTR_CMN_FSID;
++		} else if (union_top) {
+ 			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else
+@@ -1903,19 +1914,15 @@
+ 		 * source ID as well, and if it gives us one, we use
+ 		 * it instead.
+ 		 */
++		uint64_t objid = VATTR_IS_SUPPORTED(vap, va_linkid) ? vap->va_linkid : vap->va_fileid;
++#if XNU_TARGET_OS_OSX
++		objid = native_owner_vg_pack_ino(real_mp, vp, objid);
++#endif
+ 		if (vap->va_vaflags & VA_64BITOBJIDS) {
+-			if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
+-				ATTR_PACK8((*abp), vap->va_linkid);
+-			} else {
+-				ATTR_PACK8((*abp), vap->va_fileid);
+-			}
++			ATTR_PACK8((*abp), objid);
+ 		} else {
+ 			fsobj_id_t f;
+-			if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
+-				f.fid_objno = (uint32_t)vap->va_linkid;
+-			} else {
+-				f.fid_objno = (uint32_t)vap->va_fileid;
+-			}
++			f.fid_objno = (uint32_t)objid;
+ 			f.fid_generation = 0;
+ 			ATTR_PACK8((*abp), f);
+ 		}
+@@ -1928,30 +1935,30 @@
+ 		 * source ID as well, and if it gives us one, we use
+ 		 * it instead.
+ 		 */
++		uint64_t objid = VATTR_IS_SUPPORTED(vap, va_linkid) ? vap->va_linkid : vap->va_fileid;
++#if XNU_TARGET_OS_OSX
++		objid = native_owner_vg_pack_ino(real_mp, vp, objid);
++#endif
+ 		if (vap->va_vaflags & VA_64BITOBJIDS) {
+-			if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
+-				ATTR_PACK8((*abp), vap->va_linkid);
+-			} else {
+-				ATTR_PACK8((*abp), vap->va_fileid);
+-			}
++			ATTR_PACK8((*abp), objid);
+ 		} else {
+ 			fsobj_id_t f;
+-			if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
+-				f.fid_objno = (uint32_t)vap->va_linkid;
+-			} else {
+-				f.fid_objno = (uint32_t)vap->va_fileid;
+-			}
++			f.fid_objno = (uint32_t)objid;
+ 			f.fid_generation = 0;
+ 			ATTR_PACK8((*abp), f);
+ 		}
+ 		abp->actual.commonattr |= ATTR_CMN_OBJPERMANENTID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_PAROBJID) {
++		uint64_t parid = vap->va_parentid;
++#if XNU_TARGET_OS_OSX
++		parid = native_owner_vg_pack_ino(real_mp, vp, parid);
++#endif
+ 		if (vap->va_vaflags & VA_64BITOBJIDS) {
+-			ATTR_PACK8((*abp), vap->va_parentid);
++			ATTR_PACK8((*abp), parid);
+ 		} else {
+ 			fsobj_id_t f;
+-			f.fid_objno = (uint32_t)vap->va_parentid;
++			f.fid_objno = (uint32_t)parid;
+ 			f.fid_generation = 0;
+ 			ATTR_PACK8((*abp), f);
+ 		}
+@@ -2187,11 +2194,19 @@
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FILEID) {
+-		ATTR_PACK8((*abp), vap->va_fileid);
++		uint64_t fileid = vap->va_fileid;
++#if XNU_TARGET_OS_OSX
++		fileid = native_owner_vg_pack_ino(real_mp, vp, fileid);
++#endif
++		ATTR_PACK8((*abp), fileid);
+ 		abp->actual.commonattr |= ATTR_CMN_FILEID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_PARENTID) {
+-		ATTR_PACK8((*abp), vap->va_parentid);
++		uint64_t parentid = vap->va_parentid;
++#if XNU_TARGET_OS_OSX
++		parentid = native_owner_vg_pack_ino(real_mp, vp, parentid);
++#endif
++		ATTR_PACK8((*abp), parentid);
+ 		abp->actual.commonattr |= ATTR_CMN_PARENTID;
+ 	}
+ 
+@@ -2572,6 +2587,7 @@
+ #endif
+ #if XNU_TARGET_OS_OSX
+ 	const mount_t union_top = native_union_pack_top(mp, vp);
++	const mount_t bulk_mp = (mp == NULL && vp == NULL) ? current_uthread()->uu_native_union_bulk : NULL;
+ #endif
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
+ #if !XNU_TARGET_OS_OSX
+@@ -2583,6 +2599,9 @@
+ #if XNU_TARGET_OS_OSX
+ 		if (union_top) {
+ 			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
++		} else if (bulk_mp != NULL) {
++			ATTR_PACK4((*abp), bulk_mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
+ 		} else
+ #endif
+@@ -2612,6 +2631,9 @@
+ #if XNU_TARGET_OS_OSX
+ 		if (union_top) {
+ 			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
++		} else if (bulk_mp != NULL) {
++			ATTR_PACK8((*abp), bulk_mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
+ 		} else
+ #endif
+@@ -3190,7 +3212,14 @@
+ 	ab.needed = ab.allocated;
+ 
+ 	/* common attributes ************************************************/
++#if XNU_TARGET_OS_OSX
++	mount_t realdev_mp = (options & FSOPT_RETURN_REALDEV)
++	    ? (mp != NULL ? mp : (vp != NULL ? vp->v_mount : current_uthread()->uu_native_union_bulk))
++	    : NULL;
++	error = attr_pack_common(ctx, realdev_mp,
++#else
+ 	error = attr_pack_common(ctx, (options & FSOPT_RETURN_REALDEV ? mp : NULL),
++#endif
+ 	    vp, alp, &ab, vap, proc_is64, cnp, cnl, fullpathptr, fullpathlen,
+ 	    return_valid, pack_invalid, vtype, is_bulk);
+ 
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3066,6 +3066,12 @@
+ 	mp->mnt_kern_flag |= MNTK_UNMOUNT;
+ 	mp->mnt_lflag |= MNT_LUNMOUNT;
+ 	mp->mnt_flag &= ~MNT_ASYNC;
++#if XNU_TARGET_OS_OSX
++	if (mp->mnt_kern_flag & MNTK_SYSTEMDATA) {
++		extern void native_owner_vg_deactivate(void);
++		native_owner_vg_deactivate();
++	}
++#endif
+ 	/*
+ 	 * anyone currently in the fast path that
+ 	 * trips over the cached rootvp will be
+@@ -3118,6 +3124,12 @@
+ 				mp->mnt_kern_flag &= ~MNTK_UNMOUNT;
+ 				mp->mnt_lflag &= ~MNT_LUNMOUNT;
+ 				mp->mnt_lflag &= ~MNT_LFORCE;
++#if XNU_TARGET_OS_OSX
++				if (mp->mnt_kern_flag & MNTK_SYSTEMDATA) {
++					extern void native_owner_vg_activate(mount_t data_mp);
++					native_owner_vg_activate(mp);
++				}
++#endif
+ 				goto out;
+ 			}
+ 		}
+@@ -3139,6 +3151,12 @@
+ 		mp->mnt_kern_flag &= ~MNTK_UNMOUNT;
+ 		mp->mnt_lflag &= ~MNT_LUNMOUNT;
+ 		mp->mnt_lflag &= ~MNT_LFORCE;
++#if XNU_TARGET_OS_OSX
++		if (mp->mnt_kern_flag & MNTK_SYSTEMDATA) {
++			extern void native_owner_vg_activate(mount_t data_mp);
++			native_owner_vg_activate(mp);
++		}
++#endif
+ 		goto out;
+ 	}
+ 
+@@ -3149,6 +3167,12 @@
+ 		mp->mnt_kern_flag &= ~MNTK_UNMOUNT;
+ 		mp->mnt_lflag &= ~MNT_LUNMOUNT;
+ 		mp->mnt_lflag &= ~MNT_LFORCE;
++#if XNU_TARGET_OS_OSX
++		if (mp->mnt_kern_flag & MNTK_SYSTEMDATA) {
++			extern void native_owner_vg_activate(mount_t data_mp);
++			native_owner_vg_activate(mp);
++		}
++#endif
+ 		goto out;
+ 	}
+ 
+@@ -4331,6 +4355,21 @@
+ 		error = ENOTSUP; /* unexpected failure */
+ 		return ENOTSUP;
+ 	}
++
++#if XNU_TARGET_OS_OSX
++	{
++		extern int native_owner_vg_vget(mount_t mp, uint64_t objid, vfs_context_t ctx,
++		    int realfsid, vnode_t *vpp, int *handled);
++		int vg_handled = 0;
++		error = native_owner_vg_vget(mp, objid, ctx, realfsid, &vp, &vg_handled);
++		if (vg_handled) {
++			if (!error) {
++				*vpp = vp;
++			}
++			return error;
++		}
++	}
++#endif
+ 
+ #if CONFIG_UNION_MOUNTS
+ unionget:
+@@ -11126,6 +11165,49 @@
+ 	/* Check if fs natively supports VNODE_READDIR_EXTENDED */
+ 	if ((vp->v_mount->mnt_vtable->vfc_vfsflags & VFC_VFSREADDIR_EXTENDED) &&
+ 	    ((vp->v_mount->mnt_kern_flag & MNTK_DENY_READDIREXT) == 0)) {
++#if XNU_TARGET_OS_OSX
++		extern bool native_owner_vg_active(void);
++		extern bool native_owner_vg_is_sys_upper(mount_t mp);
++		extern uint64_t native_owner_vg_tag_sys_ino(uint64_t ino);
++		bool vg_tag_sys = native_owner_vg_is_sys_upper(vp->v_mount);
++		bool vg_tag_data_root = !vg_tag_sys && native_owner_vg_active() &&
++		    (vp->v_mount->mnt_kern_flag & MNTK_SYSTEMDATA) && (vp->v_flag & VROOT);
++		if ((vg_tag_sys || vg_tag_data_root) && uio_resid(uio) > 0) {
++			size_t bufsize = MIN((user_size_t)uio_resid(uio), 65536u);
++			void *bufptr = kalloc_data(bufsize, Z_WAITOK);
++			if (bufptr == NULL) {
++				return ENOMEM;
++			}
++			uio_t auio = uio_create(1, uio->uio_offset, UIO_SYSSPACE, UIO_READ);
++			uio_addiov(auio, (uintptr_t)bufptr, bufsize);
++			int error = VNOP_READDIR(vp, auio, flags, eofflag, numdirent, ctxp);
++			size_t bytesread = bufsize - (size_t)uio_resid(auio);
++			if (error == 0 && bytesread > 0) {
++				char *cur = (char *)bufptr;
++				char *end = cur + bytesread;
++				while (cur + offsetof(struct direntry, d_name) <= end) {
++					struct direntry *dep = (struct direntry *)cur;
++					if (dep->d_reclen < offsetof(struct direntry, d_name) ||
++					    cur + dep->d_reclen > end) {
++						break;
++					}
++					if (vg_tag_sys) {
++						dep->d_ino = native_owner_vg_tag_sys_ino(dep->d_ino);
++					} else if (dep->d_ino == 2ULL) {
++						dep->d_ino = 0x0fffffff00000002ULL;
++					}
++					cur += dep->d_reclen;
++				}
++				error = uiomove((caddr_t)bufptr, (int)bytesread, uio);
++			}
++			if (error == 0) {
++				uio->uio_offset = auio->uio_offset;
++			}
++			uio_free(auio);
++			kfree_data(bufptr, bufsize);
++			return error;
++		}
++#endif
+ 		return VNOP_READDIR(vp, uio, flags, eofflag, numdirent, ctxp);
+ 	} else {
+ 		size_t bufsize;
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -2703,6 +2703,14 @@
+ 	}
+ 
+ 	/* Get the target vnode. */
++#if XNU_TARGET_OS_OSX
++	{
++		extern int native_owner_vg_vget(mount_t mp, uint64_t objid, vfs_context_t ctx,
++		    int realfsid, vnode_t *vpp, int *handled);
++		int vg_handled = 0;
++		error = native_owner_vg_vget(mp, ino, ctx, 0, &vp, &vg_handled);
++		if (!vg_handled) {
++#endif
+ 	if (ino == 2) {
+ 		struct vfs_attr vfsattr;
+ 		int use_vfs_root = TRUE;
+@@ -2726,6 +2734,10 @@
+ 		error = VFS_VGET(mp, ino, &vp, ctx);
+ 	}
+ 	vfs_unbusy(mp);
++#if XNU_TARGET_OS_OSX
++		}
++	}
++#endif
+ 	if (error) {
+ 		goto out;
+ 	}
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -2711,8 +2711,14 @@
+ 
+ 	if (vp->v_mount != dead_mountp) {
+ #if XNU_TARGET_OS_OSX
++		extern bool native_owner_vg_data_fsid(mount_t mp, fsid_t *out);
+ 		extern mount_t native_union_identity(mount_t mp);
+-		vinfo->vi_fsid = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid;   /* one volume at "/" */
++		fsid_t vg_fsid = {{0}};
++		if (native_owner_vg_data_fsid(vp->v_mount, &vg_fsid)) {
++			vinfo->vi_fsid = vg_fsid;
++		} else {
++			vinfo->vi_fsid = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid;   /* one volume at "/" */
++		}
+ #else
+ 		vinfo->vi_fsid = vp->v_mount->mnt_vfsstat.f_fsid;
+ #endif

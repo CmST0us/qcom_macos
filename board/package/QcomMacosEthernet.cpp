@@ -293,6 +293,7 @@ public:
         if (!setProperty("IOInterfaceName", name)) return kIOReturnNoMemory;
         const IOReturn result = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
         if (result == kIOReturnSuccess) {
+            setProperty(kIOPrimaryInterface, getUnitNumber() == 0);
             const auto flags = getFlags();
             IOLog("[q8b-wlan] attach up=%u running=%u\n",
                   unsigned(!!(flags & IFF_UP)), unsigned(!!(flags & IFF_RUNNING)));
@@ -494,9 +495,17 @@ extern "C" bool qcom_macos_ethernet_receive(const uint8_t *frame, unsigned lengt
 
 IONetworkInterface *QcomMacosEthernet::createInterface()
 {
-    if (!wifiFrontend) return IOEthernetController::createInterface();
+    if (!wifiFrontend) {
+        auto *nic = IOEthernetController::createInterface();
+        if (nic && !nic->setProperty("IOBuiltin", true)) {
+            OSSafeReleaseNULL(nic);
+        }
+        return nic;
+    }
     auto *wifi = OSTypeAlloc(QcomMacosWifiInterface);
-    if (wifi && (!wifi->init(this) || !wifi->setProperty("IO80211InterfaceRole", "Infrastructure"))) {
+    if (wifi && (!wifi->init(this) ||
+                 !wifi->setProperty("IOBuiltin", true) ||
+                 !wifi->setProperty("IO80211InterfaceRole", "Infrastructure"))) {
         OSSafeReleaseNULL(wifi);
     }
 #ifdef QCOM_MACOS_BUILD_RADIO

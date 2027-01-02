@@ -257,3 +257,25 @@ fake_nscurl() {
             "2027-01-02T08:33:57.123Z apsd com.apple.MobileActivation.ErrorDomain=-1 NSOSStatusErrorDomain=-25308",
             "2027-01-02T08:33:57.124Z APSErrorDomain=1",
         ])
+
+    def test_volume_group_vfs_patch_and_primary_interface_invariants(self):
+        repo = COMMAND.parents[3]
+        series = (repo / "board/patches/xnu-12377/series").read_text().splitlines()
+        self.assertIn("qcom-macos-volume-group-vfs.patch", series)
+        patch = (repo / "board/patches/xnu-12377/qcom-macos-volume-group-vfs.patch").read_text()
+        for token in (
+            "VOL_CAP_FMT_VOL_GROUPS",
+            "MNTK_SYSTEMDATA",
+            "MNT_DONTBROWSE",
+            "NATIVE_VG_SYS_INO_TAG   0x0ffffffe00000000ULL",
+            "NATIVE_VG_DATA_ROOT_INO 0x0fffffff00000002ULL",
+            "native_owner_vg_vget",
+            "native_owner_vg_deactivate",
+            "native_owner_vg_pack_ino",
+            "VFC_VFSREADDIR_EXTENDED",
+        ):
+            self.assertIn(token, patch)
+
+        for rel in ("board/package/RadxaQ8BLanInterface.cpp", "board/package/QcomMacosEthernet.cpp"):
+            text = (repo / rel).read_text()
+            self.assertIn("setProperty(kIOPrimaryInterface, getUnitNumber() == 0)", text, rel)

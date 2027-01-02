@@ -17,3 +17,4 @@ qcom-macos-volume-status.patch
 qcom-macos-snapshot.patch
 radxa-q8b-radio-dma.patch
 qcom-macos-nvme-data-capacity.patch
+qcom-macos-volume-group-vfs.patch
