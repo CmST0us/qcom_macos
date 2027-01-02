@@ -1646,3 +1646,18 @@ QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模
 | 正式 EFI | `bd553eb2d12daad1f3011e60763973f1297691507da1477cd76548b1487a3f82` |
 | 正式内核 | `f9fb2f09f75b4043b50f2456cc4e4f05e6aab7163ec5bde9771c3d187c0adab1` |
 | 装机 EFI | `af357f4d64e30a203c708ff02a6cc379e9ef801460e86ef4c6d40f8edfc0d857` |
+
+## Apple 账户原生认证实测
+
+2027-01-02，Radxa Dragon Q8B，128 GB UFS，macOS 27.3 `26C5035r`。复用[同版 EFI](#apple-账户登录入口与双介质授时)。装机版启动代号 `0f7c7fae`。本地账户登录 Finder 后，从系统设置的 Apple 账户面板进行一次认证。提交密码后弹出「验证失败，发生未知错误」，关闭提示后回到账户输入页，未进入验证码步骤。
+
+| 板端时间（PST） | 该次操作附近的系统事件 |
+| --- | --- |
+| 00:33:56.199 | `AKUnderlyingADIErrors -45061`、`AKAnisetteError -8025` |
+| 00:33:57.145 | `AKAnisetteError -8004`，出现 Anisette 初始化失败记录 |
+| 00:33:57.698 | `AKAuthenticationServerError -22410`、`AKAuthenticationError -7010` |
+| 00:33:57.911–00:33:57.913 | 同一时间窗内出现设备证明相关错误、`AKAnisetteError -8007`、`AKAnisetteError -8001` 和 `AKAuthenticationError -7018` |
+
+同一启动会话于 08:39:05 UTC 执行 [账户环境检查](./desktop-graphics-session.md#apple-账户登录)。四个账户域名都完成了 TLS 握手，HTTP 状态依次为 403、302、403、404。板端 UTC 相对 HTTPS 响应时间约 0 秒。上述时间顺序可用于定位设备认证阶段，具体服务端拒绝原因仍待确认。Apple 账户登录、iCloud 数据同步及冷启动后的登录保持均待通过。
+
+装机版有序重启后恢复正式 EFI，正式启动代号 `0f6b3c47`，只读串口回执 `ready=10 rounds=11 observed=15 data=2 hdr=0 uptime=20`。两次维护均只写入 UFS LUN 0 的 EFI 分区，分别核对 512 MiB 回读摘要和写入前后的 APFS Data 卷头。
