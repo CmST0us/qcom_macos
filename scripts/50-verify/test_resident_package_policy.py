@@ -1087,7 +1087,12 @@ class StandaloneM4(unittest.TestCase):
                         adreno_stage_metadata(payload, {**manifest, key: "stale"}, usb_host=usb_host, dpu_mode=0)
                 with self.assertRaises(SystemExit):
                     adreno_metadata(payload, manifest["original_trustcache"], "stale", usb_host=usb_host)
-                for field, value in (("gpu_mode", 4), ("memory_mib", 12256), ("addon_files", 6)):
+                entries = {}
+                resident_package_policy.addon_files(payload["kernel.macho.gpuaddon"], diagnostics=entries)
+                script = "QcomMacosAppleAccount.command"
+                source = ROOT / "board/runtime/desktop" / script
+                self.assertEqual(entries[f"Library/Scripts/{script}".encode()], (0o755, source.read_bytes()))
+                for field, value in (("gpu_mode", 4), ("memory_mib", 12256), ("addon_files", 7)):
                     self.assertEqual(manifest[field], value)
                     self.assertEqual(info[field], value)
                 self.assertIs(info["usb_host"], usb_host)
@@ -1146,7 +1151,7 @@ class StandaloneM4(unittest.TestCase):
                 options = dict(usb_host=host, dpu_mode=dpu)
                 info = adreno_stage_metadata(payload, manifest, video=True, **options)
                 self.assertIs(info["video"], True)
-                self.assertEqual(info["addon_files"], 6)
+                self.assertEqual(info["addon_files"], resident_package_policy.resident_file_count(False))
                 self.assertNotIn("video_test", manifest)
                 self.assertEqual(info["boot_args"].split().count("q8v=1"), 1)
                 self.assertNotIn(b"q8b-video", payload["kernel.macho.gpuaddon"])
@@ -1212,7 +1217,7 @@ class StandaloneM4(unittest.TestCase):
                 info = adreno_stage_metadata(payload, manifest, usb_host=host, dpu_mode=dpu)
                 self.assertEqual(manifest["dpu_mode"], dpu)
                 self.assertEqual(info["dpu_mode"], dpu)
-                self.assertEqual(info["addon_files"], 6)
+                self.assertEqual(info["addon_files"], resident_package_policy.resident_file_count(False))
                 args = info["boot_args"]
                 self.assertLessEqual(len(args.encode("ascii")), 990)
                 self.assertEqual(args.split().count("q8b-usb=1"), int(host))

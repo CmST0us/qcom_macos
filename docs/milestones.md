@@ -1627,3 +1627,22 @@ QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模
 - `./unixnu build verify-release --backend host` 通过。独立目录仅放一个应用，包内 31 个 Python 模块与源码逐字节一致，八个主机程序及其许可摘要通过校验。应用 SHA-256 为 `f657f93a81a00f95fb3950f97664dcc358260c67440749fd3a24f1bc0f4bf5cb`。
 - 清空 `PATH` 后，Apple Silicon Mac 的 Python 3.9.6 和无外网 Linux arm64 容器的 Python 3.12.3 均运行了包内两个程序。`ipsw` 返回锁定的版本并识别 `fw aea` 输出参数。两端均通过[线刷模块](../scripts/lib/cable_fastboot.py)调用真实客户端，向本机 TCP 回环接收器依次发送 8 MiB、4 KiB 两个分片，名称、顺序与内容摘要一致，进程结束后释放临时目录。
 - 单文件应用完成 UFS 和 NVMe 的 USB-C 首装预演，UFS 输出与 `./unixnu install` 一致。真实 Apple AEA 展开、物理 USB 线刷和其他主机架构的实际执行仍待验证。
+
+## Apple 账户登录入口与双介质授时
+
+2027-01-02，Radxa Dragon Q8B，128 GB UFS，macOS 27.3 `26C5035r`。在原有本地账户的 Finder 桌面，运行 [QcomMacosAppleAccount.command](../board/runtime/desktop/QcomMacosAppleAccount.command)，系统设置显示「一个账户，尽享 Apple。」和「电子邮件或电话号码」输入框。[板端操作步骤](./desktop-graphics-session.md#apple-账户登录)
+
+- 单槽和双槽引导器在有有效固件时钟时都传递 UTC 与物理计数器采样。XNU 为两种启动盘注册平台时钟。此前这三处都依赖 NVMe。QEMU 使用同一份 EFI 交换两盘启动顺序，UFS 和 NVMe 路径均取得 RTC，最终参数长度分别为 968 和 999 字节，另一盘的 EFI 及健康回执摘要一致。
+- 利用 EDL 仅更新 LUN 0 的 EFI。板端装机版使用本次正式版的运行组件，启动代号 `0f80abbc`，健康回执 `observed=15 data=2 hdr=0 uptime=20`。已有本地账户登录后 Finder 和 Dock 均在运行。
+- 在板端运行 `/Library/Scripts/QcomMacosAppleAccount.command --check`。UTC 为 `2027-01-02 07:18:37`，相对 HTTPS 响应时间约 0 秒。`accountsd`、`akd`、`appleaccountd`、`trustd`、`timed` 五项服务均已注册。
+- 向 Apple 账户的四个域名发出匿名 HTTPS HEAD，TLS 握手均成功。根路径返回的 HTTP 状态分别为 `account.apple.com` 403、`appleid.cdn-apple.com` 302、`idmsa.apple.com` 403、`gsa.apple.com` 404。账户认证、双重认证和冷启动保持需要登录后的证据。
+- 装机版有序重启后恢复同版正式 EFI。两次均写入 536,870,912 字节，回读摘要与各自来源一致，分别核对写入前后的 Data 首个 APFS 超级块一致。正式版启动代号 `0f6b06ff`，只读串口收到 `ready=10 rounds=11 observed=15 data=2 hdr=0 uptime=20`。此时有线端口 1 为 1000 Mb/s，蓝牙 `ready=1 open=1 fail=0`，无线驱动 `stage=7 rc=0 link=0`。登录表单和 HTTPS 检查来自本次装机版桌面。
+
+`./unixnu build os-package verify-release --backend host` 和 `./unixnu build commissioning-esp --storage ufs --backend host` 均通过。正式版携带 13 个运行组件。宿主仓库验收执行 1,280 项 Python 测试，54 项因环境跳过。修正打包测试中同名变量覆盖命令列表的问题后，定向复验覆盖原先报错的 10 个子用例，随后完成 EFI 链接、25 个 TLA+ 模型与源码一致性检查。`BootPipelineLifecycle` 生成 6,021,102 个状态，去重后 163,856 个。
+
+| 产物 | SHA-256 |
+| --- | --- |
+| QcomMacos-Installer.pyz | `dd015cb2cb21e123a364b40463d674959bb4b29ff6e44b24d7a89a41b8bf4fac` |
+| 正式 EFI | `bd553eb2d12daad1f3011e60763973f1297691507da1477cd76548b1487a3f82` |
+| 正式内核 | `f9fb2f09f75b4043b50f2456cc4e4f05e6aab7163ec5bde9771c3d187c0adab1` |
+| 装机 EFI | `af357f4d64e30a203c708ff02a6cc379e9ef801460e86ef4c6d40f8edfc0d857` |

@@ -24,6 +24,9 @@ ARGS = ("-v native-ufs-root=1 native-ufs-coherent=0 data-init-empty=1 data-persi
         "data-fua=1 log-reserve=1024 log=1 log-display=1 q8b-usb=1 q8b-dpu=3")
 V2_ARGS = ARGS.replace("log-reserve=1024", "log-reserve=32")
 NATIVE_ARGS = V2_ARGS.replace("data-init-empty=1", "q8b-apfs=1")
+RTC_ROW = b"Q8B RTC: utc=1798675200 counter=14 zone=2047\r\n"
+RTC_ARG = b" q8b-rtc=0x6b359b000000000e"
+UNAVAILABLE = b"Q8B RTC: unavailable\r\n"
 PAGE = 4096
 SIZE = 10 << 30
 V2_PAGES = 26_806_988
@@ -332,14 +335,39 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaises(capture_verify.Invalid):
             capture_verify.preboot(legacy, capture_verify.LEGACY)
 
+    def test_ufs_clock_is_reconstructed_from_a_single_independent_sample(self):
+        self.native_capture()
+        files = self.fat["first"]
+        files["BOOT_ARGS.TXT"] = (NATIVE_ARGS + " q8b-disk=auto\n").encode()
+        original = b"[Q8BStart] storage=auto\r\n" + files["XNU_PREBOOT.LOG"]
+        timed = (RTC_ROW + original).replace(b" q8b-boot=", RTC_ARG + b" q8b-boot=")
+        for report in (timed, UNAVAILABLE + original, original):
+            with patch.dict(files, {"XNU_PREBOOT.LOG": report}):
+                self.assertEqual(self.cli("--capture", "first")["attempt"], "0x0000000000000029")
+        for bad in (RTC_ROW + original, RTC_ROW + timed, UNAVAILABLE + timed,
+                    timed.replace(RTC_ROW, b""), timed.replace(RTC_ROW, UNAVAILABLE),
+                    timed.replace(b"counter=14", b"counter=15"), timed.replace(b"zone=2047", b"zone=1"),
+                    timed.replace(b" q8b-boot=", b" q8b-nsid=0x00000007 q8b-boot="),
+                    b"[Q8BStart] NVMe nsid=7\r\n" + timed):
+            with self.subTest(report=bad[:48]), patch.dict(files, {"XNU_PREBOOT.LOG": bad}):
+                self.cli("--capture", "first", passed=False)
+
+    def test_legacy_ufs_clock_and_static_injection(self):
+        files = self.fat["first"]
+        original = files["XNU_PREBOOT.LOG"]
+        files["XNU_PREBOOT.LOG"] = (RTC_ROW + original).replace(b" q8b-boot=", RTC_ARG + b" q8b-boot=")
+        self.assertEqual(self.cli("--capture", "first")["mode"], "fresh")
+        files["BOOT_ARGS.TXT"] = files["BOOT_ARGS.TXT"].rstrip() + RTC_ARG
+        files["XNU_PREBOOT.LOG"] = files["XNU_PREBOOT.LOG"].replace(RTC_ROW, b"")
+        self.cli("--capture", "first", passed=False)
+
     def test_auto_nvme_capture_uses_probed_namespace_and_independent_clock(self):
         self.native_capture()
         files = self.fat["first"]
         files["BOOT_ARGS.TXT"] = NATIVE_ARGS.replace(" log=1", " q8b-disk=auto log=1").encode()
         report = files["XNU_PREBOOT.LOG"].replace(b" log=1", b" q8b-nvme=1 log=1")
-        report = report.replace(b" q8b-boot=", b" q8b-rtc=0x6b359b000000000e q8b-nsid=0x00000007 q8b-boot=")
-        files["XNU_PREBOOT.LOG"] = (b"[Q8BStart] storage=auto\r\n"
-                                    b"Q8B RTC: utc=1798675200 counter=14 zone=2047\r\n" + report)
+        report = report.replace(b" q8b-boot=", RTC_ARG + b" q8b-nsid=0x00000007 q8b-boot=")
+        files["XNU_PREBOOT.LOG"] = b"[Q8BStart] storage=auto\r\n" + RTC_ROW + report
         layout = NvmeLayout(512, (256 << 30) // 512 + 13)
         result = capture_verify.preboot(files, layout, nsid=7)
         self.assertEqual(result[:2], (41, False))

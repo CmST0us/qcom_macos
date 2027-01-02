@@ -27,6 +27,7 @@ ACCOUNT_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosUser"
 ACCOUNT_FILES = {
     ACCOUNT_PROGRAM.encode(), f"Library/LaunchDaemons/{ACCOUNT_JOB}.plist".encode(),
 }
+DESKTOP_SCRIPTS = {b"Library/Scripts/QcomMacosAppleAccount.command": 0o755}
 LOGINLOG_JOB = "org.unixnu.QcomMacos.loginlog"
 LOGINLOG_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosLogin"
 LOGINLOG_FILES = {
@@ -158,7 +159,8 @@ def resident_runtime_name(network, bluetooth):
 
 def resident_file_count(network, bluetooth=False):
     # The mount helper starts the H4 relay. It has no launchd probe job.
-    return len(NATIVE_FILES) + len(NETWORK_FILES) * network + (1 + len(RADIO_H4_FILES)) * bluetooth
+    return (len(NATIVE_FILES) + len(DESKTOP_SCRIPTS) + len(NETWORK_FILES) * network
+            + (1 + len(RADIO_H4_FILES)) * bluetooth)
 
 
 def parse_standalone_args(parser):
@@ -224,8 +226,8 @@ def validate_storage_args(args: str, *, nvme=False, auto=False):
     if selectors != expected:
         raise ValueError("Missing, duplicate or conflicting Q8B storage selector or firmware argument")
     if auto or nvme:
-        # The NVMe path replaces just the selector in place. UFS drops it
-        # and only appends the boot attempt, which always fits the static cap.
+        # Both paths append the RTC and attempt. NVMe also carries the
+        # namespace, so it has the longer handoff for automatic selection.
         length = len(args) - len(selector) + len(NVME_ARG)
         if length + len(NVME_SUFFIX) >= 1024:
             raise ValueError("NVMe arguments must leave room for the RTC, NSID and boot attempt")
@@ -540,7 +542,7 @@ def addon_files(addon, *, diagnostics=None, renderer=False, gpu_mode=0) -> set[b
         raise SystemExit("M4 addon exceeds DarwinBoot bounds or lacks its header")
     names = set()
     components = ADRENO_FILES.get(gpu_mode, RENDER_FILES if renderer else {})
-    extra_modes = RADIO_H4_FILES | COMMISSIONING_AUDIO_FILES | NETWORK_FILES
+    extra_modes = RADIO_H4_FILES | COMMISSIONING_AUDIO_FILES | NETWORK_FILES | DESKTOP_SCRIPTS
     selected = DIAGNOSTIC_FILES | extra_modes.keys()
     if gpu_mode in ADRENO_FILES:
         selected.update(components)
@@ -947,6 +949,16 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     h4_userland = bt == "h4"
     entries = {}
     files = addon_files(addon, diagnostics=entries, renderer=require_renderer, gpu_mode=gpu_mode)
+    desktop = files & DESKTOP_SCRIPTS.keys()
+    if desktop:
+        if not resident:
+            raise SystemExit("Desktop commands require a resident session")
+        for name in desktop:
+            _, body = entries.pop(name)
+            source = Path(__file__).resolve().parents[2] / "board/runtime/desktop" / Path(name.decode()).name
+            if body != source.read_bytes():
+                raise SystemExit(f"Desktop command differs from its source: {name.decode()}")
+        files = files - desktop
     if commissioning_login and not commissioning_lan:
         raise SystemExit("Login diagnostics require the NVMe commissioning profile")
     if type(commissioning_audio) is not bool or (commissioning_audio and not commissioning_login):
@@ -1061,7 +1073,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
             trial_flags.update(VIDEO_4K60 if video_4k60 else VIDEO_1080P)
         if radio:
             trial_flags["radio_test"] = True
-    return files
+    return files | desktop
 
 
 def validate_renderer(addon: bytes, trust: bytes, *, auth=False, trial_flags=None, gpu_mode=0, resident=False,

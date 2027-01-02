@@ -610,6 +610,9 @@ class RadioTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "addon entries"):
             validate(files)
         del files[JOB]
+        for name, mode in runtime.DESKTOP_SCRIPTS.items():
+            script = ROOT / "board/runtime/desktop" / Path(name.decode()).name
+            files[name.decode()] = (mode, script.read_bytes())
         self.assertEqual(validate(files), runtime.resident_file_count(False, True))
         del files[PROGRAM]
         with self.assertRaisesRegex(SystemExit, "addon entries"):

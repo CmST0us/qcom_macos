@@ -13,7 +13,7 @@ from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT,
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
 from release_names import RECOVERY_EFI, RECOVERY_IMAGES as RECOVERY_FILES, USB_WRITER
-from resident_package_policy import resident_runtime_name
+from resident_package_policy import RESIDENT_PROFILES, resident_runtime_name
 from ufs_layout import ARCHIVE, DATA_IMAGE, LOADER, PACKAGE_FILES
 
 
@@ -520,6 +520,8 @@ class Plan(Workspace):
             common += ("scripts/lib/apfs_seed_layout.py", UNIXNU / "drivers/DarwinBoot/Test/packed_ramdisk.py")
         payload = [*common, "scripts/lib/stage_payload.py", UNIXNU / "scripts", "board/dts", "board/board.toml",
                    "board/configs", "board/soc-sc8280xp", *files(IPSW, TRUST)]
+        if t.profile in RESIDENT_PROFILES:
+            payload.append("board/runtime/desktop")
         deps = [self.kernel()]
         stage = ["bash", "scripts/30-storage/stage-payload.sh", "--profile", t.profile, "--boot-mode",
                  t.boot_mode, "--out-dir", self.stage, *flags]

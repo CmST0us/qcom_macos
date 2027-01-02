@@ -490,6 +490,13 @@ const evidence = {
     result: "历史实测中，首次建账交接使设备失败数从 0 升至 4，恢复时升至 5。保卷修复后稳定在 5。新卷 0f3fa677 与 0f3fa678 两轮完成 2 次断电后登录、10 次锁屏解锁、3 次注销重登，设备与目录失败数均为 0。",
     refs: ["账户锁定实测|./milestones.md#nvme-账户锁定与密钥袋归属","装机诊断|./desktop-graphics-session.md#nvme-登录诊断","GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","板端制卷首装|../scripts/lib/storage_kit.py","KeyStore FV 服务|../board/package/QcomMacosKeyStoreEvents.cpp","GPT v2 改密历史实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_qcom_macos_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
   },
+  appleAccount: {
+    title: "Apple 账户原生登录", kind: "真机已到登录表单",
+    fact: "Q8B 从 UFS 启动 26C5035r，在原生系统设置中显示账户输入框。五项服务均已注册，四个账户域名完成 TLS 握手。板端 UTC 与 HTTPS 响应时间相差约 0 秒。QEMU 双盘交接均带 RTC。",
+    gap: "还需完成 Apple 账户认证、按提示完成双重认证并检查冷启动后的登录状态。历史激活服务异常对在线认证的影响待确认。",
+    refs: ["真机记录|./milestones.md#apple-账户登录入口与双介质授时", "使用和排查|./desktop-graphics-session.md#apple-账户登录", "桌面命令|../board/runtime/desktop/QcomMacosAppleAccount.command", "固件时钟|../firmware/loader/qcom_macos_start.c"],
+    command: "/Library/Scripts/QcomMacosAppleAccount.command --check"
+  },
   lan: {
     title: "NVMe 装机版登录前自动连接千兆有线网络", kind: "真机通过",
     fact: "TC9563 端口 1 在同一镜像两次 UEFI 冷启动后自动获得租约并成为 IPv4 主接口。六次绑定 DNS 和 HTTP 正文检查均通过，Wi-Fi 未关联。",
@@ -614,9 +621,10 @@ task("ID-3", "个人数据保护", "ID-2 FS-3", "account boot",
   "记录系统保护和恢复能力的实测状态，确认满足必需应用与工作数据策略。",
   "在获准的测试介质上验证受保护工作集的离线访问限制和正常解锁。",
   "相机、麦克风和屏幕录制的授权、撤销生效；发布包清除实验凭据与多余诊断输出。"]);
-task("ID-4", "Apple 服务", "ID-2 NET-2", "account apps",
-  "若工作依赖 Apple 账户、商店、同步或公司设备管理，逐项列出必须使用的官方服务和支持条件，用获准测试身份核验。", [
-  "必需服务可通过官方流程登录、更新、同步并退出，重启后状态一致。",
+task("ID-4", "Apple 账户与服务", "ID-2 NET-2", "appleAccount account apps",
+  "在 Q8B 的系统设置中登录 Apple 账户。根据工作需要，分别验证商店、同步或公司设备管理。", [
+  "在新装和同版更新后的桌面都能打开 Apple 账户面板，由用户在系统界面完成登录及所需的双重认证。",
+  "冷启动后登录状态保持。必需服务可通过官方流程使用、同步并退出。",
   "涉及设备合规时满足组织要求。缺少平台支持的服务明确记录为阻塞。"]);
 
 task("NET-1", "常驻千兆有线", "", "lan",

@@ -447,11 +447,9 @@ static void boot_args(CHAR16 *args, const struct slot_view *view, UINT32 nsid,
         for (UINTN i = 0; i < sizeof(NVME_DISK) - 1; ++i) *cursor++ = NVME_DISK[i];
     }
     for (UINTN i = tail; i < view->args_length; ++i) *cursor++ = input->data[i];
-    if (nsid) {
-        UINT64 rtc = board_rtc(rt);
-        if (rtc) cursor = append_hex(cursor, RTC_ARG, rtc, 16);
-        cursor = append_hex(cursor, NSID_ARG, nsid, 8);
-    }
+    UINT64 rtc = board_rtc(rt);
+    if (rtc) cursor = append_hex(cursor, RTC_ARG, rtc, 16);
+    if (nsid) cursor = append_hex(cursor, NSID_ARG, nsid, 8);
     cursor = append_hex(cursor, BOOT_ARG, attempt, 16);
     *cursor = 0;
 }

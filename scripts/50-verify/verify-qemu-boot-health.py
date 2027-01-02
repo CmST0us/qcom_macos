@@ -18,7 +18,7 @@ import time
 LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
 import mk_edl_bundle as edl  # noqa: E402
-from firmware_clock import clock_argument  # noqa: E402
+from firmware_clock import BOOT_ARGS_CAP, RTC_ARG_LENGTH, clock_argument  # noqa: E402
 from mk_esp_image import AUTO_STORAGE_MARKER, read_adreno_esp  # noqa: E402
 from resident_package_policy import (  # noqa: E402
     AUTO_DISK_ARG, NVME_ARG, validate_adreno_handoff, validate_boot_args, validate_storage_args,
@@ -256,33 +256,49 @@ def storage_args(args, *, nvme):
     # Split on literal spaces to preserve all spacing outside the selector.
     words = args.split(" ")
     if AUTO_DISK_ARG not in words:
-        # Old explicit NVMe captures may only have room for NSID and attempt.
-        # Check the actual suffix below, without reserving an unreported RTC.
+        # Legacy images may only have room for the mandatory suffix.
         selectors = [word for word in words if word.partition("=")[0] in
-                     ("q8b-disk", "q8b-nvme", "q8b-nsid", "q8b-rtc", "q8b-boot")]
-        if selectors != ([NVME_ARG] if nvme else []):
+                     ("q8b-disk", "q8b-nvme", "q8b-ufs-lun", "q8b-nsid", "q8b-rtc", "q8b-boot")]
+        if (not args.isascii() or not args.isprintable() or len(args) > 990
+                or selectors != ([NVME_ARG] if nvme else [])):
             raise ValueError("Invalid static disk selector or firmware argument")
         return args
-    validate_storage_args(args, auto=True)
     index = words.index(AUTO_DISK_ARG)
     if nvme:
+        validate_storage_args(args, auto=True)
         words[index] = NVME_ARG
-    else:
-        del words[index]
-    return " ".join(words)
+        return " ".join(words)
+    # A captured UFS handoff only needs room for the resolved UFS
+    # suffix. boot_args() separately checks the portable ESP budget.
+    del words[index]
+    selected = " ".join(words)
+    validate_storage_args(selected)
+    return selected
+
+
+def namespace_argument(nsid):
+    if type(nsid) is not int or not 0 < nsid < 0xffffffff:
+        raise ValueError("Invalid NVMe namespace")
+    return f" q8b-nsid=0x{nsid:08x}"
+
+
+def _installed_args(args, lines, *, namespace=""):
+    selected = storage_args(args, nvme=bool(namespace))
+    automatic = selected != args
+    clocks = [line for line in lines if line.startswith("Q8B RTC:")]
+    # Old UFS logs, including automatic selection, predate RTC reporting.
+    # Automatic NVMe has always reported either a sample or unavailability.
+    if len(clocks) > 1 or (automatic and namespace and not clocks):
+        raise ValueError("Invalid firmware time source")
+    stamp = clock_argument(clocks[0]) if clocks else ""
+    reserve = RTC_ARG_LENGTH if automatic else len(stamp)
+    if len(selected) + reserve + len(namespace) + len(" q8b-boot=0x0000000000000000") >= BOOT_ARGS_CAP:
+        raise ValueError("Handoff exceeds the DarwinBoot argument buffer")
+    return selected + stamp + namespace
 
 
 def nvme_handoff_args(args, lines, nsid):
-    selected = storage_args(args, nvme=True)
-    clocks = [line for line in lines if line.startswith("Q8B RTC:")]
-    if len(clocks) > 1 or (selected != args and not clocks):
-        raise ValueError("Invalid NVMe firmware time source")
-    # Only explicit legacy images can predate the RTC report.
-    stamp = clock_argument(clocks[0]) if clocks else ""
-    selected += stamp + f" q8b-nsid=0x{nsid:08x}"
-    if len(selected) + len(" q8b-boot=0x0000000000000000") >= 1024:
-        raise ValueError("NVMe handoff exceeds the DarwinBoot argument buffer")
-    return selected
+    return _installed_args(args, lines, namespace=namespace_argument(nsid))
 
 
 def handoff_args(args, lines, *, nsid=None, failsafe=False):
@@ -290,13 +306,15 @@ def handoff_args(args, lines, *, nsid=None, failsafe=False):
     expected = [AUTO_STORAGE_MARKER.decode("ascii")] if AUTO_DISK_ARG in args.split() else []
     if markers != expected:
         raise ValueError("Storage report disagrees with BOOT_ARGS.TXT")
-    if nsid is None and any(line.startswith(("[Q8BStart] NVMe", "Q8B RTC:")) for line in lines):
+    if nsid is None and any(line.startswith("[Q8BStart] NVMe") for line in lines):
         raise ValueError("Unexpected NVMe report on a fixed disk")
     if failsafe:
+        if any(line.startswith("Q8B RTC:") for line in lines):
+            raise ValueError("Unexpected firmware time source before handoff")
         return None
     if nsid is not None:
         return nvme_handoff_args(args, lines, nsid)
-    return storage_args(args, nvme=False)
+    return _installed_args(args, lines)
 
 
 def boot(disk, edk2, args, attempts, count, *, accepted=False, nvme=None, peer=None):

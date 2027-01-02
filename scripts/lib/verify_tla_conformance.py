@@ -19,6 +19,7 @@ from unittest.mock import patch
 from uuid import UUID
 from xml.etree import ElementTree as ET
 
+from firmware_clock import BOOT_ARGS_CAP, RTC_ARG_LENGTH
 from verify_recovery_install import check_recovery_install, check_storage_install, image_geometry
 from verify_storage_recovery import _config, check_boot_slot_update, check_recovery_data_reset
 
@@ -711,8 +712,8 @@ def check_apfs_payload() -> None:
     must_reject("automatic selector on legacy media", policy.validate_boot_args,
                 legacy + " q8b-disk=auto", gpu_mode=4, auto=True, legacy=True)
     # Count the replaced selector, longest firmware suffix and terminating NUL independently.
-    suffix = " q8b-rtc=0x0000000000000000 q8b-nsid=0x00000007 q8b-boot=0x0000000000000001"
-    limit = 1023 - len(suffix) + len("q8b-disk=auto") - len("q8b-nvme=1")
+    required = " q8b-nsid=0x00000007 q8b-boot=0x0000000000000001"
+    limit = BOOT_ARGS_CAP - 1 - RTC_ARG_LENGTH - len(required) + len("q8b-disk=auto") - len("q8b-nvme=1")
     boundary = (auto + " pad=").ljust(limit, "x")
     policy.validate_boot_args(boundary, gpu_mode=4, auto=True)
     must_reject("truncated automatic handoff", policy.validate_boot_args, boundary + "x", gpu_mode=4, auto=True)
@@ -754,9 +755,19 @@ def check_boot_pipeline_conformance() -> list[str]:
     # Check the shared budget at generation and again on the staged ESP inputs.
     limits = ('"vm_compression_limit=294912"', '"vm_max_num_swap_files=1"', '"kern.compressor_pool_multiplier=3"')
     ordered("specs/tla/BootPipelineLifecycle.tla", "FixedWindowArgs ==", '"vm_compressor=2"', *limits)
-    ordered("specs/tla/BootPipelineLifecycle.tla", "NativeArgs ==", '"q8b-disk=auto"', "CanRecord ==",
-            "Cardinality(Parents) = 1", "ResolvedArgs(id) ==", '<<"q8b-nvme=1">>', "BeginAutoBoot ==",
-            "parent |-> Parent", "ResolvedArgs(attempt')", "BootDiskBinding ==", "handoff.parent = espParent")
+    ordered("specs/tla/BootPipelineLifecycle.tla", "NativeArgs ==", '"q8b-disk=auto"',
+            'ArgLimits == {"ArgsTooLong", "NoRtcRoom"}', r"BootChecks == CounterIO \cup ArgLimits",
+            f"RtcArgLength == {RTC_ARG_LENGTH}",
+            "CanRecord ==", "Remaining > (IF window = OtherWindow THEN 0 ELSE RtcArgLength)",
+            "Cardinality(Parents) = 1", "ResolvedArgs(id, available) ==", '<<"q8b-nvme=1">>',
+            r'rtc == IF available /\ Remaining > RtcArgLength THEN <<"q8b-rtc">> ELSE <<>>',
+            "nsid == IF nvme THEN <<Parent.nsid>> ELSE <<>>", r"IN prefix \o rtc \o nsid \o <<id>>",
+            "BeginAutoBoot ==", r"\E available \in BOOLEAN", "parent |-> Parent", "rtcAvailable |-> available",
+            "ResolvedArgs(attempt', available)", "BootDiskBinding ==", "handoff.parent = espParent",
+            r'rtc == IF handoff.rtcAvailable /\ bootCheck # "NoRtcRoom" THEN <<"q8b-rtc">> ELSE <<>>',
+            "IF espParent = Nvme THEN <<espParent.nsid, attempt>> ELSE <<attempt>>",
+            r"handoff.args = prefix \o rtc \o required", "RetryCoverage ==", r"\A available \in BOOLEAN",
+            "handoff'.rtcAvailable = available")
     ordered("specs/tla/BootPipelineLifecycle.cfg", "NativeBootPolicy", "BootDiskBinding", "RetryCoverage")
     ordered("scripts/lib/display_log_decoder.py", "LARGE_TRIAL_ARGS =", *limits,
             'FIXED_WINDOW_ARGS = ("vm_compressor=2", *LARGE_TRIAL_ARGS)')
@@ -860,7 +871,15 @@ def check_boot_pipeline_conformance() -> list[str]:
     ordered(start, "resolve_boot_disk(", 'selected[] = u"q8b-nvme=1";', 'offset + sizeof("q8b-disk=auto") - 1;',
             "if (nvme)", "memcpy(args + offset, selected,", "else if (offset)", "--offset;",
             "memmove(args + offset, args + tail, (length - tail + 1) * sizeof(CHAR16))", "return length - (tail - offset)")
+    ordered("firmware/loader/boot_args.h", f"BOOT_ARGS_CAP = {BOOT_ARGS_CAP} }};")
+    ordered(start, 'RTC_ARG_LENGTH = sizeof(" q8b-rtc=0x0000000000000000") - 1', "static int append_rtc_arg(",
+            'lb_str(&arg, " q8b-rtc=")', "lb_hex(&arg, stamp, 16)", "static UINTN append_board_rtc(",
+            "rt->GetTime(&time, NULL) != EFI_SUCCESS) goto unavailable", "utc = rtc_utc_seconds(&time)",
+            "if (!utc) goto unavailable", "seconds = counter.ticks / counter.frequency",
+            "seconds > UINT32_MAX || !append_rtc_arg(args, length, ((UINT64)utc << 32) | seconds)",
+            "return length + RTC_ARG_LENGTH;", "unavailable:", "return length;")
     ordered(start, "begin_auto_boot(", "read_attempt(root, &previous)", 'return "FASTBOOT_COUNTER_READ"',
+            'if (!length || length > STATIC_ARGS_LIMIT) return "FASTBOOT_COUNTER_ARGS"',
             "boot_disk_mode(args, &auto_offset)", ".automatic = mode == DISK_AUTO, .nvme = mode == DISK_NVME",
             "required_health(args)", "if (mode == DISK_INVALID || !required)", 'return "FASTBOOT_COUNTER_ARGS"',
             'lb_str(lb, "[Q8BStart] storage=auto', "read_boot_log(bs, esp, block, &first, &media)",
@@ -871,9 +890,36 @@ def check_boot_pipeline_conformance() -> list[str]:
             "if (media.automatic) length = resolve_boot_disk(args, length, auto_offset, media.nvme)",
             "'1' + count", "if (media.nvme)", 'lb_str(&arg, " q8b-nsid=")', "lb_hex(&arg, media.nsid, 8)",
             "if (record_attempt)", 'lb_str(&arg, " q8b-boot=")', "lb_hex(&arg, id, 16)",
-            "media.automatic && media.nvme ? RTC_ARG_LENGTH : 0", "length + arg.len + reserve >= BOOT_ARGS_CAP",
+            "UINTN reserve = media.automatic ? RTC_ARG_LENGTH : 0;",
+            'if (length + arg.len + reserve >= BOOT_ARGS_CAP) return "FASTBOOT_COUNTER_ARGS"',
             "if (record_attempt)", 'if (!store_attempt(root, &next)) return "FASTBOOT_COUNTER_WRITE"',
-            "if (media.nvme &&", "length = append_board_rtc(args,", "args[length++] = arg.buf[i]", "args[length] = 0;")
+            "if (length + RTC_ARG_LENGTH + arg.len < BOOT_ARGS_CAP)",
+            "length = append_board_rtc(args, length, system->RuntimeServices, read_counter, lb);",
+            "args[length++] = arg.buf[i]", "args[length] = 0;",
+            forbidden=r"(?s)UINTN reserve = .*?\bnvme\b.*?length = append_board_rtc\(")
+
+    # A/B payloads build the same installed suffix in a separate loader.
+    ordered("firmware/loader/slot_payload.c", '#define RTC_ARG " q8b-rtc=0x"', '#define NSID_ARG " q8b-nsid=0x"',
+            '#define BOOT_ARG " q8b-boot=0x"', "sizeof(RTC_ARG NSID_ARG BOOT_ARG) - 1 + 16 + 8 + 16",
+            "length - sizeof(AUTO_DISK) + sizeof(NVME_DISK) + suffix < BOOT_ARGS_CAP",
+            "static UINT64 board_rtc(", "seconds = counter_seconds();", "if (seconds > UINT32_MAX) return 0;",
+            "return ((UINT64)utc << 32) | seconds;", "static void boot_args(", "UINT64 rtc = board_rtc(rt);",
+            "if (rtc) cursor = append_hex(cursor, RTC_ARG, rtc, 16);",
+            "if (nsid) cursor = append_hex(cursor, NSID_ARG, nsid, 8);",
+            "cursor = append_hex(cursor, BOOT_ARG, attempt, 16);", "*cursor = 0;",
+            "boot_args(run->args, &view, nsid, boot_attempt, system->RuntimeServices);",
+            forbidden=r"(?s)view->args_length;.*?\bnsid\b.*?append_hex\(cursor, RTC_ARG,")
+
+    ordered("board/package/BootLog.c", "static int qcom_macos_read_clock(",
+            "qcom_macos_trial_utc(firmware_rtc, log_ticks(), frequency, seconds)",
+            "static void qcom_macos_clock_start(void)",
+            'installed = PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt) && attempt;',
+            "if (installed) {", "} else {", "qcom_macos_persistent_login();",
+            'if (PE_parse_boot_argn("q8b-rtc", &firmware_rtc, sizeof firmware_rtc) && firmware_rtc)',
+            "armdt_platform_clock_register(qcom_macos_read_clock, NULL);",
+            "STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, qcom_macos_clock_start);",
+            forbidden=r'(?s)static void qcom_macos_clock_start\(void\).*?"q8b-(?:nvme|nsid|disk|ufs-lun)".*?'
+                      r'STARTUP\([^;]*qcom_macos_clock_start\)')
 
     # Both paths must handle a failed counter update before handing off to the installed kernel.
     begin = "fastboot_reason = begin_auto_boot(BS, li->DeviceHandle, root,"
@@ -902,7 +948,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             'fb_storage_erase_target(stor, "bootfail",', "fb_storage_boot_darwin(",
             forbidden=r"delete_esp_file\s*\([^;]*BOOT_FAIL\.CNT")
     if not errors:
-        print("[tla-check] PASS BootPipelineLifecycle source order (window budget, ESP parent, boot arguments, health and recovery)")
+        print("[tla-check] PASS BootPipelineLifecycle source order (window budget, ESP parent, boot arguments, RTC, health and recovery)")
     return errors
 
 

@@ -48,6 +48,7 @@ def diagnose(messages, *slots, mount=MOUNT):
 RTC_ARG = f"q8b-rtc=0x{1798296000:08x}0000000c"
 NSID_ARG = "q8b-nsid=0x00000007"
 BOOT_ARG = "q8b-boot=0x000000000000002a"
+UFS_SUFFIX = f"{RTC_ARG} {BOOT_ARG}"
 NVME_SUFFIX = f"{RTC_ARG} {NSID_ARG} {BOOT_ARG}"
 
 
@@ -123,9 +124,10 @@ class ActivationTests(unittest.TestCase):
             activation.report_clock([(0, {}, {}, rows[0][3].replace("read=1798296002", "read=0"))], "", trial)
         self.assertIn("初始来源=平台下限", output.getvalue())
 
-    def test_clock_reports_rollback_for_trial_and_nvme(self):
+    def test_clock_reports_rollback_for_trial_and_installed_systems(self):
         trial = dict(host_utc_before=1798295999, host_utc_after=1798296250)
-        for args in (f"fallback=0 {RTC_ARG}", f"fallback=0 {NVME_SUFFIX}",
+        for args in (f"fallback=0 {RTC_ARG}", f"fallback=0 {UFS_SUFFIX}", f"fallback=0 {NVME_SUFFIX}",
+                     f"native-ufs-root=1 q8b-apfs=1 {UFS_SUFFIX}", f"q8b-nvme=0 {UFS_SUFFIX}",
                      f"native-ufs-root=1 q8b-apfs=1 q8b-nvme=1 {NVME_SUFFIX}"):
             with self.subTest(args=args), redirect_stdout(StringIO()) as output:
                 # Two physical seconds elapse while the calendar moves back 58 seconds.
@@ -133,15 +135,23 @@ class ActivationTests(unittest.TestCase):
                 self.assertIn("试验窗口内=True", output.getvalue())
                 self.assertIn("最大偏差=60s", output.getvalue())
 
-    def test_clock_nvme_suffix_must_be_complete(self):
-        prefix = "native-ufs-root=1 q8b-apfs=1 q8b-nvme=1 "
-        for length in range(len(NVME_SUFFIX)):
-            with self.subTest(length=length):
-                self.assertIsNone(activation._clock_stamp(prefix + NVME_SUFFIX[:length]))
-        args = prefix.ljust(948) + " " + NVME_SUFFIX
-        self.assertEqual(len(args), 1023)
-        self.assertEqual(activation._clock_stamp(args), (1798296000, 12))
-        self.assertIsNone(activation._clock_stamp("x" + args))
+    def test_installed_clock_suffix_must_be_complete(self):
+        for selector, suffix in (("", UFS_SUFFIX), ("q8b-nvme=1 ", NVME_SUFFIX)):
+            prefix = "native-ufs-root=1 q8b-apfs=1 " + selector
+            for length in range(len(suffix)):
+                with self.subTest(selector=selector, length=length):
+                    self.assertIsNone(activation._clock_stamp(prefix + suffix[:length]))
+            args = prefix.ljust(1023 - len(suffix)) + suffix
+            self.assertEqual(activation._clock_stamp(args), (1798296000, 12))
+            self.assertIsNone(activation._clock_stamp("x" + args))
+
+    def test_ufs_clock_bounds_and_legacy_absence(self):
+        self.assertIsNone(activation._clock_stamp(f"native-ufs-root=1 {BOOT_ARG}"))
+        for utc, counter in ((1735689600, 0), (4102444799, 0xffffffff)):
+            args = f"q8b-rtc=0x{utc:08x}{counter:08x} {BOOT_ARG}"
+            self.assertEqual(activation._clock_stamp(args), (utc, counter))
+        for utc in (1735689599, 4102444800):
+            self.assertIsNone(activation._clock_stamp(f"q8b-rtc=0x{utc:08x}00000000 {BOOT_ARG}"))
 
     def test_clock_rejects_ambiguous_or_incomplete_suffix(self):
         trial = dict(host_utc_before=1798295999, host_utc_after=1798296250)
@@ -149,7 +159,9 @@ class ActivationTests(unittest.TestCase):
         for suffix in (
             f"{RTC_ARG} {RTC_ARG}", f"q8b-rtc=bad {nvme}", f"{NSID_ARG} {nvme}", f"{BOOT_ARG} {nvme}",
             f"q8b-nvme=0 {nvme}", f"q8b-nvme=1 q8b-nvme=1 {nvme}", f"q8b-rtc {nvme}",
-            f"q8b-nvme=1 {RTC_ARG}", f"{RTC_ARG} {NSID_ARG}", f"{RTC_ARG} {BOOT_ARG}",
+            f"q8b-nvme=1 {RTC_ARG}", f"{RTC_ARG} {NSID_ARG}", f"q8b-nvme=1 {UFS_SUFFIX}",
+            f"q8b-disk=auto {UFS_SUFFIX}", f"q8b-ram=1 {UFS_SUFFIX}", f"{NSID_ARG} {UFS_SUFFIX}",
+            UFS_SUFFIX.replace(BOOT_ARG, "q8b-boot=0x0000000000000000"), f"{UFS_SUFFIX} {BOOT_ARG}",
             f"{RTC_ARG} {BOOT_ARG} {NSID_ARG}", f"{nvme} {BOOT_ARG}", f"{nvme} extra=1",
             RTC_ARG[:-1], RTC_ARG + "0", "q8b-rtc=0x000000000000000c", f"other-{nvme}",
             f"q8b-rtc=0x{4102444800:08x}0000000c", nvme.replace(" q8b-nsid", "  q8b-nsid"),

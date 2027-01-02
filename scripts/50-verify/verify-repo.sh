@@ -196,7 +196,8 @@ recovery="$REPO_ROOT/firmware/recovery"
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$loader/slot_extents.c" "$loader/test_slot_extents.c" \
   -o "$BUILD_DIR/cpu-metal/test-slot-extents"
 "$BUILD_DIR/cpu-metal/test-slot-extents"
-"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$loader/slot_payload.c" "$loader/test_slot_payload.c" \
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -DQCOM_MACOS_SLOT_TEST_SECONDS=14 \
+  "$loader/slot_payload.c" "$loader/test_slot_payload.c" \
   "$loader/kernel_volume.c" -o "$BUILD_DIR/cpu-metal/test-slot-payload"
 "$BUILD_DIR/cpu-metal/test-slot-payload"
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$recovery/slot_update.c" "$recovery/test_slot_update.c" \

@@ -50,7 +50,8 @@ class Release(unittest.TestCase):
                 dict(label="userdata", first_lba=131328, last_lba=31246079, image_sectors=4297728),
             ],
             storage=dict(data_pages=2621440, log_reserve_mib=1024, store_first_lba=28362415),
-            native_graphics=dict(gpu_mode=4, memory_mib=12256, addon_files=6, usb_host=True, dpu_mode=3, video=True),
+            native_graphics=dict(gpu_mode=4, memory_mib=12256, addon_files=release_verify.policy.resident_file_count(False),
+                                 usb_host=True, dpu_mode=3, video=True),
         )
         primary, backup = edl.build_gpt_4k(31246336, 256, 131327, 131328, 31246079)
         files = {"LICENSE.lz4": b"license", "gpt_main0.bin": primary, "gpt_backup0.bin": backup,

@@ -970,14 +970,13 @@ static int qcom_macos_read_clock(uint64_t *seconds) {
 
 static void qcom_macos_clock_start(void) {
   char name[32];
-  unsigned ram = 0, login = 0, nvme = 0;
+  unsigned ram = 0, login = 0;
   uint64_t attempt = 0;
   const bool installed = PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt) && attempt;
   // Only the console target has QCOM_MACOS_BOOT_BENCH in its compiler flags.
   extern int qcom_macos_console_login_enabled(void);
-  if (installed && qcom_macos_console_login_enabled()) qcom_macos_volume_trace = 1;
   if (installed) {
-    if (!PE_parse_boot_argn("q8b-nvme", &nvme, sizeof nvme) || nvme != 1) return;
+    if (qcom_macos_console_login_enabled()) qcom_macos_volume_trace = 1;
   } else {
     const bool persistent = qcom_macos_persistent_login();
     if (!persistent && (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1)) return;

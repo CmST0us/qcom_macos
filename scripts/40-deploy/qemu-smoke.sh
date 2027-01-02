@@ -390,14 +390,15 @@ if "BootMode: STANDALONE_AUTO" in lines:
         raise SystemExit("Missing resident boot attempt")
 elif "q8b-boot=" in handoff:
     raise SystemExit("A one-shot boot received a resident attempt")
-validate_boot_args(handoff, gpu_mode=mode, dpu_mode=int(sys.argv[5]), video=sys.argv[6] == "1")
-if mode == 4:
+if mode == 4 or "BootMode: STANDALONE_AUTO" in lines:
     import runpy
     from mk_esp_image import run_mtools
     health = runpy.run_path(str(Path(sys.argv[1]).parent / "50-verify/verify-qemu-boot-health.py"))
-    source = run_mtools(["mcopy", "-i", sys.argv[4], "::/EFI/Q8B/BOOT_ARGS.TXT", "-"])
-    if handoff != health["handoff_args"](source.removesuffix("\n"), lines):
+    source = run_mtools(["mcopy", "-i", sys.argv[4], "::/EFI/Q8B/BOOT_ARGS.TXT", "-"]).rstrip("\r\n")
+    if handoff != health["handoff_args"](source, lines):
         raise SystemExit("QEMU handoff differs from the resolved resident ESP arguments")
+    handoff = health["storage_args"](source, nvme=False)
+validate_boot_args(handoff, gpu_mode=mode, dpu_mode=int(sys.argv[5]), video=sys.argv[6] == "1")
 PY
 fi
 

@@ -11,6 +11,7 @@ from unittest.mock import patch
 with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
     health = importlib.import_module("verify-qemu-boot-health")
     nvme = importlib.import_module("verify-qemu-nvme")
+    slots = importlib.import_module("verify-qemu-slots")
     from mk_esp_image import ADRENO_PAYLOAD, NVME_LICENSE, run_mtools
     from resident_package_policy import graphics_args
     from test_resident_capture_verify import counter
@@ -23,9 +24,11 @@ BASE = ("vc-text=0 window-auto=0 native-source-storage=1 native-ufs-root=1 nativ
 AUTO = BASE.replace(" log-reserve", " q8b-disk=auto log-reserve")
 NVME = BASE.replace(" log-reserve", " q8b-nvme=1 log-reserve")
 RTC = "Q8B RTC: utc=1798675200 counter=14 zone=2047"
+UNAVAILABLE = "Q8B RTC: unavailable"
 MARKER = "[Q8BStart] storage=auto\n"
 STAMP = " q8b-rtc=0x6b359b000000000e"
 NSID = " q8b-nsid=0x00000001"
+BOOT = " q8b-boot=0x0000000000000029"
 LAYOUT = nvme.NvmeLayout(512, 4_000_787_030_016 // 512)
 
 
@@ -102,7 +105,7 @@ class HandoffTests(unittest.TestCase):
         marker = MARKER if auto else ""
         return (marker + "BootHealth: accepted\n" + media + "BOOT_FAIL.CNT: 0\nBootMode: STANDALONE_AUTO\n"
                 "ArgsSource: BOOT_ARGS.TXT\nRamdisk: none\n"
-                f"BootArgs: {selected} q8b-boot=0x0000000000000029\n")
+                f"BootArgs: {selected}{BOOT}\n")
 
     def media(self, args):
         return (f"[Q8BStart] NVMe nsid=1 bps=512 last={LAYOUT.sector_count - 1} log4k={LAYOUT.log_first} "
@@ -121,11 +124,42 @@ class HandoffTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.boot(wrong)
 
+    def test_ufs_binds_optional_rtc_to_the_report_and_attempt(self):
+        for args in (BASE, AUTO):
+            auto = args == AUTO
+            timed = self.report(BASE + STAMP, media=RTC + "\n", auto=auto)
+            self.assertEqual(self.boot(timed, args=args), 41)
+            self.assertEqual(self.boot(self.report(BASE, media=UNAVAILABLE + "\n", auto=auto), args=args), 41)
+            for before, after in ((RTC + "\n", ""), (RTC, UNAVAILABLE), (RTC, RTC + "\n" + RTC),
+                                  (RTC, RTC + "\n" + UNAVAILABLE), ("counter=14", "counter=15"),
+                                  ("zone=2047", "zone=60"), (STAMP, STAMP + NSID), (STAMP, STAMP * 2),
+                                  (STAMP + BOOT, BOOT + STAMP), (RTC, self.media(args) + RTC)):
+                with self.subTest(auto=auto, after=after), self.assertRaises(ValueError):
+                    self.boot(timed.replace(before, after), args=args)
+
+    def test_ufs_capacity_reserves_the_clock_only_for_auto_or_a_real_sample(self):
+        limit = 1023 - len(STAMP + BOOT)
+        fixed = (BASE + " padding=").ljust(limit, "x")
+        automatic = fixed + " q8b-disk=auto"
+        for rows, stamp in (([RTC], STAMP), ([UNAVAILABLE], ""), ([], "")):
+            lines = [MARKER.rstrip(), *rows]
+            with self.subTest(rows=rows):
+                self.assertEqual(health.handoff_args(automatic, lines), fixed + stamp)
+                with self.assertRaises(ValueError):
+                    health.handoff_args("x" + automatic, lines)
+        self.assertEqual(health.handoff_args(fixed, [RTC]), fixed + STAMP)
+        with self.assertRaises(ValueError):
+            health.handoff_args(fixed + "x", [RTC])
+        full = fixed.ljust(990, "x")
+        self.assertEqual(health.handoff_args(full, []), full)
+        with self.assertRaises(ValueError):
+            health.handoff_args(full + "x", [])
+
     def test_nvme_binds_static_length_rtc_namespace_and_attempt(self):
         media = self.media(AUTO)
         timed = self.report(NVME + STAMP + NSID, media=media + RTC + "\n")
         self.assertEqual(self.boot(timed, layout=LAYOUT), 41)
-        unavailable = self.report(NVME + NSID, media=media + "Q8B RTC: unavailable\n")
+        unavailable = self.report(NVME + NSID, media=media + UNAVAILABLE + "\n")
         self.assertEqual(self.boot(unavailable, layout=LAYOUT), 41)
         legacy = self.report(NVME + NSID, media=self.media(NVME), auto=False)
         self.assertEqual(self.boot(legacy, layout=LAYOUT, args=NVME), 41)
@@ -149,7 +183,7 @@ class HandoffTests(unittest.TestCase):
     def test_failsafe_keeps_pending_attempt_without_handoff(self):
         report = MARKER + "BOOT_FAIL.CNT: 3\nUSB Fastboot: FASTBOOT_FAILSAFE\n"
         self.assertIsNone(self.boot(report, attempts=[41], count=3, accepted=False))
-        for extra in ("BootArgs: " + BASE, "BootHealth: accepted", self.media(AUTO)):
+        for extra in ("BootArgs: " + BASE, "BootHealth: accepted", self.media(AUTO), RTC, UNAVAILABLE):
             with self.subTest(extra=extra[:20]), self.assertRaises(ValueError):
                 self.boot(report + extra, attempts=[41], count=3, accepted=False)
         with self.assertRaisesRegex(ValueError, "pending attempt"):
@@ -164,7 +198,7 @@ class HandoffTests(unittest.TestCase):
                 self.boot("BootHealth: accepted\n" + stale, layout=layout, count=1, accepted=False)
 
     def test_legacy_nvme_without_rtc_reserves_only_the_actual_suffix(self):
-        limit = 1023 - len(NSID + " q8b-boot=0x0000000000000000")
+        limit = 1023 - len(NSID + BOOT)
         static = (NVME + " test=").ljust(limit, "x")
         self.assertEqual(health.nvme_handoff_args(static, [], 1), static + NSID)
         with self.assertRaises(ValueError):
@@ -173,6 +207,25 @@ class HandoffTests(unittest.TestCase):
             health.nvme_handoff_args(static, [RTC], 1)
         with self.assertRaises(ValueError):
             health.nvme_handoff_args(static.replace("q8b-nvme=1", "q8b-disk=auto"), ["Q8B RTC: unavailable"], 1)
+
+
+class SlotHandoffTests(unittest.TestCase):
+    def test_slot_clock_is_optional_and_namespace_is_bound_to_the_disk(self):
+        for nsid, selected, namespace in ((None, BASE, ""), (1, NVME, NSID)):
+            for stamp in ("", STAMP):
+                args = selected + stamp + namespace + BOOT
+                slots.check_slot_args(AUTO, args, nsid=nsid, attempt=41)
+                slots.check_slot_args(AUTO, args, nsid=nsid, attempt=0)
+                with self.assertRaises(ValueError):
+                    slots.check_slot_args(AUTO, args, nsid=1 if nsid is None else None, attempt=41)
+            for stamp in (STAMP * 2, STAMP[:-1], STAMP.replace("6b359b00", "00000000"),
+                          STAMP.replace("6b359b00", f"{4102444800:08x}")):
+                with self.subTest(nsid=nsid, stamp=stamp), self.assertRaises(ValueError):
+                    slots.check_slot_args(AUTO, selected + stamp + namespace + BOOT, nsid=nsid, attempt=41)
+        for suffix in (STAMP + BOOT, NSID + STAMP + BOOT, STAMP + NSID.replace("01", "02") + BOOT,
+                       NSID + BOOT.replace("29", "00"), NSID + BOOT.replace("29", "2a")):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                slots.check_slot_args(AUTO, NVME + suffix, nsid=1, attempt=41)
 
 
 if __name__ == "__main__":

@@ -270,7 +270,7 @@ enum fault {
 
 static struct {
     enum fault fault;
-    unsigned fail_allocation, allocations, pools, boots;
+    unsigned fail_allocation, allocations, pools, boots, rtc_reads;
     int root, file, loaded, started;
     UINTN position;
     UINT32 nsid;
@@ -459,7 +459,8 @@ static EFI_STATUS uninstall(EFI_HANDLE handle, EFI_GUID *guid, void *fs) {
 }
 
 static EFI_STATUS get_time(EFI_TIME *time, EFI_TIME_CAPABILITIES *capabilities) {
-    assert(!capabilities && mock.nsid);
+    assert(!capabilities);
+    ++mock.rtc_reads;
     *time = (EFI_TIME){
         .Year = 2028, .Month = 2, .Day = mock.fault == BAD_RTC ? 30 : 29,
         .Hour = 12, .Minute = 34, .Second = 56, .TimeZone = EFI_UNSPECIFIED_TIMEZONE
@@ -510,6 +511,7 @@ static void check_tree(const UINT8 *data, UINTN length) {
 }
 
 static void check_args(const CHAR16 *args) {
+    assert(mock.rtc_reads == 1);
     char expected[BOOT_ARGS_CAP];
     UINTN n = header->entries[QCOM_MACOS_SLOT_ARGS].bytes;
     memcpy(expected, part(QCOM_MACOS_SLOT_ARGS), n);
@@ -528,13 +530,11 @@ static void check_args(const CHAR16 *args) {
     }
     memmove(at, tail, strlen(tail) + 1);
     char rtc[32] = {0}, nsid[24] = {0};
-    if (mock.nsid) {
 #ifdef QCOM_MACOS_SLOT_TEST_SECONDS
-        if (mock.fault != BAD_RTC)
-            snprintf(rtc, sizeof rtc, " q8b-rtc=0x6d669970%08x", (unsigned)QCOM_MACOS_SLOT_TEST_SECONDS);
+    if (mock.fault != BAD_RTC && (UINT64)QCOM_MACOS_SLOT_TEST_SECONDS <= UINT32_MAX)
+        snprintf(rtc, sizeof rtc, " q8b-rtc=0x6d669970%08x", (unsigned)QCOM_MACOS_SLOT_TEST_SECONDS);
 #endif
-        snprintf(nsid, sizeof nsid, " q8b-nsid=0x%08x", mock.nsid);
-    }
+    if (mock.nsid) snprintf(nsid, sizeof nsid, " q8b-nsid=0x%08x", mock.nsid);
     n = strlen(expected);
     int suffix = snprintf(expected + n, sizeof expected - n, "%s%s q8b-boot=0x%016llx",
                           rtc, nsid, (unsigned long long)mock.attempt);
@@ -628,6 +628,8 @@ static void efi_faults(void) {
     binding.build[0] ^= 1;
     closed();
     for (enum fault fault = NONE; fault <= BOOT_RETURN; ++fault) dispatch(fault, 0, 7);
+    dispatch(NONE, 0, 0);
+    dispatch(BAD_RTC, 0, 0);
     for (unsigned i = 1; i <= 7; ++i) dispatch(NONE, i, 7);
     choice.slot = QCOM_MACOS_SLOT_A;
     choice.attempt = 0;

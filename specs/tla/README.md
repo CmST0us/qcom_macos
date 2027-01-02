@@ -38,7 +38,11 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 `BootDiskBinding` 在常驻直启和 USB 临启失败回退时都从加载 ESP 的父设备路径匹配唯一句柄。正常场景让另一种盘先枚举。TLC 分别注入父盘缺失、同路径重复句柄、同布局异盘、异种盘、NSID 失配、布局错误、换盘、重复选择器、混入旧版 `q8b-nvme` 和预填 `q8b-nsid`。每次拒绝都进入 Fastboot，保留原计数和尝试 ID。
 
-选中 J3 时，模型用 NSID 7 检查 `q8b-nvme=1` 原位替换、RTC 采样成功时的追加顺序、命名空间和尝试 ID。选中 UFS LUN 0 时移除自动选择器，只追加尝试 ID。模型用两侧参数表示保留的原文，字符级分隔符处理由 [QcomMacosStart](../../firmware/loader/qcom_macos_start.c) 与[加载器夹具](../../firmware/loader/test_boot_attempt.c)核对。重启和异常退出清空本轮交权参数。旧镜像的显式 NVMe 和默认 UFS 路径沿用各自的校验。
+选中 J3 NVMe 时，加载器用 `q8b-nvme=1` 原位替换自动选择器。选中 UFS LUN 0 时移除选择器。模型保留选择器两侧的参数，用 NSID 7 代表 NVMe 命名空间。`RetryCoverage` 要求两种盘在直启和 USB 回退时都能走到 RTC 可用和不可用的交权状态。`BootDiskBinding` 检查采样成功时先追加 `q8b-rtc`，仅 NVMe 追加 `q8b-nsid`，最后写入 `q8b-boot`。采样失败只省略 `q8b-rtc`。重启和异常退出清空本轮交权参数。
+
+[QcomMacosStart](../../firmware/loader/qcom_macos_start.c) 和 [A/B 槽加载器](../../firmware/loader/slot_payload.c) 都以 `0x` 加 16 个十六进制数字传递 UEFI 样本，如 `q8b-rtc=0x6b359b000000000e`。高 32 位是 UTC 秒，低 32 位是采样时的物理计数器秒数。[BootLog](../../board/package/BootLog.c) 以非零 `q8b-boot` 识别已安装系统，读到非零样本时在早期启动阶段注册板级时钟。
+
+模型用 `Remaining` 表示选盘后扣除必需后缀、尚未扣除结尾 NUL 的剩余容量。`ArgsTooLong` 表示必需后缀和 NUL 已经放不下。`NoRtcRoom` 表示必需后缀能放下，追加 RTC 后会挤掉 NUL。自动模式始终预留 `RTC_ARG_LENGTH`（含前导空格共 27 个字符），两种空间不足情形都在写入计数前进入 Fastboot，即使 RTC 不可用也一样。旧版固定选盘镜像在 `NoRtcRoom` 时省略样本，保留必需后缀。模型以 `OtherWindow` 的固定 UFS 路径代表这种降级，字符级边界见[加载器夹具](../../firmware/loader/test_boot_attempt.c)。
 
 `BootPipelineLifecycle` 用三个非零代号区分当前尝试、残留回执和新尝试。代号 0 表示临时启动或缺少有效绑定。健康条件由 [QBH1](../../board/package/QcomMacosBootHealth.h) 收敛为匹配、过期和无效等结果。向持久盘写入新尝试后才能加载已安装内核。临启交权前失败的回退路径也执行这一步。
 
@@ -343,7 +347,7 @@ make QCOM_MACOS_BACKEND=docker verify-tla
 | `NvmeBootStorage` | 32533 | 28790 | `check_nvme_plan` 核对两种原生扇区、四组容量、物理末 LBA、APFS 几何、首装发布顺序、有线更新提交、XNU 命名空间绑定、历史日志读取和 GPT 复核失败后的写入保护。关机顺序由 TLC 检查，源码顺序人工核对。 |
 | `RecoveryDataReset` | 3694 | 3322 | `check_recovery_data_reset` 核对同盘 ESP、System 首片与完整检查的选择、事务页和 Data 范围、板端制卷和封卷顺序，以及普通启动的事务页检查。 |
 | `BootSlotUpdate` | 5588 | 5368 | `check_boot_slot_update` 核对离线维护条件、载荷和版本绑定、双页提交、试启动预算、双回执及回退。 |
-| `BootPipelineLifecycle` | 4111002 | 111296 | `check_apfs_payload` 和 `check_boot_pipeline_conformance` 核对通用 ESP 的参数与回执、父盘与主备 GPT 校验、交权参数顺序和回退重试。 |
+| `BootPipelineLifecycle` | 4111002 | 111296 | `check_apfs_payload` 和 `check_boot_pipeline_conformance` 核对通用 ESP 的参数与回执、父盘与主备 GPT 校验、UFS 与 NVMe 的 RTC 预留和交权顺序、内核时钟注册及回退重试。 |
 | `PersistentDataBoot` | 6131 | 5859 | `check_data_boot` 核对原生挂载与旧版初始化的准入条件。三块 RAW 夹具使用真实稀疏解析和读回逻辑，模拟系统与 ESP 传输及模板目录检查，覆盖写入中断、重试和更新前后身份变化。 |
 | `NativeApfsIO` | 2356 | 2097 | `check_native_io` 比对驱动 GPT 表、分块边界、LUN、重试、FUA 和同步顺序。 |
 

@@ -78,7 +78,7 @@ flowchart TD
 
 1. [制镜像](../scripts/lib/mk_esp_image.py)在通用 FAT 副本的 `BOOT_ARGS.TXT` 写入唯一的 `q8b-disk=auto`，同时核验两种驱动、加载器能力和救援文件。`esp.json` 的 `storage` 记录自动选择、原生 APFS 和内核摘要。
 2. [QcomMacosStart](../firmware/loader/qcom_macos_start.c) 从加载当前 ESP 的 UEFI 设备句柄出发。[父盘校验](../firmware/loader/boot_log_reader.h)检查完整路径、唯一父盘、主备 GPT 和同盘日志。路径冲突、错误的命名空间和损坏的布局进入救援。
-3. UFS 交权前移除自动选择器。NVMe 原位替换成 `q8b-nvme=1`，传递经核验的 NSID、时钟采样与启动代号。两条路径只改内存中的参数。[XNU 存储入口](../board/drivers/ShengUfs/NativeUfs.cpp)据此接管启动盘。
+3. UFS 交权前移除自动选择器，NVMe 原位替换成 `q8b-nvme=1`。[普通启动器](../firmware/loader/qcom_macos_start.c)和[双槽启动器](../firmware/loader/slot_payload.c)为两种介质传递可用的 UEFI 时钟样本，NVMe 再附带命名空间编号，最后追加启动代号。[内核时钟](../board/package/BootLog.c)在初始化日历前用物理计数器补偿交接耗时。固件时间不可用时沿用平台时间下限，联网后由系统校时。[存储入口](../board/drivers/ShengUfs/NativeUfs.cpp)独立接管启动盘。
 4. `./unixnu build qemu-boot-health --storage both --backend docker` 在固定布局虚拟盘和六种 NVMe 几何上使用同一份 ESP，复核静态文件、动态交权与回执。双盘用例同时挂载相同分区 GUID 和 ESP 的两块盘，交换 UEFI 启动优先级，逐次核对另一块盘的 ESP 和日志头摘要。
 
 两种介质共用同一份 EFI。QcomMacosStart 从实际父盘获取启动所需的身份与分区边界。USB Fastboot 负责文件救援和线刷阶段的 System 写入，UEFI TCP4 安装使用 `54572`。TCP Fastboot 服务使用 `5554`。

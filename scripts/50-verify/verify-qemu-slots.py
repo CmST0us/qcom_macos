@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "lib")]
 import boot_slot_media as media
 import resident_package_policy as policy
+from firmware_clock import BOOT_ARGS_CAP, parse_clock_argument
 from nvme_install import _digest
 from nvme_layout import NvmeLayout
 from stage_payload import devicetree
@@ -127,6 +128,24 @@ def checked(data):
     return data + struct.pack("<I", zlib.crc32(data))
 
 
+def check_slot_args(installed, actual, *, nsid, attempt):
+    # The slot driver echoes only the command line. Bind it to the fixture's
+    # disk and validate the packed sample without an independent RTC log.
+    policy.validate_storage_args(installed, auto=True)
+    selected = health.storage_args(installed, nvme=nsid is not None)
+    namespace = health.namespace_argument(nsid) if nsid is not None else ""
+    pattern = (re.escape(selected) + r"(?: (q8b-rtc=\S+))?"
+               + re.escape(namespace) + r" q8b-boot=0x([0-9a-f]{16})")
+    match = re.fullmatch(pattern, actual)
+    if not match or len(actual) >= BOOT_ARGS_CAP:
+        raise ValueError("Wrong slot storage or handoff arguments")
+    if match[1] and parse_clock_argument(match[1]) is None:
+        raise ValueError("Invalid slot firmware time")
+    boot_id = int(match[2], 16)
+    if not boot_id or (attempt and boot_id != attempt):
+        raise ValueError("Wrong slot boot attempt")
+
+
 def receipt(handoff, *, health_only=False, ready_only=False, different_boot=False):
     """Simulate userspace using the trial actually observed by the EFI driver."""
     attempt, = struct.unpack_from("<Q", handoff, BINDING.size + 8)
@@ -194,11 +213,7 @@ class Slots:
         label, tree, args = cold_boot(self.work, self.bios)
         if label != "AB"[slot]:
             raise ValueError(f"Wrong EFI driver {label}, expected {'AB'[slot]}")
-        selected = health.storage_args(self.args, nvme=True)
-        match = re.fullmatch(re.escape(selected) + r"(?: q8b-rtc=0x[0-9a-f]{16})? "
-                             r"q8b-nsid=0x00000001 q8b-boot=0x([0-9a-f]{16})", args)
-        if not match or not int(match[1], 16) or (attempt and int(match[1], 16) != attempt):
-            raise ValueError(f"Wrong NVMe or trial arguments: {args}")
+        check_slot_args(self.args, args, nsid=1, attempt=attempt)
         if os.pread(self.disk.fileno(), BLOCK, LOG_OFFSET) != log:
             raise ValueError("EFI changed the receipt block")
         offset = adt(slot, bytes(HANDOFF_BYTES)).index(b"q8b-slot\0") + 36

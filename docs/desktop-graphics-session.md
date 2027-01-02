@@ -4,6 +4,28 @@
 
 第 35 轮已通过原生密码登录、Finder 目录切换和窗口重开验证；第 75–76 轮（`m3b-5aaca4db` → `m3b-9eaf741c`）进一步通过[独立 RAM Data 跨冷启动快照](#独立-ram-data-跨冷启动快照)在真机完成连续两轮冷启动手动密码登录与 Finder 窗口持久化验收（`make ram-snapshot-verify` `PASS`）。复现时先完成下方主机准备，再按需选择单轮桌面或双轮快照流程。[真机里程碑](./milestones.md)记录了原始种子上的初装结果、独立卷桌面与双轮快照结果。
 
+## Apple 账户登录
+
+在 Q8B 上用本地账户进入桌面，连接网络，打开「系统设置」，在侧栏顶部选择「登录」。已有本地账户可以直接使用这个入口。请在系统窗口中输入 Apple 账户、密码和所需的验证码。登录后以侧栏显示本人姓名为准，冷启动后再次核对。[Apple 登录说明](https://support.apple.com/zh-cn/guide/mac-help/mchla99dc8da/mac)
+
+也可以在 **Q8B 的终端** 直接打开原生账户面板。
+
+```sh
+open -b com.apple.systempreferences 'x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings'
+```
+
+在访达中按 ⌘⇧G，进入 `/Library/Scripts`，双击 [QcomMacosAppleAccount.command](../board/runtime/desktop/QcomMacosAppleAccount.command) 打开账户面板。登录失败时，在板上运行以下命令，检查当前系统时间、设置扩展、用户会话的账户服务和 Apple 账户网络连通性。更新前也可以从仓库复制这一个文件到板端，执行 `sh QcomMacosAppleAccount.command --check`。
+
+```sh
+/Library/Scripts/QcomMacosAppleAccount.command --check
+```
+
+- 核对本机 UTC 和 HTTPS 响应的参考时差。若日期异常，在「系统设置 → 通用 → 日期与时间」检查自动校时。单槽与双槽启动都会向内核传递有效的 UEFI 时钟样本，UFS 和 NVMe 使用相同规则。
+- `已注册` 表示当前会话或系统的 launchd 能找到该服务，按需启动的服务可以处于空闲状态。出现注册异常时，先确认命令运行在板端当前登录用户的终端中。
+- 检查仅对 Apple 公布的四个账户服务域名发起匿名 HTTPS HEAD 请求。根路径可以返回 3xx 或 4xx。握手只证明该次连接的 TLS 可用。登录结果以系统设置为准。[Apple 网络要求](https://support.apple.com/zh-cn/101555)
+- [UFS 真机记录](./milestones.md#apple-账户登录入口与双介质授时)列出了这四个域名的响应、系统服务和已到达的原生登录步骤。
+- 若系统提示无法验证设备，记录错误代码和出现阶段即可。历史上 [Q8B 原生激活服务出现过异常](./milestones.md#第-22-轮的原生服务异常)，本机账户设密和联网成功仍需与 Apple 账户认证分别验收。输入个人信息前请结束串口画面采集。
+
 ## 重现实机试启动
 
 第一次准备主机时执行以下命令。要求 Apple Silicon、Xcode、Homebrew LLVM、Python 3.13、CMake、Ninja、glslangValidator、pkg-config、mtools、ADB 和 Docker。XNU 源、IPSW 输入与持久化 Data 构建一致。板卡须已完成持久化 Data 初始化，现有磁盘的 Data 种子与头部身份必须一致。

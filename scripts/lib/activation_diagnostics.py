@@ -7,7 +7,7 @@ import struct
 from typing import Optional
 
 from display_log_decoder import _slots
-from firmware_clock import clock_argument
+from firmware_clock import BOOT_ARGS_CAP, clock_argument, parse_clock_argument
 from persistent_signin_check import persistent_login
 
 
@@ -347,29 +347,29 @@ def _report_bootlog(messages, oic_exits, timing=False):
 
 
 def _clock_stamp(arguments):
-    # Q8BStart appends either the trial RTC alone or RTC, namespace and boot attempt in that order.
-    if len(arguments) >= 1024 or not arguments.isascii() or not arguments.isprintable():
+    # Trials end with RTC alone. Installed systems end with a boot attempt,
+    # preceded by the namespace only on NVMe.
+    if len(arguments) >= BOOT_ARGS_CAP or not arguments.isascii() or not arguments.isprintable():
         return None
-    match = re.search(r"(?:^| )q8b-rtc=0x([0-9a-f]{8})([0-9a-f]{8})"
-                      r"(?: q8b-nsid=0x([0-9a-f]{8}) q8b-boot=0x([0-9a-f]{16}))?\Z", arguments)
+    match = re.search(r"(?:^| )(q8b-rtc=\S+)"
+                      r"(?:(?: q8b-nsid=0x([0-9a-f]{8}))? q8b-boot=0x([0-9a-f]{16}))?\Z", arguments)
     if not match:
         return None
-    utc, counter, nsid, attempt = match.groups()
-    # A second dynamic key anywhere in the static arguments makes the handoff ambiguous.
+    rtc, nsid, attempt = match.groups()
     prefix = arguments[:match.start()].split()
-    if any(word.partition("=")[0] in {"q8b-rtc", "q8b-nsid", "q8b-boot"} for word in prefix):
+    keys = {word.partition("=")[0] for word in prefix}
+    if keys & {"q8b-disk", "q8b-ufs-lun", "q8b-rtc", "q8b-nsid", "q8b-boot"}:
         return None
     # Truncation just after the RTC would otherwise look like a complete trial.
+    if (not attempt and "q8b-apfs=1" in prefix) or (attempt and "q8b-ram" in keys):
+        return None
     selectors = [word for word in prefix if word.partition("=")[0] == "q8b-nvme"]
     expected = "q8b-nvme=1" if nsid else "q8b-nvme=0"
     if selectors and selectors != [expected]:
         return None
-    if nsid and (not 0 < int(nsid, 16) < 0xffffffff or not int(attempt, 16)):
+    if (nsid and not 0 < int(nsid, 16) < 0xffffffff) or (attempt and not int(attempt, 16)):
         return None
-    seconds = int(utc, 16)
-    if not 1735689600 <= seconds < 4102444800:  # Same 2025–2099 UTC range as firmware_clock.clock_argument.
-        return None
-    return seconds, int(counter, 16)
+    return parse_clock_argument(rtc)
 
 
 def report_clock(slots, arguments, trial):

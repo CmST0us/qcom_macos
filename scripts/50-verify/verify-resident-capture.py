@@ -112,8 +112,8 @@ def check_handoff(files, layout, attempt, *, nsid=None):
     keys = {word.partition("=")[0] for word in words}
     required = {"data-persist=2", "data-fua=1", f"log-reserve={layout.log_reserve_mib}",
                 "log=1", "log-display=1", "q8b-usb=1", "native-ufs-root=1", "native-ufs-coherent=0"}
-    forbidden = {"q8b-boot", "q8b-nsid", "build-tag", "q8s", "q8b-ram", "data-reset", "passcode-reset", "autoreset",
-                 "q8b-uart", "q8b-login-trace", "armcpu-spi-ipi"}
+    forbidden = {"q8b-rtc", "q8b-nsid", "q8b-boot", "build-tag", "q8s", "q8b-ram", "data-reset", "passcode-reset",
+                 "autoreset", "q8b-uart", "q8b-login-trace", "armcpu-spi-ipi"}
     if (isinstance(layout, NvmeLayout) != (nsid is not None)
             or nsid is not None and (type(nsid) is not int or not 0 < nsid < 0xffffffff)):
         raise Invalid("Invalid NVMe namespace or Data layout")
@@ -135,10 +135,10 @@ def check_handoff(files, layout, attempt, *, nsid=None):
     if len(report) > 16 * 1024 or b"\0" in report or b"Loader->Boot FAILED" in report:
         raise Invalid("XNU_PREBOOT.LOG 无效或交权失败")
     lines = report.decode("ascii").splitlines()
-    # The capture's disk (and independently verified namespace) selects the
-    # expected handoff. Never infer the transport from the reported BootArgs.
+    # The capture determines the disk and namespace. Only the EFI clock row
+    # can supply the optional timestamp for either disk.
     try:
-        args = BOOT_HEALTH["handoff_args"](args, lines, nsid=nsid)
+        handoff = BOOT_HEALTH["handoff_args"](args, lines, nsid=nsid)
     except ValueError:
         raise Invalid("常驻磁盘选择或固件时钟记录无效") from None
     accepted = "BootHealth: accepted" in lines
@@ -146,7 +146,7 @@ def check_handoff(files, layout, attempt, *, nsid=None):
                 "BOOT_XNU.FLAG consumed": "NO", "ENTER_FASTBOOT.FLAG consumed": "NO",
                 "BOOT_FAIL.CNT": "0", "BootHealth": "accepted" if accepted else None,
                 "KernelPath": r"\EFI\Q8B\kernel.macho", "Ramdisk": ramdisk,
-                "ArgsSource": "BOOT_ARGS.TXT", "BootArgs": f"{args} q8b-boot=0x{attempt:016x}"}
+                "ArgsSource": "BOOT_ARGS.TXT", "BootArgs": f"{handoff} q8b-boot=0x{attempt:016x}"}
     for key, value in expected.items():
         found = [line for line in lines if line.startswith(key + ":")]
         if found != ([] if value is None else [f"{key}: {value}"]):

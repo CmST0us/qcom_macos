@@ -1017,14 +1017,14 @@ static const char *begin_auto_boot(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, EFI_FI
         lb_str(&arg, " q8b-boot=");
         lb_hex(&arg, id, 16);
     }
-    UINTN reserve = media.automatic && media.nvme ? RTC_ARG_LENGTH : 0;
+    UINTN reserve = media.automatic ? RTC_ARG_LENGTH : 0;
     if (length + arg.len + reserve >= BOOT_ARGS_CAP) return "FASTBOOT_COUNTER_ARGS";
     if (record_attempt) {
         if (!store_attempt(root, &next)) return "FASTBOOT_COUNTER_WRITE";
     }
     // Older commissioning images can fill the entire command line. Keep
     // their boot identity intact when the optional time sample cannot fit.
-    if (media.nvme && length + RTC_ARG_LENGTH + arg.len < BOOT_ARGS_CAP)
+    if (length + RTC_ARG_LENGTH + arg.len < BOOT_ARGS_CAP)
         length = append_board_rtc(args, length, system->RuntimeServices, read_counter, lb);
     for (UINTN i = 0; i < arg.len; ++i) args[length++] = arg.buf[i];
     args[length] = 0;

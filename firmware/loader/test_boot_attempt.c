@@ -242,6 +242,21 @@ static const char *prepare(CHAR16 *args, int resident, EFI_HANDLE device) {
     return reason;
 }
 
+static void expect_suffix(const CHAR16 *args, size_t offset, int nvme, int resident) {
+    const char *nsid = nvme ? " q8b-nsid=0x00000007" : "";
+    char attempt[32] = {0}, suffix[80];
+    if (resident)
+        snprintf(attempt, sizeof attempt, " q8b-boot=0x%016llx", (unsigned long long)saved.id);
+    const int fits = offset + RTC_ARG_LENGTH + strlen(nsid) + strlen(attempt) < BOOT_ARGS_CAP;
+    const int sampled = fits && !clock_unavailable;
+    int n = snprintf(suffix, sizeof suffix, "%s%s%s",
+                     sampled ? " q8b-rtc=0x6b359b000000000e" : "", nsid, attempt);
+    assert(n >= 0 && (size_t)n < sizeof suffix && offset + n < BOOT_ARGS_CAP);
+    for (int i = 0; i <= n; ++i) assert(args[offset + i] == (UINT8)suffix[i]);
+    assert((strstr(log_text, "Q8B RTC: utc=1798675200 counter=14 zone=2047") != NULL) == sampled);
+    assert((strstr(log_text, "Q8B RTC: unavailable") != NULL) == (fits && clock_unavailable));
+}
+
 static void boot_args(CHAR16 *args, const char *expected, int count) {
     size_t original = 0;
     while (original < BOOT_ARGS_CAP && args[original]) ++original;
@@ -255,7 +270,7 @@ static void boot_args(CHAR16 *args, const char *expected, int count) {
             snprintf(field, sizeof field, " args=%zu stage=", original);
             assert(strstr(console, field));
         } else {
-            assert(!console[0] && !strstr(log_text, "Q8B RTC:"));
+            assert(!console[0]);
         }
     }
     if (expected) {
@@ -264,17 +279,13 @@ static void boot_args(CHAR16 *args, const char *expected, int count) {
     }
     assert(!reason && saved.count == '0' + count && saved.required == QcomMacosHealthAll);
     assert(native_apfs(args));
-    char actual[BOOT_ARGS_CAP], suffix[64];
-    unsigned i = 0;
-    do { actual[i] = (char)args[i]; } while (args[i++]);
-    snprintf(suffix, sizeof suffix, " q8b-boot=0x%016llx", (unsigned long long)saved.id);
-    assert(strstr(actual, suffix));
     const int nvme = mode == DISK_NVME || (mode == DISK_AUTO && auto_nvme);
-    assert((strstr(actual, " q8b-nsid=0x00000007 q8b-boot=") != NULL) == nvme);
-    const size_t resolved = mode == DISK_AUTO && nvme ? original - 3 : original;
-    const int sampled = nvme && !clock_unavailable && resolved + RTC_ARG_LENGTH + 48 < BOOT_ARGS_CAP;
-    assert((strstr(actual, " q8b-rtc=0x6b359b000000000e q8b-nsid=") != NULL) == sampled);
-    assert((strstr(log_text, "Q8B RTC: utc=1798675200 counter=14 zone=2047") != NULL) == sampled);
+    size_t resolved = original;
+    if (mode == DISK_AUTO) {
+        resolved -= strlen(" q8b-disk=auto");
+        if (nvme) resolved += strlen(" q8b-nvme=1");
+    }
+    expect_suffix(args, resolved, nvme, 1);
     assert(!required_health(args)); // no static or duplicate attempt
 }
 
@@ -438,13 +449,9 @@ static UINTN set_args(CHAR16 *args, const char *line) {
 }
 
 static void expect_handoff(const CHAR16 *args, const char *selected, int nvme, int resident) {
-    char attempt[32] = {0}, expected[BOOT_ARGS_CAP];
-    if (resident)
-        snprintf(attempt, sizeof attempt, " q8b-boot=0x%016llx", (unsigned long long)saved.id);
-    snprintf(expected, sizeof expected, "%s%s%s%s", selected,
-             nvme && !clock_unavailable ? " q8b-rtc=0x6b359b000000000e" : "",
-             nvme ? " q8b-nsid=0x00000007" : "", attempt);
-    for (size_t i = 0; i <= strlen(expected); i++) assert(args[i] == (UINT8)expected[i]);
+    size_t prefix = strlen(selected);
+    for (size_t i = 0; i < prefix; ++i) assert(args[i] == (UINT8)selected[i]);
+    expect_suffix(args, prefix, nvme, resident);
 }
 
 static void check_auto(int nvme) {
@@ -525,7 +532,6 @@ static void check_auto(int nvme) {
     set_args(args, AUTO_LINE);
     boot_args(args, NULL, 3);
     expect_handoff(args, selected, nvme, 1);
-    if (nvme) assert(strstr(log_text, "Q8B RTC: unavailable"));
     clock_unavailable = 0;
     receipt(saved.id, QcomMacosHealthAll);
     set_args(args, AUTO_LINE);
@@ -566,30 +572,44 @@ static void check_rejected_args(void) {
     assert(log_reads == reads && !length);
 }
 
+static void check_auto_line_limit(int nvme) {
+    static const char suffix[] = " q8b-rtc=0x0000000000000000 q8b-boot=0x0000000000000000";
+    size_t limit = BOOT_ARGS_CAP - sizeof(suffix) + strlen(" q8b-disk=auto");
+    if (nvme) limit -= strlen(" q8b-nvme=1 q8b-nsid=0x00000000");
+    CHAR16 args[BOOT_ARGS_CAP];
+    char line[STATIC_ARGS_LIMIT + 1];
+    auto_nvme = nvme;
+    /* Removing one padding byte leaves exactly enough room for the RTC. */
+    size_t padding = limit - strlen(AUTO_LINE);
+    memset(line, 'x', padding);
+    memcpy(line + padding, " " AUTO_LINE, sizeof(" " AUTO_LINE));
+    for (int unavailable = 0; unavailable <= 1; ++unavailable) {
+        clock_unavailable = unavailable;
+        length = 0;
+        set_args(args, line);
+        boot_args(args, "FASTBOOT_COUNTER_ARGS", 0);
+        assert(!length && !strstr(log_text, "Q8B RTC:"));
+        set_args(args, line + 1);
+        boot_args(args, NULL, 1);
+        if (!unavailable) assert(args[BOOT_ARGS_CAP - 2] && !args[BOOT_ARGS_CAP - 1]);
+    }
+    clock_unavailable = 0;
+}
+
 static void check_line_limits(void) {
-    static const char suffix[] = " q8b-rtc=0x0000000000000000 q8b-nsid=0x00000000 q8b-boot=0x0000000000000000";
-    unsigned limit = BOOT_ARGS_CAP - sizeof(suffix) + sizeof("q8b-disk=auto") - sizeof("q8b-nvme=1");
+    check_auto_line_limit(1);
+    check_auto_line_limit(0);
+
+    /* A fixed UFS image may use the full static budget and omit the RTC. */
     CHAR16 args[BOOT_ARGS_CAP];
     char line[STATIC_ARGS_LIMIT + 4];
-    auto_nvme = 1;
     length = 0;
-    for (unsigned size = limit; size <= limit + 1; ++size) {
-        memset(line, 'x', size);
-        memcpy(line + size - sizeof(AUTO_LINE), " " AUTO_LINE, sizeof(AUTO_LINE));
-        line[size] = 0;
-        set_args(args, line);
-        boot_args(args, size == limit ? NULL : "FASTBOOT_COUNTER_ARGS", 1);
-        if (size == limit) assert(args[BOOT_ARGS_CAP - 2] && !args[BOOT_ARGS_CAP - 1]);
-        assert(saved.count == '1');
-    }
-
-    auto_nvme = 0;
     memset(line, 'x', sizeof line);
-    memcpy(line + STATIC_ARGS_LIMIT - sizeof(AUTO_LINE), " " AUTO_LINE "\r\n", sizeof(AUTO_LINE) + 3);
+    memcpy(line + STATIC_ARGS_LIMIT - sizeof(NATIVE), " " NATIVE "\r\n", sizeof(NATIVE) + 3);
     struct trial_inputs installed = {0};
     file_args = line;
     assert(load_boot_args(&bs, &root, &installed, args) == STATIC_ARGS_LIMIT);
-    boot_args(args, NULL, 2);
+    boot_args(args, NULL, 1);
     line[STATIC_ARGS_LIMIT] = 'x';
     assert(load_boot_args(&bs, &root, &installed, args) > STATIC_ARGS_LIMIT && !args[0]);
     line[STATIC_ARGS_LIMIT + 2] = 'x';
@@ -620,7 +640,8 @@ static void check_legacy_and_recovery(void) {
     file_args = "-v serial=3";
     set_args(args, file_args);
     assert(!prepare(args, 0, path) && !length); /* One-shot or USB boot */
-    expect_handoff(args, file_args, 0, 0);
+    assert(!memcmp(args, u"-v serial=3", sizeof(u"-v serial=3")));
+    assert(!strstr(log_text, "Q8B RTC:"));
     no_log_buffer = 1;
     assert(!prepare(args, 1, path) && saved.count == '1');
     set_args(args, AUTO_LINE);

@@ -381,7 +381,14 @@ def build_stage(args, out_dir, *, resident, native):
     runtime = args.mount_runtime
     if runtime:
         args.trust_cache = runtime / trust_out.name
-        shutil.copyfile(runtime / "kernel.macho.gpuaddon", out_dir / "kernel.macho.gpuaddon")
+        addon = "kernel.macho.gpuaddon"
+        if resident:
+            # Desktop commands are available on demand, independent of GPU and network drivers.
+            subprocess.run([sys.executable, "-B", UNIXNU_DIR / "scripts/addon-add-dir.py",
+                            runtime / addon, out_dir / addon, "Library/Scripts", BOARD_DIR / "runtime/desktop"],
+                           check=True)
+        else:
+            shutil.copyfile(runtime / addon, out_dir / addon)
     if args.trust_cache is not None:
         if not args.trust_cache.is_file():
             raise SystemExit(f"missing trust cache: {args.trust_cache}")

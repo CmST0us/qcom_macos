@@ -31,6 +31,7 @@ LargeWindows ==
 \* and the retained SHLOG001. Zero denotes an absent counter or a manual boot.
 Attempts == 1..3
 CounterIO == {"OK", "BadCounter", "WriteFailed"}
+ArgLimits == {"ArgsTooLong", "NoRtcRoom"}
 LogStates == {"Healthy", "Unhealthy", "Invalid", "OtherDisk", "OldLog"}
 NoLog == [attempt |-> 0, status |-> "Missing"]
 
@@ -42,7 +43,7 @@ BootDisks == {Ufs, Nvme}
 MediaFaults == {"MissingParent", "WrongParent", "OtherTransport", "DuplicateParent",
                 "BadLayout", "MediaChanged", "DuplicateAuto", "AutoWithUfs", "AutoWithNvme", "PresetNsid"}
 NoDisk == [path |-> "None", nsid |-> 0]
-NoHandoff == [parent |-> NoDisk, args |-> <<>>, attempt |-> 0]
+NoHandoff == [parent |-> NoDisk, args |-> <<>>, attempt |-> 0, rtcAvailable |-> FALSE]
 
 VARIABLES
   layout,
@@ -83,7 +84,17 @@ vars == <<platform, payload, flags, health, osState>>
 
 runningAttempt == IF osState = "MacRunning" THEN handoff.attempt ELSE 0
 DiskFaults == IF espParent = Nvme THEN MediaFaults \cup {"WrongNsid"} ELSE MediaFaults
-BootChecks == IF window = OtherWindow THEN CounterIO ELSE CounterIO \cup DiskFaults
+BootChecks == CounterIO \cup ArgLimits \cup (IF window = OtherWindow THEN {} ELSE DiskFaults)
+
+\* Space after resolving the selector and counting NSID (if needed) and
+\* the attempt. The terminating NUL still has to fit in each boundary case.
+RtcArgLength == 27
+Remaining == CASE bootCheck = "ArgsTooLong" -> 0
+               [] bootCheck = "NoRtcRoom" -> RtcArgLength
+               [] OTHER -> RtcArgLength + 1
+
+\* Only an older, non-automatic image may omit the sample for lack of space.
+CheckPassed == bootCheck = "OK" \/ (window = OtherWindow /\ bootCheck = "NoRtcRoom")
 
 TypeOK ==
   /\ layout \in Layouts
@@ -101,6 +112,7 @@ TypeOK ==
   /\ bootCheck \in BootChecks
   /\ handoff.parent \in BootDisks \cup {NoDisk}
   /\ handoff.attempt \in Attempts \cup {0}
+  /\ handoff.rtcAvailable \in BOOLEAN
   /\ receipt \in {NoLog} \cup [attempt : Attempts \cup {0}, status : LogStates]
   /\ osState \in OsStates
   /\ staged \in BOOLEAN
@@ -202,7 +214,7 @@ RebootToUEFI ==
   /\ UNCHANGED <<platform, payload, bootNextSticky, autoBootFlag, oneShotFlag, enterFastbootFlag, health>>
 
 \* Direct selection and a failed USB handoff both call begin_auto_boot.
-\* Inject a single counter, selector or parent verification fault per try.
+\* Vary one counter, argument capacity, selector or parent check per try.
 SelectAutoBoot ==
   /\ osState = "UEFI"
   /\ autoBootFlag /\ ~oneShotFlag /\ ~enterFastbootFlag
@@ -229,17 +241,22 @@ Selectors ==
     [] OTHER -> <<"q8b-disk=auto">>
 CanRecord ==
   /\ bootCheck \notin {"BadCounter", "WriteFailed"}
+  /\ Remaining > (IF window = OtherWindow THEN 0 ELSE RtcArgLength)
   /\ window = OtherWindow \/
        (Selectors = <<"q8b-disk=auto">> /\ Cardinality(Parents) = 1 /\
         bootCheck \notin {"BadLayout", "MediaChanged"})
 
 \* Preserve the words on either side of the replaced or removed selector.
-\* Model a successful optional RTC sample. The attempt is always last.
-ResolvedArgs(id) ==
+\* Older images abstract away the static prefix. All installed boots append
+\* the optional board sample before any NSID and the mandatory attempt.
+ResolvedArgs(id, available) ==
   LET nvme == Parent.path = "J3"
       transport == IF nvme THEN <<"q8b-nvme=1">> ELSE <<>>
-      suffix == IF nvme THEN <<"q8b-rtc", Parent.nsid>> ELSE <<>>
-  IN <<"native-ufs-root=1">> \o transport \o <<"q8b-apfs=1">> \o suffix \o <<id>>
+      prefix == IF window = OtherWindow THEN <<>>
+                ELSE <<"native-ufs-root=1">> \o transport \o <<"q8b-apfs=1">>
+      rtc == IF available /\ Remaining > RtcArgLength THEN <<"q8b-rtc">> ELSE <<>>
+      nsid == IF nvme THEN <<Parent.nsid>> ELSE <<>>
+  IN prefix \o rtc \o nsid \o <<id>>
 
 \* Only a valid, new, same-disk SHLOG001 can acknowledge the recorded attempt.
 \* Reset locally before testing the limit. The ESP sees a single count+ID write.
@@ -256,8 +273,9 @@ BeginAutoBoot ==
   /\ EffectiveCount < 3
   /\ bootFailCount' = EffectiveCount + 1
   /\ attempt' \in Attempts \ {attempt, receipt.attempt}
-  /\ handoff' = [parent |-> Parent, attempt |-> attempt',
-                 args |-> IF window = OtherWindow THEN <<>> ELSE ResolvedArgs(attempt')]
+  /\ \E available \in BOOLEAN :
+       handoff' = [parent |-> Parent, attempt |-> attempt', rtcAvailable |-> available,
+                   args |-> ResolvedArgs(attempt', available)]
   /\ osState' = "AutoRecorded"
   /\ UNCHANGED <<platform, payload, flags, bootCheck, receipt>>
 
@@ -444,16 +462,18 @@ NativeBootPolicy ==
 BootDiskBinding ==
   /\ (handoff.attempt = 0 <=> handoff = NoHandoff)
   /\ (handoff # NoHandoff => osState \in {"AutoRecorded", "MacRunning"} /\ handoff.attempt = attempt)
-  /\ (osState \in AutoChecks /\ bootCheck \in DiskFaults =>
+  /\ (osState \in AutoChecks /\ ~CheckPassed =>
         /\ ~ENABLED BeginAutoBoot
         /\ ENABLED (Next /\ osState' = "Fastboot" /\ UNCHANGED counter))
-  /\ (window # OtherWindow /\ (osState = "AutoRecorded" \/ runningAttempt # 0) =>
-        /\ bootCheck = "OK"
+  /\ (osState = "AutoRecorded" \/ runningAttempt # 0 =>
+        /\ CheckPassed
         /\ handoff.parent = espParent
-        /\ IF espParent = Nvme
-           THEN handoff.args = <<"native-ufs-root=1", "q8b-nvme=1", "q8b-apfs=1",
-                                  "q8b-rtc", espParent.nsid, attempt>>
-           ELSE handoff.args = <<"native-ufs-root=1", "q8b-apfs=1", attempt>>)
+        /\ LET prefix == CASE window = OtherWindow -> <<>>
+                           [] espParent = Nvme -> <<"native-ufs-root=1", "q8b-nvme=1", "q8b-apfs=1">>
+                           [] OTHER -> <<"native-ufs-root=1", "q8b-apfs=1">>
+               rtc == IF handoff.rtcAvailable /\ bootCheck # "NoRtcRoom" THEN <<"q8b-rtc">> ELSE <<>>
+               required == IF espParent = Nvme THEN <<espParent.nsid, attempt>> ELSE <<attempt>>
+           IN handoff.args = prefix \o rtc \o required)
 
 AdtSidecarConsistency ==
   staged => (
@@ -495,8 +515,9 @@ RetryCoverage ==
   /\ (osState = "UEFI" /\ autoBootFlag /\ ~enterFastbootFlag =>
         \A path \in AutoChecks, check \in BootChecks :
           ENABLED (Next /\ osState' = path /\ bootCheck' = check))
-  /\ (osState \in AutoChecks /\ bootCheck = "OK" /\ EffectiveCount < 3 =>
-        ENABLED (Next /\ osState' = "AutoRecorded"))
+  /\ (osState \in AutoChecks /\ CheckPassed /\ EffectiveCount < 3 =>
+        \A available \in BOOLEAN :
+          ENABLED (Next /\ osState' = "AutoRecorded" /\ handoff'.rtcAvailable = available))
   /\ (osState = "AutoRecorded" =>
         /\ ENABLED (Next /\ osState' = "UEFI" /\ UNCHANGED receipt)
         /\ ENABLED (Next /\ osState' = "MacRunning" /\ runningAttempt' = attempt))
@@ -512,8 +533,8 @@ RetryCoverage ==
 
 CounterWriteOrder ==
   [][ /\ (osState' = "AutoRecorded" =>
-            osState \in AutoChecks /\ bootCheck = "OK" /\ attempt' # attempt /\ UNCHANGED receipt)
-      /\ (osState \in AutoChecks /\ bootCheck # "OK" => osState' = "Fastboot" /\ UNCHANGED counter)
+            osState \in AutoChecks /\ CheckPassed /\ attempt' # attempt /\ UNCHANGED receipt)
+      /\ (osState \in AutoChecks /\ ~CheckPassed => osState' = "Fastboot" /\ UNCHANGED counter)
       /\ (espParent' # espParent => InstallAndBootUefi)
       /\ (osState' # "AutoRecorded" /\ ~ClearBootFailure /\ ~InstallAndBootUefi => UNCHANGED counter)
       /\ (osState' = "MacRunning" /\ osState # "MacRunning" =>
@@ -524,14 +545,14 @@ CounterWriteOrder ==
 
 \* A surviving healthy block for a different ID must not buy another try.
 StaleReceiptIgnored ==
-  [][ (osState \in AutoChecks /\ bootCheck = "OK" /\
+  [][ (osState \in AutoChecks /\ CheckPassed /\
        (attempt = 0 \/ receipt.attempt # attempt \/ receipt.status # "Healthy")) =>
         IF bootFailCount = 3 THEN osState' = "Fastboot" /\ UNCHANGED counter
         ELSE osState' = "AutoRecorded" /\ bootFailCount' = bootFailCount + 1
     ]_vars
 
 HealthyBootRearms ==
-  (osState \in AutoChecks /\ bootCheck = "OK" /\ attempt # 0 /\
+  (osState \in AutoChecks /\ CheckPassed /\ attempt # 0 /\
    receipt = [attempt |-> attempt, status |-> "Healthy"])
     ~> (osState = "AutoRecorded" /\ bootFailCount = 1)
 
