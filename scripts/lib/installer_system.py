@@ -30,6 +30,23 @@ def image_path(info, output=None):
     return (output or cache_directory()).expanduser() / f"macos-system-{info['system']['sha256']}.img"
 
 
+def uses_managed_cache(image, info, *, media, source):
+    """An explicitly selected raw file belongs to the user, even at the cache path."""
+    if image != image_path(info):
+        return False
+    if not (media or source):
+        return True
+    original = select(info, media=media, source=source)
+    return isinstance(original, str) or original.resolve() != image.resolve()
+
+
+def remove_cached_image(system):
+    # A concurrent download can replace the file while the user is deciding.
+    with media_writer(system.source):
+        system.check_inputs()
+        system.source.unlink()
+
+
 def configured_source(info):
     return os.environ.get("QCOM_MACOS_SYSTEM_URL") or info.get("system_url")
 

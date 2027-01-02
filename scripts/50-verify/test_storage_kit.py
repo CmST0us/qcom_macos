@@ -28,10 +28,11 @@ class KitTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.cache = self.root / "cache"
         self.enterContext(patch.dict(os.environ, QCOM_MACOS_CACHE_DIR=str(self.cache), QCOM_MACOS_SYSTEM_URL=""))
-        self.enterContext(redirect_stdout(io.StringIO()))
+        self.report = self.enterContext(redirect_stdout(io.StringIO()))
         self.archive = self.root / kit.KIT
         self.esp = b"clean EFI"
-        self.index = hashlib.sha256(b"System").digest()
+        self.system_data = b"System"
+        self.index = hashlib.sha256(self.system_data).digest()
         self.pins = {name: hashlib.sha256(name.encode()).hexdigest() for name in kit.TOOL_PINS}
         self.enterContext(patch.multiple(kit, ESP_BYTES=len(self.esp), TOOL_PINS=self.pins,
                                          SYSTEM_INDEX=hashlib.sha256(self.index).hexdigest()))
@@ -59,6 +60,24 @@ class KitTests(unittest.TestCase):
 
     def invoke(self, *words):
         kit.run(self.archive, kit.arguments(list(words)))
+
+    def install_fixture(self, *, tty=True):
+        self.bundle()
+        cached = kit.installer_system.image_path(self.info)
+        cached.parent.mkdir()
+
+        def prepare(source, info, **kwargs):
+            if isinstance(source, Path):
+                return source
+            cached.write_bytes(self.system_data)
+            return cached
+
+        self.enterContext(patch.object(kit.installer_system, "prepare", prepare))
+        self.enterContext(patch.object(kit, "SystemReader", lambda path: SystemReader(path, size=len(self.system_data))))
+        self.enterContext(patch.object(kit, "materialize"))
+        self.enterContext(patch.object(sys.stdin, "isatty", return_value=tty))
+        self.enterContext(patch.object(self.report, "isatty", return_value=tty))
+        return cached
 
     def test_verify_distinguishes_a_standalone_pyz_from_empty_disk_media(self):
         self.bundle()
@@ -210,6 +229,85 @@ class KitTests(unittest.TestCase):
             self.assertIs(usb.call_args.args[2], reader.return_value)
             self.assertTrue(usb.call_args.args[0].yes)
             self.assertEqual(usb.call_args.args[0].location, "0x01230000")
+
+    def test_install_yes_requires_separate_consent_to_remove_the_cache(self):
+        cached = self.install_fixture()
+        for answer, remove in (("y", True), ("yes", True), ("是", True), ("", False), ("n", False),
+                               ("yes please", False), (KeyboardInterrupt, False), (EOFError, False)):
+            self.report.seek(0)
+            self.report.truncate()
+            with self.subTest(answer=answer), patch.object(kit, "_usb") as usb, \
+                    patch("builtins.input", side_effect=[answer]) as prompt:
+                self.invoke("install", "--storage", "ufs", "--source", "apple", "--yes")
+                usb.assert_called_once()
+                prompt.assert_called_once()
+                output = self.report.getvalue()
+                self.assertLess(output.index("传输完成"), output.index(str(cached)))
+                self.assertIn(f"{len(self.system_data)} B", output)
+                self.assertEqual(cached.exists(), not remove)
+
+    def test_wizard_can_remove_the_reused_cache_after_tcp_install(self):
+        self.info["transports"] = ["tcp"]
+        cached = self.install_fixture()
+        cached.write_bytes(self.system_data)
+        answers = ["1", "2", "1", "1", "192.0.2.4", "512:1000215216:" + "12" * 32, "", "y", "是"]
+        with patch("builtins.input", side_effect=answers) as prompt, patch.object(kit, "_tcp") as tcp:
+            kit.run(self.archive, None)
+        self.assertEqual(tcp.call_args.args[2].source, cached)
+        self.assertEqual(prompt.call_count, len(answers))
+        self.assertFalse(cached.exists())
+
+    def test_noninteractive_install_reports_and_keeps_the_cache(self):
+        cached = self.install_fixture(tty=False)
+        with patch.object(kit, "_usb"), patch("builtins.input") as prompt:
+            self.invoke("install", "--storage", "ufs", "--yes")
+        prompt.assert_not_called()
+        self.assertIn(str(cached), self.report.getvalue())
+        self.assertIn("保留", self.report.getvalue())
+        self.assertEqual(cached.read_bytes(), self.system_data)
+
+    def test_cache_cleanup_requires_a_successful_install_using_that_cache(self):
+        cached = self.install_fixture()
+        original = self.root / cached.name
+        with patch.object(kit, "_usb") as usb, patch("builtins.input", return_value="y") as prompt:
+            self.invoke("download")
+            original.write_bytes(cached.read_bytes())
+            self.invoke("install", "--storage", "ufs", "--source", "apple", "--dry-run")
+            self.invoke("install", "--storage", "ufs", "--source", "installed", "--yes")
+            self.invoke("install", "--storage", "ufs", "--media", str(original), "--yes")
+            self.assertEqual(usb.call_args.args[2].source, original)
+            self.invoke("install", "--storage", "ufs", "--source", str(cached), "--yes")
+            self.invoke("install", "--storage", "ufs", "--media", str(cached), "--yes")
+            self.assertEqual(cached.read_bytes(), self.system_data)
+            usb.side_effect = RuntimeError("transfer failed")
+            with self.assertRaisesRegex(RuntimeError, "transfer failed"):
+                self.invoke("install", "--storage", "ufs", "--yes")
+        prompt.assert_not_called()
+        self.assertEqual(original.read_bytes(), self.system_data)
+        self.assertEqual(cached.read_bytes(), self.system_data)
+
+    def test_cache_replaced_while_prompting_is_kept(self):
+        cached = self.install_fixture()
+
+        def replace_before_confirming(prompt):
+            replacement = self.cache / "new.img"
+            replacement.write_bytes(b"Reused")
+            replacement.replace(cached)
+            return "y"
+
+        with patch.object(kit, "_usb"), patch("builtins.input", side_effect=replace_before_confirming):
+            self.invoke("install", "--storage", "ufs", "--yes")
+        self.assertIn("已变更", self.report.getvalue())
+        self.assertEqual(cached.read_bytes(), b"Reused")
+
+    def test_cache_delete_error_keeps_install_successful(self):
+        cached = self.install_fixture()
+        with patch.object(kit, "_usb"), patch("builtins.input", return_value="y"), \
+                patch.object(kit.installer_system, "remove_cached_image", side_effect=PermissionError("read only")), \
+                patch.object(sys, "argv", [str(self.archive)]):
+            self.assertEqual(kit.main(["install", "--storage", "ufs", "--yes"]), 0)
+        self.assertIn("清理失败", self.report.getvalue())
+        self.assertEqual(cached.read_bytes(), self.system_data)
 
     def test_wrong_index_or_changed_efi_fails_before_transport(self):
         self.contents[kit.INDEX] = bytes(len(self.index))

@@ -76,7 +76,7 @@ class SystemReader:
             revisions[path] = file_revision(path)
         return revisions
 
-    def _check_inputs(self):
+    def check_inputs(self):
         if self._versions() != self._revision:
             raise ValueError("System source changed during recovery")
 
@@ -123,7 +123,7 @@ class SystemReader:
 
     def iter_chunks(self) -> Iterator[tuple[int, bytes]]:
         """按顺序产出 (原始偏移, 数据)。迭代成功结束后才可发布写入结果。"""
-        self._check_inputs()
+        self.check_inputs()
         whole = hashlib.sha256()
         part = hashlib.sha256()
         segments = []
@@ -144,7 +144,7 @@ class SystemReader:
                 part = hashlib.sha256()
             yield offset, data
             offset = end
-        self._check_inputs()
+        self.check_inputs()
         if offset != self.size or whole.hexdigest() != self.sha256:
             raise ValueError("SHNGROOT size or SHA-256 mismatch")
         self.digests = bytes(digests)
@@ -170,7 +170,7 @@ class SystemReader:
         if digest is None and self.digests is None:
             for _ in self.iter_chunks():
                 pass
-        self._check_inputs()
+        self.check_inputs()
         result = bytearray()
         end = offset + size
         for base in range(offset - offset % CHUNK, end, CHUNK):
@@ -178,7 +178,7 @@ class SystemReader:
             if self.digests is not None:
                 self._chunk_digest(base, data)
             result.extend(data[max(0, offset - base):end - base])
-        self._check_inputs()
+        self.check_inputs()
         if len(result) != size or (digest is not None and hashlib.sha256(result).digest() != digest):
             raise ValueError("System range SHA-256 mismatch")
         return bytes(result)

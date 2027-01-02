@@ -151,6 +151,24 @@ def _system(args, info, tools):
     return SystemReader(installer_system.prepare(source, info, tools=tools, progress=progress))
 
 
+def _finish_cache(system):
+    try:
+        if not installer_ui.confirm_cache_cleanup(system.source, system.size):
+            progress("[缓存] 已保留系统镜像。")
+            return
+        installer_system.remove_cached_image(system)
+    except FileNotFoundError:
+        progress("[缓存] 此镜像已移除。")
+    except ValueError:
+        progress("[缓存] 镜像已变更，已保留当前文件。")
+    except KeyboardInterrupt:
+        progress("[缓存] 清理已中断。设备传输已完成。")
+    except OSError as error:
+        progress(f"[缓存] 清理失败，{error}。设备传输已完成。")
+    else:
+        progress("[缓存] 已清理本次使用的系统镜像。")
+
+
 def _preview_install(args, info):
     if args.tcp:
         disk, _ = storage_target(args.storage, args.tcp, args.disk, args.peer_ip)
@@ -322,6 +340,8 @@ def run(kit: Path, args):
         if args.action == "export":
             return _export(args, work, info)
         system = _system(args, info, tools)
+        using_cache = system is not None and installer_system.uses_managed_cache(
+            system.source, info, media=args.media, source=args.source)
         if interactive and args.action in install_options.ACTIONS:
             args = arguments(installer_ui.connect(info, args))
         esp = work / "esp.img"
@@ -357,6 +377,9 @@ def run(kit: Path, args):
             progress("传输完成。请从目标盘启动，等待 APFS 制卷和自动重启，随后在设置助理建账。")
         else:
             progress("EFI 写入与回读完成。请按板端提示启动 macOS。")
+
+    if args.yes and args.action == "install" and using_cache:
+        _finish_cache(system)
 
 
 def main(argv=None):

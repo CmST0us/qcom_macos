@@ -40,6 +40,20 @@ def confirm(prompt):
         raise EOFError
 
 
+def confirm_cache_cleanup(path, size):
+    display_size = f"{size / 1e9:.2f} GB" if size >= 1_000_000_000 else f"{size} B"
+    print(f"[缓存] 本机系统镜像（{display_size}）")
+    print(path.absolute(), flush=True)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        confirm("是否删除这份系统缓存？回车保留，方便下次安装复用。")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return True
+
+
 def describe(found):
     print("EDL 9008 端口  " + ("、".join(found["edl"]) or "未发现"))
     if not found["usb"]:

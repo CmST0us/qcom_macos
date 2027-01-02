@@ -55,6 +55,8 @@ python3 -I -B QcomMacos-Installer.pyz download
 
 `download` 只需处理一次，校验通过后生成 `macos-system-<完整SHA256>.img`。另存到其他目录的镜像可通过 `--media` 指定。生成完整 U 盘镜像还需约 18.34 GB 可用空间。同版更新、重置、修复、导出 EFI 工具以及制作修复盘或联网盘都无需重新下载系统。
 
+**安装后清理缓存**。使用本机缓存首装时，主机传输成功后会显示本次系统镜像的完整路径和大小（本版约 17.60 GB）。按回车保留，方便下次直接复用。输入 `y` 只删除这一份缓存。`--yes` 仅确认设备写入。非交互运行时自动保留缓存。手动指定的原始 IMG、IPSW 和 DMG 均由用户管理。
+
 ### 发布目录与系统内容
 
 在源码目录运行 `./unixnu build release` 或 `./unixnu build os-package`，默认只发布以下三个文件。运行 `./unixnu installer` 可从源码目录打开同一个向导。
