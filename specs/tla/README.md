@@ -34,7 +34,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 原生 GPU 常驻自动启动的 12,256 MiB 窗口要求 `window-auto=0`，并与同容量试启动共用 [FIXED_WINDOW_ARGS](../../scripts/lib/display_log_decoder.py) 中的四项预算。每个键仅出现一次且值正确才算匹配。`RetryCoverage` 枚举 16 种内存预算组合和 32 种存储参数组合，再逐项注入不兼容的输入。`FixedWindowBudget` 要求内存和存储条件全部满足才能自动交权。小窗口与双系统沿用各自的打包规则。见[常驻参数校验](../../scripts/lib/resident_package_policy.py)和 [ESP 打包校验](../../scripts/lib/mk_esp_image.py)。
 
-[正式板配置](../../configs/radxa-q8b-macos_defconfig) 指向 `radxa-q8b-macos`。[统一打包器](../../scripts/30-storage/build-storage-kit.py) 在 `os-package` 中发布通用 ESP、同版 `SYSTEM.IDX`、首装交接文件和接收程序。System XZ 独立发布。[ESP 打包器](../../scripts/lib/mk_esp_image.py) 核对加载器的 ASCII 标识 `[Q8BStart] storage=auto`，将共享暂存区的参数复制到 FAT 镜像时加入唯一的 `q8b-disk=auto`。`esp.json` 的 `storage` 只含 `transport="auto"`、`data_mode="native-apfs"` 和 `kernel_sha256`。
+[正式板配置](../../configs/radxa-q8b-macos_defconfig) 指向 `radxa-q8b-macos`。[统一打包器](../../scripts/30-storage/build-storage-kit.py) 在 `os-package` 中发布通用 ESP、同版 `SYSTEM.IDX`、首装交接文件和接收程序。安装器记录 Apple 恢复包的来源和组件摘要，由安装电脑获取或导入原始系统并组装镜像。[ESP 打包器](../../scripts/lib/mk_esp_image.py) 核对加载器的 ASCII 标识 `[Q8BStart] storage=auto`，将共享暂存区的参数复制到 FAT 镜像时加入唯一的 `q8b-disk=auto`。`esp.json` 的 `storage` 只含 `transport="auto"`、`data_mode="native-apfs"` 和 `kernel_sha256`。
 
 `BootDiskBinding` 在常驻直启和 USB 临启失败回退时都从加载 ESP 的父设备路径匹配唯一句柄。正常场景让另一种盘先枚举。TLC 分别注入父盘缺失、同路径重复句柄、同布局异盘、异种盘、NSID 失配、布局错误、换盘、重复选择器、混入旧版 `q8b-nvme` 和预填 `q8b-nsid`。每次拒绝都进入 Fastboot，保留原计数和尝试 ID。
 
@@ -80,7 +80,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 [TCP4](../../scripts/lib/storage_tcp.py) 通过 54572 端口使用 `H/1` 核对指纹和计划摘要。已匹配的范围返回 `S`。接收端只为差异 `WRITE` 请求负载。`R` 后主机复核输入并确认摘要，接收端再次核对设备，才可发布缓冲的 EFI 和首装 GPT。刷盘与回读成功后，`F` 携带的实际写入字节数必须等于应答累计值。收尾回执丢失或计数错误进入 `Unacknowledged`。模型用 512 B 单位避免完整 System 字节数超出 TLC 整数范围。原版 `Q8BNVI01` 的预制 Data 只用于 J3 兼容安装。
 
-[EDL](../../scripts/lib/storage_edl.py) 在独占 Firehose 会话里执行本地计划。缺少 XZ 的复用路径先只读核对全部 System 分片，任一不符即停止。TCP4 首装拒绝这种只读前缀。两种路径的 V2 首装均只写 System、单个事务页、EFI 和双 GPT，更新与修复的写入范围仅为 EFI。两条维护路径读到 `Q8BREC01` 时均在写入前停止，保留续装入口。
+[EDL](../../scripts/lib/storage_edl.py) 在独占 Firehose 会话里执行本地计划。指定 `--source installed` 后，安装器先只读核对全部 System 分片，任一不符即停止。TCP4 首装拒绝这种只读前缀。两种路径的 V2 首装均只写 System、单个事务页、EFI 和双 GPT，更新与修复的写入范围仅为 EFI。两条维护路径读到 `Q8BREC01` 时均在写入前停止，保留续装入口。
 
 ### 首装交接与自动 Finish
 
@@ -110,7 +110,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 ### 首装与更新顺序
 
 - `Install` 通过 [apfs-data 构建脚本](../../scripts/30-storage/build-apfs-data.py)生成独立的 `macos-data.simg`。打包器复制并[验证完整介质](../../scripts/lib/apfs_partition.py)，安装器在写入前核对文件身份、稀疏格式、覆盖范围、CRC、NXSB、空白模板和文件摘要。仅 `rawprogram-install.xml` 含 Data，属性为 `sparse="true"`。两份 rawprogram 均限定 LUN 0 和 4096 B，`patch0.xml` 为空。
-- [安装器](../../scripts/40-deploy/install-ufs.py)以 1 GiB 为单位核对 SHNGROOT 的 SHA-256，尾段按实际长度核对。首装复用匹配段，从配套[压缩介质](../../scripts/lib/ufs_sparse.py)解码差异段并写入、回读。缺少所需镜像或回读失败时停止。
+- [安装器](../../scripts/40-deploy/install-ufs.py)以 1 GiB 为单位核对 SHNGROOT 的 SHA-256，尾段按实际长度核对。首装复用匹配段，从原始系统镜像读取差异段并写入、回读。缺少所需镜像或回读失败时停止。
 - 系统校验通过后清理两处日志头，再将 Data 首块清零并回读。模型取 `RAW [0,2)`、中间 `DONT_CARE` 和末块 `RAW` 三段。首装介质把完整的检查点描述区放入 RAW，包括空槽，重装时覆盖上次的检查点。其余空洞跳过。逐段比较首块之外的 RAW，写入变更块并回读。全部成功后写入并回读 NXSB，依次发布 ESP、备 GPT、主 GPT，再复核双表和首块。中断后显式重试从预检开始，重新比较盘上内容。首块无效时启动和更新均拒绝使用 Data。
 - `Update` 从盘上读取主备 GPT v3 和完整的 4096 B NXSB，校验容器头、块大小与容量。系统全部匹配后只写 ESP，最后复核双表并逐字节比对操作前读到的 NXSB。允许已安装卷拥有自己的容器身份和事务号，同次操作中的任一变化均使更新验收失败。更新路径无需打开首装 Data 镜像。
 

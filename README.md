@@ -1,35 +1,74 @@
 # QcomMacos
 
-Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的容器化构建与独立刷机包工程。用 [unixnu](./unixnu) 从源码构建、验证和打包。
+Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的容器化构建与独立安装器工程。用 [unixnu](./unixnu) 从源码构建、验证和打包。
 
-**Q8B 独占安装使用 GPT v3，APFS 直接管理整个 Data 分区。** 通用离线盘按所选 UFS LUN 0 或 [J3 NVMe](#j3-nvme-系统盘) 的实际容量分配 Data，交给板端 APFS 快速格式化。原 UFS 的 Data 为 109.80 GB，SN530 的 Data 为 493.93 GB。首个管理员在板端 Apple 设置助理创建。详见[分区与升级边界](#独占-ufs-的-gpt-v3)、[启动与发布](#启动与发布)和[主力机路线图](./docs/roadmap.html)。
+**Q8B 独占安装使用 GPT v3，APFS 直接管理整个 Data 分区。** 通用离线盘按所选 UFS LUN 0 或 [J3 NVMe](#j3-nvme-系统盘) 的实际容量分配 Data，交给板端 APFS 快速格式化。原 UFS 的 Data 为 109.80 GB，SN530 的 Data 为 493.93 GB。首个管理员在板端 Apple 设置助理创建。详见[分区布局](#独占-ufs-的-gpt-v3)、[启动与发布](#启动与发布)和[主力机路线图](./docs/roadmap.html)。
 
 ## 安装与更新
 
-使用 Python 3.9 或更高版本直接运行 **QcomMacos Installer**。交互终端中会打开中文向导，可选目标盘、安装方式和维护操作。运行安装器的电脑无需检出源码。
+在安装电脑上准备 Python 3.9 或更高版本。进入 `QcomMacos-Installer.pyz` 所在目录，直接运行 **QcomMacos Installer**，无需手工解压或检出源码。
 
 ```sh
-python3 -I -B QcomMacos-Installer.zip
+python3 -I -B QcomMacos-Installer.pyz
 ```
 
-| 目标 | Installer 子命令 | 所需系统内容 |
+在中文向导中选择操作、目标盘和安装方式。新板通过 USB-C 或 EDL 首装时，向导先在主机准备系统，完成后再提示将 Q8B 切到 9008 模式。使用命令行时，在上面的命令后追加子命令。
+
+| 目标 | Installer 子命令 | 除安装器外还需要 |
 | --- | --- | --- |
-| 查看 9008 下载口与候选 U 盘 | `devices` | 安装包 |
-| 下载或导入系统 | `download --source URL或路径` | 与本版匹配的 System XZ |
-| 空盘首装、整盘重装 | `install --storage ufs --transport cable` | 安装包和 System XZ |
-| 更新内核、驱动或修复引导 | `update`、`repair` 加 `--storage ufs` 或 `--storage nvme` | 安装包和盘内同版系统 |
-| 恢复出厂设置 | `reset --storage ufs` 或 `reset --storage nvme` | 安装包和盘内同版单槽系统 |
-| 制作完整安装盘 | `usb install --interactive` | 安装包和 System XZ |
-| 制作修复盘或联网盘 | `usb repair --interactive`、`usb network --interactive` | 安装包 |
-| 导出 UEFI 接收器、单槽重置程序或维护菜单 | `export receiver`、`export reset`、`export recovery` | 安装包 |
+| 查看 9008 下载口与候选 U 盘 | `devices` | — |
+| 提前准备系统（可选） | `download` | 默认从 Apple 获取，也可指定来源 |
+| 空盘首装、整盘重装 | `install --storage ufs --transport cable` | 同版缓存、在线源或本地系统 |
+| 更新内核、驱动或修复引导 | `update`、`repair` 加 `--storage ufs` 或 `--storage nvme` | 盘内同版系统 |
+| 恢复出厂设置 | `reset --storage ufs` 或 `reset --storage nvme` | 盘内同版单槽系统 |
+| 制作完整安装盘 | `usb install --interactive` | 同版缓存、在线源或本地系统 |
+| 制作修复盘或联网盘 | `usb repair --interactive`、`usb network --interactive` | — |
+| 导出 UEFI 接收器、单槽重置程序或维护菜单 | `export receiver`、`export reset`、`export recovery` | — |
 
-首次安装优先使用安装包旁的 `macos-system-<SHA256>.simg.xz`，也可用 `--media FILE` 指向已有文件。发行方提供下载地址时，安装器会在需要系统时自动续传并校验。用户可通过 `--source` 或 `QCOM_MACOS_SYSTEM_URL` 指定完整下载地址。未设置下载源时，向导会询问本地文件或地址。约 12.42 GB 的 System 只需准备一次。生成完整 U 盘镜像还需要约 18.34 GB 的可用空间。
-
-**数据影响**　`install` 会重建所选盘的分区。`reset` 会写入同版 EFI，并在目标盘下一次启动时快速格式化 Data，清除账户和个人文件。`update` 和 `repair` 只更新 EFI，保留 Data。四个命令默认预演，显式加 `--yes` 才向硬盘写入。向导会在写入前显示目标和操作。
+**数据影响**　`install` 会重建所选盘的分区。`reset` 会写入同版 EFI，并在目标盘下一次启动时快速格式化 Data，清除账户和个人文件。`update` 和 `repair` 只更新 EFI，保留 Data。命令行下这四项操作默认预演，不联网、不写盘。显式加 `--yes` 才执行写入。向导会在写入前显示目标和操作。
 
 通过 USB-C 连接板端下载口时使用 macOS 或 Linux。选择 `cable` 首装还需 Android platform-tools 的 `fastboot`。已有 U 盘时参见[制作和启动维护盘](./docs/recovery.md#制作和启动维护盘)。
 
-在源码目录执行 `./unixnu build release` 会将安装器、System XZ 和发布清单写入 `./out/install/`。执行 `./unixnu installer` 打开同一个向导。发布方可在构建时用 `--system-url URL` 嵌入公开的系统下载地址。离线分发直接提供 ZIP 和同目录 XZ。板端 EFI 工具、USB 制盘程序和恢复环境已集成在 ZIP 中。
+### 获取和复用系统
+
+首装和制作完整盘时，安装器优先复用同版缓存。要提前准备系统，运行 `download`。默认地址来自锁定的 UniXNU profile，安装器通过 HTTP Range 从 Apple `26C5035r` IPSW 读取 OS、SystemOS、App 三个成员，合计约 13.92 GB。
+
+```sh
+python3 -I -B QcomMacos-Installer.pyz download
+```
+
+| 系统来源 | 提前准备 | `install`、`usb install --image-only` 或 `usb install --interactive` 的参数 |
+| --- | --- | --- |
+| Apple 默认恢复包 | `download` 或 `download --source apple` | `--source apple` |
+| 同版 Apple 官方 IPSW 的 HTTPS 地址 | `download --source URL` | `--source URL` |
+| 本地 IPSW、含三份已展开 DMG 的目录或同版原始 IMG（如 `userdata-root.img`） | `download --source PATH` | `--media LOCAL` |
+
+**完全离线时，选已展开的 [三份 DMG](#构建) 所在目录或已组装的原始 `.img`。** 本版 IPSW 含两份 `.dmg.aea`，即使使用本地 IPSW，也需要在 `PATH` 中提供 `ipsw` 命令，展开时可能联网。
+
+`download --source PATH_OR_URL` 可加 `--output DIR` 指定本次保存目录。用环境变量 `QCOM_MACOS_CACHE_DIR` 设置默认缓存目录。未设置时按平台选择。
+
+| 平台 | 默认缓存目录 |
+| --- | --- |
+| macOS | `~/Library/Caches/QcomMacos` |
+| Linux | `$XDG_CACHE_HOME/QcomMacos`，未设置 `XDG_CACHE_HOME` 时用 `~/.cache/QcomMacos` |
+| Windows | `%LOCALAPPDATA%/QcomMacos` |
+
+`download` 只需处理一次，校验通过后生成 `macos-system-<完整SHA256>.img`。另存到其他目录的镜像可通过 `--media` 指定。生成完整 U 盘镜像还需约 18.34 GB 可用空间。同版更新、重置、修复、导出 EFI 工具以及制作修复盘或联网盘都无需重新下载系统。
+
+### 发布目录与系统内容
+
+在源码目录运行 `./unixnu build release` 或 `./unixnu build os-package`，默认只发布以下三个文件。运行 `./unixnu installer` 可从源码目录打开同一个向导。
+
+```text
+./out/install/
+├── QcomMacos-Installer.pyz   主机应用，内置板端启动和恢复组件、系统分片索引及制盘程序
+├── release.json              发布清单
+└── SHA256SUMS                安装器和发布清单的摘要
+```
+
+构建机仍需[同版原件](#构建)来制作内核、启动与恢复环境和系统分片索引。构建时用 `--system-url URL` 指定默认下载地址，运行时可用 `QCOM_MACOS_SYSTEM_URL` 覆盖。两者只接受匹配本版的 Apple 官方 IPSW HTTPS 地址。
+
+`userdata-root.img` 是 `macos-system` 分区的原始 SHNGROOT v2 镜像，由 OS、SystemOS、App 三份镜像及各自的卷校验表组成。**个人 Data 独立存放。** 首装时，板端 Recovery 在所选盘的 `macos-data` 分区创建 APFS，设置助理随后创建首个账户。
 
 ### 选择存储介质
 
@@ -40,44 +79,45 @@ python3 -I -B QcomMacos-Installer.zip
 | `./unixnu layout --storage ufs --disk 4096:31246336` | 以原 UFS 为例显示原生 LBA 和 Data 字节数 |
 | `./unixnu layout --storage nvme --disk 512:1000215216` | 以 SN530 为例显示 GPT |
 | `./unixnu build boot-image` | 仅生成通用 ESP |
-| `./unixnu build os-package` | 仅构建独立安装包及配套介质 |
-| `./unixnu build verify-release` | 检查通用安装包与压缩系统 |
+| `./unixnu build os-package` | 发布独立安装器、发布清单和校验和文件 |
+| `./unixnu build verify-release` | 核对发布清单、安装器内置组件和系统索引 |
 
 `--storage` 临时覆盖保存的偏好。新检出默认选择 UFS。每次写入选择一块盘，`ufs` 为 UFS LUN 0，`nvme` 为靠近 microSD 的 J3。安装程序默认预演，添加 `--yes` 执行写入。**`install` 会重建所选盘的分区并清空账户及文件。保留个人数据时使用 `update` 或 `repair`。**
 
 ### 独占 UFS
 
-1. 下载口接入主机。在 Q8B 的 UEFI 倒计时按 F2，选择“重启到 EDL/9008 模式”。主机自动选择唯一的 `05c6:9008`。需要指定 USB 物理口时才传 `--location`。
-2. 在安装包目录按目的选择下表的一条命令。源码树内也可将 `python3 -I -B QcomMacos-Installer.zip` 替换为 `./unixnu`。
+1. 新板首装先在主机准备系统。向导可在线获取或导入本地系统，命令行可先运行 `download`。通过 EDL 复用目标盘同版系统时，选择 `--source installed`，无需下载。
+2. 系统就绪后，按向导提示连接下载口，在 Q8B 的 UEFI 倒计时按 F2，选择“重启到 EDL/9008 模式”。主机自动选择唯一的 `05c6:9008`，可用 `--location` 指定 USB 物理口。使用命令行时，在安装器所在目录执行下表对应命令。
 3. 线刷首装经 Firehose 写入启动文件和分区表，再由常驻 USB Fastboot 接收 System。保持供电，等待板端 Recovery 快速制卷和自动收尾。进入 Apple 设置助理后用实体键鼠建账。
 
 | 操作 | 安装主机命令 |
 | --- | --- |
-| USB-C 首装 | `python3 -I -B QcomMacos-Installer.zip install --storage ufs --transport cable --yes` |
-| 通过 EDL 首装或同版重装 | `python3 -I -B QcomMacos-Installer.zip install --storage ufs --transport edl --yes` |
-| 更新启动组件 | `python3 -I -B QcomMacos-Installer.zip update --storage ufs --transport edl --yes` |
-| 同版 EFI 修复 | `python3 -I -B QcomMacos-Installer.zip repair --storage ufs --transport edl --yes` |
+| USB-C 首装 | `python3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport cable --yes` |
+| 通过 EDL 首装 | `python3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport edl --yes` |
+| EDL 首装，复用目标盘同版系统 | `python3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport edl --source installed --yes` |
+| 更新启动组件 | `python3 -I -B QcomMacos-Installer.pyz update --storage ufs --transport edl --yes` |
+| 同版 EFI 修复 | `python3 -I -B QcomMacos-Installer.pyz repair --storage ufs --transport edl --yes` |
 
-EDL 首装可以复用已匹配的 System。只带 ZIP 重装时，盘上 System 的 2,099 个分片须全部匹配。更新与修复核对双 GPT、完整 System 和原生 APFS 容器首块，只写 EFI。支持的命令和已验证的硬件范围见[安装通道](./docs/storage-installation.md)和[历史线刷记录](./docs/milestones.md#ufs-正式-usb-c-线刷)。
+EDL 首装选择 `--source installed` 时，目标盘上 System 的 2,099 个分片必须全部匹配。**复用 System 仍会重建分区并清空 Data。** 更新与修复核对双 GPT、完整 System 和原生 APFS 容器首块，只写 EFI。支持的命令和已验证的硬件范围见[安装通道](./docs/storage-installation.md)和[历史线刷记录](./docs/milestones.md#ufs-正式-usb-c-线刷)。
 
-**GPT v3 已在 Q8B 上完成清空 Data 后的首次安装。** 装机诊断版通过板端设置助理离线建账、首次设密和冷启动密码登录。两轮均确认 Secure Token 已启用，测试文件的内容、权限与属主跨冷启动一致。见 [GPT v3 真机首装与冷启动登录](./docs/milestones.md#gpt-v3-真机首装与冷启动登录)。此前的[系统设置改密记录](./docs/milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间)来自 GPT v2。
+**GPT v3 已在 Q8B 上完成清空 Data 后的首次安装。** 装机诊断版通过板端设置助理离线建账、首次设密和冷启动密码登录。两轮均确认 Secure Token 已启用，测试文件的内容、权限与属主跨冷启动一致。见 [GPT v3 真机首装与冷启动登录](./docs/milestones.md#gpt-v3-真机首装与冷启动登录)。GPT v2 的[系统设置改密历史实测](./docs/milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间)单独记录。
 
 ### J3 NVMe 系统盘
 
 **Q8B 已在拔除 UFS 后从 WD PC SN530 512 GB 独立启动 macOS。** 在靠近 microSD 的 J3 M.2 M Key 插槽使用 PCIe NVMe。原厂 SPI UEFI 从 SSD 的 EFI 分区启动。QcomMacosStart 根据启动路径取得命名空间，XNU 在同一盘读取系统、挂载 Data 并写入启动回执。实测 APFS 管理 493.93 GB。装机版连续 10 次断电上电均进入登录窗口，第 1 次和第 10 次手动密码登录 Finder 并校验文件。经有线网络更新到正式版后，冷启动健康回执通过。参见[板上实测拓扑](./docs/hardware-inventory.md#j3-nvme)和[真机记录](./docs/milestones.md#j3-nvme-独立启动)。
 
-J3 的 `install`、`update`、`repair` 和 `reset` 与 UFS 使用同一份 ZIP。桥接 SN530 曾在 EDL 下报告 `50331650`，使用 UEFI TCP4 可经原厂固件访问。直连 SSD 的 USB-C 路径仍待实测。安装前可用 `./unixnu nvme-probe` 查询 Firehose 能否打开命名空间。
+J3 的 `install`、`update`、`repair` 和 `reset` 与 UFS 使用同一份 `QcomMacos-Installer.pyz`，选择 `--storage nvme`。桥接 SN530 曾在 EDL 下报告 `50331650`，使用 UEFI TCP4 可经原厂固件访问。直连 SSD 的 USB-C 路径仍待实测。安装前可用 `./unixnu nvme-probe` 查询 Firehose 能否打开命名空间。
 
 ### UEFI TCP4 有线安装
 
-1. 用 `python3 -I -B QcomMacos-Installer.zip export receiver` 导出接收器，放到 UEFI 可读的 FAT 卷。从 UEFI Shell 运行 `QcomMacos-Installer.efi ufs` 或 `QcomMacos-Installer.efi nvme`。也可从外部 Recovery 启动后选目标盘。核对屏幕给出的盘类型、扇区大小和数量，记录整段 `--disk`。在 UEFI 配置有线 IPv4，主机需可访问板端 TCP 54572。
+1. 用 `python3 -I -B QcomMacos-Installer.pyz export receiver` 导出接收器，放到 UEFI 可读的 FAT 卷。从 UEFI Shell 运行 `QcomMacos-Installer.efi ufs` 或 `QcomMacos-Installer.efi nvme`。也可从外部 Recovery 启动后选目标盘。核对屏幕给出的盘类型、扇区大小和数量，记录整段 `--disk`。在 UEFI 配置有线 IPv4，主机需可访问板端 TCP 54572。
 2. 将板端地址和本次探测输出分别赋给 `QCOM_MACOS_IP` 与 `QCOM_MACOS_DISK`。在主机执行下列示例中的一条，按目标替换 `--storage`。有源地址转换时加 `--peer-ip` 指定板端看到的主机地址。
 3. 主机打印板端命令。使用 Shell 时执行该命令，使用 Recovery 菜单时选择 `5` 首装或 `6` 更新与修复，按提示输入地址和计划摘要。出现 `Q8B listening 54572` 后在主机按回车。完成后从目标盘启动。首装交由板端制卷并完成首次设置。
 
 ```sh
-./unixnu install --storage ufs --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
-./unixnu update --storage nvme --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
-./unixnu repair --storage ufs --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
+python3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
+python3 -I -B QcomMacos-Installer.pyz update --storage nvme --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
+python3 -I -B QcomMacos-Installer.pyz repair --storage ufs --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
 ```
 
 ### 独立 Recovery
@@ -108,7 +148,7 @@ cp out/reports/nvme-run/boot.log out/reports/nvme-run/desktop.log
 python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/desktop.log --mib 12288
 ```
 
-验收检查同一次启动的桌面进程、SMART、控制器读写和 Data 增量，要求至少一个 180 秒内增写 3 GiB 的窗口。取样时间和已完成的 4 KiB 页数来自同一条 LIVE。旧日志可回看总量和温度，缺失同源时间时无法判定写入窗口。文件校验以终端结果为准。冷启动后进入相同目录，将 `id` 设为测试 ID，用 `./QcomMacosIO check "$id"` 复核完成标记和末轮文件，再用 `./QcomMacosIO clean "$id"` 清理本轮样本。
+验收检查同一次启动的桌面进程、SMART、控制器读写和 Data 增量，要求至少一个 180 秒内增写 3 GiB 的窗口。取样时间和已完成的 4 KiB 页数来自同一条 LIVE。日志缺少同源时间时，只能核对总量和温度。文件校验以终端结果为准。冷启动后进入相同目录，将 `id` 设为测试 ID，用 `./QcomMacosIO check "$id"` 复核完成标记和末轮文件，再用 `./QcomMacosIO clean "$id"` 清理本轮样本。
 
 ## 构建
 
@@ -135,9 +175,9 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 
 `prepare` 核对并导入缺少的原件、获取锁定依赖并编译 DarwinBoot。完整准备会导入 Firehose 和 edl-ng。仅准备 TCP4 时，若本地缺少 Firehose，发行清单的 `transports` 只列出 `tcp`。Recovery 使用的压缩 RAM 工作卷可放在 `q8b-data-seed/data.dbr`，缺失时从系统原件生成，首次生成需要 macOS 管理员权限。安装目标的 APFS 容量由板端根据实际 GPT 确定。
 
-`build` 默认展开 `os-release`。`ufs-release`、`nvme-release` 与 `release` 共用正式构建图。Mac 编译板级内核、签名运行组件并准备系统。Docker 可构建 UEFI、救援环境、载荷、ESP 与安装包。三种 USB 镜像由安装器按需生成。开发者可通过 `./unixnu build recovery-media recovery-rescue recovery-minimal` 单独构建它们。
+正式板型的 `./unixnu build` 和 `./unixnu build release` 共用构建图。Mac 编译板级内核、签名运行组件并准备系统。Docker 可构建 UEFI、救援环境、载荷、ESP 与安装包。三种 USB 镜像由安装器按需生成。开发者可通过 `./unixnu build recovery-media recovery-rescue recovery-minimal` 单独构建它们。
 
-`./unixnu install`、`update`、`repair`、`reset` 可用 `--install-dir` 指定安装包目录。首装用 `--media FILE` 读取本地 XZ，也可用 `--source URL` 下载。`os-`、`ufs-`、`nvme-` 前缀保留原有命令习惯。旧 XML、预制卷和 J3 V1 仅用于归档。
+`./unixnu install`、`update`、`repair`、`reset` 可用 `--install-dir` 指定安装包目录。首装来源见[获取和复用系统](#获取和复用系统)。
 
 ### 选择组件与排查重建
 
@@ -154,15 +194,15 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 | 指定安装包输出目录 | `./unixnu build os-package --install-dir 交付目录` |
 | 验证源码与 TLA+ 模型 | `./unixnu verify-repo --backend host`、`./unixnu verify-tla` |
 
-`target select` 将板名和可选的单盘偏好一起写入 `./.qcom-macos-config`。板名可省略 `_defconfig`。`--target` 仅覆盖当前调用。旧版 Adreno 选板记录自动映射到 `radxa-q8b-macos`，已保存的存储偏好继续生效。`build release` 在正式板型下等价于 `build os-release`，开发配置保留对应的低层发布流程。`--backend` 优先于 `QCOM_MACOS_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
+`target select` 将板名和可选的单盘偏好一起写入 `./.qcom-macos-config`。板名可省略 `_defconfig`。`--target` 仅覆盖当前调用。`--backend` 优先于 `QCOM_MACOS_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
 
 `plan` 和 `why` 默认查看 `os-release`，也接受多个组件。检查缓存时沿用构建时的后端和输出目录。`why` 会读取大镜像核对内容，遇到上游待构建时标记 `recheck after`。实际构建在上游完成后按产物摘要决定是否复用下游。修复报错后重跑原命令，`[reuse]` 表示已复核通过的组件。`./unixnu clean-build` 仅清除组件成功记录，可先加 `--dry-run` 查看范围。详见[构建与发布架构](./docs/architecture.md)。
 
-Bash 或 Zsh 中可选 `source ./envsetup.sh`，在任意目录使用 `unixnu` 及 `qcom_macos_*`。原有 `make QCOM_MACOS_BACKEND=docker QCOM_MACOS_STORAGE=both os-release`、`make why firmware BUILD_FORMAT=json` 等命令共享 Python 构建图和成功记录。`make help` 列出专项台架工具。
+Bash 或 Zsh 中可选 `source ./envsetup.sh`，在任意目录使用 `unixnu` 及 `qcom_macos_*`。Make 与 `unixnu` 共享 Python 构建图和成功记录。`make help` 列出专项台架工具。
 
-`./unixnu build userdata` 可单独运行 `os-release` 使用的 SHNGROOT v2 重建步骤。它复用已验证的镜像，缺少镜像时从 OS、SystemOS、App 及三份匹配的卷校验表生成。使用 `make policies` 可以单独重建校验表。整镜像与固定版本的 SHA-256 一致才进入打包。
+`./unixnu build userdata` 可单独构建或复用 SHNGROOT v2 系统镜像 `userdata-root.img`。使用 `make policies` 可以单独重建卷校验表。构建机核对整镜像的 SHA-256 后，按分片计算摘要，生成安装器内置的系统索引。
 
-[Recovery 制卷程序](./board/runtime/qcom_macos_recovery_data.c)在目标板上快速格式化原生 APFS，按系统模板恢复文件和权限。旧版 [Mac 制卷工具](./scripts/30-storage/build-apfs-data.py) 只服务于归档安装格式。
+[Recovery 制卷程序](./board/runtime/qcom_macos_recovery_data.c)在目标板上快速格式化原生 APFS，按系统模板恢复文件和权限。
 
 ## 持久化 Data 与 launchd 真机启动
 
@@ -230,9 +270,9 @@ fastboot -s Q8B-MACOS-01 reboot
 
 `usb-smoke` 默认将当前配置的 `kernel.macho` 传到 RAM，复核长度和 CRC32。可用 `USB_TEST_FILE=./build/usb-fastboot/usb.cpio.gz` 指定小文件。命令 `reboot bootloader` 重新枚举 USB 并清空下载，`reboot` 或空闲 180 秒后恢复正常启动。
 
-USB 模式提供 [ESP 文件目标](./firmware/fastboot/fb_proto.c)，例如 `fastboot -s Q8B-MACOS-01 flash bootargs ./build/stage/smp/BOOT_ARGS.TXT`。同目录临时文件完整写入、同步后才改名，更新前需留出足以容纳一份新文件的空间。整盘 EDL 包及原有 `flash-fastboot.sh` 面向独立分区布局。**双系统下不要用整盘包覆盖现有分区。**
+USB 模式提供 [ESP 文件目标](./firmware/fastboot/fb_proto.c)，例如 `fastboot -s Q8B-MACOS-01 flash bootargs ./build/stage/smp/BOOT_ARGS.TXT`。同目录临时文件完整写入、同步后才改名，更新前需留出足以容纳一份新文件的空间。**双系统开发板请使用文件级救援，避免整盘安装覆盖现有分区。**
 
-正式包默认包含 USB 救援环境。独立布局启动时按 F、设置 `ENTER_FASTBOOT.FLAG` 或达到失败计数阈值，会优先尝试 USB，加载失败时回退到 TCP4。
+正式包默认包含 USB 救援环境。独立布局启动时按 F、设置 `ENTER_FASTBOOT.FLAG` 或达到失败计数阈值，会优先尝试 USB，加载失败时启动 TCP4 救援。
 
 ### 从 USB 临时启动 XNU
 
@@ -249,23 +289,21 @@ USB 服务会临时写入 ESP 并冷重启一次。它将内核压成一个 LZ4 
 
 QcomMacosStart 读取请求，删除并复查文件消失后验证解压长度、CRC32 和 Mach-O。DarwinBoot 通过[临时内存卷](./firmware/loader/kernel_volume.c)读取下载副本，常驻的 `kernel.macho` 保留。可按请求 ID 和 CRC32 对照 `USB_FB.LOG` 和 `XNU_PREBOOT.LOG`。XNU 是否执行以新一轮早期日志为准。独立布局下若临时内核校验失败或 DarwinBoot 在交权前返回，启动器会尝试常驻内核并沿用启动失败计数。
 
-- `make QCOM_MACOS_BACKEND=docker qemu-usb-boot` 使用已暂存的内核、配套文件和 DarwinBoot，检查双系统和独立布局的发布流程，在仅含临时内核的 QEMU 测试盘上验证交接，再用损坏的 CRC32 验证常驻内核回退。
+- `make QCOM_MACOS_BACKEND=docker qemu-usb-boot` 使用已暂存的内核、配套文件和 DarwinBoot，检查双系统和独立布局的发布流程，在仅含临时内核的 QEMU 测试盘上验证交接，再用损坏的 CRC32 验证启动器能重新选择常驻内核。
 - `make usb-boot-smoke ADB_SERIAL="$ADB_SERIAL"` 从已枚举的双系统 USB Fastboot 启动项目测试内核。它在副本里等长替换 Q8B 首条日志，等待该板自动回 Ubuntu，通过 ADB 只读采集 ESP 和 LBA 16 至 255，核对请求 ID、内核 CRC32、DarwinBoot 读取和 XNU 标记。适用于当前运行到 Data 卷挂载错误后自动重启的 SMP 版本，日志存放于 `./out/hardware-captures/usb-boot-<标记>/`。
 
 UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu-fastboot` 时，若已暂存 `kernel.macho`、配套文件及 `DarwinBoot.efi`，会在原有的分区和文件测试后，通过 TCP 发送内核并检查交权记录。详见[真机和 QEMU 验收记录](./docs/milestones.md)。
 
 ## 启动与发布
 
-`./unixnu build release` 用同一份正式 ESP 生成安装包和维护介质。发布清单核对各份启动镜像及 System 索引的摘要。可用 `./unixnu build qemu-storage-installer` 验证 TCP4 首装与保留 Data 的维护操作，`./unixnu build qemu-boot-health --storage both` 检查引导回执。下表的 `rehearse-*` 入口用于归档 XML 包。
+`./unixnu build release` 将通用 ESP 打入 `QcomMacos-Installer.pyz`，安装器按需生成维护介质。发布清单核对各份启动镜像及 System 索引的摘要。可用 `./unixnu build qemu-storage-installer` 验证 TCP4 首装与保留 Data 的维护操作，`./unixnu build qemu-boot-health --storage both` 检查引导回执。
 
 | 入口 | 实际操作 | 验收依据 |
 | --- | --- | --- |
-| [rehearse-install](./scripts/50-verify/rehearse-ufs-install.py) | 新建等容量稀疏文件，执行 7 条固定 LBA program，在稀疏盘内保存 ESP，翻转默认加载器首字节的一位并恢复 | 主备 GPT、两处日志头、APFS 有效区与 NXSB、ESP 和 SHNGROOT 回读通过。准备至少 18 GiB 临时空间。 |
 | [qemu-ufs](./scripts/50-verify/verify-qemu-boot-health.py) | 同一份虚拟盘运行 16 个独立 QEMU 进程，使用包内真实 EFI 和模拟 XNU 回执 | 三次无回执后第 4 次进救援，恢复 ESP 后消费 10 份匹配回执，最后一次拒绝残留回执。 |
 | [qemu-nvme](./scripts/50-verify/verify-qemu-nvme.py) | 三种容量与两种扇区大小，每组冷启动三次 | 校验命名空间和交权参数，第二轮接受回执，第三轮拒绝重放。 |
-| [rehearse-esp-upgrade](./scripts/50-verify/rehearse-ufs-install.py) | 用两个完整发布包在稀疏盘安装 A，中断一次 ESP 写入、恢复 A，再完成 A → B → A | 每次完整切换回读 GPT、ESP、SHNGROOT，逐步复核含合成标记的整个 Data 窗口。 |
 
-用 `UPGRADE_BASELINE=旧版目录 ./unixnu build rehearse-esp-upgrade --backend host` 复现同布局的两版切换。将 `UPGRADE_BASELINE` 指向本机保留且通过当前核验的旧包 A，`RESIDENT_RELEASE` 指向候选包 B。此路径限定为 ESP 更新，两版的 GPT v3 几何和根镜像必须一致，已安装的 Data 保留原有容器身份。实际文件权限、用户设置和登录需要在专用盘逐版验收。
+**历史演练**　固定布局的稀疏盘方案包含 7 条固定 LBA 写入命令，校验范围包括主备 GPT、两处日志头、APFS 有效区与 NXSB、ESP 和 SHNGROOT。默认加载器单比特损坏后的恢复及同一根镜像上的 ESP 写入中断实测见[启动与发布记录](./docs/milestones.md#启动与发布)。
 
 ### 常驻系统的启动确认与救援
 
@@ -309,7 +347,7 @@ GPT v3 首装完成时已有可挂载的 APFS，首启和后续冷启均为 `CAP
 | 路径 | 职责 | Git 跟踪 |
 | --- | --- | --- |
 | [unixnu](./unixnu) · [命令实现](./scripts/lib/build_cli.py) | Python 构建入口、配置选择、预览、构建与安装 | 是 |
-| `./envsetup.sh` · `./Makefile` · `./mk/*.mk` | Shell 集成、Make 兼容入口与专项台架工具 | 是 |
+| `./envsetup.sh` · `./Makefile` · `./mk/*.mk` | Shell 集成、Make 入口与专项台架工具 | 是 |
 | `./scripts/00-env/build.py` · `./scripts/lib/build_*.py` | Make 参数转换、构建计划、组件内容核验、宿主与 Docker 执行、失败恢复 | 是 |
 | `./configs/*_defconfig` | 声明式目标配置（独立 EDL / 单核 / 持久 Data / CPU Metal / Adreno 原生图形 / 双系统开发） | 是 |
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
@@ -323,7 +361,7 @@ GPT v3 首装完成时已有可挂载的 APFS，首启和后续冷启均为 `CAP
 
 ## 容器边界说明
 
-- **Docker 内完全自包含（`sdk-lite`）**：UEFI 探针/启动器编译、`DarwinBoot` 校验、ADT 生成、TrustCache 打包、`udif.py` 读取 DMG 生成 `userdata-root.img`、FAT32 `bps=512` `esp.img`、通用 ZIP 与压缩 System、QEMU AAVMF 启动烟雾测试、Java/TLC 模型检验、`edl-ng`。
+- **Docker 内完全自包含（`sdk-lite`）**：UEFI 探针/启动器编译、`DarwinBoot` 校验、ADT 生成、TrustCache 打包、`udif.py` 读取 DMG 生成 `userdata-root.img`、FAT32 `bps=512` `esp.img`、`QcomMacos-Installer.pyz` 与发布清单、QEMU AAVMF 启动烟雾测试、Java/TLC 模型检验、`edl-ng`。
 - **Docker 内完全自包含（`full-xnu`）**：额外集成 `UniXNU/scripts/linux/setup-toolchain.py` 开源 Mach-O 交叉工具链（带 `__builtin_xnu_type_*` 的 clang、`ld64-956.6`、`mig`、`iig`、`lzfse`）用于从源码编译 XNU。
 - **macOS 宿主机**负责准备 IPSW 磁盘镜像、制作 Recovery 工作卷、板级 XNU 内核编译和挂载程序签名。Q8B 的板级构建脚本使用 Xcode SDK、`xcrun` 和 Homebrew LLVM。已验证的 Docker 链路从这些输入生成 ADT、QFB2、UEFI 与发布包。
 - **USB 刷写**：macOS 下 Docker Desktop/OrbStack 不直通 USB，因此 `flash-edl` / `flash-fastboot` 在宿主机直接调用 `edl-ng` / `qdl` / `fastboot`（Linux 宿主机也可在容器内透传 USB）。
@@ -338,7 +376,7 @@ GPT v3 首装完成时已有可挂载的 APFS，首启和后续冷启均为 `CAP
 | `efi` | 256–131327 | 512 MiB，FAT32，逻辑扇区 512 B，UEFI 自动启动和 USB 救援 |
 | `macos-system` | 131328–4430079 | 4,297,728 块 SHNGROOT 和末端 4 MiB 隔离带 |
 | `macos-data` | 4430080–31237887 | 原生 Apple APFS。全长 26,807,808 个块，容器首块 NXSB 位于 4430080 |
-| `q8b-log` | 31237888–31246079 | 32 MiB SHLOG001 与 QBH1。旧调试导出和快照区域已归 Data |
+| `q8b-log` | 31237888–31246079 | 32 MiB，存放 SHLOG001 与 QBH1 |
 | 尾端 1 MiB | 31246080–31246335 | 备 GPT 位于最后 5 块 |
 
 `macos-data` 使用标准 Apple APFS 类型 GUID `7C3457EF-0000-11AA-AA11-00306543ECAC`。分区和容器同为 109,804,781,568 字节。原有 820 个差分元数据块已归入 APFS。文件系统元数据和系统初始目录会占用部分容量。运行时由 [NativeUfsData](./board/drivers/ShengUfs/NativeUfsData.h) 将逻辑块直接映射至分区内的 4 KiB 块，写入采用 FUA，同步请求先排空在途 I/O，再刷新 UFS 缓存。

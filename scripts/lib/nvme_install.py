@@ -19,7 +19,7 @@ from apfs_partition import validate_image, validate_superblock
 from nvme_layout import NvmeLayout
 from shngroot import IMAGE_SHA256
 from ufs_layout import ALIGN, BLOCK, EARLY_LOG
-from ufs_sparse import CHUNK
+from ufs_layout import SYSTEM_SEGMENT_BYTES as CHUNK
 
 
 BUFFER = 4 << 20

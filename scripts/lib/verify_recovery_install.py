@@ -183,7 +183,8 @@ def _storage_kit(ordered) -> None:
     import storage_kit
 
     required = {"storage_plan", "storage_tcp", "storage_geometry", "install_boot", "release_names",
-                "recovery_usb", "recovery_media", "installer_devices", "installer_media", "installer_ui", "installer_source"}
+                "recovery_usb", "recovery_media", "installer_devices", "installer_media", "installer_ui",
+                "installer_system", "installer_ipsw"}
     if (not required <= set(storage_kit.MODULES)
             or "storage_firehose" not in storage_kit.USB_MODULES
             or "legacy_ufs" in (*storage_kit.MODULES, *storage_kit.USB_MODULES)):
@@ -201,12 +202,14 @@ def _storage_kit(ordered) -> None:
             "required=True", "development=False", "def _metadata(", 'info["data_mode"] != "on-board"',
             'info["system"]["sha256"] != IMAGE_SHA256', "files[INDEX] != SYSTEM_INDEX",
             "def _unpack(", 'args.action in ("install", "reset", "export", "verify")', "names.append(HANDOFF)",
-            "def _system(", 'args.action in ("update", "repair", "reset")', "return None", "SystemReader(", "def _tcp(",
+            "def _system(", 'args.action in ("update", "repair", "reset", "verify")', "return None",
+            'args.source == "installed"', "SystemReader(installer_system.prepare(", "def _tcp(",
             "storage_target(args.storage, args.tcp, args.disk, args.peer_ip)",
             "build_storage_plan(layout, fingerprint, action=args.action, esp=esp, system=system, digests=digests)",
             "if args.yes:", "transfer(args.tcp, plan,", "def _usb(", "if not args.yes:", "return",
             "storage_edl.bootstrap(args.storage,", "cable_fastboot.transfer(", "storage_edl.deploy(args.storage, args.action,",
-            "def run(", 'esp = work / "esp.img"', 'if args.action in ("install", "reset"):',
+            "def run(", "return _preview_install(args, info)", "system = _system(args, info)",
+            "installer_ui.connect(info, args)", 'esp = work / "esp.img"', 'if args.action in ("install", "reset"):',
             'if args.action == "install":', 'if args.transport == "cable":',
             "session = secrets.token_hex(16)", "materialize(esp, work / HANDOFF, prepared, session=session)",
             "esp = prepared", "_tcp(args, esp, system,", "_usb(args, esp, system,", forbidden=prebuilt)

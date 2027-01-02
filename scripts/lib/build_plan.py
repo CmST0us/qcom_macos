@@ -7,11 +7,11 @@ import sys
 
 import install_options
 import storage_kit
-from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT, PREVIOUS_RELEASE,
+from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT,
                           RESIDENT, STORAGE, config_path, parse_kv_config, read_selection)
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
-from release_names import RECOVERY_EFI, RECOVERY_IMAGES as RECOVERY_FILES, USB_WRITER, existing_installer
+from release_names import RECOVERY_EFI, RECOVERY_IMAGES as RECOVERY_FILES, USB_WRITER
 from resident_package_policy import resident_runtime_name
 from ufs_layout import ARCHIVE, DATA_IMAGE, LOADER, PACKAGE_FILES
 
@@ -223,14 +223,6 @@ class Workspace:
             shared = shared.parent / "variants" / self.target.stage
         self.esp = (shared if self.universal else Path("build/images") / self.target.name) / "esp.img"
         self.ufs_release = shared.with_name(shared.name + "-ufs") if self.universal else shared
-        if self.universal and self.target.full and not self.goals & ESP_BUILD_GOALS:
-            # Only consumers may use a release built before the target was renamed.
-            previous = shared.with_name(PREVIOUS_RELEASE)
-            if not shared.exists() and (previous / "esp.img").is_file():
-                self.esp = previous / "esp.img"
-            previous_ufs = shared.with_name(PREVIOUS_RELEASE + "-ufs")
-            if not self.ufs_release.exists() and (previous_ufs / "build-info.json").is_file():
-                self.ufs_release = previous_ufs
         if not self.goals & BUNDLES and env.get("RESIDENT_RELEASE"):
             self.ufs_release = local_path(env["RESIDENT_RELEASE"])
         if env.get("QCOM_MACOS_INPUT_RELEASE"):
@@ -578,7 +570,7 @@ class Plan(Workspace):
                             "scripts/lib/release_names.py")
         self.esp_validation = (*ROOT_POLICY, *policy, *self.esp_readers,
                                "scripts/50-verify/verify-resident-release.py", "scripts/10-firmware/usb-fastboot.py")
-        self.validation = (*self.esp_validation, "scripts/lib/legacy_ufs.py", "scripts/lib/ufs_sparse.py", "scripts/lib/qcom_macos_edl.py",
+        self.validation = (*self.esp_validation, "scripts/lib/legacy_ufs.py", "scripts/lib/qcom_macos_edl.py",
                            "scripts/40-deploy/install-ufs.py")
         inputs = [*self.validation, "third_party/lz4/lib/LICENSE"]
         bundle_deps = ["esp-image", "userdata"]
@@ -602,9 +594,9 @@ class Plan(Workspace):
                    "--menu", self.recipes["recovery"].outputs[0],
                    "--runtime", "build/recovery/runtime/runtime.json", "--out", self.kit]
         if self.env.get("QCOM_MACOS_PUBLISH_URL"):
-            from installer_source import published_url
+            from installer_ipsw import published_url
             command.extend(("--system-url", published_url(self.env["QCOM_MACOS_PUBLISH_URL"])))
-        sources = [*self.esp_validation, "scripts/30-storage/pack-system.py",
+        sources = [*self.esp_validation,
                    "scripts/30-storage/build-recovery-kit.py", "scripts/30-storage/build-recovery-media.py",
                    "scripts/40-deploy/install-nvme.py", "scripts/lib/recovery_kit.py",
                    "scripts/lib/recovery_fat.py", "scripts/lib/recovery_media.py",
@@ -619,8 +611,7 @@ class Plan(Workspace):
             command.extend(("--loader", loader))
             sources.extend((loader, tools))
         receipts = (storage_kit.KIT, "release.json", "SHA256SUMS")
-        media = Path(storage_kit.SYSTEM)
-        outputs = files(self.kit, (*receipts, media, media.with_suffix(".json")))
+        outputs = files(self.kit, receipts)
         self.add("os-package", command, outputs, needs=dependencies,
                  backend=self.backend, sources=sources, tools=(*ESP_READ_TOOLS, "mshowfat"),
                  publish=(self.kit, "--out", receipts))
@@ -641,7 +632,7 @@ class Plan(Workspace):
         programs = Path("scripts/30-storage")
         suite = programs / "build-recovery-kit.py"
         storage = files("scripts/lib", ("recovery_fat.py", "nvme_layout.py", "storage_geometry.py", "nvme_install.py",
-                                       "ufs_sparse.py", "apfs_partition.py", "ufs_layout.py", "shngroot.py",
+                                       "apfs_partition.py", "ufs_layout.py", "shngroot.py",
                                        "artifact_publish.py"))
         media = (*storage, "scripts/lib/recovery_media.py", "scripts/lib/recovery_content.py",
                  "scripts/lib/recovery_usb.py", "scripts/lib/release_names.py")
@@ -700,8 +691,6 @@ class Plan(Workspace):
                    "scripts/lib/storage_firehose.py", "scripts/lib/qcom_macos_edl.py"]
         raw = self.recipes["userdata"].outputs[0]
         source = local_path(self.env["QCOM_MACOS_RECOVERY_SOURCE"]) if self.env.get("QCOM_MACOS_RECOVERY_SOURCE") else raw
-        if self.goals & DISTRIBUTIONS and source in self.recipes["os-package"].outputs:
-            source = raw
         if source.name == INDEX and "recovery-media" in self.goals:
             raise ValueError(f"{INDEX} is only valid for recovery-rescue or recovery-reset")
         reset_raw = "recovery-reset" in self.goals and "recovery-media" not in self.goals and source == raw
@@ -709,8 +698,7 @@ class Plan(Workspace):
         raw_inputs = () if raw_needs else (raw,)
 
         def system_for(goal):
-            # The release itself builds its reset application. Its source must
-            # precede the ZIP, even when the USB disk consumes the resulting XZ.
+            # The embedded reset application always uses the build's own System index.
             if goal == "recovery-reset" and self.goals & PACKAGES:
                 if "recovery-media" in self.goals and source == raw:
                     return root / "install" / INDEX, ("recovery-media",), ()
@@ -723,10 +711,6 @@ class Plan(Workspace):
                     return source / INDEX, (), (source / INDEX,)
             if source == raw:
                 return raw, raw_needs, raw_inputs
-            if source.suffix == ".xz":
-                if self.goals & PACKAGES and source in self.recipes["os-package"].outputs:
-                    return source, ("os-package",), ()
-                return source, (), (source, source.with_suffix(".json"))
             return source, (), (source,)
 
         reset_source, reset_needs, reset_inputs = system_for("recovery-reset")
@@ -818,11 +802,8 @@ class Plan(Workspace):
         self.add("verify-archive", [python, "-B", verify / "verify-resident-release.py", *release],
                  needs=upstream, backend=self.backend)
         installer = self.kit / storage_kit.KIT
-        if not self.goals & PACKAGES:
-            installer = existing_installer(self.kit)
         self.installer = installer
-        self.add("verify-release", [self.python, "-I", "-B", installer, "verify",
-                                    "--media", installer.parent / storage_kit.SYSTEM],
+        self.add("verify-release", [self.python, "-I", "-B", installer, "verify"],
                  needs=("os-package",) if self.goals & PACKAGES else ())
         nvme_install = [self.python, "-I", "-B", "scripts/40-deploy/install-nvme.py"]
         nvme_files = ["--esp", self.esp, "--system", ROOT_DISK / "userdata-root.img"]

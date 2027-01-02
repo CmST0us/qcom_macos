@@ -20,7 +20,7 @@ from storage_firehose import NvmeFirehose  # noqa: E402
 from nvme_install import _Target, _check_inputs, _open_input, _revision, deploy  # noqa: E402
 from shngroot import IMAGE_SHA256  # noqa: E402
 from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, EFI_BLOCKS, ROOT_BLOCKS  # noqa: E402
-from ufs_sparse import CHUNK  # noqa: E402
+from ufs_layout import SYSTEM_SEGMENT_BYTES as CHUNK  # noqa: E402
 
 
 RELEASE_VERIFIER = str(ROOT / "scripts/50-verify/verify-resident-release.py")

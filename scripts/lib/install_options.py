@@ -1,4 +1,4 @@
-"""Shared argument rules for unixnu, Make and the portable installation ZIP."""
+"""Shared argument rules for unixnu, Make and the portable installer."""
 import argparse
 
 
@@ -26,9 +26,10 @@ def add_options(parser, action, *, development=True):
     parser.add_argument("--disk", action=SingleValue, help="板端打印的扇区大小:扇区数:指纹")
     if action != "reset":
         media = parser.add_mutually_exclusive_group()
-        media.add_argument("--media", action=SingleValue, help="已有的系统 .simg.xz，默认使用同目录文件")
+        local = "本地 IPSW、原始 DMG 目录或 System IMG" if action == "install" else "核对已有 System IMG"
+        media.add_argument("--media", action=SingleValue, help=local)
         if action == "install":
-            media.add_argument("--source", action=SingleValue, help="下载配套 System XZ 的完整地址")
+            media.add_argument("--source", action=SingleValue, help="apple、恢复包地址、本地路径或 installed（EDL 复用盘上同版系统）")
     parser.set_defaults(media=None, source=None)
     if action == "install" and development:
         parser.add_argument("--ram-manifest", action=SingleValue, metavar="JSON",
@@ -47,6 +48,8 @@ def resolve(storage, action, args):
         add_options(parser, action)
         args = parser.parse_args(args)
     transport = args.transport or ("tcp" if args.tcp else "edl")
+    if args.source == "installed" and transport != "edl":
+        raise ValueError("--source installed 仅适用于 EDL 同版重装")
     data = getattr(args, "data_image", None)
     manifest = getattr(args, "ram_manifest", None)
     if manifest and transport != "ram-fastboot":

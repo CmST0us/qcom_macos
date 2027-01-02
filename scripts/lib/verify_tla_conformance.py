@@ -194,6 +194,8 @@ def check_ufs_plan() -> None:
     patches = ET.fromstring(files["patch0.xml"])
     if files["zero_4k.bin"] != bytes(BLOCK) or patches.tag != "patches" or patches.attrib or len(patches):
         raise ValueError("expected a zero log block and no GPT patches")
+    if PACKAGE_FILES.count("userdata-root.img") != 1:
+        raise ValueError("The UFS XML package must include the complete System image")
     if (DATA_IMAGE != DATA_FILE or PACKAGE_FILES.count(DATA_FILE) != 1 or DATA_FILE in files
             or {"init-data-v2.bin", "scratch-data.img"} & (set(files) | set(PACKAGE_FILES))):
         raise ValueError("macos-data.simg must be a separate first-install image without a RAM seed or marker")
@@ -226,9 +228,6 @@ def check_ufs_plan() -> None:
 
     errors = []
     ordered = source_order_checker("UfsPartitionSafety", REPO_ROOT, errors)
-    ordered("scripts/40-deploy/os-install.py",
-            'mode.add_argument("--install"', 'mode.add_argument("--update"',
-            "install.run(package, install=args.install, write=write, location=port, media=media)")
     ordered("scripts/lib/build_plan.py", 'self.add("apfs-data",', '"scripts/30-storage/build-apfs-data.py"',
             'args.extend(("--data-image", self.data_image))', 'bundle_deps.append("apfs-data")')
     ordered("scripts/30-storage/build-apfs-data.py", "def pack_image(", "apfs.validate_superblock(",
@@ -241,26 +240,35 @@ def check_ufs_plan() -> None:
             "validate_adreno_esp(args.esp_image, meta,", 'read_start(args.esp_image, "auto")',
             "write_install_files(staged, args.data_image)",
             "layout_version=LAYOUT_VERSION")
-    ordered("scripts/30-storage/build-install-kit.py", 'sha256_file(release / DATA_IMAGE) != info["sha256"][DATA_IMAGE]',
-            "for name in (*PACKAGE_FILES,", 'if name != "userdata-root.img":')
-    ordered("scripts/40-deploy/install-ufs.py", "def verify(", "install or name != DATA_IMAGE",
+    ordered("scripts/40-deploy/install-ufs.py", "def verify(package, *, install=True):",
+            "name for name in PACKAGE_FILES if install or name != DATA_IMAGE",
             'info["layout_version"] != LAYOUT_VERSION', 'info["lun"] != 0', 'info["sector_size"] != BLOCK',
-            "FULL.store().items()", '(b"SHNGROOT", 2, FULL.root_blocks * BLOCK)',
-            "DataImage(package / name, FULL.data_pages, hashes[name])", "def run(",
-            "verify(package, media, install=install)", "with Firehose(")
+            "FULL.store().items()", "FULL.programs(first_install=True)", "check_regular(package / name, blocks * BLOCK)",
+            'with (package / "userdata-root.img").open("rb")', "header = stream.read(BLOCK)",
+            '(b"SHNGROOT", 2, FULL.root_blocks * BLOCK)', 'pieces = {"userdata-root.img": hashes["userdata-root.img"]}',
+            "for name in files:", "DataImage(package / name, FULL.data_pages, hashes[name])",
+            "checksum.update(block)", "pieces[name, offset] = part.hexdigest()", "if checksum.hexdigest() != hashes[name]:",
+            "raise ValueError(", "def program(", "lba + blocks > FULL.total",
+            "if digest(path) != expected:", "self.session.write(lba, path)",
+            "if not self.matches(lba, blocks, expected, aggregate):",
+            "def image(", "(start, count) != (FULL.system_first, FULL.root_blocks)",
+            'installed = hashlib.sha256() if name == "userdata-root.img"',
+            "if self.matches(lba, size // BLOCK, expected, trial):", "installed = trial", "if verify_only:",
+            "raise ValueError(", "stream.seek(offset)", "self.program(label, lba, path, expected,",
+            "aggregate=installed)", "if installed.hexdigest() != pieces[name]:", "raise ValueError(",
+            "def deploy(", "FULL.programs(first_install=install)", 'verify_only=not install and label == "macos-system"',
+            "def run(", "verify(package, install=install)", "if not write:", "return", "with Firehose(",
+            "Installer(session, work).deploy(package, info, pieces, install=install)",
+            "def main(", 'mode.add_argument("--install"', 'mode.add_argument("--update"',
+            "write = args.yes and not args.dry_run", "if write and not (args.install or args.update):",
+            "run(HERE, install=args.install, write=write, location=port)",
+            forbidden=r"install-account|FirstAccount|Q8BPEND1|personalize|User Template|blank-data")
     ordered("scripts/lib/qcom_macos_edl.py", "def _transfer(", "*self._memory_args", '"--lun", "0"',
             "serial != self._serial", "raise FirehoseError(", "def write(", "if self._serial is None:",
             "raise FirehoseError(", '"--memory", "UFS"', "from legacy_ufs import FULL",
             forbidden=r"""["']--(?:memory["'](?!,\s*["']UFS["'])|lun["'](?!,\s*["']0["']))""")
     if errors:
         raise ValueError("\n".join(errors))
-    for rel in ("scripts/30-storage/build-install-kit.py",
-                "scripts/40-deploy/os-install.py",
-                "scripts/40-deploy/install-ufs.py"):
-        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        for forbidden in ("install-account", "FirstAccount", "Q8BPEND1", "personalize", "User Template", "blank-data"):
-            if forbidden in text:
-                raise ValueError(f"{rel} still contains host-account logic: {forbidden}")
     if (REPO_ROOT / "scripts/30-storage/install-account.py").exists():
         raise ValueError("scripts/30-storage/install-account.py must not exist")
 
@@ -366,8 +374,7 @@ def check_deployment(work: Path) -> None:
     if (actions != plan or writes != [(DATA_FIRST, zero), (last_page, tail), (DATA_FIRST, fresh)]):
         raise ValueError("Install retry must recheck RAW blocks, skip holes and commit NXSB last")
 
-    # A later ESP update has no image and no seed. Accept a different live
-    # container, then require exactly this GPT and first block on readback.
+    # ESP updates use the live Data container. Require the same GPT and first block on readback.
     disk[DATA_FIRST] = live
     actions.clear()
     writes.clear()

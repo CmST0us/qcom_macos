@@ -10,7 +10,6 @@ import sys
 from artifact_publish import media_writer, publication
 from build_graph import identity
 from mk_edl_bundle import retired_data_files
-from release_names import PREVIOUS_DIRECTORY, previous_names
 
 
 class Runner:
@@ -72,25 +71,11 @@ class Runner:
             yield None
             return
         directory, _, receipts = task.publish
-        kit = task.name == "os-package"
         # The inner tool also works standalone. Keep the live directory intact
         # until the engine has rechecked the inputs and the entire output set.
         native = task.name == "edl-bundle" and "--data-image" in task.command
-        retired = retired_data_files(directory) if native else previous_names(path.name for path in task.outputs)
-        with media_writer(directory), publication(directory, commit_last=receipts, keep_media=kit,
-                                                  optional=retired) as staged:
-            if kit:
-                for path in task.outputs:
-                    if not path.name.startswith("macos-system-"):
-                        continue
-                    if not path.exists():
-                        path = directory / PREVIOUS_DIRECTORY / path.name
-                    if path.is_file() and not path.is_symlink():
-                        try:
-                            os.link(path, staged / path.name)
-                        except OSError:
-                            # Media on a filesystem without hard links can be regenerated.
-                            break
+        retired = retired_data_files(directory) if native else ()
+        with media_writer(directory), publication(directory, commit_last=receipts, optional=retired) as staged:
             yield staged
 
     def docker_command(self, argv, environment, preview):

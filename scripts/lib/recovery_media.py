@@ -17,14 +17,14 @@ from recovery_content import CHUNK, INDEX, SYSTEM_BYTES, SystemReader
 from recovery_fat import SECTOR, StreamFile, write_image
 from recovery_usb import (LOADER, MANIFEST, NVME_TARGET, SUMS, UNIVERSAL_TARGET, UFS_LOADER_MARKERS,
                           WIRED_UFS_MARKERS, media_magic)
-from release_names import RECOVERY_IMAGES, previous_names
+from release_names import RECOVERY_IMAGES
 from shngroot import IMAGE_SHA256
-from ufs_layout import BLOCK, EFI_BLOCKS, LAYOUT_VERSION
-from ufs_sparse import CHUNK as FILE_BYTES
+from ufs_layout import BLOCK, EFI_BLOCKS, LAYOUT_VERSION, SYSTEM_SEGMENT_BYTES
 
 
 SYSTEM_INDEX_SHA256 = "043253b8efad44296ed65cfe0b53cdc0a0363c82f80e0376470b35d08ef67178"
 BOOT_BYTES = EFI_BLOCKS * BLOCK
+FILE_BYTES = SYSTEM_SEGMENT_BYTES
 INDEX_BYTES = (SYSTEM_BYTES + CHUNK - 1) // CHUNK * 32
 HEADER = Struct("<8sIIQQQII32s32s32s")
 EXTENT = Struct("<QII32s")
@@ -172,8 +172,7 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
                data: Path | None = None, data_blocks: int = 0, expected_sha256: str = IMAGE_SHA256,
                repair_only: bool = False, runtime: dict[str, Path | RuntimeExtent] | None = None,
                verified_inputs: dict | None = None, slots: dict | None = None,
-               ufs_esp: bool = False, require_ufs: bool = False, index: dict | None = None,
-               index_only: bool = False) -> dict:
+               ufs_esp: bool = False, require_ufs: bool = False, index_only: bool = False) -> dict:
     """Build a full disk or a smaller same-version repair disk.
 
     Consume the source once in insertion order, including the last generator
@@ -262,7 +261,7 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
             raise ValueError("Wrong system release index")
         files["Q8B/" + INDEX] = system_index
     else:
-        reader = SystemReader(system, expected_sha256=expected_sha256, size=SYSTEM_BYTES, index=index)
+        reader = SystemReader(system, expected_sha256=expected_sha256, size=SYSTEM_BYTES)
         chunks = reader.iter_chunks()
         if not repair_only:
             for offset in range(0, SYSTEM_BYTES, FILE_BYTES):
@@ -326,8 +325,7 @@ def publish(kind, out, build_image, *, inputs, system=None, runtime=None, data_b
     if out.is_symlink() or any(path.resolve().is_relative_to(destination) for path in sources):
         raise ValueError("Choose a separate Recovery destination")
     name = RECOVERY_IMAGES[kind]
-    retired = previous_names((name,))
-    with media_writer(out), publication(out, commit_last=(MANIFEST, SUMS), optional=retired) as staged:
+    with media_writer(out), publication(out, commit_last=(MANIFEST, SUMS)) as staged:
         image = staged / name
         info = build_image(image)
         digest = sha(image)

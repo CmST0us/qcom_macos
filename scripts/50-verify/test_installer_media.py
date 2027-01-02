@@ -23,9 +23,8 @@ with patch.object(sys, "path", [str(SCRIPTS / name) for name in ("lib", "30-stor
     import recovery_media as media
     import recovery_usb as usb
     import storage_kit
-    import ufs_sparse
     from nvme_install import _revision
-    from release_names import RECOVERY_IMAGES, previous_names
+    from release_names import RECOVERY_IMAGES
     from test_recovery_usb import firmware
     builder = importlib.import_module("build-recovery-media")
 
@@ -39,14 +38,11 @@ class InstallerMediaTests(unittest.TestCase):
         self.loader = self.root / "loader.efi"
         self.loader.write_bytes(firmware(ufs=True) + "--storage ufs --disk ".encode("utf-16le"))
 
-    def test_minimal_from_standalone_zip_retires_only_its_previous_names(self):
+    def test_minimal_from_standalone_pyz_preserves_install_image(self):
         self.out.mkdir()
-        retired = previous_names((RECOVERY_IMAGES["minimal"],))
-        for name in retired:
-            (self.out / name).write_bytes(b"old")
         other = self.out / RECOVERY_IMAGES["install"]
         other.write_bytes(b"keep")
-        package = self.root / "Installer.zip"
+        package = self.root / storage_kit.KIT
         with zipfile.ZipFile(package, "x") as archive:
             for module in storage_kit.MODULES:
                 archive.write(SCRIPTS / "lib" / (module + ".py"), module + ".py")
@@ -58,8 +54,8 @@ create("minimal", Path("media"), loader=Path("loader.efi"))
         subprocess.run([sys.executable, "-I", "-B", "-S", package], cwd=self.root,
                        env=dict(os.environ, PATH=""), check=True)
         self.assertEqual(other.read_bytes(), b"keep")
-        self.assertTrue(retired.isdisjoint(path.name for path in self.out.iterdir()))
         with usb.open_release(self.out) as release:
+            self.assertEqual(release.metadata["image"], RECOVERY_IMAGES["minimal"])
             self.assertEqual(release.metadata["installation_target"], usb.UNIVERSAL_TARGET)
             self.assertEqual(set(release.metadata["pins"]), {usb.LOADER})
 
@@ -90,8 +86,6 @@ create("minimal", Path("media"), loader=Path("loader.efi"))
 
     def prepare_install(self):
         self.prepare_system()
-        self.xz = self.root / "system.xz"
-        self.index = ufs_sparse.pack(self.raw, self.xz, media.IMAGE_SHA256, workers=1)
         self.directory = self.root / "runtime"
         self.directory.mkdir()
         contents = {name: name.encode("ascii") for name in media.RUNTIME_FILES}
@@ -110,11 +104,11 @@ create("minimal", Path("media"), loader=Path("loader.efi"))
         self.reset.write_bytes(b"MZ\0Q8BCableIndexV01" + self.table.read_bytes() + entries
                                + b"".join(contents.values()) + bytes(16))
 
-    def install(self):
-        return installer_media.create("install", self.out, loader=self.loader, boot=self.boot, system=self.xz,
-                                      index=self.index, reset=self.reset, runtime=self.runtime)
+    def install(self, system):
+        return installer_media.create("install", self.out, loader=self.loader, boot=self.boot, system=system,
+                                      reset=self.reset, runtime=self.runtime)
 
-    def test_install_matches_raw_developer_build_without_an_adjacent_xz_index(self):
+    def test_install_from_segments_matches_raw_developer_build(self):
         self.prepare_install()
         dev = self.root / "developer"
         args = SimpleNamespace(kind="install", out=dev, loader=self.loader, system=self.raw, source=None,
@@ -127,9 +121,11 @@ create("minimal", Path("media"), loader=Path("loader.efi"))
                                make_image=partial(media.make_image, expected_sha256=media.IMAGE_SHA256)):
             builder.build(args)
         self.assertEqual((dev / media.INDEX).read_bytes(), self.table.read_bytes())
-        self.raw.unlink()
+        segments = self.root / "segments"
+        segments.mkdir()
+        self.raw.rename(segments / "SYSTEM00.BIN")
         self.table.unlink()
-        info = self.install()
+        info = self.install(segments)
         self.assertEqual(info["installation_target"], usb.UNIVERSAL_TARGET)
         self.assertEqual(info["runtime"], self.runtime)
         for name in (usb.MANIFEST, usb.SUMS):
@@ -137,7 +133,14 @@ create("minimal", Path("media"), loader=Path("loader.efi"))
         with usb.open_release(self.out) as release:
             self.assertEqual(info, release.metadata)
 
-    def test_damaged_reset_or_xz_cannot_replace_an_existing_release(self):
+    def test_raw_system_uses_the_same_installer_index(self):
+        self.prepare_install()
+        info = self.install(self.raw)
+        self.assertEqual(info["pins"]["Q8B/" + media.INDEX], hashlib.sha256(self.table.read_bytes()).hexdigest())
+        with usb.open_release(self.out) as release:
+            self.assertEqual(info, release.metadata)
+
+    def test_damaged_reset_or_raw_system_cannot_replace_an_existing_release(self):
         self.prepare_install()
         self.out.mkdir()
         previous = self.out / usb.MANIFEST
@@ -147,11 +150,11 @@ create("minimal", Path("media"), loader=Path("loader.efi"))
         for original in (b"Q8BCableIndexV01", self.table.read_bytes(), tree_digest, b"SEED.DBR"):
             with self.subTest(original=original), self.assertRaises(ValueError):
                 self.reset.write_bytes(app.replace(original, bytes(len(original)), 1))
-                self.install()
+                self.install(self.raw)
         self.reset.write_bytes(app)
-        self.index["compressed_sha256"] = "0" * 64
-        with self.assertRaisesRegex(ValueError, "Compressed system"):
-            self.install()
+        self.raw.write_bytes(bytes(self.raw.stat().st_size))
+        with self.assertRaisesRegex(ValueError, "SHNGROOT size or SHA-256"):
+            self.install(self.raw)
         self.assertEqual(list(self.out.iterdir()), [previous])
         self.assertEqual(previous.read_bytes(), b"previous")
 

@@ -21,7 +21,6 @@ with patch.object(sys, "path", [str(SCRIPTS / name) for name in MODULE_DIRS] + s
     import recovery_usb as usb
     import shngroot
     import test_resident_release_verify as resident
-    import ufs_sparse as sparse
     from nvme_install import _digest, _revision
     from test_boot_slot_media import simulated_manager
     from test_recovery_usb import firmware, flip, receipts, sha
@@ -241,7 +240,7 @@ class SlotMediaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SLOT0.BIN"), usb.open_release(self.out):
             self.fail("Mismatched update with valid indexes and payload pins")
 
-    def test_install_with_board_runtime(self):
+    def test_install_from_segments_with_board_runtime(self):
         runtime = self.root / "runtime"
         runtime.mkdir()
         files = {}
@@ -252,10 +251,9 @@ class SlotMediaTests(unittest.TestCase):
         receipt = dict(format="q8b-recovery-runtime-v1", board="Radxa Dragon Q8B", system_build="26C5035r",
                        template_sha256=usb.TEMPLATE_SHA, files=files)
         (runtime / "runtime.json").write_text(json.dumps(receipt))
-        source = self.root / "system.simg.xz"
-        index = sparse.pack(self.system, source, usb.SYSTEM_SHA, workers=1)
-        source.with_suffix(".json").write_text(json.dumps(index))
-        self.system.unlink()
+        source = self.root / "segments"
+        source.mkdir()
+        self.system.rename(source / "SYSTEM00.BIN")
         info = self.publish("install", "--runtime", runtime, "--source", source, raw=False)
         self.assertEqual(info["pins"]["Q8B/SYSTEM00.BIN"], usb.SYSTEM_SHA)
         with usb.open_release(self.out) as release:
@@ -299,30 +297,20 @@ class SlotMediaTests(unittest.TestCase):
         convert.assert_not_called()
         self.assertFalse(self.out.exists())
 
-    def test_legacy_rescue_without_pins(self):
-        self.loader = self.root / "old.efi"
-        self.loader.write_bytes(firmware(usb.SYSTEM_INDEX) + b"Q8BMED03 UFS LUN 0")
-        info = self.publish("rescue", dual=False)
-        self.assertEqual(info["installation_target"], "J3 NVMe")
-        self.assertNotIn("boot_version", info)
-        self.assertTrue({UPDATE, INDEX}.isdisjoint(info["offsets"]))
-        self.assertEqual(info["boot_sha256"], sha(self.esp))
-        del info["pins"]
-        receipts(self.out, info)
-        with usb.open_release(self.out) as release:
-            self.assertEqual(release.metadata, info)
-
     def test_universal_rescue_and_usb_preview(self):
         info = self.publish("rescue", "--require-ufs", dual=False)
         self.assertEqual(info["installation_target"], "UFS LUN 0 + J3 NVMe")
+        self.assertNotIn("boot_version", info)
+        self.assertTrue({UPDATE, INDEX}.isdisjoint(info["offsets"]))
+        self.assertEqual(info["boot_sha256"], sha(self.esp))
         with patch.object(usb, "inventory", return_value=[]) as probe, redirect_stdout(io.StringIO()) as output:
             self.assertEqual(usb.main(["--release", str(self.out), "--verify-only"]), 0)
             probe.assert_not_called()
             self.assertEqual(usb.main(["--release", str(self.out), "--dry-run"]), 0)
         self.assertEqual(output.getvalue().count("UFS LUN 0 + J3 NVMe"), 2)
 
-    def test_require_ufs_rejects_legacy_firmware_before_writing_image(self):
-        self.loader = self.root / "old.efi"
+    def test_require_ufs_rejects_nvme_only_firmware_before_writing_image(self):
+        self.loader = self.root / "nvme.efi"
         self.loader.write_bytes(firmware(usb.SYSTEM_INDEX))
         with patch.object(media, "write_image") as write, redirect_stderr(io.StringIO()) as error, \
                 self.assertRaises(SystemExit):

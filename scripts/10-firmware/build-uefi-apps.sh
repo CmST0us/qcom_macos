@@ -237,14 +237,12 @@ import sys
 
 sys.path.insert(0, sys.argv[1])
 from artifact_publish import media_writer, publication
-from release_names import previous_names
 
 output = Path(sys.argv[2])
 if output.is_symlink():
     raise SystemExit(f"Refusing redirected firmware directory: {output}")
 images = list(map(Path, sys.argv[3:]))
-retired = previous_names(image.name for image in images)
-with media_writer(output), publication(output, commit_last=(images[0].name,), optional=retired) as staged:
+with media_writer(output), publication(output, commit_last=(images[0].name,)) as staged:
     for image in images:
         shutil.move(image, staged / image.name)
 PY

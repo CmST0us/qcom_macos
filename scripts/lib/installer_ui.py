@@ -50,19 +50,28 @@ def describe(found):
         print(message)
 
 
-def system_input(path, source, *, download=False):
-    if not download and path.is_file():
-        print(f"复用本地系统  {path}")
-        return ["--media", str(path)]
+def system_input(info, path, source, *, installed=False):
+    profile = info["system"]["ipsw"]
+    choices = {}
+    if path.is_file():
+        choices["cache"] = f"复用本机已准备的系统  {path}"
     if source:
-        print("将使用配置的系统源，已下载内容可复用。")
+        choices["configured"] = "使用已配置的系统来源"
+    choices["apple"] = "从 Apple 在线获取所需组件（需要 ipsw 工具，支持续传）"
+    choices["local"] = "指定本地 IPSW（需要 ipsw 工具）、原始 DMG 目录或 System IMG"
+    if installed:
+        choices["installed"] = "复用目标盘上已有的同版系统"
+    selected = choose(f"准备 macOS {profile['version']}（{profile['build']}） · 系统镜像 {info['system']['bytes'] / 1e9:.2f} GB", choices)
+    if selected == "cache":
         return []
-    value = input("请输入配套 System XZ 的路径或完整下载地址 > ").strip()
+    if selected == "configured":
+        return ["--source", source]
+    if selected != "local":
+        return ["--source", selected]
+    value = input("本地文件或目录 > ").strip()
     if not value:
         raise EOFError
-    if download or value.startswith(("https://", "http://")):
-        return ["--source", value]
-    return ["--media", str(Path(value).expanduser())]
+    return ["--source", str(Path(value).expanduser().absolute())]
 
 
 def choose_usb(release):
@@ -86,7 +95,7 @@ def wizard(info, path, source):
     if action in ("devices", "verify"):
         return [action]
     if action == "download":
-        return [action, *system_input(path, source, download=True)]
+        return [action, *system_input(info, path, source)]
     if action == "export":
         tool = choose("选择板端程序", TOOLS)
         folder = input("保存目录（回车使用当前目录） > ").strip() or "."
@@ -101,7 +110,7 @@ def wizard(info, path, source):
             return ["usb", kind, "--release", str(Path(directory).expanduser()), "--interactive"]
         args = ["usb", kind]
         if kind == "install":
-            args += system_input(path, source)
+            args += system_input(info, path, source)
         return args + (["--image-only"] if operation == "image" else ["--interactive"])
 
     storage = choose("选择目标盘", {key: "NVMe" if key == "nvme" else key.upper() for key in info["storage"]})
@@ -110,6 +119,15 @@ def wizard(info, path, source):
     if not channels:
         raise ValueError("当前主机与发行包没有共同支持的传输方式。")
     transport = choose("选择传输方式", channels)
+    args = [action, "--storage", storage, "--transport", transport]
+    if action == "install":
+        args += system_input(info, path, source, installed=transport == "edl")
+    return args
+
+
+def connect(info, options):
+    """Prompt for the board only after the host has finished preparing System."""
+    action, storage, transport = options.action, options.storage, options.transport
     args = [action, "--storage", storage, "--transport", transport]
     if transport == "tcp":
         print(f"在 UEFI Shell 运行 {INSTALLER_EFI} {storage} 获取磁盘信息。")
@@ -135,9 +153,7 @@ def wizard(info, path, source):
         if len(found["edl"]) != 1:
             raise ValueError("请连接一台处于 EDL 9008 的目标板。")
         args += ["--location", found["edl"][0]]
-    if action == "install":
-        args += system_input(path, source)
     if action == "reset":
         print("将写入同版引导，随后由板端快速格式化 Data 并重新进入设置助理。")
-    confirm(f"{info['board']} · {storage.upper()} · {TRANSPORTS[transport]} · {actions[action]}，继续吗？")
+    confirm(f"{info['board']} · {storage.upper()} · {TRANSPORTS[transport]} · {ACTIONS[action]}，继续吗？")
     return args + ["--yes"]

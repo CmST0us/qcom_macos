@@ -18,9 +18,6 @@ def system_index(source, inputs):
         with _open_input(source, inputs[source]) as stream:
             digests = stream.read(INDEX_BYTES)
     else:
-        if source.suffix == ".xz":
-            metadata = source.with_suffix(".json")
-            inputs[metadata] = _revision(metadata)
         reader = SystemReader(source)
         for _ in reader.iter_chunks():
             pass

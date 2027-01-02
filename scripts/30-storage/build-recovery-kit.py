@@ -23,13 +23,12 @@ from nvme_install import _check_inputs, _digest, _open_input, _revision  # noqa:
 from nvme_layout import NvmeLayout  # noqa: E402
 import recovery_kit as kit  # noqa: E402
 from recovery_media import SYSTEM_INDEX_SHA256  # noqa: E402
-from release_names import previous_names  # noqa: E402
 from shngroot import IMAGE, IMAGE_SHA256  # noqa: E402
 from ufs_layout import BLOCK, DATA_IMAGE  # noqa: E402
 
 
 MODULES = ("recovery_kit", "release_names", "storage_plan", "storage_tcp", "nvme_install", "nvme_layout", "storage_geometry",
-           "apfs_partition", "shngroot", "ufs_layout", "ufs_sparse")
+           "apfs_partition", "shngroot", "ufs_layout")
 LICENSES = {"UniXNU": "third_party/UniXNU/LICENSE", "DarwinBoot": "third_party/UniXNU/drivers/DarwinBoot/LICENSE",
             "lz4": "third_party/lz4/lib/LICENSE"}
 OUTPUTS = (*kit.PAYLOADS, kit.ARCHIVE, kit.MANIFEST, kit.SUMS)
@@ -174,12 +173,10 @@ def build(out, *, system, esp, recovery_efi, data_image, layout, copy_system=Fal
     if out.is_symlink() or any(path.resolve().is_relative_to(out.resolve()) for path in sources):
         raise ValueError("Choose a separate Recovery kit output directory")
     with media_writer(out):
-        retired = previous_names(OUTPUTS)
-        owned = set(OUTPUTS) | retired
-        if out.exists() and any(path.name not in owned or path.is_symlink() or not path.is_file()
+        if out.exists() and any(path.name not in OUTPUTS or path.is_symlink() or not path.is_file()
                                 for path in out.iterdir()):
             raise ValueError("Recovery kit output contains unrelated files. Choose a dedicated directory.")
-        with publication(out, commit_last=(kit.ARCHIVE, kit.MANIFEST, kit.SUMS), optional=retired) as directory:
+        with publication(out, commit_last=(kit.ARCHIVE, kit.MANIFEST, kit.SUMS)) as directory:
             stage(directory, system, esp, recovery_efi, data_image, layout, copy_system)
     print(f"[Recovery] PASS  {out / kit.ARCHIVE}  Data {layout.data_bytes} bytes")
 

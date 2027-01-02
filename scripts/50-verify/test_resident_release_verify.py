@@ -134,12 +134,10 @@ class Release(unittest.TestCase):
         with patch.dict(storage, transport="auto"), self.assertRaisesRegex(ValueError, "transport"):
             release_verify.install_plan(self.cfg, self.info)
         cfg = esp.image_config(release_verify.CONFIG, 3)
-        self.info["target"] = "q8b-macos27-adreno-host-usb-dpu3-vpu"
+        self.info["target"] = "radxa-q8b-macos"
         with self.assertRaisesRegex(ValueError, "transport"):
             release_verify.install_plan(cfg, self.info)
         storage["transport"] = "auto"
-        release_verify.install_plan(cfg, self.info)
-        self.info["target"] = "radxa-q8b-macos"
         release_verify.install_plan(cfg, self.info)
         for key in tuple(storage):
             with self.subTest(missing=key), patch.dict(storage), self.assertRaises(ValueError):
@@ -149,18 +147,6 @@ class Release(unittest.TestCase):
                              ("data_uuid", "seed"), ("os_sha256", "bad"), ("unknown", 0)):
             with self.subTest(field=field), patch.dict(storage, {field: value}), self.assertRaises(ValueError):
                 release_verify.install_plan(cfg, self.info)
-
-    def test_archived_fastboot_help_recognizes_the_previous_installer_filename(self):
-        plan = edl.install_files()
-        name = "flash-fastboot.sh"
-        previous = plan[name].replace(b"QcomMacos-Installer.zip", b"Q8B-Install.zip")
-        self.assertNotEqual(previous, plan[name])
-        (self.release / name).write_bytes(previous)
-        release_verify.verify_files(self.release, {name: hashlib.sha256(previous).hexdigest()}, plan)
-        changed = previous + b"exit 0\n"
-        (self.release / name).write_bytes(changed)
-        with self.assertRaisesRegex(ValueError, "LUN0"):
-            release_verify.verify_files(self.release, {name: hashlib.sha256(changed).hexdigest()}, plan)
 
     def test_rehashed_programs_and_patches_cannot_change_writes(self):
         for name, replacements in (
@@ -493,7 +479,7 @@ esac
             result = self.invoke(*args)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("EFI rescue only", result.stdout)
-            self.assertIn("QcomMacos-Installer.zip --install --dry-run", result.stdout)
+            self.assertIn("QcomMacos-Installer.pyz install --storage ufs --dry-run", result.stdout)
             self.assertIn("ANDROID_SERIAL=tcp:", result.stdout)
             self.assertEqual(self.calls, [])
         for args in (("--yes", "--dry-run"), ("--dry-run", "--yes"), ("--install",), ("--yes", "efi")):

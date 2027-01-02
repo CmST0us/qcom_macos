@@ -1,27 +1,22 @@
-"""Exercise release and installer publication with small, isolated files."""
+"""Exercise EDL bundle publication and transaction rollback with isolated files."""
 from contextlib import redirect_stdout
-import hashlib
 import importlib
 import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "scripts" / name) for name in ("lib", "30-storage", "50-verify")]
+sys.path[:0] = [str(ROOT / "scripts" / name) for name in ("lib", "50-verify")]
 import artifact_publish as publish  # noqa: E402
 import legacy_ufs  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
-from ufs_sparse import BLOCK, Media  # noqa: E402
+from ufs_layout import BLOCK  # noqa: E402
 
-kit = importlib.import_module("build-install-kit")
-packer = importlib.import_module("pack-system")
 verifier = importlib.import_module("verify-resident-release")
 
 
@@ -52,10 +47,6 @@ class PublicationTests(unittest.TestCase):
         self.esp.write_bytes(b"E" * BLOCK)
         self.image = self.work / "userdata.img"
         self.image.write_bytes(b"U" * BLOCK)
-        self.sha = edl.sha256_file(self.image)
-        self.media = self.out / f"macos-system-{self.sha}.simg.xz"
-        self.index = self.media.with_suffix(".json")
-        self.zip = self.out / "QcomMacos-Installer.zip"
 
     def bundle(self, *flags):
         config = ROOT / "configs/radxa_q8b_macos27_edl_standalone_defconfig"
@@ -130,21 +121,18 @@ class PublicationTests(unittest.TestCase):
             self.bundle("--usb-host", "--usb-fastboot", "--dpu", "3", "--video", "--data-image", str(self.image))
         self.assertEqual(snapshot(self.release), old)
 
-    def test_media_index_failure_keeps_previous_pair(self):
+    def test_receipt_readback_failure_keeps_previous_pair(self):
         self.out.mkdir(parents=True)
-        self.media.write_bytes(b"old")
-        self.index.write_text("{")
+        (self.out / "payload").write_bytes(b"old")
+        (self.out / "receipt").write_text("previous")
         old = snapshot(self.out)
-        with patch.object(packer, "ROOT_BLOCKS", 1), redirect_stdout(io.StringIO()):
-            write = Path.write_bytes
-            with patch.object(Path, "write_bytes", lambda path, data: write(path, b"{")), \
-                    self.assertRaisesRegex(OSError, "readback"):
-                packer.build(self.image, self.out, self.sha, 1)
-            self.assertEqual(snapshot(self.out), old)
-            packer.build(self.image, self.out, self.sha, 1)
-            with patch.object(publish, "_workspace", side_effect=AssertionError("cache must be read only")):
-                packer.build(self.image, self.out, self.sha, 1)
-        Media(self.media, json.loads(self.index.read_bytes()), BLOCK, self.sha).verify()
+        with self.assertRaisesRegex(OSError, "readback"):
+            with publish.publication(self.out, commit_last=("receipt",)) as staged:
+                (staged / "payload").write_bytes(b"new")
+                write = Path.write_bytes
+                with patch.object(Path, "write_bytes", lambda path, data: write(path, b"")):
+                    publish.write_receipt(staged / "receipt", "new")
+        self.assertEqual(snapshot(self.out), old)
 
     def test_fallback_failure_keeps_a_recoverable_backup(self):
         self.out.mkdir(parents=True)
@@ -169,89 +157,23 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(snapshot(self.out), {"notes": b"mine"})
         self.assertEqual(list(self.out.parent.iterdir()), [self.out])
 
-    def installer(self, *, pack=True, failure=None):
-        self.release.mkdir(parents=True, exist_ok=True)
-        (self.release / "userdata-root.img").write_bytes(self.image.read_bytes())
-        (self.release / "esp.img").write_bytes(self.esp.read_bytes())
-        (self.release / "SHA256SUMS").write_text("fixture")
-        data_image = self.release / kit.DATA_IMAGE
-        data_image.write_bytes(b"test sparse image")
-        info = dict(layout_version=3, sha256={"userdata-root.img": self.sha, kit.DATA_IMAGE: edl.sha256_file(data_image)})
-        old = snapshot(self.out) if self.out.exists() else None
-
-        def dry_run(command, *, check):
-            self.assertTrue(check)
-            self.assertIn("--install", command)
-            self.assertIn("--dry-run", command)
-            path = Path(command[command.index("--media") + 1])
-            with zipfile.ZipFile(command[3]) as archive:
-                self.assertIsNone(archive.testzip())
-                self.assertEqual(archive.read("package/esp.img"), self.esp.read_bytes())
-                self.assertEqual(archive.read("package/" + kit.DATA_IMAGE), data_image.read_bytes())
-                index = json.loads(archive.read("package/system-index.json"))
-            self.assertEqual(index["header_sha256"], self.sha)
-            Media(path, index, BLOCK, self.sha).verify()
-            self.assertEqual(snapshot(self.out) if self.out.exists() else None, old)
-            if failure:
-                raise failure
-
-        with patch.object(verifier, "verify_release", return_value=(info, True)), \
-                patch.object(kit, "PACKAGE_FILES", ("esp.img", "userdata-root.img", kit.DATA_IMAGE)), \
-                patch.object(kit, "KIT_FILES", ()), patch.object(kit, "FULL", root_blocks=1), \
-                patch.object(packer, "ROOT_BLOCKS", 1), patch.object(kit.subprocess, "run", dry_run), \
-                redirect_stdout(io.StringIO()):
-            kit.build(self.release, self.out, pack=pack)
-
-    def test_kit_checks_media_before_publication_and_reuses_other_versions(self):
-        self.installer()
-        original = self.media.stat()
-        with patch.object(packer, "pack", side_effect=AssertionError("unnecessary compression")):
-            self.installer(pack=False)
-            self.installer()
-        self.assertTrue(os.path.samestat(original, self.media.stat()))
-        self.assertNotIn("header_sha256", json.loads(self.index.read_bytes()))
-        previous = snapshot(self.out)
-        self.image.write_bytes(b"V" * BLOCK)
-        self.sha = edl.sha256_file(self.image)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.installer(failure=subprocess.CalledProcessError(1, "dry run"))
-        self.assertEqual(snapshot(self.out), previous)
-        self.installer()
-        self.assertTrue(os.path.samestat(original, self.media.stat()))
-        self.assertEqual(self.index.read_bytes(), previous[self.index.name])
-        new = self.out / f"macos-system-{self.sha}.simg.xz"
-        self.assertEqual((self.out / "SHA256SUMS").read_text(),
-                         f"{edl.sha256_file(self.zip)}  {self.zip.name}\n{edl.sha256_file(new)}  {new.name}\n")
-        self.assertEqual(list(self.out.parent.iterdir()), [self.out])
-
-    def test_kit_mixed_directory_rolls_back_every_file_without_hardlinks(self):
-        self.installer()
-        self.esp.write_bytes(b"N" * BLOCK)
-        self.index.write_text("invalid")
-        self.media.write_bytes(b"invalid")
-        (self.out / "notes").write_text("mine")
+    def test_mixed_directory_rolls_back_every_file_without_hardlinks(self):
+        self.out.mkdir(parents=True)
+        for name in ("payload", "receipt", "retired", "notes"):
+            (self.out / name).write_text(name)
         old = snapshot(self.out)
+
+        def replace():
+            with publish.publication(self.out, commit_last=("receipt",), optional=("retired",)) as staged:
+                (staged / "payload").write_text("new")
+                publish.write_receipt(staged / "receipt", "published")
+
         with patch.object(os, "link", side_effect=OSError("unsupported")), \
-                interrupt_after(self.out / "SHA256SUMS"), self.assertRaises(KeyboardInterrupt):
-            self.installer()
+                interrupt_after(self.out / "receipt"), self.assertRaises(KeyboardInterrupt):
+            replace()
         self.assertEqual(snapshot(self.out), old)
-        self.installer()
-        self.assertEqual((self.out / "notes").read_text(), "mine")
-        Media(self.media, json.loads(self.index.read_bytes()), BLOCK, self.sha).verify()
-
-    def test_kit_refuses_a_release_swapped_after_verification(self):
-        self.installer()
-        old = snapshot(self.out)
-        add = kit.add
-
-        def replace_root(archive, name, data):
-            if name == "package/system-header.bin":
-                self.image.replace(self.release / "userdata-root.img")
-            add(archive, name, data)
-
-        with patch.object(kit, "add", replace_root), self.assertRaisesRegex(ValueError, "image changed"):
-            self.installer()
-        self.assertEqual(snapshot(self.out), old)
+        replace()
+        self.assertEqual(snapshot(self.out), {"payload": b"new", "receipt": b"published", "notes": b"notes"})
 
 
 if __name__ == "__main__":

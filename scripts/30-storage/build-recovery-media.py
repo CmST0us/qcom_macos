@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import lzma
 from pathlib import Path
 import runpy
 import sys
@@ -42,7 +41,7 @@ def read_runtime(directory, inputs):
 
 def verify_source(source, header, revisions):
     # make_image authenticates the repair index or streams and hashes the entire
-    # System. Check the signed layout here by decoding only the first frame.
+    # System. Check the signed layout here using the first SHNGROOT block.
     if source.name == INDEX:
         revisions[source] = _revision(source)
         return
@@ -88,9 +87,6 @@ def build(args):
             raise ValueError("Supply --esp and a matching --system or --source")
         if source.name == INDEX and args.kind != "rescue":
             raise ValueError(f"{INDEX} is only valid for rescue media")
-        if args.source and args.source.suffix == ".xz":
-            index = args.source.with_suffix(".json")
-            revisions[index] = _revision(index)
         if not args.system or args.data_image:
             installer = runpy.run_path(str(ROOT / "scripts/40-deploy/install-nvme.py"))
         if args.system:
@@ -163,13 +159,13 @@ def main():
     parser.add_argument("--boot-version", type=int, metavar="N", help="Positive uint64 release for dual-slot media")
     parser.add_argument("--manager", type=Path, help="QcomMacosSlotStart.efi for --boot-version")
     parser.add_argument("--system", type=Path, help="Raw SHNGROOT, optional with --source")
-    parser.add_argument("--source", type=Path, help=f"System segments, sparse XZ with adjacent JSON or rescue {INDEX}")
+    parser.add_argument("--source", type=Path, help=f"Raw SHNGROOT, System segment directory or rescue {INDEX}")
     method = parser.add_mutually_exclusive_group()
     method.add_argument("--data-image", type=Path)
     method.add_argument("--runtime", type=Path)
     try:
         build(parser.parse_args())
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, lzma.LZMAError) as exc:
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
         parser.exit(1, f"[Recovery] {exc}\n")
 
 

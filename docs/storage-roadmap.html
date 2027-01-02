@@ -501,16 +501,17 @@ const references = {
   nvme: ["J3 实机记录", "./milestones.md#j3-nvme-独立启动"],
   apfs: ["Data 制卷边界", "./architecture.md#原生-apfs-data"],
   build: ["构建与发布", "./architecture.md#从目标到交付件"],
+  source: ["系统来源与缓存", "../README.md#获取和复用系统"],
   runtime: ["启动盘识别", "./architecture.md#同一个-esp-如何选盘"],
-  capacity: ["六组容量对照", "./storage-installation.md#容量对照结果"],
-  wiring: ["安装通道审查", "./storage-installation.md#有线安装器为何只接了-nvme"],
+  capacity: ["历史容量对照", "./storage-installation.md#容量对照结果"],
+  wiring: ["首装与同版维护", "./storage-installation.md#通用首装与同版维护"],
   layout: ["布局与安装顺序", "./storage-installation.md#动态分区与安装顺序"],
-  limit: ["固定容量影响面", "./storage-installation.md#固定容量如何影响-ufs"],
+  limit: ["安装通道与介质", "./storage-installation.md#当前实现"],
   update: ["启动确认与救援", "../README.md#常驻系统的启动确认与救援"],
   host: ["unixnu 现有接口", "../README.md#选择存储介质"],
   rescue: ["USB Fastboot", "../README.md#qcommacos-usb-fastboot"],
   fabric: ["双介质有线安装", "./architecture.md#ufs-与-nvme-有线安装"],
-  store: ["分区与升级边界", "../README.md#独占-ufs-的-gpt-v3"],
+  store: ["GPT v3 分区布局", "../README.md#独占-ufs-的-gpt-v3"],
   daily: ["主力机路线图", "./roadmap.html"]
 };
 const groups = {
@@ -533,15 +534,15 @@ const groups = {
     refs: ["apfs", "store", "account"]
   },
   release: {
-    title: "统一发布清单", subtitle: "同源系统 · 分段校验", icon: "box", tone: "blue", column: 1, row: 2,
-    purpose: "一次构建生成可搬走的发行目录。离线大包、联网小包和驱动更新包共享系统内容、版本与兼容性描述。",
-    basis: "QcomMacos Installer", note: "一个入口管理 USB-C、EDL、TCP4、三种维护盘和恢复出厂设置。System XZ 按需获取，内核和驱动可以单独更新。",
-    refs: ["common", "build", "layout"]
+    title: "统一发布清单", subtitle: "按需获取 · 分片校验", icon: "box", tone: "blue", column: 1, row: 2,
+    purpose: "在主机运行 python3 -I -B QcomMacos-Installer.pyz 打开中文向导。空盘首装和制作完整盘可从 Apple 在线获取系统、指定本地来源或复用缓存。",
+    basis: "QcomMacos Installer", note: "构建机用同版物料制作内核、板端启动与恢复环境和系统分片索引。原始 SHNGROOT 由 OS、SystemOS、App 三份镜像及其校验表组成，个人 Data 由板端单独创建。",
+    refs: ["source", "build", "layout", "common"]
   },
   rescue: {
     title: "安装与救援", subtitle: "SN530 · 保留数据修复", icon: "ring", tone: "teal", column: 2, row: 0,
     purpose: "用通用 TCP4 计划与板端 APFS 完成独立首装、正式更新、外部修复和登录。",
-    basis: "现有系统的维护", note: "旧版已在装机版与正式版之间切换。新版验收从外部介质执行，包含两次正式版更新和 EFI 系统分区损坏后的恢复。未完成的制卷事务须先在板端收尾。",
+    basis: "现有系统的维护", note: "历史实测已在装机版与正式版之间切换。本轮验收从外部介质执行，包含两次正式版更新和 EFI 系统分区损坏后的恢复。未完成的制卷事务须先在板端收尾。",
     refs: ["nvme", "boot", "update"]
   },
   first: {
@@ -557,27 +558,27 @@ const groups = {
     refs: ["capacity", "limit", "layout"]
   },
   slots: {
-    title: "A/B 启动回退", subtitle: "同版双槽 · 失败回退", icon: "ab", tone: "violet", column: 3, row: 0,
-    purpose: "在同一个 macOS 系统版本下保留两套启动组件。只更新候选槽，确认新版本前始终能回到已知可用版本。",
+    title: "A/B 启动验证", subtitle: "同版双槽 · 试启动", icon: "ab", tone: "violet", column: 3, row: 0,
+    purpose: "两个启动槽共用同版 System 和 Data。写入候选槽后，以同一次启动的健康和就绪回执确认候选。",
     basis: "离线试算与模型", note: "512 MiB ESP 副本可容纳两个 192 MiB 试算槽，余 72.93 MiB。候选槽首、中、尾试写均隔离。TLA+ 简化模型遍历 65 个状态，去掉版本或尝试代号校验均出现反例。实盘选槽、刷新与掉电待验。",
     refs: ["update", "runtime", "boot"]
   },
   media: {
     title: "跨平台安装盘", subtitle: "离线安装 · 多盘适配", icon: "disc", tone: "violet", column: 3, row: 1,
-    purpose: "Windows、Linux 和 macOS 用户拿到同一套发布物，都能制作离线 U 盘，并在 Q8B 图形界面选盘、安装、检查和修复。",
-    basis: "验收需要硬件矩阵", note: "当前实板记录覆盖 SN530 和原装 UFS。补上另一种容量的 UFS、实体 4Kn NVMe、直连拓扑与双盘换序。同一张介质应能应对发布时未预制 Data 的容量。",
+    purpose: "在 Windows、Linux 和 macOS 上用同一份安装器制作 U 盘。完整盘另需同版系统，修复盘和联网盘只用内置组件。制好完整盘后可在 Q8B 离线选盘、安装、检查和修复。",
+    basis: "验收需要硬件矩阵", note: "当前实板记录覆盖 SN530 和原装 UFS。补上另一种容量的 UFS、实体 4Kn NVMe、直连拓扑与双盘换序。同一张介质应按实盘容量创建 Data。",
     refs: ["common", "capacity", "layout"]
   },
   transport: {
     title: "通用写盘通道", subtitle: "TCP4 · EDL · USB Fastboot", icon: "plug", tone: "violet", column: 3, row: 2,
     purpose: "让有线传输与盘类型分别选择。离线和 TCP4 共用板端写入器，EDL 在主机执行同一套写入计划。",
-    basis: "双介质 TCP4 已通过 QEMU", note: "通用 V2 已在虚拟盘完成首装、更新、EFI 修复和重置交接。实机记录覆盖 SN530 旧版有线安装和原容量 UFS 线刷。两版 Firehose 打开桥接 NVMe 均报 50331650。直连 SSD 和原厂 UEFI 的 UFS TCP4 待验。",
+    basis: "双介质 TCP4 已通过 QEMU", note: "通用 V2 已在虚拟盘完成首装、更新、EFI 修复和重置交接。历史实机记录覆盖 SN530 有线安装和原容量 UFS 线刷。两版 Firehose 打开桥接 NVMe 均报 50331650。直连 SSD 和原厂 UEFI 的 UFS TCP4 待验。",
     refs: ["wiring", "host", "fabric"]
   },
   updates: {
-    title: "系统内更新", subtitle: "驱动更新 · 版本迁移", icon: "refresh", tone: "orange", column: 4, row: 0,
-    purpose: "用户在桌面检查驱动更新、安装小包并切回上一版本。跨 macOS 版本升级有独立的系统和数据兼容性要求。",
-    basis: "两种回退范围", note: "A/B 启动槽共用一份 System。跨系统回滚还需保留可引导的旧 System，并证明旧版能安全使用 Data。日常装机验收只依赖同版驱动更新。",
+    title: "同版系统维护", subtitle: "驱动更新 · 版本核对", icon: "refresh", tone: "orange", column: 4, row: 0,
+    purpose: "核对系统构建号和板型，验证同版驱动更新后能登录原账户并使用工作文件。",
+    basis: "同版维护范围", note: "安装器更新内核和驱动时只写 EFI。修复和重置均复用盘内同版 System，重置会清空 Data。",
     refs: ["store", "update"]
   },
   outcome: {
@@ -610,7 +611,7 @@ const tasks = [
   {
     id: "media-proof", group: "baseline", lane: 4, verified: true, title: "两种介质的装机记录", needs: [],
     goal: "提取已验证的安装通道、系统摘要与可复用资源。",
-    checks: ["原容量 UFS 走 EDL，J3 SN530 走 UEFI TCP4，均有回读记录。", "两个目标复用同一 SHNGROOT。通用 ESP 在发布目录、UFS 底层包和 ZIP 内的摘要一致。"]
+    checks: ["原容量 UFS 走 EDL，J3 SN530 走 UEFI TCP4，均有回读记录。", "两个目标复用同一 SHNGROOT。历史实测中，通用 ESP 在发布目录、UFS 底层包和当时的安装器内摘要一致。"]
   },
   {
     id: "usb-boot", group: "recovery", lane: 1, priority: 0, title: "原厂 UEFI 外部冷启", needs: ["boot-proof"],
@@ -634,18 +635,18 @@ const tasks = [
   },
   {
     id: "manifest", group: "release", lane: 4, priority: 1, title: "板型与版本清单", needs: ["media-proof"],
-    goal: "定义一个版本的物料、板级能力和兼容关系。介质、内容来源和传输通道分别描述。",
-    checks: ["清单记录板型、系统构建号、布局版本、驱动兼容范围、内容长度和摘要。", "同一构建可裁剪为离线安装盘、联网小包和驱动更新包，均引用同一系统身份。", "校验缺失文件、混用版本、错误型号和旧版包的兼容行为。"]
+    goal: "定义本版物料、板级能力和系统标识。介质、内容来源和传输通道分别描述。",
+    checks: ["清单记录板型、系统构建号、布局版本、驱动版本、内容长度和摘要。", "默认交付目录仅含 QcomMacos-Installer.pyz、release.json 和 SHA256SUMS。首装、制盘与同版维护使用同一系统身份。", "核验缺少文件、混用构建号、摘要不符及选错型号时的错误提示。"]
   },
   {
     id: "chunks", group: "release", lane: 3, priority: 1, title: "统一系统分段索引", needs: ["manifest"],
     goal: "从同一份系统内容按偏移和长度读取，支持 U 盘文件、网络片段与 EDL 大段。",
-    checks: ["由同一索引重建系统，17 个大段、263 个解码帧和 2,099 个传输片段与当前基线逐项一致。", "每个 FAT32 文件满足单文件上限，按需解码后校验摘要，损坏或截断时停止。", "同版更新仅携带索引和启动载荷也能复用原系统。"]
+    checks: ["从 Apple IPSW 和本地物料组装的原始镜像 SHA-256 一致，2,099 个分片逐项匹配。", "完整盘的 17 个 System 文件符合 FAT32 上限。分片损坏或文件截断时停止写入。", "同版更新复用原系统。EDL 首装指定 --source installed 时只复用目标盘上完整匹配的同版 System。"]
   },
   {
     id: "portable-kit", group: "release", lane: 0, priority: 1, title: "QcomMacos Installer", needs: ["manifest"],
-    goal: "用同一份 QcomMacos-Installer.zip 脱离源码树操作不同容量的 UFS 和 J3 NVMe。",
-    checks: ["交付主机程序、接收 EFI、启动载荷、系统索引与板端制卷程序。", "在干净 Linux 主机移开源码树和构建缓存后预演通过。", "缺安装 EFI、选择错误容量或混用系统时，在写盘前报告具体原因。"]
+    goal: "用同一份 QcomMacos-Installer.pyz 脱离源码树操作不同容量的 UFS 和 J3 NVMe。向导、命令行、三个 EFI 导出与制盘共用一份发布清单。",
+    checks: ["主机应用内置接收 EFI、启动载荷、系统索引与板端制卷程序。", "在干净 Linux 主机上运行 python3 -I -B QcomMacos-Installer.pyz 打开中文向导。另用 install --storage ufs --dry-run 脱离源码树和构建缓存预演，不联网、不写盘。", "缺安装 EFI、选择错误容量或混用系统时，在写盘前报告具体原因。"]
   },
   {
     id: "wired-install", group: "rescue", lane: 1, priority: 1, title: "SN530 外部有线安装", needs: ["recovery-menu", "portable-kit"],
@@ -685,7 +686,7 @@ const tasks = [
   {
     id: "geometry", group: "layout", lane: 4, priority: 1, title: "按实盘推导 GPT v3", needs: ["identify"],
     goal: "用一个版本化规格描述布局，Python、UEFI、XNU 和救援各自按本地几何复算。",
-    checks: ["保留当前 512 MiB ESP、版本指定的 System、4 MiB 保护带和 32 MiB 日志，原生 APFS 使用剩余 Data。", "按 MiB 向下对齐布局，备 GPT 表头位于最后一个原生扇区，核对 512 B、4Kn 和尾部余量。", "原 UFS 已知布局及 XML 逐字节回归，校验原容量增减 1 MiB、旧日志位置和两份 GPT 冲突。"]
+    checks: ["保留当前 512 MiB ESP、版本指定的 System、4 MiB 保护带和 32 MiB 日志，原生 APFS 使用剩余 Data。", "按 MiB 向下对齐布局，备 GPT 表头位于最后一个原生扇区，核对 512 B、4Kn 和尾部余量。", "以原 UFS 的实测布局为基准，校验容量增减 1 MiB、日志位置错配和两份 GPT 冲突。"]
   },
   {
     id: "limits", group: "layout", lane: 4, priority: 1, title: "统一容量与能力校验", needs: ["geometry"],
@@ -695,36 +696,36 @@ const tasks = [
   {
     id: "transaction", group: "layout", lane: 4, priority: 1, title: "通用安装事务", needs: ["limits"],
     goal: "首装、更新和修复共用设备身份与分段摘要，分别列出写入范围、顺序和恢复点。",
-    checks: ["写前再次验证目标，双方按真实设备复算边界，完成后刷新并回读。", "首装最后发布 EFI、备 GPT 和主 GPT，更新只允许 EFI 差异写入，迁移需独立计划。", "模拟断电和混版，重试按已校验内容继续，非目标盘和非零 LUN 写入为零。"]
+    checks: ["写前再次验证目标，双方按真实设备复算边界，完成后刷新并回读。", "EDL 直写与 TCP4 首装最后发布 EFI、备 GPT 和主 GPT，同版更新只写 EFI。", "模拟断电和混版，重试按已校验内容继续，非目标盘和非零 LUN 写入为零。"]
   },
   {
-    id: "slot-migration", group: "slots", lane: 1, priority: 2, title: "启动槽布局与迁移", needs: ["repair"],
-    goal: "把稳定入口、救援及两套配套载荷分开，旧设备具备外部重建能力后再迁移 EFI。",
-    checks: ["在 512 MiB ESP 验证 FAT32 每扇区 512 B，载荷连续、4 KiB 对齐且互不重叠，按版本检查空间。", "整套封装 DarwinBoot、内核、设备树、信任清单、根卷策略、图形组件和参数。", "迁移前验证旧版可恢复，迁移后 GPT、System 与 Data 一致，保留手动选择入口。"]
+    id: "slot-migration", group: "slots", lane: 1, priority: 2, title: "同版双槽布局", needs: ["repair"],
+    goal: "核对同一 ESP 内的稳定入口、公共救援区与两套启动载荷。",
+    checks: ["在 512 MiB ESP 验证 FAT32 每扇区 512 B，载荷连续、4 KiB 对齐且互不重叠，按版本检查空间。", "整套封装 DarwinBoot、内核、设备树、信任清单、根卷策略、图形组件和参数。", "验证外部介质能重建同版 EFI，核对操作前后的 GPT、System 与 Data 一致。"]
   },
   {
     id: "candidate", group: "slots", lane: 1, priority: 2, title: "候选槽与双份状态", needs: ["slot-migration"],
     goal: "保留已确认的 A 槽，排他更新候选 B 槽。写入、刷新和完整回读后才发布候选状态。",
-    checks: ["复核 FAT 簇链和目标边界，关闭文件句柄后排他操作，活动槽与公共文件逐字节一致。", "两份含代次和校验的状态分别落在不同的 4 KiB 块，可从一份损坏中恢复。", "清单与当前 System、管理器兼容版本相符，载荷校验失败时仍能启动旧槽。"]
+    checks: ["复核 FAT 簇链和目标边界，关闭文件句柄后排他操作，活动槽与公共文件逐字节一致。", "两份含代次和校验的状态分别落在不同的 4 KiB 块，可从一份损坏中恢复。", "清单与当前 System、启动管理器版本相符，候选载荷校验失败时仍能启动稳定槽。"]
   },
   {
     id: "receipt", group: "slots", lane: 1, priority: 2, title: "绑定启动回执", needs: ["candidate"],
     goal: "给每次试启动分配唯一代号，使用持久化尝试预算和用户空间就绪确认。",
-    checks: ["启动前记录尝试代号并扣减预算，只接受同盘、同槽、同版本、同次尝试的回执。", "注入旧回执、错盘回执与部分状态写入，均不能误确认新版本。", "分别核验 QBH1 和用户空间就绪，保留上一可用版直至下一次更新。"]
+    checks: ["启动前记录尝试代号并扣减预算，只接受同盘、同槽、同版本、同次尝试的回执。", "注入旧回执、错盘回执与部分状态写入，均不能误确认新版本。", "分别核验 QBH1 和用户空间就绪回执 QBR1，两者均匹配后确认候选槽。"]
   },
   {
-    id: "power-loss", group: "slots", lane: 1, priority: 2, title: "掉电与自动回退", needs: ["receipt"],
+    id: "power-loss", group: "slots", lane: 1, priority: 2, title: "掉电与稳定槽启动", needs: ["receipt"],
     goal: "覆盖写入候选、提交状态和首次试启动的中断。验证无人值守时仍有可启动版本。",
-    checks: ["从离线故障注入推进到真机掉电，分别复核候选槽、旧槽和冗余状态。", "候选连续三次未确认，下一次启动自动恢复旧版，手动选回也能登录。", "在回退后的正式版连续冷启十次，每次都能登录，样本文件与权限一致。"]
+    checks: ["从离线故障注入推进到真机掉电，分别复核候选槽、稳定槽和冗余状态。", "候选连续三次未确认，下一次启动自动选择稳定槽并能登录。", "在稳定槽连续冷启十次，每次都能登录，样本文件与权限一致。"]
   },
   {
     id: "media-tool", group: "media", lane: 0, priority: 2, title: "跨平台制作 U 盘", needs: ["first-login"],
     goal: "从 QcomMacos Installer 在 Windows、Linux 和 macOS 上制作完整盘、修复盘或联网盘。",
-    checks: ["三种干净主机均能选择介质、预览目标与容量，完成写入和回读校验。", "离线盘完整携带恢复环境和系统，联网盘可以启动独立接收器。", "安装用户无需取得源码、编译缓存或自行运行 Mac 制卷工具。"]
+    checks: ["三种干净主机均能选择介质、预览目标与容量，完成写入和回读校验。", "用已展开的 DMG 目录或原始镜像离线制作完整盘。修复盘和联网盘无需下载系统，联网盘能启动独立接收器。", "安装用户无需取得源码、编译缓存或自行运行 Mac 制卷工具。"]
   },
   {
     id: "local-writer", group: "media", lane: 2, priority: 2, title: "双介质离线写入器", needs: ["first-login", "transaction"],
-    goal: "将首个 NVMe 样机流程迁移到通用计划，复用相同内容来源与板端写入器。",
+    goal: "用通用计划在 UFS 和 NVMe 上验证相同的内容来源与板端写入器。",
     checks: ["一份介质按 UFS 和 NVMe 的实盘容量分别计算 Data，均在板端原生制卷。", "分段校验失败时安全停止，重新进入安装可根据回读继续。", "重建引导仅写选定的 ESP，校验和修复 APFS 需明确选择相应操作。"]
   },
   {
@@ -750,7 +751,7 @@ const tasks = [
   {
     id: "tcp", group: "transport", lane: 4, priority: 1, title: "通用 UEFI TCP4 接收器", needs: ["transaction"],
     goal: "把网络字节流和目标探测分开。协议描述介质、布局版本、目标身份、长度和摘要。",
-    checks: ["USB 本地来源和 TCP4 共享板端事务接口，盘访问由独立 Block I/O 层执行。", "现有 Q8BNVI01 仅保留原 NVMe 语义，新版本明确协商能力，混版拒写。", "回归 J3 首装与更新，区分 54572 安装协议和 5554 TCP Fastboot。"]
+    checks: ["USB 本地来源和 TCP4 共享板端事务接口，盘访问由独立 Block I/O 层执行。", "两种介质使用 Q8BINS02，接收器核对介质类型、几何和指纹，混版拒写。", "回归 J3 首装与更新，区分 54572 安装协议和 5554 TCP Fastboot。"]
   },
   {
     id: "ufs-tcp", group: "transport", lane: 4, priority: 1, title: "UFS 有线首装与更新", needs: ["tcp"],
@@ -788,38 +789,38 @@ const tasks = [
   },
   {
     id: "usb-install", group: "transport", lane: 7, priority: 0, title: "单线空盘首装", needs: ["geometry", "chunks", "template"],
-    goal: "用户只接下载线和电源，在主机指定目标，Q8B 自动分区、写系统并快速格式化 Data。",
+    goal: "新板首装时，主机向导先准备并校验系统，再提示连接下载线、进入 9008。Q8B 按实盘容量分区、写入系统并快速格式化 Data。",
     checks: ["由 9008 写入 ESP，重启后由同一任务的常驻 USB Fastboot 接手，串口仅可被动观察。", "System 全部 2099 块收到确认，板端完成 APFS 和 Finish。", "用 HDMI 和实体键鼠在设置助理建账并登录，验证 F 救援入口。"]
   },
   {
     id: "driver-update", group: "updates", lane: 1, priority: 3, title: "同版驱动包更新", needs: ["power-loss"],
-    goal: "在 macOS 内从本地小包更新驱动并安排受控切换，允许用户主动切回上版。离线即可验收。",
-    checks: ["按板型、System 摘要与入口版本筛选小包，向用户显示变更和回退目标。", "从正式版连续更新两次并切回上个可用版本，更新事务对 System 与 Data 零写入。", "三次均可用同一账户登录，工作文件、权限和设置一致。"]
+    goal: "在 macOS 内验证同版驱动更新、候选槽试启动和登录。离线即可验收。",
+    checks: ["按板型、System 摘要与入口版本核对驱动载荷，显示变更范围。", "从正式版连续更新两次，更新事务对 System 与 Data 零写入。", "更新前和每次更新后均可用同一账户登录，三次核对工作文件、权限和设置一致。"]
   },
   {
     id: "online-feed", group: "updates", lane: 1, priority: 3, title: "在线检查与分发", needs: ["driver-update"],
     goal: "让用户从桌面查询可用版本，下载匹配的更新小包，并交给同一套同版更新流程。",
-    checks: ["服务端按板型、当前系统和驱动版本返回兼容清单与变更内容。", "下载中断可重试，混版或校验失败时当前可启动版本仍可用。", "用真实发布的小包完成在线更新、重启登录和手动回退。"]
+    checks: ["服务端按板型、当前系统和驱动版本返回匹配的清单与变更内容。", "下载中断可重试，混版或校验失败时当前可启动版本仍可用。", "用真实发布的同版小包完成在线更新，重启登录后核对驱动版本。"]
   },
   {
-    id: "system-upgrade", group: "updates", lane: 0, priority: 3, title: "跨 macOS 版本升级", needs: ["driver-update"],
-    goal: "为新 System 单独定义容量、用户数据迁移和旧版本恢复策略。独立于同版装机验收。",
-    checks: ["升级前核验 System、启动组件、可用容量、账户、应用设置和 Data 双向兼容性。", "要支持跨版回滚时，保留独立可启动的旧 System，实测回退后数据可用。", "不兼容组合在迁移前明确停止。通过升级与恢复实测后再开放对应版本。"]
+    id: "system-upgrade", group: "updates", lane: 0, priority: 3, title: "同版系统核验", needs: ["driver-update"],
+    goal: "核对安装器、启动组件和目标盘的系统身份，确认同版维护直接复用盘内系统。",
+    checks: ["核对 26C5035r 构建号、启动组件和内置 SYSTEM.IDX。", "同版更新和修复只写 EFI，保留账户、应用设置和文件。", "系统分片与清单不匹配时，更新和修复在写盘前停止。"]
   },
   {
     id: "user-install", group: "outcome", lane: 2, priority: 3, title: "普通用户离线首装", needs: ["two-disks", "media-tool"],
-    goal: "从下载到打开桌面，由用户拿同一份发布物在未预制过对应容量的受支持空盘上独立完成。",
+    goal: "用户用同一份安装器在线获取或本地导入系统，制作完整盘，在不同容量的受支持空盘上离线安装并进入桌面。",
     checks: ["三种宿主都能制作安装介质。断开网络，在 Q8B 图形界面确认目标和可用空间。", "同一介质在两种盘上完成自动分区、系统回读、原生制卷、拔盘、设置助理建账和登录。", "全程仅用实体键鼠和显示器，记录安装日志及用户可理解的错误提示。"]
   },
   {
     id: "daily-ready", group: "outcome", lane: 2, priority: 3, title: "日常更新与救援验收", needs: ["user-install", "driver-update"],
     goal: "最后用正式版本证明从初装到故障恢复的完整用户体验。",
-    checks: ["核对交付版本的十次冷启动证据，启动回执与用户实际登录 Finder 分别有记录。", "系统内同版升级、失败自动回退和手动切换均保留账户、文件、权限和个人设置。", "模拟整个 ESP 不可用，从同一张 U 盘恢复后再次登录并核验工作文件。"]
+    checks: ["核对交付版本的十次冷启动证据，启动回执与用户实际登录 Finder 分别有记录。", "同版更新与启动修复均保留账户、文件、权限和个人设置。", "模拟整个 ESP 不可用，从同一张 U 盘恢复后再次登录并核验工作文件。"]
   },
   {
     id: "cli", group: "factory", lane: 4, priority: 2, title: "统一 unixnu 操作入口", needs: ["resume", "edl"],
-    goal: "让开发者用一致的构建、发布、探测、安装、更新、回退和恢复命令管理板卡。",
-    checks: ["定义 configure、build、release、probe、install、update、rollback、recover 的目标接口与能力预演。", "保留现有 target select、--storage、--transport 和兼容别名，--media 指定内容来源。", "保存偏好只做预选，写前绑定本次明确确认的目标。尚未具备的操作报告限制。"]
+    goal: "让开发者用一致的构建、发布、探测、安装、更新、修复和重置命令管理板卡。",
+    checks: ["用 build release 生成安装器，预演 install、update、repair 和 reset。", "用 target select、--storage、--transport 选板、选盘和选择通道。首装与完整盘支持 --source apple、Apple 官方 IPSW 的 --source URL 和本地 --media LOCAL。", "保存偏好只做预选，写前绑定本次明确确认的目标。尚未具备的操作报告限制。"]
   },
   {
     id: "batch", group: "factory", lane: 4, priority: 3, title: "多设备部署与报告", needs: ["cli"],
@@ -832,10 +833,10 @@ const routes = {
   first: ["空盘首次安装", ["first-login"]],
   repair: ["外部救援", ["repair"]],
   local: ["多盘离线安装", ["user-install"]],
-  fallback: ["启动回退", ["power-loss"]],
+  fallback: ["双槽试启动", ["power-loss"]],
   outcome: ["独立装机与恢复", ["daily-ready"]],
   online: ["在线更新", ["online-feed"]],
-  upgrade: ["跨版本升级", ["system-upgrade"]],
+  upgrade: ["同版系统核验", ["system-upgrade"]],
   tcp: ["UFS 有线安装", ["resume"]],
   fleet: ["工厂批量部署", ["batch"]],
   edl: ["NVMe EDL 实测", ["nvme-edl"]],
@@ -919,26 +920,26 @@ const engineering = {
   "sahara-ram": ["待厂商物料", "高通 qdl 2.9.1 已在主机伪终端完成两阶段传输。十版公开固件中尚未找到 Q8B 专用无盘前级和映像映射。", "./milestones.md#sahara-主机互通"],
   "ram-fastboot": ["真机识盘", "原厂 UEFI 从已有 ESP 启动独立应用。USB SuperSpeed 已识别桥接 SN530，接收计划和 8 MiB 首片。QEMU 已写完 64 片 EFI 和双 GPT。", "./milestones.md#原生-usb-ram-fastboot"],
   "usb-install": ["UFS 已启动", "128 GB UFS 从 9008 经常驻 Fastboot 收齐 2099 片，板端完成 APFS 快速格式化和自动收尾。正式回执 observed=15。空白盘建账和 J3 直连待验。", "./milestones.md#ufs-正式-usb-c-线刷"],
-  "usb-boot": ["QEMU", "未修改的完整安装盘已从虚拟 xHCI 大容量存储冷启，在 1080p 屏显示维护菜单，生产版拒绝非 J3 拓扑。Q8B 原厂固件仅枚举到内置 SSD，待实体 U 盘复验。", "./milestones.md#虚拟-usb-启动与键鼠回归"],
+  "usb-boot": ["QEMU 历史实测", "当时的完整安装盘从虚拟 xHCI 大容量存储冷启，在 1080p 屏显示维护菜单，该轮生产版拒绝非 J3 拓扑。Q8B 原厂固件在该轮仅枚举到内置 SSD，待实体 U 盘复验。", "./milestones.md#虚拟-usb-启动与键鼠回归"],
   "recovery-menu": ["宿主与 QEMU", "虚拟 USB 键盘和鼠标分别完成选盘、输入和取消。取消时来源盘和 NVMe 写入量均为零。主机 1,865 个菜单用例通过，包含双盘选择和目标确认。", "../firmware/recovery/test_menu.c"],
   "apfs-lab": ["真机", "256 MiB、513 MiB 的 RAM 文件制卷通过。随后在 SN530 真盘重建了 493.93 GB 的 APFS，核验模板和文件系统，重启后 FINISH 返回 0。", "./milestones.md#j3-的-apfs-快速格式化"],
   "template": ["真机", "SN530 恢复模板并只读复挂，核对目录、属主、权限、链接、ACL、扩展属性和摘要。装机版在新卷上完成建账，正式版回执 data=2、hdr=0。", "./milestones.md#sn530-新卷建账与登录"],
   "first-login": ["实盘重置", "装机版在设置助理创建 UID 501，注销后密码登录，1 MiB 样本的校验值、编号和权限一致。待实体 U 盘空盘安装后验证拔盘冷启登录。", "./milestones.md#sn530-新卷建账与登录"],
-  "manifest": ["统一发布", "release 交付 Installer 和可复用的压缩 System。EFI、制盘程序和恢复环境随 Installer 提供，按需生成三种镜像。", "../scripts/30-storage/build-storage-kit.py"],
-  "chunks": ["实现", "同一份 67,168 字节的 SYSTEM.IDX 定义 2,099 个分片。主机按需解码 64 MiB 的 XZ 帧，USB、EDL 与 TCP4 共用分片摘要。", "../scripts/lib/recovery_content.py"],
-  "portable-kit": ["主机安装器", "153.2 MB 的 Installer 可在 macOS 和断网 Linux 独立运行。向导、命令行、三个 EFI 导出与制盘共用一份发布清单。", "../scripts/lib/storage_kit.py"],
+  "manifest": ["统一发布", "release 和 os-package 默认在 ./out/install/ 只发布 QcomMacos-Installer.pyz、release.json 和 SHA256SUMS。安装器内置 EFI、制盘程序和恢复环境。--system-url 和 QCOM_MACOS_SYSTEM_URL 只接受 Apple 官方 IPSW 的 HTTPS 地址。", "../scripts/30-storage/build-storage-kit.py"],
+  "chunks": ["系统索引", "67,168 字节的 SYSTEM.IDX 定义 2,099 个分片。USB、EDL 与 TCP4 共用分片摘要。主机校验并缓存 macos-system-&lt;完整SHA256&gt;.img，后续直接复用。", "../scripts/lib/recovery_content.py"],
+  "portable-kit": ["主机安装器", "153.21 MB 的 .pyz 已在 macOS 和断网 Linux 独立运行。复用本地 OS 与 SystemOS、从 Apple 获取 App，合成 17.60 GB 系统并匹配整镜摘要。三项在线组件合计约 13.92 GB。空缓存下载和两份 AEA 的实际展开待验。", "./milestones.md#installer-在安装电脑准备系统"],
   "data-window": ["实盘重置", "Q8B 在旧 PREPARED 中断后，仅更新事务页和必要的旧卷头，再把 Data 交给原生 newfs_apfs。制卷并封存了 120,588,288 块，外部空盘首装待验。", "./milestones.md#j3-的-apfs-快速格式化"],
   "local-install": ["QEMU", "全尺寸安装盘已在 EDK II 逐片写入并回读 2,099 片正式 System。用真实 513 MiB APFS 样本模拟制卷交接，重启后发布 EFI 和双 GPT。实物 U 盘冷启待验。", "./milestones.md#全尺寸离线安装与引导修复"],
   "repair": ["QEMU", "把模拟盘整个 512 MiB ESP 置零后，从全尺寸安装盘恢复，EFI 摘要与原件一致，System 和 APFS Data 全量比对通过。另测 512 B、4Kn 目标系统损坏时零写入。", "../scripts/50-verify/verify-qemu-release-media.py"],
-  "media-tool": ["主机制盘", "macOS 从同一 ZIP 生成三种维护盘并复核，断网 Linux 生成的联网盘摘要相同。实体写入、Windows 和原厂 UEFI 冷启待验。", "../scripts/lib/installer_media.py"],
-  "slot-migration": ["宿主", "固定 FAT 目录时间后，同版独立双槽 ESP、安装盘和修复盘中的启动镜像逐字节一致，三份 192 MiB 更新载荷一致。实机迁移前还需外部救援和设备身份验证。", "../scripts/lib/boot_slot_media.py"],
+  "media-tool": ["主机制盘", "历史实测中，macOS 用当时的同一份安装器生成三种维护盘并复核，断网 Linux 生成的联网盘摘要相同。实体写入、Windows 和原厂 UEFI 冷启待验。", "../scripts/lib/installer_media.py"],
+  "slot-migration": ["宿主", "固定 FAT 目录时间后，同版独立双槽 ESP、安装盘和修复盘中的启动镜像逐字节一致，三份 192 MiB 更新载荷一致。实机仍需核对外部救援和设备身份。", "../scripts/lib/boot_slot_media.py"],
   "candidate": ["QEMU", "外部维护盘已将 B 槽写入并发布为候选，合计写入 192 MiB 和一个状态页。版本及摘要错配均零写入。", "../scripts/50-verify/verify-qemu-slot-update.py"],
   "receipt": ["QEMU", "8 次冷启覆盖单回执、错误 boot_id 和两份匹配回执。模拟用户态回执后，候选 B 晋升并持续启动。", "../scripts/50-verify/verify-qemu-slots.py"],
   "power-loss": ["QEMU", "三次试启动未确认后回到 A。已覆盖状态页撕裂、刷新失败和手动切换。实体断电与十次登录待验。", "../firmware/loader/boot_slots.c"],
   "installer-ui": ["实现", "新增双盘选择、分段进度和结果页。J3、UFS0 分别确认，结果页显示操作对象、状态与下一步。已有单盘虚拟键鼠操作记录，双盘交互待验。", "../firmware/recovery/menu.c"],
-  "driver-update": ["QEMU", "通过外部 Recovery 更新 B 槽、试启动、配对回执、手动回退再冷启 A。系统、活动槽和 Data 逐字节核对。", "../firmware/recovery/slot_media.c"],
+  "driver-update": ["QEMU 历史实测", "通过外部 Recovery 更新 B 槽、试启动、配对回执，手动选择 A 槽后冷启。系统、活动槽和 Data 逐字节核对。", "../firmware/recovery/slot_media.c"],
   "tcp": ["QEMU 通过", "UFS 4096 B 与 NVMe 512 B 分别完成首装 2,166 条，更新、修复、重置各 2,165 条记录。两类虚拟盘均拒绝从更新通道提交重置请求。", "./milestones.md#qcommacos-installer-统一交付"],
-  "cli": ["实现", "一次构建 release。安装器提供交互向导，install、update、repair 和 reset 接受 --storage 与 --transport。", "../scripts/lib/build_cli.py"],
+  "cli": ["主机命令", "install、update、repair 和 reset 接受 --storage 与 --transport。download --source PATH_OR_URL 可加 --output DIR。首装和制作完整盘用 --media 指向本地 IPSW、三份已展开 DMG 所在目录或同版原始 IMG。同版更新、重置、修复和导出 EFI 工具无需重新下载系统。", "../scripts/lib/build_cli.py"],
   "geometry": ["主机与 QEMU", "UFS 样本共 67,108,877 个 4 KiB 块，备 GPT 位于 LBA 67,108,876。NVMe 六组几何完成 18 次 DarwinBoot 交权。双盘互换启动顺序时另一盘的 EFI 和日志摘要一致。", "./milestones.md#双介质通用安装包与动态分区"],
   "transaction": ["TLA+ 通过", "StorageInstall 探索 14,056 个不同状态。首装提交 System、交接页、EFI、备 GPT 和主 GPT。更新与修复保持 Data，模式 4 独立提交重置请求。", "../specs/tla/StorageInstall.tla"],
   "identify": ["实现", "J3 检查控制器和 NSID，UFS 要求 LUN 0 路径、4 KiB 逻辑块及卡身份。换盘会使当前选择失效。", "../firmware/recovery/ufs_target.h"],

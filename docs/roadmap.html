@@ -416,7 +416,7 @@ dialog .eBody { font-size:12px }
 
 // 每项只归属一个交付域。编号固定；负责人、日期和验收记录独立保存。
 const lanes = [
-  ["OS", "启动与发布", "启动链、版本交付和系统回退"],
+  ["OS", "启动与发布", "启动链、版本交付和同版修复"],
   ["FS", "存储与恢复", "工作文件、容量、写回和中断恢复"],
   ["ID", "身份与安全", "账户、权限和个人数据保护"],
   ["NET", "网络与时间", "物理网卡、路由、系统时间和网络服务"],
@@ -452,45 +452,43 @@ const evidence = {
   boot: {
     title: "UFS 与 NVMe 通用安装和恢复",
     kind: "部分验证",
-    fact: "QcomMacos Installer 统一安装、固件维护、制盘与重置。UFS 和 J3 按实盘容量动态分区，板端快速格式化 Data。",
-    gap: "V2 仍需在实体盘完成空盘首装、板端建账、EFI 修复与保留 Data 更新。",
-    command: "./unixnu build release\n./unixnu install --storage ufs --transport cable --dry-run",
-    result: "Installer 在 macOS 和断网 Linux 独立运行。三种维护盘与三个 EFI 导出均经核对。历史实测覆盖 UFS 线刷、SN530 有线安装和独立冷启。",
-    refs: ["双介质发行包|./milestones.md#双介质通用安装包与动态分区", "UFS 真机线刷|./milestones.md#ufs-正式-usb-c-线刷", "GPT v3 真机首装|./milestones.md#gpt-v3-真机首装与冷启动登录", "GPT v2 空盘实测|./milestones.md#空盘首次安装", "发布与救援操作|../README.md", "发布包核验|../scripts/lib/storage_kit.py"]
+    fact: "release 和 os-package 默认只发布 QcomMacos-Installer.pyz、release.json 和 SHA256SUMS。主机应用内置板端启动与恢复组件。中文向导可从 Apple 官方 26C5035r IPSW 获取系统，或导入本地 IPSW、三份已展开的 DMG 所在目录或同版原始 IMG。新板线刷先在主机准备系统，再提示进入 9008。UFS 和 J3 按实盘容量分区，板端创建 APFS Data。",
+    gap: "待核对在线获取、本地导入和同版缓存复用。V2 仍需在实体盘完成空盘首装、板端建账、EFI 修复与保留 Data 更新。",
+    command: "./unixnu build release\ncd ./out/install\npython3 -I -B QcomMacos-Installer.pyz\npython3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport cable --source apple --dry-run",
+    result: "独立运行 .pyz、unixnu installer 和 unixnu install 三条入口的 UFS 线刷预演一致。用本地两份镜像和 Apple 在线 App 组装的系统匹配整镜摘要。历史真机记录覆盖 UFS 线刷、SN530 有线安装和独立冷启。",
+    refs: ["系统来源与缓存|../README.md#获取和复用系统", "双介质发行包|./milestones.md#双介质通用安装包与动态分区", "UFS 真机线刷|./milestones.md#ufs-正式-usb-c-线刷", "GPT v3 真机首装|./milestones.md#gpt-v3-真机首装与冷启动登录", "GPT v2 历史实测|./milestones.md#空盘首次安装", "发布与救援操作|../README.md", "发布包核验|../scripts/lib/storage_kit.py"]
   },
   counter: {
     title: "GPT v3 连续冷启动回执已配对",
     kind: "部分验证",
-    fact: "GPT v2 真机冷启时 EFI 接受前一轮代号，计数归零并复用原 Data。将 DarwinBoot 临时移出加载路径，连续 3 次冷启失败，第 4 次自动进入 USB Fastboot。从宿主回刷驱动并复核 SHA-256 通过。",
+    fact: "历史实测中，GPT v2 真机冷启时 EFI 接受前一轮代号，计数归零并复用原 Data。将 DarwinBoot 临时移出加载路径，连续 3 次冷启失败，第 4 次自动进入 USB Fastboot。从宿主回刷驱动并复核 SHA-256 通过。",
     gap: "装机时使用串口观察和输入。还需断开调试连接，连续 10 次冷启，在同一账户下用实体键鼠登录。",
     command: "make verify-resident-capture READBACK_CAPTURE=build/commissioning/readback-2 PREVIOUS_CAPTURE=build/commissioning/readback-1 CAPTURE_EXPECT=resume",
     result: "GPT v3 装机版 0f6b32f0 → 0f6b32f1，分别在上电后 52.04 秒和 33.95 秒收到回执。第二轮接受前一轮回执，原生卷身份一致，两轮写错误均为零。",
     refs: ["引导计数|../firmware/loader/qcom_macos_start.c", "内核回执|../board/package/QcomMacosBootHealth.h", "连续启动|../scripts/50-verify/verify-resident-capture.py", "启动模型|../specs/tla/BootPipelineLifecycle.tla"]
   },
-  rollback: {
-    title: "升级中断与版本回退已在虚拟盘复现", kind: "部分验证",
-    fact: "两版的 GPT、根镜像和 Data 身份一致。在首个不同的 4 KiB 块中断写入后恢复 A，再切换到 B 并回退到 A。四次回读含合成标记的 Data 窗口，摘要完全一致。",
-    gap: "专盘上还需逐版登录同一账户，核对实际文件、权限及设置，并记录中断后的恢复耗时。",
-    command: "UPGRADE_BASELINE=baseline-v3 ./unixnu build rehearse-esp-upgrade --backend host",
-    result: "A 为补齐内存参数的 d11350a，B 为 d6b4afd。覆盖同一根镜像上的 ESP 切换。",
-    refs: ["回退记录|./milestones.md","演练脚本|../scripts/50-verify/rehearse-ufs-install.py"]
+  espUpdate: {
+    title: "历史实测 · 同一根镜像的 ESP 写入中断", kind: "部分验证",
+    fact: "虚拟盘 A 为补齐内存参数的 d11350a，B 为 d6b4afd。两版的 GPT、根镜像和 Data 身份一致。在首个不同的 4 KiB 块中断写入后恢复 A，再完成 A → B → A。四次回读含合成标记的 Data 窗口，摘要完全一致。",
+    gap: "同版更新和 EFI 修复还需在专盘登录同一账户，核对实际文件、权限及设置，并记录中断后的恢复耗时。",
+    refs: ["历史实测|./milestones.md#启动与发布","同版维护|./storage-installation.md#通用首装与同版维护"]
   },
   data: {
     title: "个人账户、权限和大文件跨冷启动保留",
     kind: "部分验证",
     fact: "GPT v3 的 APFS 直接管理 Data。在 SN530 上容量 493,929,627,648 字节，在原 UFS 上容量 109,804,781,568 字节。启动时核对 NXSB、容器 UUID 和事务号。",
     gap: "SN530 已通过追加、重命名、删除和 448 GiB 高位偏移的断电复核。仍需在隔离副本演练写入中断恢复。",
-    command: "make ufs-layout\npython3 -B scripts/50-verify/test_ufs_sparse_installer.py",
+    command: "./unixnu layout --storage ufs --disk 4096:31246336\n./unixnu layout --storage nvme --disk 512:1000215216",
     result: "一小时 236 轮逐字节比对通过。更新装机 EFI 后，追加 13 字节并改名的文件仍为编号 88562、UID 501、权限 0640。SHA-256 与删除结果复核通过。稀疏文件逻辑长度 481,037,385,728 字节，占用 1 MiB。",
-    refs: ["常驻回读|../scripts/50-verify/verify-resident-capture.py", "持久布局|../scripts/lib/ufs_layout.py", "登录实测|./milestones.md"]
+    refs: ["常驻回读|../scripts/50-verify/verify-resident-capture.py", "动态布局|../scripts/lib/storage_geometry.py", "登录实测|./milestones.md"]
   },
   account: {
     title: "板端建账、Secure Token 与改密", kind: "部分验证",
     fact: "已在板端完成建账和首次设密。NVMe 装机版修正了用户认证请求误计入设备失败次数的问题。同卷冷启动后用密码进入 Finder，UID 501，Secure Token 已启用。",
     gap: "继续核对管理员授权弹窗、改密与登录钥匙串，并跟踪高写入量下的 NVMe 失联。独立用户密钥袋与 FileVault 仍需验证。",
-    command: "python3 -I -B ./out/install/QcomMacos-Installer.zip install --storage ufs --dry-run\npython3 -B scripts/50-verify/test_qcom_macos_keystore_fv.py",
-    result: "旧版首次建账交接使设备失败数从 0 升至 4，恢复时升至 5。保卷修复后稳定在 5。新卷 0f3fa677 与 0f3fa678 两轮完成 2 次断电后登录、10 次锁屏解锁、3 次注销重登，设备与目录失败数均为 0。",
-    refs: ["账户锁定实测|./milestones.md#nvme-账户锁定与密钥袋归属","装机诊断|./desktop-graphics-session.md#nvme-登录诊断","GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","板端制卷首装|../scripts/lib/storage_kit.py","KeyStore FV 服务|../board/package/QcomMacosKeyStoreEvents.cpp","GPT v2 改密实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_qcom_macos_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
+    command: "python3 -I -B ./out/install/QcomMacos-Installer.pyz install --storage ufs --dry-run\npython3 -B scripts/50-verify/test_qcom_macos_keystore_fv.py",
+    result: "历史实测中，首次建账交接使设备失败数从 0 升至 4，恢复时升至 5。保卷修复后稳定在 5。新卷 0f3fa677 与 0f3fa678 两轮完成 2 次断电后登录、10 次锁屏解锁、3 次注销重登，设备与目录失败数均为 0。",
+    refs: ["账户锁定实测|./milestones.md#nvme-账户锁定与密钥袋归属","装机诊断|./desktop-graphics-session.md#nvme-登录诊断","GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","板端制卷首装|../scripts/lib/storage_kit.py","KeyStore FV 服务|../board/package/QcomMacosKeyStoreEvents.cpp","GPT v2 改密历史实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_qcom_macos_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
   },
   lan: {
     title: "NVMe 装机版登录前自动连接千兆有线网络", kind: "真机通过",
@@ -561,19 +559,19 @@ function task(id, name, requires, source, action, checks) {
 
 task("OS-1", "专盘安装与救援", "", "nvme boot counter",
   "核对 GPT v3 安装介质和目标盘容量，复现正常冷启、引导组件缺失、USB Fastboot 救援及恢复后的启动回执。", [
-  "核对目标盘身份、主备 GPT 和发布包清单，分别验证板上复用和空盘写入。",
+  "核对目标盘身份、主备 GPT 和发布清单，验证在线与本地来源的系统摘要一致，再分别验证 EDL 首装用 --source installed 复用同版系统和空盘写入。",
   "从物理关机上电进入登录窗口，记录镜像、内核、盘身份和显示输出。",
   "演练一次启动失败，从独立救援介质恢复可启动版本，记录恢复耗时。"]);
 task("OS-2", "无人值守冷启动", "OS-1 FS-1 ID-1 PM-1", "counter boot",
   "在独立盘逐轮对照预引导日志、启动计数和 QBH1 回执。确认首次初始化后均复用同一 Data，逐次验证登录窗口和实体键鼠。", [
   "移除宿主线、串口注入和限时重启，10 次冷启动均到登录页，尤其核对第 4 次。",
   "每次均可用同一账户进入桌面，记录启动耗时和成功回执。",
-  "在专用测试盘模拟连续失败，按设计进入救援并恢复；正常启动不触发误回退。"]);
-task("OS-3", "升级与版本回退", "OS-2 FS-3 ID-2", "rollback boot data",
-  "保留已知良好内核、启动参数、信任清单、根镜像及 GPT v3 分区信息。用候选构建验证升级、回切及中断恢复。", [
-  "版本 A 升至 B，再回到 A，三次均可登录；文件、权限、用户设置一致。",
-  "在副本上中断一次升级，旧版本可启动且工作文件无损。",
-  "记录升级前检查、恢复入口和实耗。无法兼容旧数据的版本停留在测试盘。"]);
+  "在专用测试盘模拟连续失败，核对救援入口和修复后的启动回执。正常启动时直接进入系统。"]);
+task("OS-3", "同版更新与修复", "OS-2 FS-3 ID-2", "espUpdate boot data",
+  "用同版安装器验证内核与驱动更新、EFI 修复和写入中断恢复，核对 GPT v3、System 与 Data 身份。", [
+  "更新前、更新后和修复后三次均可登录，文件、权限和用户设置一致。",
+  "在副本上中断一次 EFI 更新，经同版修复后可启动且工作文件无损。",
+  "记录更新前检查、恢复入口和实耗。核对两份 GPT、System 和 APFS 容器身份。"]);
 task("OS-4", "容器与构建环境", "OS-1 APP-1", "boot apps",
   "若工作依赖本机容器、虚拟机或自举构建，先核验虚拟化支持、镜像架构和 SDK。按必用软件清单验证实际环境。", [
   "需要的虚拟机或容器可启动、联网、挂载工作目录，重启后卷数据一致。",
@@ -583,14 +581,14 @@ task("FS-1", "三次启动写回", "OS-1", "nvme data boot",
   "用独立测试盘的持久 Data，记录容器 UUID、事务号和写入计数。首启写文件，第二启修改并同步，第三启读回修改。", [
   "第 2 次冷启读到首版文件，修改、改名和删除后同步并关机。",
   "第 3 次冷启校验新版哈希、删除结果、文件属主和同一卷标识；没有退回空白卷。",
-  "在隔离副本上确认升级遇到旧版 GPT、错误容量或损坏的 NXSB 时拒绝写入。"]);
-task("FS-2", "容量与数据迁移", "FS-1 APP-1", "data pm",
-  "按软件、项目、构建缓存和临时文件测算容量。以当前系统盘实测的 Data 容量为基准，评估迁移、空间余量与内存代价。", [
-  "迁移测试账户与样本文件，校验哈希、权限、扩展属性和资源叉。",
+  "在隔离副本上确认更新遇到 GPT 不匹配、容量错误或 NXSB 损坏时拒绝写入。"]);
+task("FS-2", "工作区容量与文件校验", "FS-1 APP-1", "data pm",
+  "按软件、项目、构建缓存和临时文件测算容量。以当前系统盘实测的 Data 容量为基准，评估空间余量与内存代价。", [
+  "用测试账户写入并读回样本文件，校验哈希、权限、扩展属性和资源叉。",
   "装完必需应用并完成一次干净构建或等量文件任务，工作区仍有至少 25% 余量。",
   "空间不足时给出可见错误，清出空间后可继续保存并重启。"]);
 task("FS-3", "写入中断与恢复", "FS-2 ID-2", "data account",
-  "在隔离副本上模拟安装中断、APFS 同步失败与升级时掉电。验证损坏状态可识别，恢复后能继续使用同一工作集。", [
+  "在隔离副本上模拟安装中断、APFS 同步失败与 EFI 更新时掉电。验证损坏状态可识别，恢复后能继续使用同一工作集。", [
   "在 Data 有效区写入或 NXSB 提交前中断，重启拒绝挂载半成品，重新安装可完成。",
   "写入或同步失败时返回明确错误，已提交数据的摘要和权限可复核。",
   "在测试副本执行 3 次不同写入时点的中断恢复，已确认同步的数据零丢失。"]);
@@ -723,7 +721,7 @@ for (let n = 1; n <= 3; n++) {
   const gate = [
     ["同版实装验证", "boot data account lan", "把已验证组件合到同一份专用盘候选镜像，保存可复现的构建说明与完整试装记录。", [
       "同一内核完成首次设置、有线联网、实体输入和写盘，安装包校验及救援入口可用。",
-      "记录版本、启动标签、设备身份与各项失败的回退方式，核查当前分区与发布清单一致。"]],
+      "记录版本、启动标签、设备身份与各项故障的恢复方式，核查当前分区与发布清单一致。"]],
     ["独立工作 2 小时", "boot data lan display", "拔掉 UART 和宿主控制线，独立上电、登录、收发文件，再关机复开。", [
       "使用个人账户连续工作 2 小时，网络、声音、中文输入和外部存储同时可用。",
       "冷启动后文件与窗口状态可复核，调试宿主干预 0 次。"]],
@@ -734,10 +732,10 @@ for (let n = 1; n <= 3; n++) {
   task("RUN-" + n, gate[0], ids.join(" "), gate[1], gate[2], gate[3]);
 }
 task("RUN-4", "连续 7 天主力试用", "RUN-3", "boot data account apps",
-  "锁定候选镜像，在可回切旧工作机的前提下，连续 7 天使用 Q8B。至少包含 5 个完整工作日，记录每天的任务、异常和实际换机原因。", [
+  "锁定候选镜像，连续 7 天使用 Q8B。至少包含 5 个完整工作日，记录每天的任务、异常和实际换机原因。", [
   "同一候选版本连续 7 天，至少 5 个工作日各使用 8 小时。每日关键任务完成率 100%。",
   "数据丢失、整机崩溃、无法登录、被迫换机、宿主救场均为 0 次；所有勾选的刚需都可用。",
-  "冷启动核对最后一次保存结果，确认当前版本、未解决的小问题和回退点。出现严重故障即回切旧机，修复后重新计时。"]);
+  "冷启动核对最后一次保存结果，记录当前版本和未解决的问题。出现严重故障时暂停试用，修复后重新计时。"]);
 
 const el = id => document.getElementById(id);
 const byId = new Map(tasks.map(t => [t.id, t]));
@@ -752,7 +750,7 @@ const format = "q8b-daily-1";
 const builtIn = JSON.parse(el("seed").textContent);
 const storeKey = format + "-" + baseline + "-" + (builtIn?.edition || "default");
 const startingNotes = {
-  "OS-1":"统一 Installer 按实盘计算分区，三种 USB 维护盘按需生成。待实机验证新版安装、登录、同版修复和重置。",
+  "OS-1":"QcomMacos-Installer.pyz 按需生成三种 USB 维护盘。空盘首装和制作完整盘可复用 download 缓存。安装预演不联网、不写盘。同版更新、修复和重置无需重新下载系统。待实机验证首装、登录、修复和重置。",
   "OS-2":"0f6b32f0 与 0f6b32f1 回执配对通过。还需断开调试连接做 10 次实体键鼠冷启登录。",
   "FS-1":"SN530 上 0f2e0caa → 0f2e0cac → 0f3e4c78 跨断电复核通过。原样本、改名后文件和高偏移内容均匹配，删除结果保留。",
   "FS-4":"SN530 经 ASM1182 已通过 10 次冷启、EFI 更新、密码登录、1 小时 236 轮文件比对及 448 GiB 偏移复核。温度采样在返回 UEFI 后进行。直连拓扑和负载中温度仍待实测。",
@@ -1130,8 +1128,8 @@ function help(){
     <p>P0 解决独立启动和基本工位，P1 完成日用交付和整机稳定性，P2 由个人需求决定。阶段可以交叠，勾选的按需项升为 P1。阶段数字表示交付次序，目标日期由负责人填写。</p>
     <h3>每次合入都要有可复核结果</h3>
     <p>在任务里填版本、试验编号、样本与结果。失败时标为受阻，记录首个差异和下一项区分实验。核心前置项退回会使相关已验收项转为待复核。TLA+ 用于审查状态和恢复逻辑，最终结论取自实机。</p>
-    <h3>共享与回退</h3>
-    <p>用 JSON 交换整份排期，用 HTML 保存带记录的快照，用 Markdown 分派本轮工作。保留上一份导出，导入采用整份替换。遇到数据损坏、无法登录或关键工作中断，先回切已知可用环境，保留脱敏证据后再复测。</p>`);
+    <h3>共享与记录</h3>
+    <p>用 JSON 交换整份排期，用 HTML 保存带记录的快照，用 Markdown 分派本轮工作。保留上一份导出，导入采用整份替换。遇到数据损坏、无法登录或关键工作中断，保留脱敏证据后再复测。</p>`);
 }
 function download(name,mime,content) {
   const url=URL.createObjectURL(new Blob([content],{type:mime}));

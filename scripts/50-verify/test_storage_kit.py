@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -16,14 +17,16 @@ with patch.object(sys, "path", [str(SCRIPTS / "lib"), str(SCRIPTS / "30-storage"
     import cable_fastboot
     import storage_edl
     import storage_kit as kit
-    import ufs_sparse
     from recovery_content import SystemReader
     builder = importlib.import_module("build-storage-kit")
+    SYSTEM_RECIPE = builder.system_recipe("26C5035r")
 
 
 class KitTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cache = self.root / "cache"
+        self.enterContext(patch.dict(os.environ, QCOM_MACOS_CACHE_DIR=str(self.cache), QCOM_MACOS_SYSTEM_URL=""))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.archive = self.root / kit.KIT
         self.esp = b"clean EFI"
@@ -38,7 +41,7 @@ class KitTests(unittest.TestCase):
         self.info = dict(format=kit.FORMAT, board="RadxaQ8B", reset_sha256="cd" * 32,
                          storage=list(kit.MEDIA), transports=["tcp", "edl", "cable"],
                          layout_version=3, system_build="26C5035r", data_mode="on-board",
-                         system=dict(sha256=kit.IMAGE_SHA256, bytes=kit.SYSTEM_BYTES),
+                         system=SYSTEM_RECIPE,
                          sha256={name: hashlib.sha256(data).hexdigest() for name, data in self.contents.items()})
 
     def bundle(self):
@@ -50,12 +53,13 @@ class KitTests(unittest.TestCase):
     def invoke(self, *words):
         kit.run(self.archive, kit.arguments(list(words)))
 
-    def test_verify_distinguishes_a_standalone_zip_from_empty_disk_media(self):
+    def test_verify_distinguishes_a_standalone_pyz_from_empty_disk_media(self):
         self.bundle()
         with redirect_stdout(io.StringIO()) as report, patch.object(kit, "export_reset") as extract:
             self.invoke("verify")
         self.assertEqual(extract.call_args.kwargs["expected"], self.info["reset_sha256"])
-        self.assertIn("空盘首装还需要同版 System XZ", report.getvalue())
+        self.assertIn("安装器和 Apple 系统来源清单", report.getvalue())
+        self.assertFalse(self.cache.exists())
 
     def test_maintenance_uses_clean_efi_without_media_or_first_boot(self):
         del self.contents[kit.HANDOFF]
@@ -75,25 +79,58 @@ class KitTests(unittest.TestCase):
                         self.invoke(action, "--storage", storage, "--transport", transport, "--yes")
                         self.assertEqual(call.call_args.args, (storage, action))
 
-    def test_only_edl_can_reinstall_without_xz(self):
-        # An explicit path must fail at the missing file, with a valid index.
-        frames = len(range(0, kit.SYSTEM_BYTES, ufs_sparse.FRAME))
-        segments = len(range(0, kit.SYSTEM_BYTES, ufs_sparse.CHUNK))
-        self.info["system"].update(format=ufs_sparse.FORMAT, frame_bytes=ufs_sparse.FRAME,
-                                   lengths=[100] * frames, segments=["00" * 32] * segments,
-                                   compressed_bytes=frames * 100 + 80, header_bytes=80,
-                                   compressed_sha256="01" * 32, records=frames, zero_bytes=0, crc32=0)
+    def test_only_edl_can_explicitly_reuse_the_installed_system(self):
         self.bundle()
-        with patch.object(kit, "materialize") as stage, patch.object(kit, "_edl_tool") as usb:
+        with patch.object(kit, "materialize") as stage, patch.object(kit, "_usb") as usb:
             for transport in ("cable", "tcp"):
-                with self.assertRaisesRegex(ValueError, "simg.xz"):
-                    self.invoke("install", "--storage", "ufs", "--transport", transport)
+                with self.assertRaisesRegex(ValueError, "installed"):
+                    self.invoke("install", "--storage", "ufs", "--transport", transport, "--source", "installed")
             with self.assertRaises(FileNotFoundError):
-                self.invoke("--install", "--media", str(self.root / "missing.xz"), "--yes")
+                self.invoke("install", "--storage", "ufs", "--media", str(self.root / "missing.ipsw"), "--yes")
             stage.assert_not_called()
-            self.invoke("--install")
+            self.invoke("install", "--storage", "ufs", "--source", "installed", "--yes")
             self.assertIsNone(stage.call_args.kwargs["session"])
-            usb.assert_not_called()
+            self.assertIsNone(usb.call_args.args[2])
+
+    def test_preview_only_describes_the_source_and_validates_the_disk(self):
+        self.bundle()
+        with patch.object(kit.installer_system, "prepare") as prepare, patch.object(kit, "_unpack") as unpack, \
+                redirect_stdout(io.StringIO()) as report:
+            self.invoke("install", "--storage", "ufs", "--dry-run")
+            self.invoke("install", "--storage", "nvme", "--transport", "cable", "--source", "apple")
+            self.invoke("install", "--storage", "ufs", "--tcp", "192.0.2.4", "--disk", "4096:16777239:" + "ab" * 32)
+            self.assertIn("Apple IPSW", report.getvalue())
+            self.assertIn("backup GPT LBA=16777238", report.getvalue())
+            with self.assertRaisesRegex(ValueError, "disk"):
+                self.invoke("install", "--storage", "nvme", "--tcp", "192.0.2.4", "--disk", "wrong")
+            prepare.assert_not_called()
+            unpack.assert_not_called()
+        self.assertFalse(self.cache.exists())
+
+    def test_wizard_prepares_apple_system_before_requesting_usb(self):
+        self.info["transports"] = ["cable"]
+        self.bundle()
+        events = []
+
+        def prepare(source, info, **kwargs):
+            self.assertEqual(source, info["system"]["ipsw"]["url"])
+            events.append("prepare")
+            return self.root / "prepared.img"
+
+        def discover():
+            events.append("discover")
+            return dict(edl=["0x01230000"], usb=[], warnings=[])
+
+        with patch("builtins.input", side_effect=["1", "1", "1", "1", "y"]), \
+                patch.object(kit.sys, "platform", "linux"), patch.object(kit.installer_system, "prepare", prepare), \
+                patch.object(kit.installer_ui, "discover", discover), patch.object(kit, "SystemReader") as reader, \
+                patch.object(kit, "materialize"), patch.object(kit, "_usb") as usb:
+            kit.run(self.archive, None)
+            self.assertEqual(events, ["prepare", "discover"])
+            reader.assert_called_once_with(self.root / "prepared.img")
+            self.assertIs(usb.call_args.args[2], reader.return_value)
+            self.assertTrue(usb.call_args.args[0].yes)
+            self.assertEqual(usb.call_args.args[0].location, "0x01230000")
 
     def test_wrong_index_or_changed_efi_fails_before_transport(self):
         self.contents[kit.INDEX] = bytes(len(self.index))
@@ -120,15 +157,13 @@ class KitTests(unittest.TestCase):
                 self.assertIsNone(plan.call_args.kwargs["system"])
             network.assert_not_called()
 
-    def test_cable_streams_compressed_system_from_an_interrupted_batch(self):
+    def test_cable_streams_prepared_system_from_an_interrupted_batch(self):
         source = self.root / "system.img"
         piece = 4096
         raw = b"A" * piece + bytes(piece) + b"C" * piece
         source.write_bytes(raw)
-        compressed = self.root / "system.xz"
         sha = hashlib.sha256(raw).hexdigest()
-        index = ufs_sparse.pack(source, compressed, sha, workers=1)
-        reader = SystemReader(compressed, size=len(raw), expected_sha256=sha, index=index)
+        reader = SystemReader(source, size=len(raw), expected_sha256=sha)
         table = self.root / kit.INDEX
         table.write_bytes(b"".join(hashlib.sha256(raw[n:n + piece]).digest() for n in range(0, len(raw), piece)))
         sent = []
@@ -168,15 +203,20 @@ class KitTests(unittest.TestCase):
 
     def test_download_does_not_unpack_efi_or_discover_targets(self):
         self.bundle()
-        with patch.object(kit, "acquire") as get, patch.object(kit, "_unpack") as unpack:
-            self.invoke("download", "--source", "https://example.invalid/system.xz")
-            self.assertEqual(get.call_args.args[:2], ("https://example.invalid/system.xz", self.root / kit.SYSTEM))
+        with patch.object(kit.installer_system, "prepare") as get, patch.object(kit, "_unpack") as unpack:
+            self.invoke("download")
+            self.assertEqual(get.call_args.args[0], self.info["system"]["ipsw"]["url"])
+            self.assertEqual(get.call_args.kwargs["output"], self.cache)
+            self.invoke("download", "--source", "original.ipsw", "--output", "chosen")
+            self.assertEqual(get.call_args.args[0], Path("original.ipsw"))
+            self.assertEqual(get.call_args.kwargs["output"], Path("chosen"))
             unpack.assert_not_called()
 
     def test_publisher_records_only_stable_public_download_paths(self):
-        url = "https://example.invalid/os/system.simg.xz"
-        self.assertEqual(builder.published_url(url), url)
-        for bad in (url + "?query=1", "file:///tmp/my.xz", "https://name@example.invalid/a.xz"):
+        apple = self.info["system"]["ipsw"]["url"]
+        self.assertEqual(builder.published_url(apple), apple)
+        for bad in (apple + "?query=1", "file:///local.ipsw", "https://name@apple.com/a.ipsw",
+                    "https://example.invalid/test.ipsw", "https://updates.cdn-apple.com/path"):
             with self.assertRaises(ValueError):
                 builder.published_url(bad)
 

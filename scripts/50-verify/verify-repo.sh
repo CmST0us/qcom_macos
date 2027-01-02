@@ -52,7 +52,7 @@ def check_file(p: Path):
         return
     if milestone_pat.search(rel):
         bad.append(f"{rel}: forbidden milestone token in repository path")
-    if p.suffix in {".bin", ".o", ".a", ".efi", ".img", ".dmg", ".pyc", ".jar", ".zip"}:
+    if p.suffix in {".bin", ".o", ".a", ".efi", ".img", ".dmg", ".pyc", ".jar", ".zip", ".pyz"}:
         return
     try:
         text = p.read_text(encoding="utf-8")

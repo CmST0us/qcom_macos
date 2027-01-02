@@ -188,7 +188,7 @@ def _execute(target, plan: Plan, system, progress):
             raise ValueError(f"Installed System differs at LBA {mismatch}. EFI {plan.action} requires the same build.")
         if system is None:
             raise ValueError(f"Installed System differs at LBA {mismatch}. "
-                             "Supply the matching System XZ image to install.")
+                             "Select Apple or supply matching local media to install.")
         _program(target, plan, batch)
 
     plan.check_inputs()
@@ -229,7 +229,7 @@ def _target(storage, inputs, edl, loader, location, work, progress):
 
 def deploy(storage: str, action: str, *, esp: Path, system: SystemReader | None, digests: bytes,
            edl: Path, loader: Path, location, work: Path, progress=print) -> dict:
-    """按计划部署后复位。首装缺少 XZ 时，盘上 System 必须逐片匹配才能发布 EFI 和 GPT。"""
+    """按计划部署后复位。原位重装须逐片匹配 System 才能发布 EFI 和 GPT。"""
     if action not in ACTIONS:
         raise ValueError("Expected install, update, repair or reset")
     inputs = {esp: _revision(esp)}

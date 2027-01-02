@@ -111,13 +111,10 @@ class GraphTests(unittest.TestCase):
         engine = Engine(self.cache, Runner(plan))
         directory = task.outputs[0].parent
         directory.mkdir(parents=True)
-        old = directory / "Q8B-Recovery-USB.zip"
-        old.write_bytes(b"previous writer")
         unrelated = directory / "user.zip"
         unrelated.write_bytes(b"user data")
         with redirect_stdout(io.StringIO()):
             engine.process([task])
-            self.assertFalse(old.exists())
             self.assertEqual(unrelated.read_bytes(), b"user data")
             for name in ("recovery_usb.py", "release_names.py", "write-recovery-usb.py"):
                 self.assertEqual(engine.process([task])[task.name], [])
@@ -137,7 +134,7 @@ class GraphTests(unittest.TestCase):
             "recovery-media": "QcomMacos-RadxaQ8B-RecoveryInstall.img",
             "recovery-rescue": "QcomMacos-RadxaQ8B-RecoveryRepair.img",
             "recovery-minimal": "QcomMacos-RecoveryNetwork.img",
-            "os-package": "QcomMacos-Installer.zip",
+            "os-package": "QcomMacos-Installer.pyz",
         }
         for task, filename in expected.items():
             with self.subTest(task=task):
@@ -253,7 +250,7 @@ class GraphTests(unittest.TestCase):
 
     def test_recovery_source_replaces_only_the_disk_raw_dependency(self):
         for name, source in (("recovery-rescue", "saved/SYSTEM.IDX"), ("recovery-media", "segments"),
-                             ("recovery-media", "external.simg.xz")):
+                             ("recovery-media", "external.img")):
             with self.subTest(name=name, source=source):
                 options = {"QCOM_MACOS_INPUT_RELEASE": "saved", "QCOM_MACOS_RECOVERY_SOURCE": source}
                 plan = Plan({name}, options)
@@ -302,27 +299,26 @@ class GraphTests(unittest.TestCase):
 
     def test_install_exports_the_index_for_selected_repair_targets(self):
         options = {"QCOM_MACOS_OUT_DIR": str(self.work), "QCOM_MACOS_BACKEND": "docker",
-                   "QCOM_MACOS_RECOVERY_SOURCE": "external.simg.xz"}
+                   "QCOM_MACOS_RECOVERY_SOURCE": "external.img"}
         plan = Plan({"recovery-media", "recovery-rescue", "recovery-reset"}, options)
         install = plan.recipes["recovery-media"]
         index = self.work / "recovery/install/SYSTEM.IDX"
         self.assertIn(index, install.outputs)
-        self.assertIn(Path("external.simg.xz"), install.inputs)
+        self.assertIn(Path("external.img"), install.inputs)
         for name in ("recovery-rescue", "recovery-reset"):
             task = plan.recipes[name]
             self.assertIn("recovery-media", task.dependencies)
             self.assertLess(plan.tasks.index(install), plan.tasks.index(task))
             self.assertEqual(task.command[-2:], ("--source", str(index)))
-            self.assertTrue({index, Path("external.simg.xz"), Path("external.simg.json")}.isdisjoint(task.inputs))
+            self.assertTrue({index, Path("external.img")}.isdisjoint(task.inputs))
             standalone = Plan({name}, options).recipes[name]
             self.assertNotIn("recovery-media", standalone.dependencies)
-            self.assertIn(Path("external.simg.xz"), standalone.inputs)
-            self.assertIn(Path("external.simg.json"), standalone.inputs)
+            self.assertIn(Path("external.img"), standalone.inputs)
         command, _ = Runner(plan).command(plan.recipes["recovery-reset"], preview=True)
         self.assertEqual(command[-2:], ["--source", "/workspace/out/recovery/install/SYSTEM.IDX"])
 
     def test_recovery_source_keeps_raw_inputs_only_for_the_wired_kit(self):
-        options = {"QCOM_MACOS_INPUT_RELEASE": "saved", "QCOM_MACOS_RECOVERY_SOURCE": "external.simg.xz",
+        options = {"QCOM_MACOS_INPUT_RELEASE": "saved", "QCOM_MACOS_RECOVERY_SOURCE": "external.img",
                    "QCOM_MACOS_RECOVERY_DATA": "blank.simg", "QCOM_MACOS_RECOVERY_DISK": "512:1000215216"}
         wired = Plan({"recovery-media", "recovery-kit"}, options).recipes["recovery-kit"]
         self.assertIn("userdata-root.img", {p.name for p in wired.inputs})
@@ -333,27 +329,28 @@ class GraphTests(unittest.TestCase):
         self.assertIn("--system", wired.command)
         self.assertNotIn("--source", wired.command)
 
-    def test_recovery_source_uses_the_selected_xz_producer_or_both_external_files(self):
+    def test_installer_publishes_only_the_app_and_receipts(self):
         options = {"OS_INSTALL_DIR": str(self.work)}
         package = Plan({"os-package"}, options).recipes["os-package"]
-        source = next(path for path in package.outputs if path.suffix == ".xz")
-        index = source.with_suffix(".json")
+        self.assertEqual({path.name for path in package.outputs},
+                         {"QcomMacos-Installer.pyz", "release.json", "SHA256SUMS"})
+        self.assertTrue({"installer_ipsw.py", "installer_system.py"} <= {path.name for path in package.inputs})
+        source = self.work / "external.img"
         options["QCOM_MACOS_RECOVERY_SOURCE"] = str(source)
         for name in ("recovery-media", "recovery-rescue"):
             plan = Plan({name, "os-package"}, options)
             task = plan.recipes[name]
-            self.assertIn("os-package", task.dependencies)
+            self.assertNotIn("os-package", task.dependencies)
             self.assertNotIn("userdata", task.dependencies)
             self.assertNotIn("--system", task.command)
-            self.assertTrue({source, index}.isdisjoint(task.inputs))
+            self.assertIn(source, task.inputs)
             self.assertEqual(task.command[task.command.index("--source") + 1], str(source))
-            self.assertLess(plan.tasks.index(plan.recipes["os-package"]), plan.tasks.index(task))
 
         # The portable installer creates USB media on demand. Its own reset
         # utility must still come from the original System producer.
         for producer in ("ufs-release", "nvme-release", "os-release"):
             plan = Plan({producer}, options)
-            self.assertIn("userdata", plan.recipes["recovery-media"].dependencies)
+            self.assertIn(source, plan.recipes["recovery-media"].inputs)
             self.assertIn("userdata", plan.recipes["recovery-reset"].dependencies)
             self.assertIn("recovery-reset", plan.recipes["os-package"].dependencies)
             self.assertNotIn("recovery-rescue", plan.recipes["os-package"].dependencies)
@@ -367,18 +364,15 @@ class GraphTests(unittest.TestCase):
         self.assertNotIn("userdata", external.dependencies)
         self.assertNotIn("--system", external.command)
         self.assertIn(source, external.inputs)
-        self.assertIn(index, external.inputs)
         other = dict(options, OS_INSTALL_DIR=str(self.work / "other"))
         other_plan = Plan({"recovery-rescue", "os-package"}, other)
         self.assertNotIn("os-package", other_plan.recipes["recovery-rescue"].dependencies)
-        inputs = tuple(path for path in external.inputs if path in (source, index))
-        task = replace(external, dependencies=(), inputs=inputs, outputs=(self.work / "image",))
-        source.write_bytes(b"packed")
-        index.write_bytes(b"one")
+        task = replace(external, dependencies=(), inputs=(source,), outputs=(self.work / "image",))
+        source.write_bytes(b"one")
         self.run_tasks(task)
         self.run_tasks(task)
         self.assertFalse(self.runner.calls)
-        index.write_bytes(b"two")
+        source.write_bytes(b"two")
         self.run_tasks(task)
         self.assertEqual(self.runner.calls, ["recovery-rescue"])
 
@@ -565,7 +559,7 @@ class MakeTests(unittest.TestCase):
         self.assertIn("video-kernel", names)
         self.assertIn("adreno-runtime", names)
         self.assertIn("usb-fastboot", names)
-        self.assertIn("out/qa/install/QcomMacos-Installer.zip", first["tasks"][-1]["command"])
+        self.assertIn("out/qa/install/QcomMacos-Installer.pyz", first["tasks"][-1]["command"])
         self.assertNotIn("older", json.dumps(first))
         self.assertEqual(first["tasks"][-1]["backend"], "host")
         self.assertNotIn("--yes", json.dumps(first))
@@ -593,8 +587,8 @@ class MakeTests(unittest.TestCase):
             for mode in ("-n", "--dry-run", "--just-print"):
                 command = self.make(mode, "ufs-install", "os-package", f"QCOM_MACOS_OUT_DIR={output}",
                                     "FLASH_ARGS=--yes", "QCOM_MACOS_PYTHON=false").stdout
-                self.assertLess(command.index("build-storage-kit.py"), command.index("QcomMacos-Installer.zip"))
-                self.assertIn("qa/install/QcomMacos-Installer.zip", command)
+                self.assertLess(command.index("build-storage-kit.py"), command.index("QcomMacos-Installer.pyz"))
+                self.assertIn("qa/install/QcomMacos-Installer.pyz", command)
                 self.assertFalse(output.exists())
         self.assertNotEqual(self.make("os-update", "os-install", check=False).returncode, 0)
 
@@ -620,6 +614,7 @@ class MakeTests(unittest.TestCase):
         tasks = {row["name"]: row for row in verify["tasks"]}
         self.assertEqual(set(tasks), {"verify-release"})
         self.assertIn("verify", tasks["verify-release"]["command"])
+        self.assertNotIn("--media", tasks["verify-release"]["command"])
         self.assertIn(verify["installers"]["nvme"], tasks["verify-release"]["command"])
         self.assertEqual(verify["installers"]["nvme"], verify["installers"]["ufs"])
 

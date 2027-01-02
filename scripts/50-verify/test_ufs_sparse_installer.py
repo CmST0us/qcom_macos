@@ -1,10 +1,9 @@
-"""Exercise the production sparse reader and installer against a simulated 4 KiB LUN."""
+"""Exercise raw System and sparse APFS Data installation on a simulated 4 KiB LUN."""
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import hashlib
 import importlib
 import io
 import json
-import lzma
 from pathlib import Path
 import struct
 import sys
@@ -12,24 +11,19 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from uuid import uuid5
-import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [
     str(ROOT / "scripts/lib"),
-    str(ROOT / "scripts/30-storage"),
     str(ROOT / "scripts/40-deploy"),
 ]
 import apfs_partition as apfs  # noqa: E402
 import test_apfs_partition as partition  # noqa: E402
-import ufs_sparse as sparse  # noqa: E402
 from legacy_ufs import FULL
 from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, DISK_ID, NO_PATCH, Layout  # noqa: E402
 
 flash = importlib.import_module("install-ufs")
-setup = importlib.import_module("os-install")
 ZERO = bytes(BLOCK)
-SYSTEM_SHA = "3a" * 32
 
 
 def superblock(blocks, xid=7):
@@ -72,124 +66,6 @@ def system_image(blocks):
     return bytes(root)
 
 
-class SparseTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.work = Path(tmp.name)
-        dims = patch.multiple(sparse, FRAME=BLOCK * 4, CHUNK=BLOCK * 8)
-        dims.start()
-        self.addCleanup(dims.stop)
-        self.content = ((b"A" * BLOCK + ZERO * 3) * 5) + b"B" * BLOCK
-        self.sha = hashlib.sha256(self.content).hexdigest()
-        self.source = self.work / "source.img"
-        self.source.write_bytes(self.content)
-        self.target = self.work / "compressed.xz"
-        self.index = sparse.pack(self.source, self.target, self.sha, workers=2)
-
-    def test_roundtrip_and_standard_android_fill(self):
-        media = sparse.Media(self.target, self.index, len(self.content), self.sha)
-        media.verify()
-        self.assertEqual(self.index["zero_bytes"], len(ZERO) * 15)
-        result = bytearray()
-        for offset in range(0, len(self.content), sparse.CHUNK):
-            tmp = self.work / f"piece-{offset}"
-            media.extract(offset, min(sparse.CHUNK, len(self.content) - offset), tmp)
-            result.extend(tmp.read_bytes())
-        self.assertEqual(result, self.content)
-        # Decode separately as a conventional Android sparse file. A DONT_CARE
-        # run on a previously used drive could retain nonzero bytes.
-        stream = io.BytesIO(lzma.decompress(self.target.read_bytes()))
-        header = struct.unpack("<I4H4I", stream.read(28))
-        self.assertEqual(header[:7], (0xED26FF3A, 1, 0, 28, 12, 4096, len(self.content) // BLOCK))
-        raw = bytearray()
-        for _ in range(header[7]):
-            kind, _, blocks, size = struct.unpack("<HHII", stream.read(12))
-            self.assertIn(kind, (0xCAC1, 0xCAC2))
-            body = stream.read(size - 12)
-            raw += body if kind == 0xCAC1 else body * (blocks * BLOCK // 4)
-        self.assertFalse(stream.read())
-        self.assertEqual(raw, self.content)
-        self.assertEqual(zlib.crc32(raw), header[8])
-
-    def test_invalid_index_oversize_and_damaged_payload(self):
-        for key, value in (("bytes", BLOCK), ("frame_bytes", True), ("segments", []),
-                           ("lengths", [0]), ("zero_bytes", 1), ("header_bytes", 9999)):
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                sparse.Media(self.target, {**self.index, key: value}, len(self.content), self.sha)
-        with self.assertRaises(ValueError):
-            sparse.decode(lzma.compress(bytes(2 * BLOCK)), BLOCK)
-        with self.assertRaises(ValueError):
-            sparse.decode(lzma.compress(struct.pack("<HHII", 0xCAC3, 0, 1, 12)), BLOCK)
-        media = sparse.Media(self.target, self.index, len(self.content), self.sha)
-        original = self.target.read_bytes()
-        for bad in (original + b"more", original[:-2], b"?" + original[1:]):
-            self.target.write_bytes(bad)
-            with self.assertRaises((ValueError, lzma.LZMAError)):
-                media.verify()
-
-    def test_rebuild_corrupt_cache_and_publish_only_verified_media(self):
-        builder = importlib.import_module("pack-system")
-        path = self.work / f"macos-system-{self.sha}.simg.xz"
-        index = path.with_suffix(".json")
-        self.target.rename(path)
-        index.write_bytes(b"{")
-        with patch.object(builder, "ROOT_BLOCKS", len(self.content) // BLOCK):
-            builder.build(self.source, self.work, self.sha, 1)
-            self.assertEqual(json.loads(index.read_bytes()), self.index)
-            path.write_bytes(b"damaged")
-            with patch.object(sparse.Media, "verify", side_effect=ValueError("test failure")):
-                with self.assertRaisesRegex(ValueError, "test failure"):
-                    builder.build(self.source, self.work, self.sha, 1)
-            self.assertEqual(path.read_bytes(), b"damaged")
-            builder.build(self.source, self.work, self.sha, 1)
-            with patch.object(builder, "pack", side_effect=AssertionError("unexpected rebuild")):
-                builder.build(self.source, self.work, self.sha, 1)
-
-    def test_current_disk_segment_needs_no_media_and_mismatch_needs_a_file(self):
-        media = sparse.Media(self.target, self.index, len(self.content), self.sha)
-        path = self.work / "unpacked"
-        self.target.rename(path)
-        device = MemoryDevice()
-        installer = flash.Installer(device, self.work, media)
-        pieces = {("userdata-root.img", n * sparse.CHUNK): sha for n, sha in enumerate(self.index["segments"])}
-        op = ("macos-system", "userdata-root.img", FULL.system_first, len(self.content) // BLOCK)
-        with patch.object(flash, "CHUNK", sparse.CHUNK):
-            with self.assertRaisesRegex(ValueError, "System differs"):
-                installer.image(self.work, pieces, op)
-            self.assertFalse(device.writes)
-            path.rename(self.target)
-            installer.image(self.work, pieces, op)
-            self.assertEqual(len(device.writes), 3)
-            self.assertEqual(device.get(op[2], op[3]), self.content)
-            device.writes.clear()
-            self.target.unlink()
-            installer.image(self.work, pieces, op)
-            self.assertFalse(device.writes)
-
-    def test_mixed_reuse_and_repair_verify_the_entire_installed_image(self):
-        media = sparse.Media(self.target, self.index, len(self.content), self.sha)
-        device = MemoryDevice()
-        device.write(FULL.system_first, self.source)
-        device.writes.clear()
-        middle = FULL.system_first + sparse.CHUNK // BLOCK
-        device.blocks[middle] = ZERO
-        installer = flash.Installer(device, self.work, media)
-        pieces = {("userdata-root.img", n * sparse.CHUNK): sha for n, sha in enumerate(self.index["segments"])}
-        op = ("macos-system", "userdata-root.img", FULL.system_first, len(self.content) // BLOCK)
-        with patch.object(flash, "CHUNK", sparse.CHUNK):
-            with self.assertRaisesRegex(ValueError, "System differs"):
-                installer.image(self.work, pieces, op, verify_only=True)
-            self.assertFalse(device.writes)
-            installer.image(self.work, pieces, op)
-            self.assertEqual(device.writes, [middle])
-            self.assertEqual(device.get(op[2], op[3]), self.content)
-            media.index["sha256"] = "0" * 64
-            with self.assertRaisesRegex(ValueError, "Installed system digest"):
-                installer.image(self.work, pieces, op, verify_only=True)
-            self.assertEqual(device.writes, [middle])
-
-
 class MemoryDevice:
     def __init__(self):
         self.blocks = {}
@@ -225,9 +101,6 @@ class NativeDataTests(unittest.TestCase):
         stack.enter_context(redirect_stdout(io.StringIO()))
         stack.enter_context(patch.object(apfs, "TEMPLATE_DIGEST", partition.template_digest()))
         stack.enter_context(patch.multiple(flash, FULL=layout, CHUNK=128 * BLOCK, BUFFER=2 * BLOCK))
-        stack.enter_context(patch.object(setup, "FULL", layout))
-        stack.enter_context(patch.object(sparse, "CHUNK", flash.CHUNK))
-        stack.enter_context(patch.object(sparse, "FRAME", 32 * BLOCK))
         esp = bytearray(layout.efi_blocks * BLOCK)
         struct.pack_into("<H", esp, 11, 512)
         struct.pack_into("<I", esp, 32, len(esp) // 512)
@@ -360,7 +233,7 @@ class NativeDataTests(unittest.TestCase):
         path = self.package / DATA_IMAGE
         original = path.read_bytes()
         bad = bytearray(original)
-        bad[sparse.HEADER.size + sparse.RECORD.size + 32] ^= 1
+        bad[apfs.HEADER.size + apfs.CHUNK.size + 32] ^= 1
         overrun = bytearray(original)
         struct.pack_into("<I", overrun, len(overrun) - BLOCK - 8, 2)
         with patch.object(flash, "Firehose") as transport, patch.object(flash, "tools") as tools:
@@ -477,72 +350,47 @@ class NativeDataTests(unittest.TestCase):
             self.deploy(install=False)
         self.assertTrue(all(ALIGN <= start < self.layout.system_first for start in self.device.writes))
 
-    def test_compact_kit_installs_then_updates_from_board_without_media(self):
-        root = self.package / "userdata-root.img"
-        sha = self.info["sha256"][root.name]
-        media = self.work / f"macos-system-{sha}.simg.xz"
-        index = sparse.pack(root, media, sha, workers=1)
-        header = root.read_bytes()[:BLOCK]
-        index["header_sha256"] = hashlib.sha256(header).hexdigest()
-        encoded = json.dumps(index).encode("ascii")
-        self.info["system_index_sha256"] = hashlib.sha256(encoded).hexdigest()
-        (self.package / "system-header.bin").write_bytes(header)
-        (self.package / "system-index.json").write_bytes(encoded)
-        root.unlink()
-        self.manifest()
-        with patch.object(flash, "Firehose") as transport, patch.object(flash, "tools", return_value=(None, None)), \
-                patch.object(setup.os, "umask"), patch.object(sys, "argv", [str(self.work / "QcomMacos-Installer.zip")]):
-            transport.return_value.__enter__.return_value = self.device
-            args = ["--release", str(self.package), "--yes"]
-            self.assertEqual(setup.main(["--install", "--dry-run", *args]), 0)
-            transport.assert_not_called()
-            self.assertEqual(setup.main(["--install", *args]), 0)
-            self.assertEqual(self.device.blocks[self.first], superblock(self.layout.data_pages))
-            self.device.writes.clear()
-            last = self.layout.system_first + self.layout.root_blocks - 1
-            saved = self.device.blocks[last]
-            self.device.blocks[last] = ZERO
-            with redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(setup.main(["--update", *args]), 1)
-            self.assertIn("System differs", errors.getvalue())
+    def test_mixed_reuse_and_repair_verify_the_entire_installed_image(self):
+        self.installed()
+        # The first two segments match. Repair only the short final segment.
+        segment_blocks = 96
+        with patch.object(flash, "CHUNK", segment_blocks * BLOCK):
+            info, pieces = flash.verify(self.package)
+            device = flash.Installer(self.device, self.work)
+            op = next(self.layout.programs(first_install=True))
+            start, count = op[2:]
+            self.device.blocks[start + count - 1] = ZERO
+            with self.assertRaisesRegex(ValueError, "System differs"):
+                device.deploy(self.package, info, pieces, install=False)
             self.assertFalse(self.device.writes)
-            self.device.blocks[last] = saved
-            media.unlink()
-            self.assertEqual(setup.main(["--update", *args]), 0)
-            self.assertEqual(self.device.writes, list(range(ALIGN, self.layout.system_first, flash.CHUNK // BLOCK)))
+            device.image(self.package, pieces, op)
+            self.assertEqual(self.device.writes, [start + 2 * segment_blocks])
+            self.assertEqual(self.device.get(start, count), (self.package / "userdata-root.img").read_bytes())
+            self.device.writes.clear()
+            pieces["userdata-root.img"] = "0" * 64
+            for install in (True, False):
+                with self.subTest(install=install), self.assertRaisesRegex(ValueError, "Installed system digest"):
+                    device.deploy(self.package, info, pieces, install=install)
+                self.assertFalse(self.device.writes)
+
+    def test_incomplete_or_damaged_system_never_opens_the_device(self):
+        path = self.package / "userdata-root.img"
+        original = path.read_bytes()
+        with patch.object(flash, "Firehose") as transport, patch.object(flash, "tools") as tools:
+            for content in (original[:-BLOCK], original[:-1] + b"\0"):
+                path.write_bytes(content)
+                for install in (True, False):
+                    with self.subTest(size=len(content), install=install), self.assertRaises(ValueError):
+                        flash.run(self.package, install=install, write=True)
+            path.unlink()
+            for install in (True, False):
+                with self.subTest(missing=True, install=install), self.assertRaises(FileNotFoundError):
+                    flash.run(self.package, install=install, write=True)
+            tools.assert_not_called()
+            transport.assert_not_called()
 
 
 class InstallTests(unittest.TestCase):
-    def test_portable_kit_rejects_aliased_output_and_omits_host_account_tooling(self):
-        kit = importlib.import_module("build-install-kit")
-        self.assertTrue(all("install-account" not in item and "template" not in item.lower()
-                            and "make-macos-data-seed" not in item for item in kit.KIT_FILES))
-        self.assertFalse(hasattr(kit, "add_home_template"))
-        self.assertFalse(hasattr(kit, "template_source"))
-        with tempfile.TemporaryDirectory() as folder:
-            work = Path(folder)
-            source = work / "release"
-            source.mkdir()
-            alias = work / "out"
-            alias.symlink_to(source, target_is_directory=True)
-            with self.assertRaisesRegex(ValueError, "separate installer"):
-                kit.build(source, alias, pack=True)
-            with patch.object(sys, "argv", ["build-install-kit.py", "--release", str(source),
-                                            "--out", str(work / "kit"), "--os", "os.dmg"]), \
-                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                kit.main()
-
-    def test_missing_explicit_media_never_opens_the_device(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(flash, "run") as run, \
-                patch.object(setup.os, "umask"), redirect_stderr(io.StringIO()) as errors:
-            package = Path(folder)
-            (package / "build-info.json").write_text(json.dumps({"sha256": {"userdata-root.img": SYSTEM_SHA}}))
-            (package / "system-index.json").write_text("{}")
-            result = setup.main(["--install", "--yes", "--release", folder, "--media", str(package / "missing")])
-            self.assertEqual(result, 1)
-            self.assertIn("--media", errors.getvalue())
-            run.assert_not_called()
-
     def test_full_capacity_and_native_partition_type(self):
         self.assertEqual(FULL.data_bytes, 109_804_781_568)
         self.assertEqual(FULL.data_pages, 26_807_808)
@@ -577,29 +425,14 @@ class InstallTests(unittest.TestCase):
             ("linux", "2-1.4", "2-1.4"),
             ("darwin", "0x20120000", 0x20120000),
         ):
-            with tempfile.TemporaryDirectory() as folder, patch.object(flash, "run") as run, \
-                    patch.object(setup.os, "umask"), patch.object(setup.sys, "platform", platform_name):
-                package = Path(folder)
-                (package / "build-info.json").write_text(json.dumps({"sha256": {"userdata-root.img": SYSTEM_SHA}}))
-                self.assertEqual(
-                    setup.main(["--install", "--yes", "--location", loc_arg, "--release", folder]),
-                    0,
-                )
-                run.assert_called_once_with(
-                    package.resolve(),
-                    install=True,
-                    write=True,
-                    location=expected_port,
-                    media=None,
-                )
-                for legacy_args in (
-                    ["--install", "--yes", "--blank-data", "--release", folder],
-                    ["--install", "--yes", "--user", "admin", "--release", folder],
-                    ["--install", "--yes", "--os", "os.dmg", "--release", folder],
-                    ["--install", "--yes", "--base", "data.dbr", "--release", folder],
-                ):
+            with patch.object(flash, "run") as run, patch.object(flash.os, "umask"), \
+                    patch.object(sys, "platform", platform_name):
+                self.assertEqual(flash.main(["--install", "--yes", "--location", loc_arg]), 0)
+                run.assert_called_once_with(flash.HERE, install=True, write=True, location=expected_port)
+                for flags in (["--blank-data"], ["--user", "admin"], ["--os", "os.dmg"], ["--base", "data.dbr"]):
                     with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                        setup.main(legacy_args)
+                        flash.main(["--install", "--yes", *flags])
+                self.assertEqual(run.call_count, 1)
 
 
 if __name__ == "__main__":

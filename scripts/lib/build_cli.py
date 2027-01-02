@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 import install_options
-from release_names import existing_installer
+from release_names import INSTALLER_PYZ
 from artifact_publish import media_writer
 from board_config import (DEFAULT_STORAGE, LEGACY_RESIDENT, RESIDENT, STORAGE, config_path,
                           parse_kv_config, read_selection)
@@ -258,9 +258,9 @@ def parse_args(argv):
         command.add_argument("--recovery-data", metavar="SIMG", help="指定已校验的空白 APFS 卷，默认在板端制卷")
         command.add_argument("--recovery-disk", metavar="SECTOR:COUNT", help="有线安装包匹配的原生扇区字节数和总数")
         command.add_argument("--recovery-source", metavar="SOURCE",
-                             help="指定独立 XZ 或分段目录，recovery-rescue 和 recovery-reset 还可直接使用 SYSTEM.IDX")
+                             help="指定原始系统镜像或分段目录，recovery-rescue 和 recovery-reset 还可直接使用 SYSTEM.IDX")
         command.add_argument("--boot-version", metavar="N", type=int, help="为 J3 同版双槽安装盘或更新包指定非零版本")
-        command.add_argument("--system-url", metavar="URL", help="写入 Installer 的公开 System XZ 下载地址")
+        command.add_argument("--system-url", metavar="URL", help="写入 Installer 的 Apple IPSW 公开地址")
         if name == "build":
             command.add_argument("-n", "--dry-run", action="store_true", help="只打印构建命令")
     for name, (_, help_text) in WORKSPACE_SCRIPTS.items():
@@ -328,7 +328,8 @@ def parse_args(argv):
 
 def dispatch(argv, env):
     if argv[:1] == ["installer"]:
-        kit = existing_installer(Path(env.get("OS_INSTALL_DIR") or Path(env.get("QCOM_MACOS_OUT_DIR", "out")) / "install"))
+        directory = Path(env.get("OS_INSTALL_DIR") or Path(env.get("QCOM_MACOS_OUT_DIR", "out")) / "install")
+        kit = directory / INSTALLER_PYZ
         if not kit.is_file():
             raise ValueError(f"缺少 {kit}，请先运行 ./unixnu build release")
         subprocess.run([sys.executable, "-I", "-B", str(kit), *argv[1:]], check=True)

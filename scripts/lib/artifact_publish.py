@@ -5,7 +5,6 @@ import errno
 import hashlib
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import sys
@@ -69,27 +68,13 @@ def _exchange(staged, current):
     raise OSError(error, os.strerror(error), current)
 
 
-def _prepare_exchange(staged, output, names, keep_media):
-    # A custom output may also contain user data. Only carry over immutable
-    # media by hard link, and leave mixed directories in place.
+def _prepare_exchange(staged, output, names):
+    # A custom output can contain user files. Leave mixed directories in place.
     if Path.cwd().is_relative_to(output):
         return False
-    retained = []
     for entry in output.iterdir():
         mode = entry.lstat().st_mode
-        if entry.name in names:
-            if not stat.S_ISREG(mode) and not stat.S_ISLNK(mode):
-                return False
-            continue
-        if not keep_media or not stat.S_ISREG(mode):
-            return False
-        if not re.fullmatch(r"macos-system-[0-9a-f]{64}\.simg\.(xz|json)", entry.name):
-            return False
-        retained.append(entry)
-    for entry in retained:
-        try:
-            os.link(entry, staged / entry.name, follow_symlinks=False)
-        except OSError:
+        if entry.name not in names or not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
             return False
     staged.chmod(stat.S_IMODE(output.stat().st_mode))
     return True
@@ -159,7 +144,7 @@ def _workspace(output):
 
 
 @contextmanager
-def publication(output, *, commit_last, keep_media=False, optional=()):
+def publication(output, *, commit_last, optional=()):
     """Commit receipts last and retire omitted, explicitly owned sidecars."""
     optional = set(optional)
     commit_last = tuple(commit_last)
@@ -178,7 +163,7 @@ def publication(output, *, commit_last, keep_media=False, optional=()):
         obsolete = optional - names
         if not output.exists():
             staged.replace(output)
-        elif (work.parent != output and _prepare_exchange(staged, output, names | obsolete, keep_media)
+        elif (work.parent != output and _prepare_exchange(staged, output, names | obsolete)
               and _exchange(staged, output)):
             return
         else:

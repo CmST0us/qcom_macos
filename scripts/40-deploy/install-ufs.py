@@ -22,7 +22,7 @@ from qcom_macos_edl import Firehose  # noqa: E402
 from legacy_ufs import FULL
 from ufs_layout import (ARCHIVE, BLOCK, DATA_IMAGE, LAYOUT_VERSION, LOADER, NO_PATCH,  # noqa: E402
                         OVERLAY_FIELDS, PACKAGE_FILES, TOOL_PINS)
-from ufs_sparse import CHUNK  # noqa: E402
+from ufs_layout import SYSTEM_SEGMENT_BYTES as CHUNK  # noqa: E402
 
 BUFFER = 4 << 20
 
@@ -105,12 +105,9 @@ class DataImage:
             yield 0, self.nxsb
 
 
-def verify(package, media=None, *, install=True):
-    files = tuple(name for name in PACKAGE_FILES
-                  if (not media or name != "userdata-root.img") and (install or name != DATA_IMAGE))
+def verify(package, *, install=True):
+    files = tuple(name for name in PACKAGE_FILES if install or name != DATA_IMAGE)
     names = (*files, "build-info.json", "SHA256SUMS")
-    if media:
-        names += ("system-index.json", "system-header.bin")
     before = {name: check_regular(package / name) for name in names}
     info = json.loads((package / "build-info.json").read_bytes(), object_pairs_hook=unique_fields)
     data = info["storage"]
@@ -139,20 +136,10 @@ def verify(package, media=None, *, install=True):
         if before[name][2] != len(content) or (package / name).read_bytes() != content:
             raise ValueError(f"Package plan mismatch: {name}")
     for _, name, _, blocks in FULL.programs(first_install=True):
-        if name in files and name != DATA_IMAGE:
+        if name != DATA_IMAGE:
             check_regular(package / name, blocks * BLOCK)
-    if media:
-        check_regular(package / "system-header.bin", BLOCK)
-        header = (package / "system-header.bin").read_bytes()
-        index = (package / "system-index.json").read_bytes()
-        if (hashlib.sha256(index).hexdigest() != info["system_index_sha256"] or
-                json.loads(index, object_pairs_hook=unique_fields) != media.index or
-                media.index["sha256"] != hashes["userdata-root.img"] or
-                hashlib.sha256(header).hexdigest() != media.index["header_sha256"]):
-            raise ValueError("System index does not match the installer")
-    else:
-        with (package / "userdata-root.img").open("rb") as stream:
-            header = stream.read(BLOCK)
+    with (package / "userdata-root.img").open("rb") as stream:
+        header = stream.read(BLOCK)
     magic, version, count, size = struct.unpack_from("<8sIIQ", header)
     if ((magic, version, size) != (b"SHNGROOT", 2, FULL.root_blocks * BLOCK)
             or not 1 <= count <= 8 or hashlib.sha256(header[:-32]).digest() != header[-32:]
@@ -165,9 +152,6 @@ def verify(package, media=None, *, install=True):
             or struct.unpack_from("<I", bpb, 32)[0] * 512 != FULL.efi_blocks * BLOCK):
         raise ValueError("Invalid Q8B EFI system partition")
     pieces = {"userdata-root.img": hashes["userdata-root.img"]}
-    if media:
-        for number, sha in enumerate(media.index["segments"]):
-            pieces["userdata-root.img", number * CHUNK] = sha
     for name in files:
         if name == DATA_IMAGE:
             pieces[DATA_IMAGE] = DataImage(package / name, FULL.data_pages, hashes[name])
@@ -212,8 +196,7 @@ def tools(package, work, *, loader=None):
 
 
 class Installer:
-    def __init__(self, session, work, media=None):
-        self.media = media
+    def __init__(self, session, work):
         self.session = session
         self.work = work
         self.written = 0
@@ -268,38 +251,27 @@ class Installer:
                     path.write_bytes(payload)
                     self.program(label, start + first, path, hashlib.sha256(payload).hexdigest(), compare=first != 0)
             return
-        if name == "userdata-root.img" and (self.media or verify_only):
-            # An update reads every system block without staging a second host copy.
-            # Discard a mismatched trial digest and hash the subsequent readback instead.
-            installed = hashlib.sha256()
-            for offset in range(0, count * BLOCK, CHUNK):
-                length = min(CHUNK, count * BLOCK - offset)
-                lba = start + offset // BLOCK
-                expected = pieces[name, offset]
-                trial = installed.copy()
-                if self.matches(lba, length // BLOCK, expected, trial):
-                    installed = trial
-                    self.verified += length // BLOCK
-                    print(f"[UFS] {label}  LBA {lba}  verified in place", flush=True)
-                    continue
-                if verify_only:
-                    raise ValueError(f"System differs at LBA {lba}. Update requires a package matching the installed OS.")
-                if not self.media.path.is_file():
-                    raise ValueError(f"System differs at LBA {lba}. Install with matching .simg.xz media.")
-                with tempfile.TemporaryDirectory(dir=self.work) as folder:
-                    path = Path(folder) / "system.bin"
-                    self.media.extract(offset, length, path)
-                    self.program(label, lba, path, expected, aggregate=installed)
-            expected = self.media.index["sha256"] if self.media else pieces[name]
-            if installed.hexdigest() != expected:
-                raise ValueError("Installed system digest differs from the release")
-            print(f"[UFS] Full system SHA-256 verified: {installed.hexdigest()}", flush=True)
-            return
+        if name == "userdata-root.img" and (start, count) != (FULL.system_first, FULL.root_blocks):
+            raise ValueError("Invalid System installation range")
         source = package / name
         check_regular(source, count * BLOCK)
+        installed = hashlib.sha256() if name == "userdata-root.img" else None
         with source.open("rb") as stream:
             for offset in range(0, count * BLOCK, CHUNK):
                 size = min(CHUNK, count * BLOCK - offset)
+                lba = start + offset // BLOCK
+                expected = pieces[name, offset]
+                if installed is not None:
+                    # Only matching segments or successful write readbacks enter the full digest.
+                    trial = installed.copy()
+                    if self.matches(lba, size // BLOCK, expected, trial):
+                        installed = trial
+                        self.verified += size // BLOCK
+                        print(f"[UFS] {label}  LBA {lba}  verified in place", flush=True)
+                        continue
+                    if verify_only:
+                        raise ValueError(f"System differs at LBA {lba}. Update requires a matching installed OS.")
+                stream.seek(offset)
                 with tempfile.TemporaryDirectory(dir=self.work) as folder:
                     path = Path(folder) / "payload.bin"
                     with path.open("xb") as out:
@@ -311,8 +283,11 @@ class Installer:
                             out.write(buf)
                             remaining -= len(buf)
                     check_regular(path, size)
-                    self.program(label, start + offset // BLOCK, path, pieces[name, offset],
-                                 verify_only=verify_only, compare=label == "macos-system")
+                    self.program(label, lba, path, expected, verify_only=verify_only, aggregate=installed)
+        if installed is not None:
+            if installed.hexdigest() != pieces[name]:
+                raise ValueError("Installed system digest differs from the release")
+            print(f"[UFS] Full system SHA-256 verified: {installed.hexdigest()}", flush=True)
 
     def deploy(self, package, info, pieces, *, install):
         # The first two read-only transfers establish physical identity and exact LUN geometry.
@@ -340,18 +315,11 @@ class Installer:
               f"native APFS Data {FULL.data_bytes} bytes", flush=True)
 
 
-def run(package, *, install, write, location=None, media=None):
-    info, pieces = verify(package, media, install=install)
-    if media and media.path.exists() and install:
-        check_regular(media.path, media.index["compressed_bytes"])
-        if digest(media.path) != media.index["compressed_sha256"]:
-            raise ValueError("Compressed system media SHA-256 mismatch")
-        print("[UFS] Sparse system media SHA-256 verified", flush=True)
+def run(package, *, install, write, location=None):
+    info, pieces = verify(package, install=install)
     mode = "install and replace Data with native APFS" if install else "ESP update preserving Data"
     print(f"[UFS] {mode}  LUN 0  {FULL.total} × {BLOCK}  "
-          f"{len(info['sha256']) - int(media is not None) - int(not install)} local files verified", flush=True)
-    if media:
-        print(f"[UFS] {len(media.index['segments'])} system segments and full SHA-256 to verify on board", flush=True)
+          f"{len(info['sha256']) - int(not install)} local files verified", flush=True)
     if not write:
         print("[UFS] Dry run. Select --install or --update with --yes to write.")
         return
@@ -361,7 +329,7 @@ def run(package, *, install, write, location=None, media=None):
             raise OSError("Insufficient temporary space for readback")
         edl, loader = tools(package, work)
         with Firehose(edl, loader, location=location) as session:
-            Installer(session, work, media).deploy(package, info, pieces, install=install)
+            Installer(session, work).deploy(package, info, pieces, install=install)
     print("[UFS] EDL completed. Cold-start Q8B to boot macOS.")
 
 

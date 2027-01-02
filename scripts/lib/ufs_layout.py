@@ -18,6 +18,7 @@ EARLY_LOG = 16
 ROOT_GUARD = 4 * ALIGN
 EFI_BLOCKS = 512 * ALIGN
 ROOT_BLOCKS = 4_297_728  # SHNGROOT v2 for 26C5035r
+SYSTEM_SEGMENT_BYTES = 1 << 30
 LOG_BLOCKS = 32 * ALIGN
 ARCHIVE = "edl-ng-dist-v1.6.0.zip"
 LOADER = "prog_firehose_ddr.elf"
@@ -28,7 +29,7 @@ TOOL_PINS = {
 PACKAGE_FILES = ("LICENSE.lz4", "gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawprogram0.xml",
                  "patch0.xml", "flash-edl.sh", "flash-fastboot.sh", "esp.img", "userdata-root.img",
                  "rawprogram-install.xml", DATA_IMAGE, "install-ufs.py", "qcom_macos_edl.py", "ufs_layout.py",
-                 "ufs_sparse.py", "apfs_partition.py", "legacy_ufs.py", *TOOL_PINS)
+                 "apfs_partition.py", "legacy_ufs.py", *TOOL_PINS)
 
 
 class PartitionLayout:

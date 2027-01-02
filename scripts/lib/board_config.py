@@ -10,7 +10,6 @@ from ufs_layout import ALIGN, BLOCK, EARLY_LOG, LAYOUT_VERSION
 
 RESIDENT_NAME = "radxa-q8b-macos"
 RESIDENT = RESIDENT_NAME + "_defconfig"
-PREVIOUS_RELEASE = "q8b-macos27-adreno-host-usb-dpu3-vpu"
 LEGACY_RESIDENT = "radxa_q8b_macos27_edl_adreno_defconfig"
 DEFAULT = RESIDENT
 STORAGE = ("ufs", "nvme")

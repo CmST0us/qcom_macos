@@ -4,8 +4,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import lzma
-import os
 from pathlib import Path
 import platform
 import secrets
@@ -16,27 +14,27 @@ import tempfile
 import zipfile
 
 import install_options
+import installer_system
 import installer_ui
 from install_boot import ESP_BYTES, export_reset, materialize
-from installer_source import acquire
 from storage_plan import MEDIA, build_storage_plan
 from storage_tcp import storage_target, transfer
 from recovery_content import INDEX, SYSTEM_BYTES, SystemReader
 import recovery_usb
 from recovery_usb import SYSTEM_INDEX
-from release_names import (INSTALLER_EFI as RECEIVER, INSTALLER_ZIP as KIT, RESET_DATA_EFI as RESET,
+from release_names import (INSTALLER_EFI as RECEIVER, INSTALLER_PYZ as KIT, RESET_DATA_EFI as RESET,
                            RECOVERY_EFI, RECOVERY_IMAGES)
 from shngroot import IMAGE_SHA256
 from ufs_layout import ARCHIVE, LAYOUT_VERSION, LOADER, TOOL_PINS
 
 
-FORMAT = "QcomMacos-Installer-v3"
+FORMAT = "QcomMacos-Installer-v4"
 HANDOFF = "handoff.bin"
-SYSTEM = f"macos-system-{IMAGE_SHA256}.simg.xz"
 MODULES = ("storage_kit", "release_names", "install_options", "install_boot", "storage_plan", "storage_tcp",
            "nvme_layout", "nvme_install", "storage_geometry", "recovery_content", "recovery_usb",
-           "recovery_media", "recovery_fat", "shngroot", "ufs_layout", "ufs_sparse", "apfs_partition",
-           "artifact_publish", "installer_devices", "installer_source", "installer_media", "installer_ui")
+           "recovery_media", "recovery_fat", "shngroot", "ufs_layout", "apfs_partition",
+           "artifact_publish", "installer_devices", "installer_ipsw", "installer_system",
+           "installer_media", "installer_ui")
 USB_MODULES = ("qcom_macos_edl", "storage_firehose", "storage_edl", "cable_edl", "cable_fastboot")
 IMAGES = {"install": "install", "repair": "rescue", "network": "minimal"}
 TOOLS = {"receiver": RECEIVER, "reset": RESET, "recovery": RECOVERY_EFI}
@@ -52,8 +50,8 @@ def _add_usb(parser):
     location.add_argument("--release", type=Path, help="使用已有 IMG 和清单的目录")
     location.add_argument("--output", type=Path, help="生成镜像和清单的目录")
     system = parser.add_mutually_exclusive_group()
-    system.add_argument("--media", action=install_options.SingleValue, help="完整盘使用的本地 System XZ")
-    system.add_argument("--source", action=install_options.SingleValue, help="完整盘所需 System XZ 的下载地址")
+    system.add_argument("--media", action=install_options.SingleValue, help="本地 IPSW、原始 DMG 目录或 System IMG")
+    system.add_argument("--source", action=install_options.SingleValue, help="apple、恢复包地址或本地路径")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--image-only", action="store_true", help="仅在本地生成 IMG 和清单")
     mode.add_argument("--verify-only", action="store_true", help="只验证已有维护盘目录")
@@ -74,18 +72,16 @@ def arguments(argv):
         install_options.add_options(command, action, development=False)
     devices = commands.add_parser("devices", help="只读列出连接的 9008 设备和可用的移动盘", allow_abbrev=False)
     devices.add_argument("--json", action="store_true")
-    download = commands.add_parser("download", help="下载或导入同版 System XZ，支持断点续传", allow_abbrev=False)
-    download.add_argument("--source", action=install_options.SingleValue, help="完整下载地址或本地文件")
-    download.add_argument("--output", type=Path, help="保存目录，默认使用安装包所在目录")
+    download = commands.add_parser("download", help="从 Apple 按需获取系统或导入本地原件，缓存到本机", allow_abbrev=False)
+    download.add_argument("--source", action=install_options.SingleValue,
+                          help="apple、Apple IPSW 地址、本地 IPSW、原始 DMG 目录或 System IMG")
+    download.add_argument("--output", type=Path, help="保存目录，默认使用本机 QcomMacos 缓存")
     _add_usb(commands.add_parser("usb", help="生成、检查或写入 Recovery U 盘", allow_abbrev=False))
     export = commands.add_parser("export", help="导出独立的板端 EFI 工具", allow_abbrev=False)
     export.add_argument("tool", choices=TOOLS)
     export.add_argument("--output", type=Path, default=Path("."), help="保存目录")
-    verify = commands.add_parser("verify", help="离线检查安装包和可用的系统介质", allow_abbrev=False)
-    verify.add_argument("--media", action=install_options.SingleValue)
-    # The original compact UFS ZIP used a leading flag instead of a subcommand.
-    if argv and argv[0] in ("--install", "--update"):
-        argv = [argv[0][2:], "--storage", "ufs", *argv[1:]]
+    verify = commands.add_parser("verify", help="离线检查安装器、系统来源清单及指定的镜像", allow_abbrev=False)
+    verify.add_argument("--media", action=install_options.SingleValue, help="额外核对本地 System IMG")
     args = parser.parse_args(argv)
     if args.action in install_options.ACTIONS:
         args.transport, _ = install_options.resolve(args.storage, args.action, args)
@@ -124,6 +120,7 @@ def _metadata(archive):
     files = info["sha256"]
     if files[INDEX] != SYSTEM_INDEX or archive.getinfo("esp.img").file_size != ESP_BYTES:
         raise ValueError("Mismatched SYSTEM.IDX or EFI size")
+    installer_system.check_recipe(info)
     return info
 
 
@@ -152,36 +149,30 @@ def _unpack(archive, work, args, info):
         raise ValueError("EFI differs from its release receipt")
 
 
-def _source(info):
-    return os.environ.get("QCOM_MACOS_SYSTEM_URL") or info.get("system_url")
-
-
-def _system(args, folder, info):
-    if args.action in ("update", "repair", "reset") and not args.media:
+def _system(args, info):
+    if args.action in ("update", "repair", "reset", "verify"):
+        if args.media:
+            installer_system.verify_image(Path(args.media).expanduser(), info)
+            progress("[verify] 本地系统文件 SHA-256 一致。")
         return None
-    path = Path(args.media).expanduser() if args.media else folder / SYSTEM
-    if not args.media and args.action == "install" and args.yes and (args.source or not path.exists()):
-        source = args.source or _source(info)
-        if source:
-            path = acquire(source, path, info["system"], progress=progress)
-    if not args.media and not path.exists():
-        if args.action == "verify":
-            progress("[verify] 仅核对了安装包。空盘首装还需要同版 System XZ。")
-            return None
-        if args.transport == "edl":
-            progress("[EDL] 未提供 XZ，首装要求盘上 System 已与本版完全一致。")
-            return None
-        raise ValueError(f"首次安装需要 {SYSTEM}，请指定 --media 或 --source。")
-    reader = SystemReader(path, index=info["system"])
-    if args.action == "verify":
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(4 << 20):
-                digest.update(chunk)
-        if digest.hexdigest() != info["system"]["compressed_sha256"]:
-            raise ValueError("System XZ digest mismatch")
-        progress("[verify] System XZ 摘要一致。")
-    return reader if args.action == "install" else None
+    if args.source == "installed":
+        progress("[EDL] 要求目标盘上 System 与本版完全一致。")
+        return None
+    source = installer_system.select(info, source=args.source, media=args.media)
+    return SystemReader(installer_system.prepare(source, info, progress=progress))
+
+
+def _preview_install(args, info):
+    if args.tcp:
+        disk, _ = storage_target(args.storage, args.tcp, args.disk, args.peer_ip)
+        progress(f"[TCP4] {disk.sector_count} × {disk.sector_size} B  Data={disk.data_bytes} B  "
+                 f"backup GPT LBA={disk.backup_header_native_lba}")
+    if args.source == "installed":
+        description = "复用目标盘同版系统"
+    else:
+        source = installer_system.select(info, source=args.source, media=args.media)
+        description = installer_system.preview(source, info)
+    progress(f"[dry-run] {args.storage} · {args.transport} · {description}。首装将清空所选盘，执行需加 --yes。")
 
 
 def _edl_tool(work):
@@ -258,19 +249,15 @@ def _export(args, work, info):
         progress(f"将文件放在板端可读的 FAT 卷，在 UEFI Shell 运行 {name} ufs 或 {name} nvme。")
 
 
-def _build_image(args, directory, folder, work, info):
+def _build_image(args, directory, work, info):
     import installer_media
 
     kind = IMAGES[args.kind]
     options = {}
     if kind == "install":
-        system = Path(args.media).expanduser() if args.media else folder / SYSTEM
-        source = args.source or _source(info)
-        if not args.media and source and (args.source or not system.is_file()):
-            system = acquire(source, system, info["system"], progress=progress)
-        if not system.is_file():
-            raise ValueError("完整安装盘需要同版 System XZ，请指定 --media 或 --source。")
-        options.update(system=system, index=info["system"], reset=_extract_reset(work, info), runtime=info["runtime"])
+        source = installer_system.select(info, source=args.source, media=args.media)
+        system = installer_system.prepare(source, info, progress=progress)
+        options.update(system=system, reset=_extract_reset(work, info), runtime=info["runtime"])
     elif kind == "rescue":
         options["system"] = work / INDEX
     if kind != "minimal":
@@ -287,7 +274,7 @@ def _usb_media(kit, archive, args, work, info):
         if directory.resolve() == kit.parent:
             raise ValueError("请为 USB 镜像选择单独的输出目录，保留 Installer 的发布清单。")
         _unpack(archive, work, args, info)
-        _build_image(args, directory, kit.parent, work, info)
+        _build_image(args, directory, work, info)
         if args.image_only:
             return
     with recovery_usb.open_release(directory) as release:
@@ -314,8 +301,9 @@ def run(kit: Path, args):
         work = Path(directory)
         with zipfile.ZipFile(kit) as archive:
             info = _metadata(archive)
-            if args is None:
-                words = installer_ui.wizard(info, kit.parent / SYSTEM, _source(info))
+            interactive = args is None
+            if interactive:
+                words = installer_ui.wizard(info, installer_system.image_path(info), installer_system.configured_source(info))
                 args = arguments(words)
             if args.action == "devices":
                 devices = installer_ui.discover(include_edl="edl" in info["transports"])
@@ -325,32 +313,32 @@ def run(kit: Path, args):
                     installer_ui.describe(devices)
                 return
             if args.action == "download":
-                source = args.source or _source(info)
-                target = (args.output or kit.parent) / SYSTEM
-                if not source and not target.is_file():
-                    raise ValueError("请用 --source 指定完整的 System XZ 下载地址或本地路径。")
-                acquire(source or target, target, info["system"], progress=progress)
+                output = args.output or installer_system.cache_directory()
+                source = installer_system.select(info, source=args.source, output=output)
+                target = installer_system.prepare(source, info, output=output, progress=progress)
                 progress(f"[System] {target}")
                 return
             if args.action == "usb":
                 return _usb_media(kit, archive, args, work, info)
             if args.action in install_options.ACTIONS and args.transport not in info["transports"]:
                 raise ValueError(f"本发行包支持的通道为 {', '.join(info['transports'])}")
-            if args.action == "install" and not args.yes and not args.media and not (kit.parent / SYSTEM).is_file():
-                if args.source or _source(info):
-                    if args.tcp:
-                        storage_target(args.storage, args.tcp, args.disk, args.peer_ip)
-                    progress(f"[dry-run] {args.storage} · {args.transport} · 将下载 {info['system']['compressed_bytes']} 字节，首装将清空所选盘。")
-                    return
+            if args.action == "install" and not interactive:
+                if not args.yes:
+                    return _preview_install(args, info)
+                if args.tcp:
+                    storage_target(args.storage, args.tcp, args.disk, args.peer_ip)
             _unpack(archive, work, args, info)
         if args.action == "export":
             return _export(args, work, info)
-        system = _system(args, kit.parent, info)
+        system = _system(args, info)
+        if interactive and args.action in install_options.ACTIONS:
+            args = arguments(installer_ui.connect(info, args))
         esp = work / "esp.img"
         index = work / INDEX
         session = None
         if args.action == "verify":
             _extract_reset(work, info)
+            progress("[verify] 已离线核对安装器和 Apple 系统来源清单。")
             progress(f"[verify] {info['system_build']}  {', '.join(info['transports'])}  EFI={info['sha256']['esp.img']}")
             return
         progress(f"[QcomMacos] {args.action}  {args.storage}  {args.transport}")
@@ -389,6 +377,6 @@ def main(argv=None):
         print("操作已取消。", file=sys.stderr)
         return 130
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError,
-            zipfile.BadZipFile, lzma.LZMAError) as error:
+            zipfile.BadZipFile) as error:
         print(f"[QcomMacos] {error}", file=sys.stderr)
         return 1

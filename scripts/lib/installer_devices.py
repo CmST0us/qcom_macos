@@ -13,7 +13,7 @@ def _edl_ports(warnings):
         warnings.append("EDL 9008 端口查询需要 macOS 或 Linux。")
         return []
 
-    # The EDL transport is optional in the ZIP and imports POSIX locking support.
+    # The EDL transport is optional in the installer and imports POSIX locking support.
     import qcom_macos_edl
 
     devices = list(qcom_macos_edl._usb_devices())

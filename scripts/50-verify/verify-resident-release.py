@@ -22,7 +22,6 @@ import board_config  # noqa: E402
 import resident_package_policy as policy  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
 import mk_esp_image as esp  # noqa: E402
-from release_names import INSTALLER_ZIP, PREVIOUS_NAMES  # noqa: E402
 import shngroot  # noqa: E402
 from ufs_layout import DATA_IMAGE, DISK_ID, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
 
@@ -95,8 +94,6 @@ def install_plan(cfg, info):
     ud_first = int(cfg["QCOM_MACOS_USERDATA_FIRST_LBA"])
     ud_last = int(cfg["QCOM_MACOS_USERDATA_LAST_LBA"])
     target = edl.release_target(cfg, usb_fastboot=True, **PROFILE)
-    if target == board_config.RESIDENT_NAME and info.get("target") == board_config.PREVIOUS_RELEASE:
-        target = board_config.PREVIOUS_RELEASE
     check_fields(info, "", target=target, layout="standalone", boot_mode="auto", boot_profile="adreno-metal",
                  usb_fastboot=True, userdata_linked=False, lun=0, sector_size=SECTOR, total_sectors=total)
     if "cpu_graphics" in info:
@@ -146,12 +143,6 @@ def verify_files(release, hashes, plan):
         if digest != hashes[name]:
             raise ValueError(f"{name} SHA-256 不匹配")
         if name in plan and digest != hashlib.sha256(plan[name]).hexdigest():
-            if name == "flash-fastboot.sh":
-                # The previous published script printed the former ZIP name in its help.
-                previous = (plan[name].replace(INSTALLER_ZIP.encode(), old.encode())
-                            for old in PREVIOUS_NAMES[INSTALLER_ZIP])
-                if any(digest == hashlib.sha256(script).hexdigest() for script in previous):
-                    continue
             raise ValueError(f"{name} 与固定 LUN0 4K 安装计划不符")
 
 

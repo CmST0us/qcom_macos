@@ -196,7 +196,7 @@ class StorageEdlTests(unittest.TestCase):
                 self.check_install(self.deploy("install"), [])
                 self.select(storage, sector)
                 self.disk.load(self.system, self.root[:-sector])
-                with self.assertRaisesRegex(ValueError, "XZ"):
+                with self.assertRaisesRegex(ValueError, "matching local media"):
                     self.deploy("install")
                 self.assertEqual((self.writes, self.resets), ([], 0))
 

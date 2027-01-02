@@ -133,15 +133,10 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             cli(WRITER, "--package", archive, cwd=self.root)
 
-    def test_previous_release_name_and_kind_specific_images(self):
+    def test_recovery_image_name_matches_its_kind(self):
         self.assertEqual(self.meta["image"], "QcomMacos-RecoveryNetwork.img")
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             folder = Path(temp)
-            legacy = folder / "Q8B-Recovery.img"
-            os.link(self.image, legacy)
-            receipts(folder, dict(self.meta, image=legacy.name))
-            with usb.open_release(folder) as release:
-                self.assertEqual(Path(release.image.name), legacy)
             receipts(folder, dict(self.meta, image=usb.RECOVERY_IMAGES["install"]))
             with self.assertRaisesRegex(ValueError, "filename"), usb.open_release(folder):
                 self.fail("Accepted an installer filename for a network image")

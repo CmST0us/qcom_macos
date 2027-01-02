@@ -2,13 +2,16 @@
 from dataclasses import dataclass
 import hashlib
 import json
+from pathlib import Path
 import struct
+import tempfile
 from uuid import UUID
 
 from ufs_layout import BLOCK, ROOT_BLOCKS
 
 WINDOWS = ("OS", "SystemOS", "App")
 MIB = 1 << 20
+CHUNK = 4 * MIB
 IMAGE = "userdata-root.img"
 REPORT = "userdata-root.json"
 # Same complete image as the resident releases recorded in docs/milestones.md.
@@ -63,3 +66,63 @@ def layout(windows):
     report = dict(image_bytes=offset, image_sha256=IMAGE_SHA256, manifest_sha256=hashlib.sha256(header).hexdigest(),
                   windows=entries[:3], objects=entries[3:])
     return bytes(header), report
+
+
+def _copy_entry(source, entry, write, progress, *, tables=None):
+    name, size = entry["name"], entry["size"]
+    digest = hashlib.sha256()
+    for offset in range(0, size, CHUNK):
+        length = min(CHUNK, size - offset)
+        data = memoryview(source.read(length))
+        if len(data) != length:
+            raise ValueError(f"{name}: short read at {offset}")
+        digest.update(data)
+        write(data)
+        if tables is not None:
+            # CHUNK is block-aligned. Hash the final partial block without padding.
+            tables.write(b"".join(hashlib.sha256(data[i:i + BLOCK]).digest()
+                                  for i in range(0, length, BLOCK)))
+        done = offset + length
+        if done == size or done % (256 * MIB) == 0:
+            progress(f"[SHNGROOT] {name} {done}/{size} B")
+    if digest.hexdigest() != entry["sha256"]:
+        raise ValueError(f"{name}: SHA-256 mismatch")
+
+
+def assemble_system(images: dict[str, Path], windows: list[Window], destination: Path, *, progress=print) -> None:
+    """Stream the three raw disks and their VerifiedRoot tables into a new staging image."""
+    header, report = layout(windows)
+    if set(images) != set(WINDOWS):
+        raise ValueError("Expected raw images for OS, SystemOS, App")
+    for window in windows:
+        if images[window.name].stat().st_size != window.size:
+            raise ValueError(f"{window.name}: raw window size mismatch")
+    digest = hashlib.sha256()
+
+    def write(data):
+        target.write(data)
+        digest.update(data)
+
+    def pad_to(offset):
+        write(bytes(offset - target.tell()))
+
+    target = destination.open("xb")
+    try:
+        # Only the hash tables need staging: all three follow the last raw window.
+        with target, tempfile.TemporaryFile(dir=destination.parent) as tables:
+            write(header)
+            for entry in report["windows"]:
+                name = entry["name"]
+                pad_to(entry["offset"])
+                with images[name].open("rb") as source:
+                    _copy_entry(source, entry, write, progress, tables=tables)
+            tables.seek(0)
+            for entry in report["objects"]:
+                pad_to(entry["offset"])
+                _copy_entry(tables, entry, write, progress)
+            pad_to(report["image_bytes"])
+            if digest.hexdigest() != report["image_sha256"]:
+                raise ValueError("SHNGROOT v2 image SHA-256 mismatch")
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise

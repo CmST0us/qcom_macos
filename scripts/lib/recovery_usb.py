@@ -26,7 +26,7 @@ from uuid import UUID, uuid5
 import zipfile
 import zlib
 
-from release_names import PREVIOUS_NAMES, RECOVERY_IMAGES, USB_WRITER
+from release_names import RECOVERY_IMAGES, USB_WRITER
 
 
 MANIFEST = "release.json"
@@ -125,7 +125,7 @@ def _manifest(raw, sums):
                               ("install", "prebuilt"), ("install", "on-board")), "Invalid Recovery kind or Data mode")
     image = data.get("image")
     name = RECOVERY_IMAGES[kind]
-    _require(image in (name, *PREVIOUS_NAMES[name]), "Recovery filename does not match the image kind")
+    _require(image == name, "Recovery filename does not match the image kind")
     size = data.get("bytes")
     _require(type(size) is int and 514 * MIB <= size <= (1 << 40) + 2 * MIB and size % MIB == 0,
              "Invalid Recovery size")

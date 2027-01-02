@@ -1013,7 +1013,7 @@ Q8B QBH1 attempt=0x000000000f9503dd ready=16 rounds=17 observed=15 data=2 hdr=0 
 
 1. **无 SEP 平台卷密钥袋与 Secure Token 生命周期**：在 [board.toml](../board/board.toml) 启用 `/defaults/no-effaceable-storage = 1`（内核确认 `effaceable_is_disabled:12411: no-effaceable-storage is ON`）；新增 [QcomMacosFileVaultServices.h](../board/package/QcomMacosFileVaultServices.h) 与 [QcomMacosKeyStoreEvents.cpp](../board/package/QcomMacosKeyStoreEvents.cpp)，注册 `com.apple.driver.AKSFileVaultServices` 13 槽位 `paciza` 函数表（由 [build-qcom-macos-services.py](../board/scripts/build-qcom-macos-services.py) 在编译期校验 arm64e Mach-O PAC 重定位与多样化修饰值），并在 `AppleKeyStoreUserClient` 实现 `selector = 84`（`subOp = 20..26`，其中 `op = 26` `_aks_fv_sidp_status` 返回 `libaks` 要求的 9 字节嵌套 DER `{30 07 04 05 30 03 04 01 00}`，密码校验子使用 PBKDF2-HMAC-SHA256 与 AES-256-GCM 绑定封装并支持改密重封装）。
 2. **离线设置助理激活查询替身**：在 [apfs_boot_util.c](../board/runtime/apfs_boot_util.c) 内置 `unixnu-absentd` Mach XPC 服务替身，首阶段挂载时在 `/System/Volumes/Data/private/var/ngpu/bin/unixnu-absentd` 硬链接至同一二进制（复用 TrustCache 第 4 模块既有 CDHash `d704370e6fe4b583635098bb88902fc7099927f5`），并在 [q8b-native-activation.patch](../board/patches/xnu-12377/radxa-q8b-native-activation.patch) 保持默认通过替身快速关闭 `mobileactivationd` XPC 连接（仅在显式指定 `exc-name=mobileactivationd` 时放行原版进程），消除无网装机 `mdmclient` 同步等待挂起。
-3. **收敛构建与安装系统为板端建账单一路径**：移除宿主端 APFS 预建账脚本、`Q8BPEND1` 个人差分页提交、`User Template` DMG 挂载/提取以及 `Q8B-Install.zip` 内冗余的 `data.dbr` 副本；`make os-package` 现可在 `Q8B_BACKEND=docker` 或 `host` 下无差别打包（`Q8B-Install.zip` 体积由 119.80 MB 降至 **106.83 MB**），[os-install.py](../scripts/40-deploy/os-install.py) 的 `--install` 固定写入 `Q8BINIT2` 空白 Data 表头，ARM64 Linux 容器 `qcom-macos-builder:sdk-lite` 与 macOS 宿主实测 `python3 -I -B Q8B-Install.zip --install --dry-run` / `--update --dry-run` 全部通过。
+3. **收敛构建与安装系统为板端建账单一路径**：移除宿主端 APFS 预建账脚本、`Q8BPEND1` 个人差分页提交、`User Template` DMG 挂载/提取以及 `Q8B-Install.zip` 内冗余的 `data.dbr` 副本；`make os-package` 现可在 `Q8B_BACKEND=docker` 或 `host` 下无差别打包（`Q8B-Install.zip` 体积由 119.80 MB 降至 **106.83 MB**），`os-install.py` 的 `--install` 固定写入 `Q8BINIT2` 空白 Data 表头，ARM64 Linux 容器 `qcom-macos-builder:sdk-lite` 与 macOS 宿主实测 `python3 -I -B Q8B-Install.zip --install --dry-run` / `--update --dry-run` 全部通过。
 
 在独占 128 GB UFS（GPT v2）写入空白 `Q8BINIT2` 与装机诊断 ESP 后，全程离线完成连续三轮冷启动建账、登录改密、旧密拒绝与新密登录验收，最后用 `make os-update` 原位切回正式常驻版并完成冷启动健康回执核验：
 
@@ -1601,10 +1601,20 @@ QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模
 
 - 在独立目录使用 macOS Python 3.9.6 和标准库运行实际 ZIP。交互向导导出接收器，三个导出 EFI 与构建结果逐字节摘要一致。联网盘和修复盘只需要 ZIP。完整盘使用同版 XZ 和 ZIP 内索引。三类镜像均通过 `usb … --verify-only`，修复盘与完整盘中的正式 ESP、System 索引均与发布清单一致。
 - 断网 Linux 容器只读挂载 ZIP 和 XZ，Python 3.12.3 在容器内完成 UFS 线刷与 NVMe TCP4 重置预演、导出接收器和联网盘生成与复核。联网盘摘要与 macOS 一致。
-- [获取模块测试](../scripts/50-verify/test_installer_source.py)覆盖断点续传、整文件回退、源端拒绝范围、并发下载、摘要错误与缓存复用。公开下载地址由发行方配置，当前安装包使用本地 XZ 或用户指定的来源。
+- 当时的获取模块测试覆盖断点续传、整文件回退、源端拒绝范围、并发下载、摘要错误与缓存复用。公开下载地址由发行方配置，当前安装包使用本地 XZ 或用户指定的来源。
 - [主机入口](../scripts/lib/storage_kit.py)把重置与更新、修复分别编码。模式 4 使用已安装的同版系统，主机写入带制卷入口的 EFI，板端重启后才执行 APFS 快速格式化。菜单 6 只接受模式 2 和 3。独立重置 EFI 可通过 `export reset` 取得并从目标盘自己的 ESP 运行。
 - [StorageInstall](../specs/tla/StorageInstall.tla) 生成 16,000 个状态，14,056 个不同状态。25 个模型均通过。独立重置工具通过 512 B 和 4Kn 虚拟盘测试，覆盖中断重试、READY 收尾和数据范围。
 - [UEFI TCP4 模拟](../scripts/50-verify/verify-qemu-nvme-installer.py)在 UFS 4096 B 与 NVMe 512 B 各完成一次 V2 首装、更新、修复与重置交接。每次首装 2,166 条记录，后三种操作各 2,165 条。两种介质均拒绝以更新命令提交重置计划、带有未完成事务的重置请求和损坏的 System。V1 J3 的 512 B 与 4Kn 用例通过。
 - 宿主 `make Q8B_BACKEND=host verify-repo` 在菜单标题断言处停止。改正后按原脚本分段完成后续验证。共收集 1,255 个 Python 用例，其中 54 个因环境条件跳过。修正旧卷名定长读取、发布故障注入、旧包路径与测试样本后，涉及失败项的 39 个用例通过。工作区命名相关 8 个用例通过。固件编译、TLA+ 和静态绑定的剩余问题均已定向复核。
 
 本轮使用隔离目录、虚拟块设备和模拟 APFS 回执。实机仍需核对新命名的驱动与服务启动、UFS 和 NVMe 的新接收器、板端实际制卷与建账，以及 Windows 实体 USB 制盘。
+
+## Installer 在安装电脑准备系统
+
+2027-01-02，`./unixnu build release --backend host` 和 `./unixnu build verify-release --backend host` 通过。发行目录只生成 `QcomMacos-Installer.pyz`、`release.json`、`SHA256SUMS`。应用为 153,210,822 字节，SHA-256 为 `05a212a248b081ddc239964fc7231984ed9de1b756225fc6e769406bb3ed70d4`。发行清单记录 Apple 来源、目标构建、三份原件及其校验表的摘要。应用内含 ESP、Recovery、系统分片索引和传输工具。系统本体在安装电脑准备。
+
+- **入口一致性**　用 macOS Python 3.9 在独立目录运行应用，再通过 `./unixnu installer install` 和 `./unixnu install` 传入相同的 `--storage ufs --transport cable --dry-run`，三者输出同一条预演结果。校验了包内 Python 文件、清单和校验和。断网 Linux 容器使用只读挂载的应用与缓存完成 UFS、NVMe 预演。
+- **系统来源**　实测从 Apple 在线读取 `26C5035r` 的 BuildManifest，复用本地已展开的 OS 和 SystemOS，按范围取回 App 的 33,111,538 字节 ZIP 成员。混合来源准备耗时 33.7 秒，生成 17,603,493,888 字节的 SHNGROOT v2，SHA-256 与构建机基准 `35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199` 一致。空缓存获取全部组件及两份 Apple AEA 文件的现场展开仍待验证。
+- **安装与制盘**　[IPSW 用例](../scripts/50-verify/test_installer_ipsw.py)覆盖本地 ZIP64、HTTP 分段续传、错误版本和模拟 AEA 展开。[组装用例](../scripts/50-verify/test_shngroot_image.py)逐字节比对固定上游写手，检查缓存复用和异常清理。[制盘用例](../scripts/50-verify/test_installer_media.py)覆盖原始 IMG、分段目录、修复盘及联网盘。本轮集中执行 287 个相关用例，其中一个仍要求清退旧文件名，移除过时断言后该用例复验通过。七项存储与安装源码契约通过。
+
+本轮为主机验收。UFS 线刷、板端 APFS 制卷和设置助理的真机数据见各次实测记录。

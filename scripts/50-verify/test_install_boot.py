@@ -53,14 +53,14 @@ class InstallBootTests(unittest.TestCase):
         names = [line.rsplit("/", 1)[-1].upper() for line in listing.splitlines()]
         return {name: read_efi_file(image, "Q8B/" + name) for name in names if name.startswith("CABLE.")}
 
-    def test_relocated_zip_materializes_both_variants_without_mtools(self):
+    def test_relocated_pyz_materializes_both_variants_without_mtools(self):
         original = sha256_file(self.esp)
         self.assertEqual(boot.build_handoff(self.esp, self.recovery, self.handoff), self.index)
         self.assertLess(self.handoff.stat().st_size, len(self.app) + len(self.index) + (64 << 10))
         expected = sha256_file(self.recovery)
         self.recovery.unlink()
         session = secrets.token_hex(16)
-        package = self.root / "install.zip"
+        package = self.root / "install.pyz"
         with zipfile.ZipFile(package, "x") as archive:
             for module in ("install_boot.py", "ufs_layout.py", "recovery_usb.py", "release_names.py"):
                 archive.write(SCRIPTS / "lib" / module, module)
@@ -131,26 +131,23 @@ install_boot.materialize(esp, Path("handoff.bin"), Path("cable.img"), session=sy
             boot.export_reset(self.esp, self.handoff, output, expected=sha256_file(self.recovery))
         self.assertFalse(output.exists())
 
-    def test_legacy_handoff_still_installs_and_export_requires_valid_map(self):
+    def test_export_requires_a_valid_reset_map(self):
         boot.build_handoff(self.esp, self.recovery, self.handoff)
-        legacy = self.root / "legacy.bin"
-        with zipfile.ZipFile(self.handoff) as archive, zipfile.ZipFile(legacy, "x") as old:
-            old.comment = archive.comment
+        broken = self.root / "broken.bin"
+        with zipfile.ZipFile(self.handoff) as archive, zipfile.ZipFile(broken, "x") as incomplete:
+            incomplete.comment = archive.comment
             for entry in archive.infolist():
                 if entry.filename != "reset.map":
-                    old.writestr(entry.filename, archive.read(entry))
-        ready = self.root / "ready.img"
-        boot.materialize(self.esp, legacy, ready)
-        self.assertEqual(self.cable_files(ready), {"CABLE.EFI": self.app, "CABLE.RDY": self.index})
+                    incomplete.writestr(entry.filename, archive.read(entry))
         output = self.root / "reset.efi"
         expected = sha256_file(self.recovery)
         with self.assertRaisesRegex(ValueError, "map"):
-            boot.export_reset(self.esp, legacy, output, expected=expected)
+            boot.export_reset(self.esp, broken, output, expected=expected)
         self.assertFalse(output.exists())
-        with zipfile.ZipFile(legacy, "a") as old:
-            old.writestr("reset.map", struct.pack("<II", boot.ESP_BYTES, 1))
+        with zipfile.ZipFile(broken, "a") as incomplete:
+            incomplete.writestr("reset.map", struct.pack("<II", boot.ESP_BYTES, 1))
         with self.assertRaisesRegex(ValueError, "extent"):
-            boot.export_reset(self.esp, legacy, output, expected=expected)
+            boot.export_reset(self.esp, broken, output, expected=expected)
         self.assertFalse(output.exists())
 
     def test_invalid_session_mixed_release_and_out_of_bounds_leave_no_image(self):

@@ -62,7 +62,7 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(plan["tasks"][-1]["backend"], "docker")
 
     def test_installer_entry_passes_options_to_the_release(self):
-        package = self.root / "out/install/QcomMacos-Installer.zip"
+        package = self.root / "out/install/QcomMacos-Installer.pyz"
         package.parent.mkdir(parents=True)
         with zipfile.ZipFile(package, "w") as archive:
             archive.writestr("__main__.py", "import sys, json\nprint(json.dumps(sys.argv[1:]))")
@@ -167,8 +167,8 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(result("plan", "qemu-smoke", "--target", CPU)["storage"], "ufs")
         self.assertEqual(result("plan")["storage"], "nvme")
         self.assertEqual(result("plan", "verify-release")["tasks"][-1]["name"], "verify-release")
-        self.assertIn("QcomMacos-Installer.zip install --storage nvme", self.invoke("install", "--commands"))
-        self.assertIn("QcomMacos-Installer.zip", self.invoke("update", "--storage", "ufs", "--commands"))
+        self.assertIn("QcomMacos-Installer.pyz install --storage nvme", self.invoke("install", "--commands"))
+        self.assertIn("QcomMacos-Installer.pyz", self.invoke("update", "--storage", "ufs", "--commands"))
         self.assertIn("--transport edl", self.invoke("prepare", "--dry-run"))
         self.assertIn("--transport edl", self.invoke("prepare", "--transport", "edl", "--dry-run"))
         self.env["QCOM_MACOS_STORAGE"] = "ufs"
@@ -268,10 +268,10 @@ class UnixnuTests(unittest.TestCase):
         # The stub prints argv, including spaces and quotes, and can never touch hardware.
         kit = self.root / "local kit"
         kit.mkdir()
-        with zipfile.ZipFile(kit / "QcomMacos-Installer.zip", "w") as stub:
+        with zipfile.ZipFile(kit / "QcomMacos-Installer.pyz", "w") as stub:
             stub.writestr("__main__.py", "import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
         self.env["FLASH_ARGS"] = "--yes --location stale"
-        media = "external drive/system's image.simg.xz"
+        media = "external drive/system's image.img"
         args = ["--install-dir", "local kit"]
         install = self.invoke("os-install", *args, "--media", media)
         self.assertEqual(install.splitlines()[0], "[target] radxa-q8b-macos  storage=ufs")
@@ -281,17 +281,8 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(json.loads(update.splitlines()[-1]),
                          ["update", "--storage", "ufs", "--transport", "edl", "--location", "test-port", "--yes"])
         preview = self.invoke("os-install", *args, "--commands", "--media", media)
-        self.assertIn("local kit/QcomMacos-Installer.zip", shlex.split(preview))
+        self.assertIn("local kit/QcomMacos-Installer.pyz", shlex.split(preview))
         self.assertEqual(shlex.split(preview)[-2:], [media, "--dry-run"])
-
-    def test_existing_installer_before_and_after_rename(self):
-        directory = self.root / "existing"
-        directory.mkdir()
-        (directory / "Q8B-Install.zip").touch()
-        args = ("update", "--install-dir", "existing", "--commands")
-        self.assertIn("existing/Q8B-Install.zip", shlex.split(self.invoke(*args)))
-        (directory / "QcomMacos-Installer.zip").touch()
-        self.assertIn("existing/QcomMacos-Installer.zip", shlex.split(self.invoke(*args)))
 
     def test_nvme_device_commands_are_isolated_from_ufs_install_flags(self):
         self.env["FLASH_ARGS"] = "--yes --location stale"
@@ -338,7 +329,7 @@ class UnixnuTests(unittest.TestCase):
                 self.assertIn("--yes", write)
                 self.assertIn("port", write)
                 self.assertNotIn("--loader", write)
-                self.assertTrue(write[3].endswith("/QcomMacos-Installer.zip"))
+                self.assertTrue(write[3].endswith("/QcomMacos-Installer.pyz"))
                 self.assertEqual(write[4:9], [action, "--storage", disk, "--transport", "edl"])
                 self.invoke(*base, "--transport", "edl", *tcp, success=False)
                 self.invoke(*base, "--transport", "tcp", *edl, success=False)
@@ -346,7 +337,7 @@ class UnixnuTests(unittest.TestCase):
             ufs = self.invoke(action, "--storage", "ufs", "--tcp", tcp[1], "--disk",
                               "4096:67108864:" + "12" * 32, "--commands")
             self.assertIn("--transport tcp", ufs)
-            self.assertIn("--media system.xz", self.invoke(action, "--storage", "nvme", "--media", "system.xz",
+            self.assertIn("--media system.img", self.invoke(action, "--storage", "nvme", "--media", "system.img",
                                                            "--commands"))
             self.assertIn("--transport edl", self.invoke(action, "--storage", "nvme", "--yes", "--commands"))
             network = self.invoke(action, "--storage", "nvme", "--transport", "tcp", *tcp, "--commands")
@@ -386,7 +377,7 @@ class UnixnuTests(unittest.TestCase):
             self.assertIn("--ram-manifest vendor/bsp.json", launch)
             self.assertNotIn("--loader", launch)
             cable = self.invoke("install", *flags, "--transport", "cable")
-            self.assertIn("QcomMacos-Installer.zip install", cable)
+            self.assertIn("QcomMacos-Installer.pyz install", cable)
             self.assertIn("--transport cable", cable)
             self.assertNotIn("--loader", cable)
             self.assertNotIn("--ram-efi", cable)

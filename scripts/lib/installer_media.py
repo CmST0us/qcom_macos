@@ -38,11 +38,11 @@ def _embedded_runtime(reset, revision, runtime):
 
 
 def create(kind: str, out: Path, *, loader: Path, boot: Path = None, system: Path = None,
-           index: dict = None, reset: Path = None, runtime: dict = None) -> dict:
+           reset: Path = None, runtime: dict = None) -> dict:
     """Publish an IMG, release.json and SHA256SUMS and return the release manifest.
 
     The Installer supplies the universal ESP verified at packaging. Rescue takes
-    SYSTEM.IDX. Install takes the XZ file and its in-package sparse index.
+    SYSTEM.IDX. Install reads a raw System image or a directory of System segments.
     """
     if kind not in RECOVERY_IMAGES:
         raise ValueError(f"Unknown Recovery media kind: {kind}")
@@ -52,15 +52,17 @@ def create(kind: str, out: Path, *, loader: Path, boot: Path = None, system: Pat
     if boot is None or system is None:
         raise ValueError(f"Recovery {kind} requires the boot ESP and System source")
     inputs[boot] = _revision(boot, media.BOOT_BYTES)
-    inputs[system] = _revision(system)
     if kind == "rescue":
+        inputs[system] = _revision(system, media.INDEX_BYTES)
         options = dict(repair_only=True, index_only=True)
         runtime = None
     else:
-        if reset is None or runtime is None or not isinstance(index, dict):
-            raise ValueError("Recovery install requires the reset EFI, runtime receipt and System XZ index")
+        if reset is None or runtime is None:
+            raise ValueError("Recovery install requires the reset EFI and runtime receipt")
+        reader = media.SystemReader(system, expected_sha256=media.IMAGE_SHA256, size=media.SYSTEM_BYTES)
+        inputs.update(reader._revision)
         inputs[reset] = _revision(reset)
-        options = dict(runtime=_embedded_runtime(reset, inputs[reset], runtime), index=index)
+        options = dict(runtime=_embedded_runtime(reset, inputs[reset], runtime))
 
     build = partial(media.make_image, loader=loader, boot=boot, system=system, verified_inputs=inputs,
                     ufs_esp=True, require_ufs=True, expected_sha256=media.IMAGE_SHA256, **options)
