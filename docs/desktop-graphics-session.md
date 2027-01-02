@@ -21,10 +21,21 @@ open -b com.apple.systempreferences 'x-apple.systempreferences:com.apple.systemp
 ```
 
 - 核对本机 UTC 和 HTTPS 响应的参考时差。若日期异常，在「系统设置 → 通用 → 日期与时间」检查自动校时。单槽与双槽启动都会向内核传递有效的 UEFI 时钟样本，UFS 和 NVMe 使用相同规则。
-- `已注册` 表示当前会话或系统的 launchd 能找到该服务，按需启动的服务可以处于空闲状态。出现注册异常时，先确认命令运行在板端当前登录用户的终端中。
-- 检查仅对 Apple 公布的四个账户服务域名发起匿名 HTTPS HEAD 请求。根路径可以返回 3xx 或 4xx。握手只证明该次连接的 TLS 可用。登录结果以系统设置为准。[Apple 网络要求](https://support.apple.com/zh-cn/101555)
+- 核对用户与系统两个域的 `akd`、账户服务、推送、设备激活、证书信任与校时服务。按需启动的服务在空闲时可能没有 PID。出现「平台占位进程」表示该任务由移植层代接，客户端无法从该进程获得原生服务。APNs 行仅显示生产环境的连接状态。
+- 检查还会报告用户库标准目录的可写性和已启用的系统代理选项。curl 与 macOS URLSession 各向 Apple 公布的四个账户域名发送匿名 HTTPS HEAD 请求。根路径返回 3xx 或 4xx 可用于判断网络连通性。登录结果以系统设置为准。[Apple 网络要求](https://support.apple.com/zh-cn/101555)
 - [UFS 登录前检查](./milestones.md#apple-账户登录入口与双介质授时)列出了四个域名的响应和系统服务。[原生认证实测](./milestones.md#apple-账户原生认证实测)记录了提交后出现的错误。遇到同样的「验证失败」提示，记录提交时间、错误域和数字错误码即可，避免重复提交或导出原始账户日志。
 - 若系统提示无法验证设备，记录错误代码和出现阶段即可。历史上 [Q8B 原生激活服务出现过异常](./milestones.md#第-22-轮的原生服务异常)，本机账户设密和联网成功仍需与 Apple 账户认证分别验收。输入个人信息前请结束串口画面采集。
+
+登录失败后，在同一用户的终端运行以下命令。默认查询最近两分钟，指定 UTC 时刻时查询前后各 60 秒。输出只含 UTC 时间戳、已知服务名、预先列出的错误域和整数错误码。同一行保留同一条系统记录中的错误，时间相邻的两行仍可能属于不同请求。系统日志轮转后，已知事件可能查不到。
+
+```sh
+/Library/Scripts/QcomMacosAppleAccount.command --errors
+/Library/Scripts/QcomMacosAppleAccount.command --errors 2027-01-02T08:33:57Z
+```
+
+如需单独确认账户网页能否打开，运行 `/Library/Scripts/QcomMacosAppleAccount.command --web`，由 Safari 打开 Apple 账户官网。网页会话和系统 iCloud 登录分别验收。
+
+[真机复查](./milestones.md#apple-账户服务与网络复查)发现，查询进程时 `ps -o comm=` 仍可能显示原启动路径。用同一 PID 的 `ps -o ucomm=` 核对内核报告的短名称。当前板上的 `mobileactivationd` 实际由 `unixnu-absentd` 代接，`--check` 会提示「平台占位进程」并返回 1。现阶段没有证据证明重输密码能改变这一平台状态。
 
 ## 重现实机试启动
 

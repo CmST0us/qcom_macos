@@ -1661,3 +1661,43 @@ QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模
 同一启动会话于 08:39:05 UTC 执行 [账户环境检查](./desktop-graphics-session.md#apple-账户登录)。四个账户域名都完成了 TLS 握手，HTTP 状态依次为 403、302、403、404。板端 UTC 相对 HTTPS 响应时间约 0 秒。上述时间顺序可用于定位设备认证阶段，具体服务端拒绝原因仍待确认。Apple 账户登录、iCloud 数据同步及冷启动后的登录保持均待通过。
 
 装机版有序重启后恢复正式 EFI，正式启动代号 `0f6b3c47`，只读串口回执 `ready=10 rounds=11 observed=15 data=2 hdr=0 uptime=20`。两次维护均只写入 UFS LUN 0 的 EFI 分区，分别核对 512 MiB 回读摘要和写入前后的 APFS Data 卷头。
+
+## Apple 账户服务与网络复查
+
+2027-01-02，Radxa Dragon Q8B，128 GB UFS，macOS 27.3 `26C5035r`。装机版 `0f6cb279` 进入已有本地账户的桌面。[账户检查命令](./desktop-graphics-session.md#apple-账户登录)回看了[上次原生认证](#apple-账户原生认证实测)的时间窗，本轮新增 Apple 账户密码提交次数为 0。系统设置登录仍停在验证码之前。
+
+**服务实测**。用户域的 `accountsd`、`akd`、`appleaccountd` 和系统域的 `apsd`、`trustd`、`timed` 正在运行。系统域另一个 `akd` 已注册，采样时没有 PID。APNs 生产连接为 `connected`。用户库的 Application Support、Preferences 和 Caches 目录均通过可写性检查。
+
+同一 PID 的 `ps -o comm=` 显示 `/usr/libexec/mobileactivationd`，`ps -o ucomm=` 显示 `unixnu-absentd`。检查命令改用内核短名称并去除空格。在本轮会话中复核后，激活服务返回「平台占位进程」和状态 1，推送服务仍报告运行。该[平台占位程序](../board/runtime/apfs_boot_util.c)接收并关闭连接，缺少原生设备激活能力。IOService 树中观察到 1 个 AppleKeyStore 和 0 个 AppleSEPManager。此前[原版激活服务实测](#第-22-轮的原生服务异常)发生过 OIC 验证错误。当前证据仍不足以将服务端错误归因于单一系统服务。
+
+**网络实测**。09:28 UTC，系统时钟相对账户网站的 HTTPS 响应时间约为 0 秒。两套客户端均使用系统默认信任设置，匿名访问根路径。前四项来自常规检查，设备激活域名单独核对。Safari 用 `--web` 打开 Apple 账户网站，选「登录」后显示空白邮箱或电话号码输入框。网页认证、系统 iCloud 登录和冷启动保持均待验证。[Apple 公布的主机和端口](https://support.apple.com/zh-cn/101555)
+
+| 主机 | curl HEAD | URLSession HEAD |
+| --- | ---: | ---: |
+| account.apple.com | 403 | 403 |
+| appleid.cdn-apple.com | 302 | 302 |
+| idmsa.apple.com | 403 | 403 |
+| gsa.apple.com | 404 | 404 |
+| albert.apple.com | 403 | 403 |
+
+**跨启动回看**。对 `--errors 2027-01-02T08:33:57Z` 的错误按原日志行保留关联。下表为 `akd` 的主要记录。同一进程可以同时处理不同请求。
+
+| UTC | 公开错误域与数值 |
+| --- | --- |
+| 08:33:56.191–56.192 | AKAuthenticationError -7023 |
+| 08:33:56.199 | AKAnisetteError -8025，AKUnderlyingADIErrors -45061 |
+| 08:33:56.201 | NSOSStatusErrorDomain -25300 |
+| 08:33:57.145–57.146 | AKAnisetteError -8004，AKUnderlyingADIErrors -43004 |
+| 08:33:57.698 | AKAuthenticationError -7010，AKAuthenticationServerError -22410 |
+| 08:33:57.703–57.705 | 再次出现 -8025、-45061 和 -25300 |
+| 08:33:57.911–57.913 | AKAnisetteError -8007、-8001 和 AKAuthenticationError -7018 |
+
+首条 `-8004` 比 `-22410` 早 553 毫秒。系统的 `security error -25300` 将该状态解释为未找到对应项目，具体查询对象和对登录的影响未知。复查没有读取钥匙串项目。对照 [Tart 的推送故障报告](https://github.com/openai/tart/issues/1420)，这块板当前的推送进程和生产连接均可用。[Apple DTS 的 VirtualBuddy 案例](https://developer.apple.com/forums/thread/787500?answerId=863361022)在虚拟机中完成过带双重认证的系统登录。[Apple 的虚拟机技术说明](https://developer.apple.com/documentation/virtualization/using-icloud-with-macos-virtual-machines)说明其身份由 Apple 芯片 Mac 宿主的安全隔区派生。Q8B 裸机缺少该宿主条件。
+
+**交付**。宿主 `verify-repo` 通过，Python 1,289 项中 54 项按环境跳过，17 项固件交接用例和 25 个 TLA+ 模型通过。真机发现进程名差异后，定向复验 12 项账户用例并重建正式包，`verify-release` 通过。装机版有序重启后恢复正式 EFI，启动代号 `0fb0ee95`，回执 `ready=10 rounds=11 observed=15 data=2 hdr=0 uptime=20`。两次都只写入 UFS LUN 0 的 EFI，分别回读 536,870,912 字节并核对写入前后的 APFS Data 首块一致。
+
+| 产物 | SHA-256 |
+| --- | --- |
+| 装机 EFI，发现进程名差异的版本 | `0acf30c8528cfdbe9f38b4460272a0abbd96844266e1746bdd0439e2b22a3851` |
+| 正式 EFI，含进程识别修正 | `f82d4c0566adc4afb6f6388f9de0d7a466e734538e3ee7a9ff5af3da6a03e0d1` |
+| QcomMacos-Installer.pyz | `1e6750ddb3ccee432ed369fc731e8f5722c8c38574ef7c4ab825760530ea6d31` |
