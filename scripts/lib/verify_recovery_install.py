@@ -184,7 +184,7 @@ def _storage_kit(ordered) -> None:
 
     required = {"storage_plan", "storage_tcp", "storage_geometry", "install_boot", "release_names",
                 "recovery_usb", "recovery_media", "installer_devices", "installer_media", "installer_ui",
-                "installer_system", "installer_ipsw"}
+                "installer_system", "installer_ipsw", "installer_tools"}
     if (not required <= set(storage_kit.MODULES)
             or "storage_firehose" not in storage_kit.USB_MODULES
             or "legacy_ufs" in (*storage_kit.MODULES, *storage_kit.USB_MODULES)):
@@ -208,7 +208,7 @@ def _storage_kit(ordered) -> None:
             "build_storage_plan(layout, fingerprint, action=args.action, esp=esp, system=system, digests=digests)",
             "if args.yes:", "transfer(args.tcp, plan,", "def _usb(", "if not args.yes:", "return",
             "storage_edl.bootstrap(args.storage,", "cable_fastboot.transfer(", "storage_edl.deploy(args.storage, args.action,",
-            "def run(", "return _preview_install(args, info)", "system = _system(args, info)",
+            "def run(", "return _preview_install(args, info)", "system = _system(args, info, tools)",
             "installer_ui.connect(info, args)", 'esp = work / "esp.img"', 'if args.action in ("install", "reset"):',
             'if args.action == "install":', 'if args.transport == "cable":',
             "session = secrets.token_hex(16)", "materialize(esp, work / HANDOFF, prepared, session=session)",

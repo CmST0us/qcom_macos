@@ -15,6 +15,7 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(SCRIPTS / "lib"), str(SCRIPTS / "30-storage"), *sys.path]):
     import cable_fastboot
+    import installer_tools
     import storage_edl
     import storage_kit as kit
     from recovery_content import SystemReader
@@ -38,8 +39,14 @@ class KitTests(unittest.TestCase):
                          "esp.json": json.dumps(dict(sha256=hashlib.sha256(self.esp).hexdigest())).encode(),
                          kit.RECEIVER: b"receiver", kit.RECOVERY_EFI: b"recovery",
                          **{name: name.encode() for name in self.pins}}
+        for tool, targets in (("ipsw", installer_tools.IPSW_TARGETS), ("fastboot", installer_tools.FASTBOOT_TARGETS)):
+            for target in targets:
+                self.contents[installer_tools.member(tool, target)] = f"{tool}-{target}".encode()
+            self.contents[f"licenses/{tool}/LICENSE"] = b"license"
+        self.contents["licenses/fastboot/NOTICE"] = b"notice"
         self.info = dict(format=kit.FORMAT, board="RadxaQ8B", reset_sha256="cd" * 32,
                          storage=list(kit.MEDIA), transports=["tcp", "edl", "cable"],
+                         host_tools=dict(ipsw="1", fastboot="2"),
                          layout_version=3, system_build="26C5035r", data_mode="on-board",
                          system=SYSTEM_RECIPE,
                          sha256={name: hashlib.sha256(data).hexdigest() for name, data in self.contents.items()})
@@ -59,7 +66,79 @@ class KitTests(unittest.TestCase):
             self.invoke("verify")
         self.assertEqual(extract.call_args.kwargs["expected"], self.info["reset_sha256"])
         self.assertIn("安装器和 Apple 系统来源清单", report.getvalue())
+        self.assertIn("ipsw 1、fastboot 2", report.getvalue())
         self.assertFalse(self.cache.exists())
+
+    def test_verify_covers_tools_for_other_hosts_without_executing_them(self):
+        self.contents["tools/windows-arm64/ipsw.exe"] = b"corrupt"
+        self.bundle()
+        with patch.object(kit, "export_reset"), patch.object(kit.HostTools, "executable") as exe, \
+                self.assertRaisesRegex(ValueError, "digest mismatch: tools/windows-arm64/ipsw.exe"):
+            self.invoke("verify")
+        exe.assert_not_called()
+
+    def test_select_native_ipsw_and_fastboot_independently_of_the_board(self):
+        self.bundle()
+        for system, machine, target, fastboot in (
+                ("darwin", "arm64", "macos-arm64", "macos-universal2"),
+                ("linux", "aarch64", "linux-arm64", "linux-arm64"),
+                ("linux", "x86_64", "linux-x64", "linux-x64"),
+                ("win32", "AMD64", "windows-x64", None),
+                ("win32", "ARM64", "windows-arm64", None)):
+            with self.subTest(host=target), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(sys, "platform", system), \
+                    patch.object(installer_tools.platform, "machine", return_value=machine), \
+                    zipfile.ZipFile(self.archive) as archive:
+                tools = kit.HostTools(archive, Path(folder), self.info)
+                path = tools.executable("ipsw")
+                self.assertEqual(path.name, "ipsw.exe" if system == "win32" else "ipsw")
+                self.assertEqual(path.read_bytes(), f"ipsw-{target}".encode())
+                self.assertEqual(list(path.parent.iterdir()), [path])
+                if fastboot:
+                    self.assertEqual(tools.executable("fastboot").read_bytes(), f"fastboot-{fastboot}".encode())
+
+    def test_tcp_package_includes_only_system_tools(self):
+        self.info["transports"] = ["tcp"]
+        self.info["host_tools"].pop("fastboot")
+        for path in list(self.contents):
+            if "fastboot" in path or path in self.pins:
+                del self.contents[path]
+                del self.info["sha256"][path]
+        self.bundle()
+        with patch.object(kit, "export_reset"):
+            self.invoke("verify")
+
+    def test_cable_uses_bundled_fastboot_before_bootstrap_and_through_transfer(self):
+        self.bundle()
+        events = []
+
+        def version(client, command, **kwargs):
+            path, = client
+            self.assertTrue(path.is_absolute())
+            self.assertEqual(path.read_bytes(), b"fastboot-linux-arm64")
+            self.assertEqual(command, "--version")
+            self.assertFalse((path.parent / "ipsw").exists())
+            events.append(path)
+
+        with patch.object(installer_tools, "host", return_value=("linux", "arm64")), \
+                patch.dict(os.environ, PATH="", FASTBOOT_BIN="other"), \
+                patch.object(kit, "_system"), patch.object(kit, "_edl_tool"), patch.object(kit, "materialize"), \
+                patch.object(cable_fastboot, "_run", side_effect=version), \
+                patch.object(storage_edl, "bootstrap", side_effect=lambda *a, **kw: events.append("bootstrap")), \
+                patch.object(cable_fastboot, "transfer", side_effect=lambda *a, **kw: events.append(kw["fastboot"])):
+            self.invoke("install", "--storage", "ufs", "--transport", "cable", "--yes")
+        path = events[0]
+        self.assertEqual(events, [path, "bootstrap", path])
+        self.assertFalse(path.exists())
+
+    def test_damaged_fastboot_stops_before_edl_writes(self):
+        self.contents["tools/macos-universal2/fastboot"] = b"damaged"
+        self.bundle()
+        with patch.object(installer_tools, "host", return_value=("macos", "arm64")), \
+                patch.object(kit, "_system"), patch.object(kit, "_edl_tool"), patch.object(kit, "materialize"), \
+                patch.object(storage_edl, "bootstrap") as write, self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.invoke("install", "--storage", "nvme", "--transport", "cable", "--yes")
+        write.assert_not_called()
 
     def test_maintenance_uses_clean_efi_without_media_or_first_boot(self):
         del self.contents[kit.HANDOFF]

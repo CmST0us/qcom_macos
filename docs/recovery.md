@@ -27,7 +27,7 @@ python3 -I -B QcomMacos-Installer.pyz
 
 在向导中选择「制作恢复 U 盘或生成镜像」。完整盘携带系统，制好后可在 Q8B 上离线首装。可提前运行 `python3 -I -B QcomMacos-Installer.pyz download`，默认从 Apple `26C5035r` IPSW 按 Range 读取三个系统成员，约 13.92 GB。安装器校验并缓存 `macos-system-<完整SHA256>.img`，后续制盘可直接复用。自选来源和保存目录用 `download --source PATH_OR_URL --output DIR`。见[获取和复用系统](../README.md#获取和复用系统)。
 
-`usb install --image-only` 和 `usb install --interactive` 与 `install` 使用相同的来源参数。用 `--source apple` 选择默认来源，或用 `--source URL` 提供同版 Apple 官方 IPSW 的 HTTPS 地址。`--media LOCAL` 接受本地 IPSW、三份已展开 DMG 所在目录或同版原始 IMG。本版 IPSW 中的两份 `.dmg.aea` 需要 `PATH` 中的 `ipsw` 命令，处理本地 IPSW 时也可能联网。**完全离线制盘时，使用已展开的 DMG 目录或准备好的原始系统镜像。**
+`usb install --image-only` 和 `usb install --interactive` 与 `install` 使用相同的来源参数。用 `--source apple` 选择默认来源，或用 `--source URL` 提供同版 Apple 官方 IPSW 的 HTTPS 地址。`--media LOCAL` 接受本地 IPSW、三份已展开 DMG 所在目录或同版原始 IMG。本版 IPSW 中的两份 `.dmg.aea` 由内置 `ipsw` 展开，处理本地 IPSW 时也可能联网。**完全离线制盘时，使用已展开的 DMG 目录或准备好的原始系统镜像。**
 
 选择已卸载的移动盘并确认一次即可写入。**写入会清空该 U 盘。** 主机需要具备独占读写权限。介质使用 512 字节逻辑扇区。macOS 和 Linux 需卸载该盘所有分区，Windows 使用空白 RAW 移动盘。
 

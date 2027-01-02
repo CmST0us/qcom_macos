@@ -27,7 +27,7 @@ python3 -I -B QcomMacos-Installer.pyz
 
 **数据影响**　`install` 会重建所选盘的分区。`reset` 会写入同版 EFI，并在目标盘下一次启动时快速格式化 Data，清除账户和个人文件。`update` 和 `repair` 只更新 EFI，保留 Data。命令行下这四项操作默认预演，不联网、不写盘。显式加 `--yes` 才执行写入。向导会在写入前显示目标和操作。
 
-通过 USB-C 连接板端下载口时使用 macOS 或 Linux。选择 `cable` 首装还需 Android platform-tools 的 `fastboot`。已有 U 盘时参见[制作和启动维护盘](./docs/recovery.md#制作和启动维护盘)。
+**安装器内置 `ipsw`、`fastboot` 和 `edl-ng`。** Apple Silicon Mac 和 Linux（arm64、x86_64）主机可通过 USB-C 连接板端下载口。Windows 的 arm64、x86_64 主机也可用内置 `ipsw` 准备系统，选择制作 U 盘或通过 UEFI TCP4 安装。已有 U 盘时参见[制作和启动维护盘](./docs/recovery.md#制作和启动维护盘)。
 
 ### 获取和复用系统
 
@@ -43,7 +43,7 @@ python3 -I -B QcomMacos-Installer.pyz download
 | 同版 Apple 官方 IPSW 的 HTTPS 地址 | `download --source URL` | `--source URL` |
 | 本地 IPSW、含三份已展开 DMG 的目录或同版原始 IMG（如 `userdata-root.img`） | `download --source PATH` | `--media LOCAL` |
 
-**完全离线时，选已展开的 [三份 DMG](#构建) 所在目录或已组装的原始 `.img`。** 本版 IPSW 含两份 `.dmg.aea`，即使使用本地 IPSW，也需要在 `PATH` 中提供 `ipsw` 命令，展开时可能联网。
+**完全离线时，选已展开的 [三份 DMG](#构建) 所在目录或已组装的原始 `.img`。** 本版 IPSW 的两份 `.dmg.aea` 由内置 `ipsw` 展开，处理本地 IPSW 时也可能联网。随包的 Mac 版 `ipsw` 标注最低系统为 macOS 27.2。
 
 `download --source PATH_OR_URL` 可加 `--output DIR` 指定本次保存目录。用环境变量 `QCOM_MACOS_CACHE_DIR` 设置默认缓存目录。未设置时按平台选择。
 
@@ -61,10 +61,12 @@ python3 -I -B QcomMacos-Installer.pyz download
 
 ```text
 ./out/install/
-├── QcomMacos-Installer.pyz   主机应用，内置板端启动和恢复组件、系统分片索引及制盘程序
+├── QcomMacos-Installer.pyz   主机应用，内置主机工具、启动和恢复组件、系统分片索引及制盘程序
 ├── release.json              发布清单
 └── SHA256SUMS                安装器和发布清单的摘要
 ```
+
+`./unixnu prepare` 会按[固定版本和摘要](./scripts/lib/installer_tool_sources.py)缓存主机工具原件。直接构建 `release` 时，`installer-tools` 自动补齐缺失原件。完整发行物包含 `.pyz`、发布清单和校验和，合计上限为 500 MB。系统镜像由安装电脑单独获取。
 
 构建机仍需[同版原件](#构建)来制作内核、启动与恢复环境和系统分片索引。构建时用 `--system-url URL` 指定默认下载地址，运行时可用 `QCOM_MACOS_SYSTEM_URL` 覆盖。两者只接受匹配本版的 Apple 官方 IPSW HTTPS 地址。
 

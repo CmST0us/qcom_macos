@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
-import platform
 import secrets
 import shutil
 import subprocess
@@ -16,6 +14,7 @@ import zipfile
 import install_options
 import installer_system
 import installer_ui
+from installer_tools import HostTools, copy_checked, host
 from install_boot import ESP_BYTES, export_reset, materialize
 from storage_plan import MEDIA, build_storage_plan
 from storage_tcp import storage_target, transfer
@@ -28,13 +27,13 @@ from shngroot import IMAGE_SHA256
 from ufs_layout import ARCHIVE, LAYOUT_VERSION, LOADER, TOOL_PINS
 
 
-FORMAT = "QcomMacos-Installer-v4"
+FORMAT = "QcomMacos-Installer-v5"
 HANDOFF = "handoff.bin"
 MODULES = ("storage_kit", "release_names", "install_options", "install_boot", "storage_plan", "storage_tcp",
            "nvme_layout", "nvme_install", "storage_geometry", "recovery_content", "recovery_usb",
            "recovery_media", "recovery_fat", "shngroot", "ufs_layout", "apfs_partition",
            "artifact_publish", "installer_devices", "installer_ipsw", "installer_system",
-           "installer_media", "installer_ui")
+           "installer_media", "installer_ui", "installer_tools")
 USB_MODULES = ("qcom_macos_edl", "storage_firehose", "storage_edl", "cable_edl", "cable_fastboot")
 IMAGES = {"install": "install", "repair": "rescue", "network": "minimal"}
 TOOLS = {"receiver": RECEIVER, "reset": RESET, "recovery": RECOVERY_EFI}
@@ -101,16 +100,6 @@ def arguments(argv):
     return args
 
 
-def _copy(source, destination, expected):
-    digest = hashlib.sha256()
-    with destination.open("xb") as output:
-        while chunk := source.read(4 << 20):
-            digest.update(chunk)
-            output.write(chunk)
-    if digest.hexdigest() != expected:
-        raise ValueError(f"Installation payload digest mismatch: {destination.name}")
-
-
 def _metadata(archive):
     info = json.loads(archive.read("release.json"))
     if (info["format"] != FORMAT or info["layout_version"] != LAYOUT_VERSION
@@ -143,13 +132,13 @@ def _unpack(archive, work, args, info):
         names.extend(TOOL_PINS)
     files = info["sha256"]
     for name in names:
-        with archive.open(name) as source:
-            _copy(source, work / name, TOOL_PINS.get(name, files[name]))
+        with archive.open(name) as source, (work / name).open("xb") as output:
+            copy_checked(source, TOOL_PINS.get(name, files[name]), name, output)
     if "esp.json" in names and json.loads((work / "esp.json").read_bytes())["sha256"] != files["esp.img"]:
         raise ValueError("EFI differs from its release receipt")
 
 
-def _system(args, info):
+def _system(args, info, tools):
     if args.action in ("update", "repair", "reset", "verify"):
         if args.media:
             installer_system.verify_image(Path(args.media).expanduser(), info)
@@ -159,7 +148,7 @@ def _system(args, info):
         progress("[EDL] 要求目标盘上 System 与本版完全一致。")
         return None
     source = installer_system.select(info, source=args.source, media=args.media)
-    return SystemReader(installer_system.prepare(source, info, progress=progress))
+    return SystemReader(installer_system.prepare(source, info, tools=tools, progress=progress))
 
 
 def _preview_install(args, info):
@@ -176,9 +165,8 @@ def _preview_install(args, info):
 
 
 def _edl_tool(work):
-    system = {"darwin": "macos", "linux": "linux"}.get(sys.platform)
-    arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
-    if not system or not arch:
+    system, arch = host()
+    if system not in ("macos", "linux"):
         raise ValueError("USB installation requires macOS or Linux on arm64 or x86_64")
     with zipfile.ZipFile(work / ARCHIVE) as archive:
         names = ("edl-ng", "libusb-1.0.dylib") if system == "macos" else ("edl-ng",)
@@ -208,10 +196,11 @@ def _tcp(args, esp, system, digests):
         progress("[TCP4] 写入 {written} B，匹配 {matched} B，发送 {sent} B，耗时 {elapsed} s".format(**result))
 
 
-def _usb(args, esp, system, index, session, work):
+def _usb(args, esp, system, index, session, tools):
     if not args.yes:
         progress("[USB] 写入时通过 9008 探测实盘容量和设备标识。")
         return
+    work = tools.work
     edl = _edl_tool(work)
     import storage_edl
 
@@ -219,10 +208,11 @@ def _usb(args, esp, system, index, session, work):
     if args.transport == "cable" and args.action == "install":
         import cable_fastboot
 
-        cable_fastboot._binary()
+        fastboot = tools.executable("fastboot")
+        cable_fastboot._run([fastboot], "--version", timeout=8)
         storage_edl.bootstrap(args.storage, **options)
         progress("[USB] 等待目标板重启到 System 写入服务。")
-        cable_fastboot.transfer(system, index, storage=args.storage, session=session)
+        cable_fastboot.transfer(system, index, storage=args.storage, session=session, fastboot=fastboot)
     else:
         result = storage_edl.deploy(args.storage, args.action, system=system, digests=index.read_bytes(), **options)
         progress("[EDL] 写入 {written_bytes} B，读回 {read_bytes} B".format(**result))
@@ -249,14 +239,15 @@ def _export(args, work, info):
         progress(f"将文件放在板端可读的 FAT 卷，在 UEFI Shell 运行 {name} ufs 或 {name} nvme。")
 
 
-def _build_image(args, directory, work, info):
+def _build_image(args, directory, tools, info):
     import installer_media
 
+    work = tools.work
     kind = IMAGES[args.kind]
     options = {}
     if kind == "install":
         source = installer_system.select(info, source=args.source, media=args.media)
-        system = installer_system.prepare(source, info, progress=progress)
+        system = installer_system.prepare(source, info, tools=tools, progress=progress)
         options.update(system=system, reset=_extract_reset(work, info), runtime=info["runtime"])
     elif kind == "rescue":
         options["system"] = work / INDEX
@@ -267,14 +258,14 @@ def _build_image(args, directory, work, info):
     progress(f"[USB] {directory / RECOVERY_IMAGES[kind]}")
 
 
-def _usb_media(kit, archive, args, work, info):
+def _usb_media(kit, args, tools, info):
     kind = IMAGES[args.kind]
     directory = args.release or args.output or kit.parent / "recovery" / kind
     if not args.release and not (args.verify_only or args.dry_run or args.write):
         if directory.resolve() == kit.parent:
             raise ValueError("请为 USB 镜像选择单独的输出目录，保留 Installer 的发布清单。")
-        _unpack(archive, work, args, info)
-        _build_image(args, directory, work, info)
+        _unpack(tools.archive, tools.work, args, info)
+        _build_image(args, directory, tools, info)
         if args.image_only:
             return
     with recovery_usb.open_release(directory) as release:
@@ -297,40 +288,40 @@ def _usb_media(kit, archive, args, work, info):
 
 
 def run(kit: Path, args):
-    with tempfile.TemporaryDirectory(prefix="QcomMacos-") as directory:
+    with tempfile.TemporaryDirectory(prefix="QcomMacos-") as directory, zipfile.ZipFile(kit) as archive:
         work = Path(directory)
-        with zipfile.ZipFile(kit) as archive:
-            info = _metadata(archive)
-            interactive = args is None
-            if interactive:
-                words = installer_ui.wizard(info, installer_system.image_path(info), installer_system.configured_source(info))
-                args = arguments(words)
-            if args.action == "devices":
-                devices = installer_ui.discover(include_edl="edl" in info["transports"])
-                if args.json:
-                    print(json.dumps(devices, ensure_ascii=False))
-                else:
-                    installer_ui.describe(devices)
-                return
-            if args.action == "download":
-                output = args.output or installer_system.cache_directory()
-                source = installer_system.select(info, source=args.source, output=output)
-                target = installer_system.prepare(source, info, output=output, progress=progress)
-                progress(f"[System] {target}")
-                return
-            if args.action == "usb":
-                return _usb_media(kit, archive, args, work, info)
-            if args.action in install_options.ACTIONS and args.transport not in info["transports"]:
-                raise ValueError(f"本发行包支持的通道为 {', '.join(info['transports'])}")
-            if args.action == "install" and not interactive:
-                if not args.yes:
-                    return _preview_install(args, info)
-                if args.tcp:
-                    storage_target(args.storage, args.tcp, args.disk, args.peer_ip)
-            _unpack(archive, work, args, info)
+        info = _metadata(archive)
+        tools = HostTools(archive, work, info)
+        interactive = args is None
+        if interactive:
+            words = installer_ui.wizard(info, installer_system.image_path(info), installer_system.configured_source(info))
+            args = arguments(words)
+        if args.action == "devices":
+            devices = installer_ui.discover(include_edl="edl" in info["transports"])
+            if args.json:
+                print(json.dumps(devices, ensure_ascii=False))
+            else:
+                installer_ui.describe(devices)
+            return
+        if args.action == "download":
+            output = args.output or installer_system.cache_directory()
+            source = installer_system.select(info, source=args.source, output=output)
+            target = installer_system.prepare(source, info, tools=tools, output=output, progress=progress)
+            progress(f"[System] {target}")
+            return
+        if args.action == "usb":
+            return _usb_media(kit, args, tools, info)
+        if args.action in install_options.ACTIONS and args.transport not in info["transports"]:
+            raise ValueError(f"本发行包支持的通道为 {', '.join(info['transports'])}")
+        if args.action == "install" and not interactive:
+            if not args.yes:
+                return _preview_install(args, info)
+            if args.tcp:
+                storage_target(args.storage, args.tcp, args.disk, args.peer_ip)
+        _unpack(archive, work, args, info)
         if args.action == "export":
             return _export(args, work, info)
-        system = _system(args, info)
+        system = _system(args, info, tools)
         if interactive and args.action in install_options.ACTIONS:
             args = arguments(installer_ui.connect(info, args))
         esp = work / "esp.img"
@@ -338,7 +329,9 @@ def run(kit: Path, args):
         session = None
         if args.action == "verify":
             _extract_reset(work, info)
+            tools.verify(cable="cable" in info["transports"])
             progress("[verify] 已离线核对安装器和 Apple 系统来源清单。")
+            progress("[verify] 内置工具 " + "、".join(f"{name} {v}" for name, v in info["host_tools"].items()))
             progress(f"[verify] {info['system_build']}  {', '.join(info['transports'])}  EFI={info['sha256']['esp.img']}")
             return
         progress(f"[QcomMacos] {args.action}  {args.storage}  {args.transport}")
@@ -357,7 +350,7 @@ def run(kit: Path, args):
         if args.transport == "tcp":
             _tcp(args, esp, system, index.read_bytes())
         else:
-            _usb(args, esp, system, index, session, work)
+            _usb(args, esp, system, index, session, tools)
         if not args.yes:
             progress("[dry-run] 本地预演完成，写入需加 --yes。")
         elif args.action in ("install", "reset"):

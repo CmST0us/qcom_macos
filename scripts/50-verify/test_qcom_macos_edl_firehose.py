@@ -87,8 +87,8 @@ class FirehoseTests(unittest.TestCase):
         self.assertEqual(kwargs["stdout"], subprocess.PIPE)
         self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
         self.assertGreater(kwargs["timeout"], 0)
-        if args[0] == "ioreg":
-            self.assertEqual(args, ["ioreg", "-a", "-r", "-c", "IOUSBHostDevice", "-d", "1"])
+        if args[0] == Path(os.sep, "usr", "sbin", "ioreg"):
+            self.assertEqual(args[1:], ["-a", "-r", "-c", "IOUSBHostDevice", "-d", "1"])
             return subprocess.CompletedProcess(args, 0, plistlib.dumps(self.mac))
         self.assertEqual(args[:11], [self.edl, "--loader", self.loader, "--memory", "UFS",
                                      "--vid", "05c6", "--pid", "9008", "--loglevel", "Debug"])

@@ -128,14 +128,14 @@ def verify_image(path, info):
         raise ValueError("原始系统镜像大小或 SHA-256 与安装器版本不符。")
 
 
-def _assemble(source, kind, staged, parts, profile, progress):
+def _assemble(source, kind, staged, parts, profile, progress, tools):
     if kind == "images":
         images = _local_images(source, profile)
     else:
         if parts.is_symlink():
             raise ValueError("系统下载缓存需要独立目录。")
         parts.mkdir(exist_ok=True)
-        images = installer_ipsw.extract_images(source, profile, parts, progress=progress)
+        images = installer_ipsw.extract_images(source, profile, parts, tools=tools, progress=progress)
     try:
         shngroot.assemble_system(images, _windows(profile), staged, progress=progress)
     except ValueError:
@@ -146,7 +146,7 @@ def _assemble(source, kind, staged, parts, profile, progress):
         raise
 
 
-def prepare(source, info, *, output=None, progress=print):
+def prepare(source, info, *, tools=None, output=None, progress=print):
     """Use explicit raw inputs in place. Download publishes an image in the chosen directory."""
     system = info["system"]
     target = image_path(info, output)
@@ -175,7 +175,7 @@ def prepare(source, info, *, output=None, progress=print):
                     if not _matches(source, system, output=output_file):
                         raise ValueError("System 镜像 SHA-256 与安装器版本不符。")
             else:
-                _assemble(source, kind, staged, parts, system["ipsw"], progress)
+                _assemble(source, kind, staged, parts, system["ipsw"], progress, tools)
             staged.replace(target)
         if kind == "ipsw":
             for row in system["ipsw"]["images"]:

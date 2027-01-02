@@ -72,8 +72,8 @@ def _binary():
     return [binary]
 
 
-def _connect(mode, timeout=TIMEOUT):
-    client = _binary()
+def _connect(mode, timeout=TIMEOUT, *, fastboot: Path | str | None = None):
+    client = _binary() if fastboot is None else [str(fastboot)]
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         path = _usb_target(client)
@@ -183,7 +183,7 @@ def _send_image(client, image, digests, prefix, work, identity, *, start=0):
             # USB speed renegotiation can change the path. Rebind before
             # reading the first uncommitted index, including after a lost ACK.
             previous = client
-            client = _connect("ram" if prefix == "ESP" else "cable")
+            client = _connect("ram" if prefix == "ESP" else "cable", fastboot=previous[0])
             key = "Q8B-disk" if prefix == "ESP" else "Q8B-session"
             _expect(client, key, identity)
             progress = int(_get(client, "Q8B-next"))
@@ -219,13 +219,16 @@ def publish_esp(client, storage, staged, work):
     _run(client, "reboot")
 
 
-def transfer(system: Path | SystemReader, index: Path, *, storage: str, session: str) -> None:
+def transfer(system: Path | SystemReader, index: Path, *, storage: str, session: str,
+             fastboot: Path | None = None) -> None:
     """Write only to the System service started from this job's ESP."""
+    if fastboot is not None and not fastboot.is_absolute():
+        raise ValueError("Fastboot path must be absolute")
     image = system if isinstance(system, SystemReader) else SystemReader(system, size=SYSTEM_SIZE)
     digests = index.read_bytes()
     if image.size != SYSTEM_SIZE or len(digests) != COUNT * DIGEST_SIZE:
         raise ValueError("Invalid SHNGROOT image or index size")
-    client = _connect("cable")
+    client = _connect("cable", fastboot=fastboot)
     _expect(client, "is-userspace", "yes")
     _expect(client, "Q8B-session", session)
     _expect(client, "Q8B-storage", storage)

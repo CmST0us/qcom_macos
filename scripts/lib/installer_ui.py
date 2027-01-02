@@ -57,8 +57,8 @@ def system_input(info, path, source, *, installed=False):
         choices["cache"] = f"复用本机已准备的系统  {path}"
     if source:
         choices["configured"] = "使用已配置的系统来源"
-    choices["apple"] = "从 Apple 在线获取所需组件（需要 ipsw 工具，支持续传）"
-    choices["local"] = "指定本地 IPSW（需要 ipsw 工具）、原始 DMG 目录或 System IMG"
+    choices["apple"] = "从 Apple 在线获取所需组件（内置 ipsw，支持续传）"
+    choices["local"] = "指定本地 IPSW、原始 DMG 目录或 System IMG"
     if installed:
         choices["installed"] = "复用目标盘上已有的同版系统"
     selected = choose(f"准备 macOS {profile['version']}（{profile['build']}） · 系统镜像 {info['system']['bytes'] / 1e9:.2f} GB", choices)

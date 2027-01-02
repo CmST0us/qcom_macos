@@ -1618,3 +1618,12 @@ QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模
 - **安装与制盘**　[IPSW 用例](../scripts/50-verify/test_installer_ipsw.py)覆盖本地 ZIP64、HTTP 分段续传、错误版本和模拟 AEA 展开。[组装用例](../scripts/50-verify/test_shngroot_image.py)逐字节比对固定上游写手，检查缓存复用和异常清理。[制盘用例](../scripts/50-verify/test_installer_media.py)覆盖原始 IMG、分段目录、修复盘及联网盘。本轮集中执行 287 个相关用例，其中一个仍要求清退旧文件名，移除过时断言后该用例复验通过。七项存储与安装源码契约通过。
 
 本轮为主机验收。UFS 线刷、板端 APFS 制卷和设置助理的真机数据见各次实测记录。
+
+## Installer 内置主机工具
+
+2027-01-02，`./unixnu build release --backend host` 生成 `QcomMacos-Installer.pyz`。应用 314,243,738 字节，连同 `release.json` 和 `SHA256SUMS` 共 314,249,044 字节。内核和 Recovery 使用已有构建结果。Apple 的三份系统镜像由安装电脑按需取得。
+
+- [工具原件](../scripts/lib/installer_tool_sources.py)固定 `ipsw 3.1.739` 和 `fastboot 36.0.1`，按 SHA-256 缓存。Mac 端包含 Apple Silicon 版 `ipsw` 及上游 Universal2 版 `fastboot`。Linux 含 arm64、x86_64 两种程序。Windows 含 arm64、x86_64 版 `ipsw`，用于准备系统。
+- `./unixnu build verify-release --backend host` 通过。独立目录仅放一个应用，包内 31 个 Python 模块与源码逐字节一致，八个主机程序及其许可摘要通过校验。应用 SHA-256 为 `f657f93a81a00f95fb3950f97664dcc358260c67440749fd3a24f1bc0f4bf5cb`。
+- 清空 `PATH` 后，Apple Silicon Mac 的 Python 3.9.6 和无外网 Linux arm64 容器的 Python 3.12.3 均运行了包内两个程序。`ipsw` 返回锁定的版本并识别 `fw aea` 输出参数。两端均通过[线刷模块](../scripts/lib/cable_fastboot.py)调用真实客户端，向本机 TCP 回环接收器依次发送 8 MiB、4 KiB 两个分片，名称、顺序与内容摘要一致，进程结束后释放临时目录。
+- 单文件应用完成 UFS 和 NVMe 的 USB-C 首装预演，UFS 输出与 `./unixnu install` 一致。真实 Apple AEA 展开、物理 USB 线刷和其他主机架构的实际执行仍待验证。

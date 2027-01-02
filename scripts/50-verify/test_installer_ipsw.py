@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 import zipfile
 
@@ -44,7 +44,8 @@ class InstallerIpswTests(unittest.TestCase):
         self.http = stack.enter_context(patch.object(ipsw.urllib.request, "urlopen", side_effect=self.respond))
         stack.enter_context(patch.object(ipsw, "RangeFile", SmallRanges))
         stack.enter_context(patch.object(installer_ipsw, "CHUNK", BLOCK // 2))
-        self.which = stack.enter_context(patch.object(installer_ipsw.shutil, "which", return_value="ipsw"))
+        self.tools = Mock()
+        self.tools.executable.return_value = root / "bundled tools" / "ipsw"
         self.tool = stack.enter_context(patch.object(subprocess, "run", side_effect=self.expand))
 
         rng = random.Random(7)
@@ -103,7 +104,7 @@ class InstallerIpswTests(unittest.TestCase):
         return response
 
     def expand(self, args, **options):
-        self.assertEqual(args[:3], ["ipsw", "fw", "aea"])
+        self.assertEqual(args[:3], [self.tools.executable.return_value, "fw", "aea"])
         self.assertEqual(args[4:], ["-o", args[5]])
         self.assertTrue(options["check"])
         for channel in ("stdin", "stdout", "stderr"):
@@ -115,7 +116,7 @@ class InstallerIpswTests(unittest.TestCase):
         (Path(args[5]) / path.stem).write_bytes(data[3:])
 
     def extract(self, source=None):
-        return installer_ipsw.extract_images(source or self.source, self.profile, self.work,
+        return installer_ipsw.extract_images(source or self.source, self.profile, self.work, tools=self.tools,
                                              progress=self.messages.append)
 
     def assert_images(self, images):
@@ -130,8 +131,10 @@ class InstallerIpswTests(unittest.TestCase):
         images = self.extract()
         self.assert_images(images)
         self.assertEqual(self.source.read_bytes(), self.archive)
-        self.which.return_value = None
+        self.tools.executable.assert_called_once_with("ipsw")
+        self.tools.executable.reset_mock()
         self.assertEqual(self.extract(URL), images)
+        self.tools.executable.assert_not_called()
         self.http.assert_not_called()
 
     def test_profile_mismatch_precedes_extraction(self):
@@ -162,14 +165,17 @@ class InstallerIpswTests(unittest.TestCase):
         self.http.assert_not_called()
 
     def test_needs_ipsw_only_for_missing_aea_images(self):
-        self.which.return_value = None
+        self.tools.executable.side_effect = ValueError("当前主机缺少 ipsw")
         with self.assertRaisesRegex(ValueError, "ipsw"):
             self.extract()
+        self.tools.executable.assert_called_once_with("ipsw")
+        self.tools.executable.reset_mock()
         self.assertEqual(list(self.work.iterdir()), [])
         for name in ("OS", "SystemOS"):
             (self.work / (name + ".dmg")).write_bytes(self.raw[name])
         self.assertEqual(self.extract()["App"].read_bytes(), self.raw["App"])
         self.tool.assert_not_called()
+        self.tools.executable.assert_not_called()
 
     def test_failed_tool_preserves_member_and_hides_its_output(self):
         self.tool.side_effect = subprocess.CalledProcessError(2, [URL], output=b"private", stderr=b"private")

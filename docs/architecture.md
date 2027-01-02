@@ -56,13 +56,17 @@ flowchart TD
     end
 ```
 
-开发者修改安装器源码后用 `./unixnu build os-package` 重新打包。`./unixnu installer` 把后续参数原样传给已构建的应用。`./unixnu install` 根据目标配置解析存储介质和传输方式，再调用应用的 `install` 子命令。独立运行的应用从内置清单读取系统来源，用户只需安装器和所选路径需要的工具。
+开发者修改安装器源码后用 `./unixnu build os-package` 重新打包。`./unixnu installer` 把后续参数原样传给已构建的应用。`./unixnu install` 根据目标配置解析存储介质和传输方式，再调用应用的 `install` 子命令。独立运行的应用从内置清单读取系统来源，并按安装电脑的系统和 CPU 架构选择主机工具。
 
 [打包器](../scripts/30-storage/build-storage-kit.py)将通用 ESP、首装差异、板端恢复组件、制盘程序和 `SYSTEM.IDX` 封装到单文件 Python 应用。内置清单绑定板型、传输通道、启动组件、系统版本和摘要。在应用所在目录运行 `python3 -I -B QcomMacos-Installer.pyz` 打开[中文向导](../scripts/lib/installer_ui.py)，选择在线或本地来源。向导和命令行共用[主机入口](../scripts/lib/storage_kit.py)。
 
+**主机工具。** [构建输入](../scripts/lib/installer_tool_sources.py)锁定 `blacktop/ipsw` 和 `meator/android-tools-static` 的发行件与 SHA-256。`installer-tools` 把下载原件缓存在 `docker/vendor/installer-tools/`。打包器提取各平台需要的程序和许可，发布清单记录工具版本和文件摘要。`.pyz`、清单和校验和合计上限为 500,000,000 字节。
+
+[安装器](../scripts/lib/installer_tools.py)在操作首次需要时将对应主机程序解到本次临时目录，核对摘要后按绝对路径启动，任务退出时清理。`ipsw` 随包提供 Apple Silicon Mac 版和 Linux、Windows 的 arm64 与 x86_64 版。含 USB-C 线刷的发行物随附 macOS 通用和 Linux 双架构 `fastboot`。首次写入前确认客户端能启动，重连继续使用同一文件。使用缓存、DMG 目录或原始 IMG 时直接处理系统镜像。
+
 **系统身份。** 构建目标 `userdata` 将 OS、SystemOS、App 三份镜像及对应的卷校验表[组装为 SHNGROOT v2](../scripts/lib/shngroot.py)。原始 `userdata-root.img` 对应 `macos-system`。整镜像 SHA-256 标识系统版本，`SYSTEM.IDX` 记录 2,099 个分片的摘要。板端 Recovery 在独立的 `macos-data` 分区创建个人 APFS Data，RAM 工作区和用户分区分别由 NativeRamBlock 和 NativeUfsData 管理。
 
-**系统来源。** `download` 默认从锁定的 UniXNU profile 取得 Apple `26C5035r` IPSW 地址，通过 [HTTP Range](../scripts/lib/installer_ipsw.py) 读取三个系统成员，合计约 13.92 GB。在线和本地 IPSW 都需要 `PATH` 中的 `ipsw` 展开两份 `.dmg.aea`，此步可能联网。完全离线可直接提供三份已展开 DMG 所在目录或原始镜像。`--source apple` 选择锁定的恢复包。`--source URL`、构建参数 `--system-url URL` 和运行时环境变量 `QCOM_MACOS_SYSTEM_URL` 只接受同版 Apple 官方 IPSW 的 HTTPS 地址。
+**系统来源。** `download` 默认从锁定的 UniXNU profile 取得 Apple `26C5035r` IPSW 地址，通过 [HTTP Range](../scripts/lib/installer_ipsw.py) 读取三个系统成员，合计约 13.92 GB。在线和本地 IPSW 都通过内置 `ipsw` 展开两份 `.dmg.aea`，此步可能联网。完全离线可直接提供三份已展开 DMG 所在目录或原始镜像。`--source apple` 选择锁定的恢复包。`--source URL`、构建参数 `--system-url URL` 和运行时环境变量 `QCOM_MACOS_SYSTEM_URL` 只接受同版 Apple 官方 IPSW 的 HTTPS 地址。
 
 [主机安装器](../scripts/lib/installer_system.py)将组装好的系统校验后缓存为 `macos-system-<完整SHA256>.img`。首装和制盘可用 `--media LOCAL` 指定本地 IPSW、三份已展开 DMG 所在目录或同版原始 IMG。用 `QCOM_MACOS_CACHE_DIR` 选择缓存位置，或为 `download` 单次指定 `--output DIR`。各平台默认路径和参数见[获取和复用系统](../README.md#获取和复用系统)。命令行预演不联网、不写盘。新板通过 USB-C 或 EDL 首装时，向导在主机准备好系统后才提示进入 9008。EDL 首装也可选 `--source installed`，只复用目标盘上完全匹配的 System。
 

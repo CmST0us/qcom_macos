@@ -6,6 +6,7 @@ import shutil
 import sys
 
 import install_options
+import installer_tool_sources
 import storage_kit
 from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT,
                           RESIDENT, STORAGE, config_path, parse_kv_config, read_selection)
@@ -607,9 +608,17 @@ class Plan(Workspace):
         sources.extend(Path("scripts/lib") / (name + ".py") for name in modules)
         loader = self.dl / "q8b-261015" / LOADER
         tools = Path("docker/vendor") / ARCHIVE
-        if "cable-release" in self.goals or (loader.is_file() and tools.is_file()):
+        cable = "cable-release" in self.goals or (loader.is_file() and tools.is_file())
+        native_tools = [self.python, "-B", "scripts/lib/installer_tool_sources.py"]
+        if cable:
             command.extend(("--loader", loader))
-            sources.extend((loader, tools))
+            sources.extend((loader, tools, installer_tool_sources.FASTBOOT_NOTICE))
+            native_tools.append("--cable")
+        sources.append("scripts/lib/installer_tool_sources.py")
+        self.add("installer-tools", native_tools,
+                 [item.path for item in installer_tool_sources.sources(cable=cable)],
+                 sources=("scripts/lib/installer_tools.py", "scripts/lib/artifact_publish.py"), tools=("curl",))
+        dependencies.append("installer-tools")
         receipts = (storage_kit.KIT, "release.json", "SHA256SUMS")
         outputs = files(self.kit, receipts)
         self.add("os-package", command, outputs, needs=dependencies,

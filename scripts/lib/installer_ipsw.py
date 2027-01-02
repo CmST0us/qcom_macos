@@ -210,12 +210,9 @@ def _payload(archive, stream, entry, part, output, label, progress):
             progress(f"{label} 续传数据损坏，正在重新获取该成员。")
 
 
-def _prepare(archive, stream, entry, image, target, progress):
+def _prepare(archive, stream, entry, image, target, progress, ipsw):
     label = f"[IPSW {image['name']}]"
     aea = entry.filename.endswith(".aea")
-    tool = shutil.which("ipsw") if aea else None
-    if aea and not tool:
-        raise ValueError("展开 Apple 恢复包需要 ipsw，请安装 ipsw 并将它加入 PATH。")
 
     # 保留原始 AEA 文件名供 ipsw 使用。其余中间文件均不以 .dmg 结尾。
     suffix = ".aea" if aea and entry.compress_type == zipfile.ZIP_STORED else ".part"
@@ -225,12 +222,14 @@ def _prepare(archive, stream, entry, image, target, progress):
         member = output.with_suffix(".dmg.aea") if aea else output
         payload = _payload(archive, stream, entry, part, member, label, progress)
         if aea:
-            progress(f"{label} 正在用 ipsw 展开 AEA…")
+            progress(f"{label} 正在用内置 ipsw 展开 AEA…")
             try:
-                subprocess.run([tool, "fw", "aea", str(payload.resolve()), "-o", directory], check=True,
+                subprocess.run([ipsw, "fw", "aea", str(payload.resolve()), "-o", directory], check=True,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError):
-                raise OSError(f"{label} ipsw 展开 AEA 失败，请检查 ipsw 和网络后重试。") from None
+            except OSError as error:
+                raise OSError(f"{label} 无法启动内置 ipsw，{error.strerror}。") from None
+            except subprocess.SubprocessError:
+                raise OSError(f"{label} 内置 ipsw 展开 AEA 失败，请检查网络后重试。") from None
             payload = output
         if not _ready(payload, image["size"]):
             raise ValueError(f"{label} 展开结果与所需的原始 APFS 镜像大小或 NXSB 不符。")
@@ -238,7 +237,7 @@ def _prepare(archive, stream, entry, image, target, progress):
         part.unlink(missing_ok=True)
 
 
-def extract_images(source, profile, work, *, progress=print) -> dict:
+def extract_images(source, profile, work, *, tools, progress=print) -> dict:
     """返回按 profile 排列的原始 DMG 路径。调用方持有 work 的锁并负责最终清理。"""
     images = profile["images"]
     if (tuple(image["component"] for image in images) != COMPONENTS
@@ -271,11 +270,16 @@ def extract_images(source, profile, work, *, progress=print) -> dict:
     try:
         with stream, zipfile.ZipFile(stream) as archive:
             members = _members(archive, profile)
-            total = sum(entry.compress_size for entry, image in zip(members, images) if image["name"] in pending)
+            needed = [(entry, image) for entry, image in zip(members, images) if image["name"] in pending]
+            ipsw = None
+            if any(entry.filename.endswith(".aea") for entry, _ in needed):
+                if tools is None:
+                    raise ValueError("请从 QcomMacos Installer 运行，使用内置 ipsw 展开 AEA。")
+                ipsw = tools.executable("ipsw")
+            total = sum(entry.compress_size for entry, _ in needed)
             progress(f"[IPSW] 待处理 {len(pending)} 个组件，压缩大小合计 {total / 1e9:.2f} GB。")
-            for image, entry in zip(images, members):
-                if image["name"] in pending:
-                    _prepare(archive, stream, entry, image, targets[image["name"]], progress)
+            for entry, image in needed:
+                _prepare(archive, stream, entry, image, targets[image["name"]], progress, ipsw)
     except (zipfile.BadZipFile, EOFError, zlib.error):
         raise ValueError("IPSW 恢复包损坏或格式无效。") from None
     return targets

@@ -334,7 +334,13 @@ class GraphTests(unittest.TestCase):
         package = Plan({"os-package"}, options).recipes["os-package"]
         self.assertEqual({path.name for path in package.outputs},
                          {"QcomMacos-Installer.pyz", "release.json", "SHA256SUMS"})
-        self.assertTrue({"installer_ipsw.py", "installer_system.py"} <= {path.name for path in package.inputs})
+        self.assertTrue({"installer_ipsw.py", "installer_system.py", "installer_tools.py",
+                         "installer_tool_sources.py"} <= {path.name for path in package.inputs})
+        self.assertIn("installer-tools", package.dependencies)
+        cable = Plan({"cable-release"}, options).recipes["installer-tools"]
+        self.assertIn("--cable", cable.command)
+        self.assertTrue(any("ipsw_" in path.name for path in cable.outputs))
+        self.assertTrue(any("android-tools-static-" in path.name for path in cable.outputs))
         source = self.work / "external.img"
         options["QCOM_MACOS_RECOVERY_SOURCE"] = str(source)
         for name in ("recovery-media", "recovery-rescue"):

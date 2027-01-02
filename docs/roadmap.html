@@ -452,7 +452,7 @@ const evidence = {
   boot: {
     title: "UFS 与 NVMe 通用安装和恢复",
     kind: "部分验证",
-    fact: "release 和 os-package 默认只发布 QcomMacos-Installer.pyz、release.json 和 SHA256SUMS。主机应用内置板端启动与恢复组件。中文向导可从 Apple 官方 26C5035r IPSW 获取系统，或导入本地 IPSW、三份已展开的 DMG 所在目录或同版原始 IMG。新板线刷先在主机准备系统，再提示进入 9008。UFS 和 J3 按实盘容量分区，板端创建 APFS Data。",
+    fact: "release 和 os-package 默认只发布 QcomMacos-Installer.pyz、release.json 和 SHA256SUMS。主机应用内置 ipsw、fastboot、edl-ng 和板端启动与恢复组件。中文向导可从 Apple 官方 26C5035r IPSW 获取系统，或导入本地 IPSW、三份已展开的 DMG 所在目录或同版原始 IMG。新板线刷先在主机准备系统，再提示进入 9008。UFS 和 J3 按实盘容量分区，板端创建 APFS Data。",
     gap: "待核对在线获取、本地导入和同版缓存复用。V2 仍需在实体盘完成空盘首装、板端建账、EFI 修复与保留 Data 更新。",
     command: "./unixnu build release\ncd ./out/install\npython3 -I -B QcomMacos-Installer.pyz\npython3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport cable --source apple --dry-run",
     result: "独立运行 .pyz、unixnu installer 和 unixnu install 三条入口的 UFS 线刷预演一致。用本地两份镜像和 Apple 在线 App 组装的系统匹配整镜摘要。历史真机记录覆盖 UFS 线刷、SN530 有线安装和独立冷启。",

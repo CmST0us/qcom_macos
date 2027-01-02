@@ -4,5 +4,6 @@
 !docker/entrypoint.sh
 !docker/vendor/
 !docker/vendor/**
+docker/vendor/installer-tools/
 !third_party/UniXNU/scripts/linux/
 !third_party/UniXNU/scripts/linux/**

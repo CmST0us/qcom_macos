@@ -51,7 +51,8 @@ def _run(args, timeout, *, pass_fds=()):
 
 def _usb_devices():
     if sys.platform == "darwin":
-        raw = _run(["ioreg", "-a", "-r", "-c", "IOUSBHostDevice", "-d", "1"], 8)
+        ioreg = Path(os.sep, "usr", "sbin", "ioreg")
+        raw = _run([ioreg, "-a", "-r", "-c", "IOUSBHostDevice", "-d", "1"], 8)
         for dev in plistlib.loads(raw):
             if dev.get("idVendor") == 0x05C6 and dev["idProduct"] in (0x9008, 0x900E):
                 yield dev["idProduct"], dev["locationID"], dev["IORegistryEntryID"]

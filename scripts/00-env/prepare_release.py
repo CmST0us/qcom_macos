@@ -15,6 +15,7 @@ sys.path[:0] = [str(SCRIPTS / name) for name in ("00-env", "lib", "20-kernel")]
 import adreno_firmware
 import dependencies
 import iris_firmware
+import installer_tool_sources
 from build_graph import Digests
 from build_plan import IPSW, UNIXNU
 from prepare_unixnu import ensure_directory
@@ -151,6 +152,7 @@ def main():
     dependencies.prepare_dependencies()
     if args.transport != "tcp":
         prepare_edl()
+    installer_tool_sources.prepare(cable=args.transport != "tcp")
     # Import the pinned upstream Python modules only after source verification.
     sys.path.insert(0, str(ROOT / UNIXNU / "scripts"))
     from unixnu.util import Error

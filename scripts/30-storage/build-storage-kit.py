@@ -19,6 +19,7 @@ sys.path[:0] = [str(LIB), str(Path(__file__).resolve().parent)]
 from artifact_publish import add_zip_file, media_writer, publication, write_receipt
 from install_boot import build_handoff
 from installer_ipsw import published_url
+import installer_tool_sources
 from mk_esp_image import sha256_file
 from nvme_install import _check_inputs, _revision
 from recovery_content import INDEX
@@ -91,9 +92,13 @@ def publish(args, staged):
         for name, pin in TOOL_PINS.items():
             if name in hashes and hashes[name] != pin:
                 raise ValueError(f"EDL tool digest mismatch: {name}")
+        hashes.update(installer_tool_sources.bundle(archive, cable="cable" in transports))
+        host_tools = {"ipsw": installer_tool_sources.IPSW}
+        if "cable" in transports:
+            host_tools["fastboot"] = installer_tool_sources.FASTBOOT
         info = dict(format=kit.FORMAT, product=PRODUCT, board=BOARD, system_build=runtime["system_build"],
                     storage=list(kit.MEDIA), transports=transports, layout_version=LAYOUT_VERSION,
-                    data_mode="on-board", system=system, sha256=hashes)
+                    data_mode="on-board", system=system, host_tools=host_tools, sha256=hashes)
         info["reset_sha256"] = sha256_file(args.recovery)
         info["runtime"] = runtime
         if args.system_url:
@@ -105,6 +110,9 @@ def publish(args, staged):
     sums = {kit.KIT: sha256_file(staged / kit.KIT),
             "release.json": hashlib.sha256(manifest.encode("ascii")).hexdigest()}
     write_receipt(staged / "SHA256SUMS", "".join(f"{digest}  {name}\n" for name, digest in sums.items()))
+    size = sum((staged / name).stat().st_size for name in (*sums, "SHA256SUMS"))
+    if size > 500_000_000:
+        raise ValueError(f"Installer release exceeds 500 MB ({size} bytes)")
     _check_inputs(revisions)
     return info
 
@@ -116,6 +124,7 @@ def build(args):
     with media_writer(args.out), publication(args.out, commit_last=receipts) as staged:
         info = publish(args, staged)
     print(f"[install-kit] {args.out / kit.KIT}  UFS + NVMe  {', '.join(info['transports'])}  Data=on-board")
+    print(f"[install-kit] {(args.out / kit.KIT).stat().st_size / 1e6:.2f} MB · {info['host_tools']}")
     print(f"[install-kit] System {info['system_build']} · Apple IPSW or local media · prepared on the install host")
 
 

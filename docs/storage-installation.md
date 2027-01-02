@@ -15,7 +15,7 @@
 | `--media LOCAL` | 本地 IPSW、三份已展开的 DMG 所在目录或同版原始 `.img` |
 | `--source installed` | EDL 首装（`install --transport edl`）专用，复用目标盘上完整匹配的同版 System，仍会重建分区并清空 Data |
 
-可用 `download` [提前准备系统](../README.md#获取和复用系统)。本版 IPSW 的两份 `.dmg.aea` 需由 `PATH` 中的 `ipsw` 展开，即使是本地文件也可能联网。完全离线时使用已展开的 DMG 目录或准备好的原始镜像。同版更新、重置、修复、导出工具及制作修复盘或联网盘均无需重新下载系统。
+可用 `download` [提前准备系统](../README.md#获取和复用系统)。本版 IPSW 的两份 `.dmg.aea` 由安装器内置的 `ipsw` 展开，处理本地文件时也可能联网。完全离线时使用已展开的 DMG 目录或准备好的原始镜像。同版更新、重置、修复、导出工具及制作修复盘或联网盘均无需重新下载系统。
 
 | 通道 | 首装 | 同版更新与修复 | 获取盘容量 |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@
 
 ## USB-C 线刷
 
-在主机应用所在目录运行 `python3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport cable` 预演。J3 改用 `--storage nvme`。在源码目录可用 `./unixnu install --storage ufs --transport cable` 预演。安装电脑需提供 Android platform-tools 的 `fastboot`。**添加 `--yes` 会重建所选盘的分区和 Data**。
+在主机应用所在目录运行 `python3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport cable` 预演。J3 改用 `--storage nvme`。在源码目录可用 `./unixnu install --storage ufs --transport cable` 预演。Apple Silicon Mac 和 Linux 主机会从 `.pyz` 取出对应架构的 `edl-ng` 和 `fastboot`。传输中断后，安装器复用同一个 `fastboot`，按照板端确认的分片位置续传。**添加 `--yes` 会重建所选盘的分区和 Data**。
 
 新板首装时，中文向导先在主机准备并校验系统，完成后再提示连接下载口并进入 EDL/9008。使用命令行可提前执行 `download`。主机自动选择唯一的 9008 设备。`--location` 可指定 Mac 的 USB locationID 或 Linux 的 USB 端口。主机传输结束后继续供电，等待板端收尾和自动启动。[128 GB UFS 实测](./milestones.md#ufs-正式-usb-c-线刷)使用原始 System 线刷。安装器从选定的系统来源读取分片，交给同一套 Fastboot 写入服务。
 

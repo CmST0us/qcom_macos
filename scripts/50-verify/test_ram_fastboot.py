@@ -128,6 +128,51 @@ class RamBootTests(unittest.TestCase):
                     "Q8B-SC8280XP", TimeoutError(), "Q8B-SC8280XP", "cable", str(cable.CHUNK)]):
             self.assertEqual(cable._connect("cable"), ["fastboot", "-s", "usb:new"])
 
+    def test_system_transfer_pins_bundled_fastboot_across_reconnect_and_reboot(self):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder).resolve()
+            fastboot = root / "platform tools" / "fastboot"
+            system = root / "system"
+            index = root / "index"
+            chunks = [bytes([n]) for n in range(10)]
+            system.write_bytes(b"".join(chunks))
+            index.write_bytes(b"".join(hashlib.sha256(chunk).digest() for chunk in chunks))
+            stack.enter_context(patch.multiple(cable, CHUNK=1, SYSTEM_SIZE=10, COUNT=10))
+            stack.enter_context(patch.object(cable.shutil, "which", side_effect=AssertionError("PATH lookup")))
+
+            target = "usb:old"
+            progress = iter(("0", "1", "10"))
+            values = {"product": "Q8B-SC8280XP", "Q8B-mode": "cable", "max-download-size": "1",
+                      "is-userspace": "yes", "Q8B-session": "job", "Q8B-storage": "ufs"}
+            batches = []
+
+            def run(argv, **kwargs):
+                nonlocal target
+                self.assertEqual(argv[0], str(fastboot))
+                if argv[1:] == ["-l", "devices"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout=f"{cable.SERIAL} fastboot {target}\n")
+                self.assertEqual(argv[1:3], ["-s", target])
+                if argv[3] == "getvar":
+                    key = argv[4]
+                    value = next(progress) if key == "Q8B-next" else values[key]
+                    return subprocess.CompletedProcess(argv, 0, stdout=f"{key}: {value}\n")
+                if argv[3] == "-S":
+                    # Each flash argument group is "flash", partition, file.
+                    batches.append(argv[6::3])
+                    if target == "usb:old":
+                        target = "usb:new"
+                        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                return subprocess.CompletedProcess(argv, 0, stdout="")
+
+            process = stack.enter_context(patch.object(subprocess, "run", side_effect=run))
+            with self.assertRaisesRegex(ValueError, "absolute"):
+                cable.transfer(system, index, storage="ufs", session="job", fastboot=Path("fastboot"))
+            process.assert_not_called()
+            cable.transfer(system, index, storage="ufs", session="job", fastboot=fastboot)
+            names = [f"q8b-{n:04d}" for n in range(10)]
+            self.assertEqual(batches, [names[:8], names[1:9], names[9:]])
+            self.assertEqual(process.call_args.args[0], [str(fastboot), "-s", "usb:new", "reboot"])
+
     def test_reconnect_resumes_after_last_ack_and_keeps_new_usb_path(self):
         first = ["fastboot", "-s", "usb:old"]
         second = ["fastboot", "-s", "usb:new"]
