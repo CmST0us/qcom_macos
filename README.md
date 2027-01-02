@@ -2,12 +2,12 @@
 
 # Qcom macOS
 
-**在高通骁龙平台上原生运行 macOS**
+**在高通骁龙设备上原生运行 macOS**
 
-从 UFS 或 NVMe 开机，登录自己的桌面，用 Finder 管理文件，在 Safari 里看视频。<br>
-XNU 内核直接驱动硬件，Adreno 渲染桌面，Iris 处理视频。
+Qcom macOS 提供启动程序、硬件驱动和中文安装器。<br>
+安装完成后，设备直接从自己的系统盘启动，接上显示器和键鼠就能登录桌面。
 
-`macOS 27.3`　`XNU 12377.121.6`　`arm64e`
+`macOS 27.3（26C5035r）`　`内核 XNU 12377.121.6`　`架构 arm64e`
 
 [亮点](#亮点) · [界面](#界面) · [支持设备](#支持设备) · [安装](#安装与更新) · [常见问题](#常见问题) · [工作原理](#工作原理) · [构建](#构建) · [真机记录](./docs/milestones.md)
 
@@ -17,86 +17,130 @@ XNU 内核直接驱动硬件，Adreno 渲染桌面，Iris 处理视频。
 
 ## 亮点
 
-- **原生桌面**　通过 HDMI 连接显示器，用 USB 键鼠在设置助理里创建本地账户。重启后用密码登录，APFS 数据卷保留个人文件和权限。[登录与文件验证](./docs/milestones.md#gpt-v3-真机首装与冷启动登录)
-- **Metal 图形加速**　Adreno 合成桌面，显示控制器直接读取合成画面。两轮 1080p 全屏动画测试各持续 24 秒，均达到每秒 60 帧。[显示测试](./docs/adreno-metal-display.md#1080p60-动画试验)
-- **4K 视频编解码**　通过 VideoToolbox 调用 Iris 硬件。H.264、HEVC 和 HEVC Main10 HDR10 的 4K 编码、解码实测都超过 60 帧/秒。[编解码测试](./docs/iris-video-codec.md#真机验收)
-- **安装与维护**　一个中文向导就能准备系统、安装到目标盘或制作恢复 U 盘。同版更新只写启动分区，账户和文件可以继续使用。[恢复手册](./docs/recovery.md)
-- **按设备构建**　用 `unixnu` 选择目标设备，按配置组装内核、设备树、驱动和固件。修改一个组件后，构建工具会校验并复用已有产物。[构建流程](./docs/architecture.md#从目标到交付件)
+- **本地账户和文件**　在 Apple 设置助理中创建管理员账户。关机后再开机，用原密码登录，Finder 中的个人文件和访问权限都能保留。[登录与文件测试](./docs/milestones.md#gpt-v3-真机首装与冷启动登录)
+- **桌面图形加速**　macOS 通过 Metal 图形接口调用骁龙的 Adreno 图形处理器。两轮 1080p 全屏动画测试各持续 24 秒，均达到每秒 60 帧。[显示测试](./docs/adreno-metal-display.md#1080p60-动画试验)
+- **硬件视频编解码**　应用通过 macOS 的 VideoToolbox 接口调用高通 Iris 视频处理器。对 H.264、HEVC 和 HEVC Main10 HDR10 三种 4K 视频样本，编码和解码速度均超过每秒 60 帧。[视频测试](./docs/iris-video-codec.md#真机验收)
+- **安装与修复**　用同一个向导安装 macOS、制作恢复 U 盘，或更新内核和驱动。系统启动文件和个人数据分开存放，更新内核或修复引导时可以保留账户和文件。[恢复手册](./docs/recovery.md)
+- **按设备构建**　用仓库里的 `unixnu` 工具选择设备型号。它会按设备配置编译内核、打包驱动，再生成安装器。再次构建时，它会校验并复用已有文件。[构建流程](./docs/architecture.md#从目标到交付件)
 
 ## 界面
 
 | Finder | Safari |
 | :---: | :---: |
 | <a href="./docs/images/finder.webp"><img src="./docs/images/finder.webp" width="420" alt="Finder 以图标视图浏览照片的 AI 示意图"></a> | <a href="./docs/images/safari.webp"><img src="./docs/images/safari.webp" width="420" alt="Safari 播放海洋视频的 AI 示意图"></a> |
-| [冷启动后用密码登录，核对个人文件](./docs/milestones.md#gpt-v3-真机首装与冷启动登录) | [在 Safari 播放、暂停和继续播放网页视频](./docs/milestones.md#safari-与-hdmi-同机播放) |
+| [开机登录后在 Finder 中核对文件](./docs/milestones.md#gpt-v3-真机首装与冷启动登录) | [在 Safari 中播放和暂停网页视频](./docs/milestones.md#safari-与-hdmi-同机播放) |
 
-<sub>项目插画与界面图均由 AI 生成。点击图片放大，图下链接可查看对应的真机记录。</sub>
+<sub>配图均为 AI 生成的示意图。点击图片可放大，图下链接指向对应的真机测试记录。</sub>
 
 ## 支持设备
 
+请按**设备型号**选择安装指南。即使两台设备使用同一款骁龙芯片，它们的启动固件、显示接口和存储接线也可能不同，需要各自的配置和驱动。
+
 | 设备与平台 | 设备指南 |
 | --- | --- |
-| [**Radxa Dragon Q8B**](./docs/radxa-q8b.md)<br>骁龙 8cx Gen 3（SC8280XP） | [技术规格](./docs/radxa-q8b.md#技术规格) · [支持状态](./docs/radxa-q8b.md#支持状态)<br><a name="独占-ufs" href="./docs/radxa-q8b.md#独占-ufs">UFS 线刷</a> · <a name="j3-nvme-系统盘" href="./docs/radxa-q8b.md#j3-nvme-系统盘">J3 NVMe 安装</a> |
+| [**Radxa Dragon Q8B**](./docs/radxa-q8b.md)<br>骁龙 8cx Gen 3（SC8280XP） | [技术规格](./docs/radxa-q8b.md#技术规格) · [支持状态](./docs/radxa-q8b.md#支持状态)<br><a name="独占-ufs" href="./docs/radxa-q8b.md#独占-ufs">安装到 UFS 模块</a> · <a name="j3-nvme-系统盘" href="./docs/radxa-q8b.md#j3-nvme-系统盘">安装到 NVMe 固态硬盘</a> |
 
-安装前请按型号查看设备指南，核对已验证的系统盘、显示模式和外设。[硬件适配路线图](./docs/roadmap.html)
+上面的性能数据来自这款设备的实测。安装前请查看「支持状态」，确认常用外设和显示模式的兼容情况。[硬件适配路线图](./docs/roadmap.html)
 
 ## 安装与更新
 
-> **首装和整盘重装会清空所选磁盘。** 请先备份数据。已有同版系统，想保留账户和文件，请选「更新内核与驱动」或「修复同版启动分区」。
+> **首次安装和整盘重装会清空所选磁盘。** 请先备份数据。想保留已有的账户和文件，请选择[更新或修复](#更新修复与重置)。
 
 ### 准备
 
-- 按[支持设备](#支持设备)核对型号，准备对应的 `QcomMacos-Installer.pyz`。从源码开始时，先按[构建说明](#构建)生成安装器。
-- 安装电脑需要 Python 3.9 或更高版本。Apple Silicon Mac 和 Linux（arm64、x86_64）支持 USB-C 线刷、有线网络安装和制作维护盘。随包的 Mac 版 `ipsw` 要求 macOS 27.2 或更高版本。
-- Windows（arm64、x86_64）可准备系统、使用 UEFI TCP4 有线安装或制作维护盘。Windows 实体 U 盘写入仍待实测。
+在**安装电脑**上运行向导，把 macOS 写入另一台骁龙设备。向导里的「目标盘」指这台骁龙设备上用来安装 macOS 的那块盘。
 
-### 选择存储介质
+1. **取得安装器。** 已有设备对应的安装包时，取出 `QcomMacos-Installer.pyz`。从源码开始时，按[构建说明](#构建)生成安装器，再从 `./out/install/` 取得这个文件。
+2. **准备安装电脑。** 安装 Python 3.9 或更高版本。首次安装可以从 Apple 在线获取 macOS，也可以使用[本地系统镜像](#获取和复用系统)。
+3. **准备目标设备。** 接好显示器和 USB 键鼠，按设备指南准备电源、USB 数据线或网线。
 
-在安装器所在目录打开终端，启动中文向导。
+| 安装电脑 | 可用方式 |
+| --- | --- |
+| Apple Silicon Mac | 可用 USB-C 数据线、网线或恢复 U 盘。内置的 `ipsw` 解包工具要求 macOS 27.2 或更高版本 |
+| Linux（arm64、x86_64） | 可用 USB-C 数据线、网线或恢复 U 盘 |
+| Windows（arm64、x86_64） | 可通过网线安装，也可生成恢复 U 盘镜像。直接写入实体 U 盘仍待实测 |
+
+在安装电脑上打开终端，进入安装器所在目录，运行以下命令。Windows 上使用 Python 启动器时，把 `python3` 换成 `py -3`。
 
 ```sh
 python3 -I -B QcomMacos-Installer.pyz
 ```
 
-1. 选择「安装 macOS」，指定目标盘（`UFS` 或 `NVMe`），再选择传输方式。每次安装只写一块盘。
-2. 选择从 Apple 获取系统，或导入本地文件。电脑会先准备并校验系统。
-3. 按设备指南连接目标设备，核对向导显示的型号、磁盘和操作后确认写入。[USB-C 线刷](./docs/radxa-q8b.md#独占-ufs) · [有线网络安装](./docs/recovery.md#有线安装与更新)
-4. 传输结束后保持供电。设备会自动创建 APFS 数据卷并重启。看到 Apple 设置助理后，创建首个管理员账户。
-
-当前版本锁定 macOS 27.3（`26C5035r`）。单文件安装器已通过主机预演，从空缓存下载到新盘首次登录的完整流程仍待真机复测。[验证记录](./docs/milestones.md#installer-内置主机工具)
+向导首行会显示设备代号和系统构建号。确认与设备指南一致后，输入操作对应的序号并按回车。要先校验安装包，可选「检查安装文件」，检查通过后重新运行上面的命令。
 
 ### 更新、修复与重置
 
-以下以 UFS 为例。把子命令追加到 `python3 -I -B QcomMacos-Installer.pyz` 后即可预演。核对目标和数据影响后，在命令末尾加 `--yes` 执行写入。
+启动分区（EFI）存放引导程序、内核和驱动，系统分区（System）存放 macOS，数据卷（Data）存放账户和个人文件。
 
-| 操作 | 子命令 | 数据影响 |
+| 你的目的 | 在向导中选择 | 确认后会发生什么 |
 | --- | --- | --- |
-| 首装或重装 | `install --storage ufs --transport cable` | **重建目标盘分区，清空数据** |
-| 同版更新内核和驱动 | `update --storage ufs --transport edl` | 只更新 EFI，保留系统、账户和文件 |
-| 修复同版引导 | `repair --storage ufs --transport edl` | 只修复 EFI，保留系统、账户和文件 |
-| 恢复出厂设置 | `reset --storage ufs --transport edl` | 保留单槽同版系统，下次启动时**清空账户和文件** |
+| 第一次安装或整盘重装 | 安装 macOS | 重建分区，**清空整块目标盘** |
+| 换用新版内核和驱动 | 更新内核与驱动 | 替换启动分区，保留 macOS 版本、账户和文件 |
+| 修复损坏的启动文件 | 修复同版启动分区 | 用同版安装包恢复启动分区，保留系统、账户和文件 |
+| 保留系统，重新创建账户 | 恢复出厂设置 | 下次启动时**清空账户和个人文件**，重新进入设置助理。适用于只有一套启动文件的单槽系统 |
+
+更新、修复和重置都要求盘上的 macOS 与安装器指定的版本一致。系统能启动时，点开苹果菜单 →「关于本机」，点按 macOS 版本号，核对构建号是否为 `26C5035r`。写入前安装器还会校验盘上的系统内容。若你在 EFI 分区里另外存过文件，请先备份。
+
+### 选择存储介质
+
+在向导里选好操作后，指定目标盘和传输方式。系统要装到闪存模块就选 `UFS`，装到 NVMe 固态硬盘就选 `NVMe`。两者都在设备上时，每次只选一块盘。
+
+| 向导中的传输方式 | 何时选择 |
+| --- | --- |
+| USB-C 线刷（9008 + Fastboot） | 用数据线首次安装。设备先进入高通紧急下载模式（EDL，也称 9008），再自动切换到 Fastboot 接收系统 |
+| USB-C 直写（9008） | 通过 EDL 直接安装、更新、修复或重置。重装时还可复用盘上匹配的系统，**个人文件仍会清空** |
+| 有线网络（UEFI TCP4） | 通过网线安装或维护。先在设备的启动固件（UEFI）中运行接收程序，再把设备地址和磁盘信息填入电脑上的向导 |
+
+向导会根据电脑平台、安装包和所选操作列出可用方式。选择「安装 macOS」后，按以下步骤完成安装。
+
+1. **准备系统。** 选「从 Apple 在线获取所需组件」或「指定本地 IPSW、原始 DMG 目录或 System IMG」，等待向导校验系统文件。
+2. **连接设备。** 按设备指南操作，让目标设备开始接收数据。[USB-C 线刷步骤](./docs/radxa-q8b.md#独占-ufs) · [有线网络安装步骤](./docs/recovery.md#有线安装与更新)
+3. **确认写入。** 在安装电脑上核对设备型号、目标盘和操作。看到「继续吗？」时，输入 `y` 确认，直接按回车取消。网线安装还需要在目标设备上执行电脑显示的接收命令。
+4. **完成首次设置。** 电脑显示「传输完成」后，继续给目标设备供电。它还要用 Apple 的 APFS 文件系统创建数据卷，然后自动重启。在目标设备的设置助理中创建管理员账户，登录后即可使用 Finder。
+
+当前安装器已通过电脑端的安装预演。使用本版安装器从头下载 macOS、写入空盘并首次登录的全过程仍待真机复测。[安装器验证记录](./docs/milestones.md#installer-内置主机工具)
+
+<details>
+<summary>用命令行预演安装、更新、修复和重置</summary>
+
+在安装器所在目录按需选一条命令。下面以 UFS 模块为例，`cable` 表示通过 USB-C 线刷，`edl` 表示通过高通紧急下载模式直接写入。
+
+```sh
+python3 -I -B QcomMacos-Installer.pyz install --storage ufs --transport cable
+python3 -I -B QcomMacos-Installer.pyz update --storage ufs --transport edl
+python3 -I -B QcomMacos-Installer.pyz repair --storage ufs --transport edl
+python3 -I -B QcomMacos-Installer.pyz reset --storage ufs --transport edl
+```
+
+这四条命令默认只在安装电脑上预演。USB 连接和实盘容量会在执行写入时检查。预演通过后，还要按[设备指南](#支持设备)连接目标设备。确认选对操作和磁盘后，在对应命令末尾加 `--yes` 才会写入。通过网线安装时需要另行填写设备地址和磁盘信息。[有线安装命令](./docs/recovery.md#有线安装与更新)
+
+</details>
 
 ### 获取和复用系统
 
-安装器会复用同版缓存。首次在线安装从 Apple 的 `26C5035r` IPSW 读取约 13.92 GB。也可以在连接设备前单独准备系统。
+安装器负责准备和写入系统镜像。首次在线安装时，向导从 Apple 的系统恢复包（IPSW）中读取约 13.92 GB 的组件。在安装电脑上组装时，解包后的文件和最终镜像合计约 35 GB，还要预留临时空间。组装完成后，安装器会保留约 17.60 GB 的系统镜像，供下次安装使用。
+
+想提前下载，可以在安装器所在目录运行以下命令。看到 `[System]` 后面的文件路径，就可以在下次安装时选择「复用本机已准备的系统」。
 
 ```sh
 python3 -I -B QcomMacos-Installer.pyz download
 ```
 
-**安装后清理缓存**。使用本机缓存首装时，主机传输成功后会显示本次系统镜像的完整路径和大小（本版约 17.60 GB）。按回车保留，方便下次直接复用。输入 `y` 只删除这一份缓存。`--yes` 仅确认设备写入。非交互运行时自动保留缓存。手动指定的原始 IMG、IPSW 和 DMG 均由用户管理。
+使用缓存安装后，电脑会显示镜像路径和大小，询问是否删除。**按回车保留，输入 `y` 删除这份缓存。** `--yes` 只确认设备写入。非交互运行会保留缓存。自行提供的 IPSW、DMG 和 IMG 文件由你管理。
 
 <details>
-<summary>本地镜像、离线安装与缓存目录</summary>
+<summary>使用本地文件、离线安装或更改缓存目录</summary>
 
-| 来源 | 提前准备 | 首装或制作完整安装盘 |
+在向导里选择「指定本地 IPSW、原始 DMG 目录或 System IMG」。本地 IPSW 中有两个加密的磁盘镜像，解包时仍可能需要联网。完全离线时，选择含[三份已解包 DMG 文件](./docs/radxa-q8b.md#构建输入)的目录，或已组装好的同版 `.img` 文件。
+
+使用命令行时，把 `URL` 换成同版 Apple 官方 IPSW 的 HTTPS 地址，把 `PATH` 换成本地文件或目录的路径。
+
+| 来源 | 提前准备 | 追加到首装或制盘命令的参数 |
 | --- | --- | --- |
 | Apple 同版 IPSW 的 HTTPS 地址 | `download --source URL` | `--source URL` |
 | 本地 IPSW、三份已展开的 DMG 所在目录或原始 IMG | `download --source PATH` | `--media PATH` |
 
-处理本地 IPSW 时，内置的 `ipsw` 可能需要联网展开两份 `.dmg.aea`。完全离线时使用已展开的[三份 DMG](./docs/radxa-q8b.md#构建输入)或同版原始镜像。制作完整 U 盘镜像另需约 18.34 GB 空间。
-
-用 `QCOM_MACOS_CACHE_DIR` 指定缓存目录，或用 `download --output DIR` 单独指定本次保存位置。另存的 `macos-system-<完整SHA256>.img` 可通过 `--media` 复用。
+用环境变量 `QCOM_MACOS_CACHE_DIR` 设置默认缓存目录，或用 `download --output DIR` 将本次镜像保存到指定目录。另存后可用 `--media` 加上镜像路径来安装。
 
 | 平台 | 默认缓存目录 |
 | --- | --- |
@@ -108,31 +152,31 @@ python3 -I -B QcomMacos-Installer.pyz download
 
 ## 常见问题
 
-**我的设备也用骁龙芯片，可以直接安装吗？**
+**安装完成后还要连接安装电脑吗？**
 
-先核对[支持设备](#支持设备)。即使采用同一款芯片，不同设备的固件、供电、显示接口和存储接线也可能不同。每款设备都需要匹配的板级配置和驱动。
-
-**安装完还需要连接另一台电脑吗？**
-
-设备从自己的系统盘启动。可以离线创建本地账户，之后用密码登录桌面。
-
-**桌面能以 4K 分辨率输出吗？**
-
-桌面显示实测为 1920 × 1080、60 Hz，4K 和 HDR 输出待验证。4K60 编解码测试使用 3840 × 2160 的视频，每种格式先编码 600 帧，再解码并核对画面。[测试方法](./docs/iris-video-codec.md)
+设备完成首次安装后，可以断开与安装电脑的连接，直接从自己的系统盘开机。创建本地账户和用密码登录都可以离线完成。
 
 **能用 U 盘离线安装吗？**
 
-可以在向导中选择「制作恢复 U 盘或生成镜像」→「完整离线安装盘」。准备一只 32 GB 或更大的 U 盘，写入时会清空这只 U 盘。板端从维护盘启动，选 `3` 安装，制卷重启后再从同一 U 盘选 `8` 完成安装。这条路径已通过虚拟机测试，实体 U 盘冷启动待验证。[维护盘说明](./docs/recovery.md#制作和启动维护盘)
+可以。准备一只 32 GB 或更大、逻辑扇区为 512 字节的 U 盘。安装电脑还需要约 18.34 GB 空间来生成安装盘镜像。Mac 和 Linux 用户先卸载 U 盘上的所有分区，Windows 用户使用未分区的空白 U 盘。
 
-**写入中断或启动失败，怎么恢复？**
+在向导中选「制作恢复 U 盘或生成镜像」→「完整离线安装盘」→「生成并写入 U 盘」。**写入会清空这只 U 盘。**
 
-先查看板端提示和最后完成的步骤。维护盘菜单 `2` 可只读检查，`4` 可修复同版 EFI。常驻系统连续三次启动失败后，第四次开机会进入 Fastboot 救援。[中断恢复对照表](./docs/recovery.md#中断后如何恢复) · [启动救援](./docs/radxa-q8b.md#常驻系统的启动确认与救援)
+从完整安装盘启动目标设备，选好目标盘后在操作菜单中选 `3` 安装。设备重启后再次从同一只 U 盘启动，选回原目标盘。看到 `Data ready` 后选 `8`，显示 `Complete` 后拔掉 U 盘，从目标盘启动。该流程已通过虚拟机测试，实体 U 盘冷启动仍待验证。[制盘要求与离线安装步骤](./docs/recovery.md#制作和启动维护盘)
+
+**传输中断或无法开机，如何保留文件？**
+
+先记下设备屏幕上的错误信息和最后完成的步骤。用完整安装盘或启动修复盘开机，在操作菜单选 `2` 做只读检查。如果只有启动分区损坏，选 `4` 恢复同版引导。若屏幕提示安装尚未完成，按[中断恢复说明](./docs/recovery.md#中断后如何恢复)继续原操作。
+
+**支持 4K 视频，桌面也能输出 4K 吗？**
+
+桌面输出实测为 1920 × 1080、60 Hz，4K 和 HDR 显示仍待验证。视频测试使用 3840 × 2160 的样本，每种格式先编码 600 帧，再解码并核对画面。[视频测试方法](./docs/iris-video-codec.md)
 
 ## 工作原理
 
-Qcom macOS 基于 UniXNU，为骁龙设备提供 XNU 内核补丁、驱动和安装工具。板级配置描述各款设备的硬件，驱动在启动时识别实际接入的外设。[设备配置](./board/board.toml) · [驱动分工](./RULES.md)
+Qcom macOS 基于 UniXNU，把 macOS 内核（XNU）移植到骁龙平台。每款设备的配置文件描述处理器、存储和外设。驱动在启动时识别实际接入的硬件。[设备配置示例](./board/board.toml) · [驱动分工](./RULES.md)
 
-上电后，原厂 UEFI 加载 QcomMacosStart。它识别启动盘，再通过 DarwinBoot 启动 XNU。系统从同一块盘读取 macOS、挂载 APFS 数据卷，最后由 `launchd` 启动桌面服务。[启动流程](./docs/architecture.md#同一个-esp-如何选盘)
+上电后，设备的 UEFI 固件从启动分区加载 `QcomMacosStart`。这个程序确定系统盘，再由 `DarwinBoot` 加载 XNU。内核从同一块盘读取 macOS 系统和个人数据，系统服务管理程序 `launchd` 随后启动桌面。[启动流程](./docs/architecture.md#同一个-esp-如何选盘)
 
 | 目录 | 内容 |
 | --- | --- |
@@ -140,13 +184,15 @@ Qcom macOS 基于 UniXNU，为骁龙设备提供 XNU 内核补丁、驱动和安
 | [board](./board/) | 芯片和设备描述、XNU 补丁、存储、图形、视频和网络驱动 |
 | [firmware](./firmware/) | UEFI 启动器、Fastboot、安装接收器和 Recovery |
 | [scripts](./scripts/) | [unixnu](./unixnu) 构建工具、安装向导、制盘和验证脚本 |
-| [specs/tla](./specs/tla/README.md) | 启动、分区、恢复与设备交接的 TLA+ 模型 |
+| [specs/tla](./specs/tla/README.md) | 启动、分区、恢复与设备交接的 TLA+ 模型，用于逐项检查异常情况下的系统行为 |
 
 ## 构建
 
-在 **Apple Silicon Mac** 上准备 Xcode 27 和 iPhoneOS SDK、Python 3.13、Python 3.12（NativeMetal）、LLVM、LLD、Ninja、rustup、dtc、mtools 和 Docker。Mac 负责编译板级内核、签名和准备系统，Docker 负责编译 UEFI、构建救援环境和打包。[构建与发布架构](./docs/architecture.md)
+要从源码生成安装器，请在 Apple Silicon Mac 上完成以下步骤。Mac 负责编译内核、签名和准备系统文件，Docker 负责构建启动程序、恢复环境和安装包。[构建与发布架构](./docs/architecture.md)
 
-在仓库根目录用 `./unixnu target list` 查看目标。以下以 `radxa-q8b-macos` 为例，先按[设备清单](./docs/radxa-q8b.md#构建输入)准备固件和三份系统原件。把命令中的 `../firmware` 和 `../system` 换成实际目录。
+1. **安装构建工具。** 准备 Xcode 27 和 iPhoneOS SDK、Git、curl、Make、flex、LLVM、LLD、Ninja、rustup、dtc、mtools 和 Docker。Python 3.13 用于构建脚本，Python 3.12 用于 NativeMetal 图形组件。
+2. **准备设备固件和系统原件。** 在仓库根目录运行 `./unixnu target list` 查看可选配置。下面以 `radxa-q8b-macos` 为例，按[设备文件清单](./docs/radxa-q8b.md#构建输入)准备固件和三份原始 DMG。命令中的 `../firmware` 和 `../system` 分别指这两个目录，使用时替换成实际路径。
+3. **生成并校验安装器。** 启动 Docker，在仓库根目录依次运行以下命令。首次准备需要联网，创建恢复环境时可能需要 Mac 管理员权限。
 
 ```sh
 ./unixnu target select radxa-q8b-macos
@@ -158,9 +204,15 @@ Qcom macOS 基于 UniXNU，为骁龙设备提供 XNU 内核补丁、驱动和安
 
 ### 发布目录与系统内容
 
-`./out/install/` 下有安装器 `QcomMacos-Installer.pyz`、发布清单 `release.json` 和校验和 `SHA256SUMS`。在源码目录运行 `./unixnu installer` 就能打开刚构建的向导。
+校验通过后，在 `./out/install/` 中可以找到三个文件。
 
-安装器包含 EFI、Recovery、系统分片索引和[主机工具](./scripts/lib/installer_tool_sources.py)。安装电脑按需从 Apple 或本地原件组装 macOS。使用 `./unixnu build os-package` 可单独重新打包。[系统来源与缓存](#获取和复用系统)
+| 文件 | 用途 |
+| --- | --- |
+| `QcomMacos-Installer.pyz` | 复制到安装电脑直接运行。内含启动程序、恢复环境、[主机工具](./scripts/lib/installer_tool_sources.py)和校验系统镜像所需的信息 |
+| `release.json` | 查看设备代号、系统构建号和可用的传输方式 |
+| `SHA256SUMS` | 校验安装器和发布清单的文件内容 |
+
+在构建用的 Mac 上可以直接运行 `./unixnu installer` 打开刚生成的向导。实际安装时再从 Apple 或本地文件[准备系统镜像](#获取和复用系统)。修改安装器后，运行 `./unixnu build os-package` 重新打包。
 
 <details>
 <summary>选择组件、检查依赖和排查重建</summary>
@@ -168,7 +220,7 @@ Qcom macOS 基于 UniXNU，为骁龙设备提供 XNU 内核补丁、驱动和安
 | 目的 | 在仓库根目录运行 |
 | --- | --- |
 | 列出板型与构建目标 | `./unixnu target list`、`./unixnu components` |
-| 保存板型与单盘偏好 | `./unixnu target select radxa-q8b-macos --storage nvme` |
+| 保存设备型号和默认系统盘 | `./unixnu target select radxa-q8b-macos --storage nvme` |
 | 查看当前配置 | `./unixnu target show` |
 | 查看依赖和执行环境 | `./unixnu plan release --backend docker --json` |
 | 检查固件重建原因 | `./unixnu why firmware --backend docker` |
@@ -176,13 +228,13 @@ Qcom macOS 基于 UniXNU，为骁龙设备提供 XNU 内核补丁、驱动和安
 | 仅构建通用启动镜像 | `./unixnu build boot-image` |
 | 验证源码和模型 | `./unixnu verify-repo --backend host`、`./unixnu verify-tla` |
 
-`--target` 和 `--storage` 临时覆盖保存的设置。`why` 要沿用构建时的后端和输出目录。上游依赖发生变化时，重新执行构建命令，`[reuse]` 表示该组件已通过内容校验。更多命令见 `./unixnu --help` 和 `make help`。[工程分层规则](./RULES.md)
+构建时可以用 `--target` 和 `--storage` 临时指定设备型号和系统盘。排查重复编译时，让 `why` 使用与上次构建相同的执行环境和输出目录。构建日志中的 `[reuse]` 表示该组件通过校验，构建工具直接复用了已有文件。更多命令见 `./unixnu --help` 和 `make help`。[工程分层规则](./RULES.md)
 
 </details>
 
 ## 启动与发布
 
-用 `./unixnu build qemu-storage-installer` 验证有线安装与维护，用 `./unixnu build qemu-boot-health --storage both` 验证两种系统盘的启动回执。[启动与发布记录](./docs/milestones.md#启动与发布) · [安装与恢复路线图](./docs/storage-roadmap.html)
+发布前可以用 QEMU 虚拟机检查两种系统盘。运行 `./unixnu build qemu-storage-installer` 测试有线安装与维护。运行 `./unixnu build qemu-boot-health --storage both` 检查每次启动的成功标记，以及连续失败后能否进入救援模式。[启动测试记录](./docs/milestones.md#启动与发布) · [安装与恢复路线图](./docs/storage-roadmap.html)
 
 <details>
 <summary>Radxa Dragon Q8B 开发与调试</summary>
@@ -190,12 +242,10 @@ Qcom macOS 基于 UniXNU，为骁龙设备提供 XNU 内核补丁、驱动和安
 | 任务 | 设备指南 |
 | --- | --- |
 | 启动与救援 | <a name="qcommacos-usb-fastboot" href="./docs/radxa-q8b.md#qcommacos-usb-fastboot">USB Fastboot</a> · <a name="从-usb-临时启动-xnu" href="./docs/radxa-q8b.md#从-usb-临时启动-xnu">临时启动 XNU</a> · <a name="常驻系统的启动确认与救援" href="./docs/radxa-q8b.md#常驻系统的启动确认与救援">启动确认与救援</a> |
-| 存储与验证 | <a name="独占-ufs-的-gpt-v3" href="./docs/radxa-q8b.md#独占-ufs-的-gpt-v3">UFS 分区表</a> · <a name="独占盘装机取证" href="./docs/radxa-q8b.md#独占盘装机取证">独占盘装机取证</a> · <a name="nvme-持续读写回归" href="./docs/radxa-q8b.md#nvme-持续读写回归">NVMe 持续读写</a> |
+| 存储与验证 | <a name="独占-ufs-的-gpt-v3" href="./docs/radxa-q8b.md#独占-ufs-的-gpt-v3">UFS 分区表</a> · <a name="独占盘装机取证" href="./docs/radxa-q8b.md#独占盘装机取证">采集和核对启动日志</a> · <a name="nvme-持续读写回归" href="./docs/radxa-q8b.md#nvme-持续读写回归">NVMe 持续读写</a> |
 
 </details>
 
 ## 致谢
 
 感谢 UniXNU、UniXNU-sheng、QcomIris、QcaBluetooth 和 WTLWireless 等项目的贡献者。依赖版本见[上游清单](./third_party/pins.json)。相关许可见 [UniXNU](./board/UNIXNU-LICENSE)、[ShengUfs](./board/drivers/ShengUfs/LICENSE)、[NvmeHost](./board/package/LICENSE.NvmeHost) 和 [Fastboot](./scripts/30-storage/fastboot-NOTICE.txt)。
-
-README 版式参考 [yzddmr6/oneplus13-macos](https://github.com/yzddmr6/oneplus13-macos)。
