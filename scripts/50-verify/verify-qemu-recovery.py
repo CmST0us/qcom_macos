@@ -159,7 +159,7 @@ class Console:
         self.send("EFI\r")
 
     def result(self, status=0, *, writes=None):
-        timeout = 7200 if os.environ.get("Q8B_RECOVERY_FULL_TEST") == "1" else 180
+        timeout = 7200 if os.environ.get("QCOM_MACOS_RECOVERY_FULL_TEST") == "1" else 180
         screen = self.expect("Q8B result ", timeout=timeout)
         result = self.expect("\n")
         if result != str(status):
@@ -352,7 +352,7 @@ def verify_install(work, bios, image, target, offsets, data_bytes):
                       (offsets[f"Q8B/SYSTEM{segment:02X}.BIN"] + last, EFI_DEVICE_ERROR)):
         replace_byte(image, at, b"T", b"!")
         with boot(work, bios, image, [target]) as ui:
-            ui.menu(BLANK_DISK, "No verified Q8B installation")
+            ui.menu(BLANK_DISK, "No verified QcomMacos installation")
             ui.send("4")
             ui.menu(BLANK_DISK, "Choose one of the listed actions.")
             ui.install(answer="")
@@ -366,7 +366,7 @@ def verify_install(work, bios, image, target, offsets, data_bytes):
     # The only image writes are both EFI chunks, the System head and its 4 MiB tail.
     writes = 3 * CHUNK + SYSTEM_TAIL + data_bytes + sum(map(len, layout.gpt()))
     with boot(work, bios, image, [target]) as ui:
-        screen = ui.menu(BLANK_DISK, "No verified Q8B installation")
+        screen = ui.menu(BLANK_DISK, "No verified QcomMacos installation")
         if f"{layout.sector_count} sectors x {layout.sector_size} B" not in screen:
             raise ValueError("Recovery selected the wrong NVMe geometry")
         ui.install()
@@ -385,7 +385,7 @@ def verify_repair(work, bios, rescue, target, initial_data):
     replace_byte(path, efi, b"B", b"!")
     replace_byte(path, system_end, b"T", b"!")
     with boot(work, bios, rescue, [target]) as ui:
-        ui.menu(EFI_RESCUE, "Q8B installation detected")
+        ui.menu(EFI_RESCUE, "QcomMacos installation detected")
         ui.send("3")
         ui.menu(EFI_RESCUE, "Choose one of the listed actions.")
         ui.repair()
@@ -401,7 +401,7 @@ def verify_repair(work, bios, rescue, target, initial_data):
         ui.result(writes=CHUNK)
     verify_disk(target, retained)
     with boot(work, bios, rescue, [target]) as ui:
-        ui.menu(EFI_RESCUE, "Q8B installation detected")
+        ui.menu(EFI_RESCUE, "QcomMacos installation detected")
         ui.send("2\r")
         ui.result(writes=0)
     print(f"[qemu-recovery] PASS {layout.sector_size} B corruption, install, EFI-only repair and Data retention",
@@ -431,5 +431,5 @@ def verify(work, loader):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="q8b-recovery-") as folder:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-recovery-") as folder:
         verify(Path(folder), Path(sys.argv[1]).resolve(strict=True))

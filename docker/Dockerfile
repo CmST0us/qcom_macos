@@ -75,15 +75,15 @@ RUN set -eu; \
     chmod 0755 /usr/local/bin/edl-ng; \
     rm -rf /tmp/vendor
 
-COPY docker/entrypoint.sh /usr/local/bin/q8b-entrypoint
-RUN chmod 0755 /usr/local/bin/q8b-entrypoint
+COPY docker/entrypoint.sh /usr/local/bin/qcom-macos-entrypoint
+RUN chmod 0755 /usr/local/bin/qcom-macos-entrypoint
 
 ENV TLA2TOOLS_JAR=/opt/tla/tla2tools.jar \
     QEMU_EDK2_CODE=/usr/share/AAVMF/AAVMF_CODE.fd \
-    Q8B_BACKEND=host
+    QCOM_MACOS_BACKEND=host
 
 WORKDIR /workspace
-ENTRYPOINT ["/usr/local/bin/q8b-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/qcom-macos-entrypoint"]
 CMD ["bash"]
 
 FROM sdk-lite AS full-xnu

@@ -117,7 +117,7 @@ def checked_volumes(raw, store, reference, expected, roles, *, sibling=None, wri
     if sibling:
         peer, = [item for item in volumes if item["Name"] == sibling]
         extra = peer["DeviceIdentifier"]
-        grouped = sibling == "Q8BSystem"
+        grouped = sibling in ("QcomMacosSystem", "Q8BSystem")
         locked = not grouped
         if (not re.fullmatch(reference + r"s[1-9][0-9]*", extra) or extra == device or
                 peer["Roles"] != (["System"] if grouped else []) or peer.get("MountPoint") or
@@ -169,7 +169,7 @@ def attach(raw, expected, *, writable=True):
 def initialize_container(raw, store, reference, expected, device, retain_sibling):
     # Ask the OS to initialize container storage on the private clone. The
     # empty sibling has no user data. Data itself is never reformatted.
-    name = "Q8BTrial-" + secrets.token_hex(12)
+    name = "QcomMacosTrial-" + secrets.token_hex(12)
     subprocess.check_output(["diskutil", "apfs", "addVolume", reference, "APFS", name,
                              "-stdinpassphrase", "-nomount"],
                             input=secrets.token_urlsafe(48).encode() + b"\n", timeout=60)
@@ -216,7 +216,7 @@ def build(output, *, container_trial=False, retain_sibling=False, group_trial=Fa
                     current, _ = checked_volumes(raw, store, reference, expected, roles)
                     if current != device:
                         raise ValueError("Data device changed before group creation")
-                    sibling_name = "Q8BSystem"
+                    sibling_name = "QcomMacosSystem"
                     subprocess.check_output(["diskutil", "apfs", "addVolume", reference, "APFS", sibling_name,
                                              "-role", "S", "-groupWith", device, "-nomount"], timeout=60)
             current, peer = checked_volumes(raw, store, reference, expected, roles, sibling=sibling_name)

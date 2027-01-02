@@ -51,7 +51,7 @@ BRIDGED = note(66.4, "system=takeover samples=20 matched=20 interfaces=20 device
                       "drops=0 first_drop_ms=0")
 BM3 = note(71.1, "system=bm3_usb open=0 config=0 start=0 control=0 interrupt=0 bulk=0 init=0 other=0 "
                  "restart=0 pid_changes=0 timeout=0 stall=0 no_response=0 exclusive=0")
-EXIT = "[  110.500000]: exit: pid 303 q8b-radio status 0\n"
+EXIT = "[  110.500000]: exit: pid 303 QcomMacosRadio status 0\n"
 
 
 def messages(mode, *, network="", reopen=""):
@@ -70,7 +70,7 @@ def messages(mode, *, network="", reopen=""):
 
 
 def preload_messages(probe="", *, network="", loaded=22.21):
-    early = ("[   18.000000]: exec: pid 5 q8b-radio\n"
+    early = ("[   18.000000]: exec: pid 5 QcomMacosRadio\n"
              "[   18.010000]: [q8b-helper] pid=5 [q8b-bt] preload=1\n"
              "[   18.050000]: [q8b-helper] pid=5 [q8b-btusb] interfaces=7 matches=1 valid=1\n"
              "[   18.060000]: [q8b-helper] pid=5 [q8b-btusb] interrupt=0\n"
@@ -78,7 +78,7 @@ def preload_messages(probe="", *, network="", loaded=22.21):
              f"[{loaded:12.6f}]: [q8b-helper] pid=5 [q8b-btusb] load=1 rc=0\n"
              f"{probe}"
              "[   22.230000]: [q8b-helper] pid=5 [q8b-bt] system=handoff owner=0 rc=0 wmt=1\n"
-             "[   22.250000]: exit: pid 5 q8b-radio status 0\n")
+             "[   22.250000]: exit: pid 5 QcomMacosRadio status 0\n")
     before, _, late = messages("load", network=network).partition(DAEMON + "[   38.000000]: exec:")
     observer = "[   38.000000]: exec:" + late.split("[   38.180000]", 1)[0]
     return before + early + DAEMON + observer + note(39, "system=preload rc=0") + late.partition(HANDOFF)[2]
@@ -126,17 +126,17 @@ class SystemBluetoothReplayTests(unittest.TestCase):
         log = messages("h4", reopen=H4_SETUP, network=replay.JOIN + replay.ONLINE)
         setup = FIRST_INTERFACE + FIRST_INTERRUPT + H4_SETUP + note(48.2, replay.FIRMWARE, "btusb") + ADDRESS + START
         self.assertIn(setup, log)
-        early = ("[   18.000000]: exec: pid 5 q8b-radio\n" + pump(note(18.01, "relay=1"))
+        early = ("[   18.000000]: exec: pid 5 QcomMacosRadio\n" + pump(note(18.01, "relay=1"))
                  + pump(setup.replace("[   38.", "[   18.").replace("[   48.", "[   22.")))
         ack = note(38.5, "system=relay rc=0")
-        done = "[  106.200000]: exit: pid 5 q8b-radio status 0\n"
+        done = "[  106.200000]: exit: pid 5 QcomMacosRadio status 0\n"
         log = log.replace(DAEMON, early + DAEMON).replace(setup, ack).replace(EXCHANGE, pump(EXCHANGE))
         log = log.replace(TRANSFER + CLOSE, pump(TRANSFER + CLOSE) + done)
         self.capture(trial, log, online=True)
         self.check("system-online", ok=True)
         for old, new in ((ack, ""), (ack, pump(ack)), (done, ""), (pump(EXCHANGE), EXCHANGE),
                          (done, done.replace("status 0", "status 0x300")), ("relay=1", "helper=1"),
-                         ("pid 5 q8b-radio", "pid 303 q8b-radio")):
+                         ("pid 5 QcomMacosRadio", "pid 303 QcomMacosRadio")):
             with self.subTest(old=old):
                 self.capture(trial, log.replace(old, new), online=True)
                 self.check("system-online")
@@ -181,7 +181,7 @@ class SystemBluetoothReplayTests(unittest.TestCase):
         self.check("system")
         for old, new in (("24.150000", "22.220000"), ("pid 97 bluetoothd", "pid 97 other"),
                          ("pid=5 [q8b-bt] preload", "pid=303 [q8b-bt] preload"),
-                         ("exit: pid 5 q8b-radio status 0", "exit: pid 5 q8b-radio status 0x300"),
+                         ("exit: pid 5 QcomMacosRadio status 0", "exit: pid 5 QcomMacosRadio status 0x300"),
                          ("system=preload rc=0", "system=preload rc=-6"),
                          ("system=handoff owner=0", "system=handoff owner=1"),
                          ("preload=1", "helper=1")):

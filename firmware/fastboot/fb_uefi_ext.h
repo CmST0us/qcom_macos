@@ -1,5 +1,5 @@
-#ifndef Q8B_FB_UEFI_EXT_H
-#define Q8B_FB_UEFI_EXT_H
+#ifndef QCOM_MACOS_FB_UEFI_EXT_H
+#define QCOM_MACOS_FB_UEFI_EXT_H
 
 #include "../probe/uefi.h"
 

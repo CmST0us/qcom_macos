@@ -494,14 +494,14 @@ def session(trial, port, use_network):
     tag = trial["tag"]
     if not re.fullmatch(r"q8b-[0-9a-f]{8}", tag) or "q8b-uart=1" not in trial["boot_args"].split():
         raise ValueError("请先设置 TRIAL_UART=1 并执行 make trial-pack")
-    adapter = TOP / "build/cpu-metal/q8b-slirp" if use_network else None
+    adapter = TOP / "build/cpu-metal/qcom-macos-slirp" if use_network else None
     ram = (trial.get("ram_trial") == "setup" and trial.get("uart_ethernet") and
            {"q8b-ram=1", "data-persist=0", "ethernet=1"} <= set(trial["boot_args"].split()))
     if adapter and not persistent_login(trial) and not ram:
         raise ValueError("串口网络需要支持该协议的 setup 或 signin 试验包")
     ports = [Path(port)] if port else sorted(Path("/dev").glob("cu.usbserial-*"))
     if len(ports) != 1:
-        raise ValueError("请用 Q8B_UART 指定调试串口")
+        raise ValueError("请用 RADXA_Q8B_UART 指定调试串口")
     directory = TRIAL / tag
     directory.mkdir(mode=0o700, exist_ok=True)
     with quiet_input(sys.stdin), serial_port(ports[0]) as fd, network_peer(adapter) as network:
@@ -514,7 +514,7 @@ def session(trial, port, use_network):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", default=os.getenv("Q8B_UART"))
+    parser.add_argument("--port", default=os.getenv("RADXA_Q8B_UART"))
     parser.add_argument("--network", action="store_true", help="在限时图形试验中通过本机 libslirp 接入 IPv4")
     args = parser.parse_args()
     trial = json.loads((TRIAL / "trial.json").read_text())

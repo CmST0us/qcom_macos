@@ -1,4 +1,4 @@
-"""Shared Q8B build commands and the public unixnu CLI."""
+"""Shared QcomMacos build commands and the public unixnu CLI."""
 import argparse
 from functools import partial
 import json
@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 import install_options
-from storage_kit import KIT
+from release_names import existing_installer
 from artifact_publish import media_writer
 from board_config import (DEFAULT_STORAGE, LEGACY_RESIDENT, RESIDENT, STORAGE, config_path,
                           parse_kv_config, read_selection)
@@ -60,7 +60,7 @@ def report(plan, reasons, output):
         print(json.dumps(dict(target=plan.target.name, config=str(plan.target.config), downloads=str(plan.dl),
                               storage=plan.storage, transport=plan.transport, esp=str(plan.esp),
                               releases={disk: str(plan.release) for disk in selected},
-                              installers={disk: str(plan.kit / KIT) for disk in selected},
+                              installers={disk: str(plan.installer) for disk in selected},
                               release=str(plan.release), installer=str(plan.kit),
                               tasks=rows), indent=2))
         return
@@ -131,7 +131,7 @@ def target(action, name=None, *, storage=None, machine=False, preview=False):
     if action == "list":
         show_names((path.name for path in Path("configs").glob("*_defconfig") if path.is_file()), machine)
         return
-    selection = Path(".q8b-config")
+    selection = Path(".qcom-macos-config")
     if action == "select":
         if storage is not None and storage not in STORAGE:
             raise ValueError("Save one storage preference: ufs or nvme")
@@ -145,7 +145,7 @@ def target(action, name=None, *, storage=None, machine=False, preview=False):
             if storage == "nvme" and path.name != RESIDENT:
                 raise ValueError("NVMe requires unixnu target select radxa-q8b-macos --storage nvme")
             if not preview:
-                preference = f"Q8B_STORAGE={storage}\n" if storage else ""
+                preference = f"QCOM_MACOS_STORAGE={storage}\n" if storage else ""
                 replace_text(selection, path.name + "\n" + preference)
     else:
         saved_name, previous = read_selection()
@@ -156,8 +156,8 @@ def target(action, name=None, *, storage=None, machine=False, preview=False):
     if machine:
         print(json.dumps(dict(config=path.name, storage=storage, settings=settings), indent=2))
     else:
-        print(f"Q8B_CONFIG={path.name}")
-        print(f"Q8B_STORAGE={storage}")
+        print(f"QCOM_MACOS_CONFIG={path.name}")
+        print(f"QCOM_MACOS_STORAGE={storage}")
         if action == "show":
             for key, value in settings.items():
                 print(f"{key}={value}")
@@ -166,7 +166,7 @@ def target(action, name=None, *, storage=None, machine=False, preview=False):
 def workspace_command(args, env):
     if args.command == "docker" and args.action == "build":
         full = args.stage == "full-xnu"
-        image = env.get("Q8B_DOCKER_FULL_IMAGE" if full else "Q8B_DOCKER_IMAGE",
+        image = env.get("QCOM_MACOS_DOCKER_FULL_IMAGE" if full else "QCOM_MACOS_DOCKER_IMAGE",
                         f"qcom-macos-builder:{args.stage}")
         cmd = ["docker", "build", "--target", args.stage, "-t", image, "-f", "docker/Dockerfile", "."]
         if args.dry_run:
@@ -187,7 +187,7 @@ def workspace_command(args, env):
         task = Task("docker-shell", ("bash",), backend="docker")
     elif args.command in ("layout", "ufs-layout"):
         storage = "ufs" if args.command == "ufs-layout" else workspace.storage
-        if storage == "both" or (args.command == "ufs-layout" and args.Q8B_STORAGE == "nvme"):
+        if storage == "both" or (args.command == "ufs-layout" and args.QCOM_MACOS_STORAGE == "nvme"):
             raise ValueError("Choose one storage medium for the layout")
         geometry = ("--disk", args.disk) if args.disk else ()
         task = Task("layout", (workspace.python, "-B", "scripts/lib/storage_geometry.py", storage, *geometry))
@@ -205,14 +205,14 @@ def workspace_command(args, env):
 
 def options_parser():
     options = argparse.ArgumentParser(prog="unixnu", add_help=False, allow_abbrev=False)
-    options.add_argument("--target", "--config", type=config_name, dest="Q8B_CONFIG", metavar="NAME",
+    options.add_argument("--target", "--config", type=config_name, dest="QCOM_MACOS_CONFIG", metavar="NAME",
                          help="临时使用指定 defconfig")
-    options.add_argument("--storage", choices=(*STORAGE, "both"), dest="Q8B_STORAGE", action=install_options.SingleValue,
+    options.add_argument("--storage", choices=(*STORAGE, "both"), dest="QCOM_MACOS_STORAGE", action=install_options.SingleValue,
                          help="选择安装目标，正式发布包通用，target select 保存单盘偏好")
-    options.add_argument("--backend", choices=("host", "docker"), dest="Q8B_BACKEND", help="选择执行环境")
-    options.add_argument("--out-dir", dest="Q8B_OUT_DIR", metavar="DIR", help="交付根目录")
-    options.add_argument("--dl-dir", dest="Q8B_DL_DIR", metavar="DIR", help="下载和种子目录")
-    options.add_argument("--release-dir", dest="Q8B_INPUT_RELEASE", metavar="DIR", help="使用已有发布目录")
+    options.add_argument("--backend", choices=("host", "docker"), dest="QCOM_MACOS_BACKEND", help="选择执行环境")
+    options.add_argument("--out-dir", dest="QCOM_MACOS_OUT_DIR", metavar="DIR", help="交付根目录")
+    options.add_argument("--dl-dir", dest="QCOM_MACOS_DL_DIR", metavar="DIR", help="下载和种子目录")
+    options.add_argument("--release-dir", dest="QCOM_MACOS_INPUT_RELEASE", metavar="DIR", help="使用已有发布目录")
     options.add_argument("--install-dir", dest="OS_INSTALL_DIR", metavar="DIR", help="安装包目录")
     options.add_argument("--json", action="store_true", help="target、components、plan 或 why 输出 JSON")
     options.add_argument("--commands", action="store_true", help="只打印展开的命令")
@@ -226,7 +226,7 @@ def parse_args(argv):
     flags, words = options.parse_known_args(argv)
     parser = argparse.ArgumentParser(
         prog="unixnu", parents=[options], allow_abbrev=False,
-        description="Q8B macOS 构建、验证与安装。路径相对工具所在的仓库根目录。",
+        description="QcomMacos 构建、验证与安装。路径相对工具所在的仓库根目录。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用命令
   unixnu target list
@@ -234,7 +234,8 @@ def parse_args(argv):
   unixnu prepare --firmware-dir DIR --system-dir DIR
   unixnu plan --backend docker --json
   unixnu build release --backend docker
-  unixnu build recovery-media
+  unixnu installer
+  unixnu installer usb install --image-only
   unixnu install --storage ufs --transport cable --dry-run
   unixnu build recovery-rescue --release-dir DIR
   unixnu install --storage ufs --transport edl --dry-run
@@ -259,6 +260,7 @@ def parse_args(argv):
         command.add_argument("--recovery-source", metavar="SOURCE",
                              help="指定独立 XZ 或分段目录，recovery-rescue 和 recovery-reset 还可直接使用 SYSTEM.IDX")
         command.add_argument("--boot-version", metavar="N", type=int, help="为 J3 同版双槽安装盘或更新包指定非零版本")
+        command.add_argument("--system-url", metavar="URL", help="写入 Installer 的公开 System XZ 下载地址")
         if name == "build":
             command.add_argument("-n", "--dry-run", action="store_true", help="只打印构建命令")
     for name, (_, help_text) in WORKSPACE_SCRIPTS.items():
@@ -276,13 +278,14 @@ def parse_args(argv):
     source = boot.add_mutually_exclusive_group(required=True)
     source.add_argument("--ram-manifest", metavar="JSON", action=install_options.SingleValue,
                         help="Q8B 厂商 flashless 启动清单")
-    source.add_argument("--attach", action="store_true", help="连接已启动的 Q8BRamFastboot.efi")
+    source.add_argument("--attach", action="store_true", help="连接已启动的 RadxaQ8BRamFastboot.efi")
     boot.add_argument("--location", action=install_options.SingleValue, help="EDL 下载口标识")
     mode = boot.add_mutually_exclusive_group()
     mode.add_argument("--yes", action="store_true", help="执行 RAM 引导并确认 USB 协议应答")
     mode.add_argument("--dry-run", action="store_true", help="只核对本地映像和清单（默认）")
+    commands.add_parser("installer", help="运行已构建的 QcomMacos Installer，后续参数原样传入")
     for action, text in (("install", "重建分区，板端快速格式化 Data"), ("update", "同版系统更新 EFI"),
-                         ("repair", "从同版安装包修复 EFI，保留 Data")):
+                         ("repair", "从同版安装包修复 EFI，保留 Data"), ("reset", "同版重置，清空账户和文件")):
         for prefix in ("", "ufs-", "nvme-", "os-"):
             label = {"ufs-": "UFS", "nvme-": "NVMe"}.get(prefix, "--storage ufs|nvme")
             help_text = f"{text}（{label}，默认预演）"
@@ -318,22 +321,28 @@ def parse_args(argv):
         parser.error("--commands requires a command preview without --json")
     if args.command == "docker":
         if args.action == "shell" and args.stage:
-            parser.error("docker shell uses Q8B_DOCKER_IMAGE")
+            parser.error("docker shell uses QCOM_MACOS_DOCKER_IMAGE")
         args.stage = args.stage or "sdk-lite"
     return args
 
 
 def dispatch(argv, env):
+    if argv[:1] == ["installer"]:
+        kit = existing_installer(Path(env.get("OS_INSTALL_DIR") or Path(env.get("QCOM_MACOS_OUT_DIR", "out")) / "install"))
+        if not kit.is_file():
+            raise ValueError(f"缺少 {kit}，请先运行 ./unixnu build release")
+        subprocess.run([sys.executable, "-I", "-B", str(kit), *argv[1:]], check=True)
+        return
     args = parse_args(argv)
-    for key in ("Q8B_CONFIG", "Q8B_STORAGE", "Q8B_BACKEND", "Q8B_OUT_DIR", "Q8B_DL_DIR",
-                "Q8B_INPUT_RELEASE", "OS_INSTALL_DIR"):
+    for key in ("QCOM_MACOS_CONFIG", "QCOM_MACOS_STORAGE", "QCOM_MACOS_BACKEND", "QCOM_MACOS_OUT_DIR", "QCOM_MACOS_DL_DIR",
+                "QCOM_MACOS_INPUT_RELEASE", "OS_INSTALL_DIR"):
         value = getattr(args, key)
         if value is not None:
             if not value:
                 raise ValueError(f"{key} cannot be empty")
             env[key] = value
-    if args.Q8B_CONFIG:
-        env["Q8B_CONFIG_EXPLICIT"] = "1"
+    if args.QCOM_MACOS_CONFIG:
+        env["QCOM_MACOS_CONFIG_EXPLICIT"] = "1"
     if args.OS_INSTALL_DIR:
         env["OS_INSTALL_DIR_EXPLICIT"] = "1"
     if args.command == "components":
@@ -341,28 +350,32 @@ def dispatch(argv, env):
         show_names((plan.recipes.keys() | plan.aliases().keys() | STORAGE_GOALS.keys()) - DEVICE, args.json)
     elif args.command == "target":
         if args.action == "select":
-            if args.Q8B_CONFIG or not (args.name or args.Q8B_STORAGE):
+            if args.QCOM_MACOS_CONFIG or not (args.name or args.QCOM_MACOS_STORAGE):
                 raise ValueError("Use unixnu target select [NAME] [--storage ufs|nvme]")
-            target("select", args.name, storage=args.Q8B_STORAGE, machine=args.json)
+            target("select", args.name, storage=args.QCOM_MACOS_STORAGE, machine=args.json)
         else:
             if args.name:
                 raise ValueError("Only target select accepts a name")
-            target(args.action, env.get("Q8B_CONFIG"), storage=env.get("Q8B_STORAGE"), machine=args.json)
+            target(args.action, env.get("QCOM_MACOS_CONFIG"), storage=env.get("QCOM_MACOS_STORAGE"), machine=args.json)
     elif args.command in ("build", "plan", "why"):
         goals = set(args.components)
+        if args.system_url is not None:
+            if goals and not goals & {"release", "os-release", "os-package", "nvme-release", "ufs-release", "cable-release"}:
+                raise ValueError("--system-url 仅用于发布 Installer")
+            env["QCOM_MACOS_PUBLISH_URL"] = args.system_url
         if args.boot_version is not None:
             if not 0 < args.boot_version < 1 << 64:
                 raise ValueError("--boot-version must be a positive uint64")
             if not goals & {"boot-update", "boot-slots", "recovery-media", "recovery-rescue"}:
                 raise ValueError("--boot-version requires boot-update, boot-slots, recovery-media or recovery-rescue")
-            env["Q8B_BOOT_VERSION"] = str(args.boot_version)
+            env["QCOM_MACOS_BOOT_VERSION"] = str(args.boot_version)
         for field, allowed in (("data", {"recovery-media", "recovery-kit"}), ("disk", {"recovery-kit"}),
                                ("source", {"recovery-media", "recovery-rescue", "recovery-reset"})):
             value = getattr(args, "recovery_" + field)
             if value is not None:
                 if not value or not goals & allowed:
                     raise ValueError(f"--recovery-{field} requires {' or '.join(sorted(allowed))}")
-                env["Q8B_RECOVERY_" + field.upper()] = value
+                env["QCOM_MACOS_RECOVERY_" + field.upper()] = value
         if args.command == "build" and goals & DEVICE:
             raise ValueError("Device operations must run separately from build")
         view = None if args.command == "build" else args.command
@@ -370,18 +383,18 @@ def dispatch(argv, env):
                   commands=args.commands or getattr(args, "dry_run", False))
     elif args.command == "ram-boot":
         from cable_fastboot import select_ram_disk, start_ram
-        if args.Q8B_STORAGE == "both" or (args.attach and args.location):
+        if args.QCOM_MACOS_STORAGE == "both" or (args.attach and args.location):
             raise ValueError("Select at most one disk. --location applies to the EDL stage only")
         manifest = Path(args.ram_manifest) if args.ram_manifest else None
-        efi = Path("build/firmware/Q8BRamFastboot.efi")
+        efi = Path("build/firmware/RadxaQ8BRamFastboot.efi")
         try:
             with workspace_lock(ROOT):
                 client = start_ram(efi, manifest, location=args.location, dry_run=args.commands or not args.yes)
-                if args.Q8B_STORAGE:
+                if args.QCOM_MACOS_STORAGE:
                     if client:
-                        select_ram_disk(client, args.Q8B_STORAGE)
+                        select_ram_disk(client, args.QCOM_MACOS_STORAGE)
                     else:
-                        print(f"[plan] Read-only storage probe: {args.Q8B_STORAGE}")
+                        print(f"[plan] Read-only storage probe: {args.QCOM_MACOS_STORAGE}")
         except RuntimeError as exc:
             raise ValueError(str(exc)) from exc
     elif args.command in ("nvme-probe", "nvme-capture"):
@@ -404,16 +417,22 @@ def dispatch(argv, env):
 
 def project_environment():
     env = dict(os.environ)
+    # Normalize old CI and shell variables once, at the public boundary.
+    for name in tuple(env):
+        if name.startswith("Q8B_"):
+            suffix = name[4:]
+            prefix = "RADXA_Q8B_" if suffix in ("UART", "POWER_PORT", "ADB_SERIAL", "ADRENO_FIRMWARE", "VIDEO_FIRMWARE") else "QCOM_MACOS_"
+            env.setdefault(prefix + suffix, env.pop(name))
     # Refresh defaults exported by envsetup, preserving explicit overrides.
-    previous = env.get("Q8B_TOP")
+    previous = env.get("QCOM_MACOS_TOP")
     if previous and Path(previous).resolve() != ROOT:
-        for key, folder in (("Q8B_DL_DIR", "dl"), ("Q8B_OUT_DIR", "out")):
+        for key, folder in (("QCOM_MACOS_DL_DIR", "dl"), ("QCOM_MACOS_OUT_DIR", "out")):
             if env.get(key) == str(Path(previous) / folder):
                 env.pop(key)
-    env["Q8B_TOP"] = str(ROOT)
+    env["QCOM_MACOS_TOP"] = str(ROOT)
     for key in ("CONFIG", "STORAGE"):
-        inherited = env.pop("Q8B_ENV_" + key, None)
-        field = "Q8B_" + key
+        inherited = env.pop("QCOM_MACOS_ENV_" + key, None)
+        field = "QCOM_MACOS_" + key
         if inherited and inherited == env.get(field) and env.get(field + "_EXPLICIT") != "1":
             env.pop(field)
     return env

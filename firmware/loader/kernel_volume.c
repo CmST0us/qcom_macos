@@ -67,11 +67,11 @@ static EFI_STATUS root_open(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out,
     if (!out || !path) return EFI_INVALID_PARAMETER;
     if (mode != EFI_FILE_MODE_READ || attributes) return EFI_UNSUPPORTED;
     struct kernel_file *entry = NULL;
-    if (same_path(path, Q8B_KERNEL_PATH)) entry = &volume->kernel;
-    if (volume->adt.length && same_path(path, Q8B_KERNEL_PATH u".adt")) entry = &volume->adt;
-    if (volume->trust.length && same_path(path, Q8B_KERNEL_PATH u".trustcache")) entry = &volume->trust;
-    if (volume->addon.length && same_path(path, Q8B_KERNEL_PATH u".gpuaddon")) entry = &volume->addon;
-    if (volume->vroot.length && same_path(path, Q8B_KERNEL_PATH u".vroot")) entry = &volume->vroot;
+    if (same_path(path, QCOM_MACOS_KERNEL_PATH)) entry = &volume->kernel;
+    if (volume->adt.length && same_path(path, QCOM_MACOS_KERNEL_PATH u".adt")) entry = &volume->adt;
+    if (volume->trust.length && same_path(path, QCOM_MACOS_KERNEL_PATH u".trustcache")) entry = &volume->trust;
+    if (volume->addon.length && same_path(path, QCOM_MACOS_KERNEL_PATH u".gpuaddon")) entry = &volume->addon;
+    if (volume->vroot.length && same_path(path, QCOM_MACOS_KERNEL_PATH u".vroot")) entry = &volume->vroot;
     if (entry) {
         if (!entry->data || entry->opened) return EFI_NOT_READY;
         entry->opened = 1;
@@ -82,8 +82,8 @@ static EFI_STATUS root_open(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out,
     /* Never fall back to a similarly named installed kernel on a FAT volume. */
     if (!volume->esp_root) return EFI_NOT_FOUND;
     static const CHAR16 *const sidecars[] = {
-        Q8B_KERNEL_PATH u".adt", Q8B_KERNEL_PATH u".trustcache",
-        Q8B_KERNEL_PATH u".gpuaddon", Q8B_KERNEL_PATH u".vroot"
+        QCOM_MACOS_KERNEL_PATH u".adt", QCOM_MACOS_KERNEL_PATH u".trustcache",
+        QCOM_MACOS_KERNEL_PATH u".gpuaddon", QCOM_MACOS_KERNEL_PATH u".vroot"
     };
     for (UINTN i = 0; i < sizeof(sidecars) / sizeof(sidecars[0]); i++) {
         if (same_path(path, sidecars[i]))

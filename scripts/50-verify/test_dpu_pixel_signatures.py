@@ -16,8 +16,8 @@ with patch.object(sys, "path", [str(SCRIPTS / "lib"), str(SCRIPTS / "50-verify")
 
 BEGIN = 99_990_000  # vblank_slot records the IRQ 10 ms before the status read.
 END = BEGIN + 24_000_000
-START = b"exec: pid 321 q8b-motion\n"
-EXIT = b"exit: pid 321 q8b-motion status 0\n"
+START = b"exec: pid 321 QcomMacosMotion\n"
+EXIT = b"exit: pid 321 QcomMacosMotion status 0\n"
 REPORT = (f"[Q8B] motion pid=321 begin={BEGIN} end={END} cpu=500000 "
           "samples=1440/2880/4320 at=105990000/111990000/117990000\n").encode()
 MESSAGES = (START + b"[Q8B] stream begin hw=5997 ctl=81000101 idle=1000000\n" + EXIT

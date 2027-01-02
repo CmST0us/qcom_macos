@@ -41,11 +41,11 @@ extern "C" {
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <kern/debug.h>
-#include "../../package/Q8BNvmeHost.h"
-#include "../../package/Q8BRecoveryTransaction.h"
-#if __has_include(<Q8BRecoveryBuild.h>)
-#include <Q8BRecoveryBuild.h>
-#include "../../package/Q8BRecoveryProgress.h"
+#include "../../package/QcomMacosNvmeHost.h"
+#include "../../package/QcomMacosRecoveryTransaction.h"
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+#include <QcomMacosRecoveryBuild.h>
+#include "../../package/QcomMacosRecoveryProgress.h"
 #include <IOKit/IOUserClient.h>
 #if !NATIVE_VERIFIED_BLOCK || !NATIVE_UFS_SOURCE_API
 #error Recovery requires VerifiedRoot and the source storage runtime
@@ -103,7 +103,7 @@ class NativeUfs : public IOService {
 public:
   IOService *probe (IOService *provider, SInt32 *score) override;
   bool start (IOService *provider) override;
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   IOReturn setProperties (OSObject *properties) override;
 #endif
   void stop (IOService *provider) override;
@@ -111,18 +111,18 @@ public:
 
 OSDefineMetaClassAndStructors (NativeUfs, IOService)
 
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
 IOReturn NativeUfs::setProperties (OSObject *properties)
 {
   if (IOUserClient::clientHasPrivilege (current_task (), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
     return kIOReturnNotPrivileged;
   auto *request = OSDynamicCast (OSDictionary, properties);
   if (!request || request->getCount () != 1) return kIOReturnBadArgument;
-  auto *number = OSDynamicCast (OSNumber, request->getObject ("Q8BRecoveryProgress"));
+  auto *number = OSDynamicCast (OSNumber, request->getObject ("QcomMacosRecoveryProgress"));
   if (!number || number->numberOfBits () != 64) return kIOReturnBadArgument;
   const uint64_t event = number->unsigned64BitValue ();
-  if ((event >> 32) >= Q8B_RECOVERY_STAGE_COUNT) return kIOReturnBadArgument;
-  q8b_recovery_uart (q8b_recovery_stages[event >> 32], static_cast<uint32_t> (event));
+  if ((event >> 32) >= QCOM_MACOS_RECOVERY_STAGE_COUNT) return kIOReturnBadArgument;
+  qcom_macos_recovery_uart (qcom_macos_recovery_stages[event >> 32], static_cast<uint32_t> (event));
   return kIOReturnSuccess;
 }
 #endif
@@ -1645,7 +1645,7 @@ static void hostListUncached (unsigned regionSlots, unsigned entries, bool wide)
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
 // the request list, wake the device from UFS-PowerDown and wait for LUN 0 to be ready.
 // `why` receives a short reason on failure.
-extern "C" void q8b_ufs_log_handoff (void) __attribute__((weak_import));
+extern "C" void radxa_q8b_ufs_log_handoff (void) __attribute__((weak_import));
 
 static void setupDisplayStream (uintptr_t s)
 {
@@ -1702,7 +1702,7 @@ static bool startNvmeRoot (const char **why)
   gRootDiagnostic.stage = "NVMe controller";
   uint32_t sectorBytes = 0, nsid = 0, commandBlocks = 0;
   uint64_t sectorCount = 0;
-  if (!q8b_nvme_start (&sectorBytes, &sectorCount, &nsid, &commandBlocks) || !commandBlocks) {
+  if (!qcom_macos_nvme_start (&sectorBytes, &sectorCount, &nsid, &commandBlocks) || !commandBlocks) {
     *why = "NVMe controller or namespace unavailable";
     return false;
   }
@@ -1712,7 +1712,7 @@ static bool startNvmeRoot (const char **why)
     *why = "NVMe namespace differs from the EFI boot disk";
     return false;
   }
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   if (nsid == UINT32_MAX) {
     *why = "Recovery rejected broadcast namespace";
     return false;
@@ -1724,8 +1724,8 @@ static bool startNvmeRoot (const char **why)
     *why = "NVMe write-window lock";
     return false;
   }
-  gNvme = { sectorBytes, commandBlocks, sectorCount, q8b_nvme_read_sectors, q8b_nvme_read,
-            q8b_nvme_write, q8b_nvme_flush, q8b_nvme_read_previous_log };
+  gNvme = { sectorBytes, commandBlocks, sectorCount, qcom_macos_nvme_read_sectors, qcom_macos_nvme_read,
+            qcom_macos_nvme_write, qcom_macos_nvme_flush, qcom_macos_nvme_read_previous_log };
   IOLog ("Q8B NVMe namespace=%u sectors=%llu logical=%u\n", nsid, sectorCount, sectorBytes);
   gHost.smmu = mapPhys (0x15000000ULL, 0x100000, gHost.smmuMap);
   if (gHost.smmu) setupDisplayStream (gHost.smmu);
@@ -1793,7 +1793,7 @@ static bool hostBringUp (const char **why)
   cacheCivac (gHost.virt, gHost.dmaBytes);
   uint32_t report[3] = { 0, 0, 0 };
   gRootDiagnostic.stage = "SMMU and request list";
-  if (&q8b_ufs_log_handoff) q8b_ufs_log_handoff ();
+  if (&radxa_q8b_ufs_log_handoff) radxa_q8b_ufs_log_handoff ();
   if (!hostStopQueue (why)) return false;
   // Reserve top context bank (banks - 1) exclusively for SmmuBypass.h shared bypass streams
   // (TouchProbe, AudioProbe, BluetoothProbe); UFS and Wi-Fi take dedicated Stage-1 banks from banks - 2 downward.
@@ -2022,11 +2022,11 @@ struct StoreGeometry {
   bool valid;
   uint64_t first, last, imageBytes, entriesLba;
   uint32_t headerCrc, entriesCrc, entryCount;
-  bool q8bV3;
+  bool qcomMacosV3;
 };
 StoreGeometry gStoreGeometry;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
-constexpr uint64_t kLogReserveBlocks = q8bV3::kLogBlocks;
+constexpr uint64_t kLogReserveBlocks = qcomMacosV3::kLogBlocks;
 // Only legacy userdata has a 256 MiB export region below the log.
 constexpr uint64_t kExportBlocks = 65536;
 uint64_t gLogRegionFirst, gLogRegionBlocks;
@@ -2063,13 +2063,13 @@ static bool snapshotSelected ()
 }
 }
 
-#include "Q8BSnapshotWindow.h"
+#include "QcomMacosSnapshotWindow.h"
 
 static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
 {
-#if __has_include(<Q8BRecoveryBuild.h>)
-  if (!q8bRecovery::validGeometry () || !layout.q8bV3 || layout.userdataFirst != q8bV3::kSystemFirst ||
-      layout.userdataLast != q8bV3::kSystemLast || storeMode () || snapshotSelected () ||
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+  if (!qcomMacosRecovery::validGeometry () || !layout.qcomMacosV3 || layout.userdataFirst != qcomMacosV3::kSystemFirst ||
+      layout.userdataLast != qcomMacosV3::kSystemLast || storeMode () || snapshotSelected () ||
       reserveBlocks () != kLogReserveBlocks) {
     *why = "Recovery requires the selected System and volatile Data";
     return false;
@@ -2077,13 +2077,13 @@ static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
 #else
   uint64_t apfs = 0;
   PE_parse_boot_argn ("q8b-apfs", &apfs, sizeof (apfs));
-  if (apfs != (layout.q8bV3 ? 1U : 0U)) {
+  if (apfs != (layout.qcomMacosV3 ? 1U : 0U)) {
     *why = "Q8B APFS boot mode and GPT disagree";
     return false;
   }
 #endif
-  if (layout.q8bV3 && !gNvme.active () &&
-      (!q8bV3::validUfsGeometry () || hostLun0Blocks () != q8bV3::lunBlocks)) {
+  if (layout.qcomMacosV3 && !gNvme.active () &&
+      (!qcomMacosV3::validUfsGeometry () || hostLun0Blocks () != qcomMacosV3::lunBlocks)) {
     *why = "Q8B LUN 0 capacity or block size mismatch";
     return false;
   }
@@ -2093,7 +2093,7 @@ static bool prepareStoreGeometry (const RootLayout &layout, const char **why)
     return false;
   }
   gStoreGeometry = { false, layout.userdataFirst, layout.userdataLast, layout.imageBytes, layout.gptEntriesLba,
-                     layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount, layout.q8bV3 };
+                     layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount, layout.qcomMacosV3 };
   return true;
 }
 
@@ -2107,7 +2107,7 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   if (!storeMode ()) reason = "off";
   else if (snapshotSelected () || hostSnapshotMode ()) reason = "snapshot selected";
   else if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !rootStorageReady ()) reason = "no root layout";
-  else if (gStoreGeometry.q8bV3) reason = "macos-data belongs to native APFS";
+  else if (gStoreGeometry.qcomMacosV3) reason = "macos-data belongs to native APFS";
   else if (gStoreRegionBlocks) reason = "already open";
   else {
     const uint64_t reserve = reserveBlocks ();
@@ -2252,15 +2252,15 @@ static bool validApfsSuperblock (const uint8_t *block)
   // Physical block zero holds a copy of the container superblock. The APFS
   // driver chooses the current checkpoint and resolves its volumes.
   if (le64 (block + 8) != 1 || !le64 (block + 16) || le32 (block + 24) != 0x80000001U || le32 (block + 28) ||
-      memcmp (block + 32, "NXSB", 4) || le32 (block + 36) != q8bV3::kBlockBytes ||
-      le64 (block + 40) != q8bV3::dataBlocks () ||
+      memcmp (block + 32, "NXSB", 4) || le32 (block + 36) != qcomMacosV3::kBlockBytes ||
+      le64 (block + 40) != qcomMacosV3::dataBlocks () ||
       !(le64 (block + 72) | le64 (block + 80))) return false;
 
   // Fletcher-64 covers the little-endian words after obj_phys_t.o_cksum.
   // Both running sums fit in 64 bits for a single 4096-byte block.
   constexpr uint64_t modulus = 0xffffffffULL;
   uint64_t low = 0, high = 0;
-  for (unsigned i = 8; i < q8bV3::kBlockBytes; i += 4) {
+  for (unsigned i = 8; i < qcomMacosV3::kBlockBytes; i += 4) {
     low += le32 (block + i);
     high += low;
   }
@@ -2269,9 +2269,9 @@ static bool validApfsSuperblock (const uint8_t *block)
   return le32 (block) == first && le32 (block + 4) == second;
 }
 
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
 namespace {
-namespace q8bRecovery {
+namespace qcomMacosRecovery {
 // The boot RAM disk keeps the persistent-store API disabled. Only the
 // separately registered target can claim this attempt, once per boot.
 static bool claimed;
@@ -2289,7 +2289,7 @@ static bool enableWrites (uint8_t *block)
   IOLockLock (gStoreGptLock);
   const bool ok = claimed && !gHostPanic && !gNvme.writeProtected () && !gLogOpen && !hostSnapshotMode () &&
                   unchanged (block) &&
-                  hostStoreOpen (q8bV3::kDataFirst, q8bV3::dataBlocks ());
+                  hostStoreOpen (qcomMacosV3::kDataFirst, qcomMacosV3::dataBlocks ());
   IOLockUnlock (gStoreGptLock);
   return ok;
 }
@@ -2299,39 +2299,39 @@ static bool enableWrites (uint8_t *block)
 static bool confirm (uint8_t *block)
 {
   if (gHostPanic || gStoreOpen || gLogOpen || !claimed || hostSnapshotMode () || gNvme.writeProtected () ||
-      hostRead4k (0, q8bV3::kDataFirst, 1, block) != kIOReturnSuccess || !validApfsSuperblock (block)) return false;
+      hostRead4k (0, qcomMacosV3::kDataFirst, 1, block) != kIOReturnSuccess || !validApfsSuperblock (block)) return false;
   uint8_t nxsb[32];
-  digest (block, q8bV3::kBlockBytes, nxsb);
+  digest (block, qcomMacosV3::kBlockBytes, nxsb);
   if (!unchanged (block)) return false;
 
   // The aligned transfer stage has room for the exact record and readback.
   static_assert (kDataMax >= 2 * sizeof (prepared), "Recovery confirmation scratch");
   memcpy (block, &prepared, sizeof (prepared));
-  auto *ready = reinterpret_cast<q8b_recovery_transaction *> (block);
-  ready->phase = Q8B_RECOVERY_READY;
+  auto *ready = reinterpret_cast<qcom_macos_recovery_transaction *> (block);
+  ready->phase = QCOM_MACOS_RECOVERY_READY;
   memcpy (ready->nxsb, nxsb, sizeof (nxsb));
-  digest (ready, offsetof (q8b_recovery_transaction, checksum), ready->checksum);
+  digest (ready, offsetof (qcom_macos_recovery_transaction, checksum), ready->checksum);
   uint8_t *readback = block + sizeof (prepared);
   if (gHostPanic) return false;
-  const bool written = gNvme.active () ? gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush ()
+  const bool written = gNvme.active () ? gNvme.write4k (QCOM_MACOS_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush ()
                                        : hostWriteRecoveryReady (*ready);
-  return written && hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, readback) == kIOReturnSuccess &&
+  return written && hostRead4k (0, QCOM_MACOS_RECOVERY_TXN_BLOCK, 1, readback) == kIOReturnSuccess &&
          !memcmp (ready, readback, sizeof (prepared));
 }
-} // namespace q8bRecovery
+} // namespace qcomMacosRecovery
 }
 #endif
 
 static const char *openNativeApfs (uint8_t *block)
 {
-  if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gStoreGeometry.q8bV3 ||
+  if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gStoreGeometry.qcomMacosV3 ||
       !rootStorageReady () || gHost.poisoned || gHostPanic) return "no verified Q8B layout";
-#if __has_include(<Q8BRecoveryBuild.h>)
-  if (!q8bRecovery::boot.attempt || storeMode () || !gStoreGptLock) return "no Recovery install";
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+  if (!qcomMacosRecovery::boot.attempt || storeMode () || !gStoreGptLock) return "no Recovery install";
   IOLockLock (gStoreGptLock);
-  const bool ok = !q8bRecovery::claimed && !gStoreOpen && !gStoreRegionBlocks && !gLogOpen && !hostSnapshotMode () &&
-                  q8bRecovery::unchanged (block);
-  if (ok) q8bRecovery::claimed = true;
+  const bool ok = !qcomMacosRecovery::claimed && !gStoreOpen && !gStoreRegionBlocks && !gLogOpen && !hostSnapshotMode () &&
+                  qcomMacosRecovery::unchanged (block);
+  if (ok) qcomMacosRecovery::claimed = true;
   IOLockUnlock (gStoreGptLock);
   return ok ? nullptr : "Recovery target changed or already claimed";
 #else
@@ -2347,16 +2347,16 @@ static const char *openNativeApfs (uint8_t *block)
   if (native_data_persist_gpt) return "GPT changed before NXSB";
   // An older ESP can still enter XNU after Recovery restarts. Keep Data
   // closed until FINISH has checked and cleared the transaction on disk.
-  static_assert (Q8B_RECOVERY_TXN_BLOCK == q8bV3::kSystemLast, "Recovery guard page");
-  if (hostRead4k (0, Q8B_RECOVERY_TXN_BLOCK, 1, block) != kIOReturnSuccess) return "Recovery guard read failed";
-  if (!memcmp (block, Q8B_RECOVERY_MAGIC, sizeof (Q8B_RECOVERY_MAGIC) - 1)) return "Recovery pending";
-  if (hostRead4k (0, q8bV3::kDataFirst, 1, block) != kIOReturnSuccess) return "NXSB read failed";
+  static_assert (QCOM_MACOS_RECOVERY_TXN_BLOCK == qcomMacosV3::kSystemLast, "Recovery guard page");
+  if (hostRead4k (0, QCOM_MACOS_RECOVERY_TXN_BLOCK, 1, block) != kIOReturnSuccess) return "Recovery guard read failed";
+  if (!memcmp (block, QCOM_MACOS_RECOVERY_MAGIC, sizeof (QCOM_MACOS_RECOVERY_MAGIC) - 1)) return "Recovery pending";
+  if (hostRead4k (0, qcomMacosV3::kDataFirst, 1, block) != kIOReturnSuccess) return "NXSB read failed";
   if (!validApfsSuperblock (block)) return "invalid APFS superblock or capacity";
   native_data_persist_gpt_after = native_ufs_store_gpt_check ();
   if (native_data_persist_gpt_after) return "GPT changed after NXSB";
-  if (!hostStoreOpen (q8bV3::kDataFirst, q8bV3::dataBlocks ())) return "Data window refused";
-  gStoreRegionFirst = q8bV3::kDataFirst;
-  __atomic_store_n (&gStoreRegionBlocks, q8bV3::dataBlocks (), __ATOMIC_RELEASE);
+  if (!hostStoreOpen (qcomMacosV3::kDataFirst, qcomMacosV3::dataBlocks ())) return "Data window refused";
+  gStoreRegionFirst = qcomMacosV3::kDataFirst;
+  __atomic_store_n (&gStoreRegionBlocks, qcomMacosV3::dataBlocks (), __ATOMIC_RELEASE);
   native_data_persist_first_lba = gStoreRegionFirst;
   native_data_persist_pages = gStoreRegionBlocks;
   native_data_persist_header = 0;
@@ -2376,7 +2376,7 @@ static void closeNativeApfs ()
   IOLockUnlock (gSlotLock);
 }
 
-#if !__has_include(<Q8BRecoveryBuild.h>)
+#if !__has_include(<QcomMacosRecoveryBuild.h>)
 static void nativeApfsError (uint32_t state)
 {
   __atomic_fetch_add (&native_data_persist_errors, 1, __ATOMIC_RELAXED);
@@ -2392,19 +2392,19 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
   const bool write = buffer->getDirection () == kIODirectionOut;
   // Keep each APFS completion increment within one NVMe command. If a
   // later command fails, report the exact prefix already transferred.
-  uint32_t maxBlocks = kDataMax / q8bV3::kBlockBytes;
+  uint32_t maxBlocks = kDataMax / qcomMacosV3::kBlockBytes;
   if (gNvme.active () && gNvme.commandBlocks < maxBlocks) maxBlocks = gNvme.commandBlocks;
   while (count) {
     if (gHostPanic || gHost.poisoned) return kIOReturnIOError;
     const uint32_t chunk = count > maxBlocks ? maxBlocks : static_cast<uint32_t> (count);
-    const uint32_t bytes = chunk * q8bV3::kBlockBytes;
+    const uint32_t bytes = chunk * qcomMacosV3::kBlockBytes;
     if (write) {
       if (buffer->readBytes (done, stage, bytes) != bytes) return kIOReturnIOError;
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
       // Keep the final admission check serialized with a concurrent GPT
       // recheck. The NVMe path takes this lock inside hostWrite4k.
       if (!gNvme.active ()) IOLockLock (gStoreGptLock);
-      const IOReturn result = hostWrite4k (0, q8bV3::kDataFirst + block, chunk, stage, fua);
+      const IOReturn result = hostWrite4k (0, qcomMacosV3::kDataFirst + block, chunk, stage, fua);
       if (!gNvme.active ()) IOLockUnlock (gStoreGptLock);
       if (result != kIOReturnSuccess) return kIOReturnIOError;
 #else
@@ -2414,13 +2414,13 @@ static IOReturn nativeApfsTransfer (IOMemoryDescriptor *buffer, uint64_t block, 
       __atomic_fetch_add (&native_data_persist_writes, chunk, __ATOMIC_RELAXED);
 #endif
     } else {
-#if __has_include(<Q8BRecoveryBuild.h>)
-      if (hostRead4k (0, q8bV3::kDataFirst + block, chunk, stage) != kIOReturnSuccess) return kIOReturnIOError;
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+      if (hostRead4k (0, qcomMacosV3::kDataFirst + block, chunk, stage) != kIOReturnSuccess) return kIOReturnIOError;
 #else
       if (!native_ufs_store_read (block, chunk, stage)) return kIOReturnIOError;
 #endif
       if (buffer->writeBytes (done, stage, bytes) != bytes) return kIOReturnIOError;
-#if !__has_include(<Q8BRecoveryBuild.h>)
+#if !__has_include(<QcomMacosRecoveryBuild.h>)
       __atomic_fetch_add (&native_data_persist_loaded, chunk, __ATOMIC_RELAXED);
 #endif
     }
@@ -2689,12 +2689,12 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
   else if (gLogRegionBlocks) reason = "already open";
   else {
     const uint64_t reserve = reserveBlocks ();
-    const uint64_t exportBlocks = gStoreGeometry.q8bV3 ? 0 : kExportBlocks;
+    const uint64_t exportBlocks = gStoreGeometry.qcomMacosV3 ? 0 : kExportBlocks;
     uint64_t first = 0;
-    if (gStoreGeometry.q8bV3) {
+    if (gStoreGeometry.qcomMacosV3) {
       if (reserve != kLogReserveBlocks) reason = "Q8B log reserve mismatch";
       else if (native_ufs_store_gpt_check ()) reason = "Q8B GPT changed";
-      else first = q8bV3::logFirst ();
+      else first = qcomMacosV3::logFirst ();
     } else {
       const uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
       const uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
@@ -2737,7 +2737,7 @@ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *
 }
 
 // The export region below the log window: its size in blocks once the log is open, else 0; writes at a block offset inside it.
-extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks && !gStoreGeometry.q8bV3 ? kExportBlocks : 0; }
+extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks && !gStoreGeometry.qcomMacosV3 ? kExportBlocks : 0; }
 
 extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const void *src)
 {
@@ -2806,29 +2806,29 @@ extern "C" int native_ufs_log_panic (void)
 // partition slot 3 is eligible for the fixed Q8B snapshot extents.
 static unsigned checkStoreGpt (uint8_t *block, bool snapshot)
 {
-#if __has_include(<Q8BRecoveryBuild.h>)
-  if (q8bRecovery::boot.attempt) return !snapshot && gStoreGeometry.q8bV3 && q8bRecovery::unchanged (block) ? 0 : 8;
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+  if (qcomMacosRecovery::boot.attempt) return !snapshot && gStoreGeometry.qcomMacosV3 && qcomMacosRecovery::unchanged (block) ? 0 : 8;
 #endif
   if (gNvme.active ()) {
-    if (snapshot || !gStoreGeometry.q8bV3 || !q8bV3::readNvmeGpt (block)) return 8;
+    if (snapshot || !gStoreGeometry.qcomMacosV3 || !qcomMacosV3::readNvmeGpt (block)) return 8;
     const uint8_t *header = block + gNvme.sectorBytes;
     if (le32 (header + 16) != gStoreGeometry.headerCrc || le32 (header + 88) != gStoreGeometry.entriesCrc) return 3;
     return 0;
   }
-  if (gStoreGeometry.q8bV3 && hostLun0Blocks () != q8bV3::lunBlocks) return 8;
+  if (gStoreGeometry.qcomMacosV3 && hostLun0Blocks () != qcomMacosV3::lunBlocks) return 8;
   if (hostRead4k (0, 1, 1, block) != kIOReturnSuccess) return 2;
   uint32_t headerBytes = le32 (block + 12);
   if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (block, headerBytes, true) != le32 (block + 16) ||
       le32 (block + 16) != gStoreGeometry.headerCrc) return 3;
-  if (snapshot && (gStoreGeometry.q8bV3 || le64 (block + 32) != kSnapshotLunBlocks - 1 || gStoreGeometry.entryCount < 3)) return 3;
+  if (snapshot && (gStoreGeometry.qcomMacosV3 || le64 (block + 32) != kSnapshotLunBlocks - 1 || gStoreGeometry.entryCount < 3)) return 3;
   uint8_t primary[92];
   memcpy (primary, block, sizeof (primary));
   if (!gStoreGeometry.entryCount || gStoreGeometry.entryCount > 128) return 4;
   uint32_t blocks = (gStoreGeometry.entryCount * 128 + 4095) / 4096;
   if (hostRead4k (0, gStoreGeometry.entriesLba, blocks, block) != kIOReturnSuccess) return 4;
   if (rootCrc32 (block, gStoreGeometry.entryCount * 128) != gStoreGeometry.entriesCrc) return 5;
-  if (gStoreGeometry.q8bV3 && !q8bV3::matches (primary, block)) return 7;
-  if (!q8bV3::mirrorMatches (primary, block)) return 8;
+  if (gStoreGeometry.qcomMacosV3 && !qcomMacosV3::matches (primary, block)) return 7;
+  if (!qcomMacosV3::mirrorMatches (primary, block)) return 8;
   const uint8_t *sda3 = block + 2 * 128;
   if (snapshot && (!rootEntryUsed (sda3) || le64 (sda3 + 32) != kSnapshotUserFirst ||
                    le64 (sda3 + 40) != kSnapshotUserEnd - 1)) return 6;
@@ -2840,7 +2840,7 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
   if (!__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !rootStorageReady () || !gStoreGptLock || gHostPanic) return 1;
   // BootLog and snapshot open share one permanent DMA buffer. Use a separate lock because
   // hostRead4k takes the slot lock, and a transport timeout can leave the buffer device-owned.
-  static uint8_t block[q8bV3::kCheckBytes];
+  static uint8_t block[qcomMacosV3::kCheckBytes];
   IOLockLock (gStoreGptLock);
   // The write gate also protects the Recovery target on UFS. Preserve the
   // first failure for this boot, even if a later read would match again.
@@ -3817,11 +3817,11 @@ bool NativeUfs::start (IOService *provider)
   uint64_t nvme = 0;
   if (PE_parse_boot_argn ("q8b-nvme", &nvme, sizeof (nvme)) && nvme && (nvme != 1 || probe || rootMode != 1))
     return false;
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   uint64_t recovery = 0;
   if (probe || rootMode != 1 || !PE_parse_boot_argn ("q8b-recovery", &recovery, sizeof (recovery)) ||
-      !q8bRecovery::bootArguments (PE_boot_args (), recovery, q8bRecovery::boot) ||
-      nvme != (q8bRecovery::boot.nsid != 0)) return false;
+      !qcomMacosRecovery::bootArguments (PE_boot_args (), recovery, qcomMacosRecovery::boot) ||
+      nvme != (qcomMacosRecovery::boot.nsid != 0)) return false;
 #else
   if (PE_parse_boot_argn ("q8b-recovery", nullptr, 0) || PE_parse_boot_argn ("q8b-job", nullptr, 0)) return false;
 #endif
@@ -3973,9 +3973,9 @@ bool NativeUfs::startRoot (IOService *provider)
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
-  if (gNvme.active ()) IOLog ("Q8B NVMe layout v3: data=%llu log=%llu\n", q8bV3::dataBlocks (), q8bV3::logFirst ());
-  else if (layout->q8bV3) IOLog ("Q8B UFS layout v3: lun0=%llu data=%llu log=%llu\n",
-                                q8bV3::lunBlocks, q8bV3::dataBlocks (), q8bV3::logFirst ());
+  if (gNvme.active ()) IOLog ("Q8B NVMe layout v3: data=%llu log=%llu\n", qcomMacosV3::dataBlocks (), qcomMacosV3::logFirst ());
+  else if (layout->qcomMacosV3) IOLog ("Q8B UFS layout v3: lun0=%llu data=%llu log=%llu\n",
+                                qcomMacosV3::lunBlocks, qcomMacosV3::dataBlocks (), qcomMacosV3::logFirst ());
   gRootObjects = layout->objects;
   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
   gRootObjectBase = layout->userdataFirst * 4096ULL;

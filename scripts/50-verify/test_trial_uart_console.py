@@ -42,14 +42,14 @@ class BoardShutdown(unittest.TestCase):
     def test_radio_receipt_precedes_usb_removal(self):
         boot = (ROOT / "board/package/BootLog.c").read_text()
         reboot = boot.split("static void clean_reboot(", 1)[1].split("\n}", 1)[0]
-        for call in ("q8b_radio_shutdown();", "q8b_console_radio_stop();", "q8b_usb_shutdown();",
-                     "q8b_gpu_shutdown();", "reboot_kernel(0"):
+        for call in ("qcom_macos_radio_shutdown();", "qcom_macos_console_radio_stop();", "radxa_q8b_usb_shutdown();",
+                     "radxa_q8b_gpu_shutdown();", "reboot_kernel(0"):
             _, found, reboot = reboot.partition(call)
             self.assertTrue(found, call)
 
     def test_uart_handoff(self):
-        source = ROOT / "board/scripts/test_q8b_console.cpp"
-        with tempfile.TemporaryDirectory(prefix="q8b-console-") as work:
+        source = ROOT / "board/scripts/test_qcom_macos_console.cpp"
+        with tempfile.TemporaryDirectory(prefix="qcom-macos-console-") as work:
             exe = Path(work).resolve() / "console"
             subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra",
                             "-Werror", source, "-lz", "-o", exe], check=True, timeout=30)
@@ -58,7 +58,7 @@ class BoardShutdown(unittest.TestCase):
                 with self.subTest(case=case):
                     subprocess.run([exe, case], cwd=work, check=True, timeout=5)
             subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra",
-                            "-Werror", "-DQ8B_BOOT_BENCH=1", source, "-lz", "-o", exe], check=True, timeout=30)
+                            "-Werror", "-DQCOM_MACOS_BOOT_BENCH=1", source, "-lz", "-o", exe], check=True, timeout=30)
             subprocess.run([exe, "bench"], cwd=work, check=True, timeout=5)
 
 

@@ -80,7 +80,7 @@ def with_sibling():
     pack_into("<I", peer, 36, 1)
     peer[240:256] = UUID(int=3).bytes
     pack_into("<Q", peer, 264, 8)
-    peer[704:738] = b"Q8BTrial-" + b"a" * 24 + b"\0"
+    pack_into("256s", peer, 704, b"QcomMacosTrial-" + b"a" * 24)
     return pages
 
 
@@ -102,7 +102,7 @@ def group_images():
         member[1008:1024] = UUID_DATA.bytes
         for offset in (16, 1056, 1120):
             pack_into("<Q", member, offset, 8)
-    group[VOLUME + 1][704:738] = b"Q8BSystem".ljust(34, b"\0")
+    pack_into("256s", group[VOLUME + 1], 704, b"QcomMacosSystem")
     return packed(original), group
 
 
@@ -115,6 +115,8 @@ class ContainerSeedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_container_seed(original, candidate, allow_sibling=True)
         self.assertEqual(validate_container_seed(original, candidate, allow_group=True), str(UUID_DATA).upper())
+        pack_into("256s", pages[VOLUME + 1], 704, b"Q8BSystem")
+        self.assertEqual(validate_container_seed(original, packed(pages), allow_group=True), str(UUID_DATA).upper())
         for addr, offset in ((VOLUME, 40), (VOLUME, 1120), (VOLUME, 964), (VOLUME, 240),
                              (VOLUME, 320), (VOLUME, 1008), (VOLUME + 1, 1008), (VOLUME + 1, 964),
                              (VOLUME + 1, 704), (VOLUME + 1, 264), (VOLUME + 1, 184)):

@@ -4,8 +4,8 @@
 #define FB_IP_POLLS 100U
 #define EFI_NO_MAPPING (EFI_ERROR_BIT | 17ULL)
 
-#ifndef Q8B_FASTBOOT_QEMU_SLIRP
-#define Q8B_FASTBOOT_QEMU_SLIRP 0
+#ifndef QCOM_MACOS_FASTBOOT_QEMU_SLIRP
+#define QCOM_MACOS_FASTBOOT_QEMU_SLIRP 0
 #endif
 
 /* UEFI Simple Network Protocol. Only GetStatus and Mode are used here. */
@@ -276,7 +276,7 @@ static EFI_STATUS listen_on(fb_tcp_t *t, EFI_HANDLE nic, BOOLEAN single_nic) {
         .TimeToLive = 64,
         .AccessPoint = {.UseDefaultAddress = TRUE, .StationPort = FB_TCP_PORT}
     };
-    if (Q8B_FASTBOOT_QEMU_SLIRP && single_nic && ip_is_zero(ip)) {
+    if (QCOM_MACOS_FASTBOOT_QEMU_SLIRP && single_nic && ip_is_zero(ip)) {
         /* The single-NIC QEMU smoke test forwards from the local SLIRP subnet.
          * Scope the alias to this TCP4 child, never change IP4 Config2 policy. */
         ip = (EFI_IPv4_ADDRESS){{10, 0, 2, 15}};

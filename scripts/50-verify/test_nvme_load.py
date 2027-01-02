@@ -79,14 +79,14 @@ class NvmeLoadTests(unittest.TestCase):
         self.assertEqual(report["read_mib"], 8192)
         self.assertEqual(report["window"], dict(data_mib=3072, pages=786432, start_ms=231001, end_ms=411001))
         self.assertEqual(report["target_mib"], 8192)
-        self.assertIn("q8b-io", report["scope"])
+        self.assertIn("QcomMacosIO", report["scope"])
         self.assertEqual(report["warning_or"], 10)
         self.assertEqual(report["events"], [1, 0])
         self.assertEqual(report["secs"], [2, 29])
         self.assertEqual(report["mins"], [1, 1])
         text = self.run_log(rows, ok=True, as_json=False)
         for field in ("PASS", "361 K", "warning=0xa", "ps=0", "hctm=", "3072 MiB", "180000 ms",
-                      "read=8192 MiB", "q8b-io"):
+                      "read=8192 MiB", "QcomMacosIO"):
             self.assertIn(field, text)
 
     def test_thermal_pacing_needs_matching_idle_capability(self):

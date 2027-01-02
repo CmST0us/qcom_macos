@@ -1,4 +1,4 @@
-"""Entry point of the portable Q8B installation zip."""
+"""Entry point of the portable QcomMacos installation zip."""
 import importlib
 from pathlib import Path
 import shutil
@@ -8,7 +8,7 @@ import zipfile
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="q8b-kit-") as temp:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-kit-") as temp:
         root = Path(temp)
         seen = set()
         with zipfile.ZipFile(sys.argv[0]) as kit:

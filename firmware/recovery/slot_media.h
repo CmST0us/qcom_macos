@@ -8,9 +8,9 @@ EFI_STATUS recovery_boot_preflight(EFI_SYSTEM_TABLE *system, const struct recove
 
 /* The external volume is already opened and proven distinct from the selected
  * target. Probe is read-only, including for unbound or damaged boot pages. */
-void recovery_probe_slots(EFI_SYSTEM_TABLE *system, struct q8b_recovery_disk *disk,
+void recovery_probe_slots(EFI_SYSTEM_TABLE *system, struct qcom_macos_recovery_disk *disk,
                           const struct recovery_io *io, EFI_FILE_PROTOCOL *source,
                           const UINT8 boot_index[32]);
-EFI_STATUS recovery_use_slots(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *disk,
+EFI_STATUS recovery_use_slots(EFI_SYSTEM_TABLE *system, const struct qcom_macos_recovery_disk *disk,
                               const struct recovery_io *io, EFI_FILE_PROTOCOL *source,
                               const UINT8 boot_index[32], UINT32 mode);

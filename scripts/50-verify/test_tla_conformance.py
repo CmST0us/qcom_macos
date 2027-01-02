@@ -32,13 +32,13 @@ class InstallPlanTests(unittest.TestCase):
     def test_independent_image_and_v3_profile(self):
         tla.check_ufs_plan()
         board = esp.parse_kv_config(ROOT / "configs" / board_config.RESIDENT)
-        for key, value in (("Q8B_TARGET_NAME", "q8b-macos27-edl-adreno"), ("Q8B_STORAGE", "ufs"),
-                           ("Q8B_FLASH_METHOD", "edl"), ("Q8B_UFS_LAYOUT", "3"), ("Q8B_WANT_DATA_RAMDISK", "1")):
+        for key, value in (("QCOM_MACOS_TARGET_NAME", "radxa-q8b-macos27-edl-adreno"), ("QCOM_MACOS_STORAGE", "ufs"),
+                           ("QCOM_MACOS_FLASH_METHOD", "edl"), ("QCOM_MACOS_UFS_LAYOUT", "3"), ("QCOM_MACOS_WANT_DATA_RAMDISK", "1")):
             with self.subTest(key=key), patch.object(esp, "parse_kv_config", return_value={**board, key: value}):
                 with self.assertRaisesRegex(ValueError, "storage-independent"):
                     tla.check_ufs_plan()
         cfg = board_config.ufs_config(board)
-        for stale in (dict(cfg, Q8B_UFS_LAYOUT="2"), dict(cfg, Q8B_SECTOR_SIZE="512")):
+        for stale in (dict(cfg, QCOM_MACOS_UFS_LAYOUT="2"), dict(cfg, QCOM_MACOS_SECTOR_SIZE="512")):
             with patch.object(board_config, "ufs_config", return_value=stale):
                 with self.assertRaisesRegex(ValueError, "layout_version"):
                     tla.check_ufs_plan()
@@ -104,19 +104,19 @@ class BootDiskTests(unittest.TestCase):
             ("boot_log_reader.h", "!boot_log_same_parent(path, esp)", "0"),
             ("boot_log_reader.h", "media->nvme = media->nvme_path", "media->nvme = 1"),
             ("boot_log_reader.h", "aligned_end = (last + 1) / mib * mib", "aligned_end = last + 1"),
-            ("boot_log_reader.h", "edges[Q8B_LOG] = limit - log_blocks", "edges[Q8B_LOG] = limit"),
+            ("boot_log_reader.h", "edges[QCOM_MACOS_LOG] = limit - log_blocks", "edges[QCOM_MACOS_LOG] = limit"),
             ("fb_storage.c", "boot_log_full_edges(media->BlockSize, media->LastBlock, edges)", "1"),
             ("fb_storage.c", "backup = last - GPT_TABLE_BYTES / block", "backup = last - 4"),
             ("stage_payload.py", "LOG_BLOCKS // ALIGN if native else 1024", "1024"),
             ("boot_log_reader.h", "!boot_log_check_layout(bs, header,", "boot_log_check_layout(bs, header,"),
             ("boot_log_reader.h", "status != BOOT_LOG_MEDIA_CHANGED", "1"),
-            ("q8b_start.c", "[Q8BStart] storage=auto", "[Q8BStart]"),
-            ("q8b_start.c", "if (selected) return DISK_INVALID;", ""),
-            ("q8b_start.c", "(media.automatic || media.apfs) && !media.verified", "0"),
-            ("q8b_start.c", "memcpy(args + offset, selected,", "memcpy(args, selected,"),
-            ("q8b_start.c", "--offset;", "++offset;"),
-            ("q8b_start.c", "lb_hex(&arg, media.nsid, 8)", "lb_hex(&arg, 1, 8)"),
-            ("q8b_start.c", "memcpy(boot_args, retry_args,", "memcpy(boot_args, boot_args,"),
+            ("qcom_macos_start.c", "[Q8BStart] storage=auto", "[Q8BStart]"),
+            ("qcom_macos_start.c", "if (selected) return DISK_INVALID;", ""),
+            ("qcom_macos_start.c", "(media.automatic || media.apfs) && !media.verified", "0"),
+            ("qcom_macos_start.c", "memcpy(args + offset, selected,", "memcpy(args, selected,"),
+            ("qcom_macos_start.c", "--offset;", "++offset;"),
+            ("qcom_macos_start.c", "lb_hex(&arg, media.nsid, 8)", "lb_hex(&arg, 1, 8)"),
+            ("qcom_macos_start.c", "memcpy(boot_args, retry_args,", "memcpy(boot_args, boot_args,"),
         ):
             with self.subTest(marker=marker), replace_source(filename, marker, replacement):
                 errors = tla.check_boot_pipeline_conformance()
@@ -165,7 +165,7 @@ class NativeDataTests(unittest.TestCase):
             ("RootLayout.h", "end * scale - 1", "(end - 1) * scale"),
             ("NativeUfs.cpp", "hostRead4k (0, gStoreRegionFirst + rel", "hostRead4k (1, gStoreRegionFirst + rel"),
             ("NativeUfs.cpp", "blocks > gStoreRegionBlocks - rel", "blocks > gStoreRegionBlocks"),
-            ("NativeUfsData.h", "count > q8bV3::dataBlocks () - block", "count > q8bV3::dataBlocks ()"),
+            ("NativeUfsData.h", "count > qcomMacosV3::dataBlocks () - block", "count > qcomMacosV3::dataBlocks ()"),
             ("NativeUfsData.h", "while (online && available != allocated)", "while (false)"),
             ("RootCommands.h", "kBusyRetries = 50;", "kBusyRetries = 500;"),
             ("RootCommands.h", "lun != 0 || !src", "lun != 1 || !src"),

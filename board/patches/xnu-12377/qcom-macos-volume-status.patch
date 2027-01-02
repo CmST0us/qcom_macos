@@ -1,0 +1,248 @@
+--- a/bsd/miscfs/specfs/spec_vnops.c
++++ b/bsd/miscfs/specfs/spec_vnops.c
+@@ -912,6 +912,15 @@
+ out:
+ 	KERNEL_DEBUG_CONSTANT(FSDBG_CODE(DBG_IOCTL, 0) | DBG_FUNC_END,
+ 	    dev, ap->a_command, ap->a_fflag, retval, 0);
++	if (retval == ENXIO && (vp->v_type == VBLK || IOCGROUP(ap->a_command) == 'd')) {
++		static unsigned reports;
++		unsigned trace = 0;
++		if (PE_parse_boot_argn("q8b-login-trace", &trace, sizeof(trace)) &&
++		    (trace == 1 || trace == 2) && __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 32) {
++			printf("[Q8B] disk ENXIO pid=%d block=%d major=%d minor=%d\n",
++			    p ? proc_getpid(p) : 0, vp->v_type == VBLK, major(dev), minor(dev));
++		}
++	}
+
+ 	return retval;
+ }
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -13677,6 +13677,21 @@
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++		if (error == ENXIO) {
++			static unsigned reports;
++			unsigned trace = 0;
++			if (PE_parse_boot_argn("q8b-login-trace", &trace, sizeof(trace)) &&
++			    (trace == 1 || trace == 2) && __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 32) {
++				mount_t origin = vnode_mount(vp);
++				/* Label the mount only. Never read the command buffer or log paths. */
++				if (origin && origin != dead_mountp) {
++					const struct vfsstatfs *stats = vfs_statfs(origin);
++					printf("[Q8B] fsctl ENXIO pid=%d data=%d root=%d readonly=%d\n",
++					    proc_getpid(p), !strcmp(stats->f_mntonname, "/System/Volumes/Data"),
++					    !strcmp(stats->f_mntonname, "/"), !!vfs_isrdonly(origin));
++				}
++			}
++		}
+ 	}
+ 	} /* end switch stmt */
+
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -407,11 +407,33 @@
++extern int qcom_macos_volume_trace;
++#include <mach/mach_time.h>
++extern uint64_t qcom_macos_volume_matches(uint64_t, int);
++extern void qcom_macos_volume_bind(uint64_t, const char *, const char *, uint64_t);
++
++static void
++qcom_macos_volume_mount(uint64_t matches, mount_t mp)
++{
++	if (mp && mp != dead_mountp) {
++		const struct vfsstatfs *stats = vfs_statfs(mp);
++		const char *scope = !strcmp(stats->f_mntonname, "/System/Volumes/Data") ? "data" :
++		    !strcmp(stats->f_mntonname, "/") ? "root" : "mount";
++		qcom_macos_volume_bind(matches, scope, stats->f_mntfromname, 0);
++	}
++}
++
+ int
+ VFS_IOCTL(struct mount *mp, u_long command, caddr_t data,
+     int flags, vfs_context_t context)
+ {
+ 	if (mp == dead_mountp || !mp->mnt_op->vfs_ioctl) {
+ 		return ENOTSUP;
+ 	}
+
+-	return mp->mnt_op->vfs_ioctl(mp, command, data, flags,
++	uint64_t entered = qcom_macos_volume_trace ? mach_absolute_time() : 0;
++	int error = mp->mnt_op->vfs_ioctl(mp, command, data, flags,
+ 	           context ?: vfs_context_current());
++	uint64_t matches = entered ? qcom_macos_volume_matches(entered, error == 0) : 0;
++	if (__improbable(matches)) {
++		qcom_macos_volume_mount(matches, mp);
++	}
++	return error;
+ }
+@@ -3807,3 +3829,12 @@
+ 	_err = (*vp->v_op[vnop_open_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(open, vnode_t, vp);
++
++	extern int qcom_macos_volume_trace;
++	if (__improbable(qcom_macos_volume_trace) && (vp->v_type == VBLK || vp->v_type == VCHR)) {
++		extern dev_t chrtoblk(dev_t);
++		extern void qcom_macos_volume_open(unsigned, unsigned);
++		/* Raw disks have a block peer. Ignore unrelated character devices in diskopen. */
++		const bool disk = vp->v_type == VBLK || chrtoblk(vp->v_rdev) != NODEV;
++		qcom_macos_volume_open(_err == ENXIO, disk);
++	}
+
+@@ -4151,6 +4182,22 @@
++	uint64_t entered = qcom_macos_volume_trace ? mach_absolute_time() : 0;
+ 	_err = (*vp->v_op[vnop_ioctl_desc.vdesc_offset])(&a);
++	uint64_t matches = entered ? qcom_macos_volume_matches(entered, _err == 0) : 0;
+ 	DTRACE_FSINFO(ioctl, vnode_t, vp);
+
++	if (__improbable(qcom_macos_volume_trace)) {
++		extern void qcom_macos_volume_ioctl(unsigned);
++		qcom_macos_volume_ioctl(_err == ENXIO);
++		if (matches && !vnode_isblk(vp) && !vnode_ischr(vp)) {
++			qcom_macos_volume_mount(matches, vnode_mount(vp));
++		}
++		if (_err == ENXIO) {
++			static unsigned reports;
++			if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 32) {
++				printf("[Q8B] vnode ENXIO pid=%d type=%d\n", vfs_context_pid(ctx), (int)vp->v_type);
++			}
++		}
++	}
++
+ 	return _err;
+ }
+
+@@ -4382,3 +4429,9 @@
+ 	_err = (*vp->v_op[vnop_fsync_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(fsync, vnode_t, vp);
++
++	extern int qcom_macos_volume_trace;
++	if (__improbable(qcom_macos_volume_trace)) {
++		extern void qcom_macos_volume_fsync(unsigned);
++		qcom_macos_volume_fsync(_err == ENXIO);
++	}
+
+@@ -6393,3 +6446,9 @@
+ 	_err = (*vp->v_op[vnop_blockmap_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(blockmap, vnode_t, vp);
++
++	extern int qcom_macos_volume_trace;
++	if (__improbable(qcom_macos_volume_trace)) {
++		extern void qcom_macos_volume_blockmap(unsigned);
++		qcom_macos_volume_blockmap(_err == ENXIO);
++	}
+
+--- a/bsd/vfs/vfs_bio.c
++++ b/bsd/vfs/vfs_bio.c
+@@ -4353,6 +4353,12 @@
+ 	/* Record our progress. */
+ 	vfs_update_last_completion_time();
+
++	extern int qcom_macos_volume_trace;
++	if (__improbable(qcom_macos_volume_trace)) {
++		extern void qcom_macos_volume_bio(unsigned);
++		qcom_macos_volume_bio(ISSET(bp->b_flags, B_ERROR) && bp->b_error == ENXIO);
++	}
++
+ 	if (ISSET(bp->b_flags, B_DONE)) {
+ 		panic("biodone already");
+ 	}
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -8383,12 +8383,22 @@
+ 	return IOFindNameForValue(rtn, IOReturn_values);
+ }
+
++extern "C" int qcom_macos_volume_trace;
++extern "C" void qcom_macos_volume_mapping(unsigned);
++
+ /*
+  * Convert an IOReturn to an errno.
+  */
+ int
+ IOService::errnoFromReturn( IOReturn rtn )
+ {
++	if (__improbable(qcom_macos_volume_trace) && gIOMediaKey && gIOBlockStorageDriverKey &&
++	    (metaCast(gIOMediaKey) || metaCast(gIOBlockStorageDriverKey))) {
++		const bool enxio = rtn == unix_err(ENXIO) || rtn == kIOReturnNoDevice ||
++		    rtn == kIOReturnBadMedia || rtn == kIOReturnNoMedia ||
++		    rtn == kIOReturnNotAttached || rtn == kIOReturnUnformattedMedia;
++		qcom_macos_volume_mapping(enxio ? (unsigned)rtn : 0u);
++	}
+ 	if (unix_err(err_get_code(rtn)) == rtn) {
+ 		return err_get_code(rtn);
+ 	}
+--- a/bsd/kern/subr_log.c
++++ b/bsd/kern/subr_log.c
+@@ -552,7 +552,12 @@
+ log_putc_locked(struct msgbuf *mbp, char c)
+ {
++	extern int qcom_macos_volume_trace;
++	if (__improbable(qcom_macos_volume_trace) && mbp == msgbufp) {
++		extern void qcom_macos_volume_putc(unsigned char);
++		qcom_macos_volume_putc((unsigned char)c);
++	}
+ 	mbp->msg_bufc[mbp->msg_bufx++] = c;
+ 	if (mbp->msg_bufx >= mbp->msg_size) {
+ 		mbp->msg_bufx = 0;
+ 	}
+ }
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6696,16 +6696,35 @@
++extern "C" int qcom_macos_volume_trace;
++extern "C" uint64_t qcom_macos_volume_matches(uint64_t, int);
++extern "C" void qcom_macos_volume_bind(uint64_t, const char *, const char *, uint64_t);
++
+ IOReturn
+ IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments * args)
+ {
+ 	IOReturn ret;
+
+ 	ipcEnter(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
++	uint64_t entered = qcom_macos_volume_trace ? mach_absolute_time() : 0;
+ 	if (uc2022) {
+ 		ret = ((IOUserClient2022 *) this)->externalMethod(selector, (IOExternalMethodArgumentsOpaque *) args);
+ 	} else {
+ 		ret = externalMethod(selector, args);
+ 	}
++	uint64_t matches = entered ? qcom_macos_volume_matches(entered, ret == kIOReturnSuccess) : 0;
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
++	if (__improbable(matches)) {
++		/* Record the immediate provider only. No method payloads or ancestors. */
++		IORegistryEntry *parent = copyParentEntry(gIOServicePlane);
++		if (parent) {
++			const char *scope = parent->metaCast("AppleAPFSVolume") ? "volume" :
++			    parent->metaCast("AppleAPFSContainer") ? "container" : "service";
++			OSObject *name = parent->copyProperty(gIOBSDNameKey);
++			OSString *bsd = OSDynamicCast(OSString, name);
++			qcom_macos_volume_bind(matches, scope, bsd ? bsd->getCStringNoCopy() : nullptr, parent->getRegistryEntryID());
++			OSSafeReleaseNULL(name);
++			parent->release();
++		}
++	}
+ 	unixnu_note_uc_call(this, selector, args, ret);
+
+ 	return ret;
+ }
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -2014,3 +2014,4 @@
++extern "C" int qcom_macos_volume_trace;
+ extern "C" void native_owner_macos_data_device_internal(const char *data_mntfrom);
+ extern "C" void native_owner_macos_volume_group(const char *sys_mntfrom,
+     const char *base_mntfrom, const char *data_mntfrom);
+@@ -2078,6 +2079,12 @@
+ 			if (sys_container != NULL && data_container != NULL && sys_container != data_container &&
+ 			    sys_container->metaCast("AppleAPFSContainer") != NULL &&
+ 			    data_container->metaCast("AppleAPFSContainer") != NULL) {
++				/* Identify original parents before the cross-container links exist. */
++				if (qcom_macos_volume_trace) {
++					IOLog("[Q8B] apfs-containers data=%llu system=%llu\n",
++					    (unsigned long long)data_container->getRegistryEntryID(),
++					    (unsigned long long)sys_container->getRegistryEntryID());
++				}
+ 				data_vol->attachToParent(sys_container, gIOServicePlane);
+ 				sys_vol->attachToParent(data_container, gIOServicePlane);
+ 			}

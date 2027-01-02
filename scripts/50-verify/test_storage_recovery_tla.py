@@ -20,7 +20,7 @@ class StorageRecoveryTests(unittest.TestCase):
         slots = "firmware/loader/boot_slots.c"
         slot_media = "firmware/recovery/slot_media.c"
         reader = "firmware/loader/boot_log_reader.h"
-        health = "board/package/Q8BSlotHealth.h"
+        health = "board/package/QcomMacosSlotHealth.h"
         media = "firmware/recovery/media.c"
         menu = "firmware/recovery/menu.c"
         installer = "firmware/installer/nvme_install.c"
@@ -29,6 +29,12 @@ class StorageRecoveryTests(unittest.TestCase):
             (tla.check_storage_install, "specs/tla/StorageInstall.cfg", "WriteBoundary", r"\* WriteBoundary"),
             (tla.check_cable_install, "specs/tla/CableInstall.cfg", "Resolves", "Resolves\nCHECK_DEADLOCK FALSE"),
             (check_storage_receiver, plan, "header->medium != medium", "0"),
+            (check_storage_receiver, plan, "NVME_PLAN_RESET = 4", "NVME_PLAN_RESET = 3"),
+            (check_storage_receiver, plan, "header->mode != NVME_PLAN_UPDATE)) return 0;",
+             "header->mode != NVME_PLAN_UPDATE && header->mode != NVME_PLAN_RESET)) return 0;"),
+            (check_storage_receiver, installer, "job.mode == NVME_PLAN_REPAIR);",
+             "job.mode == NVME_PLAN_REPAIR || job.mode == NVME_PLAN_RESET);"),
+            (check_storage_receiver, installer, "!boot_log_equal(readback, empty, sizeof(empty))", "0"),
             (check_storage_receiver, plan, "commit != root_parts + 1", "commit < root_parts + 1"),
             (check_storage_receiver, plan, "parts + root_parts, data_lba - scale", "parts + root_parts, data_lba"),
             (check_storage_receiver, installer, "if (job.mode != NVME_PLAN_INSTALL) return 0;", ""),
@@ -38,6 +44,10 @@ class StorageRecoveryTests(unittest.TestCase):
             (check_storage_receiver, installer, "else TRY(data_check(0));", ""),
             (tla.check_storage_install, "scripts/lib/storage_edl.py", "for batch in efi_batches:",
              'target.put("extra", store, bytes(BLOCK))\n    for batch in efi_batches:'),
+            (tla.check_storage_install, "scripts/lib/storage_edl.py", "_require_single_slot(target)\n", "pass\n"),
+            (tla.check_storage_install, "scripts/lib/storage_edl.py", "any(headers[:BLOCK])", "False"),
+            (tla.check_storage_install, "scripts/lib/storage_edl.py", 'install = plan.action == "install"',
+             'install = plan.action in ("install", "reset")'),
             (tla.check_storage_install, "scripts/lib/storage_kit.py",
              "materialize(esp, work / HANDOFF, prepared, session=session)", "pass"),
             (tla.check_storage_install, "scripts/lib/storage_tcp.py", "if written != actual:", "if False:"),
@@ -47,7 +57,7 @@ class StorageRecoveryTests(unittest.TestCase):
             (check_boot_slot_update, "firmware/recovery/media.c",
              "REQUIRE(recovery_slot_index_digest(dir, m->boot_index, sealed.checksum))", "REQUIRE(1)"),
             (check_boot_slot_update, "firmware/recovery/media.c",
-             "Q8B_EFI, shared ? VERIFY_SHARED : VERIFY_SOURCE", "Q8B_EFI, VERIFY_SOURCE"),
+             "QCOM_MACOS_EFI, shared ? VERIFY_SHARED : VERIFY_SOURCE", "QCOM_MACOS_EFI, VERIFY_SOURCE"),
             (check_boot_slot_update, "firmware/loader/slot_manager.c",
              "return check_payloads(m, 1);", "return check_payloads(m, 0);"),
             (check_recovery_data_reset, "board/drivers/ShengUfs/NativeUfs.cpp",
@@ -72,48 +82,48 @@ class StorageRecoveryTests(unittest.TestCase):
             (check_boot_slot_update, slots, "1 - slots->current;", "slots->current;"),
             (check_boot_slot_update, slots, "ready->boot.attempt == state->attempt", "1"),
             (check_boot_slot_update, slots, "else next->generation += 2;", ""),
-            (check_boot_slot_update, "board/package/Q8BBootHealth.h", "record->attempt != attempt", "0"),
+            (check_boot_slot_update, "board/package/QcomMacosBootHealth.h", "record->attempt != attempt", "0"),
             (check_boot_slot_update, health, "ui->setup || ui->chooser", "0"),
             (check_boot_slot_update, health, "record->log.rounds > slot->last_round", "1"),
             (check_recovery_data_reset, "specs/tla/RecoveryDataReset.cfg", "Resolves",
              "Resolves\nCHECK_DEADLOCK FALSE"),
             (check_recovery_data_reset, "specs/tla/RecoveryDataReset.cfg", "BootGuard", r"\* BootGuard"),
-            (check_recovery_data_reset, reader, "Q8B_RECOVERY_TXN_BLOCK * scale", "Q8B_RECOVERY_TXN_BLOCK"),
-            (check_recovery_data_reset, reader, "sizeof(struct q8b_recovery_transaction), data", "sector, data"),
-            (check_recovery_data_reset, reader, "sizeof(Q8B_RECOVERY_MAGIC) - 1", "sizeof(Q8B_RECOVERY_MAGIC)"),
+            (check_recovery_data_reset, reader, "QCOM_MACOS_RECOVERY_TXN_BLOCK * scale", "QCOM_MACOS_RECOVERY_TXN_BLOCK"),
+            (check_recovery_data_reset, reader, "sizeof(struct qcom_macos_recovery_transaction), data", "sector, data"),
+            (check_recovery_data_reset, reader, "sizeof(QCOM_MACOS_RECOVERY_MAGIC) - 1", "sizeof(QCOM_MACOS_RECOVERY_MAGIC)"),
             (check_recovery_data_reset, reader, "status = EFI_NOT_READY;", "status = EFI_SUCCESS;"),
-            (check_recovery_data_reset, reader, "sizeof(struct q8b_recovery_transaction), data);",
-             "sizeof(struct q8b_recovery_transaction), data);\n        status = EFI_SUCCESS;"),
+            (check_recovery_data_reset, reader, "sizeof(struct qcom_macos_recovery_transaction), data);",
+             "sizeof(struct qcom_macos_recovery_transaction), data);\n        status = EFI_SUCCESS;"),
             (check_recovery_data_reset, reader, 'media->stage = "recovery";',
              'media->stage = "recovery";\n        media->verified = 1;'),
             (check_recovery_data_reset, reader, 'if (status == EFI_SUCCESS) {\n        media->stage = "log";',
              'if (!media->recovery_pending) {\n        media->stage = "log";'),
-            (check_recovery_data_reset, "firmware/loader/q8b_start.c", "if (media.recovery_pending)", "if (0)"),
-            (check_recovery_data_reset, "firmware/loader/q8b_start.c",
+            (check_recovery_data_reset, "firmware/loader/qcom_macos_start.c", "if (media.recovery_pending)", "if (0)"),
+            (check_recovery_data_reset, "firmware/loader/qcom_macos_start.c",
              'if (nvme && !media.verified) return "FASTBOOT_NVME_MEDIA";', ""),
             (check_recovery_data_reset, menu, "disk && disk->recovery_pending && !pending", "0"),
             (check_recovery_data_reset, menu, "disk && !interrupted && (offline", "disk && (offline"),
-            (check_recovery_data_reset, menu, "[Q8B_RECOVERY_RESET_DATA] = disk &&",
-             "[Q8B_RECOVERY_RESET_DATA] = j3 &&"),
+            (check_recovery_data_reset, menu, "[QCOM_MACOS_RECOVERY_RESET_DATA] = disk &&",
+             "[QCOM_MACOS_RECOVERY_RESET_DATA] = j3 &&"),
             (check_recovery_data_reset, installer, "if (status == EFI_NOT_FOUND) {\n        *marker = NULL;",
              "if (status == EFI_NOT_FOUND && !selected->ufs) {\n        *marker = NULL;"),
             (check_recovery_data_reset, menu, 'u"RESET", 0)', 'u"Y", 0)'),
             (check_recovery_data_reset, media, "TRY(check_reset_esp(bs, loaded->DeviceHandle));", ""),
             (check_recovery_data_reset, media, "if (found == EFI_NOT_FOUND) continue;", "if (found) continue;"),
             (check_recovery_data_reset, media, "boot_log_equal(job->backup, io->identity->backup, 32)", "1"),
-            (check_recovery_data_reset, media, "source != Q8B_RESET_READY", "1"),
-            (check_recovery_data_reset, media, "if (job->phase == Q8B_RECOVERY_PREPARED && job->attempt)", "if (1)"),
+            (check_recovery_data_reset, media, "source != QCOM_MACOS_RESET_READY", "1"),
+            (check_recovery_data_reset, media, "if (job->phase == QCOM_MACOS_RECOVERY_PREPARED && job->attempt)", "if (1)"),
             (check_recovery_data_reset, media, "\n    return prepare_data(io, disk, attempt);",
              "\n    TRY(write_checked(io, 0, NVME_PLAN_BLOCK));\n    return prepare_data(io, disk, attempt);"),
             (check_recovery_data_reset, "firmware/installer/nvme_install.c",
              "lba == data_lba - scale", "lba < data_lba"),
-            (check_recovery_data_reset, "board/runtime/q8b_recovery_data.c",
+            (check_recovery_data_reset, "board/runtime/qcom_macos_recovery_data.c",
              "!volume_unmounted(s))) return false;", "0)) return false;"),
             (check_recovery_data_reset, "board/drivers/ShengUfs/NativeUfsData.h",
-             "if (!q8bRecovery::enableWrites (stages[index])) failed = true;", ""),
+             "if (!qcomMacosRecovery::enableWrites (stages[index])) failed = true;", ""),
             (check_recovery_data_reset, "board/drivers/ShengUfs/NativeUfs.cpp",
-             "gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush ()",
-             "gNvme.write4k (Q8B_RECOVERY_TXN_BLOCK, 1, ready)"),
+             "gNvme.write4k (QCOM_MACOS_RECOVERY_TXN_BLOCK, 1, ready) && gNvme.flush ()",
+             "gNvme.write4k (QCOM_MACOS_RECOVERY_TXN_BLOCK, 1, ready)"),
         )
         read = Path.read_text
         for check, filename, before, after in cases:
@@ -136,7 +146,7 @@ class StorageRecoveryTests(unittest.TestCase):
         self.assertEqual(source.count("Spec == Init"), 1)
         # Restrict Init to one existing path without inventing a transition.
         mutant = source.replace(before, after).replace("Spec == Init", rf"Spec == Init /\ ({focus})")
-        with tempfile.TemporaryDirectory(prefix="q8b-storage-mutation-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="qcom-macos-storage-mutation-") as tmp:
             folder = Path(tmp)
             (folder / f"{model}.tla").write_text(mutant, encoding="utf-8")
             config = tla.SPECS_DIR / f"{model}.cfg"
@@ -171,6 +181,9 @@ class StorageRecoveryTests(unittest.TestCase):
     def test_storage_counterexamples(self):
         cases = (
             ("repair", "TCP4", "OK", "span |-> Record(step).span", "span |-> Data", "WriteBoundary"),
+            ("reset", "EDL", "DirtyGuard", r'IF fault \in {"InvalidNXSB", "DirtyGuard"}',
+             'IF fault = "InvalidNXSB"', "ResetAuthorization"),
+            ("reset", "TCP4", "OK", "span |-> Record(step).span", "span |-> Ranges.Primary", "WriteBoundary"),
             ("install", "TCP4", "WrongApproval",
              r'IF fault \in {"Disconnect", "ChangedInputs", "WrongApproval",',
              r'IF fault \in {"Disconnect", "ChangedInputs",', "Publication"),
@@ -182,6 +195,8 @@ class StorageRecoveryTests(unittest.TestCase):
                 focus = (rf'mode = "{mode}" /\ transport = "{transport}" '
                          rf'/\ scenario = <<"{fault}", "Session">>')
                 self.counterexample("StorageInstall", focus, before, after, invariant)
+        self.counterexample("StorageInstall", r'Reset /\ Tcp /\ scenario = <<"Menu6", "Header">>',
+                            r'Offer.action \in {Wire.update, Wire.repair}', "TRUE", "ResetAuthorization")
 
     def test_cable_counterexamples(self):
         cases = (

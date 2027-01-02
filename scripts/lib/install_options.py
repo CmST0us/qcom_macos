@@ -11,7 +11,7 @@ class SingleValue(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
-ACTIONS = ("install", "update", "repair")
+ACTIONS = ("install", "update", "repair", "reset")
 
 
 def add_options(parser, action, *, development=True):
@@ -24,7 +24,12 @@ def add_options(parser, action, *, development=True):
     parser.add_argument("--tcp", "--board-ip", action=SingleValue, metavar="BOARD_IP", help="板端 UEFI 的 IPv4 地址")
     parser.add_argument("--peer-ip", action=SingleValue, help="地址转换时板端看到的发送主机 IPv4 地址")
     parser.add_argument("--disk", action=SingleValue, help="板端打印的扇区大小:扇区数:指纹")
-    parser.add_argument("--media", action=SingleValue, help="配套的系统 .simg.xz，可省略同目录下的默认文件")
+    if action != "reset":
+        media = parser.add_mutually_exclusive_group()
+        media.add_argument("--media", action=SingleValue, help="已有的系统 .simg.xz，默认使用同目录文件")
+        if action == "install":
+            media.add_argument("--source", action=SingleValue, help="下载配套 System XZ 的完整地址")
+    parser.set_defaults(media=None, source=None)
     if action == "install" and development:
         parser.add_argument("--ram-manifest", action=SingleValue, metavar="JSON",
                             help="仅开发模式使用厂商 Sahara 引导包")
@@ -46,7 +51,7 @@ def resolve(storage, action, args):
     manifest = getattr(args, "ram_manifest", None)
     if manifest and transport != "ram-fastboot":
         raise ValueError("--ram-manifest requires --transport ram-fastboot")
-    if data and (storage != "nvme" or transport not in ("edl", "tcp") or args.media):
+    if data and (storage != "nvme" or transport not in ("edl", "tcp") or args.media or args.source):
         raise ValueError("--data-image is only for the legacy NVMe installer")
     if transport == "tcp":
         if args.location or bool(args.tcp) != bool(args.disk) or (not args.tcp and (args.yes or args.peer_ip)):
@@ -56,11 +61,11 @@ def resolve(storage, action, args):
     if transport == "ram-fastboot":
         if args.location and not manifest:
             raise ValueError("--location selects an EDL port and requires --ram-manifest for ram-fastboot")
-        if args.media:
+        if args.media or args.source:
             raise ValueError("The development RAM bootstrap uses a local raw System")
     flags = []
     for key, value in (("--tcp", args.tcp), ("--disk", args.disk), ("--peer-ip", args.peer_ip),
-                       ("--location", args.location), ("--media", args.media),
+                       ("--location", args.location), ("--media", args.media), ("--source", args.source),
                        ("--data-image", data), ("--ram-manifest", manifest)):
         if value is not None:
             flags.extend((key, value))

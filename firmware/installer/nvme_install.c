@@ -4,19 +4,19 @@
 #include "nvme_tcp.h"
 #include "../recovery/transaction.h"
 #include "../recovery/ufs_target.h"
-#ifdef Q8B_RECOVERY
+#ifdef QCOM_MACOS_RECOVERY
 #include "../recovery/runtime.h"
-#ifdef Q8B_RAM_FASTBOOT
+#ifdef QCOM_MACOS_RAM_FASTBOOT
 #include "../fastboot/ram_install.h"
-#elif !defined(Q8B_RECOVERY_RESET)
+#elif !defined(QCOM_MACOS_RECOVERY_RESET)
 #include "../loader/slot_manager.h"
 #endif
 #endif
 
 /* Only the standalone QEMU command can explicitly opt into a surrogate LU.
  * Recovery's automatic inventory must never list one disk as two targets. */
-#if defined(Q8B_NVME_EMULATION) && !defined(Q8B_RECOVERY)
-#define Q8B_EMULATED_UFS
+#if defined(QCOM_MACOS_NVME_EMULATION) && !defined(QCOM_MACOS_RECOVERY)
+#define QCOM_MACOS_EMULATED_UFS
 #endif
 
 #define TRY(call) do { EFI_STATUS status_ = (call); if (status_) return status_; } while (0)
@@ -30,7 +30,7 @@ static EFI_BLOCK_IO_MEDIA media;
 static EFI_HANDLE target_handle;
 static UINT32 target_nsid;
 static int target_ufs;
-#ifdef Q8B_RECOVERY_RESET
+#ifdef QCOM_MACOS_RECOVERY_RESET
 static struct boot_log_partition reset_esp;
 #endif
 static struct recovery_identity current_identity;
@@ -114,7 +114,7 @@ static int same_disk(void) {
 static EFI_STATUS blocks(UINT64 lba, UINT32 length, UINT8 *buffer, int writing) {
     REQUIRE(length && length <= NVME_CHUNK && length % media.BlockSize == 0 &&
             lba <= media.LastBlock && length / media.BlockSize <= media.LastBlock + 1 - lba);
-#ifdef Q8B_RECOVERY_RESET
+#ifdef QCOM_MACOS_RECOVERY_RESET
     if (writing) {
         const UINT64 scale = NVME_PLAN_BLOCK / media.BlockSize;
         REQUIRE(length == NVME_PLAN_BLOCK && (lba == data_lba || lba == data_lba - scale));
@@ -137,9 +137,9 @@ static EFI_STATUS blocks(UINT64 lba, UINT32 length, UINT8 *buffer, int writing) 
 
 /* Only an explicitly approved V2 install can retire an interrupted job. */
 static EFI_STATUS pending_recovery(int *pending) {
-    const UINT64 lba = Q8B_RECOVERY_TXN_BLOCK * (NVME_PLAN_BLOCK / media.BlockSize);
+    const UINT64 lba = QCOM_MACOS_RECOVERY_TXN_BLOCK * (NVME_PLAN_BLOCK / media.BlockSize);
     TRY(blocks(lba, NVME_PLAN_BLOCK, readback, 0));
-    *pending = boot_log_equal(readback, Q8B_RECOVERY_MAGIC, sizeof(Q8B_RECOVERY_MAGIC) - 1);
+    *pending = boot_log_equal(readback, QCOM_MACOS_RECOVERY_MAGIC, sizeof(QCOM_MACOS_RECOVERY_MAGIC) - 1);
     return EFI_SUCCESS;
 }
 
@@ -153,11 +153,11 @@ static EFI_STATUS identify(void) {
     for (UINTN i = 0; i < count; ++i) {
         struct boot_log_partition candidate;
         if (!boot_log_device(bs, handles[i], &candidate)) continue;
-#ifdef Q8B_RECOVERY_RESET
+#ifdef QCOM_MACOS_RECOVERY_RESET
         if (candidate.hd || candidate.parent_bytes != reset_esp.parent_bytes ||
             !boot_log_same_parent(candidate.path, &reset_esp)) continue;
 #endif
-#ifdef Q8B_EMULATED_UFS
+#ifdef QCOM_MACOS_EMULATED_UFS
         const int matches_target = target_ufs ? nvme_probe_prefix(&candidate) != 0
                                               : nvme_j3_namespace(&candidate, &nsid);
 #else
@@ -182,7 +182,7 @@ static EFI_STATUS identify(void) {
     REQUIRE(media.IoAlign <= 4096 && !(media.IoAlign & (media.IoAlign - 1)));
     UINT64 sectors = media.LastBlock + 1;
     UINT64 full_mib = sectors / ((1 << 20) / sector);
-    UINT64 first = q8b_full[Q8B_DATA].first_4k;
+    UINT64 first = qcom_macos_full[QCOM_MACOS_DATA].first_4k;
     REQUIRE(full_mib > first / 256 + 33 && full_mib <= (1ULL << 24));
     data_pages = (full_mib - 33) * 256 - first;
     data_lba = first * (4096 / sector);
@@ -205,7 +205,7 @@ static EFI_STATUS identify(void) {
     nvme_digest(target.path, target.parent_bytes, identity.path);
     EFI_STATUS status;
     if (target_ufs) {
-#ifdef Q8B_EMULATED_UFS
+#ifdef QCOM_MACOS_EMULATED_UFS
         /* NSID stays zero. The path and the two actual GPT reads below
          * bind this 4 KiB namespace to a different identity than J3. */
         memcpy(current_identity.controller, identity.path, sizeof(identity.path));
@@ -255,7 +255,7 @@ static EFI_STATUS flush_disk(void) {
     return same_disk() ? disk->FlushBlocks(disk) : BOOT_LOG_MEDIA_CHANGED;
 }
 
-static EFI_STATUS revalidate(const struct q8b_recovery_disk *selected) {
+static EFI_STATUS revalidate(const struct qcom_macos_recovery_disk *selected) {
     EFI_HANDLE old = target_handle;
     UINT32 generation = media.MediaId;
     if (selected->ufs != target_ufs) return BOOT_LOG_MEDIA_CHANGED;
@@ -267,7 +267,7 @@ static EFI_STATUS revalidate(const struct q8b_recovery_disk *selected) {
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS probe_target(int ufs, struct q8b_recovery_disk *selected) {
+static EFI_STATUS probe_target(int ufs, struct qcom_macos_recovery_disk *selected) {
     target_ufs = ufs;
     TRY(identify());
     selected->ufs = ufs;
@@ -287,8 +287,7 @@ static EFI_STATUS probe_target(int ufs, struct q8b_recovery_disk *selected) {
     return EFI_SUCCESS;
 }
 
-/* Recovery offers one EFI-only action. Shell commands always require an
- * exact wire mode, including repair of the current release. */
+/* Recovery menu 6 accepts update/repair only. A reset needs the exact Shell mode. */
 enum { WIRED_UPDATE_OR_REPAIR = 0 };
 
 static EFI_STATUS read_part(const struct nvme_part *part) {
@@ -311,19 +310,19 @@ static int write_allowed(const struct nvme_part *part) {
         part->size % sector || lba > media.LastBlock) return 0;
     const UINT32 length = part->size / sector;
     if (length > media.LastBlock + 1 - lba) return 0;
-    if (lba >= edges[Q8B_EFI] && lba < edges[Q8B_SYSTEM] && length <= edges[Q8B_SYSTEM] - lba)
+    if (lba >= edges[QCOM_MACOS_EFI] && lba < edges[QCOM_MACOS_SYSTEM] && length <= edges[QCOM_MACOS_SYSTEM] - lba)
         return 1;
     if (job.mode != NVME_PLAN_INSTALL) return 0;
     if (nvme_plan_exact(part, expected_gpt.backup_lba, expected_gpt.backup_bytes, NVME_PLAN_WRITE) ||
         nvme_plan_exact(part, 0, expected_gpt.primary_bytes, NVME_PLAN_WRITE)) return 1;
-    const UINT64 root_end = edges[Q8B_SYSTEM] + (UINT64)Q8B_ROOT_BLOCKS * scale;
-    if (lba >= edges[Q8B_SYSTEM] && lba < root_end && length <= root_end - lba) return 1;
+    const UINT64 root_end = edges[QCOM_MACOS_SYSTEM] + (UINT64)QCOM_MACOS_ROOT_BLOCKS * scale;
+    if (lba >= edges[QCOM_MACOS_SYSTEM] && lba < root_end && length <= root_end - lba) return 1;
     if (job.v2)
-        return nvme_plan_exact(part, edges[Q8B_DATA] - scale, NVME_PLAN_BLOCK, NVME_PLAN_ZERO);
+        return nvme_plan_exact(part, edges[QCOM_MACOS_DATA] - scale, NVME_PLAN_BLOCK, NVME_PLAN_ZERO);
     return !target_ufs &&
            (nvme_plan_exact(part, NVME_LEGACY_EARLY_LOG * scale, NVME_PLAN_BLOCK, NVME_PLAN_ZERO) ||
-            nvme_plan_exact(part, edges[Q8B_LOG], NVME_PLAN_BLOCK, NVME_PLAN_ZERO) ||
-            (lba >= edges[Q8B_DATA] && lba < edges[Q8B_LOG] && length <= edges[Q8B_LOG] - lba));
+            nvme_plan_exact(part, edges[QCOM_MACOS_LOG], NVME_PLAN_BLOCK, NVME_PLAN_ZERO) ||
+            (lba >= edges[QCOM_MACOS_DATA] && lba < edges[QCOM_MACOS_LOG] && length <= edges[QCOM_MACOS_LOG] - lba));
 }
 
 static EFI_STATUS write_part(const struct nvme_part *part, UINT8 *data) {
@@ -345,7 +344,7 @@ static int read_esp(void *context, UINT32 sector, UINT32 count, void *buffer) {
     struct esp_view *view = context;
     const UINT64 offset = (UINT64)sector * 512;
     const UINT64 bytes = (UINT64)count * 512;
-    const UINT64 capacity = (UINT64)q8b_full[Q8B_EFI].blocks_4k * NVME_PLAN_BLOCK;
+    const UINT64 capacity = (UINT64)qcom_macos_full[QCOM_MACOS_EFI].blocks_4k * NVME_PLAN_BLOCK;
     if (!bytes || offset >= capacity || bytes > capacity - offset ||
         offset % media.BlockSize || bytes % media.BlockSize || bytes > NVME_CHUNK - offset % NVME_CHUNK) {
         view->status = EFI_INVALID_PARAMETER;
@@ -362,7 +361,7 @@ static int read_esp(void *context, UINT32 sector, UINT32 count, void *buffer) {
             return 1;
         }
     }
-    const UINT64 start = (UINT64)q8b_full[Q8B_EFI].first_4k * NVME_PLAN_BLOCK;
+    const UINT64 start = (UINT64)qcom_macos_full[QCOM_MACOS_EFI].first_4k * NVME_PLAN_BLOCK;
     view->status = blocks((start + offset) / media.BlockSize, (UINT32)bytes, readback, 0);
     if (view->status) return 0;
     memcpy(buffer, readback, bytes);
@@ -370,11 +369,11 @@ static int read_esp(void *context, UINT32 sector, UINT32 count, void *buffer) {
 }
 
 static EFI_STATUS probe_boot_slots(int proposed, int *found) {
-    static struct q8b_slot_extent_work work;
-    struct q8b_slot_extents extents;
+    static struct qcom_macos_slot_extent_work work;
+    struct qcom_macos_slot_extents extents;
     struct esp_view view = {.proposed = proposed};
-    const UINT64 bytes = (UINT64)q8b_full[Q8B_EFI].blocks_4k * NVME_PLAN_BLOCK;
-    *found = q8b_slot_extents_probe(read_esp, &view, bytes, &work, &extents);
+    const UINT64 bytes = (UINT64)qcom_macos_full[QCOM_MACOS_EFI].blocks_4k * NVME_PLAN_BLOCK;
+    *found = qcom_macos_slot_extents_probe(read_esp, &view, bytes, &work, &extents);
     return view.status;
 }
 
@@ -403,14 +402,16 @@ static EFI_STATUS check_plan_layout(void) {
             nvme_plan_exact(backup, expected_gpt.backup_lba, expected_gpt.backup_bytes, op) &&
             matches(expected_gpt.primary, expected_gpt.primary_bytes, main->sha) &&
             matches(expected_gpt.backup, expected_gpt.backup_bytes, backup->sha));
-    REQUIRE(expected_gpt.edges[Q8B_DATA] == data_lba &&
-            data_lba == (Q8B_RECOVERY_TXN_BLOCK + 1) * scale &&
-            expected_gpt.edges[Q8B_SYSTEM] + (UINT64)Q8B_ROOT_BLOCKS * scale <= data_lba - scale);
+    REQUIRE(expected_gpt.edges[QCOM_MACOS_DATA] == data_lba &&
+            data_lba == (QCOM_MACOS_RECOVERY_TXN_BLOCK + 1) * scale &&
+            expected_gpt.edges[QCOM_MACOS_SYSTEM] + (UINT64)QCOM_MACOS_ROOT_BLOCKS * scale <= data_lba - scale);
     if (install && job.v2) {
         const struct nvme_part *transaction = job.parts + job.commit - 1;
         memset(incoming, 0, NVME_PLAN_BLOCK);
         REQUIRE(nvme_plan_exact(transaction, data_lba - scale, NVME_PLAN_BLOCK, NVME_PLAN_ZERO) &&
                 matches(incoming, NVME_PLAN_BLOCK, transaction->sha));
+    }
+    if (job.v2 && (install || job.mode == NVME_PLAN_RESET)) {
         if (!recovery_known_controller(&current_identity)) return EFI_UNSUPPORTED;
     }
     for (UINT32 i = 0; i < job.count; ++i) {
@@ -509,22 +510,30 @@ static EFI_STATUS verify_gpt(void) {
     return verify_part(job.parts + base + 1);
 }
 
-static EFI_STATUS require_idle(void) {
+static EFI_STATUS require_idle(UINT32 mode) {
     int pending;
     TRY(pending_recovery(&pending));
-    if (!pending) return EFI_SUCCESS;
-    print(u"Recovery pending. Resume the original job or confirm a new V2 install.\r\n");
-    return EFI_NOT_READY;
+    if (pending) {
+        print(u"Recovery pending. Resume the original job or confirm a new V2 install.\r\n");
+        return EFI_NOT_READY;
+    }
+    /* CABLE.RDY starts a new format only on a completely empty transaction page. */
+    static const UINT8 empty[NVME_PLAN_BLOCK] = {0};
+    if (mode == NVME_PLAN_RESET && !boot_log_equal(readback, empty, sizeof(empty))) {
+        print(u"Reset requires an empty Recovery transaction page.\r\n");
+        return EFI_NOT_READY;
+    }
+    return EFI_SUCCESS;
 }
 
-static EFI_STATUS transfer(UINT32 mode, const struct q8b_recovery_disk *selected, int legacy) {
+static EFI_STATUS transfer(UINT32 mode, const struct qcom_macos_recovery_disk *selected, int legacy) {
     TRY(receive_plan(mode));
     REQUIRE(!legacy || !job.v2);
     mode = job.mode;
     const int onboard = job.v2 && mode == NVME_PLAN_INSTALL;
     TRY(revalidate(selected));
     TRY(require_single_slot(0));
-    if (!onboard) TRY(require_idle());
+    if (!onboard) TRY(require_idle(mode));
     if (mode != NVME_PLAN_INSTALL) TRY(data_check(1));
     for (UINT32 i = 0; i < job.count; ++i) {
         if (i % 128 == 0 || i == job.commit) {
@@ -546,7 +555,7 @@ static EFI_STATUS transfer(UINT32 mode, const struct q8b_recovery_disk *selected
     if (onboard) {
         TRY(verify_part(job.parts + job.commit - 1));
     } else {
-        TRY(require_idle());
+        TRY(require_idle(mode));
         TRY(data_check(0));
     }
 
@@ -570,27 +579,30 @@ static EFI_STATUS transfer(UINT32 mode, const struct q8b_recovery_disk *selected
     TRY(verify_gpt());
     if (onboard) TRY(verify_part(job.parts + job.commit - 1));
     else TRY(data_check(0));
+    if (mode == NVME_PLAN_RESET) TRY(require_idle(mode));
     print(u"Q8B written and verified bytes ");
     number(written);
     print(u"\r\n");
     TRY(message('F', job.count));
     TRY(nvme_tcp_send(&written, sizeof(written)));
     if (onboard) print(u"Boot the selected disk to create Data and finish automatically.\r\n");
+    if (mode == NVME_PLAN_RESET) print(u"Boot the selected disk to erase and recreate Data.\r\n");
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS wired(const struct q8b_recovery_disk *selected, UINT32 mode, int legacy,
+static EFI_STATUS wired(const struct qcom_macos_recovery_disk *selected, UINT32 mode, int legacy,
                         const CHAR16 *source, const CHAR16 *peer, const CHAR16 *digest) {
     EFI_IPv4_ADDRESS local, remote;
     REQUIRE(nvme_address(source, &local) && nvme_address(peer, &remote) &&
             !boot_log_equal(&local, &remote, sizeof(local)) && nvme_parse_hash(digest, approved));
-    if (q8b_recovery_slot_target(selected)) return EFI_UNSUPPORTED;
-    if (legacy || mode != NVME_PLAN_INSTALL) TRY(require_idle());
+    if (qcom_macos_recovery_slot_target(selected)) return EFI_UNSUPPORTED;
+    if (legacy || mode != NVME_PLAN_INSTALL) TRY(require_idle(mode));
     TRY(recovery_gpt_build(bs, selected, &expected_gpt));
     TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
     if (mode == NVME_PLAN_INSTALL) print(u"Q8B install ");
     else if (mode == NVME_PLAN_UPDATE) print(u"Q8B update ");
     else if (mode == NVME_PLAN_REPAIR) print(u"Q8B repair ");
+    else if (mode == NVME_PLAN_RESET) print(u"Q8B reset (erases Data on next boot) ");
     else print(u"Q8B update/repair ");
     hex_digest(approved);
     print(u"\r\n");
@@ -601,7 +613,7 @@ static EFI_STATUS wired(const struct q8b_recovery_disk *selected, UINT32 mode, i
     return result;
 }
 
-#ifndef Q8B_RECOVERY
+#ifndef QCOM_MACOS_RECOVERY
 /* UEFI Shell 2.x EFI_SHELL_PARAMETERS_PROTOCOL, first two fields. */
 static EFI_GUID shell_guid = {
     0x752f3136, 0x4e16, 0x4fdc, {0xa2, 0x2a, 0xe5, 0xf4, 0x68, 0x12, 0xf4, 0xca}
@@ -616,19 +628,19 @@ static EFI_STATUS run(EFI_HANDLE image) {
     TRY(bs->HandleProtocol(image, &shell_guid, (void **)&shell));
     struct nvme_shell_request request;
     if (!shell || !nvme_shell_parse(shell->argc, shell->argv, &request)) {
-        print(u"qcom_macos-installer.efi ufs|nvme [install|update|repair BOARD_IP HOST_IP DIGEST]\r\n"
+        print(u"QcomMacos-Installer.efi ufs|nvme [install|update|repair|reset BOARD_IP HOST_IP DIGEST]\r\n"
               u"Q8BNvmeInstall.efi [install|update BOARD_IP HOST_IP DIGEST] (J3 V1)\r\n");
         return EFI_INVALID_PARAMETER;
     }
-    struct q8b_recovery_disk selected = {0};
+    struct qcom_macos_recovery_disk selected = {0};
     TRY(probe_target(request.ufs, &selected));
     if (!request.mode) return EFI_SUCCESS;
     TRY(require_single_slot(0));
     return wired(&selected, request.mode, request.legacy, request.board, request.host, request.digest);
 }
 #else
-#ifdef Q8B_RECOVERY_RESET
-static EFI_STATUS reset_target(EFI_HANDLE image, struct q8b_recovery_disk *selected,
+#ifdef QCOM_MACOS_RECOVERY_RESET
+static EFI_STATUS reset_target(EFI_HANDLE image, struct qcom_macos_recovery_disk *selected,
                                EFI_FILE_PROTOCOL **marker) {
     EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
     TRY(bs->HandleProtocol(image, (EFI_GUID *)&gEfiLoadedImageProtocolGuid, (void **)&loaded));
@@ -653,23 +665,23 @@ static EFI_STATUS reset_target(EFI_HANDLE image, struct q8b_recovery_disk *selec
 }
 #endif
 
-#ifndef Q8B_RAM_FASTBOOT
+#ifndef QCOM_MACOS_RAM_FASTBOOT
 static EFI_STATUS run(EFI_HANDLE image, UINT32 *selected_mode, int *selected_source) {
     TRY(bs->SetWatchdogTimer(0, 0, 0, NULL));
     print(u"Q8B Recovery started\r\n");
-#ifndef Q8B_RECOVERY_RESET
-    print(q8b_slot_manager_machine_ready(system_table) ? u"Q8B A/B board identity present\r\n" :
+#ifndef QCOM_MACOS_RECOVERY_RESET
+    print(qcom_macos_slot_manager_machine_ready(system_table) ? u"Q8B A/B board identity present\r\n" :
                                                        u"Q8B A/B board identity unavailable\r\n");
 #endif
     for (;;) {
-        struct q8b_recovery_disk selected = {0};
-        struct q8b_recovery_choice choice;
-#ifndef Q8B_RECOVERY_RESET
-        struct q8b_recovery_disk ufs = {0};
+        struct qcom_macos_recovery_disk selected = {0};
+        struct qcom_macos_recovery_choice choice;
+#ifndef QCOM_MACOS_RECOVERY_RESET
+        struct qcom_macos_recovery_disk ufs = {0};
         EFI_STATUS ufs_status = probe_target(1, &ufs);
         EFI_STATUS status = probe_target(0, &selected);
         if (!ufs_status) {
-            int which = status ? 2 : q8b_recovery_select_disk(system_table, &selected, &ufs);
+            int which = status ? 2 : qcom_macos_recovery_select_disk(system_table, &selected, &ufs);
             if (which != 1 && which != 2) return EFI_SUCCESS;
             if (which == 2) {
                 /* The J3 probe replaced the active Block I/O handle. Reopen
@@ -692,7 +704,7 @@ static EFI_STATUS run(EFI_HANDLE image, UINT32 *selected_mode, int *selected_sou
         const struct recovery_identity initial = current_identity;
         struct recovery_io io = {target_handle, incoming, readback, blocks, flush_disk, revalidate,
                                  &initial};
-#ifdef Q8B_RECOVERY_RESET
+#ifdef QCOM_MACOS_RECOVERY_RESET
         if (marker) {
             status = recovery_cable(system_table, image, &marker, &selected, &io);
             if (marker) marker->Close(marker);
@@ -701,20 +713,20 @@ static EFI_STATUS run(EFI_HANDLE image, UINT32 *selected_mode, int *selected_sou
         }
 #endif
         if (!status) selected.installed = recovery_installed(bs, &selected, &io);
-#ifdef Q8B_RECOVERY_RESET
-        int local = status ? Q8B_RESET_BLOCKED : recovery_reset_probe(bs, image, &selected, &io);
+#ifdef QCOM_MACOS_RECOVERY_RESET
+        int local = status ? QCOM_MACOS_RESET_BLOCKED : recovery_reset_probe(bs, image, &selected, &io);
 #else
         int local = recovery_has_files(system_table, image, status ? NULL : &selected, &io);
 #endif
-        if (!q8b_recovery_menu(system_table, status ? NULL : &selected, local, &choice))
+        if (!qcom_macos_recovery_menu(system_table, status ? NULL : &selected, local, &choice))
             return EFI_DEVICE_ERROR;
-        if (choice.mode == Q8B_RECOVERY_EXIT) return EFI_SUCCESS;
-        if (choice.mode == Q8B_RECOVERY_PROBE) continue;
+        if (choice.mode == QCOM_MACOS_RECOVERY_EXIT) return EFI_SUCCESS;
+        if (choice.mode == QCOM_MACOS_RECOVERY_PROBE) continue;
         *selected_mode = choice.mode;
         *selected_source = local;
         if (status) return status;
         TRY(revalidate(&selected));
-#ifdef Q8B_RECOVERY_RESET
+#ifdef QCOM_MACOS_RECOVERY_RESET
         EFI_STATUS result = recovery_reset_data(system_table, image, choice.mode, local, &selected, &io);
         recovery_runtime_close();
         return result;
@@ -722,8 +734,8 @@ static EFI_STATUS run(EFI_HANDLE image, UINT32 *selected_mode, int *selected_sou
         int pending;
         TRY(pending_recovery(&pending));
         if (pending != selected.recovery_pending) return BOOT_LOG_MEDIA_CHANGED;
-        if (choice.mode == Q8B_RECOVERY_TCP_INSTALL || choice.mode == Q8B_RECOVERY_TCP_UPDATE) {
-            UINT32 mode = choice.mode == Q8B_RECOVERY_TCP_INSTALL ? NVME_PLAN_INSTALL : WIRED_UPDATE_OR_REPAIR;
+        if (choice.mode == QCOM_MACOS_RECOVERY_TCP_INSTALL || choice.mode == QCOM_MACOS_RECOVERY_TCP_UPDATE) {
+            UINT32 mode = choice.mode == QCOM_MACOS_RECOVERY_TCP_INSTALL ? NVME_PLAN_INSTALL : WIRED_UPDATE_OR_REPAIR;
             return wired(&selected, mode, 0, choice.local_ip, choice.peer_ip, choice.digest);
         }
         return recovery_local(system_table, image, choice.mode, &selected, &io);
@@ -741,14 +753,14 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     TRY(bs->AllocatePages(AllocateAnyPages, EfiLoaderData, pages, &address));
     incoming = (UINT8 *)(uintptr_t)address;
     readback = incoming + NVME_CHUNK;
-#ifdef Q8B_RAM_FASTBOOT
+#ifdef QCOM_MACOS_RAM_FASTBOOT
     const struct recovery_io io = {
         .buffer = incoming, .readback = readback, .transfer = blocks,
         .flush = flush_disk, .revalidate = revalidate, .identity = &current_identity,
     };
     EFI_STATUS result = ram_fastboot(system, &io, probe_target);
-#elif defined(Q8B_RECOVERY)
-    UINT32 mode = Q8B_RECOVERY_EXIT;
+#elif defined(QCOM_MACOS_RECOVERY)
+    UINT32 mode = QCOM_MACOS_RECOVERY_EXIT;
     int local = 0;
     EFI_STATUS result = run(image, &mode, &local);
 #else
@@ -758,8 +770,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
         if (staged[i].data) bs->FreePages((UINTN)staged[i].data, staged[i].pages);
     }
     bs->FreePages(address, pages);
-#if defined(Q8B_RECOVERY) && !defined(Q8B_RAM_FASTBOOT)
-    q8b_recovery_result(system, mode, local, result);
+#if defined(QCOM_MACOS_RECOVERY) && !defined(QCOM_MACOS_RAM_FASTBOOT)
+    qcom_macos_recovery_result(system, mode, local, result);
 #endif
     print(u"Q8B result ");
     number(result);

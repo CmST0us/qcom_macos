@@ -29,7 +29,7 @@ _DROPPED = re.compile(rb"\[Q8B\] apfs-dropped count=([1-9]\d{0,9})\n")
 _SERVICES = re.compile(rb"\[Q8B\] storage-services at_us=([1-9]\d{0,15}) events=(\d{1,2}) "
                        rb"container=(-1|0|1) volume=(-1|0|1) bsd=(-1|0|1) "
                        rb"acm=(-1|0|1) aks=(-1|0|1) fde=(-1|0|1) sep=(-1|0|1)\n")
-_ACCOUNT = re.compile(rb"(exec|exit): pid ([0-9]+) q8b-account\b")
+_ACCOUNT = re.compile(rb"(exec|exit): pid ([0-9]+) QcomMacosUser\b")
 _FILECACHE = re.compile(rb"\[ *\d+\.\d+\]: filecache_entry_invalidate: invalidating 0x[0-9a-f]{16}")
 # XNU sometimes appends the next event directly to the last TCP statistic.
 # Match the complete record, including the exact end of its hex flow ID.
@@ -161,7 +161,7 @@ def _snapshots(tag, timer, blob, header, messages, *, direct=False):
     account_status = None
     for now, ui, gop, adjacent in _samples(tag, timer, blob, header):
         ws, window, setup, chooser, finder, dock = graphics._session_pids(ui)
-        # q8b_ui_process publishes the raw wait status independently of the
+        # qcom_macos_ui_process publishes the raw wait status independently of the
         # text stream. Once done it must stay consistent for the whole boot.
         if ui.get("acctdone") == "1":
             observed = ui.get("acctstatus")

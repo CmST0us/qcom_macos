@@ -236,7 +236,7 @@ static EFI_STATUS boot_runtime(BOOLEAN ufs, UINT32 nsid, UINT64 attempt) {
     *cursor = 0;
 
     UNIXNU_LOADER_BOOT_REQUEST request = {
-        .Volume = runtime.volume.handle, .KernelPath = Q8B_KERNEL_PATH, .BootArgs = args,
+        .Volume = runtime.volume.handle, .KernelPath = QCOM_MACOS_KERNEL_PATH, .BootArgs = args,
         .Ramdisk = runtime.seed.data, .RamdiskSize = runtime.seed.length
     };
     EFI_STATUS status = runtime.loader->Boot(runtime.loader, &request);

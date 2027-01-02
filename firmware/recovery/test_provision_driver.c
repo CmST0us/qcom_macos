@@ -21,11 +21,11 @@ static int check_volume(EFI_FILE_PROTOCOL *root) {
         CHAR16 *path;
         const char *name;
     } files[] = {
-        {Q8B_KERNEL_PATH,                "KERNEL.BIN"},
-        {Q8B_KERNEL_PATH u".adt",        "TREE.ADT"},
-        {Q8B_KERNEL_PATH u".vroot",      "ROOT.BIN"},
-        {Q8B_KERNEL_PATH u".trustcache", "TRUST.BIN"},
-        {Q8B_KERNEL_PATH u".gpuaddon",   "ADDON.BIN"},
+        {QCOM_MACOS_KERNEL_PATH,                "KERNEL.BIN"},
+        {QCOM_MACOS_KERNEL_PATH u".adt",        "TREE.ADT"},
+        {QCOM_MACOS_KERNEL_PATH u".vroot",      "ROOT.BIN"},
+        {QCOM_MACOS_KERNEL_PATH u".trustcache", "TRUST.BIN"},
+        {QCOM_MACOS_KERNEL_PATH u".gpuaddon",   "ADDON.BIN"},
     };
     for (UINTN i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         EFI_FILE_PROTOCOL *file = NULL;
@@ -44,8 +44,8 @@ static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_RE
         !payload(request->Ramdisk, request->RamdiskSize, "DBRDISK1SEED.DBR") ||
         request->DeviceTree || request->DeviceTreeSize || request->Kexts || request->KextCount)
         return EFI_INVALID_PARAMETER;
-    for (UINTN i = 0; i < sizeof(Q8B_KERNEL_PATH) / sizeof(CHAR16); ++i)
-        if (request->KernelPath[i] != Q8B_KERNEL_PATH[i]) return EFI_INVALID_PARAMETER;
+    for (UINTN i = 0; i < sizeof(QCOM_MACOS_KERNEL_PATH) / sizeof(CHAR16); ++i)
+        if (request->KernelPath[i] != QCOM_MACOS_KERNEL_PATH[i]) return EFI_INVALID_PARAMETER;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *volume = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
     if (table->BootServices->HandleProtocol(request->Volume, (EFI_GUID *)&gEfiSimpleFileSystemProtocolGuid,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// check_q8b_layout.py extracts the patched NativeRamBlock methods. Only the
+// check_qcom_macos_layout.py extracts the patched NativeRamBlock methods. Only the
 // kernel environment and the medium are replaced for deterministic faults.
 #include "TrialHost.inc"
 #include "DirectDisk.h"
@@ -55,7 +55,7 @@ extern "C" {
 }
 
 constexpr uint64_t fullPages = 26806988;
-static_assert(persist::kQ8BDataPages == fullPages);
+static_assert(persist::kQcomMacosDataPages == fullPages);
 constexpr uint64_t legacyPages = 2621440;
 static struct Medium {
   uint64_t pages;

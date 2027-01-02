@@ -1,4 +1,4 @@
-"""Validate a Q8B Recovery release and preview or write one external USB disk.
+"""Validate a QcomMacos Recovery release and preview or write one external USB disk.
 
 Self-contained distribution module. The only writable targets come from the
 host inventory. Native discovery and locking are never replaced by file paths
@@ -26,7 +26,7 @@ from uuid import UUID, uuid5
 import zipfile
 import zlib
 
-from release_names import PREVIOUS_IMAGE, RECOVERY_IMAGES, USB_WRITER
+from release_names import PREVIOUS_NAMES, RECOVERY_IMAGES, USB_WRITER
 
 
 MANIFEST = "release.json"
@@ -124,7 +124,8 @@ def _manifest(raw, sums):
     _require((kind, mode) in (("minimal", "none"), ("rescue", "none"),
                               ("install", "prebuilt"), ("install", "on-board")), "Invalid Recovery kind or Data mode")
     image = data.get("image")
-    _require(image in (RECOVERY_IMAGES[kind], PREVIOUS_IMAGE), "Recovery filename does not match the image kind")
+    name = RECOVERY_IMAGES[kind]
+    _require(image in (name, *PREVIOUS_NAMES[name]), "Recovery filename does not match the image kind")
     size = data.get("bytes")
     _require(type(size) is int and 514 * MIB <= size <= (1 << 40) + 2 * MIB and size % MIB == 0,
              "Invalid Recovery size")
@@ -622,7 +623,7 @@ _WINDOWS_SCAN = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $protected = @(
-    foreach ($file in (ConvertFrom-Json $env:Q8B_USB_INPUTS)) {
+    foreach ($file in (ConvertFrom-Json $env:QCOM_MACOS_USB_INPUTS)) {
         $volume = Get-Volume -FilePath $file
         $part = @(Get-Partition -Volume $volume)
         if ($part.Count -ne 1 -or $null -eq $part[0].DiskNumber) { throw 'Cannot resolve input disk' }
@@ -672,7 +673,7 @@ def _powershell(command, **values):
 
 
 def _windows_disks(paths):
-    rows = json.loads(_powershell(_WINDOWS_SCAN, Q8B_USB_INPUTS=json.dumps([str(p) for p in paths])),
+    rows = json.loads(_powershell(_WINDOWS_SCAN, QCOM_MACOS_USB_INPUTS=json.dumps([str(p) for p in paths])),
                       object_pairs_hook=_unique)
     _require(isinstance(rows, list), "Missing Windows inventory")
     for row in rows:
@@ -686,10 +687,13 @@ def _windows_disks(paths):
                    (row["pnp"], row["parent"], row["arrival"]))
 
 
-def inventory(release):
+def inventory(release=None):
+    """List candidates before media selection. The writer supplies its verified release on every scan."""
     entry = Path(sys.argv[0]).resolve(strict=True)
     module = Path(getattr(__loader__, "archive", __file__)).resolve(strict=True)
-    paths = {*release.revisions, entry, module, Path(sys.executable).resolve(strict=True)}
+    paths = {entry, module, Path(sys.executable).resolve(strict=True)}
+    if release is not None:
+        paths.update(release.revisions)
     if sys.platform == "win32":
         return _usable(_windows_disks(paths))
     paths.add(Path.cwd())
@@ -778,11 +782,11 @@ class _WindowsDevice:
                  and struct.unpack_from("<II", self.ioctl(0x70050, 4096)) == (2, 0),
                  "Windows target must be the selected removable RAW disk without partitions")
         arrival = _powershell("$ErrorActionPreference='Stop'\n"
-                              "$present = @(Get-PnpDevice -PresentOnly -InstanceId $env:Q8B_USB_INSTANCE)\n"
+                              "$present = @(Get-PnpDevice -PresentOnly -InstanceId $env:QCOM_MACOS_USB_INSTANCE)\n"
                               "if ($present.Count -ne 1) {throw 'USB disconnected'}\n"
-                              "(Get-PnpDeviceProperty -InstanceId $env:Q8B_USB_INSTANCE "
+                              "(Get-PnpDeviceProperty -InstanceId $env:QCOM_MACOS_USB_INSTANCE "
                               "-KeyName DEVPKEY_Device_LastArrivalDate).Data.ToFileTimeUtc()",
-                              Q8B_USB_INSTANCE=disk.connection[0])
+                              QCOM_MACOS_USB_INSTANCE=disk.connection[0])
         _require(arrival == str(disk.connection[2]), "Windows USB reconnected")
 
     def transfer(self, offset, view, write):

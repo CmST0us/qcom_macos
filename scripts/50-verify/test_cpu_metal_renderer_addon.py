@@ -14,8 +14,8 @@ import resident_package_policy as policy  # noqa: E402
 
 ADDON = runpy.run_path(str(ROOT / "third_party/UniXNU/scripts/addon-add-dir.py"))
 CONTENTS = "GPUBundles/XnuCpuMetal.bundle/Contents/"
-PROGRAM = CONTENTS + "Helpers/q8b-renderd"
-LABEL = "org.unixnu.q8b.renderd"
+PROGRAM = CONTENTS + "Helpers/QcomMacosRender"
+LABEL = "org.unixnu.QcomMacos.renderd"
 PLIST = f"Library/LaunchDaemons/{LABEL}.plist"
 BACKEND = "/Library/" + CONTENTS + "Frameworks/libxnu_renderer.dylib"
 JIT = "com.apple.security.cs.allow-jit"
@@ -109,14 +109,14 @@ class CpuMetalRendererTests(unittest.TestCase):
                            ("RunAtLoad", 1), ("ThrottleInterval", 5.0), ("ProcessType", "Background"),
                            ("ProgramArguments", ["/Library/" + PROGRAM, "--worker"]),
                            ("ProgramArguments", ["/" + PROGRAM]), ("Program", "/other"),
-                           ("EnvironmentVariables", {"Q8B_TRIAL_CACHE": "1"})):
+                           ("EnvironmentVariables", {"QCOM_MACOS_TRIAL_CACHE": "1"})):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(SystemExit, "renderd launchd"):
                 policy.validate_renderer(*renderer_fixture(self.path, job={key: value}))
 
     def test_trial_cache_only_belongs_to_activation(self):
         from test_resident_package_policy import account_fixture, diagnostic_fixture
         activation = diagnostic_fixture(policy.BOOTLOG_JOB, policy.BOOTLOG_PROGRAM, login=False)
-        cache = {"EnvironmentVariables": {"Q8B_TRIAL_CACHE": "1"}}
+        cache = {"EnvironmentVariables": {"QCOM_MACOS_TRIAL_CACHE": "1"}}
         for mode, probes, expected, wrong in (("activation", activation, cache, None),
                                               ("login", account_fixture(), None, cache)):
             options = {mode: True, "require_renderer": True}

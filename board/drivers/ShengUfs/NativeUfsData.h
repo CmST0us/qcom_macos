@@ -5,25 +5,25 @@
 
 // SourceStorage holds the startup reference for the lifetime of this boot.
 static IOService *gNativeApfsDevice;
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
 class NativeUfsData;
 static NativeUfsData *gRecoveryDevice;
-extern "C" void q8b_recovery_shutdown (void);
+extern "C" void qcom_macos_recovery_shutdown (void);
 #endif
 
-extern "C" int native_q8b_apfs_active (void)
+extern "C" int native_qcom_macos_apfs_active (void)
 {
   return __atomic_load_n (&gNativeApfsDevice, __ATOMIC_ACQUIRE) != nullptr;
 }
 
 // Keep the kern_exec ABI for native Data above the RAM provider's 1 TiB
 // ceiling. Only ordinary boot publishes gNativeApfsDevice after GPT and NXSB.
-extern "C" int native_q8b_nvme_data_size_valid (uint64_t bytes)
+extern "C" int native_qcom_macos_nvme_data_size_valid (uint64_t bytes)
 {
-  if (!native_q8b_apfs_active () || !__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) ||
-      !gStoreGeometry.q8bV3 || !bytes || bytes % q8bV3::kBlockBytes) return 0;
-  if (!gNvme.active () && (!gHost.ready || gHost.poisoned || !q8bV3::validUfsGeometry ())) return 0;
-  return bytes / q8bV3::kBlockBytes == q8bV3::dataBlocks ();
+  if (!native_qcom_macos_apfs_active () || !__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) ||
+      !gStoreGeometry.qcomMacosV3 || !bytes || bytes % qcomMacosV3::kBlockBytes) return 0;
+  if (!gNvme.active () && (!gHost.ready || gHost.poisoned || !qcomMacosV3::validUfsGeometry ())) return 0;
+  return bytes / qcomMacosV3::kBlockBytes == qcomMacosV3::dataBlocks ();
 }
 
 class NativeUfsData : public IOBlockStorageDevice {
@@ -38,9 +38,9 @@ class NativeUfsData : public IOBlockStorageDevice {
   bool forceUnitAccess = false;
   enum class Flush { Sync, Stop, Complete };
   IOReturn flush (Flush purpose);
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   bool failed = false;
-  friend void q8b_recovery_shutdown (void);
+  friend void qcom_macos_recovery_shutdown (void);
   // RAM Data owns the normal persistence counters and mount callbacks.
   void nativeApfsError (uint32_t) { failed = true; }
 #endif
@@ -55,8 +55,8 @@ public:
   char *getProductString () override { return const_cast<char *> ("Q8B native APFS Data"); }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
   char *getAdditionalDeviceInfoString () override { return const_cast<char *> (gNvme.active () ? "NVMe macos-data" : "UFS LUN 0 macos-data"); }
-  IOReturn reportBlockSize (UInt64 *value) override { *value = q8bV3::kBlockBytes; return kIOReturnSuccess; }
-  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = q8bV3::dataBlocks () - 1; return kIOReturnSuccess; }
+  IOReturn reportBlockSize (UInt64 *value) override { *value = qcomMacosV3::kBlockBytes; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = qcomMacosV3::dataBlocks () - 1; return kIOReturnSuccess; }
   IOReturn reportMediaState (bool *present, bool *changed) override {
     *present = __atomic_load_n (&online, __ATOMIC_ACQUIRE);
     if (changed) *changed = false;
@@ -69,10 +69,10 @@ public:
   IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
   IOReturn doSynchronizeCache () override { return flush (Flush::Sync); }
   IOReturn doSynchronize (UInt64 block, UInt64 count, IOOptionBits) override {
-    if (block >= q8bV3::dataBlocks () || count > q8bV3::dataBlocks () - block) return kIOReturnBadArgument;
+    if (block >= qcomMacosV3::dataBlocks () || count > qcomMacosV3::dataBlocks () - block) return kIOReturnBadArgument;
     return flush (Flush::Sync);
   }
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   IOReturn setProperties (OSObject *properties) override;
 #endif
   IOReturn doAsyncReadWrite (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
@@ -81,21 +81,21 @@ OSDefineMetaClassAndStructors (NativeUfsData, IOBlockStorageDevice)
 
 bool NativeUfsData::start (IOService *provider)
 {
-  if (!OSDynamicCast (NativeUfs, provider) || native_q8b_apfs_active () ||
+  if (!OSDynamicCast (NativeUfs, provider) || native_qcom_macos_apfs_active () ||
       !IOBlockStorageDevice::start (provider)) return false;
   gate = IOLockAlloc ();
   if (gate && identifyInternalFlash (this)) {
     for (unsigned i = 0; i < kRegionSlots; ++i) {
-      stages[i] = static_cast<uint8_t *> (IOMallocAligned (kDataMax, q8bV3::kBlockBytes));
+      stages[i] = static_cast<uint8_t *> (IOMallocAligned (kDataMax, qcomMacosV3::kBlockBytes));
       if (!stages[i]) break;
       allocated |= 1U << i;
     }
   }
   const char *failure = allocated ? openNativeApfs (stages[0]) : "Data resources unavailable";
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   if (!failure && (!setProperty ("autodiskmount", kOSBooleanFalse) ||
-                   !setProperty ("Q8BRecoveryFirstBlock", q8bV3::kDataFirst, 64) ||
-                   !setProperty ("Q8BRecoveryBlockCount", q8bV3::dataBlocks (), 64) ||
+                   !setProperty ("Q8BRecoveryFirstBlock", qcomMacosV3::kDataFirst, 64) ||
+                   !setProperty ("Q8BRecoveryBlockCount", qcomMacosV3::dataBlocks (), 64) ||
                    !setProperty ("Q8BRecoveryInitialize", kOSBooleanTrue))) failure = "Recovery grant publication";
 #endif
   if (failure) {
@@ -116,7 +116,7 @@ bool NativeUfsData::start (IOService *provider)
   IOLockLock (gate);
   const bool published = online && !isInactive () && (getState () & kIOServiceRegisteredState);
   if (published) {
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
     __atomic_store_n (&gRecoveryDevice, this, __ATOMIC_RELEASE);
 #else
     // Matching may already have issued I/O. Keep any failure it reported.
@@ -131,15 +131,15 @@ bool NativeUfsData::start (IOService *provider)
     return false;
   }
   IOLog ("Q8B native APFS Data: first=%llu blocks=%llu block-size=%u fua=%u\n",
-         q8bV3::kDataFirst, q8bV3::dataBlocks (), q8bV3::kBlockBytes, forceUnitAccess ? 1U : 0U);
+         qcomMacosV3::kDataFirst, qcomMacosV3::dataBlocks (), qcomMacosV3::kBlockBytes, forceUnitAccess ? 1U : 0U);
   return true;
 }
 
 IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                          IOStorageAttributes *attributes, IOStorageCompletion *completion)
 {
-  if (!buffer || !completion || !completion->action || !count || block >= q8bV3::dataBlocks () ||
-      count > q8bV3::dataBlocks () - block || buffer->getLength () < count * q8bV3::kBlockBytes ||
+  if (!buffer || !completion || !completion->action || !count || block >= qcomMacosV3::dataBlocks () ||
+      count > qcomMacosV3::dataBlocks () - block || buffer->getLength () < count * qcomMacosV3::kBlockBytes ||
       (buffer->getDirection () != kIODirectionIn && buffer->getDirection () != kIODirectionOut))
     return kIOReturnBadArgument;
   if (!gate) return kIOReturnNotReady;
@@ -150,9 +150,9 @@ IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 blo
     return kIOReturnNotReady;
   }
   const unsigned index = static_cast<unsigned> (__builtin_ctz (available));
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   if (buffer->getDirection () == kIODirectionOut && !gStoreOpen && !failed) {
-    if (!q8bRecovery::enableWrites (stages[index])) failed = true;
+    if (!qcomMacosRecovery::enableWrites (stages[index])) failed = true;
   }
   if (failed) {
     IOLockUnlock (gate);
@@ -174,7 +174,7 @@ IOReturn NativeUfsData::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 blo
   return kIOReturnSuccess;
 }
 
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
 IOReturn NativeUfsData::setProperties (OSObject *properties)
 {
   if (IOUserClient::clientHasPrivilege (current_task (), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
@@ -183,8 +183,8 @@ IOReturn NativeUfsData::setProperties (OSObject *properties)
   if (!request || request->getCount () != 1) return kIOReturnBadArgument;
   const bool abort = request->getObject ("Q8BRecoveryAbort") != nullptr;
   auto *job = OSDynamicCast (OSNumber, request->getObject (abort ? "Q8BRecoveryAbort" : "Q8BRecoveryComplete"));
-  if (!job || job->numberOfBits () != 64 || !q8bRecovery::boot.attempt ||
-      job->unsigned64BitValue () != q8bRecovery::boot.attempt) return kIOReturnNotPermitted;
+  if (!job || job->numberOfBits () != 64 || !qcomMacosRecovery::boot.attempt ||
+      job->unsigned64BitValue () != qcomMacosRecovery::boot.attempt) return kIOReturnNotPermitted;
   return flush (abort ? Flush::Stop : Flush::Complete);
 }
 #endif
@@ -194,7 +194,7 @@ IOReturn NativeUfsData::flush (Flush purpose)
   if (!gate) return kIOReturnNotReady;
   const bool stopping = purpose != Flush::Sync;
   IOLockLock (gate);
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   if (purpose == Flush::Complete && (!online || isInactive () ||
       __atomic_load_n (&gRecoveryDevice, __ATOMIC_ACQUIRE) != this)) {
     IOLockUnlock (gate);
@@ -210,8 +210,8 @@ IOReturn NativeUfsData::flush (Flush purpose)
     // last flush and window closure. All borrowed stages have returned.
     const bool serialize = (kRecoveryStorage || gNvme.active ()) && !gHostPanic;
     if (serialize) IOLockLock (gStoreGptLock);
-#if __has_include(<Q8BRecoveryBuild.h>)
-    if (serialize && q8bRecovery::flushTarget ()) {
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+    if (serialize && qcomMacosRecovery::flushTarget ()) {
 #else
     if (!gHostPanic && native_ufs_store_sync ()) {
       __atomic_fetch_add (&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
@@ -223,7 +223,7 @@ IOReturn NativeUfsData::flush (Flush purpose)
     }
     if (stopping) {
       __atomic_store_n (&online, false, __ATOMIC_RELEASE);
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
       const bool writable = gStoreOpen;
       __atomic_store_n (&gRecoveryDevice, static_cast<NativeUfsData *> (nullptr), __ATOMIC_RELEASE);
 #else
@@ -231,8 +231,8 @@ IOReturn NativeUfsData::flush (Flush purpose)
       if (native_data_persist_state == 2) __atomic_store_n (&native_data_persist_state, 0, __ATOMIC_RELEASE);
 #endif
       closeNativeApfs ();
-#if __has_include(<Q8BRecoveryBuild.h>)
-      if (purpose == Flush::Complete && (!writable || failed || isInactive () || !q8bRecovery::confirm (stages[0])))
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+      if (purpose == Flush::Complete && (!writable || failed || isInactive () || !qcomMacosRecovery::confirm (stages[0])))
         status = kIOReturnIOError;
 #endif
     }
@@ -240,7 +240,7 @@ IOReturn NativeUfsData::flush (Flush purpose)
   }
   IOLockWakeup (gate, &available, false);
   IOLockUnlock (gate);
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   if (stopping) removeProperty ("Q8BRecoveryInitialize");
 #endif
   return status;
@@ -252,11 +252,11 @@ void NativeUfsData::stop (IOService *provider)
   IOBlockStorageDevice::stop (provider);
 }
 
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
 // Called from the RAM disk's clean reboot and power-off hook. Stop never
 // synthesizes a completion receipt. A concurrent confirmation owns the GPT
 // lock through its last readback, even after unpublishing the target.
-extern "C" void q8b_recovery_shutdown (void)
+extern "C" void qcom_macos_recovery_shutdown (void)
 {
   if (gHostPanic || !__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) || !gStoreGptLock) return;
   NativeUfsData *disk = __atomic_load_n (&gRecoveryDevice, __ATOMIC_ACQUIRE);
@@ -264,8 +264,8 @@ extern "C" void q8b_recovery_shutdown (void)
   IOLockLock (gStoreGptLock);
   // The GPT-only trial and a sealed target also need a final controller flush.
   if (!gStoreOpen && !gLogOpen) {
-    const bool flushed = q8bRecovery::flushTarget ();
-    if (flushed && gNvme.active ()) q8b_nvme_arm_shutdown ();
+    const bool flushed = qcomMacosRecovery::flushTarget ();
+    if (flushed && gNvme.active ()) qcom_macos_nvme_arm_shutdown ();
   }
   IOLockUnlock (gStoreGptLock);
 }
@@ -273,7 +273,7 @@ extern "C" void q8b_recovery_shutdown (void)
 
 // Reboot must drain outstanding Data commands through the same barrier
 // as filesystem sync. A stopped device has already drained its commands.
-extern "C" int native_q8b_apfs_sync (void)
+extern "C" int native_qcom_macos_apfs_sync (void)
 {
   IOService *disk = __atomic_load_n (&gNativeApfsDevice, __ATOMIC_ACQUIRE);
   return disk && static_cast<NativeUfsData *> (disk)->doSynchronizeCache () == kIOReturnSuccess;
@@ -302,7 +302,7 @@ static bool onNativeApfsDevice (IOService *media, IOService *disk)
   return false;
 }
 
-extern "C" int native_q8b_apfs_volume (dev_t *device, char *path, size_t size, uint64_t *bytes)
+extern "C" int native_qcom_macos_apfs_volume (dev_t *device, char *path, size_t size, uint64_t *bytes)
 {
   if (device) *device = NODEV;
   if (path && size) path[0] = 0;
@@ -350,6 +350,6 @@ extern "C" int native_q8b_apfs_volume (dev_t *device, char *path, size_t size, u
       __atomic_load_n (&gNativeApfsDevice, __ATOMIC_ACQUIRE) != disk) return 0;
   snprintf (path, size, "/dev/%s", leaf);
   *device = candidate;
-  *bytes = q8bV3::dataBlocks () * q8bV3::kBlockBytes;
+  *bytes = qcomMacosV3::dataBlocks () * qcomMacosV3::kBlockBytes;
   return 1;
 }

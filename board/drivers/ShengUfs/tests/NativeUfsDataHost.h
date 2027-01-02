@@ -101,7 +101,7 @@ struct OSNumber : OSObject {
   uint64_t unsigned64BitValue () const { return value; }
   uint32_t unsigned32BitValue () const { return static_cast<uint32_t> (value); }
 };
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
 constexpr IOReturn kIOReturnNotPrivileged = 0xe00002c1, kIOReturnNotPermitted = 0xe00002e2;
 static bool administrator = true;
 static void *current_task () { return &administrator; }
@@ -127,7 +127,7 @@ struct IORegistryEntry : OSObject {
   bool metaCast (const char *name) const { return name == type || (media && !strcmp (name, "IOMedia")); }
   IORegistryEntry *copyParentEntry (unsigned) { return parent; }
   OSObject *copyProperty (const char *key) { return properties[key]; }
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   std::map<std::string, OSNumber> numbers;
   bool setProperty (const char *key, OSObject *value) { properties[key] = value; return true; }
   bool setProperty (const char *key, UInt64 value, unsigned bits) {

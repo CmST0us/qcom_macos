@@ -1,5 +1,5 @@
-#ifndef Q8B_FB_BOOT_IMAGE_H
-#define Q8B_FB_BOOT_IMAGE_H
+#ifndef QCOM_MACOS_FB_BOOT_IMAGE_H
+#define QCOM_MACOS_FB_BOOT_IMAGE_H
 
 #include <stddef.h>
 #include <stdint.h>

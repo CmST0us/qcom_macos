@@ -1,5 +1,5 @@
-#ifndef Q8B_NVME_TCP_H
-#define Q8B_NVME_TCP_H
+#ifndef QCOM_MACOS_NVME_TCP_H
+#define QCOM_MACOS_NVME_TCP_H
 
 #include "../fastboot/fb_uefi_ext.h"
 

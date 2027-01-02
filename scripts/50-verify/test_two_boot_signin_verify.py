@@ -32,7 +32,7 @@ RAM_STORE = ("[data]\nD st=0 hdr=9 gpt=ff/ff lba=0 pres=0 ld=0 wr=0 cm=0 er=0 pa
 SUMMARY = b"[Q8B] loginlog status=0 up=90 scanned=0 count=0 od=0 host=0 agent=0 login=0\n"
 SUCCESS = (b"[Q8B] loginlog status=0 up=63 scanned=1 count=1 od=0 host=0 agent=0 login=1\n"
            b"[Q8B] loginlog pid=217 kind=20 code=0 n=1 first=57 last=57\n")
-ACCOUNT = b"exec: pid 251 q8b-account\nexit: pid 251 q8b-account status "
+ACCOUNT = b"exec: pid 251 QcomMacosUser\nexit: pid 251 QcomMacosUser status "
 PRESET_LOGIN = DIRECT_MESSAGES + ACCOUNT + b"0x1100\n"
 
 
@@ -152,11 +152,11 @@ class SigninPairTests(unittest.TestCase):
         session(False)
         for first, status in ((True, b"0x1200"), (False, b"0"), (False, b"0x1209"),
                               (False, b"0x1100"), (True, b"0x1100"), (True, b"0x9")):
-            with self.subTest(first=first, status=status), self.assertRaisesRegex(ValueError, "q8b-account"):
+            with self.subTest(first=first, status=status), self.assertRaisesRegex(ValueError, "QcomMacosUser"):
                 session(first, messages=ACCOUNT + status + b"\n" + SUMMARY)
         good = ACCOUNT + b"0x1200\n"
         for bad in (good.rstrip(), good * 2, good.replace(b"exit: pid 251", b"exit: pid 252"), b""):
-            with self.assertRaisesRegex(ValueError, "q8b-account"):
+            with self.assertRaisesRegex(ValueError, "QcomMacosUser"):
                 session(False, messages=SUMMARY + bad)
 
     def test_setup_must_precede_desktop_and_be_absent_on_resume(self):
@@ -377,7 +377,7 @@ class SnapshotPairTests(unittest.TestCase):
             session(first, snapshot=True)
             session(first, snapshot=True, messages=PRESET_LOGIN + SUCCESS)
             for status in (b"0", b"0x1200", b"0x1109"):
-                with self.subTest(first=first, status=status), self.assertRaisesRegex(ValueError, "q8b-account"):
+                with self.subTest(first=first, status=status), self.assertRaisesRegex(ValueError, "QcomMacosUser"):
                     session(first, snapshot=True, messages=DIRECT_MESSAGES + ACCOUNT + status + b"\n" + SUMMARY)
             for rows in ((*SLOTS, DESKTOP), DIRECT, (*DIRECT[:3], DESKTOP)):
                 with self.assertRaises(ValueError):
@@ -464,7 +464,7 @@ def write_capture(root, index, *, snapshot=False):
                 b"[Event: init-with-data-volume] Doing boot task\n"
                 b"exit: pid 3 apfs_boot_util status 0\nexit: pid 4 apfs_boot_util status 0\n"
                 b"owner Data: GPU addon 16 files, 0 written, 16 same, 0 failed (0); "
-                b"GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 200 q8b-renderd\n")
+                b"GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 200 QcomMacosRender\n")
     if snapshot:
         result = info["snapshot_result"]
         source = result["source_tag"]
@@ -604,13 +604,13 @@ class SigninIntegrationTests(unittest.TestCase):
         check = runpy.run_path(str(signin.VERIFY))["check_login_runtime"]
         row = "A files=16 wr=4 same=12 fail=0 err=0 mount=5/0"
         events = ("owner Data: GPU addon 16 files, 4 written, 12 same, 0 failed (0); "
-                  "GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 249 q8b-renderd\n")
+                  "GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 249 QcomMacosRender\n")
         with redirect_stdout(StringIO()):
             check(row, events, 16)
         for field in ("wr=4", "same=12", "fail=0", "err=0", "mount=5/0"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 check(row.replace(field, field + "1"), events, 16)
-        for missing in ("protected 41 (0)", "q8b-renderd", "12 same"):
+        for missing in ("protected 41 (0)", "QcomMacosRender", "12 same"):
             with self.subTest(missing=missing), self.assertRaises(ValueError):
                 check(row, events.replace(missing, ""), 16)
 

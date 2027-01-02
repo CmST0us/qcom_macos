@@ -9,9 +9,9 @@ import re
 import sys
 import tempfile
 
-import q8b_edl
+import qcom_macos_edl
 from nvme_layout import NvmeLayout
-from q8b_edl import FirehoseError, FirehoseSession, _receipt, _unique
+from qcom_macos_edl import FirehoseError, FirehoseSession, _receipt, _unique
 from storage_geometry import NativeGeometry, ufs_layout_from_probe
 
 
@@ -90,7 +90,7 @@ class ProbedFirehose(FirehoseSession):
         args = [self._edl, "--loader", self._loader, *self._memory_args,
                 "--vid", "05c6", "--pid", "9008", "reset"]
         self._failed = True  # Reset ends the session, including when its outcome is uncertain.
-        output = q8b_edl._run(args, 60, pass_fds=(self._lock,))
+        output = qcom_macos_edl._run(args, 60, pass_fds=(self._lock,))
         if re.search(rb"\[ERROR\]|DEVPRG LOG: ERROR|\bNA(?:C)?K(?:ed)?\b", output, re.I):
             raise FirehoseError("EDL reset failed after verified installation")
         self._reset_sent = True
@@ -171,7 +171,7 @@ def deployment_session(storage, edl, loader, location, work):
     if storage not in ("ufs", "nvme"):
         raise ValueError("Expected nvme or ufs")
     if location is None:
-        location, _ = q8b_edl._device(None)
+        location, _ = qcom_macos_edl._device(None)
     if sys.platform == "darwin" and isinstance(location, str):
         location = int(location, 0)
     transport = NvmeFirehose if storage == "nvme" else UfsFirehose

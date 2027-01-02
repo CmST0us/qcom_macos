@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import resident_package_policy
+from release_names import ESP_APPLICATIONS
 from artifact_publish import media_writer, publication, write_receipt
 from board_config import LEGACY_RESIDENT, RESIDENT, RESIDENT_NAME, parse_kv_config
 from ufs_layout import ALIGN, BLOCK, DATA_IMAGE, EARLY_LOG, LAYOUT_VERSION, OVERLAY_FIELDS
@@ -30,30 +31,30 @@ def sha256_file(path: Path) -> str:
 
 
 def validate_adreno_layout(cfg):
-    if cfg.get("Q8B_TARGET_NAME") == RESIDENT_NAME:
-        expected = dict(Q8B_TARGET_NAME=RESIDENT_NAME, Q8B_FLASH_LAYOUT="standalone",
-                        Q8B_BOOT_PROFILE="adreno-metal", Q8B_BOOT_MODE="auto",
-                        Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0")
+    if cfg.get("QCOM_MACOS_TARGET_NAME") == RESIDENT_NAME:
+        expected = dict(QCOM_MACOS_TARGET_NAME=RESIDENT_NAME, QCOM_MACOS_FLASH_LAYOUT="standalone",
+                        QCOM_MACOS_BOOT_PROFILE="adreno-metal", QCOM_MACOS_BOOT_MODE="auto",
+                        QCOM_MACOS_ESP_SIZE_MIB="512", QCOM_MACOS_WANT_DATA_RAMDISK="0")
         if any(cfg.get(key) != value for key, value in expected.items()):
             raise SystemExit("The resident Adreno profile requires a standalone 512 MiB ESP and native APFS")
         return
     from legacy_ufs import FULL
-    expected = dict(Q8B_BOOT_PROFILE="adreno-metal", Q8B_TARGET_NAME="q8b-macos27-edl-adreno",
-                    Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto", Q8B_FLASH_METHOD="edl",
-                    Q8B_UFS_LAYOUT=str(LAYOUT_VERSION), Q8B_WANT_DATA_RAMDISK="0", Q8B_SECTOR_SIZE=str(BLOCK),
-                    Q8B_LUN0_TOTAL_SECTORS=str(FULL.total), Q8B_BOOTLOG_BLOCKS=str(FULL.log_blocks),
-                    Q8B_EARLYLOG_START_LBA=str(EARLY_LOG), Q8B_EARLYLOG_COUNT=str(ALIGN - EARLY_LOG),
-                    Q8B_EFI_FIRST_LBA=str(ALIGN), Q8B_EFI_LAST_LBA=str(FULL.system_first - 1),
-                    Q8B_ESP_SIZE_MIB=str(FULL.efi_blocks // ALIGN),
-                    Q8B_USERDATA_FIRST_LBA=str(FULL.system_first), Q8B_USERDATA_LAST_LBA=str(FULL.total - ALIGN - 1),
-                    Q8B_USERDATA_BLOCKS=str(FULL.total - ALIGN - FULL.system_first))
+    expected = dict(QCOM_MACOS_BOOT_PROFILE="adreno-metal", QCOM_MACOS_TARGET_NAME="radxa-q8b-macos27-edl-adreno",
+                    QCOM_MACOS_FLASH_LAYOUT="standalone", QCOM_MACOS_BOOT_MODE="auto", QCOM_MACOS_FLASH_METHOD="edl",
+                    QCOM_MACOS_UFS_LAYOUT=str(LAYOUT_VERSION), QCOM_MACOS_WANT_DATA_RAMDISK="0", QCOM_MACOS_SECTOR_SIZE=str(BLOCK),
+                    QCOM_MACOS_LUN0_TOTAL_SECTORS=str(FULL.total), QCOM_MACOS_BOOTLOG_BLOCKS=str(FULL.log_blocks),
+                    QCOM_MACOS_EARLYLOG_START_LBA=str(EARLY_LOG), QCOM_MACOS_EARLYLOG_COUNT=str(ALIGN - EARLY_LOG),
+                    QCOM_MACOS_EFI_FIRST_LBA=str(ALIGN), QCOM_MACOS_EFI_LAST_LBA=str(FULL.system_first - 1),
+                    QCOM_MACOS_ESP_SIZE_MIB=str(FULL.efi_blocks // ALIGN),
+                    QCOM_MACOS_USERDATA_FIRST_LBA=str(FULL.system_first), QCOM_MACOS_USERDATA_LAST_LBA=str(FULL.total - ALIGN - 1),
+                    QCOM_MACOS_USERDATA_BLOCKS=str(FULL.total - ALIGN - FULL.system_first))
     if any(cfg.get(key) != value for key, value in expected.items()):
         raise SystemExit("adreno-metal requires the standalone Q8B LUN 0 APFS layout and auto boot")
 
 
 def image_config(path, dpu_mode):
     cfg = parse_kv_config(path)
-    native = cfg["Q8B_BOOT_PROFILE"] == "adreno-metal"
+    native = cfg["QCOM_MACOS_BOOT_PROFILE"] == "adreno-metal"
     resident_package_policy.validate_dpu_mode(dpu_mode, native=native)
     if dpu_mode and path.name not in (RESIDENT, LEGACY_RESIDENT):
         raise SystemExit(f"DPU_MODE={dpu_mode} requires {RESIDENT} or {LEGACY_RESIDENT}")
@@ -278,11 +279,11 @@ def build_esp(args, work=None):
 
 def assemble_esp(args, work):
     cfg = image_config(args.config, args.dpu)
-    profile = cfg["Q8B_BOOT_PROFILE"]
+    profile = cfg["QCOM_MACOS_BOOT_PROFILE"]
     resident = profile in resident_package_policy.RESIDENT_PROFILES
     native = profile == "adreno-metal"
     nvme = getattr(args, "nvme", False)
-    auto = cfg.get("Q8B_TARGET_NAME") == RESIDENT_NAME or getattr(args, "auto_storage", False)
+    auto = cfg.get("QCOM_MACOS_TARGET_NAME") == RESIDENT_NAME or getattr(args, "auto_storage", False)
     if auto and nvme:
         raise SystemExit("The resident board selects storage from the ESP at boot")
     if (auto or nvme) and not native:
@@ -291,20 +292,20 @@ def assemble_esp(args, work):
         raise SystemExit("--auto-storage requires USB Fastboot rescue files via --usb-dir")
     if args.video and not native:
         raise SystemExit("--video requires adreno-metal")
-    esp_mib = int(cfg["Q8B_ESP_SIZE_MIB"])
-    boot_mode = cfg["Q8B_BOOT_MODE"]
-    sector_size = int(cfg.get("Q8B_SECTOR_SIZE", BLOCK))
+    esp_mib = int(cfg["QCOM_MACOS_ESP_SIZE_MIB"])
+    boot_mode = cfg["QCOM_MACOS_BOOT_MODE"]
+    sector_size = int(cfg.get("QCOM_MACOS_SECTOR_SIZE", BLOCK))
     esp_bytes = esp_mib * 1024 * 1024
     if esp_bytes % sector_size != 0:
         raise SystemExit(f"ESP size {esp_bytes} not aligned to {sector_size}")
 
-    q8b_start = args.firmware_dir / "Q8BStart.efi"
+    qcom_macos_start = args.firmware_dir / "QcomMacosStart.efi"
     darwin_boot = args.firmware_dir / "DarwinBoot.efi"
-    if not q8b_start.is_file():
-        raise SystemExit(f"missing {q8b_start}")
+    if not qcom_macos_start.is_file():
+        raise SystemExit(f"missing {qcom_macos_start}")
     if not darwin_boot.is_file():
         raise SystemExit(f"missing {darwin_boot}")
-    persistent = native or cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    persistent = native or cfg.get("QCOM_MACOS_WANT_DATA_RAMDISK") == "1"
     staged, manifest, flag_name = read_stage(args.stage_dir, profile, boot_mode, persistent=persistent, native=native)
     if not native and any(word.partition(b"=")[0] in (b"q8b-dpu", b"vmm-hide", b"q8b-apfs",
                                                      b"q8b-disk", b"q8b-nvme", b"q8b-nsid")
@@ -316,13 +317,13 @@ def assemble_esp(args, work):
         resident_package_policy.validate_sidecars(staged["kernel.macho.gpuaddon"], staged["kernel.macho.trustcache"])
     if args.usb_host and not resident:
         raise SystemExit("USB host requires a standalone graphics image")
-    if resident and (not persistent or boot_mode != "auto" or cfg["Q8B_FLASH_LAYOUT"] != "standalone"):
+    if resident and (not persistent or boot_mode != "auto" or cfg["QCOM_MACOS_FLASH_LAYOUT"] != "standalone"):
         raise SystemExit("Resident graphics require standalone auto boot with persistent Data")
     if native:
         graphics = adreno_stage_metadata(staged, manifest, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
         if auto or nvme:
             marker = AUTO_STORAGE_MARKER if auto else b"[Q8BStart] NVMe nsid="
-            if marker not in q8b_start.read_bytes():
+            if marker not in qcom_macos_start.read_bytes():
                 raise SystemExit(f"Rebuild Q8BStart with support for {marker.decode()}")
             # The shared stage has no transport selector. Bind only the private FAT copy.
             selector = resident_package_policy.AUTO_DISK_ARG if auto else resident_package_policy.NVME_ARG
@@ -355,20 +356,19 @@ def assemble_esp(args, work):
 
     # In standalone auto mode, Q8BStart.efi IS \EFI\BOOT\BOOTAA64.EFI
     if boot_mode == "auto":
-        run_mtools(["mcopy", "-i", str(tmp_img), str(q8b_start), "::/EFI/BOOT/BOOTAA64.EFI"])
-    q8b_fastboot = args.firmware_dir / "Q8BFastboot.efi"
-    if cfg.get("Q8B_FLASH_LAYOUT") == "standalone" and (not q8b_fastboot.is_file() or not q8b_fastboot.stat().st_size):
-        raise SystemExit(f"missing required standalone fastboot image: {q8b_fastboot}")
+        run_mtools(["mcopy", "-i", str(tmp_img), str(qcom_macos_start), "::/EFI/BOOT/BOOTAA64.EFI"])
+    qcom_macos_fastboot = args.firmware_dir / "QcomMacosFastboot.efi"
+    if cfg.get("QCOM_MACOS_FLASH_LAYOUT") == "standalone" and (not qcom_macos_fastboot.is_file() or not qcom_macos_fastboot.stat().st_size):
+        raise SystemExit(f"missing required standalone fastboot image: {qcom_macos_fastboot}")
 
-    run_mtools(["mcopy", "-i", str(tmp_img), str(q8b_start), "::/EFI/Q8B/Q8BStart.efi"])
     if args.usb_dir:
         for name in USB_RESCUE:
             source = args.usb_dir / name
             if not source.is_file() or not source.stat().st_size:
                 raise SystemExit(f"Missing or empty USB Fastboot rescue file: {source}")
             run_mtools(["mcopy", "-i", str(tmp_img), str(source), f"::/EFI/Q8B/{name}"])
-    for opt_efi in ("Q8BFastboot.efi", "Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi"):
-        p = args.firmware_dir / opt_efi
+    for host_name, opt_efi in ESP_APPLICATIONS.items():
+        p = args.firmware_dir / host_name
         if p.is_file():
             run_mtools(["mcopy", "-i", str(tmp_img), str(p), f"::/EFI/Q8B/{opt_efi}"])
 

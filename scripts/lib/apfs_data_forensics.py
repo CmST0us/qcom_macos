@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "third_party/UniXNU/drivers/DarwinBoot/Test"))
 from packed_ramdisk import PAGE, regions, seed_identity  # noqa: E402
 
 UI_PROCESSES = ("WindowServer", "loginwindow", "Language Chooser", "Setup Assistant",
-                "Finder", "Dock", "SystemUIServer", "q8b-renderd")
+                "Finder", "Dock", "SystemUIServer", "QcomMacosRender")
 UI_EVENTS = re.compile(
     r"Q8B|XnuCpuMetal|q8b\.renderd|Metal device|compositor|renderer|GPU reset|"
     r"HID service|IOHID|Bluetooth Setup|keyboard (?!focus)|mouse|pointer device|"
@@ -140,7 +140,7 @@ def diagnose(out, header, trial, adb, start, check_header):
         raise SystemExit("APFS and the unified log reader require macOS")
     if (out / "store.bin").read_bytes() != header:
         raise SystemExit("Board Data has advanced since this capture")
-    seed = Path(os.environ.get("Q8B_DATA_RAMDISK") or ROOT / "dl/q8b-data-seed/data.dbr")
+    seed = Path(os.environ.get("QCOM_MACOS_DATA_RAMDISK") or ROOT / "dl/q8b-data-seed/data.dbr")
     directory = ROOT / "build/cpu-metal"
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as work:

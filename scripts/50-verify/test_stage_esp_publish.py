@@ -22,7 +22,7 @@ class StageEspTests(unittest.TestCase):
         self.metadata = self.image.with_suffix(".json")
         self.kernel = self.root / "kernel"
         self.kernel.write_bytes(b"first kernel")
-        for name in ("policy", "trust", "seed", "Q8BStart.efi", "DarwinBoot.efi", "Q8BFastboot.efi"):
+        for name in ("policy", "trust", "seed", "QcomMacosStart.efi", "DarwinBoot.efi", "QcomMacosFastboot.efi"):
             (self.root / name).write_bytes(name.encode())
         self.enterContext(redirect_stdout(io.StringIO()))
         board = {"payload": {"adt": {"packed_data_ramdisk": True}}}
@@ -47,8 +47,8 @@ class StageEspTests(unittest.TestCase):
         return json.loads((self.stage / "manifest.json").read_bytes())
 
     def build_image(self):
-        config = stage.REPO_ROOT / "configs/q8b_macos27_edl_standalone_defconfig"
-        cfg = dict(esp.image_config(config, 0), Q8B_ESP_SIZE_MIB="40")
+        config = stage.REPO_ROOT / "configs/radxa_q8b_macos27_edl_standalone_defconfig"
+        cfg = dict(esp.image_config(config, 0), QCOM_MACOS_ESP_SIZE_MIB="40")
         args = ["mk_esp_image.py", "--config", str(config), "--firmware-dir", str(self.root),
                 "--stage-dir", str(self.stage), "--out", str(self.image)]
         with patch.object(esp, "image_config", return_value=cfg), patch.object(sys, "argv", args):
@@ -69,12 +69,12 @@ class StageEspTests(unittest.TestCase):
         with patch.object(stage.devicetree, "generate", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.payload(mode="oneshot")
         assert_stage_preserved(self, self.stage, previous)
-        write = Path.write_text
+        write = Path.write_bytes
 
         def truncate(path, data, **kwargs):
-            return write(path, "{" if path.name == "manifest.json" else data, **kwargs)
+            return write(path, b"{" if path.name == "manifest.json" else data, **kwargs)
 
-        with patch.object(Path, "write_text", truncate), self.assertRaisesRegex(OSError, "readback"):
+        with patch.object(Path, "write_bytes", truncate), self.assertRaisesRegex(OSError, "readback"):
             self.payload()
         assert_stage_preserved(self, self.stage, previous)
         self.kernel.unlink()

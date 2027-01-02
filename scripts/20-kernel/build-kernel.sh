@@ -9,7 +9,7 @@ log "构建 Q8B XNU 12377.121.6 内核与预链接镜像"
 out="$UNIXNU_DIR/out"
 source "$SCRIPTS_DIR/20-kernel/kernel-workspace.sh"
 opts=(-D "$BOARD_DIR" --out "$out" --local-module "driver:RamBlock=$BUILD_DIR/data-boot/RamBlock")
-"${unixnu[@]}" defconfig q8b_macos_defconfig "${opts[@]}"
+"${unixnu[@]}" defconfig RadxaQ8B_macos_defconfig "${opts[@]}"
 "${unixnu[@]}" build kernel "${opts[@]}" --kernelcache "$KERNELCACHE"
 
 PRELINK_LOG="$UNIXNU_WORK/logs/prelink.log"

@@ -30,7 +30,7 @@ static enum request boot_request(EFI_SYSTEM_TABLE *system) {
     EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input = system->ConIn;
     EFI_BOOT_SERVICES *bs = system->BootServices;
     if (!input || !input->ReadKeyStroke) return AUTOMATIC;
-    print(system, u"Q8BSlotStart: [S] stable  [F] USB Fastboot  [Enter] automatic\r\n");
+    print(system, u"QcomMacosSlotStart: [S] stable  [F] USB Fastboot  [Enter] automatic\r\n");
     for (unsigned i = 0; i < 200; ++i) {
         EFI_INPUT_KEY key;
         if (input->ReadKeyStroke(input, &key) == EFI_SUCCESS) {
@@ -63,20 +63,20 @@ static EFI_STATUS usb_fastboot(EFI_BOOT_SERVICES *bs, EFI_HANDLE image, EFI_HAND
 
 EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     EFI_HANDLE esp = NULL;
-    EFI_STATUS status = q8b_slot_manager_source(system, image, &esp);
+    EFI_STATUS status = qcom_macos_slot_manager_source(system, image, &esp);
     if (status) return status;
     EFI_BOOT_SERVICES *bs = system->BootServices;
     if (bs->SetWatchdogTimer) bs->SetWatchdogTimer(0, 0, 0, NULL);
     enum request request = boot_request(system);
     if (request == USB_RESCUE) return usb_fastboot(bs, image, esp);
-    struct q8b_slot_manager *manager = NULL;
-    status = q8b_slot_manager_open(system, esp, &manager);
+    struct qcom_macos_slot_manager *manager = NULL;
+    status = qcom_macos_slot_manager_open(system, esp, &manager);
     if (status) {
-        print(system, u"Q8BSlotStart: cannot open installed slots\r\n");
+        print(system, u"QcomMacosSlotStart: cannot open installed slots\r\n");
         return status;
     }
-    status = q8b_slot_manager_boot(manager, image, request == STABLE);
-    q8b_slot_manager_close(manager);
-    print(system, u"Q8BSlotStart: boot failed\r\n");
+    status = qcom_macos_slot_manager_boot(manager, image, request == STABLE);
+    qcom_macos_slot_manager_close(manager);
+    print(system, u"QcomMacosSlotStart: boot failed\r\n");
     return status;
 }

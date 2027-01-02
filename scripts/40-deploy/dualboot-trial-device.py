@@ -32,10 +32,10 @@ from ram_snapshot_device import EXTENTS, snapshot_after, snapshot_before  # noqa
 from adreno_gpu_log import capture_gpu_stop  # noqa: E402
 from dpu_scanout_log import capture_dpu_stop  # noqa: E402
 
-START = TOP / "build/firmware/Q8BStart.efi"
+START = TOP / "build/firmware/QcomMacosStart.efi"
 INITIAL = BACKUPS / "initial"
 BENCH_SERIAL = "0123456789ABCDEF"
-ADB = ["adb", "-s", os.environ.get("Q8B_ADB_SERIAL") or BENCH_SERIAL]
+ADB = ["adb", "-s", os.environ.get("RADXA_Q8B_ADB_SERIAL") or BENCH_SERIAL]
 BLOCK = 4096
 USER_FIRST, USER_LIMIT = 23658752, 31246080
 EXPORT_FIRST = USER_LIMIT - LOG_BLOCKS - EXPORT_BLOCKS
@@ -240,11 +240,12 @@ def publish(info, esp, header, dry_run):
     require(b"ONESHOT_BUNDLE" in loader and "kernel.macho.gpuaddon".encode("utf-16-le") in loader,
             "Build QFB2-capable Q8BStart.efi first")
     files = [START, flag]
-    sums = f"{info['loader_sha256']}  {START.name}\n{info['sha256']}  {flag.name}\n"
+    sums = f"{info['loader_sha256']}  Q8BStart.efi\n{info['sha256']}  {flag.name}\n"
     stage = shell("mktemp -d /run/q8b-data-seed.XXXXXXXX")
     require(re.fullmatch(r"/run/q8b-data-seed\.[A-Za-z0-9]+", stage), "Invalid staging path")
     try:
         subprocess.run(ADB + ["push", *files, stage + "/"], check=True, timeout=90)
+        shell(f"mv {stage}/{START.name} {stage}/Q8BStart.efi")
         subprocess.run(ADB + ["shell", "-T", f"cat > {stage}/SHA256SUMS"],
                        text=True, input=sums, check=True, timeout=90)
         args = [stage, esp, hashlib.sha256(header).hexdigest(), info["trustcache"], info["vroot"],
@@ -255,7 +256,7 @@ def publish(info, esp, header, dry_run):
             subprocess.run(ADB + ["shell", "-T", "sh", "-se", "--", *args],
                            stdin=script, check=True, timeout=90)
     finally:
-        shell(f"cd {stage} && rm -f Q8BStart.efi BOOT_XNU.FLAG SHA256SUMS && rmdir {stage}")
+        shell(f"cd {stage} && rm -f Q8BStart.efi {START.name} BOOT_XNU.FLAG SHA256SUMS && rmdir {stage}")
 
 
 def esp_files(sha, out=None):
@@ -432,7 +433,7 @@ def prepare_power():
     require(len(locations) == 1, "Expected the selected Q8B on one local USB port")
     require(not shell("who") and not shell("systemctl list-jobs --no-pager --no-legend"),
             "Wait for Ubuntu jobs and interactive sessions to finish")
-    port = int(os.environ.get("Q8B_POWER_PORT", "3"))
+    port = int(os.environ.get("RADXA_Q8B_POWER_PORT", "3"))
     url, sid = power.connect(os.environ.get("IONBRIDGE_SKILL_PATH", power.DEFAULT_SKILL_PATH))
     ports = json.loads(power.call_tool(url, sid, 10, "get_port_details", {}))["ports"]
     require(any(p["port"] == port and p["connected"] and p["vout_mv"] >= 19000 for p in ports),

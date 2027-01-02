@@ -111,7 +111,7 @@ def restore_esp(disk, esp, size):
 
 
 def health_block(attempt, *, layout=FULL):
-    # Q8BBootHealth.h: SHLOG001 v5, three healthy samples committed by round four.
+    # QcomMacosBootHealth.h: SHLOG001 v5, three healthy samples committed by round four.
     block = bytearray(BLOCK)
     rounds = 4
     struct.pack_into("<8sIIQQ8I6I", block, 0, b"SHLOG001", 5, 168, time.monotonic_ns(), layout.log_first,
@@ -142,13 +142,13 @@ def read_file(disk, name):
     return fat(disk, "mcopy", Q8B + name, "-")
 
 
-def q8b_files(disk):
+def qcom_macos_files(disk):
     listing = fat(disk, "mdir", "-a", "-b", Q8B).decode().splitlines()
     return {line.rsplit("/", 1)[-1].upper() for line in listing}
 
 
 def boot_args(disk, *, nvme=False, full=True):
-    names = q8b_files(disk)
+    names = qcom_macos_files(disk)
     if "BOOT_FAIL.CNT" in names:
         raise ValueError("Expected a fresh ESP without BOOT_FAIL.CNT")
     image = f"{disk.name}@@{ESP_OFFSET}"
@@ -169,7 +169,7 @@ def boot_args(disk, *, nvme=False, full=True):
 
 
 def reports(disk):
-    return q8b_files(disk) & {PREBOOT, USB}
+    return qcom_macos_files(disk) & {PREBOOT, USB}
 
 
 def detect_edk2():

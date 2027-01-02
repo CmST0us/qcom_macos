@@ -25,8 +25,8 @@ class Pixel:
 
 
 def read_motion(messages, seconds=24):
-    starts = list(re.finditer(rb"exec: pid ([1-9]\d{0,4}) q8b-motion\n", messages))
-    exits = list(re.finditer(rb"exit: pid ([1-9]\d{0,4}) q8b-motion status ([^\n]+)\n", messages))
+    starts = list(re.finditer(rb"exec: pid ([1-9]\d{0,4}) QcomMacosMotion\n", messages))
+    exits = list(re.finditer(rb"exit: pid ([1-9]\d{0,4}) QcomMacosMotion status ([^\n]+)\n", messages))
     reports = _REPORT.findall(messages)
     if (len(starts) != 1 or len(exits) != 1 or len(reports) != 1
             or starts[0].end() > exits[0].start() or exits[0].groups() != (starts[0][1], b"0")

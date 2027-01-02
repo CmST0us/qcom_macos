@@ -27,7 +27,7 @@ TOOL_PINS = {
 }
 PACKAGE_FILES = ("LICENSE.lz4", "gpt_main0.bin", "gpt_backup0.bin", "zero_4k.bin", "rawprogram0.xml",
                  "patch0.xml", "flash-edl.sh", "flash-fastboot.sh", "esp.img", "userdata-root.img",
-                 "rawprogram-install.xml", DATA_IMAGE, "install-ufs.py", "q8b_edl.py", "ufs_layout.py",
+                 "rawprogram-install.xml", DATA_IMAGE, "install-ufs.py", "qcom_macos_edl.py", "ufs_layout.py",
                  "ufs_sparse.py", "apfs_partition.py", "legacy_ufs.py", *TOOL_PINS)
 
 

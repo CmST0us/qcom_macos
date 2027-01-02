@@ -134,7 +134,7 @@ class ReleaseTests(unittest.TestCase):
             cli(WRITER, "--package", archive, cwd=self.root)
 
     def test_previous_release_name_and_kind_specific_images(self):
-        self.assertEqual(self.meta["image"], "qcom_macos-radxa_q8b-recovery_network.img")
+        self.assertEqual(self.meta["image"], "QcomMacos-RecoveryNetwork.img")
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             folder = Path(temp)
             legacy = folder / "Q8B-Recovery.img"
@@ -605,7 +605,7 @@ class InventoryTests(unittest.TestCase):
         with patch.object(usb, "_powershell", return_value=json.dumps([row])) as powershell:
             disk, = usb._windows_disks([Path("test.img")])
             self.assertEqual(disk.name, "PhysicalDrive3")
-            self.assertIn("test.img", powershell.call_args.kwargs["Q8B_USB_INPUTS"])
+            self.assertIn("test.img", powershell.call_args.kwargs["QCOM_MACOS_USB_INPUTS"])
             for change in ({"usb": 8}, {"style": 2}, {"partitions": 1}, {"boot": True}, {"system": True},
                            {"startup": True}, {"readonly": True}, {"offline": True}, {"sector": 4096},
                            {"arrival": None}, {"parent": ""}, {"serial": None}):

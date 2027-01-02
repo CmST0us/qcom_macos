@@ -53,9 +53,9 @@ def freeze(log, key, begin, end, port=1):
 
 BRIDGE = line(18, "[q8b-lan] bridge=1 ports=2")
 READY = line(19, "[q8b-lan] mac=1 ready=1")
-START = line(38, "exec: pid 303 q8b-radio")
+START = line(38, "exec: pid 303 QcomMacosRadio")
 MARK = line(38.1, HELPER + "[q8b-bt] helper=1")
-EXIT = line(110.5, "exit: pid 303 q8b-radio status 0")
+EXIT = line(110.5, "exit: pid 303 QcomMacosRadio status 0")
 FIRST = note(43, 1)
 SECOND = note(104, 2)
 
@@ -64,7 +64,7 @@ def messages(port=1, *, reports=None, extra=(), start=38, exit_record=EXIT):
     if reports is None:
         reports = [note(43, 1, port=port), note(104, 2, port=port)]
     rows = [BRIDGE, line(19, f"[q8b-lan] mac={port} ready=1"),
-            line(start, "exec: pid 303 q8b-radio"), line(start + 0.1, HELPER + "[q8b-bt] helper=1"),
+            line(start, "exec: pid 303 QcomMacosRadio"), line(start + 0.1, HELPER + "[q8b-bt] helper=1"),
             *reports, *extra, exit_record]
     rows.extend(mac(at, port) for at in range(20, 131, 5))
     return BOOT + "".join(sorted(rows, key=lambda row: float(row[1:13])))
@@ -211,7 +211,7 @@ class LanReplayTests(unittest.TestCase):
 
     def test_recheck_applies_to_both_retained_probes(self):
         reports = [note(21, 1), note(70.2, 2), note(119.3, 3)]
-        log = messages(start=19.5, reports=reports, exit_record=line(119.5, "exit: pid 303 q8b-radio status 0"))
+        log = messages(start=19.5, reports=reports, exit_record=line(119.5, "exit: pid 303 QcomMacosRadio status 0"))
         self.check(log, ok=True)
         self.check(freeze(log, "tx", 70, 75))
         self.check(messages(reports=[FIRST, note(91.5, 2)]))
@@ -239,13 +239,13 @@ class LanReplayTests(unittest.TestCase):
         replay.recovery(self.path, trial)
         loader = "[q8b-helper] pid=5 "
         log = messages(extra=[
-            line(18.1, "exec: pid 5 q8b-radio"), line(18.2, loader + "[q8b-bt] preload=1"),
+            line(18.1, "exec: pid 5 QcomMacosRadio"), line(18.2, loader + "[q8b-bt] preload=1"),
             line(18.3, loader + "[q8b-btusb] interfaces=7 matches=1 valid=1"),
             line(18.4, loader + "[q8b-btusb] interrupt=0"),
             line(22.1, loader + "[q8b-btusb] " + replay.FIRMWARE.replace("resets=1", "resets=0")),
             line(22.2, loader + "[q8b-btusb] load=1 rc=0"), line(22.3, "[q8b-bt] match=external"),
             line(22.4, loader + "[q8b-bt] system=handoff owner=0 rc=0 wmt=1"),
-            line(22.5, "exit: pid 5 q8b-radio status 0"), line(39, HELPER + "[q8b-bt] system=preload rc=0"),
+            line(22.5, "exit: pid 5 QcomMacosRadio status 0"), line(39, HELPER + "[q8b-bt] system=preload rc=0"),
         ])
         self.check(log, args=args, ok=True)
         self.check(log.replace(FIRST, FIRST.replace(HELPER, loader)), args=args)
@@ -255,9 +255,9 @@ class LanReplayTests(unittest.TestCase):
         trial = dict(TRIAL, radio_hardware=True, radio_bt_transport="h4", radio_h4_reopen=True,
                      radio_h4_relay=True, boot_args=args)
         replay.recovery(self.path, trial)
-        log = messages(extra=[line(18.2, "exec: pid 5 q8b-radio"), line(18.3, "[q8b-helper] pid=5 [q8b-bt] relay=1"),
+        log = messages(extra=[line(18.2, "exec: pid 5 QcomMacosRadio"), line(18.3, "[q8b-helper] pid=5 [q8b-bt] relay=1"),
                               line(39, HELPER + "[q8b-bt] system=relay rc=0"),
-                              line(106.2, "exit: pid 5 q8b-radio status 0")])
+                              line(106.2, "exit: pid 5 QcomMacosRadio status 0")])
         self.check(log, args=args, ok=True)
         self.check(log.replace(FIRST, FIRST.replace("pid=303", "pid=5")), args=args)
 

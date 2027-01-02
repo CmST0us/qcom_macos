@@ -180,14 +180,18 @@ def _layout(blob, *, allow_sibling=False, allow_group=False):
     if (slots[0][0] != 0 or slots[1][0] != 1 or slots[1][1] <= slots[0][1]
             or active[240:256] == peer[240:256]):
         raise ValueError("Invalid APFS trial volume slots or UUIDs")
-    if allow_group and peer[704:714] == b"Q8BSystem\0":
+    # The APFS volume name field is a NUL-terminated 256-byte array.
+    name, terminator, _ = bytes(peer[704:960]).partition(b"\0")
+    if not terminator:
+        raise ValueError("Unterminated APFS trial volume name")
+    if allow_group and name in (b"QcomMacosSystem", b"Q8BSystem"):
         _check_group(nx, active, peer)
         return nx[72:88], xid, active, "group"
     if allow_sibling:
         # diskutil created one empty, encrypted, role-less sibling. Only
         # inspect allocation metadata. Its contents stay locked.
         start, blocks = unpack_from("<qQ", nx, 1296)
-        if (not re.fullmatch(rb"Q8BTrial-[0-9a-f]{24}\0", peer[704:738]) or
+        if (not re.fullmatch(rb"(?:QcomMacos|Q8B)Trial-[0-9a-f]{24}", name) or
                 unpack_from("<H", peer, 964)[0] or
                 unpack_from("<Q", peer, 264)[0] != 8 or not unpack_from("<Q", nx, 1264)[0] & 4 or
                 blocks != 1 or not 0 < start < BLOCKS or start in descriptors or start in data):

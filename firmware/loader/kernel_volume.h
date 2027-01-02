@@ -1,9 +1,9 @@
-#ifndef Q8B_KERNEL_VOLUME_H
-#define Q8B_KERNEL_VOLUME_H
+#ifndef QCOM_MACOS_KERNEL_VOLUME_H
+#define QCOM_MACOS_KERNEL_VOLUME_H
 
 #include "../probe/uefi.h"
 
-#define Q8B_KERNEL_PATH u"\\EFI\\Q8B\\kernel.macho"
+#define QCOM_MACOS_KERNEL_PATH u"\\EFI\\Q8B\\kernel.macho"
 
 struct kernel_file {
     EFI_FILE_PROTOCOL file;

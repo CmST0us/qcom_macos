@@ -38,7 +38,11 @@ Ranges == [Head |-> Pages(SystemFirst, SystemFirst + SegmentPages),
 Units(r) == (r.limit - r.first) * (target.bps \div 512)
 Weight(op) == CASE op = "Body" -> SystemParts - 2 [] op = "EFI" -> EspParts [] OTHER -> 1
 
+Wire == [install |-> 1, update |-> 2, repair |-> 3, reset |-> 4]
 Install == mode = "install"
+Reset == mode = "reset"
+\* Only these actions publish CABLE.RDY for the next boot. Only install writes the guard.
+Handoff == Install \/ Reset
 Tcp == transport = "TCP4"
 System == {"Head", "Body", "Tail"}
 Tables == {"Primary", "Backup"}
@@ -65,24 +69,27 @@ SessionFaults ==
   IF Tcp THEN {"BadHello", "BadDigest", "Disconnect", "WrongApproval", "WrongTotal", "LostFinal",
                "ReplacedAfterR", "SlotDisk", "SlotImage"} \cup
               (IF Install THEN {"ChangedGuard", "FinalGuard"} ELSE {"ChangedNXSB", "ChangedAfterR"})
-  ELSE IF Install THEN {"Reuse"} ELSE {}
+  ELSE IF Install THEN {"Reuse"} ELSE IF Reset THEN {"SlotDisk"} ELSE {}
 Cases ==
   (({"OK", "Matches", "Mixed", "Zero", "ChangedInputs", "FinalGPT"} \cup SessionFaults) \X {"Session"})
   \cup (BadTarget \X {"Probe"}) \cup (BadHeader \X {"Header"})
   \cup (BadRecord \X (Prefix \cup Deferred))
   \cup (Failures \X (IF Install THEN Prefix \cup Deferred ELSE Deferred))
   \cup (IF Install /\ ~Tcp THEN {"NeedSource"} \X System ELSE {})
-  \cup (IF Install THEN {<<"BadPayload", "Body">>, <<"Cut", "Backup">>, <<"BadMarker", "Session">>}
+  \cup ((IF Handoff THEN {"BadMarker"} ELSE {"StagedEFI"}) \X {"Session"})
+  \cup (IF Reset THEN {"DirtyGuard", "ChangedGuard", "FinalGuard"} \X {"Session"} ELSE {})
+  \cup (IF Reset /\ Tcp THEN {<<"Menu6", "Header">>} ELSE {})
+  \cup (IF Install THEN {<<"BadPayload", "Body">>, <<"Cut", "Backup">>}
         ELSE ({"Mismatch"} \X Prefix) \cup
-             ({"Pending", "InvalidNXSB", "FinalNXSB", "StagedEFI"} \X {"Session"}))
+             ({"Pending", "InvalidNXSB", "FinalNXSB"} \X {"Session"}))
 
 \* Header and record validation precede even the first System write.
-Header == [magic |-> "Q8BINS02", action |-> mode, count |-> Count, commit |-> Commit,
+Header == [magic |-> "Q8BINS02", action |-> Wire[mode], count |-> Count, commit |-> Commit,
            sector |-> target.bps, sectors |-> target.count,
            medium |-> IF target.bus = "UFS" THEN 1 ELSE 2, version |-> 3, id |-> target.fingerprint]
 Offer ==
   CASE fault = "OldMagic" -> [Header EXCEPT !.magic = "Q8BNVI01"]
-    [] fault = "Mode" -> [Header EXCEPT !.action = IF Install THEN "update" ELSE "install"]
+    [] fault = "Mode" -> [Header EXCEPT !.action = IF Reset THEN Wire.update ELSE Wire.reset]
     [] fault = "Count" -> [Header EXCEPT !.count = @ + 1]
     [] fault = "Commit" -> [Header EXCEPT !.commit = @ - 1]
     [] fault = "Layout" -> [Header EXCEPT !.version = 2]
@@ -106,11 +113,12 @@ Record(item) ==
   IN [op |-> op, span |-> span]
 Valid ==
   /\ Offer = Header
+  /\ (fault = "Menu6" => Offer.action \in {Wire.update, Wire.repair})
   /\ \A item \in Prefix \cup Deferred :
        Record(item).op \in Ops(item) /\ Record(item).span = Ranges[item]
 
 Init ==
-  /\ mode \in {"install", "update", "repair"} /\ transport \in {"TCP4", "EDL"}
+  /\ mode \in DOMAIN Wire /\ transport \in {"TCP4", "EDL"}
   /\ target \in Targets /\ scenario \in Cases
   /\ phase = "Probe" /\ pos = 1
   /\ tx = [verified |-> {}, staged |-> {}, issued |-> {}, received |-> 0,
@@ -128,7 +136,7 @@ Validate ==
   /\ phase \in {"Hello", "LocalPlan"}
   /\ IF fault \in {"BadHello", "BadDigest", "BadMarker", "StagedEFI"} \/ ~Valid THEN Reject
      ELSE IF Install THEN Move("Receive")
-     ELSE IF fault = "InvalidNXSB" THEN Reject
+     ELSE IF fault \in {"InvalidNXSB", "DirtyGuard"} THEN Reject
      ELSE Go("Receive", 1, [tx EXCEPT !.nx = "Original"])
 
 Matches ==
@@ -150,7 +158,8 @@ Receive ==
   /\ IF step = "End" THEN Move("Ready")
      ELSE IF At(step) /\ fault \in {"Mismatch", "BadPayload", "NeedSource"} THEN Reject
      ELSE IF ~Tcp /\ step = "EFI" THEN
-       IF fault = "ChangedInputs" THEN Reject ELSE Go("Publish", pos, [tx EXCEPT !.confirmed = TRUE])
+       IF fault \in {"ChangedInputs", "ChangedGuard"} THEN Reject
+       ELSE Go("Publish", pos, [tx EXCEPT !.confirmed = TRUE])
      ELSE IF step \in Deferred THEN
        IF Matches THEN Advance(Received(tx))
        ELSE Advance(Received([tx EXCEPT !.staged = @ \cup {step}, !.ack = @ + Units(Ranges[step])]))
@@ -187,7 +196,7 @@ Finish ==
   /\ phase \in {"F", "LocalReceipt"}
   /\ LET reported == IF fault = "WrongTotal" THEN tx.written + 1 ELSE tx.written
      IN IF fault = "LostFinal" \/ reported # tx.ack THEN Move("Unacknowledged")
-        ELSE Move(IF Install THEN "Published" ELSE "Done")
+        ELSE Move(IF Handoff THEN "Published" ELSE "Done")
 
 Next ==
   /\ UNCHANGED fixed
@@ -236,6 +245,12 @@ ExistingData ==
        /\ (tx.issued # {} => tx.nx = "Original" /\ System \cup Tables \subseteq tx.verified)
        /\ (fault \in {"InvalidNXSB", "Pending", "ChangedNXSB", "ChangedAfterR", "Mismatch", "StagedEFI"}
             => tx.issued = {}))
+ResetAuthorization ==
+  /\ (tx.confirmed => (Offer.action = 4) = Reset)
+  /\ (Reset /\ tx.confirmed =>
+       /\ Offer.magic = "Q8BINS02" /\ tx.nx = "Original"
+       /\ fault \notin {"Menu6", "SlotDisk", "BadMarker", "DirtyGuard", "ChangedGuard"})
+  /\ (Reset /\ phase = "Published" => "Clear" \notin tx.verified /\ tx.issued \subseteq {"EFI"})
 Publication ==
   /\ (phase \in {"Hello", "R", "F"} => Tcp)
   /\ (phase = "Receive" /\ step = "EFI" => tx.received = Commit /\ tx.verified = Prefix)
@@ -258,8 +273,8 @@ Acceptance ==
        /\ tx.confirmed /\ tx.received = Count /\ tx.verified = Prefix \cup Deferred /\ tx.ack = tx.written
        /\ fault \notin {"FinalGPT", "FinalNXSB", "FinalGuard"})
   /\ (phase \in {"Done", "Published"} => fault \notin {"WrongTotal", "LostFinal"})
-  /\ (phase = "Published" => Install /\ "Clear" \in tx.verified /\ fault # "BadMarker")
-  /\ (phase = "Done" => ~Install /\ tx.nx = "Original")
+  /\ (phase = "Published" => Handoff /\ (Install => "Clear" \in tx.verified) /\ fault # "BadMarker")
+  /\ (phase = "Done" => ~Handoff /\ tx.nx = "Original")
 TransferOrder ==
   [][ /\ (phase' = "Flush" => phase \in {"Receive", "Publish"})
       /\ (phase' = "Readback" => phase = "Flush" /\ UNCHANGED cmd)
@@ -271,7 +286,7 @@ TransferOrder ==
       /\ (phase' \in {"Published", "Done"} => phase = (IF Tcp THEN "F" ELSE "LocalReceipt"))
     ]_vars
 Expected ==
-  CASE fault \in {"OK", "Matches", "Mixed", "Zero", "Reuse"} -> IF Install THEN "Published" ELSE "Done"
+  CASE fault \in {"OK", "Matches", "Mixed", "Zero", "Reuse"} -> IF Handoff THEN "Published" ELSE "Done"
     [] fault \in {"WrongTotal", "LostFinal"} -> "Unacknowledged"
     [] OTHER -> "Stopped"
 Resolves ==

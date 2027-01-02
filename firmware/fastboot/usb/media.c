@@ -227,12 +227,12 @@ int nvme_gpt(int disk, unsigned sector, uint64_t bytes) {
     if ((sector != 512 && sector != 4096) || bytes > INT64_MAX || bytes % sector) return 0;
     const uint64_t scale = 4096 / sector;
     const uint64_t aligned = bytes / mib * mib / sector;
-    const uint64_t log_size = q8b_full[Q8B_LOG].blocks_4k * scale;
-    if (aligned <= q8b_full[Q8B_DATA].first_4k * scale + log_size + mib / sector) return 0;
+    const uint64_t log_size = qcom_macos_full[QCOM_MACOS_LOG].blocks_4k * scale;
+    if (aligned <= qcom_macos_full[QCOM_MACOS_DATA].first_4k * scale + log_size + mib / sector) return 0;
     const uint64_t end = aligned - mib / sector;
     const UINT64 edges[] = {
-        q8b_full[Q8B_EFI].first_4k * scale, q8b_full[Q8B_SYSTEM].first_4k * scale,
-        q8b_full[Q8B_DATA].first_4k * scale, end - log_size, end
+        qcom_macos_full[QCOM_MACOS_EFI].first_4k * scale, qcom_macos_full[QCOM_MACOS_SYSTEM].first_4k * scale,
+        qcom_macos_full[QCOM_MACOS_DATA].first_4k * scale, end - log_size, end
     };
     const uint64_t last = bytes / sector - 1, backup = last - BOOT_GPT_BYTES / sector;
     uint8_t main[8192 + BOOT_GPT_BYTES], mirror[4096 + BOOT_GPT_BYTES];

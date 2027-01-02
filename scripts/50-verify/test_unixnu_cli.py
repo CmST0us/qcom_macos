@@ -11,7 +11,7 @@ import unittest
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-CPU = "q8b_macos27_edl_cpu_metal"
+CPU = "radxa_q8b_macos27_edl_cpu_metal"
 NATIVE = "radxa-q8b-macos_defconfig"
 
 
@@ -28,7 +28,7 @@ class UnixnuTests(unittest.TestCase):
             shutil.copy2(ROOT / name, self.root / name)
         self.cli = self.caller / "unixnu"
         self.cli.symlink_to(self.root.relative_to(self.caller) / "unixnu")
-        self.env = dict(PATH=os.defpath, Q8B_PYTHON=sys.executable)
+        self.env = dict(PATH=os.defpath, QCOM_MACOS_PYTHON=sys.executable)
 
     def invoke(self, *args, success=True):
         result = subprocess.run([self.cli, *args], env=self.env, cwd=self.caller, text=True, capture_output=True)
@@ -44,14 +44,32 @@ class UnixnuTests(unittest.TestCase):
         self.assertIn("os-release", self.invoke("build", "--help"))
         first = json.loads(self.invoke("--json", "plan", "--out-dir", "out dir", "--backend", "docker"))
         legacy = subprocess.check_output(
-            ["make", "--no-print-directory", "os-release", "plan", "Q8B_OUT_DIR=out dir",
-             "Q8B_BACKEND=docker", "BUILD_FORMAT=json"], text=True, env=self.env, cwd=self.root)
+            ["make", "--no-print-directory", "os-release", "plan", "QCOM_MACOS_OUT_DIR=out dir",
+             "QCOM_MACOS_BACKEND=docker", "BUILD_FORMAT=json"], text=True, env=self.env, cwd=self.root)
         self.assertEqual(first, json.loads(legacy))
         self.assertEqual(first["config"], "configs/" + NATIVE)
         self.assertEqual(first["tasks"][-1]["name"], "os-package")
-        self.assertEqual(first["installer"], "out dir/install/q8b-macos27")
+        self.assertEqual(first["installer"], "out dir/install")
         self.assertFalse((self.caller / "out dir").exists())
         self.assertFalse((self.root / "out dir").exists())
+
+    def test_previous_config_selection_and_build_environment_are_accepted(self):
+        (self.root / ".q8b-config").write_text("q8b_macos27_adreno_defconfig\nQ8B_STORAGE=nvme\n")
+        self.env.update(Q8B_BACKEND="docker", Q8B_OUT_DIR="previous")
+        plan = json.loads(self.invoke("plan", "release", "--json"))
+        self.assertEqual(plan["storage"], "nvme")
+        self.assertEqual(plan["installer"], "previous/install")
+        self.assertEqual(plan["tasks"][-1]["backend"], "docker")
+
+    def test_installer_entry_passes_options_to_the_release(self):
+        package = self.root / "out/install/QcomMacos-Installer.zip"
+        package.parent.mkdir(parents=True)
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("__main__.py", "import sys, json\nprint(json.dumps(sys.argv[1:]))")
+        args = ("usb", "network", "--image-only", "--output", "USB folder")
+        self.assertEqual(json.loads(self.invoke("installer", *args)), list(args))
+        cmd = shlex.split(self.invoke("reset", "--storage", "nvme", "--commands"))
+        self.assertEqual(cmd[4:7], ["reset", "--storage", "nvme"])
 
     def test_read_only_graph_and_cache_explanation(self):
         # Python is the only tool visible. A recursive Make launcher would fail.
@@ -75,16 +93,16 @@ class UnixnuTests(unittest.TestCase):
                                                 "--transport", "edl"])
         self.assertIn("--firmware-dir 'shared dl'", self.invoke("prepare", "--dl-dir", "shared dl", "--commands"))
         self.invoke("clean-build", "--dry-run")
-        for name in ("build", "dl", "shared dl", ".q8b-config", ".q8b-build.lock", "scripts/lib/__pycache__"):
+        for name in ("build", "dl", "shared dl", ".qcom-macos-config", ".q8b-build.lock", "scripts/lib/__pycache__"):
             self.assertFalse((self.root / name).exists(), name)
 
     def test_saved_selection_temporary_override_and_invalid_inputs(self):
         names = json.loads(self.invoke("target", "list", "--json"))
         self.assertEqual(names, sorted(p.name for p in (self.root / "configs").glob("*_defconfig")))
         self.invoke("target", "select", CPU)
-        choice = self.root / ".q8b-config"
+        choice = self.root / ".qcom-macos-config"
         self.assertEqual(choice.read_text(), CPU + "_defconfig\n")
-        self.assertEqual(json.loads(self.invoke("target", "show", "--json"))["settings"]["Q8B_BOOT_PROFILE"],
+        self.assertEqual(json.loads(self.invoke("target", "show", "--json"))["settings"]["QCOM_MACOS_BOOT_PROFILE"],
                          "cpu-metal")
         plan = json.loads(self.invoke("plan", "stage", "--target", NATIVE, "--json"))
         self.assertEqual(plan["config"], "configs/" + NATIVE)
@@ -107,22 +125,22 @@ class UnixnuTests(unittest.TestCase):
                 result = subprocess.run([shell, "-c", """
                     set -eu
                     source "./source tree/envsetup.sh" >/dev/null
-                    q8b_lunch q8b_macos27_edl_cpu_metal --storage ufs >/dev/null
-                    test "$Q8B_CONFIG" = q8b_macos27_edl_cpu_metal_defconfig
-                    ./unixnu target select q8b_macos27_edl_adreno --storage nvme >/dev/null
+                    qcom_macos_lunch radxa_q8b_macos27_edl_cpu_metal --storage ufs >/dev/null
+                    test "$QCOM_MACOS_CONFIG" = radxa_q8b_macos27_edl_cpu_metal_defconfig
+                    ./unixnu target select radxa_q8b_macos27_edl_adreno --storage nvme >/dev/null
                     unixnu target show
-                    q8b_make plan firmware
-                    q8b_lunch --storage ufs >/dev/null
-                    test "$Q8B_STORAGE" = ufs
-                    q8b_lunch radxa-q8b-macos --storage nvme >/dev/null
-                    test "$Q8B_STORAGE" = nvme
-                    q8b_make plan Q8B_STORAGE=ufs
+                    qcom_macos_make plan firmware
+                    qcom_macos_lunch --storage ufs >/dev/null
+                    test "$QCOM_MACOS_STORAGE" = ufs
+                    qcom_macos_lunch radxa-q8b-macos --storage nvme >/dev/null
+                    test "$QCOM_MACOS_STORAGE" = nvme
+                    qcom_macos_make plan QCOM_MACOS_STORAGE=ufs
                 """], cwd=self.caller, text=True, capture_output=True,
-                    env=dict(self.env, Q8B_BACKEND="host"))
+                    env=dict(self.env, QCOM_MACOS_BACKEND="host"))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("Q8B_CONFIG=" + NATIVE, result.stdout)
+                self.assertIn("QCOM_MACOS_CONFIG=" + NATIVE, result.stdout)
                 self.assertIn("configs/" + NATIVE, result.stdout)
-                self.assertIn("Q8B_STORAGE=nvme", result.stdout)
+                self.assertIn("QCOM_MACOS_STORAGE=nvme", result.stdout)
                 self.assertIn("storage=nvme", result.stdout)
                 self.assertIn("storage=ufs", result.stdout)
 
@@ -130,15 +148,15 @@ class UnixnuTests(unittest.TestCase):
         def result(*args):
             return json.loads(self.invoke(*args, "--json"))
 
-        choice = self.root / ".q8b-config"
-        choice.write_text("q8b_macos27_edl_adreno_defconfig\n")
+        choice = self.root / ".qcom-macos-config"
+        choice.write_text("radxa_q8b_macos27_edl_adreno_defconfig\n")
         previous = result("target", "show")
         self.assertEqual((previous["config"], previous["storage"]), (NATIVE, "ufs"))
-        choice.write_text("q8b_macos27_adreno_defconfig\nQ8B_STORAGE=nvme\n")
+        choice.write_text("radxa_q8b_macos27_adreno_defconfig\nQCOM_MACOS_STORAGE=nvme\n")
         self.assertEqual(result("target", "show"), dict(previous, storage="nvme"))
-        self.assertEqual(result("target", "select", "q8b_macos27_adreno")["config"], NATIVE)
-        self.assertNotIn("Q8B_FLASH_METHOD", previous["settings"])
-        self.assertNotIn("Q8B_LUN0_TOTAL_SECTORS", previous["settings"])
+        self.assertEqual(result("target", "select", "radxa_q8b_macos27_adreno")["config"], NATIVE)
+        self.assertNotIn("QCOM_MACOS_FLASH_METHOD", previous["settings"])
+        self.assertNotIn("QCOM_MACOS_LUN0_TOTAL_SECTORS", previous["settings"])
         self.assertEqual(result("target", "select", "--storage", "nvme")["config"], NATIVE)
         self.assertEqual(result("target", "select", NATIVE)["storage"], "nvme")
         saved = choice.read_bytes()
@@ -149,14 +167,14 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(result("plan", "qemu-smoke", "--target", CPU)["storage"], "ufs")
         self.assertEqual(result("plan")["storage"], "nvme")
         self.assertEqual(result("plan", "verify-release")["tasks"][-1]["name"], "verify-release")
-        self.assertIn("qcom_macos-radxa_q8b-installer.zip install --storage nvme", self.invoke("install", "--commands"))
-        self.assertIn("qcom_macos-radxa_q8b-installer.zip", self.invoke("update", "--storage", "ufs", "--commands"))
+        self.assertIn("QcomMacos-Installer.zip install --storage nvme", self.invoke("install", "--commands"))
+        self.assertIn("QcomMacos-Installer.zip", self.invoke("update", "--storage", "ufs", "--commands"))
         self.assertIn("--transport edl", self.invoke("prepare", "--dry-run"))
         self.assertIn("--transport edl", self.invoke("prepare", "--transport", "edl", "--dry-run"))
-        self.env["Q8B_STORAGE"] = "ufs"
+        self.env["QCOM_MACOS_STORAGE"] = "ufs"
         self.assertEqual(result("plan")["storage"], "ufs")
         self.assertEqual(result("plan", "--storage", "nvme")["storage"], "nvme")
-        del self.env["Q8B_STORAGE"]
+        del self.env["QCOM_MACOS_STORAGE"]
         for args in (("target", "select", "--storage", "both"), ("target", "select", CPU, "--storage", "nvme"),
                      ("plan", "--storage", "ufs", "nvme-release"), ("plan", "--storage", "nvme", "ufs-release"),
                      ("target", "select", "missing", "--storage", "ufs")):
@@ -164,7 +182,7 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(choice.read_bytes(), saved)
         self.invoke("target", "select", "--storage", "ufs")
         self.assertEqual(result("target", "show")["storage"], "ufs")
-        choice.write_text(NATIVE + "\nQ8B_STORAGE=bad\n")
+        choice.write_text(NATIVE + "\nQCOM_MACOS_STORAGE=bad\n")
         self.invoke("plan", success=False)
         self.invoke("target", "select", NATIVE, "--storage", "nvme")
         self.assertEqual(result("target", "show")["storage"], "nvme")
@@ -194,8 +212,9 @@ class UnixnuTests(unittest.TestCase):
                                                              "--backend", "docker", "--json")))
             tasks = [row["name"] for row in plan["tasks"]]
             for name in ("esp-image", "video-kernel", "userdata", "stage", "storage-installer", "os-package",
-                         "recovery-runtime", "recovery-reset", "recovery-media", "recovery-minimal", "recovery-rescue"):
+                         "recovery-runtime", "recovery-reset", "recovery"):
                 self.assertEqual(tasks.count(name), 1)
+            self.assertTrue({"recovery-media", "recovery-minimal", "recovery-rescue", "recovery-writer"}.isdisjoint(tasks))
             self.assertTrue({"edl-bundle", "apfs-data", "nvme-installer", "ram-fastboot"}.isdisjoint(tasks))
             boot = next(row for row in plan["tasks"] if row["name"] == "esp-image")
             self.assertIn("--auto-storage", boot["command"])
@@ -211,7 +230,7 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(plans["nvme"], json.loads(self.invoke("plan", "os-release", "nvme-release",
                                                              "--backend", "docker", "--json")))
         self.assertEqual(plans["nvme"], json.loads(self.invoke("plan", "release", "--storage", "nvme",
-                                                               "--target", "q8b_macos27_edl_adreno",
+                                                               "--target", "radxa_q8b_macos27_edl_adreno",
                                                                "--backend", "docker", "--json")))
         self.invoke("plan", "esp-image", "--storage", "nvme", "--target", CPU, success=False)
         for goal in ("esp-image", "boot-image", "ufs-esp", "nvme-esp"):
@@ -222,12 +241,12 @@ class UnixnuTests(unittest.TestCase):
 
     def test_other_checkout_defaults_do_not_redirect_outputs(self):
         previous = self.caller / "previous"
-        self.env.update(Q8B_TOP=str(previous), Q8B_OUT_DIR=str(previous / "out"),
-                        Q8B_DL_DIR=str(previous / "dl"))
+        self.env.update(QCOM_MACOS_TOP=str(previous), QCOM_MACOS_OUT_DIR=str(previous / "out"),
+                        QCOM_MACOS_DL_DIR=str(previous / "dl"))
         plan = json.loads(self.invoke("plan", "--json"))
         self.assertEqual(plan["downloads"], "dl")
-        self.assertEqual(plan["installer"], "out/install/q8b-macos27")
-        self.env["Q8B_DL_DIR"] = "shared downloads"
+        self.assertEqual(plan["installer"], "out/install")
+        self.env["QCOM_MACOS_DL_DIR"] = "shared downloads"
         self.assertEqual(json.loads(self.invoke("plan", "--json"))["downloads"], "shared downloads")
 
     def test_native_layout_uses_the_actual_last_lba(self):
@@ -249,7 +268,7 @@ class UnixnuTests(unittest.TestCase):
         # The stub prints argv, including spaces and quotes, and can never touch hardware.
         kit = self.root / "local kit"
         kit.mkdir()
-        with zipfile.ZipFile(kit / "qcom_macos-radxa_q8b-installer.zip", "w") as stub:
+        with zipfile.ZipFile(kit / "QcomMacos-Installer.zip", "w") as stub:
             stub.writestr("__main__.py", "import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
         self.env["FLASH_ARGS"] = "--yes --location stale"
         media = "external drive/system's image.simg.xz"
@@ -262,7 +281,7 @@ class UnixnuTests(unittest.TestCase):
         self.assertEqual(json.loads(update.splitlines()[-1]),
                          ["update", "--storage", "ufs", "--transport", "edl", "--location", "test-port", "--yes"])
         preview = self.invoke("os-install", *args, "--commands", "--media", media)
-        self.assertIn("local kit/qcom_macos-radxa_q8b-installer.zip", shlex.split(preview))
+        self.assertIn("local kit/QcomMacos-Installer.zip", shlex.split(preview))
         self.assertEqual(shlex.split(preview)[-2:], [media, "--dry-run"])
 
     def test_existing_installer_before_and_after_rename(self):
@@ -271,8 +290,8 @@ class UnixnuTests(unittest.TestCase):
         (directory / "Q8B-Install.zip").touch()
         args = ("update", "--install-dir", "existing", "--commands")
         self.assertIn("existing/Q8B-Install.zip", shlex.split(self.invoke(*args)))
-        (directory / "qcom_macos-radxa_q8b-installer.zip").touch()
-        self.assertIn("existing/qcom_macos-radxa_q8b-installer.zip", shlex.split(self.invoke(*args)))
+        (directory / "QcomMacos-Installer.zip").touch()
+        self.assertIn("existing/QcomMacos-Installer.zip", shlex.split(self.invoke(*args)))
 
     def test_nvme_device_commands_are_isolated_from_ufs_install_flags(self):
         self.env["FLASH_ARGS"] = "--yes --location stale"
@@ -319,7 +338,7 @@ class UnixnuTests(unittest.TestCase):
                 self.assertIn("--yes", write)
                 self.assertIn("port", write)
                 self.assertNotIn("--loader", write)
-                self.assertTrue(write[3].endswith("/qcom_macos-radxa_q8b-installer.zip"))
+                self.assertTrue(write[3].endswith("/QcomMacos-Installer.zip"))
                 self.assertEqual(write[4:9], [action, "--storage", disk, "--transport", "edl"])
                 self.invoke(*base, "--transport", "edl", *tcp, success=False)
                 self.invoke(*base, "--transport", "tcp", *edl, success=False)
@@ -367,7 +386,7 @@ class UnixnuTests(unittest.TestCase):
             self.assertIn("--ram-manifest vendor/bsp.json", launch)
             self.assertNotIn("--loader", launch)
             cable = self.invoke("install", *flags, "--transport", "cable")
-            self.assertIn("qcom_macos-radxa_q8b-installer.zip install", cable)
+            self.assertIn("QcomMacos-Installer.zip install", cable)
             self.assertIn("--transport cable", cable)
             self.assertNotIn("--loader", cable)
             self.assertNotIn("--ram-efi", cable)

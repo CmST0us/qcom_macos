@@ -1,5 +1,5 @@
 /* Host test. Include the transport for its private UEFI SNP layout and link
- * with fb_proto.c. Run with and without -DQ8B_FASTBOOT_QEMU_SLIRP=1. */
+ * with fb_proto.c. Run with and without -DQCOM_MACOS_FASTBOOT_QEMU_SLIRP=1. */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,7 +192,7 @@ static EFI_STATUS configure(EFI_TCP4_PROTOCOL *tcp, EFI_TCP4_CONFIG_DATA *config
     if (ap->UseDefaultAddress) {
         assert(waits >= nic->ready_after && nic->address.Addr[0]);
     } else {
-        assert(Q8B_FASTBOOT_QEMU_SLIRP && count == 1 && !nic->address.Addr[0]);
+        assert(QCOM_MACOS_FASTBOOT_QEMU_SLIRP && count == 1 && !nic->address.Addr[0]);
         assert(!memcmp(ap->StationAddress.Addr, (UINT8[]){10, 0, 2, 15}, 4));
         assert(!memcmp(ap->SubnetMask.Addr, (UINT8[]){255, 255, 255, 0}, 4));
     }
@@ -354,7 +354,7 @@ static void selection(void) {
     setup(1);
     nics[0].policy = Ip4Config2PolicyStatic;
     nics[0].address = (EFI_IPv4_ADDRESS){{0}};
-    if (Q8B_FASTBOOT_QEMU_SLIRP) expect_nic(0);
+    if (QCOM_MACOS_FASTBOOT_QEMU_SLIRP) expect_nic(0);
     else expect_failure(EFI_NOT_FOUND);
     assert(!waits && !nics[0].address.Addr[0]);
 

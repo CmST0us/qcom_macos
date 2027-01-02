@@ -14,12 +14,12 @@
 #define NETWORK ADDRESSES PLAN "\r"
 #define ERASE "J3\rERASE\rY\r"
 
-static const struct q8b_recovery_disk disk = {
+static const struct qcom_macos_recovery_disk disk = {
     .nsid = 7, .sector = 512, .sectors = 134217728, .data_blocks = 12338688,
     .fingerprint = {0x12, 0xab, [31] = 0xcd}, .installed = 1, .model = u"NVMe Test Drive 64   "
 };
 
-static const struct q8b_recovery_disk ufs = {
+static const struct qcom_macos_recovery_disk ufs = {
     .nsid = 0, .sector = 4096, .sectors = 16777219, .data_blocks = 12338688,
     .fingerprint = {0xef, 0x34}, .installed = 1, .model = u"Onboard Flash",
     .update_release = 8, .previous_release = 6, .ufs = 1
@@ -38,7 +38,7 @@ static struct {
     int mouse, tablet, allocated, no_buffer, frames, fail_frame, patches;
     struct pointer_sample events[64];
     unsigned next, total;
-    struct q8b_recovery_choice choice;
+    struct qcom_macos_recovery_choice choice;
 } f;
 static unsigned cases;
 
@@ -94,14 +94,14 @@ static void setup(const char *keys) {
     memset(&f.choice, 0xa5, sizeof(f.choice));
 }
 
-static void expect(const struct q8b_recovery_disk *target, int local, int mode) {
+static void expect(const struct qcom_macos_recovery_disk *target, int local, int mode) {
     ++cases;
-    int valid = q8b_recovery_menu(&table, target, local, &f.choice);
+    int valid = qcom_macos_recovery_menu(&table, target, local, &f.choice);
     assert(!f.allocated);
     assert(valid == (mode >= 0));
     if (valid) assert(!f.remaining && f.next == f.total);
-    assert(f.choice.mode == (mode < 0 ? Q8B_RECOVERY_EXIT : (UINT32)mode));
-    if (mode != Q8B_RECOVERY_TCP_INSTALL && mode != Q8B_RECOVERY_TCP_UPDATE) {
+    assert(f.choice.mode == (mode < 0 ? QCOM_MACOS_RECOVERY_EXIT : (UINT32)mode));
+    if (mode != QCOM_MACOS_RECOVERY_TCP_INSTALL && mode != QCOM_MACOS_RECOVERY_TCP_UPDATE) {
         assert(!f.choice.local_ip[0] && !f.choice.peer_ip[0] && !f.choice.digest[0]);
     }
 }
@@ -113,209 +113,209 @@ static void run(const char *keys, int mode) {
 
 static void test_menu(void) {
     setup("\r\033");  /* Enter alone cannot select either disk. */
-    assert(!q8b_recovery_select_disk(&table, &disk, &ufs) && !f.remaining);
+    assert(!qcom_macos_recovery_select_disk(&table, &disk, &ufs) && !f.remaining);
     setup("\002\r");
-    assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 1);
+    assert(qcom_macos_recovery_select_disk(&table, &disk, &ufs) == 1);
     assert(strstr(f.text, "[1] J3 NVMe  NSID 7") && strstr(f.text, "[2] UFS LUN 0"));
     assert(strstr(f.text, "NVMe Test Drive 64") && strstr(f.text, "Onboard Flash"));
     setup("2\r\n2\r");  /* A serial LF must not trigger Re-probe on the next page. */
-    assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 2);
-    expect(&ufs, 3, Q8B_RECOVERY_CHECK);
+    assert(qcom_macos_recovery_select_disk(&table, &disk, &ufs) == 2);
+    expect(&ufs, 3, QCOM_MACOS_RECOVERY_CHECK);
     setup("1\r");
-    assert(!q8b_recovery_select_disk(&table, &ufs, &disk));
-    assert(!q8b_recovery_select_disk(&table, &disk, NULL));
+    assert(!qcom_macos_recovery_select_disk(&table, &ufs, &disk));
+    assert(!qcom_macos_recovery_select_disk(&table, &disk, NULL));
     f.fail_output = 1;
-    assert(!q8b_recovery_select_disk(&table, &disk, &ufs));
+    assert(!qcom_macos_recovery_select_disk(&table, &disk, &ufs));
 
-    run("\r", Q8B_RECOVERY_PROBE);
-    assert(strstr(f.text, "Q8B Recovery") && strstr(f.text, "> [1] Re-probe"));
+    run("\r", QCOM_MACOS_RECOVERY_PROBE);
+    assert(strstr(f.text, "QcomMacos Recovery") && strstr(f.text, "> [1] Re-probe"));
     assert(strstr(f.text, "J3 NVMe    NSID 7    134217728 sectors x 512 B"));
     assert(strstr(f.text, "Model      NVMe Test Drive 64\r\n"));
     assert(strstr(f.text, "Capacity   64.00 GiB (68719476736 bytes)"));
     assert(strstr(f.text, "Est. Data  47.06 GiB (50539266048 bytes)"));
     assert(strstr(f.text, "Data LBA   35440640 - 134150143 (inclusive)"));
     assert(strstr(f.text, "Disk ID    12ab0000000000000000000000000000000000000000000000000000000000cd"));
-    assert(strstr(f.text, "Q8B installation detected") && strstr(f.text, "Offline FAT"));
-    run("\002\r", Q8B_RECOVERY_CHECK);
+    assert(strstr(f.text, "QcomMacos installation detected") && strstr(f.text, "Offline FAT"));
+    run("\002\r", QCOM_MACOS_RECOVERY_CHECK);
     assert(f.clears == 2 && strstr(f.text, "> [2] Offline check (read-only)"));
-    run("\001\r", Q8B_RECOVERY_EXIT);
-    run("\027", Q8B_RECOVERY_EXIT);   /* EFI scan code 0x17. */
-    run("\033", Q8B_RECOVERY_EXIT);   /* Serial Escape. */
-    run("0\n", Q8B_RECOVERY_EXIT);
-    run("39\r", Q8B_RECOVERY_PROBE);
+    run("\001\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("\027", QCOM_MACOS_RECOVERY_EXIT);   /* EFI scan code 0x17. */
+    run("\033", QCOM_MACOS_RECOVERY_EXIT);   /* Serial Escape. */
+    run("0\n", QCOM_MACOS_RECOVERY_EXIT);
+    run("39\r", QCOM_MACOS_RECOVERY_PROBE);
 
     setup("23456\002\r");
-    expect(NULL, 1, Q8B_RECOVERY_EXIT);
+    expect(NULL, 1, QCOM_MACOS_RECOVERY_EXIT);
     assert(strstr(f.text, "No verified J3") && !strstr(f.text, "[2]") && !strstr(f.text, "[5]"));
     setup("3\r");
-    expect(&disk, 0, Q8B_RECOVERY_PROBE);
+    expect(&disk, 0, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "Offline files missing") && !strstr(f.text, "[3]"));
     assert(strstr(f.text, "[5] Wired install") && strstr(f.text, "[6] Wired update"));
 
-    struct q8b_recovery_disk fresh = disk;
+    struct qcom_macos_recovery_disk fresh = disk;
     fresh.installed = 0;
     fresh.sector = 4096;
     fresh.sectors = 1ULL << 32;
     fresh.data_blocks = fresh.sectors - 4430080 - 8448;
     setup("46\r");
-    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
-    assert(strstr(f.text, "No verified Q8B installation") && !strstr(f.text, "[4]") &&
+    expect(&fresh, 1, QCOM_MACOS_RECOVERY_PROBE);
+    assert(strstr(f.text, "No verified QcomMacos installation") && !strstr(f.text, "[4]") &&
            !strstr(f.text, "[6]") && strstr(f.text, "4294967296 sectors x 4096 B"));
     assert(strstr(f.text, "16384.00 GiB") && strstr(f.text, "17574005833728 bytes"));
     assert(strstr(f.text, "Data LBA   4430080 - 4294958847 (inclusive)"));
     setup("3\r" ERASE);
-    expect(&fresh, 1, Q8B_RECOVERY_INSTALL);
+    expect(&fresh, 1, QCOM_MACOS_RECOVERY_INSTALL);
     fresh.sectors = UINT64_MAX;
     setup("3\r");
-    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 1, QCOM_MACOS_RECOVERY_PROBE);
     fresh = disk;
     memset(fresh.fingerprint, 0, sizeof(fresh.fingerprint));
     setup("5\r");
-    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 1, QCOM_MACOS_RECOVERY_PROBE);
     fresh = disk;
     fresh.data_blocks = fresh.sectors / 8 - 1;
     setup("8\r");
-    expect(&fresh, 4, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 4, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "No verified J3"));
     fresh = disk;
     memcpy(fresh.model, u"A\r\n[8] \x0080", sizeof(u"A\r\n[8] \x0080"));
     setup("\r");
-    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 1, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "Model      A???8? ?") && !strstr(f.text, "[8]"));
     for (unsigned i = 0; i < 41; ++i) fresh.model[i] = 'X';
     setup("\r");
-    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 1, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "Model      XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\r\n"));
     fresh.model[0] = 0;
     setup("\r");
-    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 1, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "Model unavailable"));
     fresh.sectors = UINT64_MAX / fresh.sector;
     fresh.nsid = UINT32_MAX - 1;
     setup("\r");
-    expect(&fresh, 1, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 1, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "17179869183.99 GiB (18446744073709551104 bytes)"));
 
     fresh = ufs;
     fresh.nsid = 1;
     setup("3\r");
-    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 3, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "No verified UFS LUN 0") && !strstr(f.text, "J3"));
     fresh = disk;
     fresh.ufs = 1;
     fresh.nsid = 0;
     setup("3\r");
-    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 3, QCOM_MACOS_RECOVERY_PROBE);
     fresh = ufs;
     fresh.ufs = 2;
     setup("3\r");
-    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 3, QCOM_MACOS_RECOVERY_PROBE);
     fresh.ufs = 0;
     setup("3\r");
-    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 3, QCOM_MACOS_RECOVERY_PROBE);
 }
 
 static void test_efi_rescue(void) {
     setup("3\r");
-    expect(&disk, 2, Q8B_RECOVERY_PROBE);
+    expect(&disk, 2, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "EFI rescue") && strstr(f.text, "matching Data image"));
     assert(!strstr(f.text, "[3]") && !strstr(f.text, "Offline install") && !strstr(f.text, "Type ERASE"));
     setup("2\r");
-    expect(&disk, 2, Q8B_RECOVERY_CHECK);
+    expect(&disk, 2, QCOM_MACOS_RECOVERY_CHECK);
     setup("\002\002\rJ3\rEFI\r"); /* Down from Check skips the unavailable install. */
-    expect(&disk, 2, Q8B_RECOVERY_REPAIR);
+    expect(&disk, 2, QCOM_MACOS_RECOVERY_REPAIR);
     assert(strstr(f.text, "> [4] Offline repair") && !strstr(f.text, "[3]"));
     setup("5\r" NETWORK ERASE);
-    expect(&disk, 2, Q8B_RECOVERY_TCP_INSTALL);
+    expect(&disk, 2, QCOM_MACOS_RECOVERY_TCP_INSTALL);
     setup("6\r" NETWORK "J3\rEFI\r");
-    expect(&disk, 2, Q8B_RECOVERY_TCP_UPDATE);
+    expect(&disk, 2, QCOM_MACOS_RECOVERY_TCP_UPDATE);
 
-    struct q8b_recovery_disk fresh = disk;
+    struct qcom_macos_recovery_disk fresh = disk;
     fresh.installed = 0;
     setup("2\r");
-    expect(&fresh, 2, Q8B_RECOVERY_CHECK);
+    expect(&fresh, 2, QCOM_MACOS_RECOVERY_CHECK);
     assert(!strstr(f.text, "[3]") && !strstr(f.text, "[4]") && !strstr(f.text, "[6]"));
     assert(strstr(f.text, "[5] Wired install"));
     setup("23456\002\r");
-    expect(NULL, 2, Q8B_RECOVERY_EXIT);
+    expect(NULL, 2, QCOM_MACOS_RECOVERY_EXIT);
     assert(!strstr(f.text, "[2]") && !strstr(f.text, "[5]"));
 }
 
 static void test_onboard(void) {
-    struct q8b_recovery_disk fresh = disk;
+    struct qcom_macos_recovery_disk fresh = disk;
     fresh.installed = 0;
     setup("2\r");
-    expect(&fresh, 3, Q8B_RECOVERY_CHECK);
+    expect(&fresh, 3, QCOM_MACOS_RECOVERY_CHECK);
     assert(strstr(f.text, "on-board APFS") && strstr(f.text, "[3] Offline install") &&
            !strstr(f.text, "[4]") && !strstr(f.text, "[7]") && !strstr(f.text, "[8]"));
     setup("3\r" ERASE);
-    expect(&fresh, 3, Q8B_RECOVERY_INSTALL);
+    expect(&fresh, 3, QCOM_MACOS_RECOVERY_INSTALL);
     setup("7\r");
-    expect(&fresh, 3, Q8B_RECOVERY_PROBE);
+    expect(&fresh, 3, QCOM_MACOS_RECOVERY_PROBE);
     setup("4\rJ3\rEFI\r");
-    expect(&disk, 3, Q8B_RECOVERY_REPAIR);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_REPAIR);
     assert(strstr(f.text, "[2] Offline check") && strstr(f.text, "[3] Offline install") &&
            strstr(f.text, "[7] RAM volume lab") && !strstr(f.text, "[8]"));
     setup("7\r\nj3\r\nlab\r");
-    expect(&disk, 3, Q8B_RECOVERY_LAB);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_LAB);
     assert(strstr(f.text, "J3 stays read-only") && strstr(f.text, "Type LAB > ") &&
            !strstr(f.text, "Type ERASE") && !strstr(f.text, "Type EFI"));
     setup("7\rJ3\rEFI\r0\r");
-    expect(&disk, 3, Q8B_RECOVERY_EXIT);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_EXIT);
     setup("7\rJ3\r\0332\r");
-    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_CHECK);
     for (int local = 0; local <= 2; ++local) {
         setup("78\r");
-        expect(&disk, local, Q8B_RECOVERY_PROBE);
+        expect(&disk, local, QCOM_MACOS_RECOVERY_PROBE);
         assert(!strstr(f.text, "[7]") && !strstr(f.text, "[8]"));
     }
     for (int local = 3; local <= 4; ++local) {
         setup("2345678\002\r");
-        expect(NULL, local, Q8B_RECOVERY_EXIT);
+        expect(NULL, local, QCOM_MACOS_RECOVERY_EXIT);
         assert(strstr(f.text, "No verified J3") && !strstr(f.text, "[7]") && !strstr(f.text, "[8]"));
     }
 
     setup("8\r\nj3\r\nfinish\r");
-    expect(&fresh, 4, Q8B_RECOVERY_FINISH);
+    expect(&fresh, 4, QCOM_MACOS_RECOVERY_FINISH);
     assert(strstr(f.text, "Data ready") && strstr(f.text, "Type FINISH > ") &&
            strstr(f.text, "publish both GPTs and the log") && strstr(f.text, "System and Data will be preserved"));
     setup("34567\r");
-    expect(&disk, 4, Q8B_RECOVERY_PROBE);
+    expect(&disk, 4, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "[2] Offline check") && strstr(f.text, "[8] Finish installation") &&
            !strstr(f.text, "[3]") && !strstr(f.text, "[4]") && !strstr(f.text, "[5]") &&
            !strstr(f.text, "[6]") && !strstr(f.text, "[7]") && !strstr(f.text, "TCP4"));
     setup("\002\002\rJ3\rFINISH\r");
-    expect(&disk, 4, Q8B_RECOVERY_FINISH);
+    expect(&disk, 4, QCOM_MACOS_RECOVERY_FINISH);
     setup("8\rJ3\rFINISH!\r0\r");
-    expect(&disk, 4, Q8B_RECOVERY_EXIT);
+    expect(&disk, 4, QCOM_MACOS_RECOVERY_EXIT);
     setup("8\rJ3\r\r0\r");
-    expect(&disk, 4, Q8B_RECOVERY_EXIT);
+    expect(&disk, 4, QCOM_MACOS_RECOVERY_EXIT);
     setup("8\rJ3\rERASE\r2\r");
-    expect(&disk, 4, Q8B_RECOVERY_CHECK);
+    expect(&disk, 4, QCOM_MACOS_RECOVERY_CHECK);
     setup("8\rJ3\rFINIS\0330\r");
-    expect(&disk, 4, Q8B_RECOVERY_EXIT);
+    expect(&disk, 4, QCOM_MACOS_RECOVERY_EXIT);
 
     setup("3\r\nuFs0\r\nerase\r\ny\r");
-    expect(&ufs, 3, Q8B_RECOVERY_INSTALL);
+    expect(&ufs, 3, QCOM_MACOS_RECOVERY_INSTALL);
     assert(strstr(f.text, "UFS LUN 0    16777219 sectors x 4096 B") &&
            strstr(f.text, "Data LBA   4430080 - 16768767 (inclusive)"));
     assert(strstr(f.text, "Erasing UFS LUN 0") && strstr(f.text, "Type UFS0") &&
            strstr(f.text, "Erase UFS LUN 0 and install now?") && !strstr(f.text, "NSID") &&
            !strstr(f.text, "J3") && strstr(f.text, "TCP4 (54572)"));
     setup("5679UR\r");
-    expect(&ufs, 3, Q8B_RECOVERY_PROBE);
+    expect(&ufs, 3, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "[5]") && strstr(f.text, "[6]") && !strstr(f.text, "[7]") &&
            !strstr(f.text, "[9]") && !strstr(f.text, "[U]") && !strstr(f.text, "[R]"));
     setup("23456789UR\r");
-    expect(&ufs, 0, Q8B_RECOVERY_PROBE);
+    expect(&ufs, 0, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "Offline media unavailable") && strstr(f.text, "TCP4") &&
            !strstr(f.text, "[2]") && !strstr(f.text, "[3]") && !strstr(f.text, "[4]"));
-    struct q8b_recovery_disk blocked = ufs;
+    struct qcom_macos_recovery_disk blocked = ufs;
     blocked.slot_media = 1;
     for (int pending = 0; pending <= 1; ++pending) {
         blocked.recovery_pending = pending;
         setup("23456789UR\r");
-        expect(&blocked, Q8B_MEDIA_INCOMPATIBLE, Q8B_RECOVERY_PROBE);
+        expect(&blocked, QCOM_MACOS_MEDIA_INCOMPATIBLE, QCOM_MACOS_RECOVERY_PROBE);
         assert(strstr(f.text, "UFS LUN 0 cannot use legacy J3 or dual-slot (A/B) media") &&
                strstr(f.text, "single-slot universal install or repair USB") &&
                !strstr(f.text, "Unfinished job") && !strstr(f.text, "A/B preflight"));
@@ -323,112 +323,112 @@ static void test_onboard(void) {
                !strstr(f.text, "[8]") && !strstr(f.text, "[U]") && !strstr(f.text, "[R]"));
     }
     setup("9\rUFS0\rRESET\rY\r");
-    expect(&ufs, Q8B_RESET_ALLOWED, Q8B_RECOVERY_RESET_DATA);
+    expect(&ufs, QCOM_MACOS_RESET_ALLOWED, QCOM_MACOS_RECOVERY_RESET_DATA);
     assert(strstr(f.text, "Erase all UFS Data") && !strstr(f.text, "J3") &&
            !strstr(f.text, "[5]") && !strstr(f.text, "[6]"));
     setup("9\rUFS0\rRESET\rY\r");
-    expect(&ufs, Q8B_RESET_RETRY, Q8B_RECOVERY_RESET_DATA);
+    expect(&ufs, QCOM_MACOS_RESET_RETRY, QCOM_MACOS_RECOVERY_RESET_DATA);
     setup("8\rUFS0\rFINISH\r");
-    expect(&ufs, Q8B_RESET_READY, Q8B_RECOVERY_FINISH);
+    expect(&ufs, QCOM_MACOS_RESET_READY, QCOM_MACOS_RECOVERY_FINISH);
     assert(strstr(f.text, "Finish Data reset") && !strstr(f.text, "J3"));
     setup("289\r");
-    expect(&ufs, Q8B_RESET_BLOCKED, Q8B_RECOVERY_PROBE);
+    expect(&ufs, QCOM_MACOS_RESET_BLOCKED, QCOM_MACOS_RECOVERY_PROBE);
     assert(!strstr(f.text, "[9]") && !strstr(f.text, "[8]"));
     setup("4\rufs0\refi\r");
-    expect(&ufs, 2, Q8B_RECOVERY_REPAIR);
+    expect(&ufs, 2, QCOM_MACOS_RECOVERY_REPAIR);
     assert(!strstr(f.text, "[3]") && !strstr(f.text, "J3"));
     setup("8\rufs0\rfinish\r");
-    expect(&ufs, 4, Q8B_RECOVERY_FINISH);
+    expect(&ufs, 4, QCOM_MACOS_RECOVERY_FINISH);
     assert(strstr(f.text, "Data ready on UFS LUN 0") && !strstr(f.text, "[3]") &&
            !strstr(f.text, "[4]") && !strstr(f.text, "J3"));
     setup("3\rJ3\r0\r");
-    expect(&ufs, 3, Q8B_RECOVERY_EXIT);
+    expect(&ufs, 3, QCOM_MACOS_RECOVERY_EXIT);
     assert(strstr(f.text, "Not confirmed.") && !strstr(f.text, "Type ERASE"));
-    run("3\rUFS0\r0\r", Q8B_RECOVERY_EXIT);
+    run("3\rUFS0\r0\r", QCOM_MACOS_RECOVERY_EXIT);
     assert(!strstr(f.text, "Type ERASE"));
 }
 
 static void test_approval(void) {
-    run("3\r" ERASE, Q8B_RECOVERY_INSTALL);
+    run("3\r" ERASE, QCOM_MACOS_RECOVERY_INSTALL);
     const char *warning = strstr(f.text, "destroys all partitions");
     const char *select = strstr(f.text, "Type J3");
     const char *approve = strstr(f.text, "Type ERASE");
     const char *final = strstr(f.text, "[y/N]");
     assert(warning && select && approve && final && warning < select && select < approve && approve < final);
-    run("3\r\nj3\r\nerase\r\ny\r", Q8B_RECOVERY_INSTALL);
-    run("4\rj3\refi\r", Q8B_RECOVERY_REPAIR);
+    run("3\r\nj3\r\nerase\r\ny\r", QCOM_MACOS_RECOVERY_INSTALL);
+    run("4\rj3\refi\r", QCOM_MACOS_RECOVERY_REPAIR);
     assert(strstr(f.text, "Only EFI will be rewritten") && !strstr(f.text, "Type ERASE"));
-    run("3\r\033\r", Q8B_RECOVERY_PROBE);
+    run("3\r\033\r", QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "Cancelled. No changes made."));
-    run("3\rJ3\r\0270\r", Q8B_RECOVERY_EXIT);
-    run("3\rJ3\r\027\n", Q8B_RECOVERY_PROBE);
-    run("3\rJ3\rERASE\r\0332\r", Q8B_RECOVERY_CHECK);
-    run("3\rJ2\r0\r", Q8B_RECOVERY_EXIT);
-    run("3\rJ3\rERASE!\r0\r", Q8B_RECOVERY_EXIT);
-    run("3\rJ3\rERASE\r\r0\r", Q8B_RECOVERY_EXIT);
-    run("3\rJ3\rERASE\rN\r0\r", Q8B_RECOVERY_EXIT);
-    run("4\rJ3\rERASE\r0\r", Q8B_RECOVERY_EXIT);
+    run("3\rJ3\r\0270\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("3\rJ3\r\027\n", QCOM_MACOS_RECOVERY_PROBE);
+    run("3\rJ3\rERASE\r\0332\r", QCOM_MACOS_RECOVERY_CHECK);
+    run("3\rJ2\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("3\rJ3\rERASE!\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("3\rJ3\rERASE\r\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("3\rJ3\rERASE\rN\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("4\rJ3\rERASE\r0\r", QCOM_MACOS_RECOVERY_EXIT);
     assert(strstr(f.text, "Not confirmed. No changes made."));
 }
 
 static void test_wired(void) {
     setup("5\r" NETWORK ERASE);
-    expect(&disk, 0, Q8B_RECOVERY_TCP_INSTALL);
+    expect(&disk, 0, QCOM_MACOS_RECOVERY_TCP_INSTALL);
     assert(!memcmp(f.choice.local_ip, u"10.0.2.15", sizeof(u"10.0.2.15")));
     assert(!memcmp(f.choice.peer_ip, u"10.0.2.2", sizeof(u"10.0.2.2")));
     assert(!memcmp(f.choice.digest, u"" PLAN, sizeof(f.choice.digest)));
     assert(strstr(f.text, "10.0.2.2 -> 10.0.2.15") && strstr(f.text, "Plan       " PLAN));
     assert(strstr(f.text, "--storage nvme --disk 512:134217728:12ab"));
-    run("6\n10.0.2.16\b5\n10.0.2.3\1772\n" PLAN "\nj3\nefi\n", Q8B_RECOVERY_TCP_UPDATE);
+    run("6\n10.0.2.16\b5\n10.0.2.3\1772\n" PLAN "\nj3\nefi\n", QCOM_MACOS_RECOVERY_TCP_UPDATE);
     assert(strstr(f.text, "10.0.2.2 -> 10.0.2.15") && strstr(f.text, "Confirm EFI only"));
-    run("5\r10.0.2.256\r0\r", Q8B_RECOVERY_EXIT);
-    run("5\r192.168.100.1000\r0\r", Q8B_RECOVERY_EXIT);
-    run("5\r10.0.2.15\r10.0.2.15\r0\r", Q8B_RECOVERY_EXIT);
-    run("6\r" ADDRESSES "abc\r0\r", Q8B_RECOVERY_EXIT);
-    run("6\r" ADDRESSES PLAN "\bg\r0\r", Q8B_RECOVERY_EXIT);
-    run("6\r" ADDRESSES PLAN "f\r0\r", Q8B_RECOVERY_EXIT);
+    run("5\r10.0.2.256\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("5\r192.168.100.1000\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("5\r10.0.2.15\r10.0.2.15\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("6\r" ADDRESSES "abc\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("6\r" ADDRESSES PLAN "\bg\r0\r", QCOM_MACOS_RECOVERY_EXIT);
+    run("6\r" ADDRESSES PLAN "f\r0\r", QCOM_MACOS_RECOVERY_EXIT);
     assert(strstr(f.text, "64-digit hexadecimal"));
-    run("5\r" NETWORK "J3\rERASE\r\0334\rJ3\rEFI\r", Q8B_RECOVERY_REPAIR);
-    run("6\r" ADDRESSES "\0330\r", Q8B_RECOVERY_EXIT);
+    run("5\r" NETWORK "J3\rERASE\r\0334\rJ3\rEFI\r", QCOM_MACOS_RECOVERY_REPAIR);
+    run("6\r" ADDRESSES "\0330\r", QCOM_MACOS_RECOVERY_EXIT);
 
     setup("5\r" NETWORK "UFS0\rERASE\rY\r");
-    expect(&ufs, 0, Q8B_RECOVERY_TCP_INSTALL);
+    expect(&ufs, 0, QCOM_MACOS_RECOVERY_TCP_INSTALL);
     assert(strstr(f.text, "--storage ufs --disk 4096:16777219:ef34") &&
            strstr(f.text, "Type UFS0") && strstr(f.text, "Erase UFS LUN 0 and install now?") &&
            !strstr(f.text, "J3"));
     setup("6\r" NETWORK "UFS0\rEFI\r");
-    expect(&ufs, 3, Q8B_RECOVERY_TCP_UPDATE);
+    expect(&ufs, 3, QCOM_MACOS_RECOVERY_TCP_UPDATE);
     assert(strstr(f.text, "Wired update/repair") && strstr(f.text, "Confirm EFI only") &&
            !strstr(f.text, "Type ERASE"));
     setup("5\r" NETWORK "J3\r0\r");
-    expect(&ufs, 0, Q8B_RECOVERY_EXIT);
+    expect(&ufs, 0, QCOM_MACOS_RECOVERY_EXIT);
     assert(strstr(f.text, "Not confirmed") && !strstr(f.text, "Type ERASE"));
-    struct q8b_recovery_disk retry = ufs;
+    struct qcom_macos_recovery_disk retry = ufs;
     retry.installed = 0;
     retry.recovery_pending = 1;
     setup("5\r" NETWORK "UFS0\rERASE\rY\r");
-    expect(&retry, 0, Q8B_RECOVERY_TCP_INSTALL);
+    expect(&retry, 0, QCOM_MACOS_RECOVERY_TCP_INSTALL);
     assert(strstr(f.text, "unfinished job") && !strstr(f.text, "[6]"));
     retry.installed = 1;
     setup("6\r");
-    expect(&retry, 3, Q8B_RECOVERY_PROBE);
+    expect(&retry, 3, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "[5]") && !strstr(f.text, "[6]"));
-    struct q8b_recovery_disk slots = disk;
+    struct qcom_macos_recovery_disk slots = disk;
     slots.slot_disk = 1;
     setup("56\r");
-    expect(&slots, 0, Q8B_RECOVERY_PROBE);
+    expect(&slots, 0, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "A/B target") && !strstr(f.text, "[5]") && !strstr(f.text, "[6]"));
     slots.slot_disk = 0;
     slots.active_release = 42;
     setup("56\r");
-    expect(&slots, 2, Q8B_RECOVERY_PROBE);
+    expect(&slots, 2, QCOM_MACOS_RECOVERY_PROBE);
     assert(!strstr(f.text, "[5]") && !strstr(f.text, "[6]"));
 }
 
 static void test_console_failures(void) {
     setup("\r");
     f.wait = 1;
-    expect(&disk, 1, Q8B_RECOVERY_PROBE);
+    expect(&disk, 1, QCOM_MACOS_RECOVERY_PROBE);
     assert(!f.wait);
     setup("\r");
     f.wait = f.fail_wait = 1;
@@ -440,7 +440,7 @@ static void test_console_failures(void) {
     out.ClearScreen = NULL;
     setup("2\r");
     f.wait = 1;
-    expect(&disk, 1, Q8B_RECOVERY_CHECK);
+    expect(&disk, 1, QCOM_MACOS_RECOVERY_CHECK);
     assert(!f.wait);
     in.WaitForKey = &f;
     out.ClearScreen = clear_screen;
@@ -450,7 +450,7 @@ static void test_console_failures(void) {
     table.ConOut = NULL;
     run("3\r" ERASE, -1);
     table.ConOut = &out;
-    assert(!q8b_recovery_menu(&table, &disk, 1, NULL));
+    assert(!qcom_macos_recovery_menu(&table, &disk, 1, NULL));
 }
 
 /* A BLT-only display and a padded direct framebuffer share the same surface. */
@@ -571,39 +571,39 @@ static void test_result(void) {
     EFI_BOOT_SERVICES saved = services;
     services.Stall = result_stall;
     setup("\n");  /* Trailing LF from the last confirmation must not dismiss the result. */
-    q8b_recovery_result(&table, Q8B_RECOVERY_FINISH, 4, EFI_SUCCESS);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_FINISH, 4, EFI_SUCCESS);
     assert(f.elapsed == 4000000 && strstr(f.text, "Remove the recovery drive and boot from J3"));
     assert(!strstr(f.text, "Q8B result "));
     setup("\r");
-    q8b_recovery_result(&table, Q8B_RECOVERY_FINISH, Q8B_RESET_READY, EFI_SUCCESS);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_FINISH, QCOM_MACOS_RESET_READY, EFI_SUCCESS);
     assert(!f.elapsed && !f.remaining && strstr(f.text, "Finish Data reset") &&
            strstr(f.text, "new Data volume") && !strstr(f.text, "Remove"));
     setup("\027");
-    q8b_recovery_result(&table, Q8B_RECOVERY_CHECK, Q8B_RESET_READY, EFI_SUCCESS);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_CHECK, QCOM_MACOS_RESET_READY, EFI_SUCCESS);
     assert(!f.elapsed && !f.remaining && strstr(f.text, "Reopen Reset Data and select Finish"));
     setup("\033");
-    q8b_recovery_result(&table, Q8B_RECOVERY_CHECK, 4, EFI_SUCCESS);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_CHECK, 4, EFI_SUCCESS);
     assert(!f.elapsed && !f.remaining && strstr(f.text, "Keep USB attached"));
     setup("\r");
-    q8b_recovery_result(&table, Q8B_RECOVERY_EXIT, 1, EFI_SUCCESS);
-    q8b_recovery_result(&table, Q8B_RECOVERY_PROBE, 1, EFI_SUCCESS);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_EXIT, 1, EFI_SUCCESS);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_PROBE, 1, EFI_SUCCESS);
     assert(!f.elapsed && !f.outputs && f.remaining == 1);
 
     setup("8\rUFS0\rFINISH\r");
-    expect(&ufs, 4, Q8B_RECOVERY_FINISH);
+    expect(&ufs, 4, QCOM_MACOS_RECOVERY_FINISH);
     setup("\r");
-    q8b_recovery_result(&table, Q8B_RECOVERY_FINISH, 4, EFI_SUCCESS);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_FINISH, 4, EFI_SUCCESS);
     assert(strstr(f.text, "boot from UFS LUN 0") && !strstr(f.text, "J3"));
     setup("2\r");
-    expect(&ufs, 3, Q8B_RECOVERY_CHECK);
+    expect(&ufs, 3, QCOM_MACOS_RECOVERY_CHECK);
     setup("\r");
-    q8b_recovery_result(&table, Q8B_RECOVERY_CHECK, 3, EFI_DEVICE_ERROR);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_CHECK, 3, EFI_DEVICE_ERROR);
     assert(strstr(f.text, "re-probe UFS LUN 0") && !strstr(f.text, "J3"));
 
     graphics(NULL);
     f.tablet = 1;
     click(32, 228);
-    q8b_recovery_result(&table, Q8B_RECOVERY_REVERT_SLOT, 3, EFI_DEVICE_ERROR);
+    qcom_macos_recovery_result(&table, QCOM_MACOS_RECOVERY_REVERT_SLOT, 3, EFI_DEVICE_ERROR);
     assert(f.frames == 1 && f.next == f.total && !f.allocated && f.elapsed < 4000000);
     assert(strstr(f.text, "Failed") && strstr(f.text, "EFI status 9223372036854775815") &&
            strstr(f.text, "Run Offline check"));
@@ -617,13 +617,13 @@ static void test_graphics(void) {
     f.mouse = 1;
     click(54, 135);
     click(259, 228);
-    assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 2);
+    assert(qcom_macos_recovery_select_disk(&table, &disk, &ufs) == 2);
     assert(f.frames == 2 && f.next == f.total && !f.allocated);
     graphics(NULL);
     f.tablet = 1;
     click(54, 70);
     click(259, 228);
-    assert(q8b_recovery_select_disk(&table, &disk, &ufs) == 1 && !f.allocated);
+    assert(qcom_macos_recovery_select_disk(&table, &disk, &ufs) == 1 && !f.allocated);
     graphics(NULL);
     f.tablet = 1;
     click(54, 145);  /* UFS Offline repair */
@@ -637,28 +637,28 @@ static void test_graphics(void) {
     click(132, 193); /* F */
     click(230, 178); /* I */
     click(259, 228);
-    expect(&ufs, 3, Q8B_RECOVERY_REPAIR);
+    expect(&ufs, 3, QCOM_MACOS_RECOVERY_REPAIR);
     assert(strstr(f.text, "Type UFS0 > UFS0") && strstr(f.text, "Type EFI > EFI"));
 
     graphics("3\r" ERASE);
-    expect(&disk, 1, Q8B_RECOVERY_INSTALL);
+    expect(&disk, 1, QCOM_MACOS_RECOVERY_INSTALL);
     assert(f.frames > 10 && !f.patches && video[0][0] != 0xcdcdcdcd);
     graphics("6\r" NETWORK "J3\rEFI\r");
     info.HorizontalResolution = 320;
     info.VerticalResolution = 240;
-    expect(&disk, 1, Q8B_RECOVERY_TCP_UPDATE);
+    expect(&disk, 1, QCOM_MACOS_RECOVERY_TCP_UPDATE);
     assert(f.frames > 64 && video[239][319] != 0xcdcdcdcd && video[239][320] == 0xcdcdcdcd);
     graphics("2\r");
     info.HorizontalResolution = 319;
-    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_CHECK);
     assert(!f.frames);
     graphics("2\r");
     f.no_buffer = 1;
-    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_CHECK);
     assert(!f.frames);
     graphics("2\r");
     f.fail_frame = 1;
-    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_CHECK);
     assert(f.frames == 1);
     graphics("8\rJ3\rFINISH\r");
     f.fail_frame = 6;
@@ -674,7 +674,7 @@ static void test_graphics(void) {
         info.PixelFormat = format;
         mode.FrameBufferBase = (uintptr_t)video;
         mode.FrameBufferSize = sizeof(video);
-        expect(&disk, 3, Q8B_RECOVERY_PROBE);
+        expect(&disk, 3, QCOM_MACOS_RECOVERY_PROBE);
         for (unsigned y = 0; y < 480; ++y)
             for (unsigned x = 640; x < 644; ++x) assert(video[y][x] == 0xcdcdcdcd);
         assert(video[0][0] != 0xcdcdcdcd);
@@ -686,7 +686,7 @@ static void test_graphics(void) {
     info.PixelFormat = 1;
     mode.FrameBufferBase = (uintptr_t)video;
     mode.FrameBufferSize = sizeof(video) - 1;
-    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_CHECK);
     assert(video[0][0] == 0xcdcdcdcd);
 
     struct menu_pointer_mode resolution = {.resolution_x = 4, .resolution_y = 4, .left = 1};
@@ -695,7 +695,7 @@ static void test_graphics(void) {
     f.mouse = 1;
     click(54, 116);  /* Offline check */
     click(259, 228);
-    expect(&disk, 3, Q8B_RECOVERY_CHECK);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_CHECK);
     assert(f.frames == 2 && f.patches > 2);
     mouse.mode = NULL;
     graphics("\r");
@@ -703,14 +703,14 @@ static void test_graphics(void) {
     point(54, 129, 1);  /* A drag off Install and back cancels the click. */
     point(319, 239, 1);
     point(54, 129, 0);
-    expect(&disk, 3, Q8B_RECOVERY_PROBE);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_PROBE);
     graphics(NULL);
     f.mouse = 1;
     click(54, 129);
     click(259, 228);
     click(259, 228);  /* Empty J3 is rejected. */
     click(259, 228);
-    expect(&disk, 3, Q8B_RECOVERY_PROBE);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "Not confirmed.") && !strstr(f.text, "Type ERASE"));
     graphics(NULL);
     f.mouse = 1;
@@ -718,7 +718,7 @@ static void test_graphics(void) {
     click(259, 228);
     click(32, 228);  /* Esc */
     click(32, 228);
-    expect(&disk, 3, Q8B_RECOVERY_EXIT);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_EXIT);
     assert(strstr(f.text, "Cancelled."));
     graphics(NULL);
     f.tablet = 1;
@@ -734,13 +734,13 @@ static void test_graphics(void) {
     click(76, 193);  /* S */
     click(188, 193); /* H */
     click(259, 228);
-    expect(&disk, 4, Q8B_RECOVERY_FINISH);
+    expect(&disk, 4, QCOM_MACOS_RECOVERY_FINISH);
     assert(strstr(f.text, "Type J3 > J3") && strstr(f.text, "Type FINISH > FINISH"));
     graphics(NULL);
     f.tablet = 1;
     click(54, 131);  /* Exit on a machine without a target. */
     click(259, 228);
-    expect(NULL, 3, Q8B_RECOVERY_EXIT);
+    expect(NULL, 3, QCOM_MACOS_RECOVERY_EXIT);
     graphics(NULL);
     f.mouse = 1;
     click(54, 129);
@@ -886,60 +886,60 @@ int main(void) {
     test_console_failures();
     test_result();
     test_graphics();
-    interrupted("3\r" ERASE, 1, Q8B_RECOVERY_INSTALL);
-    interrupted("3\r" ERASE, 3, Q8B_RECOVERY_INSTALL);
-    interrupted("4\rJ3\rEFI\r", 1, Q8B_RECOVERY_REPAIR);
-    interrupted("5\r" NETWORK ERASE, 1, Q8B_RECOVERY_TCP_INSTALL);
-    interrupted("6\r" NETWORK "J3\rEFI\r", 1, Q8B_RECOVERY_TCP_UPDATE);
-    interrupted("7\rJ3\rLAB\r", 3, Q8B_RECOVERY_LAB);
-    interrupted("8\rJ3\rFINISH\r", 4, Q8B_RECOVERY_FINISH);
-    interrupted("9\rJ3\rRESET\rY\r", Q8B_RESET_ALLOWED, Q8B_RECOVERY_RESET_DATA);
-    interrupted("8\rJ3\rFINISH\r", Q8B_RESET_READY, Q8B_RECOVERY_FINISH);
-    struct q8b_recovery_disk slots = disk;
+    interrupted("3\r" ERASE, 1, QCOM_MACOS_RECOVERY_INSTALL);
+    interrupted("3\r" ERASE, 3, QCOM_MACOS_RECOVERY_INSTALL);
+    interrupted("4\rJ3\rEFI\r", 1, QCOM_MACOS_RECOVERY_REPAIR);
+    interrupted("5\r" NETWORK ERASE, 1, QCOM_MACOS_RECOVERY_TCP_INSTALL);
+    interrupted("6\r" NETWORK "J3\rEFI\r", 1, QCOM_MACOS_RECOVERY_TCP_UPDATE);
+    interrupted("7\rJ3\rLAB\r", 3, QCOM_MACOS_RECOVERY_LAB);
+    interrupted("8\rJ3\rFINISH\r", 4, QCOM_MACOS_RECOVERY_FINISH);
+    interrupted("9\rJ3\rRESET\rY\r", QCOM_MACOS_RESET_ALLOWED, QCOM_MACOS_RECOVERY_RESET_DATA);
+    interrupted("8\rJ3\rFINISH\r", QCOM_MACOS_RESET_READY, QCOM_MACOS_RECOVERY_FINISH);
+    struct qcom_macos_recovery_disk slots = disk;
     slots.active_release = 7;
     slots.previous_release = 6;
     slots.update_release = UINT64_MAX;
     setup("U\rJ3\rUPDATE\r");
-    expect(&slots, 2, Q8B_RECOVERY_UPDATE_SLOT);
+    expect(&slots, 2, QCOM_MACOS_RECOVERY_UPDATE_SLOT);
     assert(strstr(f.text, "Boot version 7 -> 18446744073709551615"));
     setup("r\rJ3\rREVERT\r");
-    expect(&slots, 3, Q8B_RECOVERY_REVERT_SLOT);
+    expect(&slots, 3, QCOM_MACOS_RECOVERY_REVERT_SLOT);
     assert(strstr(f.text, "Boot version 7 -> 6"));
     setup("UR\r");
-    expect(&slots, 4, Q8B_RECOVERY_PROBE);
+    expect(&slots, 4, QCOM_MACOS_RECOVERY_PROBE);
     setup("UR\r");
-    expect(&slots, Q8B_RESET_ALLOWED, Q8B_RECOVERY_PROBE);
+    expect(&slots, QCOM_MACOS_RESET_ALLOWED, QCOM_MACOS_RECOVERY_PROBE);
     slots.trial_pending = 1;
     slots.slot_media = 1;
     setup("4\rJ3\rEFI\r");
-    expect(&slots, 2, Q8B_RECOVERY_REPAIR);
+    expect(&slots, 2, QCOM_MACOS_RECOVERY_REPAIR);
     assert(strstr(f.text, "trial pending") && strstr(f.text, "Both boot slots") && strstr(f.text, "Boot layout: A/B"));
     setup("UR\r");
-    expect(&disk, 2, Q8B_RECOVERY_PROBE);
+    expect(&disk, 2, QCOM_MACOS_RECOVERY_PROBE);
     slots.recovery_pending = 1;
     for (int source = 0; source <= 2; ++source) {
         setup("2345678UR\r");
-        expect(&slots, source, Q8B_RECOVERY_PROBE);
+        expect(&slots, source, QCOM_MACOS_RECOVERY_PROBE);
         assert(strstr(f.text, "Unfinished job"));
     }
     setup("245678UR\r");
-    expect(&slots, 3, Q8B_RECOVERY_PROBE);
+    expect(&slots, 3, QCOM_MACOS_RECOVERY_PROBE);
     setup("3\r" ERASE);
-    expect(&slots, 3, Q8B_RECOVERY_INSTALL);
+    expect(&slots, 3, QCOM_MACOS_RECOVERY_INSTALL);
     setup("2\r");
-    expect(&slots, 4, Q8B_RECOVERY_CHECK);
+    expect(&slots, 4, QCOM_MACOS_RECOVERY_CHECK);
     setup("345679\r");
-    expect(&disk, Q8B_RESET_BLOCKED, Q8B_RECOVERY_PROBE);
+    expect(&disk, QCOM_MACOS_RESET_BLOCKED, QCOM_MACOS_RECOVERY_PROBE);
     setup("23456789UR\r");
-    expect(&disk, Q8B_MEDIA_INVALID, Q8B_RECOVERY_PROBE);
+    expect(&disk, QCOM_MACOS_MEDIA_INVALID, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "Invalid Recovery files"));
     setup("23456789UR\r");
-    expect(&disk, Q8B_MEDIA_INCOMPATIBLE, Q8B_RECOVERY_PROBE);
+    expect(&disk, QCOM_MACOS_MEDIA_INCOMPATIBLE, QCOM_MACOS_RECOVERY_PROBE);
     assert(strstr(f.text, "A/B preflight failed"));
     setup("9\r");
-    expect(&disk, Q8B_RESET_READY, Q8B_RECOVERY_PROBE);
+    expect(&disk, QCOM_MACOS_RESET_READY, QCOM_MACOS_RECOVERY_PROBE);
     setup("9\r");
-    expect(&disk, 3, Q8B_RECOVERY_PROBE);
+    expect(&disk, 3, QCOM_MACOS_RECOVERY_PROBE);
     printf("test_menu: %u cases passed\n", cases);
     return 0;
 }

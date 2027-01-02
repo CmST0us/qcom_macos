@@ -1,11 +1,11 @@
 schema_version = 2
 
 [board]
-name = "q8b"
+name = "RadxaQ8B"
 soc = "SC8280XP"
 soc_source = "sc8280xp"
 description = "Radxa Dragon Q8B"
-kit = "q8b"
+kit = "RadxaQ8B"
 os_profile = "macos-27.3-26C5035r"
 
 [arch]
@@ -32,7 +32,7 @@ include = [
 ]
 
 [kernel]
-defconfig = "q8b_macos_defconfig"
+defconfig = "RadxaQ8B_macos_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 archives = [
@@ -42,21 +42,21 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "component:ShengUfs",
-  "device:scripts/build-q8b-nvme.py",
+  "device:scripts/build-radxa-q8b-nvme.py",
   "component:RamBlock",
-  "device:scripts/build-q8b-macos-services.py",
-  "device:scripts/build-q8b-display.py",
-  "device:scripts/build-q8b-ethernet.py",
-  "device:scripts/build-q8b-stubs.py",
+  "device:scripts/build-qcom-macos-services.py",
+  "device:scripts/build-radxa-q8b-display.py",
+  "device:scripts/build-qcom-macos-ethernet.py",
+  "device:scripts/build-qcom-macos-stubs.py",
 ]
 
 [kernel.embedded_components]
-AppleKeyStoreState = "device:scripts/build-q8b-macos-services.py"
-GopFramebuffer = "device:scripts/build-q8b-display.py"
-SoftwareAES = "device:scripts/build-q8b-macos-services.py"
+AppleKeyStoreState = "device:scripts/build-qcom-macos-services.py"
+GopFramebuffer = "device:scripts/build-radxa-q8b-display.py"
+SoftwareAES = "device:scripts/build-qcom-macos-services.py"
 
 [device_tree]
-source = "device:dts/q8b.dts"
+source = "device:dts/RadxaQ8B.dts"
 include_dirs = ["device:dts"]
 
 [payload]
@@ -122,4 +122,4 @@ kernel-ctrr-to-be-enabled = 0
 unixnu = "../third_party/UniXNU"
 
 [package.defconfig]
-"macos-27.3-26C5035r" = "q8b_macos_defconfig"
+"macos-27.3-26C5035r" = "RadxaQ8B_macos_defconfig"

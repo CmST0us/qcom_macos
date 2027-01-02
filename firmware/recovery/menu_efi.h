@@ -1,5 +1,5 @@
-#ifndef Q8B_RECOVERY_MENU_EFI_H
-#define Q8B_RECOVERY_MENU_EFI_H
+#ifndef QCOM_MACOS_RECOVERY_MENU_EFI_H
+#define QCOM_MACOS_RECOVERY_MENU_EFI_H
 
 #include "../probe/uefi.h"
 

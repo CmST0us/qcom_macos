@@ -11,7 +11,7 @@ VARIABLES
   owner,
   utrlRunning,
   doorbellBusy,
-  q8bReady,
+  qcomMacosReady,
   bootLogState,      \* 0 off | 1 waiting | 2 active | 5 panic-flushed
   bootLogWasActive,  \* TRUE once bootLogState reached 2 in current boot
   smmuSpan,          \* mapped apps_smmu window size
@@ -21,7 +21,7 @@ VARIABLES
   panicDumped,
   resetKind
 
-vars == <<owner, utrlRunning, doorbellBusy, q8bReady, bootLogState,
+vars == <<owner, utrlRunning, doorbellBusy, qcomMacosReady, bootLogState,
           bootLogWasActive, smmuSpan, cb0BypassIntact, panicOccurred,
           bootLogFlushed, panicDumped, resetKind>>
 
@@ -29,7 +29,7 @@ TypeOK ==
   /\ owner \in Owners
   /\ utrlRunning \in BOOLEAN
   /\ doorbellBusy \in BOOLEAN
-  /\ q8bReady \in BOOLEAN
+  /\ qcomMacosReady \in BOOLEAN
   /\ bootLogState \in {0, 1, 2, 5}
   /\ bootLogWasActive \in BOOLEAN
   /\ smmuSpan = SmmuRegSize
@@ -43,7 +43,7 @@ Init ==
   /\ owner = "UEFI"
   /\ utrlRunning = TRUE
   /\ doorbellBusy = FALSE
-  /\ q8bReady = FALSE
+  /\ qcomMacosReady = FALSE
   /\ bootLogState = 0
   /\ bootLogWasActive = FALSE
   /\ smmuSpan = SmmuRegSize
@@ -53,7 +53,7 @@ Init ==
   /\ panicDumped = FALSE
   /\ resetKind = "None"
 
-\* Early kernel: quiesce UEFI UTRL before binding q8b_ufs_log
+\* Early kernel: quiesce UEFI UTRL before binding radxa_q8b_ufs_log
 QuiesceForEarlyLog ==
   /\ owner = "UEFI"
   /\ ~panicOccurred
@@ -61,7 +61,7 @@ QuiesceForEarlyLog ==
   /\ utrlRunning
   /\ utrlRunning' = FALSE
   /\ owner' = "Quiesced"
-  /\ UNCHANGED <<doorbellBusy, q8bReady, bootLogState, bootLogWasActive,
+  /\ UNCHANGED <<doorbellBusy, qcomMacosReady, bootLogState, bootLogWasActive,
                  smmuSpan, cb0BypassIntact, panicOccurred, bootLogFlushed,
                  panicDumped, resetKind>>
 
@@ -70,20 +70,20 @@ AttachEarlyLog ==
   /\ ~panicOccurred
   /\ ~utrlRunning
   /\ ~doorbellBusy
-  /\ ~q8bReady
+  /\ ~qcomMacosReady
   /\ ~bootLogWasActive
   /\ owner' = "EarlyLog"
   /\ utrlRunning' = TRUE
-  /\ q8bReady' = TRUE
+  /\ qcomMacosReady' = TRUE
   /\ UNCHANGED <<doorbellBusy, bootLogState, bootLogWasActive, smmuSpan,
                  cb0BypassIntact, panicOccurred, bootLogFlushed, panicDumped, resetKind>>
 
-\* q8b_ufs_log_handoff + hostStopQueue()
+\* radxa_q8b_ufs_log_handoff + hostStopQueue()
 HandoffAndStopQueue ==
   /\ owner = "EarlyLog"
   /\ ~panicOccurred
   /\ ~doorbellBusy
-  /\ q8bReady' = FALSE
+  /\ qcomMacosReady' = FALSE
   /\ utrlRunning' = FALSE
   /\ owner' = "Quiesced"
   /\ UNCHANGED <<doorbellBusy, bootLogState, bootLogWasActive, smmuSpan,
@@ -95,13 +95,13 @@ StartNativeUfs ==
   /\ ~panicOccurred
   /\ ~utrlRunning
   /\ ~doorbellBusy
-  /\ ~q8bReady
+  /\ ~qcomMacosReady
   /\ smmuSpan >= SmmuMinSpan
   /\ cb0BypassIntact
   /\ owner' = "NativeUfs"
   /\ utrlRunning' = TRUE
   /\ bootLogState' = 1
-  /\ UNCHANGED <<doorbellBusy, q8bReady, bootLogWasActive, smmuSpan,
+  /\ UNCHANGED <<doorbellBusy, qcomMacosReady, bootLogWasActive, smmuSpan,
                  cb0BypassIntact, panicOccurred, bootLogFlushed, panicDumped, resetKind>>
 
 OpenBootLog ==
@@ -110,7 +110,7 @@ OpenBootLog ==
   /\ bootLogState = 1
   /\ bootLogState' = 2
   /\ bootLogWasActive' = TRUE
-  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, q8bReady, smmuSpan,
+  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, qcomMacosReady, smmuSpan,
                  cb0BypassIntact, panicOccurred, bootLogFlushed, panicDumped, resetKind>>
 
 TriggerPanic ==
@@ -118,7 +118,7 @@ TriggerPanic ==
   /\ ~panicOccurred
   /\ panicOccurred' = TRUE
   /\ doorbellBusy' = FALSE
-  /\ UNCHANGED <<owner, utrlRunning, q8bReady, bootLogState, bootLogWasActive,
+  /\ UNCHANGED <<owner, utrlRunning, qcomMacosReady, bootLogState, bootLogWasActive,
                  smmuSpan, cb0BypassIntact, bootLogFlushed, panicDumped, resetKind>>
 
 \* BootReset.c Step 1: flush SHLOG001 first while NativeUfs still owns UTRLBA
@@ -129,20 +129,20 @@ FlushBootLogOnPanic ==
   /\ ~bootLogFlushed
   /\ bootLogState' = 5
   /\ bootLogFlushed' = TRUE
-  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, q8bReady, bootLogWasActive,
+  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, qcomMacosReady, bootLogWasActive,
                  smmuSpan, cb0BypassIntact, panicOccurred, panicDumped, resetKind>>
 
 \* A timed RAM trial can fail before IOPlatformExpert is ready. The early
 \* logger already owns its queue and can finish its dump without a rebind.
 DumpBeforePlatform ==
   /\ panicOccurred /\ ~panicDumped /\ owner = "EarlyLog"
-  /\ q8bReady /\ utrlRunning /\ ~doorbellBusy /\ ~bootLogWasActive
+  /\ qcomMacosReady /\ utrlRunning /\ ~doorbellBusy /\ ~bootLogWasActive
   /\ panicDumped' = TRUE
-  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, q8bReady, bootLogState,
+  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, qcomMacosReady, bootLogState,
                  bootLogWasActive, smmuSpan, cb0BypassIntact, panicOccurred,
                  bootLogFlushed, resetKind>>
 
-\* BootReset.c Step 2: quiesce UTRL (if running) and rebind q8b_ufs_log_panic_dump()
+\* BootReset.c Step 2: quiesce UTRL (if running) and rebind radxa_q8b_ufs_log_panic_dump()
 QuiesceForPanicDump ==
   /\ panicOccurred
   /\ ~panicDumped
@@ -152,7 +152,7 @@ QuiesceForPanicDump ==
   /\ owner \in {"EarlyLog", "NativeUfs"}
   /\ owner' = "Quiesced"
   /\ utrlRunning' = FALSE
-  /\ q8bReady' = FALSE
+  /\ qcomMacosReady' = FALSE
   /\ UNCHANGED <<doorbellBusy, bootLogState, bootLogWasActive, smmuSpan,
                  cb0BypassIntact, panicOccurred, bootLogFlushed, panicDumped, resetKind>>
 
@@ -165,7 +165,7 @@ DumpPanicToEarlyLog ==
   /\ (bootLogWasActive => bootLogFlushed)
   /\ owner' = "PanicDump"
   /\ utrlRunning' = TRUE
-  /\ q8bReady' = TRUE
+  /\ qcomMacosReady' = TRUE
   /\ panicDumped' = TRUE
   /\ UNCHANGED <<doorbellBusy, bootLogState, bootLogWasActive, smmuSpan,
                  cb0BypassIntact, panicOccurred, bootLogFlushed, resetKind>>
@@ -176,7 +176,7 @@ PsciResetAfterPanic ==
   /\ panicDumped
   /\ resetKind = "None"
   /\ resetKind' = "PsciReset"
-  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, q8bReady, bootLogState,
+  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, qcomMacosReady, bootLogState,
                  bootLogWasActive, smmuSpan, cb0BypassIntact, panicOccurred,
                  bootLogFlushed, panicDumped>>
 
@@ -186,7 +186,7 @@ ColdRebootToUefi ==
   /\ owner' = "UEFI"
   /\ utrlRunning' = TRUE
   /\ doorbellBusy' = FALSE
-  /\ q8bReady' = FALSE
+  /\ qcomMacosReady' = FALSE
   /\ bootLogState' = 0
   /\ bootLogWasActive' = FALSE
   /\ smmuSpan' = SmmuRegSize
@@ -199,7 +199,7 @@ ColdRebootToUefi ==
 ResumeFromUefi ==
   /\ resetKind = "ColdPowerCycle"
   /\ resetKind' = "None"
-  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, q8bReady, bootLogState,
+  /\ UNCHANGED <<owner, utrlRunning, doorbellBusy, qcomMacosReady, bootLogState,
                  bootLogWasActive, smmuSpan, cb0BypassIntact, panicOccurred,
                  bootLogFlushed, panicDumped>>
 
@@ -227,8 +227,8 @@ Fairness ==
 Spec == Init /\ [][Next]_vars /\ Fairness
 
 MutualExclusionOwner ==
-  /\ (q8bReady => owner \in {"EarlyLog", "PanicDump"})
-  /\ (owner = "NativeUfs" => ~q8bReady)
+  /\ (qcomMacosReady => owner \in {"EarlyLog", "PanicDump"})
+  /\ (owner = "NativeUfs" => ~qcomMacosReady)
 
 QuiesceBeforeRebind ==
   [][((owner' # owner) /\ (owner' \in {"EarlyLog", "NativeUfs", "PanicDump"}))

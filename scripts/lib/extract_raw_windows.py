@@ -43,7 +43,7 @@ DMGS = {"OS": "141-22233-021.dmg", "SystemOS": "141-22145-021.dmg", "App": "141-
 DESTINATIONS = {
     "windows": PROJECT / "build/raw-windows",
     "policies": PROJECT / "build/root-policies" / PROFILE,
-    "userdata": UNIXNU / "out/q8b" / PROFILE / "q8b_macos/userdata",
+    "userdata": UNIXNU / "out/RadxaQ8B" / PROFILE / "RadxaQ8B_macos/userdata",
 }
 
 
@@ -53,7 +53,7 @@ def inputs():
     profile = load_toml(UNIXNU / "profiles/os" / PROFILE / "profile.toml")
     names = tuple(w["name"] for w in profile["userdata"]["windows"])
     if board["board"]["os_profile"] != PROFILE or names != shngroot.WINDOWS:
-        raise ValueError("Expected the Q8B macOS 26C5035r OS, SystemOS and App windows")
+        raise ValueError("Expected the QcomMacos 26C5035r OS, SystemOS and App windows")
     windows = []
     policies = {}
     for name in names:
@@ -165,7 +165,7 @@ def build(args):
         print(f"[{args.target}] Verified existing {out}")
         return
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".q8b-root-") as scratch:
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".qcom-macos-root-") as scratch:
         work = Path(scratch)
         dest = work / args.target
         images = raw_windows(profile, args.input_dir, work, extract=args.target == "windows")

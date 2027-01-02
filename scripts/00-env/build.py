@@ -24,7 +24,7 @@ def make_request(argv, env):
         if len(goals) != 1:
             parser.error("Use clean-build or defconfig separately")
         if "defconfig" in goals:
-            target("select", env.get("Q8B_CONFIG"), storage=env.get("Q8B_STORAGE"), preview=args.commands)
+            target("select", env.get("QCOM_MACOS_CONFIG"), storage=env.get("QCOM_MACOS_STORAGE"), preview=args.commands)
         else:
             clean(args.commands)
         return

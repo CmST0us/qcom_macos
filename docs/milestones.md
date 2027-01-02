@@ -25,7 +25,7 @@
 
 ## USB `fastboot boot` 真机验收（2026-12-26）
 
-在同一台双系统 Q8B 上三次执行标准客户端的 `boot`。前两轮以 `./build/stage/smp/kernel.macho` 为源，在各自的副本中等长替换 [Q8B 早期日志](../board/scripts/q8b_ufs_log.c)的首行。第三轮直接启动原版构建产物。客户端自动封装为 142,952,448 字节的 Android boot 镜像，板端解出的 Mach-O 为 142,950,400 字节。
+在同一台双系统 Q8B 上三次执行标准客户端的 `boot`。前两轮以 `./build/stage/smp/kernel.macho` 为源，在各自的副本中等长替换 [Q8B 早期日志](../board/scripts/radxa_q8b_ufs_log.c)的首行。第三轮直接启动原版构建产物。客户端自动封装为 142,952,448 字节的 Android boot 镜像，板端解出的 Mach-O 为 142,950,400 字节。
 
 | XNU 日志标记 | 启动请求 ID | 内核 CRC32 | LZ4 块字节数 | 客户端耗时 | 有效早期日志字节数 |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -641,7 +641,7 @@ Q8B，16 GiB，macOS 27.3 `26C5035r`，XNU `12377.121.6`，Adreno 690。沿用�
 
 第 119 轮 INTF6 的帧号 7649、8215、8266、8469、8583 沿用前一画面。第 120 轮，物理帧 6490 的画面已经在 6491 的签名中出现，工作循环到 6492 后才完成归还。后续让 IRQ 在读取上一周期签名后标记新画面，旧面的释放仍依赖工作循环复核。第 121 轮 5 次重复前，旧面均提前超过 15 ms 归还，下一笔 GPU 写入记录迟于目标刷新点 1.577–4.989 ms。该窗口内映射至提交最长 800 µs，锁存至归还最长 1,235 µs。
 
-第 122 轮前修复注册顺序和两个竞态。IOMFB 在 `startVsync` 安装回调前注册服务，发布刷新属性时直接检查已经工作的板级 IRQ。VIG2 提交和中断基线登记共用短锁，跨边沿且归属有歧义时记录采样缺口。GOP 恢复重试沿用首次确认的物理帧，等待下一次刷新后归还 CB4 和租约。[主机模拟](../board/scripts/test_q8b_dpu_async.cpp)覆盖触发超时、确认后排空超时、迟到归还、采样器恢复失败及同槽重试。
+第 122 轮前修复注册顺序和两个竞态。IOMFB 在 `startVsync` 安装回调前注册服务，发布刷新属性时直接检查已经工作的板级 IRQ。VIG2 提交和中断基线登记共用短锁，跨边沿且归属有歧义时记录采样缺口。GOP 恢复重试沿用首次确认的物理帧，等待下一次刷新后归还 CB4 和租约。[主机模拟](../board/scripts/test_radxa_q8b_dpu_async.cpp)覆盖触发超时、确认后排空超时、迟到归还、采样器恢复失败及同槽重试。
 
 第 123、124 轮使用相同的内核、动画组件及预置 RAM 种子。第 123 轮固定窗口的两次重复分别错过硬件边沿 12110 和 12112。硬件帧 12113–13588，锁存代次 1875–3350，生产者 fence 1899–3374，连续 24.583326 秒每个刷新都有新签名，60.000 FPS。第 124 轮 WindowServer 在 334.920834 秒正常退出，Dock 在 335.038373 秒退出 1。日志只到 `UNPEND_REQUESTS → DOMAIN_DEACTIVATE`，缺少 `DOMAIN_DEACTIVATE → WRITE_DISABLED`，保留原验收结果。
 
@@ -655,7 +655,7 @@ Q8B，16 GiB，macOS 27.3 `26C5035r`，XNU `12377.121.6`，Adreno 690。沿用�
 
 第 128–130 轮的内核 SHA-256 为 `a7b30094c4485b276ef6418cac4f336b34719b13f83d75cf4afc7876444f2187`。第 130 轮截图固定第 1541 代合成面，首次静态采样 `24039→24042` 收到 READY，结果无效。第二次采样 `24043→24046` 成功。原记录缺少第一次签名后的帧号和控制值，无法唯一定位故障。第 131 轮起保留失败时的末帧号、控制值和管线状态。静态截图读数跨过单个物理边沿时，只有管线和控制值完整稳定才可在原采样周期内丢弃旧读数并完整重读一次。双采样仍须首尾连续且两次结果相同。动画逐帧流仍要求全部样本一次读回。
 
-第 131–133 轮的加载器、内核、运行组件、预置 RAM 卷以及 420 秒试验参数一致，启动参数只差试验标签、DPU 模式和硬件 VBlank 开关。同步模式约每三次物理刷新锁存一次，异步模式在固定窗口内每次刷新锁存一次。三轮各完成五组独立静态双采样，均未触发重读。纯跨帧时的有界重读由[主机 MMIO 模拟](../board/scripts/test_q8b_dpu_misr.cpp)验证。
+第 131–133 轮的加载器、内核、运行组件、预置 RAM 卷以及 420 秒试验参数一致，启动参数只差试验标签、DPU 模式和硬件 VBlank 开关。同步模式约每三次物理刷新锁存一次，异步模式在固定窗口内每次刷新锁存一次。三轮各完成五组独立静态双采样，均未触发重读。纯跨帧时的有界重读由[主机 MMIO 模拟](../board/scripts/test_radxa_q8b_dpu_misr.cpp)验证。
 
 发布内核的两轮异步试验分别有 11,556 和 12,406 个连续样本，漏样 0。两轮都在动画起步时沿用一次旧画面，整个动画 1,558/1,559，59.962 FPS。固定窗口各自的 1,440 个新签名在本轮采集内均唯一，两轮按序逐项相等。取 1,441 个边沿中的后 1,440 条签名，各按大端 32 位排列后串接计算 SHA-256，结果为 `7f6304783508d864591299bac1afabffe256ab6cd8120c9126ba5eea431cc7ae`。两轮合计回收 6,963/6,963 个显示面，排空 7,394/7,394 个 GPU 作业，硬件 IRQ 50,587 次。第 115–133 轮均核实正式 Data 全区摘要和 BootOrder 与各轮启动前一致。
 
@@ -732,7 +732,7 @@ Ubuntu 7.0.11+ 的第二个 RJ45 口在本台架协商为 1 Gbps 全双工。两
 | 169 · `m3b-de0853e7` | 复用 QMP 配置，PCIe3a 在第 18.088 秒进入 L0，Link Status 为 `0x3023`，即 8 GT/s × 2。接着在根端口类别校验处退出。Wi-Fi 两次联网，BLE 1,087 条广播、14 次命中，DPU 468/468，59.997 Hz。 |
 | 170 · `m3b-e0818095` | 复位后的根端口类别寄存器为 `0xff000000`，以实际 PCIe 根端口能力和桥头确认身份。两级交换桥、两个 D0 端点、三个 iATU 窗口及共享地址映射均通过。PF1 在共享时钟初始化时失败。Wi-Fi 两次联网，BLE 1,251 条广播、18 次命中，DPU 470/470，60.003 Hz。 |
 | 171 · `m3b-b754ef7f` | PF0 的 MAC 时钟已开，共享 MSIGEN 却停钟且保持复位。先开共享时钟再释放复位，双口均完成初始化。第 28.519 秒端口 1 协商至 1000 Mbps。第 66.407、115.688 秒同口完成 DHCP、DNS 和 HTTP 200 回读。TX 244、RX 2,760，BSD 启用前丢弃 542 帧。Wi-Fi 两次联网，USB 942 异步 HCI 复位和读取版本均通过。系统接管后 `bluetoothd` 退出重启。 |
-| 172 · `m3b-5bd7c18f` | 端口 1 四次联网，Wi-Fi 三次联网，BLE 1,004 条广播、21 次命中及双端确认。端口 0 的一条计数与前一条 TCP 消息拼接，失去时间戳，整轮严格回放失败。后续由 [网络记录器](../board/package/Q8BNetworkLog.h)在一次输出内写入独立行和时钟。 |
+| 172 · `m3b-5bd7c18f` | 端口 1 四次联网，Wi-Fi 三次联网，BLE 1,004 条广播、21 次命中及双端确认。端口 0 的一条计数与前一条 TCP 消息拼接，失去时间戳，整轮严格回放失败。后续由 [网络记录器](../board/package/QcomMacosNetworkLog.h)在一次输出内写入独立行和时钟。 |
 | 173 · `m3b-f02e1f65` | BSD 启用后启动 DMA。端口 1 三次联网，TX 243、RX 2,367，丢帧 0。Wi-Fi 三次联网，airportd 主动扫描 11 批、290 条。USB 942 成功接收 HCI Read Local Supported Commands 的 70 字节完整事件。BlueTool 完成两组启动与初始化，原版 `bluetoothd` 出现协议栈互斥锁看门狗记录，首次退出为第 57.910 秒，随后约每 31 秒再退出，系统接管验收失败。 |
 | 174 · `m3b-84894d7e` | 首次通过有线、Wi-Fi、BLE、系统 Wi-Fi 扫描管理、USB 和图形联合回放。端口 1 全双工 1000 Mbps，TX 290、RX 2,148、丢帧 0，四次绑定联网通过。Wi-Fi 信道 161，单次 WPA2 关联、三次联网，TX 1,820、RX 2,345。airportd 读取 22 批、503 条，主动扫描配对 13 批、310 条。BLE 1,027 条广播、24 次命中，双方确认读写。GPU 排空 2,128/2,128，DPU 656 帧、60.001 Hz。 |
 | 175 · `m3b-c7727fd8` | 将端口 1 列为必过项，省去 Wi-Fi 关联。无线端 TX/RX 均为 0，有线三次独立联网，TX 1,744、RX 4,859、丢帧 0。BLE 1,020 条广播、15 次命中及双端确认。GPU 2,113/2,113，DPU 652 帧、60.000 Hz。额外回放 `online` 按预期拒绝，`manager` 也失败，首条 GET19 来自 wifip2pd。 |
@@ -804,7 +804,7 @@ Docker `release` 已复制完整的 userdata 镜像，10 项 SHA-256 校验通�
 
 两轮均回读到 560 MHz 视频核心、840 MHz 控制器和 1,680 MHz PLL0。每轮挂起 2 次、恢复 1 次。H.264 与 HEVC 的 HFI 编码和解码计数均为 600，逐帧图像验证各 600 张，丢帧、固件错误和残留缓冲均为零。两种编码首帧都记录 `enc direct=1 qbuf=0`，两种解码分别使用 5、6 个直接输出面。
 
-离线回放在收到第 4 帧时仅输出第 1 帧，并在解码工作线程移除该帧之前应答。旧实现此时仍将 4 帧都算作在途，后续 3 帧等待新输入，调用方等待第 4 次提交返回。将同一夹具接到第 201 轮的桥接源码可复现等待超时。修复后，H.264、HEVC 的直接输出与强制复制路径均通过。见[协议回放](../board/scripts/test_q8b_video_vt.cpp)。
+离线回放在收到第 4 帧时仅输出第 1 帧，并在解码工作线程移除该帧之前应答。旧实现此时仍将 4 帧都算作在途，后续 3 帧等待新输入，调用方等待第 4 次提交返回。将同一夹具接到第 201 轮的桥接源码可复现等待超时。修复后，H.264、HEVC 的直接输出与强制复制路径均通过。见[协议回放](../board/scripts/test_qcom_macos_video_vt.cpp)。
 
 第 199 至 204 轮均通过一次性 RAM 引导并回到 Ubuntu。每轮 BootOrder 和原始 Data 全区摘要一致，ESP 差异仅为预引导日志。第 202 至 204 轮 TC9563 端口 1 均为千兆，均通过两次 DHCP、DNS、HTTP 内容检查，丢弃 0。USB 键鼠绑定、BLE 和 Wi-Fi 扫描、1080p DPU 直扫均通过。
 
@@ -963,7 +963,7 @@ QEMU 验证常驻引导、临时内核、坏 CRC 回退及 TCP Fastboot。16 次
 | `0f78e245` | 8 | 952,159 | 切换到修订后的装机内核，更新前后 Data 头和位图逐字节一致。使用系统随机源写入 132 MiB 普通文件并保存摘要 |
 | `0f78e246` | 8 | 964,542 | 同一账户登录，`shasum -a 256 -c` 返回 OK，文件编号 61084、长度 138,412,032 字节。已清理文件和摘要 |
 
-9 字节和 18 字节普通文件分别为 `ufs-v2-a` 一行、再追加 `ufs-v2-b` 一行，均以换行结束。两次 SHA-256 分别为 `2ba43eeb26e6693acf989c6b0c6166a61f934b7626fd9fd826242cbd142bd973` 和 `7e8ca64f9d91f916dafb57cbd6c55811fc12f275554eb14fa48cf18b47803168`。100 GiB 偏移用例验证文件的逻辑寻址。物理末页和日志边界另由 [ShengUfs 用例](../board/drivers/ShengUfs/tests/Q8BLayout.cpp)验证。
+9 字节和 18 字节普通文件分别为 `ufs-v2-a` 一行、再追加 `ufs-v2-b` 一行，均以换行结束。两次 SHA-256 分别为 `2ba43eeb26e6693acf989c6b0c6166a61f934b7626fd9fd826242cbd142bd973` 和 `7e8ca64f9d91f916dafb57cbd6c55811fc12f275554eb14fa48cf18b47803168`。100 GiB 偏移用例验证文件的逻辑寻址。物理末页和日志边界另由 [ShengUfs 用例](../board/drivers/ShengUfs/tests/QcomMacosLayout.cpp)验证。
 
 五轮 `verify-resident-capture` 均为 GPT 自检 0/0、Data `resume`、代次 1、写入错误 0，三对相邻启动的上轮回执均已被 EFI 接受。原生认证通过交互登录和实际文件操作核实。个人建账在 Mac 端完成，板端设置助理的首次设密和 Secure Token 仍需单独适配。
 
@@ -1011,8 +1011,8 @@ Q8B QBH1 attempt=0x000000000f9503dd ready=16 rounds=17 observed=15 data=2 hdr=0 
 
 针对此前空白 Data 在 Apple 设置助理首次设密时触发的 `apfs_keybag_create:3781 ENXIO (6)`、`ODErrorCredentialsOperationFailed (5103)`、`PAM 9` 以及无网装机卡在辅助功能页后的两个阻塞点，完成三项无尘室闭环：
 
-1. **无 SEP 平台卷密钥袋与 Secure Token 生命周期**：在 [board.toml](../board/board.toml) 启用 `/defaults/no-effaceable-storage = 1`（内核确认 `effaceable_is_disabled:12411: no-effaceable-storage is ON`）；新增 [Q8BFileVaultServices.h](../board/package/Q8BFileVaultServices.h) 与 [Q8BKeyStoreEvents.cpp](../board/package/Q8BKeyStoreEvents.cpp)，注册 `com.apple.driver.AKSFileVaultServices` 13 槽位 `paciza` 函数表（由 [build-q8b-macos-services.py](../board/scripts/build-q8b-macos-services.py) 在编译期校验 arm64e Mach-O PAC 重定位与多样化修饰值），并在 `AppleKeyStoreUserClient` 实现 `selector = 84`（`subOp = 20..26`，其中 `op = 26` `_aks_fv_sidp_status` 返回 `libaks` 要求的 9 字节嵌套 DER `{30 07 04 05 30 03 04 01 00}`，密码校验子使用 PBKDF2-HMAC-SHA256 与 AES-256-GCM 绑定封装并支持改密重封装）。
-2. **离线设置助理激活查询替身**：在 [apfs_boot_util.c](../board/runtime/apfs_boot_util.c) 内置 `unixnu-absentd` Mach XPC 服务替身，首阶段挂载时在 `/System/Volumes/Data/private/var/ngpu/bin/unixnu-absentd` 硬链接至同一二进制（复用 TrustCache 第 4 模块既有 CDHash `d704370e6fe4b583635098bb88902fc7099927f5`），并在 [q8b-native-activation.patch](../board/patches/xnu-12377/q8b-native-activation.patch) 保持默认通过替身快速关闭 `mobileactivationd` XPC 连接（仅在显式指定 `exc-name=mobileactivationd` 时放行原版进程），消除无网装机 `mdmclient` 同步等待挂起。
+1. **无 SEP 平台卷密钥袋与 Secure Token 生命周期**：在 [board.toml](../board/board.toml) 启用 `/defaults/no-effaceable-storage = 1`（内核确认 `effaceable_is_disabled:12411: no-effaceable-storage is ON`）；新增 [QcomMacosFileVaultServices.h](../board/package/QcomMacosFileVaultServices.h) 与 [QcomMacosKeyStoreEvents.cpp](../board/package/QcomMacosKeyStoreEvents.cpp)，注册 `com.apple.driver.AKSFileVaultServices` 13 槽位 `paciza` 函数表（由 [build-qcom-macos-services.py](../board/scripts/build-qcom-macos-services.py) 在编译期校验 arm64e Mach-O PAC 重定位与多样化修饰值），并在 `AppleKeyStoreUserClient` 实现 `selector = 84`（`subOp = 20..26`，其中 `op = 26` `_aks_fv_sidp_status` 返回 `libaks` 要求的 9 字节嵌套 DER `{30 07 04 05 30 03 04 01 00}`，密码校验子使用 PBKDF2-HMAC-SHA256 与 AES-256-GCM 绑定封装并支持改密重封装）。
+2. **离线设置助理激活查询替身**：在 [apfs_boot_util.c](../board/runtime/apfs_boot_util.c) 内置 `unixnu-absentd` Mach XPC 服务替身，首阶段挂载时在 `/System/Volumes/Data/private/var/ngpu/bin/unixnu-absentd` 硬链接至同一二进制（复用 TrustCache 第 4 模块既有 CDHash `d704370e6fe4b583635098bb88902fc7099927f5`），并在 [q8b-native-activation.patch](../board/patches/xnu-12377/radxa-q8b-native-activation.patch) 保持默认通过替身快速关闭 `mobileactivationd` XPC 连接（仅在显式指定 `exc-name=mobileactivationd` 时放行原版进程），消除无网装机 `mdmclient` 同步等待挂起。
 3. **收敛构建与安装系统为板端建账单一路径**：移除宿主端 APFS 预建账脚本、`Q8BPEND1` 个人差分页提交、`User Template` DMG 挂载/提取以及 `Q8B-Install.zip` 内冗余的 `data.dbr` 副本；`make os-package` 现可在 `Q8B_BACKEND=docker` 或 `host` 下无差别打包（`Q8B-Install.zip` 体积由 119.80 MB 降至 **106.83 MB**），[os-install.py](../scripts/40-deploy/os-install.py) 的 `--install` 固定写入 `Q8BINIT2` 空白 Data 表头，ARM64 Linux 容器 `qcom-macos-builder:sdk-lite` 与 macOS 宿主实测 `python3 -I -B Q8B-Install.zip --install --dry-run` / `--update --dry-run` 全部通过。
 
 在独占 128 GB UFS（GPT v2）写入空白 `Q8BINIT2` 与装机诊断 ESP 后，全程离线完成连续三轮冷启动建账、登录改密、旧密拒绝与新密登录验收，最后用 `make os-update` 原位切回正式常驻版并完成冷启动健康回执核验：
@@ -1100,11 +1100,11 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 **部署和回读。** 本轮通过 UEFI TCP4 和有线网传输。首次上板使用针对 SN530 的台架程序，先核对父盘和两份原表的摘要，再分片写入、Flush 和回读，EFI 和主备 GPT 在最终确认后提交。共核验 2,179 条、18,161,792,512 字节，TCP 传送 17,876,567,552 字节，用时 908.47 秒。冷启动后再次只读核验两份 GPT 和全部系统，共 17,603,528,192 字节，用时 136.88 秒。17 段 SHNGROOT 合计 17,603,493,888 字节，SHA-256 为 `35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199`。原生 APFS Data 容量为 493,929,627,648 字节，首次登录后 `df -H` 显示总量 494 GB、可用 491 GB。
 
-**交接根因。** 首批启动在 DarwinBoot 交权后失败，第 4 次启动按计数进入 USB Fastboot，救援内核在 J3 找到同一盘的 `nvme0n1p1`。装机内核报告 `failed at=switch/bridge`。固件 Shell 中两级桥的命令与状态寄存器均为 `0x100007`，退出启动服务后均变为 `0x100003`，恰好清掉 Bus Master Enable。对照 Mu EDK II `PciDeviceSupport.c` 的 `DisableBmeOnTree` 后，[PCIe 驱动](../board/package/Q8BNvmePcie.cpp)在检查拓扑、窗口和停用旧队列后，依次恢复本路径两级桥的总线主控位并回读。控制器随后报告 NSID 1、页长 4096、队列深度 16、单次最多 108 个 4 KiB 块。
+**交接根因。** 首批启动在 DarwinBoot 交权后失败，第 4 次启动按计数进入 USB Fastboot，救援内核在 J3 找到同一盘的 `nvme0n1p1`。装机内核报告 `failed at=switch/bridge`。固件 Shell 中两级桥的命令与状态寄存器均为 `0x100007`，退出启动服务后均变为 `0x100003`，恰好清掉 Bus Master Enable。对照 Mu EDK II `PciDeviceSupport.c` 的 `DisableBmeOnTree` 后，[PCIe 驱动](../board/package/RadxaQ8BNvmePcie.cpp)在检查拓扑、窗口和停用旧队列后，依次恢复本路径两级桥的总线主控位并回读。控制器随后报告 NSID 1、页长 4096、队列深度 16、单次最多 108 个 4 KiB 块。
 
 **板端账户与文件。** Apple 设置助理离线完成首位管理员建账和设密，UID 501，Secure Token 已启用。完全断电后用原生密码登录，Finder 和 Dock 同时运行。32 MiB 随机样本的 SHA-256、`cksum 1070897211`、属主 501、权限 `0640`、文件编号 64852 跨重启一致。
 
-**RTC。** 初始内核在断电启动后退回构建日期对应的时间下限。NVMe 版 [Q8BStart](../firmware/loader/q8b_start.c) 读取 EFI UTC 和计数器，[BootLog](../board/package/BootLog.c) 注册日历回调，补偿交权耗时。校准固件时钟后再次上电，板端 UTC 为 19:26:23，宿主采样窗口为 19:26:24 至 19:26:26。文件修改时间在冷启后保持一致。此次只验证短时断电的本地授时。
+**RTC。** 初始内核在断电启动后退回构建日期对应的时间下限。NVMe 版 [QcomMacosStart](../firmware/loader/qcom_macos_start.c) 读取 EFI UTC 和计数器，[BootLog](../board/package/BootLog.c) 注册日历回调，补偿交权耗时。校准固件时钟后再次上电，板端 UTC 为 19:26:23，宿主采样窗口为 19:26:24 至 19:26:26。文件修改时间在冷启后保持一致。此次只验证短时断电的本地授时。
 
 | 装机版启动代号 | 场景 | 结果 |
 | --- | --- | --- |
@@ -1153,9 +1153,9 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 **离线验证。** `./unixnu build nvme-release nvme-commissioning-esp --backend docker` 构建正式版、装机版和独立有线安装器。`./unixnu build qemu-nvme --backend docker` 覆盖三种容量和两种原生扇区，共 18 次 DarwinBoot 交权，匹配回执获接受，重放回执被拒绝。`./unixnu build qemu-nvme-installer --backend host` 使用空白 512 B 与 4Kn 虚拟盘、完整长度的合成系统和 EFI，测试首块损坏拒写、首装、稀疏有效区和更新后全卷数据一致。宿主和 Docker 的 `verify-repo` 分别发现 954 项 Python 用例，环境限定跳过 54 和 101 项，其余通过。两组均通过 17 项固件用例及 20 个 TLA+ 模型。[独立启动模型](../specs/tla/NvmeBootStorage.tla)生成 17,373 个状态，其中 14,142 个互异。
 
-**真机验收后的离线回归。** 上表对应真机验收版本 `191f4cf`。后续修订在独立目录构建。上一轮启动日志改用已校验的 `q8b-log` 相对块地址回读。测试覆盖环形区回绕后的最新 64 个槽、消息区、尾部检查点、窗口错配、越界和中途失败。[控制器测试](../board/scripts/test_q8b_nvme_host.py)使用 QEMU 的真实队列和故障注入，验证仅在已确认完成、控制器就绪的历史日志局部介质读错时丢弃副本。随后读取 GPT、写入、刷新和回读均通过。命令超时、完成项异常和致命状态仍会停止后续 I/O。
+**真机验收后的离线回归。** 上表对应真机验收版本 `191f4cf`。后续修订在独立目录构建。上一轮启动日志改用已校验的 `q8b-log` 相对块地址回读。测试覆盖环形区回绕后的最新 64 个槽、消息区、尾部检查点、窗口错配、越界和中途失败。[控制器测试](../board/scripts/test_qcom_macos_nvme_host.py)使用 QEMU 的真实队列和故障注入，验证仅在已确认完成、控制器就绪的历史日志局部介质读错时丢弃副本。随后读取 GPT、写入、刷新和回读均通过。命令超时、完成项异常和致命状态仍会停止后续 I/O。
 
-在 4 KiB 控制器页、MDTS 为 3 的 QEMU 场景中，旧日志首段共 1,025 块，需要 129 条命令。模拟每条命令耗时 300 毫秒，读完首段需要 38.7 秒，超过[首轮日志检查](../board/package/SourceStorage.cpp)的 30 秒。[控制器](../board/package/Q8BNvmeHostController.h)现为历史日志的所有区段共用 2 秒预算，已提交的命令仍按正常完成和超时规则处理。两种扇区均在模拟时钟 2.1 秒处完成第 7 条命令，停止后续历史读取。随后 GPT 读取、写入、刷新和回读通过。
+在 4 KiB 控制器页、MDTS 为 3 的 QEMU 场景中，旧日志首段共 1,025 块，需要 129 条命令。模拟每条命令耗时 300 毫秒，读完首段需要 38.7 秒，超过[首轮日志检查](../board/package/SourceStorage.cpp)的 30 秒。[控制器](../board/package/QcomMacosNvmeHostController.h)现为历史日志的所有区段共用 2 秒预算，已提交的命令仍按正常完成和超时规则处理。两种扇区均在模拟时钟 2.1 秒处完成第 7 条命令，停止后续历史读取。随后 GPT 读取、写入、刷新和回读通过。
 
 模拟盘复现了备表损坏后已打开的写窗口仍可提交命令的问题。[运行时检查](../board/drivers/ShengUfs/NativeUfs.cpp)现保留本次启动的首次 NVMe GPT 复核错误，写入在锁内检查窗口和停用状态。512 B 和 4Kn 夹具均验证了复核成功后排队写入一次、复核失败后 Data 和日志拒写、只读回查、最终刷新与窗口关闭、panic 期间拒绝排队请求。ASan、UBSan 和 TSan 回归通过。加入三个运行期故障点后，`NvmeBootStorage` 生成 18,149 个状态，其中 14,894 个互异。
 
@@ -1164,8 +1164,8 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 2026-12-31，上海时间。在拔除 UFS、仅保留 J3 SN530 512 GB NVMe 的 Q8B 上，将 M.2 E-Key 网卡更换为 Intel AX210（PCIe `8086:2725` rev `0x1a`、子系统 `8086:0024`；USB 蓝牙 `8087:0032`）。经有线 TCP 执行 EFI-only 更新（只读核验 17.96 GB 系统与双份 GPT，保留现有账户与 APFS Data），在真机上完成 Wi-Fi 6E 与原生蓝牙 5.3 双模独立冷启动验证，同时保持 MT7925 双卡兼容零回归。
 
 **真机定位与三处硬件差异。**
-1. **PCIe4 L1 交权**：AX210 在原厂 UEFI 下默认开启 ASPM L1，交权时 `PARF LTSSM` 为 `0x114`（`L1_IDLE`）而非 MT7925 的 `0x111`（`L0`）。[PCIe4 驱动](../board/package/Q8BPcie.cpp)放行 `0x114` 后成功复用 QMP 校准并冷训练至 Gen2 ×1，16 KiB BAR0（`mask=0xffffc004`）探测、ASPM 与 INTx 关闭全部通过。
-2. **USB 蓝牙 `0xE0` 类配置**：AX210 蓝牙（`8087:0032`）设备类为 `0xe0/01/01` 而非复合类 `0xef/02/01`，在 `bt-transport-override=1` 下默认停留在未配置态且无 `IOUSBHostInterface` 子节点。[USB 蓝牙宿主](../board/runtime/q8b_btusb_host.m)发现未配置目标设备时自动调用 `configureWithValue:1 matchInterfaces:YES`，接口数由 4 增至 6 并唯一匹配 IF0。
+1. **PCIe4 L1 交权**：AX210 在原厂 UEFI 下默认开启 ASPM L1，交权时 `PARF LTSSM` 为 `0x114`（`L1_IDLE`）而非 MT7925 的 `0x111`（`L0`）。[PCIe4 驱动](../board/package/RadxaQ8BPcie.cpp)放行 `0x114` 后成功复用 QMP 校准并冷训练至 Gen2 ×1，16 KiB BAR0（`mask=0xffffc004`）探测、ASPM 与 INTx 关闭全部通过。
+2. **USB 蓝牙 `0xE0` 类配置**：AX210 蓝牙（`8087:0032`）设备类为 `0xe0/01/01` 而非复合类 `0xef/02/01`，在 `bt-transport-override=1` 下默认停留在未配置态且无 `IOUSBHostInterface` 子节点。[USB 蓝牙宿主](../board/runtime/qcom_macos_btusb_host.m)发现未配置目标设备时自动调用 `configureWithValue:1 matchInterfaces:YES`，接口数由 4 增至 6 并唯一匹配 IF0。
 3. **常驻 NVMe 设备树节点**：通过[装机 ESP 构建器](../scripts/30-storage/build-commissioning-esp.py)（`--nvme --radio`）注入 `/arm-io/wlan` 与 `/arm-io/bluetooth` 节点并精简默认显示参数使 `BOOT_ARGS.TXT` 保持 900 B（含 `NVME_SUFFIX` 75 B < 1024 B），`[q8b-wlan] dt=1` 与 `q8b_bt_publish_h4()` 均一次通过。
 
 **实机验证证据（独立 NVMe 冷启，启动代号 `0f3e4e5b` / `0f472068` / `0f472069`）。**
@@ -1178,7 +1178,7 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 | 原生 `bluetoothd` H4 | `bluetoothd` 打开 `/dev/cu.BLTH`（`open=0 rc=0`），顺序完成 11 条标准初始化 HCI 命令（`0x0c03`、`0x1001`、`0x1002`、`0x1009`、`0x1003`、`0x1004`、`0x2003`、`0x0c01`、`0x2001`、`0x2060`、`0x1005`），全部返回 `status=0x00` |
 | 有序停机与共存 | Adreno 690（`stage=92 rc=0`）、DPU、Iris VPU（`stage=6 rc=0`）、USB-A（`stage=10 uerr=0`）全在线；串口有序重启均打印 `[q8b-radio] stage=8 rc=0` 后进入 `GPU point=55` |
 
-**离线验证。** `python3.13 -B board/scripts/test_q8b_radio.py` 全部通过（含基于真实 `.ucode`/`.pnvm` 的 [AX210 Gen3 单测](../board/scripts/test_q8b_ax210.cpp)：峰值 DMA 2,992 KiB / 稳态 2,144 KiB、UMAC 扫描、WPA2-PSK 四次握手、CCMP 收发与防重放、零泄漏停机；[Intel 蓝牙单测](../board/scripts/test_q8b_btusb_intel.c) 与 [PCIe4 单测](../board/scripts/test_q8b_pcie.cpp) L1 交权用例；arm64e 交叉链接与 27 个内核目标文件）。`make -j1 Q8B_BACKEND=host verify-repo` 全项通过（含卫生检查、全部 Python/C/C++/UEFI 单测与 20 个 TLA+ 模型）。
+**离线验证。** `python3.13 -B board/scripts/test_q8b_radio.py` 全部通过（含基于真实 `.ucode`/`.pnvm` 的 [AX210 Gen3 单测](../board/scripts/test_qcom_macos_ax210.cpp)：峰值 DMA 2,992 KiB / 稳态 2,144 KiB、UMAC 扫描、WPA2-PSK 四次握手、CCMP 收发与防重放、零泄漏停机；[Intel 蓝牙单测](../board/scripts/test_qcom_macos_btusb_intel.c) 与 [PCIe4 单测](../board/scripts/test_radxa_q8b_pcie.cpp) L1 交权用例；arm64e 交叉链接与 27 个内核目标文件）。`make -j1 Q8B_BACKEND=host verify-repo` 全项通过（含卫生检查、全部 Python/C/C++/UEFI 单测与 20 个 TLA+ 模型）。
 
 ## NVMe 常驻系统登录前有线联网
 
@@ -1186,7 +1186,7 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 **故障定位。** 原无线装机包漏传 `q8b-lan=1`，还删除了注册显示设备所需的 `offline-legacy-register=1`。手动补回后，`0f47206a` 的 SHLOG001 已记录双口 MAC 注册、`en1` 和 `en2` 挂接，以及 `port 1 link 1000 Mb/s`。同轮 `p1=0/0/0` 记录的是 BSD 启用后的 MAC 工作速率和收发计数。UEFI 在同一口取得 DHCP 租约，网关 ICMP 回应 3/3。早期 RAM 试验有独立网络助手，NVMe 版的常规 launchd 入口却提前退出，持久化网络位置也缺少两口的以太网服务。
 
-**修复。** [装机打包器](../scripts/30-storage/build-commissioning-esp.py)保留显示与有线开关，核验有线驱动、签名助手和 TrustCache。静态参数 936 字节，含固件追加字段 1011 字节。[启动助手](../board/runtime/q8b_radio.m)在登录前按物理端口确认 BSD 名称和索引。[网络配置](../board/runtime/q8b_radio_net.c)在偏好锁内检查当前网络位置，补齐缺失的默认服务。系统已有手动地址与停用配置受离线回归用例覆盖。串口单独报告 PHY、MAC、配置结果和联网检查。
+**修复。** [装机打包器](../scripts/30-storage/build-commissioning-esp.py)保留显示与有线开关，核验有线驱动、签名助手和 TrustCache。静态参数 936 字节，含固件追加字段 1011 字节。[启动助手](../board/runtime/qcom_macos_radio.m)在登录前按物理端口确认 BSD 名称和索引。[网络配置](../board/runtime/qcom_macos_radio_net.c)在偏好锁内检查当前网络位置，补齐缺失的默认服务。系统已有手动地址与停用配置受离线回归用例覆盖。串口单独报告 PHY、MAC、配置结果和联网检查。
 
 | 启动代号 | 观察结果 |
 | --- | --- |
@@ -1233,7 +1233,7 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 在宿主机运行 `./unixnu build nvme-audio-esp --backend host`，产物为 `build/commissioning/nvme-audio-esp.img`。首次构建按 [Radxa 固件清单](../scripts/20-kernel/adsp_firmware.py) 获取并校验 ADSP 镜像。目标使用 J3 NVMe、板载 HDMI、TC9563 与串口诊断，启用 `q8b-audio=1`。用[装机串口](../scripts/40-deploy/resident-uart-console.py)核对同一次启动的音频与视频计数。
 
-[CoreAudio 插件](../board/runtime/Q8BAudioPlugIn.c)通过 [IOKit 服务](../board/package/Q8BAudioService.cpp)输出 48 kHz 双声道。每个环槽原子发布一对 S16 样本和圈号，迟到的旧样本在下次回绕时失效。[播放线程](../board/package/Q8BAudio.cpp)每 10 毫秒提供 480 帧，最多排队两个周期。ADSP 使用独立的 SID `0xc01` 和 64 KiB DMA 区。[DP2](../board/package/Q8BDpAudio.cpp)先检查当前显示时钟、PLL 和 SST 链路，设置音频包后再启动 [AudioReach](../board/package/Q8BAudioReach.cpp)。停机按相反顺序执行。
+[CoreAudio 插件](../board/runtime/RadxaQ8BAudioPlugIn.c)通过 [IOKit 服务](../board/package/RadxaQ8BAudioService.cpp)输出 48 kHz 双声道。每个环槽原子发布一对 S16 样本和圈号，迟到的旧样本在下次回绕时失效。[播放线程](../board/package/RadxaQ8BAudio.cpp)每 10 毫秒提供 480 帧，最多排队两个周期。ADSP 使用独立的 SID `0xc01` 和 64 KiB DMA 区。[DP2](../board/package/RadxaQ8BDpAudio.cpp)先检查当前显示时钟、PLL 和 SST 链路，设置音频包后再启动 [AudioReach](../board/package/RadxaQ8BAudioReach.cpp)。停机按相反顺序执行。
 
 | 启动代号 | 板端证据 |
 | --- | --- |
@@ -1281,13 +1281,13 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 | `0f38c0bc` | 加入登录前探测，后台普通重扫使用无名被动扫描。UEFI 核对 2,165 条记录，写入并回读 125,829,120 字节。登录前自动加入信道 64，CoreWLAN 两次主动扫描各返回 6 项，缓存从 9 增至 27。无线绑定探测连续成功 3 次。随后登录窗口再次报告 [账户锁定](#nvme-登录窗口和账户锁定诊断)，无线保持连接直至有序重启。 |
 | `0f32135b` | 更新挂载助手后，UEFI 在段 06 的 `01:00.0` 读到网卡 `8086:2725`。自动加入信道 64，首次无线 HTTP 正文通过的记录早于第 20 秒的健康回执。两次主动扫描各返回 6 项，缓存从 13 增至 31，3 次绑定探测均通过。采样全程停留在登录窗口。 |
 
-**根因。** BSD ioctl 把枚举末尾的 errno 暴露给原生客户端为 `-1`。参考固定检出 UniXNU-sheng 的 `ShengEthernet.cpp` 和 `WifiNet.cpp`，增加原生结构请求入口。网络列表的每个客户端独立维护进度，外层回写成功后提交游标。原关联代码还把上游 GET 2 的 `0x10` 直接用于 SET 20。OpenIntelWireless 的 `apple80211_var.h` 将 WPA2-PSK 和 FT-PSK 分别定义为位 3 和位 4，实机手动加入和自动加入都使用位 3。[请求格式](../board/package/Q8BWifiJoin.h)及[查询应答](../board/package/Q8BWifi.cpp)按同一普通 WPA2-PSK 语义处理。
+**根因。** BSD ioctl 把枚举末尾的 errno 暴露给原生客户端为 `-1`。参考固定检出 UniXNU-sheng 的 `ShengEthernet.cpp` 和 `WifiNet.cpp`，增加原生结构请求入口。网络列表的每个客户端独立维护进度，外层回写成功后提交游标。原关联代码还把上游 GET 2 的 `0x10` 直接用于 SET 20。OpenIntelWireless 的 `apple80211_var.h` 将 WPA2-PSK 和 FT-PSK 分别定义为位 3 和位 4，实机手动加入和自动加入都使用位 3。[请求格式](../board/package/QcomMacosWifiJoin.h)及[查询应答](../board/package/QcomMacosWifi.cpp)按同一普通 WPA2-PSK 语义处理。
 
 **无线独立联网。** 在 `0f35b9ab` 上，系统默认路由为有线 `en2`，无线 `en0` 持有 DHCP 租约。绑定 `en0` 向无线网关发送的 3 个 ICMP 请求全部收到响应。系统 `networkQuality -I en0 -M 15 -c` 报告接口为 `en0`、上行约 25.3 Mb/s、下行约 17.8 Mb/s，错误码为空。AX210 的 `tx/rx` 从 97/1172 增至 11991/22123。此时 BSD 统计中的收包字节显示 0，仍需核对统计口径。
 
 有线默认解析命中 `198.18.0.0/15`，同一 HTTPS 检查在 `en2` 成功、单独绑定 `en0` 超时。改用无线租约的 DNS 和无线源地址解析，再绑定 `en0` 访问同一域名，HTTPS 证书校验通过，收到 HTTP 200、69 字节及完整 Success 正文。系统网络服务继续使用原有优先级。
 
-**登录前复核。** 后两轮均由系统先完成自动关联，[观察线程](../board/runtime/q8b_radio.m)在启动第 45 秒后才开始请求 CoreWLAN 扫描。两轮都匹配到一个上电的无线接口、38 个信道和已启用的 IEEE80211 服务。四次扫描期间，客户端对应的结果交付随驱动枚举增长，复制错误均为 0。两轮无线共 6 次通过 DHCP、DNS、HTTP 200 和完整正文校验。同期 TC9563 端口 1 协商为千兆并取得租约，独立探测停在 DNS，具体响应待核对。
+**登录前复核。** 后两轮均由系统先完成自动关联，[观察线程](../board/runtime/qcom_macos_radio.m)在启动第 45 秒后才开始请求 CoreWLAN 扫描。两轮都匹配到一个上电的无线接口、38 个信道和已启用的 IEEE80211 服务。四次扫描期间，客户端对应的结果交付随驱动枚举增长，复制错误均为 0。两轮无线共 6 次通过 DHCP、DNS、HTTP 200 和完整正文校验。同期 TC9563 端口 1 协商为千兆并取得租约，独立探测停在 DNS，具体响应待核对。
 
 **实测镜像。** 最后一轮的装机 EFI SHA-256 为 `3a0f3fc76abac54b481912412686130287cbf7cae549b79cc8870e1d1a9c014d`，内核为 `50692ae49d1a346558b38457c2b9abe10969564793cb72a83eaa58e5024071be`。有线更新先核对 2,101 条只读记录，再处理 64 条 EFI 记录，实际写入并回读 25,165,824 字节，耗时 143.96 秒，板端返回 0。补全[构建图](../scripts/lib/build_plan.py)的无线设备树、共享头文件和固件输入后再次构建，复核 9 项启动载荷逐字节相同，整盘镜像差异仅涉及 FAT 目录的时间字段。
 
@@ -1310,7 +1310,7 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 后两轮只统计完成设置后的同一测试账户，共 2 次断电后登录、10 次锁屏解锁和 3 次注销重登。每次均在原生登录界面输入一次口令并核对桌面，累计 150 条用户或会话请求。锁屏后保留同一 Finder 和 Dock，注销后两者换为新进程。两轮末次登录摘要分别匹配 7 条和 6 条日志，事件位图都包含会话认证标志，均未记录 PAM 认证或账户检查错误。首次设置期间的存储故障单列。
 
-[密钥袋服务](../board/package/Q8BKeyStoreEvents.cpp)对显式用户及非 root 会话请求先核对目标。V1 没有对应的独立用户条目，返回缺失或不支持。设备与系统钥匙串仍执行实际的凭据验证、失败记账和等待。带 ACM 标志的标量解锁请求单独返回不支持。该分支的误计由[宿主回归](../scripts/50-verify/test_q8b_keystore_fv.py)复现，实机四次增量均为普通标量调用。参考 UniXNU AppleKeyStoreState 的 `2405e49b` 与 `25b0619`，当前板级实现沿用原有 V1 持久化格式。[诊断字段与回放方法](./desktop-graphics-session.md#nvme-登录诊断)
+[密钥袋服务](../board/package/QcomMacosKeyStoreEvents.cpp)对显式用户及非 root 会话请求先核对目标。V1 没有对应的独立用户条目，返回缺失或不支持。设备与系统钥匙串仍执行实际的凭据验证、失败记账和等待。带 ACM 标志的标量解锁请求单独返回不支持。该分支的误计由[宿主回归](../scripts/50-verify/test_qcom_macos_keystore_fv.py)复现，实机四次增量均为普通标量调用。参考 UniXNU AppleKeyStoreState 的 `2405e49b` 与 `25b0619`，当前板级实现沿用原有 V1 持久化格式。[诊断字段与回放方法](./desktop-graphics-session.md#nvme-登录诊断)
 
 修复版装机镜像 SHA-256 为 `e560f489752814085bbb18ade06c623a7529ed55384c9d53e3da6a1b44d90708`，内核为 `987527a69a0537be2e78a37393582a761b2ef0f16251f2e9ba526bedbb199b0c`。UEFI 有线安装核验 2,176 条记录，实际写入并回读 132,579,328 字节，用时 148.27 秒。空白卷测试和保卷测试使用相同的凭据路由逻辑。装机版收集匿名请求，正式版编译时移除请求环。
 
@@ -1337,7 +1337,7 @@ Q8B QBH1 attempt=0x000000000f9b9112 ready=9 rounds=10 observed=15 data=2 hdr=0 u
 
 **计时修正。** 第四轮按宿主单调时间复算，180 秒窗口最多写入 3,061 MiB。旧版把 LIVE 与缓存的 SMART 时间配对，所报 3,103 MiB 窗口实际跨度约 182 秒。新版在采集 Data 页数的同一行记录取样前后时间，窗口跨度向外取整，按完整 4 KiB 页计算。[采样实现](../board/package/BootLog.c) · [离线复核](../scripts/50-verify/verify-nvme-load.py)
 
-**有序重启。** `0f36a40c` 到 `0f36a40d` 全程供电，SMART 非正常关机数从 144 到 145。原先只对 Data 执行 Flush。增加关机通知后，`0f37e320` 到 `0f37e321` 直接重启前后均为 149。固件 Shell 中切断供电另计。[控制器关机流程](../board/package/Q8BNvmeHostController.h) · [Linux 等待 SHST 的实现](https://github.com/torvalds/linux/blob/v6.18/drivers/nvme/host/core.c)
+**有序重启。** `0f36a40c` 到 `0f36a40d` 全程供电，SMART 非正常关机数从 144 到 145。原先只对 Data 执行 Flush。增加关机通知后，`0f37e320` 到 `0f37e321` 直接重启前后均为 149。固件 Shell 中切断供电另计。[控制器关机流程](../board/package/QcomMacosNvmeHostController.h) · [Linux 等待 SHST 的实现](https://github.com/torvalds/linux/blob/v6.18/drivers/nvme/host/core.c)
 
 **无应用限速的长测。** `0f41ddad` 首次读到的组合温度为 339 K。回读 PS2、HCTM 338/343 K、空闲 50 ms 后由 PS0–2 转至 PS3 的表，PS3 进出延迟分别为 3,900 和 11,000 µs。驱动按已完成的读写量安排空闲，343、346、349、352、354 K 各档分别为 48、24、16、12、4 MiB，休息上限分别为 200、220、260、300、400 ms，扣除自然空闲时间。此策略保持每条写命令的 FUA 及独立 Flush。文件工具执行 `q8b-io run 73728 0`，计时包含生成、写、同步、改名、重开、读、比较和删除旧样本。
 
@@ -1413,7 +1413,7 @@ QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘�
 
 2027-01-01，原厂 UEFI 6.0.260818，Q8B 16 GiB，J3 的 WD PC SN530 为 1,000,215,216 个 512 B 扇区。固件未枚举到外置盘。通过有线 Fastboot 临时放入 [Q8BApfsLab.efi](../firmware/recovery/lab.c)，从现有 ESP 手工执行。实验程序只读取 J3 的 GPT、日志与 System，用独立恢复内核提供 RAM Data。
 
-首轮只有 NVMe 就绪及重启记录。第二轮用恢复专用只发串口把 [launchd 制卷工具](../board/runtime/q8b_recovery_data.c) 的步骤和块数送到宿主。EFI 为 165,451,264 字节，SHA-256 为 `8513afe449915522f95a4f2163e6118df8546f71f0b1374ebd5e1d6929d44cff`，内核为 `829dd22c6d07d24d21e8efce898163a5dfb04dc53e7f82cd8ff549ecf32c7277`。
+首轮只有 NVMe 就绪及重启记录。第二轮用恢复专用只发串口把 [launchd 制卷工具](../board/runtime/qcom_macos_recovery_data.c) 的步骤和块数送到宿主。EFI 为 165,451,264 字节，SHA-256 为 `8513afe449915522f95a4f2163e6118df8546f71f0b1374ebd5e1d6929d44cff`，内核为 `829dd22c6d07d24d21e8efce898163a5dfb04dc53e7f82cd8ff549ecf32c7277`。
 
 | 文件后端 | 4 KiB 块数 | 校验 |
 |---|---:|---|
@@ -1448,11 +1448,11 @@ QEMU 使用真实 Q8BStart、DarwinBoot 和模拟 XNU 回执。固定布局盘�
 
 2027-01-01，SN530 的 493,929,627,648 字节 Data 在旧版重置中完成了固件清零。恢复内核读到 16,777,216 个 4 KiB 块（64 GiB）时按用户要求断电，尚未执行 newfs_apfs。盘上遗留 PREPARED。
 
-[新版固件](../firmware/recovery/media.c)把首装和重置合并到同一条快速格式化路径。先持久化事务，再使旧卷头失效。恢复内核按实盘边界发布 Data，首写时复核本次事务。[制卷程序](../board/runtime/q8b_recovery_data.c)直接运行 newfs_apfs，恢复模板后检查卷并封存。重启后由同一工具完成 FINISH。操作步骤见[维护手册](./recovery.md#单文件重置-data)。
+[新版固件](../firmware/recovery/media.c)把首装和重置合并到同一条快速格式化路径。先持久化事务，再使旧卷头失效。恢复内核按实盘边界发布 Data，首写时复核本次事务。[制卷程序](../board/runtime/qcom_macos_recovery_data.c)直接运行 newfs_apfs，恢复模板后检查卷并封存。重启后由同一工具完成 FINISH。操作步骤见[维护手册](./recovery.md#单文件重置-data)。
 
 **固件写入量。** [QEMU 重置回归](../scripts/50-verify/verify-qemu-reset.py)使用 SN530 同容量的 512 B 稀疏盘和一块 4Kn 模拟盘，在 Data 第二块、中部和末块保留非零旧数据。两盘在交给恢复内核前均只写 8,192 字节。模拟旧工具中断且卷头已失效时，重新确认只写 4,096 字节事务页。首块写入故障后的重试、READY 和 FINISH 均通过。QMP 统计覆盖固件阶段，模拟盘使用稀疏 System 和模拟的制卷回执。
 
-宿主的 [Recovery 驱动测试](../board/drivers/ShengUfs/tests/Q8BRecovery.cpp)在零次 Data 预读时完成首写，亦允许读取非零旧数据后制卷。两份私有镜像的原生 APFS 测试通过。TLC 检查 RecoveryInstall 和 RecoveryDataReset 分别覆盖 13,350 和 3,322 个不同状态。
+宿主的 [Recovery 驱动测试](../board/drivers/ShengUfs/tests/QcomMacosRecovery.cpp)在零次 Data 预读时完成首写，亦允许读取非零旧数据后制卷。两份私有镜像的原生 APFS 测试通过。TLC 检查 RecoveryInstall 和 RecoveryDataReset 分别覆盖 13,350 和 3,322 个不同状态。
 
 **SN530 实盘。** Q8B 在原厂 UEFI 6.0.260818 从 J3 的 ESP 打开新的单文件重置工具，识别到旧事务并重新确认 `RESET`。恢复内核在 RAM 中运行，对 120,588,288 个 4 KiB 块直接执行 `newfs_apfs`，恢复系统模板，卸载后完成检查点、`fsck_apfs -n` 和只读复挂。串口依次收到 `verified=120588288`、`complete=1`、`restart=1`。重启后同一工具识别 `Data ready`，`FINISH` 返回 `Q8B result 0`。实测基线为 `32ddc7e` 的制卷实现，EFI 的 SHA-256 为 `a9c3ac9416466f34dab1d2543db9c3138348d9c8e7209b5e1b102f336286ba37`。
 
@@ -1537,14 +1537,14 @@ QEMU 使用 TCP 代替 USB，执行同一份[分区与写入逻辑](../firmware/
 
 ## AX210 在 UFS 常驻系统上的蓝牙接管与 BLE 读写
 
-2027-01-02，上海时间。Q8B 使用 128 GB UFS、Intel AX210 和 macOS 27.3 `26C5035r`。[通用板型](../configs/radxa-q8b-macos_defconfig) 独立选择 USB 蓝牙与 PCIe 网络。[中继](../board/runtime/q8b_radio.m) 由挂载助手启动，USB 识别实际控制器并在接口 0 收发。移除了常驻接管对 NVMe 和 Wi-Fi 的依赖。Bulk IN 在第一次提交前开启接收，避免同步完成的首包被丢弃。
+2027-01-02，上海时间。Q8B 使用 128 GB UFS、Intel AX210 和 macOS 27.3 `26C5035r`。[通用板型](../configs/radxa-q8b-macos_defconfig) 独立选择 USB 蓝牙与 PCIe 网络。[中继](../board/runtime/qcom_macos_radio.m) 由挂载助手启动，USB 识别实际控制器并在接口 0 收发。移除了常驻接管对 NVMe 和 Wi-Fi 的依赖。Bulk IN 在第一次提交前开启接收，避免同步完成的首包被丢弃。
 
 本轮在 EDL 更新 UFS LUN 0 的 EFI 分区（4 KiB LBA 256–131327）。装机版和正式版各回读 536,870,912 字节，摘要分别匹配，两次更新前后的 APFS 容器首块均逐字节一致。装机版使用正式版的蓝牙中继和系统组件，另带串口诊断内核和手动启动的 CoreBluetooth 客户端。
 
 | 启动 | 实机证据 |
 | --- | --- |
-| 装机版 `0f689e96` | 登录 Finder 后，从终端启动[中央设备客户端](../board/runtime/q8b_ble_central.m)，允许该终端使用蓝牙。CoreBluetooth 依次报告 `POWERED_ON`、`DISCOVERED`、`CONNECTED`、`READ bytes=16`、`WRITE_ACK`、`DISCONNECTED`、`PASS`。 |
-| 同一轮的测试 Mac | [CoreBluetooth 外设](../board/runtime/q8b_ble_peer.m) 依次报告 `READY`、`READ`、`PASS`，退出码 0。同一中央设备读到随机值，写回内容与本轮 16 字节完全一致。 |
+| 装机版 `0f689e96` | 登录 Finder 后，从终端启动[中央设备客户端](../board/runtime/qcom_macos_ble_central.m)，允许该终端使用蓝牙。CoreBluetooth 依次报告 `POWERED_ON`、`DISCOVERED`、`CONNECTED`、`READ bytes=16`、`WRITE_ACK`、`DISCONNECTED`、`PASS`。 |
+| 同一轮的测试 Mac | [CoreBluetooth 外设](../board/runtime/qcom_macos_ble_peer.m) 依次报告 `READY`、`READ`、`PASS`，退出码 0。同一中央设备读到随机值，写回内容与本轮 16 字节完全一致。 |
 | 系统视图 | `system_profiler` 报告 `controller_state=attrib_on`、`controller_transport=UART`、`controller_chipset=THIRD_PARTY_DONGLE`。UART 对应系统的 H4 前端，底层使用网卡的 USB 接口。 |
 | 正式版 `0f6924ab` | 正式 EFI 恢复后只读串口。蓝牙 `ready=1 open=1 hci=13 vendor=2 tx=829 rx=1832 reset=1 version=1 fail=0`。Wi-Fi 在信道 11 自动加入，`joins=1 state=5 result=0 link=1 port=1`。TC9563 端口 1 为 1000 Mb/s。启动回执 `ready=9 rounds=10 observed=15 data=2 hdr=0 uptime=18`。 |
 
@@ -1585,3 +1585,26 @@ QEMU 使用 TCP 代替 USB，执行同一份[分区与写入逻辑](../firmware/
 - [StorageInstall](../specs/tla/StorageInstall.tla) 生成 12,640 个状态，11,172 个不同状态。共 25 个 TLA+ 模型及代码一致性检查通过。
 
 QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模拟的 APFS 首块检验，实际制卷记录见 [SN530](#j3-的-apfs-快速格式化)和[原容量 UFS](#ufs-正式-usb-c-线刷)。本轮真机保持原运行状态。原厂 UEFI 的 UFS 识别、刷新和 V2 完整安装，直连 NVMe 的 Firehose 支持，以及新版首装后的建账和登录均待实板验收。
+
+## QcomMacos Installer 统一交付
+
+2027-01-02（上海时间），`./unixnu build release --backend host` 生成 `./out/install/QcomMacos-Installer.zip` 和可复用的 System XZ。安装包清单标识为 `QcomMacos-Installer-v3`，板型为 `RadxaQ8B`。安装计划仍使用 V2，磁盘布局仍为 GPT v3。正式内核和 Recovery 内核均完成预链接，冲突、未解析引用与桩函数计数均为 0。
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| Installer ZIP | 153,203,661 | `ebc722f5b0f6cf28aae131b10fae377d06d655d5a29e6ee2de7a15a9c02bcdde` |
+| System XZ | 12,418,360,244 | `e82ffb8e0d2773fdf4548d59312d50cd28f7227db1c40a1a4fcac47b9f412fe8` |
+| 正式 ESP | 536,870,912 | `76fe37c5eb597b47917ca130b104be7dcc06f709fcdc30cc39139d55bc253fe2` |
+| Installer 生成的完整盘 | 18,344,837,120 | `44803970e44d42cd931c1446ee6e2cbad85c7a883b2abfed42adb8937d590bf3` |
+| Installer 生成的修复盘 | 541,065,216 | `a8f1a24d91b1691351be6bc2469da4128dcc08ef7845daffa22d7542478eb7cc` |
+| Installer 生成的联网盘 | 538,968,064 | `498f5178e646665178b81ac4ac1d34b9b3ef1edac80a51a68f5b414adad39370` |
+
+- 在独立目录使用 macOS Python 3.9.6 和标准库运行实际 ZIP。交互向导导出接收器，三个导出 EFI 与构建结果逐字节摘要一致。联网盘和修复盘只需要 ZIP。完整盘使用同版 XZ 和 ZIP 内索引。三类镜像均通过 `usb … --verify-only`，修复盘与完整盘中的正式 ESP、System 索引均与发布清单一致。
+- 断网 Linux 容器只读挂载 ZIP 和 XZ，Python 3.12.3 在容器内完成 UFS 线刷与 NVMe TCP4 重置预演、导出接收器和联网盘生成与复核。联网盘摘要与 macOS 一致。
+- [获取模块测试](../scripts/50-verify/test_installer_source.py)覆盖断点续传、整文件回退、源端拒绝范围、并发下载、摘要错误与缓存复用。公开下载地址由发行方配置，当前安装包使用本地 XZ 或用户指定的来源。
+- [主机入口](../scripts/lib/storage_kit.py)把重置与更新、修复分别编码。模式 4 使用已安装的同版系统，主机写入带制卷入口的 EFI，板端重启后才执行 APFS 快速格式化。菜单 6 只接受模式 2 和 3。独立重置 EFI 可通过 `export reset` 取得并从目标盘自己的 ESP 运行。
+- [StorageInstall](../specs/tla/StorageInstall.tla) 生成 16,000 个状态，14,056 个不同状态。25 个模型均通过。独立重置工具通过 512 B 和 4Kn 虚拟盘测试，覆盖中断重试、READY 收尾和数据范围。
+- [UEFI TCP4 模拟](../scripts/50-verify/verify-qemu-nvme-installer.py)在 UFS 4096 B 与 NVMe 512 B 各完成一次 V2 首装、更新、修复与重置交接。每次首装 2,166 条记录，后三种操作各 2,165 条。两种介质均拒绝以更新命令提交重置计划、带有未完成事务的重置请求和损坏的 System。V1 J3 的 512 B 与 4Kn 用例通过。
+- 宿主 `make Q8B_BACKEND=host verify-repo` 在菜单标题断言处停止。改正后按原脚本分段完成后续验证。共收集 1,255 个 Python 用例，其中 54 个因环境条件跳过。修正旧卷名定长读取、发布故障注入、旧包路径与测试样本后，涉及失败项的 39 个用例通过。工作区命名相关 8 个用例通过。固件编译、TLA+ 和静态绑定的剩余问题均已定向复核。
+
+本轮使用隔离目录、虚拟块设备和模拟 APFS 回执。实机仍需核对新命名的驱动与服务启动、UFS 和 NVMe 的新接收器、板端实际制卷与建账，以及 Windows 实体 USB 制盘。

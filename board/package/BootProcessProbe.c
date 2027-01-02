@@ -9,7 +9,7 @@
 #include <arm/thread.h>
 #include <string.h>
 #include <pexpert/pexpert.h>
-#include "Q8BSignIn.h"
+#include "QcomMacosSignIn.h"
 #include <kern/misc_protos.h>
 // Exact private process ABI from this source revision's proc.h/proc_internal.h.
 // Do not mix BSD and Mach-private header type universes in one translation unit.
@@ -27,15 +27,15 @@ void proc_iterate(unsigned,int (*)(proc_t,void *),void *,int (*)(proc_t,void *),
 extern uint32_t vm_compressor_pages_compressed(void);
 extern uint32_t vm_compressor_pool_size(void);
 extern uint32_t c_segment_pages_compressed_limit;
-struct q8b_footprints {
+struct qcom_macos_footprints {
     uint64_t ws, setup, chooser, workers, largest;
     unsigned count, largest_pid, tasks, sample;
 };
-static struct q8b_footprints footprints;
+static struct qcom_macos_footprints footprints;
 static unsigned footprint_lock;
 
-static int q8b_account_task(proc_t proc, void *context) {
-    struct q8b_footprints *sample = context;
+static int qcom_macos_account_task(proc_t proc, void *context) {
+    struct qcom_macos_footprints *sample = context;
     task_t task = proc_task(proc);
     if (!task || proc_pid(proc) <= 0) return PROC_RETURNED;
     const char *name = proc_best_name(proc);
@@ -45,7 +45,7 @@ static int q8b_account_task(proc_t proc, void *context) {
         sample->largest = size;
         sample->largest_pid = (unsigned)proc_pid(proc);
     }
-    if (!strcmp(name, "q8b-renderd")) {
+    if (!strcmp(name, "QcomMacosRender")) {
         sample->workers += size;
         ++sample->count;
     } else if (!strcmp(name, "WindowServer")) {
@@ -58,18 +58,18 @@ static int q8b_account_task(proc_t proc, void *context) {
     return PROC_RETURNED;
 }
 
-void q8b_footprint_capture(void) {
-    struct q8b_footprints sample = {0};
-    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, q8b_account_task, &sample, NULL, NULL);
+void qcom_macos_footprint_capture(void) {
+    struct qcom_macos_footprints sample = {0};
+    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, qcom_macos_account_task, &sample, NULL, NULL);
     if (__atomic_exchange_n(&footprint_lock, 1, __ATOMIC_ACQUIRE)) return;
     sample.sample = footprints.sample + 1;
     footprints = sample;
     __atomic_store_n(&footprint_lock, 0, __ATOMIC_RELEASE);
 }
 
-unsigned q8b_footprint_status(char *row, unsigned cap) {
+unsigned qcom_macos_footprint_status(char *row, unsigned cap) {
     if (__atomic_exchange_n(&footprint_lock, 1, __ATOMIC_ACQUIRE)) return 0;
-    struct q8b_footprints sample = footprints;
+    struct qcom_macos_footprints sample = footprints;
     __atomic_store_n(&footprint_lock, 0, __ATOMIC_RELEASE);
     if (!sample.sample) return 0;
     return (unsigned)snprintf(row, cap,
@@ -101,7 +101,7 @@ static const char *targets[]={"launchd","backboardd","SpringBoard","PreBoard","r
 static unsigned follow_enabled;
 static int follow_pid[2];
 static bool network_trace;
-extern int q8b_latest_login_pid(void);
+extern int qcom_macos_latest_login_pid(void);
 static bool login_trace;
 static int sampled_login_pid;
 // SpringBoard and backboardd keep their own slots (2, 3) even when the chain leads to them.
@@ -172,7 +172,7 @@ void boot_process_capture(int trace_activation) {
   // Q8B setup volume use the macOS roles, including the names with spaces
   // that cannot be passed as a boot argument.
   unsigned trial = 0;
-  const int persistent_login = q8b_persistent_login();
+  const int persistent_login = qcom_macos_persistent_login();
   if (persistent_login || (PE_parse_boot_argn("q8b-ram", &trial, sizeof trial) && trial == 1)) {
    targets[1] = "Setup Assistant";
    targets[2] = "WindowServer";
@@ -187,7 +187,7 @@ void boot_process_capture(int trace_activation) {
    // Setup Assistant process exists. Sample it alongside WindowServer.
    unsigned gpu = 0;
    if (trial == 1 && PE_parse_boot_argn("q8b-gpu", &gpu, sizeof gpu) && (gpu == 3 || gpu == 4))
-    targets[1] = "q8b-metal-test";
+    targets[1] = "QcomMacosMetal";
    trace_slot[3] = trace_slot[4] = 1;
   }
   unsigned focus=0;PE_parse_boot_argn("boot-ui-chrono",&focus,sizeof(focus));
@@ -227,7 +227,7 @@ void boot_process_capture(int trace_activation) {
  }
  for(unsigned i=0;i<10;++i)snprintf(capture_rows[i],120,"%.17s: absent from this process pass",targets[i]);
  capture_seen=0;
- if(login_trace)sampled_login_pid=q8b_latest_login_pid();
+ if(login_trace)sampled_login_pid=qcom_macos_latest_login_pid();
  if(boot_ui_trace_begin)boot_ui_trace_begin();
  // No waiting for exec/exit transitions; callouts run outside proc_list_lock.
  proc_iterate(PROC_ALLPROCLIST|PROC_NOWAITTRANS,capture,NULL,selected,NULL);

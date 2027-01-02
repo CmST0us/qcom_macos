@@ -241,7 +241,7 @@ static bool authentication_allowed(ODRecordRef entry, CFErrorRef *error)
 #define ODRecordContainsMember membership
 #define ODRecordAuthenticationAllowed authentication_allowed
 #define main guest_main
-#include "q8b_account_check.c"
+#include "qcom_macos_account_check.c"
 #undef main
 
 int main(int argc, char **argv)

@@ -58,31 +58,31 @@ int main(int argc,char **argv) {
   assert(rootCrc32(reinterpret_cast<const uint8_t *>("123456789"),9)==0xcbf43926);
   // The shared Recovery and GPT geometry check must reject underflow and
   // overflow before accessing either the transaction page or the disk tail.
-  constexpr uint64_t minimum = q8bV3::kDataFirst + q8bV3::kLogBlocks + 2 * q8bV3::kMiBBlocks;
-  q8bV3::lunBlocks = minimum - 1;
-  assert(!q8bV3::validUfsGeometry() && !q8bV3::logFirst() && !q8bV3::dataBlocks());
-  q8bV3::lunBlocks = minimum;
-  assert(q8bV3::validUfsGeometry() && q8bV3::dataBlocks() == 256);
-  q8bV3::lunBlocks += 255;
-  assert(q8bV3::validUfsGeometry() && q8bV3::dataBlocks() == 256);
-  ++q8bV3::lunBlocks;
-  assert(q8bV3::validUfsGeometry() && q8bV3::dataBlocks() == 512);
-  q8bV3::lunBlocks = UINT64_C(1) << 32;
-  assert(q8bV3::validUfsGeometry());
-  ++q8bV3::lunBlocks;
-  assert(!q8bV3::validUfsGeometry());
+  constexpr uint64_t minimum = qcomMacosV3::kDataFirst + qcomMacosV3::kLogBlocks + 2 * qcomMacosV3::kMiBBlocks;
+  qcomMacosV3::lunBlocks = minimum - 1;
+  assert(!qcomMacosV3::validUfsGeometry() && !qcomMacosV3::logFirst() && !qcomMacosV3::dataBlocks());
+  qcomMacosV3::lunBlocks = minimum;
+  assert(qcomMacosV3::validUfsGeometry() && qcomMacosV3::dataBlocks() == 256);
+  qcomMacosV3::lunBlocks += 255;
+  assert(qcomMacosV3::validUfsGeometry() && qcomMacosV3::dataBlocks() == 256);
+  ++qcomMacosV3::lunBlocks;
+  assert(qcomMacosV3::validUfsGeometry() && qcomMacosV3::dataBlocks() == 512);
+  qcomMacosV3::lunBlocks = UINT64_C(1) << 32;
+  assert(qcomMacosV3::validUfsGeometry());
+  ++qcomMacosV3::lunBlocks;
+  assert(!qcomMacosV3::validUfsGeometry());
   for (uint32_t sector : {512U, 4096U}) {
     const uint64_t scale = 4096 / sector;
     gNvme.sectorBytes = sector;
     gNvme.readSectors = [](uint64_t, uint32_t, void *) { assert(false); return false; };
     gNvme.sectorCount = minimum * scale - 1;
-    assert(!q8bV3::readNvmeTables(gScratch));
+    assert(!qcomMacosV3::readNvmeTables(gScratch));
     ++gNvme.sectorCount;
-    assert(q8bV3::validNvmeGeometry() && q8bV3::dataBlocks() == 256);
+    assert(qcomMacosV3::validNvmeGeometry() && qcomMacosV3::dataBlocks() == 256);
     gNvme.sectorCount = ((UINT64_C(1) << 32) + 256) * scale;
-    assert(!q8bV3::readNvmeTables(gScratch));
+    assert(!qcomMacosV3::readNvmeTables(gScratch));
     gNvme.sectorCount = UINT64_MAX;
-    assert(!q8bV3::readNvmeTables(gScratch));
+    assert(!qcomMacosV3::readNvmeTables(gScratch));
   }
   gNvme = {};
   lunSize=0;

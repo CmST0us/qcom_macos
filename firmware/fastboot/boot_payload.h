@@ -1,5 +1,5 @@
-#ifndef Q8B_BOOT_PAYLOAD_H
-#define Q8B_BOOT_PAYLOAD_H
+#ifndef QCOM_MACOS_BOOT_PAYLOAD_H
+#define QCOM_MACOS_BOOT_PAYLOAD_H
 
 #include <stddef.h>
 #include <stdint.h>

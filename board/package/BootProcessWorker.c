@@ -5,18 +5,18 @@
 #include <kern/misc_protos.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
-#include "Q8BSignIn.h"
+#include "QcomMacosSignIn.h"
 #include <string.h>
 
 extern int nprocs;
 extern void boot_process_capture(int trace_activation);
-extern void q8b_footprint_capture(void);
-extern unsigned q8b_activation_exits(void);
-extern void q8b_activation_report_capture(unsigned exits);
-extern void q8b_bootlog_capture(void);
-extern void q8b_loginlog_capture(void);
-extern int q8b_console_login_enabled(void);
-extern void q8b_commission_login_capture(void);
+extern void qcom_macos_footprint_capture(void);
+extern unsigned qcom_macos_activation_exits(void);
+extern void qcom_macos_activation_report_capture(unsigned exits);
+extern void qcom_macos_bootlog_capture(void);
+extern void qcom_macos_loginlog_capture(void);
+extern int qcom_macos_console_login_enabled(void);
+extern void qcom_macos_commission_login_capture(void);
 static int commission_login;
 static unsigned started;
 static unsigned stacks, memory;
@@ -38,7 +38,7 @@ static void capture_worker(void *argument, wait_result_t result) {
   const int ram_login = ram_trace && !reports && duration >= 100 && duration <= 1440 &&
       PE_parse_boot_argn("data-persist", &persist, sizeof persist) && persist == 0 &&
       PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1;
-  const int login_trial = ram_login || (stacks == 1 && memory == 1 && q8b_persistent_login());
+  const int login_trial = ram_login || (stacks == 1 && memory == 1 && qcom_macos_persistent_login());
   if (commission_login) {
     clock_interval_to_deadline(30, NSEC_PER_SEC, &next_summary);
   } else if (reports) {
@@ -50,21 +50,21 @@ static void capture_worker(void *argument, wait_result_t result) {
   }
   for (;;) {
     if (nprocs > 0) {
-      if (memory == 1) q8b_footprint_capture();
+      if (memory == 1) qcom_macos_footprint_capture();
       if (stacks == 1) boot_process_capture(reports);
       // An ordinary service can report an error without crashing.
       if (commission_login && mach_absolute_time() >= next_summary) {
-        q8b_commission_login_capture();
+        qcom_macos_commission_login_capture();
         if (++summary_checks >= 120) break;
         clock_interval_to_deadline(6, NSEC_PER_SEC, &next_summary);
       } else if ((reports || login_trial) && summary_checks < 16 && mach_absolute_time() >= next_summary) {
         ++summary_checks;
-        if (reports) q8b_bootlog_capture();
-        else q8b_loginlog_capture();
+        if (reports) qcom_macos_bootlog_capture();
+        else qcom_macos_loginlog_capture();
         clock_interval_to_deadline(6, NSEC_PER_SEC, &next_summary);
       }
       if (reports && scans < 16) {
-        const unsigned exits = q8b_activation_exits();
+        const unsigned exits = qcom_macos_activation_exits();
         if (exits != last_exits) {
           last_exits = exits;
           attempts = 3;  // ReportCrash may finish several seconds after exit.
@@ -72,7 +72,7 @@ static void capture_worker(void *argument, wait_result_t result) {
         if (attempts && mach_absolute_time() >= next_scan) {
           --attempts;
           ++scans;
-          q8b_activation_report_capture(exits);
+          qcom_macos_activation_report_capture(exits);
           // Spread the I/O budget over the trial even when ReportCrash is late.
           clock_interval_to_deadline((duration + 15) / 16, NSEC_PER_SEC, &next_scan);
         }
@@ -88,7 +88,7 @@ void boot_process_start(void) {
   if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
   PE_parse_boot_argn("boot-ui-trace", &stacks, sizeof stacks);
   PE_parse_boot_argn("q8b-uart", &memory, sizeof memory);
-  commission_login = q8b_console_login_enabled();
+  commission_login = qcom_macos_console_login_enabled();
   if (stacks != 1 && memory != 1 && !commission_login) return;
   thread_t thread;
   if (kernel_thread_start_priority(capture_worker, NULL, MINPRI_KERNEL, &thread) == KERN_SUCCESS) {

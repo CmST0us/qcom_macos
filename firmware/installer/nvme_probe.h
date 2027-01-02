@@ -1,5 +1,5 @@
-#ifndef Q8B_NVME_PROBE_H
-#define Q8B_NVME_PROBE_H
+#ifndef QCOM_MACOS_NVME_PROBE_H
+#define QCOM_MACOS_NVME_PROBE_H
 
 #include "../loader/boot_log_reader.h"
 
@@ -89,7 +89,7 @@ static inline UINTN nvme_probe_prefix(const struct boot_log_partition *disk) {
 /* On Q8B firmware 260818 the namespace has an extra VenHw node while
  * the pass-through controller starts at PcieRoot(2). Recognize only that
  * wrapper and the verified J3 topology, then compare every PCI hop. */
-static const EFI_GUID q8b_nvme_wrapper = {
+static const EFI_GUID qcom_macos_nvme_wrapper = {
     0xbb078666, 0xc0ad, 0x411e, {0x98, 0x18, 0x3a, 0xc5, 0xe7, 0x68, 0x0b, 0x47}
 };
 
@@ -98,10 +98,10 @@ static inline int nvme_probe_parent(const struct boot_log_partition *disk, UINTN
     if (controller->parent_bytes == prefix)
         return boot_log_equal(controller->path, disk->path, prefix);
     const EFI_DEVICE_PATH_PROTOCOL *node = disk->path;
-    const UINTN wrapper = sizeof(*node) + sizeof(q8b_nvme_wrapper);
+    const UINTN wrapper = sizeof(*node) + sizeof(qcom_macos_nvme_wrapper);
     if (prefix <= wrapper || controller->parent_bytes != prefix - wrapper ||
         node->Type != 1 || node->SubType != 4 || dp_node_len(node) != wrapper ||
-        !boot_log_equal(node + 1, &q8b_nvme_wrapper, sizeof(q8b_nvme_wrapper))) return 0;
+        !boot_log_equal(node + 1, &qcom_macos_nvme_wrapper, sizeof(qcom_macos_nvme_wrapper))) return 0;
     const EFI_DEVICE_PATH_PROTOCOL *ns = (const void *)((const UINT8 *)node + prefix);
     return boot_log_j3(node, ns) &&
            boot_log_equal(controller->path, dp_next_node(node), controller->parent_bytes);
@@ -185,7 +185,7 @@ static inline EFI_STATUS nvme_probe_info(EFI_BOOT_SERVICES *bs, const struct boo
     EFI_STATUS status = nvme_probe_match(bs, disk, &pass);
     if (status != EFI_SUCCESS) return status;
     void *pool = NULL, *aligned = NULL;
-    status = q8b_io_buffer(bs, NVME_PROBE_IDENTIFY_BYTES, pass->Mode->IoAlign, &pool, &aligned);
+    status = qcom_macos_io_buffer(bs, NVME_PROBE_IDENTIFY_BYTES, pass->Mode->IoAlign, &pool, &aligned);
     if (status != EFI_SUCCESS) return status;
 
     UINT8 *data = aligned;

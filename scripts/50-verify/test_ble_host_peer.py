@@ -12,12 +12,12 @@ import ble_host_peer  # noqa: E402
 
 
 TAG = "q8b-01abcdef"
-READY = b"Q8B_BLE_PEER READY\n"
-READ = b"Q8B_BLE_PEER READ\n"
-PASS = b"Q8B_BLE_PEER PASS\n"
-RECEIPT = (b"Q8B q8b-01abcdef Q8B_BLE_PEER READY\n"
-           b"Q8B q8b-01abcdef Q8B_BLE_PEER READ\n"
-           b"Q8B q8b-01abcdef Q8B_BLE_PEER PASS\n"
+READY = b"QCOM_MACOS_BLE_PEER READY\n"
+READ = b"QCOM_MACOS_BLE_PEER READ\n"
+PASS = b"QCOM_MACOS_BLE_PEER PASS\n"
+RECEIPT = (b"Q8B q8b-01abcdef QCOM_MACOS_BLE_PEER READY\n"
+           b"Q8B q8b-01abcdef QCOM_MACOS_BLE_PEER READ\n"
+           b"Q8B q8b-01abcdef QCOM_MACOS_BLE_PEER PASS\n"
            b"Q8B q8b-01abcdef EXIT 0\n")
 
 
@@ -34,7 +34,7 @@ class BlePeerTests(unittest.TestCase):
         self.addCleanup(launcher.stop)
 
     def spawn(self, command, **options):
-        self.assertEqual(Path(command[0]), self.root / "build/radio/q8b-ble-peer")
+        self.assertEqual(Path(command[0]), self.root / "build/radio/QcomMacosBLEPeer")
         self.assertEqual(command[1], "--timeout")
         self.assertEqual(len(command), 3)
         self.assertGreaterEqual(int(command[2]), 300 + 150 + 120)

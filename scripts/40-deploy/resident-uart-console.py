@@ -137,7 +137,7 @@ UI_KEYS = set(b"ws login setup finder dock systemui render chooser usb uerr udev
 STOP_KEYS = set(b"mode stage stop ack irq reply power rsc reset gxstop retain drained errors last rc "
                 b"detail base flip copy err pin vb".split())
 LAN_PREFIX = b"[q8b-lan] "
-# Q8BLan.cpp also reports the fixed failure strings from Q8BLanPcie and Q8BLanLink.
+# RadxaQ8BLan.cpp also reports the fixed failure strings from RadxaQ8BLanPcie and RadxaQ8BLanLink.
 LAN_STATES = {
     "init", "poll", "done", "link-lost", "master", "ports", "bridge",
     "maps", "port-maps", "link", "root", "ecam", "upstream", "downstream", "root-bar", "atu", "decode", "tamap",

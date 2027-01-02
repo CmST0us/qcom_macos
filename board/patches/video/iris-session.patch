@@ -95,11 +95,11 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
 +
 +/* The core serializes HFI dispatch. Only count nonempty completed outputs
 + * from the firmware, separately for encoding/decoding and each test codec. */
-+volatile uint32_t q8b_iris_frames[4];
++volatile uint32_t radxa_q8b_iris_frames[4];
 +#ifdef KERNEL
 +extern uint64_t mach_absolute_time(void);
 +static uint64_t first_picture[4];
-+volatile uint64_t q8b_iris_span[4];
++volatile uint64_t radxa_q8b_iris_span[4];
 +#endif
  
  #define EINVAL_ 22
@@ -505,10 +505,10 @@ diff --git a/src/IrisSession.c b/src/IrisSession.c
 +            /* Measure completion-to-completion at the HFI boundary. The
 +             * video trial owns one session in each direction per codec. */
 +            const uint64_t now = mach_absolute_time();
-+            if (!q8b_iris_frames[i]) first_picture[i] = now;
-+            q8b_iris_span[i] = now - first_picture[i];
++            if (!radxa_q8b_iris_frames[i]) first_picture[i] = now;
++            radxa_q8b_iris_span[i] = now - first_picture[i];
 +#endif
-+            q8b_iris_frames[i] = q8b_iris_frames[i] + 1;
++            radxa_q8b_iris_frames[i] = radxa_q8b_iris_frames[i] + 1;
 +        }
          if (s->ops->output_done) s->ops->output_done(s->ops->context, s, &f);
          return;

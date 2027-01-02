@@ -29,7 +29,7 @@ class XnuHeaderTests(unittest.TestCase):
         self.previous = self.root / "previous/tree/.cache"
         self.downloads = self.root / "shared downloads %"
         self.out = self.root / "workspace/build/adreno/unixnu"
-        self.work = self.out / "q8b/macos-27.3-26C5035r/q8b_macos"
+        self.work = self.out / "RadxaQ8B/macos-27.3-26C5035r/RadxaQ8B_macos"
         self.feed = self.root / "third_party/UniXNU/out/feeds/xnu"
         self.responses = {}
         indexes = {}

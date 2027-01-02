@@ -22,23 +22,23 @@ adb wait-for-device
 
 RUN_DIR="$OUT_DIR/runs/$TAG"
 mkdir -p "$RUN_DIR"
-BOOTLOG_SKIP=$((Q8B_USERDATA_BLOCKS - Q8B_BOOTLOG_BLOCKS))
+BOOTLOG_SKIP=$((QCOM_MACOS_USERDATA_BLOCKS - QCOM_MACOS_BOOTLOG_BLOCKS))
 
 adb shell "set -e
 mkdir -p /mnt/esp
 LOOP=\$(losetup -f --show --sector-size 512 /dev/sda1)
 mount \"\$LOOP\" /mnt/esp
-cp /mnt/esp/EFI/Q8B/XNU_PREBOOT.LOG /tmp/q8b_preboot.log
+cp /mnt/esp/EFI/Q8B/XNU_PREBOOT.LOG /tmp/qcom_macos_preboot.log
 umount /mnt/esp
 losetup -d \"\$LOOP\"
-dd if=/dev/sda of=/tmp/q8b_hdr.bin bs=4096 skip=$Q8B_EARLYLOG_START_LBA count=1 status=none
-dd if=/dev/sda of=/tmp/q8b_early.bin bs=4096 skip=$((Q8B_EARLYLOG_START_LBA + 1)) count=$((Q8B_EARLYLOG_COUNT - 1)) status=none
-dd if=/dev/sda3 of=/tmp/q8b_logwin.bin bs=4096 skip=$BOOTLOG_SKIP count=$Q8B_BOOTLOG_BLOCKS status=none"
+dd if=/dev/sda of=/tmp/qcom_macos_hdr.bin bs=4096 skip=$QCOM_MACOS_EARLYLOG_START_LBA count=1 status=none
+dd if=/dev/sda of=/tmp/qcom_macos_early.bin bs=4096 skip=$((QCOM_MACOS_EARLYLOG_START_LBA + 1)) count=$((QCOM_MACOS_EARLYLOG_COUNT - 1)) status=none
+dd if=/dev/sda3 of=/tmp/qcom_macos_logwin.bin bs=4096 skip=$BOOTLOG_SKIP count=$QCOM_MACOS_BOOTLOG_BLOCKS status=none"
 
-adb pull /tmp/q8b_preboot.log "$RUN_DIR/XNU_PREBOOT.LOG"
-adb pull /tmp/q8b_hdr.bin "$RUN_DIR/early_hdr.bin"
-adb pull /tmp/q8b_early.bin "$RUN_DIR/early.bin"
-adb pull /tmp/q8b_logwin.bin "$RUN_DIR/logwin.bin"
+adb pull /tmp/qcom_macos_preboot.log "$RUN_DIR/XNU_PREBOOT.LOG"
+adb pull /tmp/qcom_macos_hdr.bin "$RUN_DIR/early_hdr.bin"
+adb pull /tmp/qcom_macos_early.bin "$RUN_DIR/early.bin"
+adb pull /tmp/qcom_macos_logwin.bin "$RUN_DIR/logwin.bin"
 
 python3 - "$RUN_DIR" <<'PY'
 from pathlib import Path

@@ -48,7 +48,7 @@ out:
     return result;
 }
 
-static int q8b_boot_entry(void) {
+static int qcom_macos_boot_entry(void) {
     /* The dual-boot entry created by the board provisioning tools has one
      * HD node, one File node and End. Validate both the GPT GUID and path. */
     static const struct __attribute__((packed)) {
@@ -79,7 +79,7 @@ enum route { UNAVAILABLE, STANDALONE, DUALBOOT };
 
 static enum route select_route(void) {
     if (access(DIRECTORY "AUTO_BOOT.FLAG", F_OK) == 0) return STANDALONE;
-    if (errno != ENOENT || q8b_boot_entry() != 0) return UNAVAILABLE;
+    if (errno != ENOENT || qcom_macos_boot_entry() != 0) return UNAVAILABLE;
     if (access(NEXT, F_OK) == 0 || errno != ENOENT) return UNAVAILABLE;
     return DUALBOOT;
 }

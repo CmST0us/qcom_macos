@@ -24,8 +24,8 @@ from resident_package_policy import ACCOUNT_JOB, ACCOUNT_PROGRAM, LOGINLOG_JOB, 
 device = importlib.import_module("dualboot-trial-device")
 signin = importlib.import_module("verify-two-boot-signin")
 SERVICES = {
-    "renderd": ("Library/GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd",
-                "org.unixnu.q8b.renderd"),
+    "renderd": ("Library/GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/QcomMacosRender",
+                "org.unixnu.QcomMacos.renderd"),
     "account": (ACCOUNT_PROGRAM, ACCOUNT_JOB),
     "loginlog": (LOGINLOG_PROGRAM, LOGINLOG_JOB),
 }
@@ -53,7 +53,7 @@ def regular(root, relative):
 
 
 def first_home(root):
-    # 与 q8b_account_check.c 的 FIRST_UID 一致。仅查看 Users 的直接子项。
+    # 与 qcom_macos_account_check.c 的 FIRST_UID 一致。仅查看 Users 的直接子项。
     users = entry(root, "Users")
     if users is None:
         return None
@@ -139,8 +139,8 @@ def collect(tag):
         raise ValueError("Ubuntu 引导顺序与采集不符")
     device.check_fixed()
     check_current(trial, header)
-    seed = Path(os.environ.get("Q8B_DATA_RAMDISK") or device.TOP / "dl/q8b-data-seed/data.dbr")
-    work = Path(tempfile.mkdtemp(prefix="q8b-volume-"))
+    seed = Path(os.environ.get("QCOM_MACOS_DATA_RAMDISK") or device.TOP / "dl/q8b-data-seed/data.dbr")
+    work = Path(tempfile.mkdtemp(prefix="qcom-macos-volume-"))
     image = work / "data.img"
     try:
         apfs_data_forensics.restore(image, seed, trial["seed_identity"], header, device.ADB,

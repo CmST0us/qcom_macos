@@ -279,7 +279,7 @@ def build_payload(stage, work, seconds, display, delta_base, session, uart, trac
     if uart and (not delta_base or b"[q8b-uart]" not in kernel):
         raise SystemExit("The UART console requires a delta bundle with the Q8B UART driver")
     if delta_base:
-        if not display or (gpu != 4 and b"Q8BSoftwareMetal" not in kernel):
+        if not display or (gpu != 4 and b"QcomMacosSoftwareMetal" not in kernel):
             raise SystemExit("A graphics delta requires a matching Metal display kernel")
         if b"aks-keybag" not in kernel:
             raise SystemExit("Rebuild the M4 kernel with AppleKeyStoreState keybag support")
@@ -501,7 +501,7 @@ def main(argv=None):
     parser.add_argument("--usb", action="store_true", help="Enable the native USB host for one-shot UART RAM graphics")
     parser.add_argument("--bt", choices=tuple(RADIO_BT), default="probe",
                         help="M6 BLE probe or USB HCI handoff to bluetoothd")
-    parser.add_argument("--wlan", action="store_true", help="Enable the M6 Q8BWifiInterface")
+    parser.add_argument("--wlan", action="store_true", help="Enable the M6 QcomMacosWifiInterface")
     parser.add_argument("--lan", action="store_true", help="Enable TC9563 Ethernet in an M6 radio RAM trial")
     parser.add_argument("--gpu", choices=("0", "1", "2", "3", "4"), default="0",
                         help="Adreno trial: 0 off, 1 power/SMMU, 2 CP, 3 Turnip, 4 NativeMetal")

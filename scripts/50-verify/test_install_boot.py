@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ class InstallBootTests(unittest.TestCase):
         stack.enter_context(patch.object(sys, "path", [str(SCRIPTS / "lib"), *sys.path]))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.esp = self.root / "esp.img"
-        self.recovery = self.root / "qcom_macos-reset_data.efi"
+        self.recovery = self.root / "QcomMacos-RadxaQ8B-ResetData.efi"
         self.handoff = self.root / "handoff.bin"
         self.index = hashlib.shake_256(b"System").digest(len(range(0, SYSTEM_BYTES, CHUNK)) * 32)
         self.app = (b"MZ" + "CABLE.RDY".encode("utf-16le") + b"Q8BCableIndexV01" + self.index
@@ -56,6 +57,8 @@ class InstallBootTests(unittest.TestCase):
         original = sha256_file(self.esp)
         self.assertEqual(boot.build_handoff(self.esp, self.recovery, self.handoff), self.index)
         self.assertLess(self.handoff.stat().st_size, len(self.app) + len(self.index) + (64 << 10))
+        expected = sha256_file(self.recovery)
+        self.recovery.unlink()
         session = secrets.token_hex(16)
         package = self.root / "install.zip"
         with zipfile.ZipFile(package, "x") as archive:
@@ -67,11 +70,13 @@ import sys
 import install_boot
 esp = Path("esp.img")
 install_boot.ESP_BYTES = esp.stat().st_size
+install_boot.export_reset(esp, Path("handoff.bin"), Path("reset.efi"), expected=sys.argv[1])
 install_boot.materialize(esp, Path("handoff.bin"), Path("ready.img"))
 install_boot.materialize(esp, Path("handoff.bin"), Path("cable.img"), session=sys.stdin.read())
 """)
-        subprocess.run([sys.executable, "-I", "-S", "-B", package], cwd=self.root, check=True,
+        subprocess.run([sys.executable, "-I", "-S", "-B", package, expected], cwd=self.root, check=True,
                        env=dict(os.environ, PATH=""), input=session, text=True)
+        self.assertEqual((self.root / "reset.efi").read_bytes(), self.app)
         ready = self.root / "ready.img"
         cable = self.root / "cable.img"
         self.assertEqual(self.cable_files(ready), {"CABLE.EFI": self.app, "CABLE.RDY": self.index})
@@ -88,6 +93,65 @@ install_boot.materialize(esp, Path("handoff.bin"), Path("cable.img"), session=sy
         self.assertEqual(sha256_file(self.esp), original)
         self.assertEqual(self.cable_files(self.esp), {})
         self.assertNotIn(session.encode("ascii"), self.handoff.read_bytes())
+
+    def test_export_reset_follows_fragment_order_and_inherits_unchanged_sectors(self):
+        with self.esp.open("rb") as image:
+            cluster = image.read(boot.SECTOR)[13] * boot.SECTOR
+        chain = "::/EFI/Q8B/CABLE.EFI <104-106> <100>"
+        with patch("mk_esp_image.run_mtools", return_value=chain):
+            mapping = boot._reset_map(self.esp, 3 * cluster + 4)
+        high, length, low, tail = struct.unpack("<IIII", mapping)
+        self.assertEqual((high - low, length, tail), (4 * cluster, 3 * cluster, 4))
+        with self.esp.open("r+b") as image:
+            image.seek(high + cluster)
+            image.write(b"B" * cluster)
+        with zipfile.ZipFile(self.handoff, "x") as archive:
+            archive.comment = sha256_file(self.esp).encode("ascii")
+            archive.writestr(f"ready/{low}", b"tail".ljust(cluster, b"!"))
+            archive.writestr(f"ready/{high - cluster}", b"X" * cluster + b"A" * cluster)
+            archive.writestr(f"ready/{high + 2 * cluster}", b"C" * cluster)
+            archive.writestr(f"cable/{low}", b"D" * cluster)
+            archive.writestr("reset.map", mapping)
+        app = b"A" * cluster + b"B" * cluster + b"C" * cluster + b"tail"
+        output = self.root / "reset.efi"
+        boot.export_reset(self.esp, self.handoff, output, expected=hashlib.sha256(app).hexdigest())
+        self.assertEqual(output.read_bytes(), app)
+
+    def test_export_reset_checks_digest_and_preserves_existing_files(self):
+        boot.build_handoff(self.esp, self.recovery, self.handoff)
+        output = self.root / "reset.efi"
+        with self.assertRaisesRegex(ValueError, "digest"):
+            boot.export_reset(self.esp, self.handoff, output, expected="0" * 64)
+        self.assertFalse(output.exists())
+        with self.assertRaises(FileExistsError):
+            boot.export_reset(self.esp, self.handoff, self.recovery, expected="0" * 64)
+        self.assertEqual(self.recovery.read_bytes(), self.app)
+        self.put("Q8B/BOOT_ARGS.TXT", b"different release")
+        with self.assertRaisesRegex(ValueError, "clean ESP"):
+            boot.export_reset(self.esp, self.handoff, output, expected=sha256_file(self.recovery))
+        self.assertFalse(output.exists())
+
+    def test_legacy_handoff_still_installs_and_export_requires_valid_map(self):
+        boot.build_handoff(self.esp, self.recovery, self.handoff)
+        legacy = self.root / "legacy.bin"
+        with zipfile.ZipFile(self.handoff) as archive, zipfile.ZipFile(legacy, "x") as old:
+            old.comment = archive.comment
+            for entry in archive.infolist():
+                if entry.filename != "reset.map":
+                    old.writestr(entry.filename, archive.read(entry))
+        ready = self.root / "ready.img"
+        boot.materialize(self.esp, legacy, ready)
+        self.assertEqual(self.cable_files(ready), {"CABLE.EFI": self.app, "CABLE.RDY": self.index})
+        output = self.root / "reset.efi"
+        expected = sha256_file(self.recovery)
+        with self.assertRaisesRegex(ValueError, "map"):
+            boot.export_reset(self.esp, legacy, output, expected=expected)
+        self.assertFalse(output.exists())
+        with zipfile.ZipFile(legacy, "a") as old:
+            old.writestr("reset.map", struct.pack("<II", boot.ESP_BYTES, 1))
+        with self.assertRaisesRegex(ValueError, "extent"):
+            boot.export_reset(self.esp, legacy, output, expected=expected)
+        self.assertFalse(output.exists())
 
     def test_invalid_session_mixed_release_and_out_of_bounds_leave_no_image(self):
         boot.build_handoff(self.esp, self.recovery, self.handoff)
@@ -128,7 +192,7 @@ install_boot.materialize(esp, Path("handoff.bin"), Path("cable.img"), session=sy
         self.assertFalse(self.handoff.exists())
 
     def test_development_prepare_keeps_media_check_ram_file_and_session(self):
-        ram = self.root / "Q8BRamFastboot.efi"
+        ram = self.root / "RadxaQ8BRamFastboot.efi"
         ram.write_bytes(b"RAM")
         system = self.root / "userdata-root.img"
         verify = Mock(return_value={})

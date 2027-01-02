@@ -4,7 +4,7 @@
 #include "../fastboot/fb_uefi_ext.h"
 #include "kernel_volume.h"
 
-#if !defined(Q8B_TEST_SLOT) || (Q8B_TEST_SLOT != 0 && Q8B_TEST_SLOT != 1)
+#if !defined(QCOM_MACOS_TEST_SLOT) || (QCOM_MACOS_TEST_SLOT != 0 && QCOM_MACOS_TEST_SLOT != 1)
 #error "Build this test driver for slot 0 or 1"
 #endif
 
@@ -37,11 +37,11 @@ static int check_volume(EFI_FILE_PROTOCOL *root) {
         CHAR16 *path;
         UINT8 marker;
     } files[] = {
-        {Q8B_KERNEL_PATH,                'K'},
-        {Q8B_KERNEL_PATH u".vroot",      'R'},
-        {Q8B_KERNEL_PATH u".trustcache", 'T'},
-        {Q8B_KERNEL_PATH u".gpuaddon",   'G'},
-        {Q8B_KERNEL_PATH u".adt",         0},
+        {QCOM_MACOS_KERNEL_PATH,                'K'},
+        {QCOM_MACOS_KERNEL_PATH u".vroot",      'R'},
+        {QCOM_MACOS_KERNEL_PATH u".trustcache", 'T'},
+        {QCOM_MACOS_KERNEL_PATH u".gpuaddon",   'G'},
+        {QCOM_MACOS_KERNEL_PATH u".adt",         0},
     };
     UINT8 buffer[1024];
     for (UINTN i = 0; i < sizeof files / sizeof files[0]; ++i) {
@@ -56,7 +56,7 @@ static int check_volume(EFI_FILE_PROTOCOL *root) {
              * against the on-disk binding and independently expected choice. */
             print(u"Q8B slot ADT\r\n");
             print_hex(buffer, bytes);
-        } else if (bytes != 56 || buffer[54] != files[i].marker || buffer[55] != 'A' + Q8B_TEST_SLOT) {
+        } else if (bytes != 56 || buffer[54] != files[i].marker || buffer[55] != 'A' + QCOM_MACOS_TEST_SLOT) {
             return 0;
         }
     }
@@ -67,15 +67,15 @@ static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_RE
     if (self != &loader || !request || !request->KernelPath || !request->BootArgs ||
         request->Ramdisk || request->RamdiskSize || request->DeviceTree || request->DeviceTreeSize ||
         request->Kexts || request->KextCount) return EFI_INVALID_PARAMETER;
-    for (UINTN i = 0; i < sizeof Q8B_KERNEL_PATH / sizeof(CHAR16); ++i)
-        if (request->KernelPath[i] != Q8B_KERNEL_PATH[i]) return EFI_INVALID_PARAMETER;
+    for (UINTN i = 0; i < sizeof QCOM_MACOS_KERNEL_PATH / sizeof(CHAR16); ++i)
+        if (request->KernelPath[i] != QCOM_MACOS_KERNEL_PATH[i]) return EFI_INVALID_PARAMETER;
 
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *volume = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
     if (table->BootServices->HandleProtocol(request->Volume, (EFI_GUID *)&gEfiSimpleFileSystemProtocolGuid,
                                             (void **)&volume) || !volume || volume->OpenVolume(volume, &root) ||
         !root) return EFI_NOT_FOUND;
-    print(Q8B_TEST_SLOT ? u"\r\nQ8B slot driver B\r\n" : u"\r\nQ8B slot driver A\r\n");
+    print(QCOM_MACOS_TEST_SLOT ? u"\r\nQ8B slot driver B\r\n" : u"\r\nQ8B slot driver A\r\n");
     int valid = check_volume(root);
     if (root->Close(root) || !valid) return EFI_DEVICE_ERROR;
     print(u"Q8B slot args ");

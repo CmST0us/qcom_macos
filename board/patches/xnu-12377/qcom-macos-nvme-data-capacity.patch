@@ -1,0 +1,20 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10714,6 +10714,7 @@
+ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ {
++	extern int native_qcom_macos_nvme_data_size_valid(uint64_t bytes);
+ 	extern void native_owner_macos_data_device_internal(const char *data_mntfrom);
+ 	extern void native_owner_macos_volume_group(const char *sys_mntfrom,
+ 	    const char *base_mntfrom, const char *data_mntfrom);
+ 	uint64_t base = 0, size = 0;
+@@ -10724,7 +10725,8 @@
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
+ 	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
+-	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
++	if (!size || (size & 4095)) goto done;
++	if (size > UINT64_C(0x10000000000) && !native_qcom_macos_nvme_data_size_valid(size)) goto done;
+ #else
+ 	device = mdevlookup(0);
+ 	if (device == NODEV || mdevgetrange(0, &base, &size) || base < VM_MIN_KERNEL_ADDRESS ||

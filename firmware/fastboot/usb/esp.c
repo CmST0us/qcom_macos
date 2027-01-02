@@ -198,7 +198,7 @@ int open_system_partition(int esp, enum esp_source source) {
     if (esp_dir < 0) return -1;
     int target = -1, dir = -1;
     if (!esp_identity(esp_dir, source) || !attr_is(esp_dir, "partition", "1") ||
-        !number_is(esp_dir, "start", q8b_full[Q8B_EFI].first_4k * 8ULL) ||
+        !number_is(esp_dir, "start", qcom_macos_full[QCOM_MACOS_EFI].first_4k * 8ULL) ||
         !block_matches(esp, esp_dir, sequence, sector, NVME_ESP_BYTES)) goto out;
     if (source == ESP_UFS) {
         char device[512];
@@ -209,7 +209,7 @@ int open_system_partition(int esp, enum esp_source source) {
     link[n - 1] = '2';
     if (snprintf(path, sizeof(path), "../%s", base) >= (int)sizeof(path)) goto out;
     dir = openat(esp_dir, path, DIR_FLAGS | O_NOFOLLOW);
-    const struct q8b_partition *system = &q8b_full[Q8B_SYSTEM];
+    const struct qcom_macos_partition *system = &qcom_macos_full[QCOM_MACOS_SYSTEM];
     if (dir < 0 || !attr_is(dir, "partition", "2") || !system_identity(dir) ||
         !number_is(dir, "start", system->first_4k * 8ULL)) goto out;
     if (snprintf(path, sizeof(path), "/dev/%s", base) >= (int)sizeof(path)) goto out;

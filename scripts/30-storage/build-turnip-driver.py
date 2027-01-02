@@ -13,12 +13,12 @@ UPSTREAM = TOP / "third_party/UniXNU"
 ABI = UPSTREAM / "drivers/Adreno740/NativeAdrenoABI.h"
 PINS = UPSTREAM / "scripts/data/adreno-compiler-inputs.json"
 REQUIREMENTS = UPSTREAM / "scripts/requirements-adreno-compiler.txt"
-BOARD_PATCH = TOP / "board/runtime/q8b-turnip-darwin.patch"
+BOARD_PATCH = TOP / "board/runtime/qcom-macos-turnip-darwin.patch"
 WORK = TOP / "build/adreno/turnip"
-CACHE = Path(os.environ.get("Q8B_DL_DIR") or TOP / "dl") / "q8b-adreno/turnip"
+CACHE = Path(os.environ.get("QCOM_MACOS_DL_DIR") or TOP / "dl") / "q8b-adreno/turnip"
 LIBRARY = "libvulkan_freedreno.dylib"
 TARGET = "arm64e-apple-macos27.0"
-JOBS = int(os.environ.get("Q8B_BUILD_JOBS") or 4)
+JOBS = int(os.environ.get("QCOM_MACOS_BUILD_JOBS") or 4)
 
 # The mirror's archive reproduces UniXNU's tree b72ff1eb after Git EOL normalization.
 MESA_REV = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
@@ -169,7 +169,7 @@ def verify(library):
 
 def main():
     if JOBS < 1:
-        raise SystemExit("Q8B_BUILD_JOBS must be positive")
+        raise SystemExit("QCOM_MACOS_BUILD_JOBS must be positive")
     pins = json.loads(PINS.read_bytes())
     patches = [UPSTREAM / path for path in pins["patches"]]
     series = hashlib.sha256(b"".join(bytes.fromhex(digest(p)) for p in patches)).hexdigest()

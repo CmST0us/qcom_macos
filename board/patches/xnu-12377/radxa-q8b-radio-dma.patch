@@ -1,0 +1,63 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2336,14 +2336,26 @@
+ 
+ extern bool arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end);
+ 
++/* The MT7925 uses 32-bit bus addresses without an IOMMU. Only take pages
++ * from the loader's free runs once pmap has mapped and probed every page.
++ * The contiguous allocator cannot search these out-of-span pages later. */
++uintptr_t qcom_macos_radio_pool_va;
++uint32_t qcom_macos_radio_pool_pa;
++#define QCOM_MACOS_RADIO_POOL_SIZE (4u << 20)
++
+ __startup_func
+ static void
+ ml_adopt_outside_memory(void)
+ {
+ 	pmap_paddr_t base, end;
+ 	uint32_t adopted = 0, refused = 0;
++	unsigned int radio = 0;
++	PE_parse_boot_argn("q8b-radio", &radio, sizeof(radio));
+ 
+ 	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
++		bool reserve = radio == 1 && !qcom_macos_radio_pool_va && base != 0 &&
++		    base <= (1ULL << 32) - QCOM_MACOS_RADIO_POOL_SIZE && end - base >= QCOM_MACOS_RADIO_POOL_SIZE;
++		unsigned int held = 0;
+ 		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
+ 			const ppnum_t pn = (ppnum_t)atop(pa);
+ 
+@@ -2355,12 +2367,33 @@
+ 				break;
+ 			}
+ 			if (kr != KERN_SUCCESS) {
++				reserve = false;
+ 				refused++;
+ 				continue;
+ 			}
++			if (reserve && phystokv(pa) == phystokv(base) + (pa - base)) {
++				held++;
++				if (held == QCOM_MACOS_RADIO_POOL_SIZE / PAGE_SIZE) {
++					qcom_macos_radio_pool_pa = (uint32_t)base;
++					qcom_macos_radio_pool_va = phystokv(base);
++					held = 0;
++					reserve = false;
++				}
++				continue;
++			}
++			reserve = false;
+ 			vm_page_create_canonical(pn);
+ 			adopted++;
+ 		}
++		/* A partial candidate never becomes a DMA pool. */
++		for (unsigned int j = 0; j < held; j++) {
++			vm_page_create_canonical((ppnum_t)atop(base) + j);
++			adopted++;
++		}
++	}
++	if (radio == 1) {
++		printf("[q8b-radio] dma32=%x bytes=%u\n", qcom_macos_radio_pool_pa,
++		    qcom_macos_radio_pool_va ? QCOM_MACOS_RADIO_POOL_SIZE : 0);
+ 	}
+ 	if (adopted != 0) {
+ 		uint64_t bytes = ptoa_64(adopted);

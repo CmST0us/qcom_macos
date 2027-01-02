@@ -17,19 +17,19 @@
 #include "BootTime.h"
 #include <kern/thread.h>
 #include <kern/clock.h>
-#include "Q8BTrialClock.h"
+#include "QcomMacosTrialClock.h"
 #include <mach/mach_time.h>
 #include <machine/machine_routines.h>
 #include <string.h>
 #include <stdarg.h>
 extern int vsnprintf(char *, size_t, const char *, va_list);
 #include <pexpert/pexpert.h>
-#include "Q8BSignIn.h"
-#include "Q8BLoginProgress.h"
-#include "Q8BBootHealth.h"
-#if __has_include(<Q8BNativeData.h>)
+#include "QcomMacosSignIn.h"
+#include "QcomMacosLoginProgress.h"
+#include "QcomMacosBootHealth.h"
+#if __has_include(<QcomMacosNativeData.h>)
 #include <pexpert/device_tree.h>
-#include "Q8BSlotHealth.h"
+#include "QcomMacosSlotHealth.h"
 #endif
 #include <kern/misc_protos.h>
 #include <IOKit/IOLib.h>
@@ -86,7 +86,7 @@ static const char boot_log_dc_fmt_28[] __attribute__((section("__DATA_CONST,__co
 static const char boot_log_dc_fmt_29[] __attribute__((section("__DATA_CONST,__const"))) = "[mic regs] tx %x %x %x %x va %x %x %x swr %x %x %x %x %x %x %x pin %x slew %x";
 static const char boot_log_dc_fmt_30[] __attribute__((section("__DATA_CONST,__const"))) = "[timebase] frequency=%llu physical=%llu virtual=%llu absolute=%llu second=%llu scale=%u/%u";
 static const char boot_log_dc_fmt_31[] __attribute__((section("__DATA_CONST,__const"))) = "D st=%u hdr=%u gpt=%x/%x lba=%llx pres=%llu ld=%llu wr=%llu cm=%llu er=%llu pages=%llu";
-#if !__has_include(<Q8BNativeData.h>)
+#if !__has_include(<QcomMacosNativeData.h>)
 static const char boot_log_dc_fmt_32[] __attribute__((section("__DATA_CONST,__const"))) = "DIO wb=%u rd=%llu/%lluM/%llums wr=%llu/%lluM/%llums gate=%llums max=%lluus fl=%llu/%llums/%llu tf=%llu";
 #endif
 static const char boot_log_dc_fmt_33[] __attribute__((section("__DATA_CONST,__const"))) = "A files=%d wr=%d same=%d fail=%d err=%d mount=%d/%d mount2=%d/%d mount3=%d/%d mount4=%d/%d mount5=%d/%d";
@@ -152,7 +152,7 @@ extern uint32_t boot_cache_input_ready(void) __attribute__((weak_import));
 
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
 extern void boot_process_start(void);
-extern unsigned q8b_footprint_status(char *, unsigned);
+extern unsigned qcom_macos_footprint_status(char *, unsigned);
 #endif
 
 extern int native_ufs_log_open(uint64_t *, uint64_t *, const char **) __attribute__((weak_import));
@@ -192,17 +192,17 @@ extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosNativeData.h>)
 extern volatile uint64_t native_ufs_block_failures __attribute__((weak_import));
-extern unsigned q8b_display_generation(void);
+extern unsigned radxa_q8b_display_generation(void);
 #else
 extern volatile uint64_t native_ram_block_resident_bytes __attribute__((weak_import));
 extern volatile uint64_t native_ram_block_writes __attribute__((weak_import));
 extern volatile uint64_t native_ram_block_failures __attribute__((weak_import));
 extern uint8_t native_ram_block_seed_sha256[32] __attribute__((weak_import));
-extern volatile uint64_t q8b_ram_syncs __attribute__((weak_import));
-extern volatile uint64_t q8b_ram_invalid __attribute__((weak_import));
-extern volatile uint64_t q8b_ram_offline __attribute__((weak_import));
+extern volatile uint64_t qcom_macos_ram_syncs __attribute__((weak_import));
+extern volatile uint64_t qcom_macos_ram_invalid __attribute__((weak_import));
+extern volatile uint64_t qcom_macos_ram_offline __attribute__((weak_import));
 #endif
 extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
@@ -268,7 +268,7 @@ extern volatile int native_gestalt_cache_status __attribute__((weak_import));
 extern volatile int native_ls_store_status __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_present __attribute__((weak_import));
 // Data disk I/O (RamBlock NativeRamBlock.cpp) and the store window's commands (ShengUfs NativeUfs.cpp), in mach_absolute_time ticks.
-#if !__has_include(<Q8BNativeData.h>)
+#if !__has_include(<QcomMacosNativeData.h>)
 extern volatile uint64_t native_data_io_reads __attribute__((weak_import)), native_data_io_read_bytes __attribute__((weak_import)),
     native_data_io_read_ticks __attribute__((weak_import)), native_data_io_writes __attribute__((weak_import)),
     native_data_io_write_bytes __attribute__((weak_import)), native_data_io_write_ticks __attribute__((weak_import)),
@@ -448,8 +448,8 @@ extern volatile int32_t vt_host_error_value __attribute__((weak_import));
 extern char vt_host_trace[64][112] __attribute__((weak_import));
 extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
 extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
-extern volatile uint32_t q8b_iris_frames[4] __attribute__((weak_import));
-extern volatile uint64_t q8b_iris_span[4] __attribute__((weak_import));
+extern volatile uint32_t radxa_q8b_iris_frames[4] __attribute__((weak_import));
+extern volatile uint64_t radxa_q8b_iris_span[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recover_trace[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_vm_fail[4] __attribute__((weak_import));
@@ -560,27 +560,27 @@ extern int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int reboot_kernel(int howto, char *message);
-extern void q8b_usb_shutdown(void);
-extern void q8b_radio_shutdown(void) __attribute__((weak_import));
-extern void q8b_console_radio_stop(void) __attribute__((weak_import));
-extern void q8b_gpu_shutdown(void) __attribute__((weak_import));
-extern void q8b_video_shutdown(void) __attribute__((weak_import));
-extern void q8b_audio_shutdown(void) __attribute__((weak_import));
+extern void radxa_q8b_usb_shutdown(void);
+extern void qcom_macos_radio_shutdown(void) __attribute__((weak_import));
+extern void qcom_macos_console_radio_stop(void) __attribute__((weak_import));
+extern void radxa_q8b_gpu_shutdown(void) __attribute__((weak_import));
+extern void qcom_macos_video_shutdown(void) __attribute__((weak_import));
+extern void radxa_q8b_audio_shutdown(void) __attribute__((weak_import));
 // The orderly reboot of autoreset-clean (below): RB_AUTOBOOT, not RB_QUICK, so every process gets SIGTERM before the restart.
 static void clean_reboot(void *arg, wait_result_t result) {
   (void)arg; (void)result;
-  if (&q8b_audio_shutdown) q8b_audio_shutdown();
-  if (&q8b_radio_shutdown) {
-    q8b_radio_shutdown();
-    if (&q8b_console_radio_stop) q8b_console_radio_stop();
+  if (&radxa_q8b_audio_shutdown) radxa_q8b_audio_shutdown();
+  if (&qcom_macos_radio_shutdown) {
+    qcom_macos_radio_shutdown();
+    if (&qcom_macos_console_radio_stop) qcom_macos_console_radio_stop();
   }
-  q8b_usb_shutdown();
-  if (&q8b_video_shutdown) q8b_video_shutdown();
-  if (&q8b_gpu_shutdown) q8b_gpu_shutdown();
+  radxa_q8b_usb_shutdown();
+  if (&qcom_macos_video_shutdown) qcom_macos_video_shutdown();
+  if (&radxa_q8b_gpu_shutdown) radxa_q8b_gpu_shutdown();
   reboot_kernel(0 /* RB_AUTOBOOT */, (char *)"autoreset");
 }
 
-int q8b_schedule_reboot(void) {
+int qcom_macos_schedule_reboot(void) {
   thread_t thread = NULL;
   if (kernel_thread_start(clean_reboot, NULL, &thread) != KERN_SUCCESS) return 0;
   thread_deallocate(thread);
@@ -604,7 +604,7 @@ enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 1024, LogSlotFirst = LogM
       LogExportStage = 64};   // export bytes staged per write: 256 KiB
 
 
-static struct q8b_health boot_health;
+static struct qcom_macos_health boot_health;
 static unsigned init_ready, data_mounted, allow_fresh;
 // Writer state for the board page: 0 off, 1 waiting for the window, 2 writing, 3 stopped after errors, 4 stopped (GPT changed);
 // 5 in a header written by boot_log_panic_flush.
@@ -818,19 +818,19 @@ static int trace_calendar;
 
 // One counter pair per public storage boundary. The request/completion paths
 // may run in interrupt context. Format the snapshots only in the log worker.
-struct q8b_volume_counts {
+struct qcom_macos_volume_counts {
   unsigned long long calls, enxio, last_error;
 };
-static struct q8b_volume_counts ioctl_counts, bio_counts, mapping_counts;
+static struct qcom_macos_volume_counts ioctl_counts, bio_counts, mapping_counts;
 static unsigned mapping_status;
-int q8b_volume_trace;
-static struct q8b_login_progress create_progress, get_progress;
+int qcom_macos_volume_trace;
+static struct qcom_macos_login_progress create_progress, get_progress;
 static unsigned volume_create_errno, volume_get_errno, account_done, account_status;
-static struct q8b_volume_counts open_counts, diskopen_counts, fsync_counts, blockmap_counts;
+static struct qcom_macos_volume_counts open_counts, diskopen_counts, fsync_counts, blockmap_counts;
 
 // The kernel message-buffer lock serializes producers. Keep this path
 // allocation-free and leave all printing to the normal log worker.
-static struct q8b_volume_event {
+static struct qcom_macos_volume_event {
   uint64_t tid, start, ticks, registry, returned;
   int pid;
   unsigned error;
@@ -841,20 +841,20 @@ static struct q8b_volume_event {
 } volume_events[VolumeEventLimit];
 static unsigned volume_event_count, volume_dropped;
 
-void q8b_volume_putc(unsigned char byte) {
-  static struct q8b_volume_match match;
+void qcom_macos_volume_putc(unsigned char byte) {
+  static struct qcom_macos_volume_match match;
   if (boot_log_state != 2) return;
   if (byte != 'a' && !match.get.matched && !match.create.matched) return;
   const uint64_t tid = ml_at_interrupt_context() ? 0 : thread_tid(current_thread());
   bool reading;
-  const unsigned error = q8b_volume_byte(&match, tid, byte, mach_absolute_time(), &reading);
+  const unsigned error = qcom_macos_volume_byte(&match, tid, byte, mach_absolute_time(), &reading);
   if (!error) return;
   const unsigned index = __atomic_load_n(&volume_event_count, __ATOMIC_RELAXED);
-  if (!q8b_volume_room(index, reading)) {
+  if (!qcom_macos_volume_room(index, reading)) {
     __atomic_fetch_add(&volume_dropped, 1u, __ATOMIC_RELAXED);
     return;
   }
-  struct q8b_volume_event *event = &volume_events[index];
+  struct qcom_macos_volume_event *event = &volume_events[index];
   event->start = match.start;
   event->ticks = mach_absolute_time();
   event->tid = tid;
@@ -866,15 +866,15 @@ void q8b_volume_putc(unsigned char byte) {
 
 // Freeze the error set on return, before any registry lookups. A message
 // begun outside this call or completed on another thread cannot qualify.
-uint64_t q8b_volume_matches(uint64_t entered, int success) {
+uint64_t qcom_macos_volume_matches(uint64_t entered, int success) {
   const uint64_t returned = mach_absolute_time();
   const unsigned end = __atomic_load_n(&volume_event_count, __ATOMIC_ACQUIRE);
   if (!end || volume_events[end - 1].start <= entered) return 0;
   const uint64_t tid = thread_tid(current_thread());
   uint64_t matches = 0;
   for (unsigned i = end; i > 0; --i) {
-    struct q8b_volume_event *event = &volume_events[i - 1];
-    if (q8b_volume_within(event->tid, event->start, tid, entered) &&
+    struct qcom_macos_volume_event *event = &volume_events[i - 1];
+    if (qcom_macos_volume_within(event->tid, event->start, tid, entered) &&
         !__atomic_load_n(&event->scope, __ATOMIC_RELAXED)) {
       event->returned = returned;
       event->success = success != 0;
@@ -884,19 +884,19 @@ uint64_t q8b_volume_matches(uint64_t entered, int success) {
   return matches;
 }
 
-void q8b_volume_bind(uint64_t matches, const char *scope, const char *device, uint64_t registry) {
+void qcom_macos_volume_bind(uint64_t matches, const char *scope, const char *device, uint64_t registry) {
   while (matches) {
     unsigned i = __builtin_ctzll(matches);
     matches &= matches - 1;
-    struct q8b_volume_event *event = &volume_events[i];
+    struct qcom_macos_volume_event *event = &volume_events[i];
     if (__atomic_load_n(&event->scope, __ATOMIC_RELAXED)) continue;
     event->registry = registry;
-    strlcpy(event->disk, q8b_disk_label(device), sizeof event->disk);
+    strlcpy(event->disk, qcom_macos_disk_label(device), sizeof event->disk);
     __atomic_store_n(&event->scope, scope, __ATOMIC_RELEASE);
   }
 }
 
-extern void q8b_storage_services(unsigned);
+extern void qcom_macos_storage_services(unsigned);
 
 static void volume_report(unsigned now) {
   static unsigned last_dropped;
@@ -904,7 +904,7 @@ static void volume_report(unsigned now) {
   const unsigned end = __atomic_load_n(&volume_event_count, __ATOMIC_ACQUIRE);
   const unsigned dropped = __atomic_load_n(&volume_dropped, __ATOMIC_RELAXED);
   if (now >= next_sample || observed != end || dropped != last_dropped) {
-    q8b_storage_services(end);
+    qcom_macos_storage_services(end);
     observed = end;
     next_sample = now + 60;
   }
@@ -913,7 +913,7 @@ static void volume_report(unsigned now) {
     last_dropped = dropped;
   }
   for (unsigned i = 0; i < end; ++i) {
-    struct q8b_volume_event *event = &volume_events[i];
+    struct qcom_macos_volume_event *event = &volume_events[i];
     if (!event->emitted) {
       printf("[Q8B] apfs-event id=%u step=%s error=%u pid=%d at_us=%llu\n", i + 1,
              event->reading ? "get" : "create", event->error, event->pid,
@@ -930,7 +930,7 @@ static void volume_report(unsigned now) {
   }
 }
 
-static void volume_count(struct q8b_volume_counts *counts, unsigned failed) {
+static void volume_count(struct qcom_macos_volume_counts *counts, unsigned failed) {
   __atomic_fetch_add(&counts->calls, 1, __ATOMIC_RELAXED);
   if (failed) {
     __atomic_store_n(&counts->last_error, mach_absolute_time(), __ATOMIC_RELAXED);
@@ -938,20 +938,20 @@ static void volume_count(struct q8b_volume_counts *counts, unsigned failed) {
   }
 }
 
-void q8b_volume_ioctl(unsigned enxio) { volume_count(&ioctl_counts, enxio); }
-void q8b_volume_open(unsigned enxio, unsigned disk) {
+void qcom_macos_volume_ioctl(unsigned enxio) { volume_count(&ioctl_counts, enxio); }
+void qcom_macos_volume_open(unsigned enxio, unsigned disk) {
   volume_count(&open_counts, enxio);
   if (disk) volume_count(&diskopen_counts, enxio);
 }
-void q8b_volume_fsync(unsigned enxio) { volume_count(&fsync_counts, enxio); }
-void q8b_volume_blockmap(unsigned enxio) { volume_count(&blockmap_counts, enxio); }
-void q8b_volume_bio(unsigned enxio) { volume_count(&bio_counts, enxio); }
-void q8b_volume_mapping(unsigned status) {
+void qcom_macos_volume_fsync(unsigned enxio) { volume_count(&fsync_counts, enxio); }
+void qcom_macos_volume_blockmap(unsigned enxio) { volume_count(&blockmap_counts, enxio); }
+void qcom_macos_volume_bio(unsigned enxio) { volume_count(&bio_counts, enxio); }
+void qcom_macos_volume_mapping(unsigned status) {
   if (status) __atomic_store_n(&mapping_status, status, __ATOMIC_RELAXED);
   volume_count(&mapping_counts, status);
 }
 
-static void volume_row(char *row, size_t size, const char *name, const struct q8b_volume_counts *counts) {
+static void volume_row(char *row, size_t size, const char *name, const struct qcom_macos_volume_counts *counts) {
   const unsigned long long errors = __atomic_load_n(&counts->enxio, __ATOMIC_ACQUIRE);
   const unsigned long long calls = __atomic_load_n(&counts->calls, __ATOMIC_RELAXED);
   const uint64_t last = __atomic_load_n(&counts->last_error, __ATOMIC_RELAXED);
@@ -960,38 +960,38 @@ static void volume_row(char *row, size_t size, const char *name, const struct q8
            counts == &mapping_counts ? __atomic_load_n(&mapping_status, __ATOMIC_RELAXED) : 0u);
 }
 
-static int q8b_read_clock(uint64_t *seconds) {
+static int qcom_macos_read_clock(uint64_t *seconds) {
   uint64_t frequency;
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-  if (q8b_trial_utc(firmware_rtc, log_ticks(), frequency, seconds)) return 1;
+  if (qcom_macos_trial_utc(firmware_rtc, log_ticks(), frequency, seconds)) return 1;
   __atomic_store_n(&board_clock_read, *seconds, __ATOMIC_RELEASE);
   return 0;
 }
 
-static void q8b_clock_start(void) {
+static void qcom_macos_clock_start(void) {
   char name[32];
   unsigned ram = 0, login = 0, nvme = 0;
   uint64_t attempt = 0;
   const bool installed = PE_parse_boot_argn("q8b-boot", &attempt, sizeof attempt) && attempt;
-  // Only the console target has Q8B_BOOT_BENCH in its compiler flags.
-  extern int q8b_console_login_enabled(void);
-  if (installed && q8b_console_login_enabled()) q8b_volume_trace = 1;
+  // Only the console target has QCOM_MACOS_BOOT_BENCH in its compiler flags.
+  extern int qcom_macos_console_login_enabled(void);
+  if (installed && qcom_macos_console_login_enabled()) qcom_macos_volume_trace = 1;
   if (installed) {
     if (!PE_parse_boot_argn("q8b-nvme", &nvme, sizeof nvme) || nvme != 1) return;
   } else {
-    const bool persistent = q8b_persistent_login();
+    const bool persistent = qcom_macos_persistent_login();
     if (!persistent && (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1)) return;
     const bool login_trial = persistent ||
         (PE_parse_boot_argn("q8b-login-trace", &login, sizeof login) && login == 1);
-    q8b_volume_trace = login_trial;
+    qcom_macos_volume_trace = login_trial;
     if (!login_trial && (!PE_parse_boot_arg_str("exc-name", name, sizeof name) ||
                          strcmp(name, "mobileactivationd"))) return;
   }
   trace_calendar = 1;
   if (PE_parse_boot_argn("q8b-rtc", &firmware_rtc, sizeof firmware_rtc) && firmware_rtc)
-    armdt_platform_clock_register(q8b_read_clock, NULL);
+    armdt_platform_clock_register(qcom_macos_read_clock, NULL);
 }
-STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, q8b_clock_start);
+STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, qcom_macos_clock_start);
 
 // Appends a text row without its trailing blanks; returns the new length (never past cap - 1).
 static size_t put(char *out, size_t at, size_t cap, const char *text, size_t max) {
@@ -1006,22 +1006,22 @@ extern uint64_t sheng_prof_ring[1024] __attribute__((weak_import));
 extern uint32_t sheng_prof_head __attribute__((weak_import));
 extern uint32_t sheng_prof_cpu[8] __attribute__((weak_import));
 extern void proc_name(int pid, char *buf, int size);
-extern unsigned q8b_display_status(char *, unsigned);
-extern unsigned q8b_display_ready(unsigned);
-extern unsigned q8b_usb_ready(void);
-extern unsigned q8b_dpu_status(char *, unsigned, char *, unsigned) __attribute__((weak_import));
-extern void q8b_dpu_motion(unsigned, int) __attribute__((weak_import));
-extern unsigned q8b_dpu_pixels(char *, unsigned, unsigned *) __attribute__((weak_import));
-extern void q8b_dpu_pixels_commit(unsigned) __attribute__((weak_import));
-extern unsigned q8b_input_status(char *, unsigned);
-extern unsigned q8b_usb_status(char *, unsigned);
-extern unsigned q8b_radio_status(char *, unsigned) __attribute__((weak_import));
-extern unsigned q8b_gpu_status(char *, unsigned) __attribute__((weak_import));
-extern void q8b_gpu_test_process(int, int, unsigned) __attribute__((weak_import));
-extern void q8b_input_tick(unsigned, int);
-extern unsigned q8b_uart_status(char *, unsigned);
-extern int q8b_console_receipt(const char *);
-extern void q8b_display_export(unsigned, const char *);
+extern unsigned radxa_q8b_display_status(char *, unsigned);
+extern unsigned radxa_q8b_display_ready(unsigned);
+extern unsigned radxa_q8b_usb_ready(void);
+extern unsigned radxa_q8b_dpu_status(char *, unsigned, char *, unsigned) __attribute__((weak_import));
+extern void radxa_q8b_dpu_motion(unsigned, int) __attribute__((weak_import));
+extern unsigned radxa_q8b_dpu_pixels(char *, unsigned, unsigned *) __attribute__((weak_import));
+extern void radxa_q8b_dpu_pixels_commit(unsigned) __attribute__((weak_import));
+extern unsigned qcom_macos_input_status(char *, unsigned);
+extern unsigned radxa_q8b_usb_status(char *, unsigned);
+extern unsigned qcom_macos_radio_status(char *, unsigned) __attribute__((weak_import));
+extern unsigned radxa_q8b_gpu_status(char *, unsigned) __attribute__((weak_import));
+extern void radxa_q8b_gpu_test_process(int, int, unsigned) __attribute__((weak_import));
+extern void qcom_macos_input_tick(unsigned, int);
+extern unsigned radxa_q8b_uart_status(char *, unsigned);
+extern int qcom_macos_console_receipt(const char *);
+extern void radxa_q8b_display_export(unsigned, const char *);
 // Run-time blocks: the kernel's __DATA has no room for these (prelink: native __DATA overlaps a retained segment).
 static uint64_t *prof_snap, *prof_rank;
 static char *compose_spawn;
@@ -1042,30 +1042,30 @@ enum {
   UiWindow, UiLogin, UiSetup, UiFinder, UiDock, UiSystem, UiRender, UiChooser,
   UiCount, UiSecurityAgent = UiCount, UiUserSelector, UiTracked
 };
-static int q8b_ui_pids[UiTracked];
-static unsigned q8b_ui_execs, q8b_ui_exits;
-static unsigned q8b_ui_wait_status[UiCount];
+static int qcom_macos_ui_pids[UiTracked];
+static unsigned qcom_macos_ui_execs, qcom_macos_ui_exits;
+static unsigned qcom_macos_ui_wait_status[UiCount];
 // The on-demand service can start and exit between two display snapshots.
 static unsigned activation_starts, activation_exits, activation_status;
-unsigned q8b_activation_exits(void) {
+unsigned qcom_macos_activation_exits(void) {
   return __atomic_load_n(&activation_exits, __ATOMIC_ACQUIRE);
 }
 
 static int ui_pid(unsigned index) {
-  return __atomic_load_n(&q8b_ui_pids[index], __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&qcom_macos_ui_pids[index], __ATOMIC_ACQUIRE);
 }
 
 // Only the installed path gets a nonzero attempt from Q8BStart. Trials
 // still exercise the observations, but cannot acknowledge an installed boot.
 static void init_health(void) {
   unsigned persist = 0, usb = 0, ram = 0, reset = 0;
-  boot_health.required = Q8BHealthInit;
+  boot_health.required = QcomMacosHealthInit;
   if (PE_parse_boot_argn("data-persist", &persist, sizeof persist) && persist == 2)
-    boot_health.required |= Q8BHealthData;
-  if (log_display_on) boot_health.required |= Q8BHealthDisplay;
+    boot_health.required |= QcomMacosHealthData;
+  if (log_display_on) boot_health.required |= QcomMacosHealthDisplay;
   if (PE_parse_boot_argn("q8b-usb", &usb, sizeof usb) && usb == 1)
-    boot_health.required |= Q8BHealthUsb;
-#if !__has_include(<Q8BNativeData.h>)
+    boot_health.required |= QcomMacosHealthUsb;
+#if !__has_include(<QcomMacosNativeData.h>)
   PE_parse_boot_argn("data-init-empty", &allow_fresh, sizeof allow_fresh);
 #endif
   if (!PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) &&
@@ -1075,40 +1075,40 @@ static void init_health(void) {
 
 static int health_store_ready(unsigned state) {
   return __atomic_load_n(&data_mounted, __ATOMIC_ACQUIRE) &&
-#if !__has_include(<Q8BNativeData.h>)
+#if !__has_include(<QcomMacosNativeData.h>)
       !native_ram_block_failures &&
 #endif
       &native_data_persist_header && &native_data_persist_gpt && &native_data_persist_gpt_after &&
       &native_data_persist_first_lba && &native_data_persist_pages && &native_data_persist_errors &&
-      q8b_store_ready(state, native_data_persist_header, allow_fresh == 1, native_data_persist_gpt,
+      qcom_macos_store_ready(state, native_data_persist_header, allow_fresh == 1, native_data_persist_gpt,
                       native_data_persist_gpt_after, native_data_persist_first_lba,
                       native_data_persist_pages, native_data_persist_errors);
 }
 
 static unsigned health_observations(unsigned frame, unsigned state) {
   unsigned observed = 0;
-  if (__atomic_load_n(&init_ready, __ATOMIC_ACQUIRE)) observed |= Q8BHealthInit;
-  if (health_store_ready(state)) observed |= Q8BHealthData;
-  if (frame) observed |= Q8BHealthDisplay;
-  if ((boot_health.required & Q8BHealthUsb) && q8b_usb_ready()) observed |= Q8BHealthUsb;
+  if (__atomic_load_n(&init_ready, __ATOMIC_ACQUIRE)) observed |= QcomMacosHealthInit;
+  if (health_store_ready(state)) observed |= QcomMacosHealthData;
+  if (frame) observed |= QcomMacosHealthDisplay;
+  if ((boot_health.required & QcomMacosHealthUsb) && radxa_q8b_usb_ready()) observed |= QcomMacosHealthUsb;
   return observed;
 }
 
-#if __has_include(<Q8BNativeData.h>)
-static struct q8b_slot_health slot_health;
+#if __has_include(<QcomMacosNativeData.h>)
+static struct qcom_macos_slot_health slot_health;
 static unsigned slot_exec_frame, slot_session_execs;
 
 static void init_slot_health(const struct boot_log_header *log) {
   DTEntry chosen = NULL;
   const void *property = NULL;
   unsigned size = 0, apfs = 0, fua = 0, recovery = 0;
-  if (!boot_health.attempt || boot_health.required != Q8BHealthAll ||
+  if (!boot_health.attempt || boot_health.required != QcomMacosHealthAll ||
       PE_parse_boot_argn("q8b-recovery", &recovery, sizeof recovery) ||
       !PE_parse_boot_argn("q8b-apfs", &apfs, sizeof apfs) || apfs != 1 ||
       !PE_parse_boot_argn("data-fua", &fua, sizeof fua) || fua != 1 ||
       SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
-      SecureDTGetProperty(chosen, Q8B_SLOT_PROPERTY, &property, &size) != kSuccess) return;
-  q8b_slot_health_start(&slot_health, property, size, boot_health.attempt, log);
+      SecureDTGetProperty(chosen, QCOM_MACOS_SLOT_PROPERTY, &property, &size) != kSuccess) return;
+  qcom_macos_slot_health_start(&slot_health, property, size, boot_health.attempt, log);
 }
 
 // The native driver counts completed Data pages and successful Data barriers
@@ -1132,7 +1132,7 @@ static int slot_session_pid(unsigned index) {
 
 static void sample_slot_health(unsigned window, unsigned page, unsigned observed, unsigned frame) {
   if (!slot_health.receipt.boot_id || slot_health.receipt.magic) return;
-  const struct q8b_slot_ui ui = {
+  const struct qcom_macos_slot_ui ui = {
     .window = ui_pid(UiWindow), .login = ui_pid(UiLogin),
     .setup = ui_pid(UiSetup), .chooser = ui_pid(UiChooser),
     .agent = slot_session_pid(UiSecurityAgent), .selector = slot_session_pid(UiUserSelector),
@@ -1141,46 +1141,46 @@ static void sample_slot_health(unsigned window, unsigned page, unsigned observed
   };
   // Discard a sample if either owner changed during header I/O.
   if (window != (unsigned)ui.window || page != (unsigned)ui.login) observed = 0;
-  q8b_slot_health_sample(&slot_health, (const struct q8b_health_block *)boot_log_buffer,
+  qcom_macos_slot_health_sample(&slot_health, (const struct qcom_macos_health_block *)boot_log_buffer,
                          &ui, observed, frame, slot_writable());
 }
 #endif
 
 // Mirror only the block that was actually synced. The next sample in RAM
 // can be a round ahead. Serial delivery never determines boot acceptance.
-static void report_receipt(const struct q8b_health_block *record) {
+static void report_receipt(const struct qcom_macos_health_block *record) {
   static unsigned tries;
   if (tries >= 3 || !boot_health.attempt || !record->ready_round ||
-      !q8b_health_matches(record, record->log.first_lba, boot_health.attempt, Q8BHealthAll)) return;
+      !qcom_macos_health_matches(record, record->log.first_lba, boot_health.attempt, QcomMacosHealthAll)) return;
   char row[192];
   snprintf(row, sizeof row,
            "QBH1 attempt=0x%016llx ready=%u rounds=%u observed=%u data=%u hdr=%u uptime=%u",
            (unsigned long long)record->attempt, record->ready_round, record->log.rounds,
            record->observed, record->data_state, native_data_persist_header, record->log.uptime_s);
-  const int sent = q8b_console_receipt(row);
+  const int sent = qcom_macos_console_receipt(row);
   if (sent > 0) tries = 3;
   else if (sent == 0) ++tries;
 }
 
 // First login may start a second loginwindow before the old one exits.
 // Use the same exec/exit observation as the UART and the log slot.
-int q8b_latest_login_pid(void) {
+int qcom_macos_latest_login_pid(void) {
   return ui_pid(1);
 }
 
-unsigned q8b_ui_status(char *row, unsigned cap) {
+unsigned qcom_macos_ui_status(char *row, unsigned cap) {
   int n = snprintf(row, cap,
       "[q8b-ui] ws=%d login=%d setup=%d finder=%d dock=%d systemui=%d render=%d chooser=%d exec=%u exit=%u"
       " wsstatus=%u loginstatus=%u setupstatus=%u actruns=%u actexits=%u actstatus=%u",
       ui_pid(0), ui_pid(1), ui_pid(2), ui_pid(3), ui_pid(4), ui_pid(5), ui_pid(6), ui_pid(7),
-      __atomic_load_n(&q8b_ui_execs, __ATOMIC_RELAXED), __atomic_load_n(&q8b_ui_exits, __ATOMIC_RELAXED),
-      __atomic_load_n(&q8b_ui_wait_status[0], __ATOMIC_RELAXED),
-      __atomic_load_n(&q8b_ui_wait_status[1], __ATOMIC_RELAXED),
-      __atomic_load_n(&q8b_ui_wait_status[2], __ATOMIC_RELAXED),
+      __atomic_load_n(&qcom_macos_ui_execs, __ATOMIC_RELAXED), __atomic_load_n(&qcom_macos_ui_exits, __ATOMIC_RELAXED),
+      __atomic_load_n(&qcom_macos_ui_wait_status[0], __ATOMIC_RELAXED),
+      __atomic_load_n(&qcom_macos_ui_wait_status[1], __ATOMIC_RELAXED),
+      __atomic_load_n(&qcom_macos_ui_wait_status[2], __ATOMIC_RELAXED),
       __atomic_load_n(&activation_starts, __ATOMIC_RELAXED),
-      q8b_activation_exits(),
+      qcom_macos_activation_exits(),
       __atomic_load_n(&activation_status, __ATOMIC_RELAXED));
-  if (q8b_volume_trace && n > 0 && (unsigned)n < cap) {
+  if (qcom_macos_volume_trace && n > 0 && (unsigned)n < cap) {
     const unsigned done = __atomic_load_n(&account_done, __ATOMIC_ACQUIRE);
     n += snprintf(row + n, cap - (unsigned)n, " createerr=%u acctdone=%u acctstatus=%u geterr=%u",
                   __atomic_load_n(&volume_create_errno, __ATOMIC_RELAXED), done,
@@ -1190,10 +1190,10 @@ unsigned q8b_ui_status(char *row, unsigned cap) {
   return (unsigned)n;
 }
 
-void q8b_live_memory(char *row, unsigned cap) {
+void qcom_macos_live_memory(char *row, unsigned cap) {
   // This board uses 16 KiB pages. Keep the UART independent of the UFS writer.
   uint64_t ram_mib = 0, failures = 0;
-#if !__has_include(<Q8BNativeData.h>)
+#if !__has_include(<QcomMacosNativeData.h>)
   ram_mib = native_ram_block_resident_bytes >> 20;
   failures = native_ram_block_failures;
 #endif
@@ -1201,7 +1201,7 @@ void q8b_live_memory(char *row, unsigned cap) {
            &vm_page_free_count ? vm_page_free_count / 64 : 0,
            &vm_page_wire_count ? vm_page_wire_count / 64 : 0,
            (unsigned long long)ram_mib, (unsigned long long)failures);
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosNativeData.h>)
   if (n > 0 && (unsigned)n < cap && &native_data_persist_writes &&
       &native_data_persist_errors && &native_ufs_block_failures) {
     // Bound the instant of this completed-page count. The separately
@@ -1219,30 +1219,30 @@ void q8b_live_memory(char *row, unsigned cap) {
   }
 #endif
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
-  if (n > 0 && (unsigned)n + 1 < cap && q8b_footprint_status(row + n + 1, cap - n - 1))
+  if (n > 0 && (unsigned)n + 1 < cap && qcom_macos_footprint_status(row + n + 1, cap - n - 1))
     row[n] = ' ';
 #else
   (void)n;
 #endif
 }
 
-void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
+void qcom_macos_ui_process(int pid, const char *name, int activated, unsigned status) {
   if (!log_display_on || pid <= 1) return;
-  if (!strcmp(name, "q8b-radio") || !strcmp(name, "bluetoothd") || !strcmp(name, "q8b-video")) {
+  if (!strcmp(name, "QcomMacosRadio") || !strcmp(name, "bluetoothd") || !strcmp(name, "QcomMacosVideo")) {
     // A multi-line network printk can leave a partial unclocked line.
     // Start the kernel's following exec/exit record on a fresh clock.
     printf("\n");
     return;
   }
-  if (q8b_volume_trace && &q8b_dpu_motion && !strcmp(name, "q8b-motion")) {
-    q8b_dpu_motion((unsigned)pid, activated);
+  if (qcom_macos_volume_trace && &radxa_q8b_dpu_motion && !strcmp(name, "QcomMacosMotion")) {
+    radxa_q8b_dpu_motion((unsigned)pid, activated);
     return;
   }
-  if (!strcmp(name, "q8b-metal-test") && &q8b_gpu_test_process) {
-    q8b_gpu_test_process(pid, activated, status);
+  if (!strcmp(name, "QcomMacosMetal") && &radxa_q8b_gpu_test_process) {
+    radxa_q8b_gpu_test_process(pid, activated, status);
     return;
   }
-  if (q8b_volume_trace && !activated && !strcmp(name, "q8b-account")) {
+  if (qcom_macos_volume_trace && !activated && !strcmp(name, "QcomMacosUser")) {
     __atomic_store_n(&account_status, status, __ATOMIC_RELAXED);
     __atomic_store_n(&account_done, 1u, __ATOMIC_RELEASE);
     return;
@@ -1257,8 +1257,8 @@ void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
     return;
   }
   const char *names[] = {"WindowServer", "loginwindow", "Setup Assistant",
-                         "Finder", "Dock", "SystemUIServer", "q8b-renderd", "Language Chooser",
-#if __has_include(<Q8BNativeData.h>)
+                         "Finder", "Dock", "SystemUIServer", "QcomMacosRender", "Language Chooser",
+#if __has_include(<QcomMacosNativeData.h>)
                          [UiSecurityAgent] = "SecurityAgent", [UiUserSelector] = "UserSelector",
 #endif
   };
@@ -1267,22 +1267,22 @@ void q8b_ui_process(int pid, const char *name, int activated, unsigned status) {
     // The exiting image must match the observed service as well as its PID.
     if (strcmp(name, names[i])) continue;
     if (activated) {
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosNativeData.h>)
       // A static sign-in screen is fine once the compositor has presented
       // a frame since the login controls or desktop processes started.
       if (i == UiWindow || i == UiLogin) {
         __atomic_store_n(&slot_session_execs, 0u, __ATOMIC_RELEASE);
       } else if (i == UiSecurityAgent || i == UiUserSelector || i == UiFinder || i == UiDock) {
-        __atomic_store_n(&slot_exec_frame, q8b_display_generation(), __ATOMIC_RELEASE);
+        __atomic_store_n(&slot_exec_frame, radxa_q8b_display_generation(), __ATOMIC_RELEASE);
         __atomic_fetch_or(&slot_session_execs, 1u << i, __ATOMIC_RELEASE);
       }
 #endif
-      if (i < UiCount) __atomic_fetch_add(&q8b_ui_execs, 1u, __ATOMIC_RELAXED);
-      __atomic_store_n(&q8b_ui_pids[i], pid, __ATOMIC_RELEASE);
+      if (i < UiCount) __atomic_fetch_add(&qcom_macos_ui_execs, 1u, __ATOMIC_RELAXED);
+      __atomic_store_n(&qcom_macos_ui_pids[i], pid, __ATOMIC_RELEASE);
     } else {
-      if (i < UiCount) __atomic_fetch_add(&q8b_ui_exits, 1u, __ATOMIC_RELAXED);
-      if (__atomic_compare_exchange_n(&q8b_ui_pids[i], &pid, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) && i < UiCount)
-        __atomic_store_n(&q8b_ui_wait_status[i], status, __ATOMIC_RELAXED);
+      if (i < UiCount) __atomic_fetch_add(&qcom_macos_ui_exits, 1u, __ATOMIC_RELAXED);
+      if (__atomic_compare_exchange_n(&qcom_macos_ui_pids[i], &pid, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) && i < UiCount)
+        __atomic_store_n(&qcom_macos_ui_wait_status[i], status, __ATOMIC_RELAXED);
     }
     break;
   }
@@ -1304,9 +1304,9 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
   // The single writer can wait behind a display flip. Date the slot and its
   // timebase together after that wait so neither crosses a second alone.
   static char display[512], dpu[512], vblank[384];
-  const bool has_display = log_display_on && q8b_display_status(display, sizeof display);
-  const bool has_dpu = log_display_on && &q8b_dpu_status &&
-                       q8b_dpu_status(dpu, sizeof dpu, vblank, sizeof vblank);
+  const bool has_display = log_display_on && radxa_q8b_display_status(display, sizeof display);
+  const bool has_dpu = log_display_on && &radxa_q8b_dpu_status &&
+                       radxa_q8b_dpu_status(dpu, sizeof dpu, vblank, sizeof vblank);
   const uint64_t physical = log_ticks();
   const uint64_t absolute = mach_absolute_time();
   uint64_t virtual_counter;
@@ -1329,12 +1329,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
     if (has_display) at = put(out, at, cap, display, sizeof display);
     if (has_dpu) at = put(out, at, cap, dpu, sizeof dpu);
     if (has_dpu && vblank[0]) at = put(out, at, cap, vblank, sizeof vblank);
-    if (q8b_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
-    if (q8b_usb_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
-    if (&q8b_radio_status && q8b_radio_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
-    if (&q8b_gpu_status && q8b_gpu_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
-    if (q8b_uart_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
-    q8b_ui_status(row, sizeof row);
+    if (qcom_macos_input_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (radxa_q8b_usb_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (&qcom_macos_radio_status && qcom_macos_radio_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (&radxa_q8b_gpu_status && radxa_q8b_gpu_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    if (radxa_q8b_uart_status(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+    qcom_macos_ui_status(row, sizeof row);
     at = put(out, at, cap, row, sizeof row);
     if (trace_calendar) {
       clock_sec_t utc;
@@ -1345,7 +1345,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
                (unsigned long long)armdt_platform_clock_floor);
       at = put(out, at, cap, row, sizeof row);
     }
-    if (q8b_volume_trace) {
+    if (qcom_macos_volume_trace) {
       volume_row(row, sizeof row, "ioctl", &ioctl_counts);
       at = put(out, at, cap, row, sizeof row);
       volume_row(row, sizeof row, "bio", &bio_counts);
@@ -1362,7 +1362,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
       at = put(out, at, cap, row, sizeof row);
     }
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
-    if (q8b_footprint_status(row, sizeof row)) {
+    if (qcom_macos_footprint_status(row, sizeof row)) {
       at = put(out, at, cap, "[q8b-footprint]", 16);
       at = put(out, at, cap, row, sizeof row);
     }
@@ -1417,10 +1417,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
              (unsigned long long)native_data_persist_syncs, (unsigned long long)native_data_persist_errors, (unsigned long long)native_data_persist_pages);
     at = put(out, at, cap, "[data]", 8);
     at = put(out, at, cap, row, sizeof row);
-#if !__has_include(<Q8BNativeData.h>)
+#if !__has_include(<QcomMacosNativeData.h>)
     if (!native_data_persist_state && &native_ram_block_resident_bytes && &native_ram_block_writes &&
-        &native_ram_block_failures && &native_ram_block_seed_sha256 && &q8b_ram_syncs &&
-        &q8b_ram_invalid && &q8b_ram_offline) {
+        &native_ram_block_failures && &native_ram_block_seed_sha256 && &qcom_macos_ram_syncs &&
+        &qcom_macos_ram_invalid && &qcom_macos_ram_offline) {
       snprintf(row, sizeof row, "[q8b-ram] bytes=%llu wr=%llu fail=%llu",
                (unsigned long long)native_ram_block_resident_bytes,
                (unsigned long long)native_ram_block_writes,
@@ -1439,8 +1439,8 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
       snprintf(row, sizeof row, "[q8b-seed] identity=%s", identity);
       at = put(out, at, cap, row, sizeof row);
       snprintf(row, sizeof row, "[q8b-ram-io] sync=%llu invalid=%llu offline=%llu",
-               (unsigned long long)q8b_ram_syncs, (unsigned long long)q8b_ram_invalid,
-               (unsigned long long)q8b_ram_offline);
+               (unsigned long long)qcom_macos_ram_syncs, (unsigned long long)qcom_macos_ram_invalid,
+               (unsigned long long)qcom_macos_ram_offline);
       at = put(out, at, cap, row, sizeof row);
     }
     // Disk requests (count/MiB/ms, gate wait, longest in us), synchronize (count/ms/bitmap blocks, timer-started), store commands.
@@ -1452,7 +1452,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
 #define BL_MS(t) ((unsigned long long)boot_mach_ms(t))
 #define BL_US(t) ((unsigned long long)boot_mach_us(t))
       char io[560];
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosNativeData.h>)
       int n = snprintf(io, sizeof io, "DIO native-apfs");
 #else
       int n = snprintf(io, sizeof io, boot_log_dc_fmt_32,
@@ -2118,9 +2118,9 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
                vt_host_frames_out, vt_host_frames_dropped, vt_host_errors, vt_host_error_stage, vt_host_error_value);
       at = put(out, at, cap, row, sizeof row);
     }
-    if (&q8b_iris_span) {
+    if (&radxa_q8b_iris_span) {
       uint64_t ns[4];
-      for (unsigned i = 0; i < 4; ++i) absolutetime_to_nanoseconds(q8b_iris_span[i], &ns[i]);
+      for (unsigned i = 0; i < 4; ++i) absolutetime_to_nanoseconds(radxa_q8b_iris_span[i], &ns[i]);
       snprintf(row, sizeof row, "[video timing] khz=%d/%d/%d idle_error=%d enc_ns=%llu/%llu dec_ns=%llu/%llu",
                v[18], v[19], v[20], v[21], (unsigned long long)ns[0], (unsigned long long)ns[1],
                (unsigned long long)ns[2], (unsigned long long)ns[3]);
@@ -2136,9 +2136,9 @@ static size_t compose(char *out, size_t cap, uint32_t slot, uint64_t origin, uin
       }
     }
     // [video media]: the decoder device's counts in iris_media_stats order (IrisMedia.cpp).
-    if (&q8b_iris_frames) {
+    if (&radxa_q8b_iris_frames) {
       snprintf(row, sizeof row, "[video hfi] enc=%u/%u dec=%u/%u",
-               q8b_iris_frames[0], q8b_iris_frames[1], q8b_iris_frames[2], q8b_iris_frames[3]);
+               radxa_q8b_iris_frames[0], radxa_q8b_iris_frames[1], radxa_q8b_iris_frames[2], radxa_q8b_iris_frames[3]);
       at = put(out, at, cap, row, sizeof row);
     }
     if (&iris_media_stats) {
@@ -3501,10 +3501,10 @@ static uint32_t copy_msgbuf(uint8_t *out) {
 static struct {const char *bufc; int size, bufx, synced; uint64_t head, written;} msg_stream;
 static void msg_append(uint8_t c) {
   if (!c) return;
-  if (q8b_volume_trace) {
-    unsigned error = q8b_apfs_progress(&create_progress, c, q8b_apfs_create_marker);
+  if (qcom_macos_volume_trace) {
+    unsigned error = qcom_macos_apfs_progress(&create_progress, c, qcom_macos_apfs_create_marker);
     if (error) __atomic_store_n(&volume_create_errno, error, __ATOMIC_RELAXED);
-    error = q8b_apfs_progress(&get_progress, c, q8b_apfs_get_marker);
+    error = qcom_macos_apfs_progress(&get_progress, c, qcom_macos_apfs_get_marker);
     if (error) __atomic_store_n(&volume_get_errno, error, __ATOMIC_RELAXED);
   }
   const uint64_t cap = (uint64_t)LogMsgBlocks * LogBlock;
@@ -3521,8 +3521,8 @@ static uint64_t msg_stream_round(uint32_t *resyncs) {
   if (x < 0 || x >= size) x = 0;
   if (!msg_stream.synced || msg_stream.bufc != m->msg_bufc || msg_stream.size != size) {
     if (msg_stream.synced) ++*resyncs;
-    create_progress = (struct q8b_login_progress){0};
-    get_progress = (struct q8b_login_progress){0};
+    create_progress = (struct qcom_macos_login_progress){0};
+    get_progress = (struct qcom_macos_login_progress){0};
     const int window = (int)(LogMsgBlocks * LogBlock);
     for (int i = size > window ? size - window : 0; i < size; ++i) msg_append((uint8_t)m->msg_bufc[(x + i) % size]);
     msg_stream.bufc = m->msg_bufc; msg_stream.size = size; msg_stream.synced = 1;
@@ -3764,7 +3764,7 @@ static void writer(void *arg, wait_result_t result) {
   uint32_t ram_trial = 0;
   uint32_t radio = 0;
   const bool network_trial = PE_parse_boot_argn("q8b-radio", &radio, sizeof radio) && radio == 1;
-  const bool persistent_login = q8b_persistent_login();
+  const bool persistent_login = qcom_macos_persistent_login();
   const bool extended_trial = autoreset > 840 && log_display_on &&
       (persistent_login || (PE_parse_boot_argn("q8b-ram", &ram_trial, sizeof ram_trial) && ram_trial == 1));
   if (persistent_login) IOLog("[Q8B] persistent login period=%u ms\n",
@@ -3792,7 +3792,7 @@ static void writer(void *arg, wait_result_t result) {
   const char *step_worst_where = "";
   uint32_t rounds_slow = 0;
   init_health();
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosNativeData.h>)
   init_slot_health(&h);
 #endif
   boot_log_live = &h;
@@ -3815,7 +3815,7 @@ static void writer(void *arg, wait_result_t result) {
     // Text slot, then the message buffer, then the header that makes both visible. The new kernel messages are taken into the stream
     // ring first, so the slot's diag rows see them; the ring reaches the medium after the slot.
     LOG_AT("message stream");
-    if (q8b_volume_trace) volume_report(now);
+    if (qcom_macos_volume_trace) volume_report(now);
     if (boot_log_msg_ring) {
       if (writer_lock) IOLockLock(writer_lock);
       msg_stream_round(&h.msg_resyncs);
@@ -3857,9 +3857,9 @@ static void writer(void *arg, wait_result_t result) {
       }
     }
     unsigned pixel_next = 0;
-    const int pixel_batch = log_display_on && &q8b_dpu_pixels && &q8b_dpu_pixels_commit && text < LogSlotBlocks * LogBlock;
+    const int pixel_batch = log_display_on && &radxa_q8b_dpu_pixels && &radxa_q8b_dpu_pixels_commit && text < LogSlotBlocks * LogBlock;
     if (pixel_batch)
-      text += q8b_dpu_pixels((char *)boot_log_buffer + text, LogSlotBlocks * LogBlock - text, &pixel_next);
+      text += radxa_q8b_dpu_pixels((char *)boot_log_buffer + text, LogSlotBlocks * LogBlock - text, &pixel_next);
     LOG_AT("ufs slot write");
     if (writer_lock) IOLockLock(writer_lock);
     // The used blocks and the one holding the terminating NUL; the slot's later blocks keep an older text behind that NUL.
@@ -3896,10 +3896,10 @@ static void writer(void *arg, wait_result_t result) {
     if (writer_lock) IOLockUnlock(writer_lock);
     // The next header includes all successful slots. A header or sync
     // retry must not append the same pixel batch to a second slot.
-    if (slot_written && pixel_batch) q8b_dpu_pixels_commit(pixel_next);
+    if (slot_written && pixel_batch) radxa_q8b_dpu_pixels_commit(pixel_next);
     if (log_display_on) {
-      q8b_input_tick(now, ui_pid(7));
-      q8b_display_export(now, h.tag);
+      qcom_macos_input_tick(now, ui_pid(7));
+      radxa_q8b_display_export(now, h.tag);
     }
     LOG_AT("diag tick");
     if (diag == 1 && &boot_diag_shot_tick) boot_diag_shot_tick(now);
@@ -3926,7 +3926,7 @@ static void writer(void *arg, wait_result_t result) {
     if (!page) page = ui_pid(UiChooser);
     if (!page) page = ui_pid(UiLogin);
     const unsigned data_state = &native_data_persist_state ? native_data_persist_state : 0;
-    const unsigned frame = window > 1 && page > 1 ? q8b_display_ready(window) : 0;
+    const unsigned frame = window > 1 && page > 1 ? radxa_q8b_display_ready(window) : 0;
     const unsigned observed = health_observations(frame, data_state);
     if (writer_lock) IOLockLock(writer_lock);
     h.uptime_s = now; h.rounds = ++boot_log_rounds; h.state = boot_log_state; h.gpt_last = next_gpt;
@@ -3934,24 +3934,24 @@ static void writer(void *arg, wait_result_t result) {
     memset(boot_log_buffer, 0, LogBlock);
     // Only publish observations from previously synced rounds. Revoke
     // them immediately if the persistent store has failed since then.
-    if ((boot_health.required & Q8BHealthData) && !(observed & Q8BHealthData))
+    if ((boot_health.required & QcomMacosHealthData) && !(observed & QcomMacosHealthData))
       boot_health.ready_round = 0;
-    q8b_health_encode(boot_log_buffer, &h, &boot_health);
-#if __has_include(<Q8BNativeData.h>)
-    q8b_slot_health_encode(&slot_health, boot_log_buffer, ok && slot_writable());
+    qcom_macos_health_encode(boot_log_buffer, &h, &boot_health);
+#if __has_include(<QcomMacosNativeData.h>)
+    qcom_macos_slot_health_encode(&slot_health, boot_log_buffer, ok && slot_writable());
 #endif
     LOG_AT("ufs header write");
     ok &= native_ufs_log_write(0, 1, boot_log_buffer);
     LOG_AT("ufs sync");
     ok &= native_ufs_log_sync();
     if (ok && !h.write_errors && !next_gpt)
-      q8b_health_sample(&boot_health, h.rounds, observed, data_state, window, page);
-#if __has_include(<Q8BNativeData.h>)
+      qcom_macos_health_sample(&boot_health, h.rounds, observed, data_state, window, page);
+#if __has_include(<QcomMacosNativeData.h>)
     if (!ok || h.write_errors || next_gpt) slot_health.receipt.boot_id = 0;
     else sample_slot_health(window, page, observed, frame);
 #endif
     if (writer_lock) IOLockUnlock(writer_lock);
-    if (ok) report_receipt((const struct q8b_health_block *)boot_log_buffer);
+    if (ok) report_receipt((const struct qcom_macos_health_block *)boot_log_buffer);
     if (ok) hci_committed = hci_next;
     else if (slot_written) ++h.write_errors;
     LOG_AT("autoreset");
@@ -3967,7 +3967,7 @@ static void writer(void *arg, wait_result_t result) {
     // its last write (macOS run35/run37: the log stopped 90 s and 25 s after WindowServer started of 300 s). If the tablet is still up
     // 40 s later, the direct reset below follows.
     if (autoreset && now >= autoreset && !clean_tried && ok && reset_ok && clean) {
-      clean_tried = q8b_schedule_reboot();
+      clean_tried = qcom_macos_schedule_reboot();
       if (clean_tried)
         strlcpy(boot_log_reset_result, "autoreset: orderly reboot started", sizeof boot_log_reset_result);
     }
@@ -4017,13 +4017,13 @@ void boot_log_flush_now(void) {
     live->msg_head_hi = (uint32_t)(head >> 32);
     live->msg_bytes = (uint32_t)(head < cap ? head : cap);
     memset(flush_hdr_block, 0, LogBlock);
-    q8b_health_encode(flush_hdr_block, live, &boot_health);
-#if __has_include(<Q8BNativeData.h>)
-    q8b_slot_health_encode(&slot_health, flush_hdr_block, ok && slot_writable());
+    qcom_macos_health_encode(flush_hdr_block, live, &boot_health);
+#if __has_include(<QcomMacosNativeData.h>)
+    qcom_macos_slot_health_encode(&slot_health, flush_hdr_block, ok && slot_writable());
 #endif
     ok &= native_ufs_log_write(0, 1, flush_hdr_block);
     ok &= native_ufs_log_sync();
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosNativeData.h>)
     if (!ok) slot_health.receipt.boot_id = 0;
 #endif
     (void)ok;

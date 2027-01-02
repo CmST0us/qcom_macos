@@ -8,16 +8,16 @@
 extern void nvme_digest(const void *src, UINTN bytes, UINT8 out[32]);
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Q8BSLOT1 byte order");
-_Static_assert(sizeof(struct q8b_slot_entry) == 48, "Q8BSLOT1 entry");
-_Static_assert(offsetof(struct q8b_slot_header, entries) == 64, "Q8BSLOT1 index");
-_Static_assert(offsetof(struct q8b_slot_header, padding) == 400, "Q8BSLOT1 reserved bytes");
-_Static_assert(sizeof(struct q8b_slot_header) == 4096, "Q8BSLOT1 header");
-_Static_assert(offsetof(struct q8b_slot_handoff, boot) == 112 &&
-               sizeof(struct q8b_slot_handoff) == 200, "QBR1 handoff prefix");
+_Static_assert(sizeof(struct qcom_macos_slot_entry) == 48, "Q8BSLOT1 entry");
+_Static_assert(offsetof(struct qcom_macos_slot_header, entries) == 64, "Q8BSLOT1 index");
+_Static_assert(offsetof(struct qcom_macos_slot_header, padding) == 400, "Q8BSLOT1 reserved bytes");
+_Static_assert(sizeof(struct qcom_macos_slot_header) == 4096, "Q8BSLOT1 header");
+_Static_assert(offsetof(struct qcom_macos_slot_handoff, boot) == 112 &&
+               sizeof(struct qcom_macos_slot_handoff) == 200, "QBR1 handoff prefix");
 
 enum {
     MIB = 1024 * 1024, DARWIN_BOOT_REVISION = 0x00020000,
-    ADT_PROPERTY = 36, HANDOFF_BYTES = ADT_PROPERTY + sizeof(struct q8b_slot_handoff)
+    ADT_PROPERTY = 36, HANDOFF_BYTES = ADT_PROPERTY + sizeof(struct qcom_macos_slot_handoff)
 };
 
 struct slot_input {
@@ -26,8 +26,8 @@ struct slot_input {
 };
 
 struct slot_view {
-    struct slot_input files[Q8B_SLOT_COUNT];
-    struct q8b_slot_payload payload;
+    struct slot_input files[QCOM_MACOS_SLOT_COUNT];
+    struct qcom_macos_slot_payload payload;
     UINTN args_length, selector, chosen, insert;
     int memory_map;
 };
@@ -100,7 +100,7 @@ static int valid_args(struct slot_view *view) {
         COUNT = DISK + sizeof required / sizeof required[0]
     };
     UINT8 seen[COUNT] = {0};
-    const struct slot_input *args = &view->files[Q8B_SLOT_ARGS];
+    const struct slot_input *args = &view->files[QCOM_MACOS_SLOT_ARGS];
     const UINT8 *data = args->data;
     /* Hash the complete file, but never pass its optional LF to DarwinBoot. */
     UINTN length = args->bytes;
@@ -135,7 +135,7 @@ static int valid_args(struct slot_view *view) {
 /* Locate the end of /chosen's property list before its first child. Never
  * accept a handoff supplied by a slot, even if the file hashes are valid. */
 static int adt_node(struct slot_view *view, UINTN *cursor, unsigned depth, int parent_chosen) {
-    const struct slot_input *tree = &view->files[Q8B_SLOT_ADT];
+    const struct slot_input *tree = &view->files[QCOM_MACOS_SLOT_ADT];
     const UINT8 *data = tree->data;
     UINTN node = *cursor;
     if (depth > 64 || tree->bytes - node < 8) return 0;
@@ -154,7 +154,7 @@ static int adt_node(struct slot_view *view, UINTN *cursor, unsigned depth, int p
         *cursor += padded;
         UINTN n = 0;
         while (n < 32 && key[n]) ++n;
-        if (!n || n == 32 || word_is(key, n, Q8B_SLOT_PROPERTY) ||
+        if (!n || n == 32 || word_is(key, n, QCOM_MACOS_SLOT_PROPERTY) ||
             word_is(key, n, "RAMDisk") || word_is(key, n, "PackedRAMDisk") ||
             word_is(key, n, "ephemeral-storage")) return 0;
         if (word_is(key, n, "name")) {
@@ -219,41 +219,41 @@ static int valid_trust(const struct slot_input *trust) {
 
 static int valid_runtime(struct slot_view *view) {
     const struct slot_input *files = view->files;
-    const UINT8 *kernel = files[Q8B_SLOT_KERNEL].data;
-    const UINT8 *root = files[Q8B_SLOT_VROOT].data;
-    const UINT8 *addon = files[Q8B_SLOT_ADDON].data;
+    const UINT8 *kernel = files[QCOM_MACOS_SLOT_KERNEL].data;
+    const UINT8 *root = files[QCOM_MACOS_SLOT_VROOT].data;
+    const UINT8 *addon = files[QCOM_MACOS_SLOT_ADDON].data;
     UINTN cursor = 0;
     if (!valid_args(view) || !adt_node(view, &cursor, 0, 0) ||
-        !view->memory_map || cursor != files[Q8B_SLOT_ADT].bytes) return 0;
+        !view->memory_map || cursor != files[QCOM_MACOS_SLOT_ADT].bytes) return 0;
     UINT32 subtype = get32(kernel + 8) & 0x00ffffff;
     UINT32 commands = get32(kernel + 16), bytes = get32(kernel + 20);
     if (get32(kernel) != 0xfeedfacf || get32(kernel + 4) != 0x0100000c ||
         (subtype != 0 && subtype != 2) || (get32(kernel + 12) != 2 && get32(kernel + 12) != 12) ||
-        !commands || commands > bytes / 8 || bytes > files[Q8B_SLOT_KERNEL].bytes - 32) return 0;
+        !commands || commands > bytes / 8 || bytes > files[QCOM_MACOS_SLOT_KERNEL].bytes - 32) return 0;
     if (!boot_log_equal(root, "VROOTB01", 8) || get64(root + 8) != 1 ||
-        !get64(root + 16) || get64(root + 16) > 16 || get64(root + 24) != files[Q8B_SLOT_VROOT].bytes ||
-        !boot_log_equal(addon, "NGPUADD2", 8) || get64(addon + 16) != files[Q8B_SLOT_ADDON].bytes) return 0;
-    return valid_trust(&files[Q8B_SLOT_TRUST]) && valid_driver(&files[Q8B_SLOT_DARWIN]);
+        !get64(root + 16) || get64(root + 16) > 16 || get64(root + 24) != files[QCOM_MACOS_SLOT_VROOT].bytes ||
+        !boot_log_equal(addon, "NGPUADD2", 8) || get64(addon + 16) != files[QCOM_MACOS_SLOT_ADDON].bytes) return 0;
+    return valid_trust(&files[QCOM_MACOS_SLOT_TRUST]) && valid_driver(&files[QCOM_MACOS_SLOT_DARWIN]);
 }
 
 static EFI_STATUS inspect(const UINT8 *data, UINTN bytes, struct slot_view *view) {
     static const struct { UINTN min, max; } limits[] = {
-        [Q8B_SLOT_KERNEL] = {32, FB_KERNEL_LIMIT}, [Q8B_SLOT_ADT] = {8, 16 * MIB - HANDOFF_BYTES},
-        [Q8B_SLOT_VROOT] = {32, 128 * MIB}, [Q8B_SLOT_TRUST] = {8, 16 * MIB},
-        [Q8B_SLOT_ADDON] = {24, 64 * MIB}, [Q8B_SLOT_ARGS] = {1, STATIC_ARGS_LIMIT},
-        [Q8B_SLOT_DARWIN] = {64, 16 * MIB}
+        [QCOM_MACOS_SLOT_KERNEL] = {32, FB_KERNEL_LIMIT}, [QCOM_MACOS_SLOT_ADT] = {8, 16 * MIB - HANDOFF_BYTES},
+        [QCOM_MACOS_SLOT_VROOT] = {32, 128 * MIB}, [QCOM_MACOS_SLOT_TRUST] = {8, 16 * MIB},
+        [QCOM_MACOS_SLOT_ADDON] = {24, 64 * MIB}, [QCOM_MACOS_SLOT_ARGS] = {1, STATIC_ARGS_LIMIT},
+        [QCOM_MACOS_SLOT_DARWIN] = {64, 16 * MIB}
     };
-    const UINTN padding = offsetof(struct q8b_slot_header, padding);
-    if (!data || bytes != Q8B_SLOT_BYTES || !boot_log_equal(data, Q8B_SLOT_MAGIC, 8) ||
-        get32(data + 8) != 1 || get32(data + 12) != Q8B_SLOT_HEADER_BYTES || !get64(data + 16) ||
-        !boot_log_equal(data + 24, q8b_slot_build, 32) || get32(data + 56) != Q8B_SLOT_COUNT ||
-        get32(data + 60) || !zeroes(data + padding, Q8B_SLOT_HEADER_BYTES - padding))
+    const UINTN padding = offsetof(struct qcom_macos_slot_header, padding);
+    if (!data || bytes != QCOM_MACOS_SLOT_BYTES || !boot_log_equal(data, QCOM_MACOS_SLOT_MAGIC, 8) ||
+        get32(data + 8) != 1 || get32(data + 12) != QCOM_MACOS_SLOT_HEADER_BYTES || !get64(data + 16) ||
+        !boot_log_equal(data + 24, qcom_macos_slot_build, 32) || get32(data + 56) != QCOM_MACOS_SLOT_COUNT ||
+        get32(data + 60) || !zeroes(data + padding, QCOM_MACOS_SLOT_HEADER_BYTES - padding))
         return EFI_INVALID_PARAMETER;
 
-    struct q8b_slot_entry entries[Q8B_SLOT_COUNT];
-    __builtin_memcpy(entries, data + offsetof(struct q8b_slot_header, entries), sizeof entries);
-    UINTN next = Q8B_SLOT_HEADER_BYTES;
-    for (unsigned i = 0; i < Q8B_SLOT_COUNT; ++i) {
+    struct qcom_macos_slot_entry entries[QCOM_MACOS_SLOT_COUNT];
+    __builtin_memcpy(entries, data + offsetof(struct qcom_macos_slot_header, entries), sizeof entries);
+    UINTN next = QCOM_MACOS_SLOT_HEADER_BYTES;
+    for (unsigned i = 0; i < QCOM_MACOS_SLOT_COUNT; ++i) {
         UINTN length = entries[i].bytes;
         if (entries[i].offset != next || length < limits[i].min || length > limits[i].max ||
             length > bytes - next) return EFI_INVALID_PARAMETER;
@@ -263,18 +263,18 @@ static EFI_STATUS inspect(const UINT8 *data, UINTN bytes, struct slot_view *view
         if (!zeroes(data + end, next - end)) return EFI_INVALID_PARAMETER;
     }
     if (!valid_runtime(view) || !zeroes(data + next, bytes - next)) return EFI_INVALID_PARAMETER;
-    for (unsigned i = 0; i < Q8B_SLOT_COUNT; ++i) {
+    for (unsigned i = 0; i < QCOM_MACOS_SLOT_COUNT; ++i) {
         UINT8 digest[32];
         nvme_digest(view->files[i].data, view->files[i].bytes, digest);
         if (!boot_log_equal(digest, entries[i].sha256, sizeof digest)) return EFI_DEVICE_ERROR;
     }
     view->payload.release = get64(data + 16);
-    __builtin_memcpy(view->payload.build, q8b_slot_build, sizeof q8b_slot_build);
+    __builtin_memcpy(view->payload.build, qcom_macos_slot_build, sizeof qcom_macos_slot_build);
     nvme_digest(data, bytes, view->payload.sha256);
     return EFI_SUCCESS;
 }
 
-EFI_STATUS q8b_slot_inspect(const void *data, UINTN bytes, struct q8b_slot_payload *out) {
+EFI_STATUS qcom_macos_slot_inspect(const void *data, UINTN bytes, struct qcom_macos_slot_payload *out) {
     if (!out) return EFI_INVALID_PARAMETER;
     struct slot_view view = {0};
     EFI_STATUS status = inspect(data, bytes, &view);
@@ -292,7 +292,7 @@ static EFI_STATUS slot_file(EFI_FILE_PROTOCOL *file, unsigned slot) {
     const EFI_FILE_INFO *info = &details.info;
     if (size > sizeof details || info->Size > size ||
         info->Size < offsetof(EFI_FILE_INFO, FileName) + sizeof names[0] ||
-        info->FileSize != Q8B_SLOT_BYTES || info->PhysicalSize != Q8B_SLOT_BYTES ||
+        info->FileSize != QCOM_MACOS_SLOT_BYTES || info->PhysicalSize != QCOM_MACOS_SLOT_BYTES ||
         (info->Attribute & EFI_FILE_DIRECTORY)) return EFI_INVALID_PARAMETER;
     const CHAR16 *name = (const CHAR16 *)(details.bytes + offsetof(EFI_FILE_INFO, FileName));
     for (UINTN i = 0; i < sizeof names[0] / sizeof(CHAR16); ++i) {
@@ -316,8 +316,8 @@ static EFI_STATUS allocate(EFI_BOOT_SERVICES *bs, UINTN bytes, void **out) {
  * calling any code from the slot. The caller owns the single pool on success. */
 static EFI_STATUS read_slot(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs,
                             unsigned slot, struct slot_view *view, void **pool) {
-    static const CHAR16 *const paths[] = {Q8B_SLOT0_PATH, Q8B_SLOT1_PATH};
-    if (!bs || !fs || slot > Q8B_SLOT_B) return EFI_INVALID_PARAMETER;
+    static const CHAR16 *const paths[] = {QCOM_MACOS_SLOT0_PATH, QCOM_MACOS_SLOT1_PATH};
+    if (!bs || !fs || slot > QCOM_MACOS_SLOT_B) return EFI_INVALID_PARAMETER;
     if (!bs->AllocatePool || !bs->FreePool || !fs->OpenVolume) return EFI_UNSUPPORTED;
     EFI_FILE_PROTOCOL *root = NULL, *file = NULL;
     EFI_STATUS status = fs->OpenVolume(fs, &root);
@@ -327,8 +327,8 @@ static EFI_STATUS read_slot(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOC
     if (!status && (!file || !file->Close)) status = EFI_DEVICE_ERROR;
     if (!status) status = slot_file(file, slot);
     void *data = NULL;
-    if (!status) status = allocate(bs, Q8B_SLOT_BYTES, &data);
-    for (UINTN offset = 0; !status && offset < Q8B_SLOT_BYTES; offset += MIB) {
+    if (!status) status = allocate(bs, QCOM_MACOS_SLOT_BYTES, &data);
+    for (UINTN offset = 0; !status && offset < QCOM_MACOS_SLOT_BYTES; offset += MIB) {
         UINTN count = MIB;
         status = file->Read(file, &count, (UINT8 *)data + offset);
         if (!status && count != MIB) status = EFI_DEVICE_ERROR;
@@ -339,7 +339,7 @@ static EFI_STATUS read_slot(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOC
     }
     EFI_STATUS closed = root->Close(root);
     if (!status) status = closed;
-    if (!status) status = inspect(data, Q8B_SLOT_BYTES, view);
+    if (!status) status = inspect(data, QCOM_MACOS_SLOT_BYTES, view);
     if (status) {
         if (data) bs->FreePool(data);
         return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
@@ -348,8 +348,8 @@ static EFI_STATUS read_slot(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOC
     return EFI_SUCCESS;
 }
 
-EFI_STATUS q8b_slot_read(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs,
-                         unsigned slot, struct q8b_slot_payload *out) {
+EFI_STATUS qcom_macos_slot_read(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs,
+                         unsigned slot, struct qcom_macos_slot_payload *out) {
     if (!out) return EFI_INVALID_PARAMETER;
     struct slot_view view = {0};
     void *pool = NULL;
@@ -360,11 +360,11 @@ EFI_STATUS q8b_slot_read(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL 
     return EFI_SUCCESS;
 }
 
-EFI_STATUS q8b_slot_verify(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs,
-                           unsigned slot, const struct q8b_slot_payload *expected) {
+EFI_STATUS qcom_macos_slot_verify(EFI_BOOT_SERVICES *bs, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs,
+                           unsigned slot, const struct qcom_macos_slot_payload *expected) {
     if (!expected) return EFI_INVALID_PARAMETER;
-    struct q8b_slot_payload actual;
-    EFI_STATUS status = q8b_slot_read(bs, fs, slot, &actual);
+    struct qcom_macos_slot_payload actual;
+    EFI_STATUS status = qcom_macos_slot_read(bs, fs, slot, &actual);
     if (status) return status;
     return boot_log_equal(&actual, expected, sizeof actual) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }
@@ -387,7 +387,7 @@ static EFI_STATUS check_source(EFI_BOOT_SERVICES *bs, EFI_HANDLE image,
     if (source != fs || !boot_log_path(bs, loaded->DeviceHandle, &esp) ||
         !boot_log_namespace(&esp, &media) || media.nsid != nsid ||
         esp.hd->PartitionNumber != 1 ||
-        !boot_log_equal(esp.hd->Signature, &q8b_full[Q8B_EFI].unique, sizeof(EFI_GUID)))
+        !boot_log_equal(esp.hd->Signature, &qcom_macos_full[QCOM_MACOS_EFI].unique, sizeof(EFI_GUID)))
         return EFI_UNSUPPORTED;
     return EFI_SUCCESS;
 }
@@ -399,8 +399,8 @@ static UINT64 counter_seconds(void) {
     __asm__ volatile("isb\n\tmrs %0, CNTPCT_EL0" : "=r"(ticks) :: "memory");
     if (!frequency || frequency > UINT32_MAX) return UINT64_MAX;
     return ticks / frequency;
-#elif defined(Q8B_SLOT_TEST_SECONDS) && __STDC_HOSTED__
-    return Q8B_SLOT_TEST_SECONDS;
+#elif defined(QCOM_MACOS_SLOT_TEST_SECONDS) && __STDC_HOSTED__
+    return QCOM_MACOS_SLOT_TEST_SECONDS;
 #else
     return UINT64_MAX;
 #endif
@@ -434,7 +434,7 @@ static CHAR16 *append_hex(CHAR16 *cursor, const char *prefix, UINT64 value, unsi
 
 static void boot_args(CHAR16 *args, const struct slot_view *view, UINT32 nsid,
                       UINT64 attempt, EFI_RUNTIME_SERVICES *rt) {
-    const struct slot_input *input = &view->files[Q8B_SLOT_ARGS];
+    const struct slot_input *input = &view->files[QCOM_MACOS_SLOT_ARGS];
     UINTN prefix = view->selector;
     UINTN tail = prefix + sizeof(AUTO_DISK) - 1;
     if (!nsid) {
@@ -459,20 +459,20 @@ static void boot_args(CHAR16 *args, const struct slot_view *view, UINT32 nsid,
 /* kernel_volume frees each file separately on Close. Insert the property
  * while copying the tree, so the verified slot itself is never edited. */
 static EFI_STATUS copy_files(struct kernel_volume *volume, const struct slot_view *view,
-                             const struct q8b_slot_handoff *handoff) {
+                             const struct qcom_macos_slot_handoff *handoff) {
     struct kernel_file *files[] = {
         &volume->kernel, &volume->adt, &volume->vroot, &volume->trust, &volume->addon
     };
     EFI_BOOT_SERVICES *bs = volume->bs;
-    for (unsigned i = 0; i < Q8B_SLOT_ARGS; ++i) {
+    for (unsigned i = 0; i < QCOM_MACOS_SLOT_ARGS; ++i) {
         const struct slot_input *input = &view->files[i];
         struct kernel_file *file = files[i];
-        file->length = input->bytes + (i == Q8B_SLOT_ADT ? HANDOFF_BYTES : 0);
+        file->length = input->bytes + (i == QCOM_MACOS_SLOT_ADT ? HANDOFF_BYTES : 0);
         void *buffer = NULL;
         EFI_STATUS status = allocate(bs, file->length, &buffer);
         if (status) return status;
         file->data = buffer;
-        if (i != Q8B_SLOT_ADT) {
+        if (i != QCOM_MACOS_SLOT_ADT) {
             bs->CopyMem(buffer, input->data, input->bytes);
             continue;
         }
@@ -482,7 +482,7 @@ static EFI_STATUS copy_files(struct kernel_volume *volume, const struct slot_vie
         bs->CopyMem(buffer, input->data, view->insert);
         bs->CopyMem(file->data + view->chosen, &count, sizeof count);
         bs->SetMem(property, 32, 0);
-        bs->CopyMem(property, Q8B_SLOT_PROPERTY, sizeof Q8B_SLOT_PROPERTY);
+        bs->CopyMem(property, QCOM_MACOS_SLOT_PROPERTY, sizeof QCOM_MACOS_SLOT_PROPERTY);
         bs->CopyMem(property + 32, &length, sizeof length);
         bs->CopyMem(property + ADT_PROPERTY, handoff, length);
         bs->CopyMem(property + HANDOFF_BYTES, input->data + view->insert, input->bytes - view->insert);
@@ -511,27 +511,27 @@ static EFI_STATUS start_driver(struct slot_runtime *run) {
     if (status) return status;
     if (!run->volume.handle) return EFI_DEVICE_ERROR;
     UNIXNU_LOADER_BOOT_REQUEST request = {
-        .Volume = run->volume.handle, .KernelPath = Q8B_KERNEL_PATH, .BootArgs = run->args
+        .Volume = run->volume.handle, .KernelPath = QCOM_MACOS_KERNEL_PATH, .BootArgs = run->args
     };
     status = loader->Boot(loader, &request);
     return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
 }
 
-EFI_STATUS q8b_slot_boot(EFI_SYSTEM_TABLE *system, EFI_HANDLE image,
+EFI_STATUS qcom_macos_slot_boot(EFI_SYSTEM_TABLE *system, EFI_HANDLE image,
                          EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs,
-                         const struct q8b_slot_binding *binding,
-                         const struct q8b_slot_choice *choice, UINT32 nsid, UINT64 boot_attempt) {
+                         const struct qcom_macos_slot_binding *binding,
+                         const struct qcom_macos_slot_choice *choice, UINT32 nsid, UINT64 boot_attempt) {
     if (!system || !system->BootServices || !image || !fs || !binding || !choice ||
-        choice->slot > Q8B_SLOT_B || nsid == UINT32_MAX || !boot_attempt ||
+        choice->slot > QCOM_MACOS_SLOT_B || nsid == UINT32_MAX || !boot_attempt ||
         (choice->attempt && choice->attempt != boot_attempt) ||
         !binding->installation || !binding->log_first_4k || zeroes(binding->device, 32) ||
-        zeroes(binding->disk, 32) || !boot_log_equal(binding->build, q8b_slot_build, 32))
+        zeroes(binding->disk, 32) || !boot_log_equal(binding->build, qcom_macos_slot_build, 32))
         return EFI_INVALID_PARAMETER;
     EFI_BOOT_SERVICES *bs = system->BootServices;
     if (!bs->HandleProtocol || !bs->AllocatePool || !bs->FreePool || !bs->CopyMem || !bs->SetMem ||
         !bs->LoadImage || !bs->StartImage || !bs->UnloadImage ||
         !bs->InstallProtocolInterface || !bs->UninstallProtocolInterface) return EFI_UNSUPPORTED;
-    const struct q8b_slot_handoff handoff = {.binding = *binding, .boot = *choice};
+    const struct qcom_macos_slot_handoff handoff = {.binding = *binding, .boot = *choice};
     EFI_STATUS status = check_source(bs, image, fs, nsid);
     if (status) return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
     struct slot_view view = {0};
@@ -554,7 +554,7 @@ EFI_STATUS q8b_slot_boot(EFI_SYSTEM_TABLE *system, EFI_HANDLE image,
     status = copy_files(&run->volume, &view, &handoff);
     if (!status) {
         boot_args(run->args, &view, nsid, boot_attempt, system->RuntimeServices);
-        const struct slot_input *driver = &view.files[Q8B_SLOT_DARWIN];
+        const struct slot_input *driver = &view.files[QCOM_MACOS_SLOT_DARWIN];
         status = bs->LoadImage(FALSE, image, NULL, (void *)driver->data, driver->bytes, &run->driver);
         if (!status && !run->driver) status = EFI_DEVICE_ERROR;
     }

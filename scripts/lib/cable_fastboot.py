@@ -107,15 +107,15 @@ def start_ram(application: Path, manifest: Path | None, *, location=None, dry_ru
     elif location is not None:
         raise ValueError("An EDL location requires a Q8B RAM boot manifest")
     elif dry_run:
-        print("[plan] Attach to a running Q8BRamFastboot.efi over USB (no EDL launch)")
+        print("[plan] Attach to a running RadxaQ8BRamFastboot.efi over USB (no EDL launch)")
     elif sys.platform in ("darwin", "linux") and not _usb_target(_binary()):
-        import q8b_edl
-        if any(pid == 0x9008 for pid, _, _ in q8b_edl._usb_devices()):
+        import qcom_macos_edl
+        if any(pid == 0x9008 for pid, _, _ in qcom_macos_edl._usb_devices()):
             raise ValueError("当前为 EDL 9008。内存引导需要 --ram-manifest 和 Q8B 厂商无盘启动包。"
-                             "已有 UEFI 启动介质时，可先运行 Q8BRamFastboot.efi。")
+                             "已有 UEFI 启动介质时，可先运行 RadxaQ8BRamFastboot.efi。")
     if dry_run:
         return None
-    print("[Fastboot] Waiting for Q8BRamFastboot.efi over USB…", flush=True)
+    print("[Fastboot] Waiting for RadxaQ8BRamFastboot.efi over USB…", flush=True)
     device = _connect("ram")
     _expect(device, "is-userspace", "no")
     print("[Fastboot] Q8B RAM service connected", flush=True)
@@ -232,7 +232,7 @@ def transfer(system: Path | SystemReader, index: Path, *, storage: str, session:
     start = int(_get(client, "Q8B-next"))
     if not 0 <= start <= COUNT:
         raise ValueError("Invalid System writer progress")
-    with tempfile.TemporaryDirectory(prefix="q8b-fastboot-", dir=index.parent) as directory:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-fastboot-", dir=index.parent) as directory:
         client = _send_image(client, image, digests, "System", Path(directory), session, start=start)
     _expect(client, "Q8B-next", str(COUNT))
     _run(client, "reboot")

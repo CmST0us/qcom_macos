@@ -66,7 +66,7 @@ def mock_driver(work, runtime):
     sizes = ",".join(str(runtime[name]["bytes"]) for name in RUNTIME_FILES[1:])
     subprocess.run([clang, "--target=aarch64-unknown-windows", "-ffreestanding", "-fno-stack-protector",
                     "-fno-builtin", "-fshort-wchar", "-O2", "-Wall", "-Wextra", "-Werror",
-                    f"-DQ8B_RELEASE_SIZES={sizes}", "-c", source, "-o", "driver.obj"], cwd=work, check=True)
+                    f"-DQCOM_MACOS_RELEASE_SIZES={sizes}", "-c", source, "-o", "driver.obj"], cwd=work, check=True)
     subprocess.run([linker, "/subsystem:efi_boot_service_driver", "/entry:efi_main", "/nodefaultlib",
                     "/opt:ref", "/timestamp:0", "/out:DARWIN.EFI", "driver.obj"], cwd=work, check=True)
     return (work / "DARWIN.EFI").read_bytes()
@@ -242,7 +242,7 @@ def verify(work, bios, loader, release, data, revision, layout, runs):
         recovery.check_zero(disk, EFI, SYSTEM)
     progress(f"Erased all {BOOT_BYTES} EFI bytes, starting repair")
     with recovery.boot(work, bios, image, target) as ui:
-        ui.menu(provision.INSTALLED, "Q8B installation detected")
+        ui.menu(provision.INSTALLED, "QcomMacos installation detected")
         ui.repair()
         ui.result(writes=boot_writes)
     check_disk(path, layout, metadata, data_sha=data_sha)
@@ -252,7 +252,7 @@ def verify(work, bios, loader, release, data, revision, layout, runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recovery", type=Path, help="Q8BRecoveryTest.efi built with Q8B_RECOVERY_FULL_TEST=1")
+    parser.add_argument("recovery", type=Path, help="QcomMacosRecoveryTest.efi built with QCOM_MACOS_RECOVERY_FULL_TEST=1")
     parser.add_argument("release", type=Path, help="Directory containing the Recovery image, release.json and SHA256SUMS")
     parser.add_argument("data", type=Path, help="Validated blank macos-data.simg (e.g. 513 MiB expanded)")
     args = parser.parse_args()
@@ -262,7 +262,7 @@ def main():
     with _open_input(args.recovery, loader_revision) as stream:
         loader = stream.read()
     if ZERO_HASH in loader:
-        parser.error("Q8B_RECOVERY_ZERO_FIXTURE detected. Rebuild with Q8B_RECOVERY_FULL_TEST=1")
+        parser.error("QCOM_MACOS_RECOVERY_ZERO_FIXTURE detected. Rebuild with QCOM_MACOS_RECOVERY_FULL_TEST=1")
     data = args.data.resolve(strict=True)
     revision = _revision(data)
     layout, runs = target_layout(data, revision)
@@ -270,9 +270,9 @@ def main():
     bios = str(Path(bios).resolve(strict=True))
     directory = args.release.resolve(strict=True)
     # Keep the shared harness's QMP socket name short even with a long TMPDIR.
-    with tempfile.TemporaryDirectory(prefix="q8b-release-") as folder, chdir(folder):
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-release-") as folder, chdir(folder):
         os.environ["TMPDIR"] = folder
-        os.environ["Q8B_RECOVERY_FULL_TEST"] = "1"
+        os.environ["QCOM_MACOS_RECOVERY_FULL_TEST"] = "1"
         required = layout.sector_count * layout.sector_size + (64 << 20)
         if shutil.disk_usage(folder).free < required:
             raise OSError(f"Need {required} free bytes for J3 and QEMU variables")

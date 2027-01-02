@@ -10,7 +10,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
 import build_cli
-import q8b_edl
+import qcom_macos_edl
 import storage_firehose
 
 
@@ -28,7 +28,7 @@ class NvmeTransportTests(unittest.TestCase):
         self.source.write_bytes(bytes(4096))
         for key, value in (("_LOCK", self.work / "lock"), ("_run", self.command),
                            ("_usb_devices", lambda: [(0x9008, self.port, self.instance)])):
-            mock = patch.object(q8b_edl, key, value)
+            mock = patch.object(qcom_macos_edl, key, value)
             mock.start()
             self.addCleanup(mock.stop)
 
@@ -76,12 +76,12 @@ class NvmeTransportTests(unittest.TestCase):
                              ("total_blocks", 1_953_525_169)):
             with self.subTest(field=field), self.session() as session:
                 session.probe(self.work)
-                with patch.dict(self.info, {field: value}), self.assertRaises(q8b_edl.FirehoseError):
+                with patch.dict(self.info, {field: value}), self.assertRaises(qcom_macos_edl.FirehoseError):
                     session.write(0, self.source)
         self.assertNotIn("write-sector", self.calls)
 
     def test_write_binds_the_opened_source_to_the_file_before_probe(self):
-        write = q8b_edl.FirehoseSession.write
+        write = qcom_macos_edl.FirehoseSession.write
 
         def replace():
             other = self.work / "replacement"
@@ -107,8 +107,8 @@ class NvmeTransportTests(unittest.TestCase):
             with self.subTest(when=when), self.session() as session:
                 self.calls.clear()
                 session.probe(self.work)
-                with patch.object(q8b_edl, "_run", probe), patch.object(q8b_edl.FirehoseSession, "write", before_open):
-                    with self.assertRaises(q8b_edl.FirehoseError):
+                with patch.object(qcom_macos_edl, "_run", probe), patch.object(qcom_macos_edl.FirehoseSession, "write", before_open):
+                    with self.assertRaises(qcom_macos_edl.FirehoseError):
                         session.write(1, self.source)
                 self.assertEqual(self.calls, ["read-sector", "read-sector"])
 
@@ -124,23 +124,23 @@ class NvmeTransportTests(unittest.TestCase):
             with self.subTest(change=change), self.session() as session:
                 session.probe(self.work)
                 command = self.command if change else short_read
-                with patch.dict(self.info, change), patch.object(q8b_edl, "_run", command):
-                    with self.assertRaises(q8b_edl.FirehoseError):
+                with patch.dict(self.info, change), patch.object(qcom_macos_edl, "_run", command):
+                    with self.assertRaises(qcom_macos_edl.FirehoseError):
                         session.read(1, 1, dest)
                 self.assertFalse(dest.exists())
-                with self.assertRaises(q8b_edl.FirehoseError):
+                with self.assertRaises(qcom_macos_edl.FirehoseError):
                     session.write(1, self.source)
         self.assertNotIn("write-sector", self.calls)
 
     def test_port_change_or_missing_serial(self):
-        with self.assertRaisesRegex(q8b_edl.FirehoseError, "USB connection changed"), self.session() as session:
+        with self.assertRaisesRegex(qcom_macos_edl.FirehoseError, "USB connection changed"), self.session() as session:
             session.probe(self.work)
             self.instance += 1
             session.write(1, self.source)
         self.info["serial_num"] = 0
         with self.session() as session:
             self.assertIsNone(session.probe(self.work).serial)
-            with self.assertRaises(q8b_edl.FirehoseError):
+            with self.assertRaises(qcom_macos_edl.FirehoseError):
                 session.write(0, self.source)
         self.assertNotIn("write-sector", self.calls)
 
@@ -150,16 +150,16 @@ class NvmeTransportTests(unittest.TestCase):
             session.probe(self.work)
             with self.assertRaises(ValueError):
                 session.read(0xffffffff, 2, self.work / "outside")
-            with self.assertRaises(q8b_edl.FirehoseError):
+            with self.assertRaises(qcom_macos_edl.FirehoseError):
                 session.write(1, self.source)
         self.assertNotIn("write-sector", self.calls)
         self.ack = False
-        with self.session() as session, self.assertRaises(q8b_edl.FirehoseError):
+        with self.session() as session, self.assertRaises(qcom_macos_edl.FirehoseError):
             session.probe(self.work)
         self.ack = True
         trace = self.command([None] * 3 + ["--memory", "Nvme", "--slot", "0"] + [None] * 6 +
                              ["read-sector", "0", "1", self.work / "fake", "--lun", "0"], 1)
-        with self.assertRaises(q8b_edl.FirehoseError):
+        with self.assertRaises(qcom_macos_edl.FirehoseError):
             storage_firehose._nvme_receipt(trace + b"Failed to get the block size for the namespace 1\n", 0, 1, False)
 
     def test_commands_keep_probe_and_deployment_separate(self):

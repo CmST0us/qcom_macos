@@ -55,11 +55,11 @@ class PublicationTests(unittest.TestCase):
         self.sha = edl.sha256_file(self.image)
         self.media = self.out / f"macos-system-{self.sha}.simg.xz"
         self.index = self.media.with_suffix(".json")
-        self.zip = self.out / "qcom_macos-radxa_q8b-installer.zip"
+        self.zip = self.out / "QcomMacos-Installer.zip"
 
     def bundle(self, *flags):
-        config = ROOT / "configs/q8b_macos27_edl_standalone_defconfig"
-        small = dict(edl.image_config(config, 0), Q8B_EFI_LAST_LBA="256")
+        config = ROOT / "configs/radxa_q8b_macos27_edl_standalone_defconfig"
+        small = dict(edl.image_config(config, 0), QCOM_MACOS_EFI_LAST_LBA="256")
         argv = ["mk_edl_bundle.py", "--config", str(config), "--esp-image", str(self.esp),
                 "--userdata-image", str(self.image), "--out-dir", str(self.release), *flags]
         with patch.object(edl, "image_config", return_value=small), \
@@ -103,7 +103,7 @@ class PublicationTests(unittest.TestCase):
         self.bundle()
         old = snapshot(self.release)
         config = edl.image_config(verifier.LEGACY_CONFIG, 3)
-        config["Q8B_EFI_LAST_LBA"] = config["Q8B_EFI_FIRST_LBA"]
+        config["QCOM_MACOS_EFI_LAST_LBA"] = config["QCOM_MACOS_EFI_FIRST_LBA"]
         self.image.write_bytes(b"SHNGROOT".ljust(24, b"\0") + b"OS".ljust(BLOCK - 24, b"\0"))
         storage = legacy_ufs.FULL.store()
         meta = dict(image=self.esp.name, layout_version=edl.LAYOUT_VERSION, bytes=BLOCK, sectors_4k=1, mib=0,
@@ -136,7 +136,8 @@ class PublicationTests(unittest.TestCase):
         self.index.write_text("{")
         old = snapshot(self.out)
         with patch.object(packer, "ROOT_BLOCKS", 1), redirect_stdout(io.StringIO()):
-            with patch.object(Path, "write_text", lambda path, text, **kw: path.write_bytes(b"{")), \
+            write = Path.write_bytes
+            with patch.object(Path, "write_bytes", lambda path, data: write(path, b"{")), \
                     self.assertRaisesRegex(OSError, "readback"):
                 packer.build(self.image, self.out, self.sha, 1)
             self.assertEqual(snapshot(self.out), old)

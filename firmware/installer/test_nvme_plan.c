@@ -118,6 +118,8 @@ static void test_common(void) {
     CHECK(!valid());
     header.mode = 3;
     CHECK(!valid());
+    header.mode = 4;
+    CHECK(!valid());
     header = original;
     header.count = 0;
     CHECK(!valid());
@@ -242,7 +244,8 @@ static void test_limits(uint32_t sector) {
 
 static void test_v2(uint32_t medium, uint32_t sector, uint64_t sectors) {
     const uint32_t scale = PAGE / sector;
-    for (uint32_t mode = 1; mode <= 3; ++mode) {
+    CHECK(NVME_PLAN_RESET == 4);
+    for (uint32_t mode = 1; mode <= 4; ++mode) {
         build_records(mode, sector, sectors, 0, 0, 1);
         struct nvme_plan_header_v2 h = {
             .magic = {'Q', '8', 'B', 'I', 'N', 'S', '0', '2'},
@@ -264,7 +267,7 @@ static void test_v2(uint32_t medium, uint32_t sector, uint64_t sectors) {
         h.layout_version = 2;
         CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
         h.layout_version = 3;
-        h.mode = 4;
+        h.mode = 5;
         CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
         h.mode = mode;
         --h.commit;
@@ -280,6 +283,9 @@ static void test_v2(uint32_t medium, uint32_t sector, uint64_t sectors) {
         CHECK(nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
         if (mode == 1) {
             CHECK(h.commit == 2100 && h.count == 2166 && !valid());
+            h.mode = NVME_PLAN_RESET;
+            CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
+            h.mode = mode;
             const struct nvme_part transaction = parts[ROOT_PARTS];
             parts[ROOT_PARTS].lba += scale;
             CHECK(!nvme_plan_v2_valid(&h, parts, medium, sector, sectors));
@@ -337,6 +343,6 @@ int main(void) {
     h.sector_count = (UINT64_C(1) << 32) + 1;
     build(2, h.sector_size, h.sector_count, 0, 0);
     CHECK(!nvme_plan_v2_valid(&h, parts, 1, h.sector_size, h.sector_count));
-    puts("J3 V1 and storage V2: install, update, repair and native LBA limits passed");
+    puts("J3 V1 and storage V2: install, update, repair, reset and native LBA limits passed");
     return 0;
 }

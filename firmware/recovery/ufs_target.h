@@ -1,14 +1,14 @@
 /* Q8B UFS whole-device selection. A path names an LU, while the controller
  * protocol supplies the serial payload also read by ShengUfs after handoff. */
-#ifndef Q8B_RECOVERY_UFS_TARGET_H
-#define Q8B_RECOVERY_UFS_TARGET_H
+#ifndef QCOM_MACOS_RECOVERY_UFS_TARGET_H
+#define QCOM_MACOS_RECOVERY_UFS_TARGET_H
 
 #include "../installer/nvme_install.h"
 #include "storage.h"
 
 /* edk2-porting/edk2-msm, GPLDrivers/Include/Library/BootSlotLib/EFICardInfo.h.
  * Only the read-only first method of the Qualcomm CardInfo ABI is used. */
-struct q8b_card_info {
+struct radxa_q8b_card_info {
     UINT16 manufacturer, oem;
     UINT8 date[8], serial[252];
     UINT32 serial_bytes;
@@ -16,16 +16,16 @@ struct q8b_card_info {
     UINT32 rpmb_bytes, reliable_count;
     UINT8 type[4];
 };
-struct q8b_card_protocol {
+struct radxa_q8b_card_protocol {
     UINT64 revision;
-    EFI_STATUS (*get)(struct q8b_card_protocol *, struct q8b_card_info *);
+    EFI_STATUS (*get)(struct radxa_q8b_card_protocol *, struct radxa_q8b_card_info *);
 };
-_Static_assert(offsetof(struct q8b_card_info, serial_bytes) == 264 &&
-               offsetof(struct q8b_card_info, type) == 308, "Qualcomm CardInfo ABI");
+_Static_assert(offsetof(struct radxa_q8b_card_info, serial_bytes) == 264 &&
+               offsetof(struct radxa_q8b_card_info, type) == 308, "Qualcomm CardInfo ABI");
 
 /* MdePkg/Include/Protocol/UfsDeviceConfig.h, UEFI UFS Device Config. */
-struct q8b_ufs_config {
-    EFI_STATUS (*descriptor)(struct q8b_ufs_config *, BOOLEAN, UINT8, UINT8, UINT8, UINT8 *, UINT32 *);
+struct qcom_macos_ufs_config {
+    EFI_STATUS (*descriptor)(struct qcom_macos_ufs_config *, BOOLEAN, UINT8, UINT8, UINT8, UINT8 *, UINT32 *);
 };
 
 static inline int recovery_ufs_lun0(const struct boot_log_partition *target) {
@@ -43,10 +43,10 @@ static inline int recovery_ufs_lun0(const struct boot_log_partition *target) {
 
 /* The standard protocol can live on the parent of a UFS(0,0) node.
  * Never use an arbitrary controller from the handle database. */
-static inline struct q8b_ufs_config *recovery_ufs_config(EFI_BOOT_SERVICES *bs,
+static inline struct qcom_macos_ufs_config *recovery_ufs_config(EFI_BOOT_SERVICES *bs,
                                                         const struct boot_log_partition *target) {
     EFI_GUID guid = {0xb81bfab0, 0x0eb3, 0x4cf9, {0x84,0x65,0x7f,0xa9,0x86,0x36,0x16,0x64}};
-    struct q8b_ufs_config *config = NULL;
+    struct qcom_macos_ufs_config *config = NULL;
     if (!bs->HandleProtocol(target->handle, &guid, (void **)&config)) return config;
     if (target->parent_bytes != sizeof(EFI_DEVICE_PATH_PROTOCOL) + sizeof(EFI_GUID) + 6) return NULL;
     EFI_HANDLE *handles = NULL, match = NULL;
@@ -79,7 +79,7 @@ static inline int recovery_serial_digest(const UINT8 *payload, UINT32 length, UI
 
 static inline EFI_STATUS recovery_ufs_identify(EFI_BOOT_SERVICES *bs, const struct boot_log_partition *target,
                                               UINT8 digest[32], CHAR16 model[41]) {
-    struct q8b_ufs_config *config = recovery_ufs_config(bs, target);
+    struct qcom_macos_ufs_config *config = recovery_ufs_config(bs, target);
     __builtin_memcpy(model, u"UFS LUN 0", sizeof(u"UFS LUN 0"));
     if (config && config->descriptor) {
         UINT8 bytes[255] = {0};
@@ -97,10 +97,10 @@ static inline EFI_STATUS recovery_ufs_identify(EFI_BOOT_SERVICES *bs, const stru
         return ok ? EFI_SUCCESS : EFI_DEVICE_ERROR;
     }
     EFI_GUID guid = {0x85c1f7d2, 0xbce6, 0x4f31, {0x8f,0x4d,0xd3,0x7e,0x03,0xd0,0x5e,0xaa}};
-    struct q8b_card_protocol *card = NULL;
+    struct radxa_q8b_card_protocol *card = NULL;
     if (bs->HandleProtocol(target->handle, &guid, (void **)&card) || !card || !card->get)
         return EFI_UNSUPPORTED;
-    struct q8b_card_info info = {0};
+    struct radxa_q8b_card_info info = {0};
     EFI_STATUS result = card->get(card, &info);
     if (!result) {
         UINT32 length = info.serial_bytes;

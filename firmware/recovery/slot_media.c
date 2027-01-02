@@ -13,7 +13,7 @@ struct update_index {
 _Static_assert(sizeof(struct update_index) == 80, "Q8BUPD01 index");
 
 static EFI_STATUS open_slots(EFI_SYSTEM_TABLE *system, const struct recovery_io *io,
-                             struct q8b_slot_manager **out) {
+                             struct qcom_macos_slot_manager **out) {
     EFI_BOOT_SERVICES *bs = system->BootServices;
     struct boot_log_partition target;
     if (!boot_log_device(bs, io->target, &target) || target.hd) return EFI_UNSUPPORTED;
@@ -35,7 +35,7 @@ static EFI_STATUS open_slots(EFI_SYSTEM_TABLE *system, const struct recovery_io 
     }
     bs->FreePool(handles);
     if (!esp) return EFI_NOT_FOUND;
-    return q8b_slot_manager_open_existing(system, esp, out);
+    return qcom_macos_slot_manager_open_existing(system, esp, out);
 }
 
 static int read_index(EFI_FILE_PROTOCOL *source, const UINT8 boot_index[32], struct update_index *index) {
@@ -66,26 +66,26 @@ EFI_STATUS recovery_boot_preflight(EFI_SYSTEM_TABLE *system, const struct recove
     if (status) return status;
     struct update_index index;
     if (!read_index(source, boot_index, &index)) return EFI_INVALID_PARAMETER;
-    if (!q8b_slot_manager_machine_ready(system) || !recovery_known_controller(io->identity)) {
+    if (!qcom_macos_slot_manager_machine_ready(system) || !recovery_known_controller(io->identity)) {
         system->ConOut->OutputString(system->ConOut, u"Recovery: A/B requires board and controller identity.\r\n");
         return EFI_UNSUPPORTED;
     }
     return EFI_SUCCESS;
 }
 
-void recovery_probe_slots(EFI_SYSTEM_TABLE *system, struct q8b_recovery_disk *disk,
+void recovery_probe_slots(EFI_SYSTEM_TABLE *system, struct qcom_macos_recovery_disk *disk,
                           const struct recovery_io *io, EFI_FILE_PROTOCOL *source,
                           const UINT8 boot_index[32]) {
-    struct q8b_slot_manager *manager = NULL;
+    struct qcom_macos_slot_manager *manager = NULL;
     if (!disk->installed || open_slots(system, io, &manager)) return;
-    struct q8b_slots *slots = q8b_slot_manager_slots(manager);
-    const struct q8b_slot_state *state = &slots->state;
+    struct qcom_macos_slots *slots = qcom_macos_slot_manager_slots(manager);
+    const struct qcom_macos_slot_state *state = &slots->state;
     disk->active_release = state->payload[state->stable].release;
-    disk->slots = *q8b_slot_manager_extents(manager);
-    disk->trial_pending = state->candidate != Q8B_SLOT_NONE;
+    disk->slots = *qcom_macos_slot_manager_extents(manager);
+    disk->trial_pending = state->candidate != QCOM_MACOS_SLOT_NONE;
     disk->slot_degraded = slots->degraded;
     nvme_digest(state, sizeof(*state), disk->state_sha);
-    if (state->candidate == Q8B_SLOT_NONE && !slots->degraded) {
+    if (state->candidate == QCOM_MACOS_SLOT_NONE && !slots->degraded) {
         disk->previous_release = state->payload[1 - state->stable].release;
         struct update_index index;
         if (read_index(source, boot_index, &index) && index.release != disk->active_release) {
@@ -93,47 +93,47 @@ void recovery_probe_slots(EFI_SYSTEM_TABLE *system, struct q8b_recovery_disk *di
             __builtin_memcpy(disk->update_sha, index.payload, sizeof(index.payload));
         }
     }
-    q8b_slot_manager_close(manager);
+    qcom_macos_slot_manager_close(manager);
 }
 
 struct approved_update {
-    struct q8b_slot_manager *manager;
-    const struct q8b_recovery_disk *disk;
+    struct qcom_macos_slot_manager *manager;
+    const struct qcom_macos_recovery_disk *disk;
     const struct recovery_io *io;
 };
 
 static EFI_STATUS write_candidate(void *context, unsigned slot, const void *data, UINTN bytes,
-                                   const struct q8b_slot_payload *payload) {
+                                   const struct qcom_macos_slot_payload *payload) {
     const struct approved_update *request = context;
     if (payload->release != request->disk->update_release ||
         !boot_log_equal(payload->sha256, request->disk->update_sha, sizeof(payload->sha256)))
         return EFI_INVALID_PARAMETER;
     EFI_STATUS status = request->io->revalidate(request->disk);
     if (status) return status;
-    return q8b_slot_manager_write(request->manager, slot, data, bytes, payload);
+    return qcom_macos_slot_manager_write(request->manager, slot, data, bytes, payload);
 }
 
-EFI_STATUS recovery_use_slots(EFI_SYSTEM_TABLE *system, const struct q8b_recovery_disk *disk,
+EFI_STATUS recovery_use_slots(EFI_SYSTEM_TABLE *system, const struct qcom_macos_recovery_disk *disk,
                               const struct recovery_io *io, EFI_FILE_PROTOCOL *source,
                               const UINT8 boot_index[32], UINT32 mode) {
-    struct q8b_slot_manager *manager = NULL;
+    struct qcom_macos_slot_manager *manager = NULL;
     EFI_STATUS status = open_slots(system, io, &manager);
     if (status) return status;
-    struct q8b_slots *slots = q8b_slot_manager_slots(manager);
-    const struct q8b_slot_state *state = &slots->state;
+    struct qcom_macos_slots *slots = qcom_macos_slot_manager_slots(manager);
+    const struct qcom_macos_slot_state *state = &slots->state;
     UINT8 digest[32];
     nvme_digest(state, sizeof(*state), digest);
     if (!disk->active_release || !boot_log_equal(digest, disk->state_sha, sizeof(digest))) {
         status = BOOT_LOG_MEDIA_CHANGED;
-    } else if (mode == Q8B_RECOVERY_CHECK) {
-        status = q8b_slot_manager_check(manager);
-    } else if (slots->degraded || state->candidate != Q8B_SLOT_NONE) {
+    } else if (mode == QCOM_MACOS_RECOVERY_CHECK) {
+        status = qcom_macos_slot_manager_check(manager);
+    } else if (slots->degraded || state->candidate != QCOM_MACOS_SLOT_NONE) {
         status = EFI_NOT_READY;
-    } else if (mode == Q8B_RECOVERY_REVERT_SLOT && disk->previous_release &&
+    } else if (mode == QCOM_MACOS_RECOVERY_REVERT_SLOT && disk->previous_release &&
                disk->previous_release == state->payload[1 - state->stable].release) {
         status = io->revalidate(disk);
         if (!status) status = recovery_slot_revert(slots);
-    } else if (mode == Q8B_RECOVERY_UPDATE_SLOT && disk->update_release) {
+    } else if (mode == QCOM_MACOS_RECOVERY_UPDATE_SLOT && disk->update_release) {
         struct update_index index;
         EFI_FILE_PROTOCOL *file = NULL;
         if (!read_index(source, boot_index, &index) || index.release != disk->update_release ||
@@ -151,6 +151,6 @@ EFI_STATUS recovery_use_slots(EFI_SYSTEM_TABLE *system, const struct q8b_recover
     } else {
         status = EFI_INVALID_PARAMETER;
     }
-    q8b_slot_manager_close(manager);
+    qcom_macos_slot_manager_close(manager);
     return status;
 }

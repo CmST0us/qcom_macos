@@ -26,7 +26,7 @@ check_cmd "llvm clang" "$(detect_llvm_clang || true)"
 check_cmd "lld-link" "$(detect_lld_link || true)"
 check_cmd "tla2tools.jar" "$(detect_tla2tools || true)"
 check_cmd "edk2-aarch64-code.fd" "$(detect_qemu_edk2 || true)"
-# The Linux builder sets Q8B_BACKEND=host for nested makes.
+# The Linux builder sets QCOM_MACOS_BACKEND=host for nested makes.
 if [ "$(uname -s)" = Darwin ]; then
   check_cmd "adb" "$(command -v adb || true)"
   check_cmd "xcode iphoneos sdk" "$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)"

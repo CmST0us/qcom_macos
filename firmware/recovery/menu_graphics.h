@@ -1,5 +1,5 @@
-#ifndef Q8B_RECOVERY_MENU_GRAPHICS_H
-#define Q8B_RECOVERY_MENU_GRAPHICS_H
+#ifndef QCOM_MACOS_RECOVERY_MENU_GRAPHICS_H
+#define QCOM_MACOS_RECOVERY_MENU_GRAPHICS_H
 
 #include "menu_efi.h"
 #include "menu_font.h"

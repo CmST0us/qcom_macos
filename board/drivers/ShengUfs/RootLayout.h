@@ -12,7 +12,7 @@ struct RootWindow {
 
 struct RootLayout {
   uint64_t userdataFirst, userdataLast;   // root partition only, inclusive 4096-byte LBAs on LUN 0
-  bool q8bV3;                             // SHNGROOT v2, a raw APFS container and a separate log
+  bool qcomMacosV3;                             // SHNGROOT v2, a raw APFS container and a separate log
   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
@@ -67,7 +67,7 @@ static bool rootEntryNamed (const uint8_t *entry, const char *name)
   return false;
 }
 
-namespace q8bV3 {
+namespace qcomMacosV3 {
 // The release fixes the ESP, System image and its guard. Data fills the
 // remaining aligned space before the log on the selected device.
 constexpr uint64_t kRootBlocks = 4297728;
@@ -237,10 +237,10 @@ static bool mirrorMatches (const uint8_t *header, uint8_t *entries)
          le64 (other + 72) == tableLba && !memcmp (header + 80, other + 80, 12) &&
          rootCrc32 (other, le32 (other + 12), true) == le32 (other + 16);
 }
-} // namespace q8bV3
+} // namespace qcomMacosV3
 
-#if __has_include(<Q8BRecoveryBuild.h>)
-#include "Q8BRecoveryStorage.h"
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+#include "QcomMacosRecoveryStorage.h"
 #endif
 
 // Validate the LUN 0 GPT before reading SHNGROOT. A damaged split layout must never
@@ -250,28 +250,28 @@ static bool findRootPartition (RootLayout *layout, const char **why)
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
   if (!gNvme.active ()) {
-    q8bV3::lunBlocks = hostLun0Blocks ();
-    if (q8bV3::lunBlocks < 3) {
+    qcomMacosV3::lunBlocks = hostLun0Blocks ();
+    if (qcomMacosV3::lunBlocks < 3) {
       *why = "UFS LUN 0 capacity or block size";
       return false;
     }
   }
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
   // Bind the old GPT as opaque bytes. EFI publishes the new layout only
   // after Recovery has sealed Data, so use the fixed System window here.
-  if (q8bRecovery::boot.attempt) {
-    if (!q8bRecovery::prepare (gScratch)) {
+  if (qcomMacosRecovery::boot.attempt) {
+    if (!qcomMacosRecovery::prepare (gScratch)) {
       *why = "Recovery transaction, disk identity or original GPT";
       return false;
     }
-    layout->q8bV3 = true;
-    layout->userdataFirst = q8bV3::kSystemFirst;
-    layout->userdataLast = q8bV3::kSystemLast;
+    layout->qcomMacosV3 = true;
+    layout->userdataFirst = qcomMacosV3::kSystemFirst;
+    layout->userdataLast = qcomMacosV3::kSystemLast;
     return true;
   }
 #endif
   if (gNvme.active ()) {
-    if (!q8bV3::readNvmeGpt (gScratch)) {
+    if (!qcomMacosV3::readNvmeGpt (gScratch)) {
       *why = "NVMe primary/backup GPT or namespace geometry";
       return false;
     }
@@ -280,9 +280,9 @@ static bool findRootPartition (RootLayout *layout, const char **why)
     layout->gptEntriesCrc = le32 (header + 88);
     layout->gptEntriesLba = 2;
     layout->gptEntryCount = 128;
-    layout->q8bV3 = true;
-    layout->userdataFirst = q8bV3::kSystemFirst;
-    layout->userdataLast = q8bV3::kSystemLast;
+    layout->qcomMacosV3 = true;
+    layout->userdataFirst = qcomMacosV3::kSystemFirst;
+    layout->userdataLast = qcomMacosV3::kSystemLast;
     return true;
   }
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
@@ -314,7 +314,7 @@ static bool findRootPartition (RootLayout *layout, const char **why)
   }
   uint32_t blocks = (count * 128 + 4095) / 4096;
   // This path uses READ(10), so reject geometry beyond its actual LBA range.
-  if (first < entriesLba + blocks || last < first || backup <= last || backup >= q8bV3::lunBlocks ||
+  if (first < entriesLba + blocks || last < first || backup <= last || backup >= qcomMacosV3::lunBlocks ||
       backup - last <= blocks) {
     *why = "GPT usable range";
     return false;
@@ -333,7 +333,7 @@ static bool findRootPartition (RootLayout *layout, const char **why)
   bool found = false, split = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
-    if (q8bV3::hasRole (entry)) split = true;
+    if (qcomMacosV3::hasRole (entry)) split = true;
     if (!rootEntryUsed (entry)) continue;
     uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);
     if (entryFirst < first || entryLast < entryFirst || entryLast > last) {
@@ -358,18 +358,18 @@ static bool findRootPartition (RootLayout *layout, const char **why)
     }
   }
   if (split) {
-    if (found || !q8bV3::matches (primary, gScratch)) {
+    if (found || !qcomMacosV3::matches (primary, gScratch)) {
       *why = "incomplete or mixed Q8B GPT";
       return false;
     }
-    layout->q8bV3 = true;
-    layout->userdataFirst = q8bV3::kSystemFirst;
-    layout->userdataLast = q8bV3::kSystemLast;
+    layout->qcomMacosV3 = true;
+    layout->userdataFirst = qcomMacosV3::kSystemFirst;
+    layout->userdataLast = qcomMacosV3::kSystemLast;
   } else if (!found) {
     *why = "no userdata partition";
     return false;
   }
-  if (!q8bV3::mirrorMatches (primary, gScratch)) {
+  if (!qcomMacosV3::mirrorMatches (primary, gScratch)) {
     *why = "Q8B backup GPT mismatch";
     return false;
   }
@@ -398,7 +398,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     layout->manifestStatus = 2;
     // Version 1 holds windows only. Version 2 adds data objects (flags 3, 4096-byte blocks), which are read
     // by the kernel and never published as block devices; a version 1 parser refuses such a manifest.
-    if ((version == 1 && !layout->q8bV3 && n && n <= 4) || (version == 2 && n && n <= 8)) {
+    if ((version == 1 && !layout->qcomMacosV3 && n && n <= 4) || (version == 2 && n && n <= 8)) {
       SHA256_CTX context;
       uint8_t digest[32];
       SHA256_Init (&context);
@@ -409,7 +409,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         uint64_t partitionBytes = (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
         layout->manifestStatus = 4;
         bool bounds = imageBytes >= 4096 && !(imageBytes & 4095) && imageBytes <= partitionBytes;
-        if (layout->q8bV3 && imageBytes != q8bV3::kRootBlocks * 4096) bounds = false;
+        if (layout->qcomMacosV3 && imageBytes != qcomMacosV3::kRootBlocks * 4096) bounds = false;
         for (uint32_t index = 0; index < n && bounds; index++) {
           const uint8_t *entry = gScratch + 24 + 128 * index;
           uint64_t offset = le64 (entry + 32), size = le64 (entry + 40);

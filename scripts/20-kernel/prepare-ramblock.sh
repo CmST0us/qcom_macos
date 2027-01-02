@@ -27,7 +27,7 @@ apply_patch() {
   patch -s -f --no-backup-if-mismatch -d "$dest" -p1 < "$patches/$1"
 }
 apply_patch init-empty.patch
-cp "$patches/Q8BRamTrial.h" "$patches/Q8BSnapshot.h" "$dest/"
+cp "$patches/QcomMacosRamTrial.h" "$patches/QcomMacosSnapshot.h" "$dest/"
 apply_patch ram-trial.patch
 apply_patch snapshot.patch
 apply_patch direct-store.patch
@@ -38,12 +38,12 @@ lz4="$THIRD_PARTY_DIR/lz4/lib"
 "${CC:-cc}" -O2 -c "$lz4/lz4.c" -o "$work/test-lz4.o"
 crypto=()
 if [[ "$(uname)" != Darwin ]]; then crypto=(-lcrypto); fi
-"${CXX:-c++}" -std=c++17 -O2 -I"$dest" -I"$lz4" "$BOARD_DIR/scripts/test_q8b_ram_trial.cpp" \
+"${CXX:-c++}" -std=c++17 -O2 -I"$dest" -I"$lz4" "$BOARD_DIR/scripts/test_qcom_macos_ram_trial.cpp" \
   "$work/test-lz4.o" ${crypto[@]+"${crypto[@]}"} -o "$work/test-ram-trial"
 "$work/test-ram-trial"
 
 # RamBlock owns a complete source tree. A file overlay would retain removed headers.
-"${Q8B_PYTHON:-python3}" -I -B - "$SCRIPTS_DIR/lib" "$work" <<'PY'
+"${QCOM_MACOS_PYTHON:-python3}" -I -B - "$SCRIPTS_DIR/lib" "$work" <<'PY'
 import os
 from pathlib import Path
 import sys

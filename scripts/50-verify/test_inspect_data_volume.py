@@ -55,13 +55,13 @@ class MetadataTests(unittest.TestCase):
         (nested / "plain").touch()
         (nested / "dangling").symlink_to("missing")
         (nested / "directory-link").symlink_to("../../..")
-        for name in ("Library/LaunchDaemons/org.unixnu.q8b.renderd.plist",
-                     "Library/GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd",
-                     "Library/PrivilegedHelperTools/q8b-account"):
+        for name in ("Library/LaunchDaemons/org.unixnu.QcomMacos.renderd.plist",
+                     "Library/GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/QcomMacosRender",
+                     "Library/PrivilegedHelperTools/QcomMacosUser"):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.touch()
-        (target.parent / "q8b-loginlog").symlink_to("q8b-account")
+        (target.parent / "QcomMacosLogin").symlink_to("QcomMacosUser")
         original = Path.iterdir
 
         def allowed(path):

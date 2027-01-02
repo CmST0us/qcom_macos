@@ -230,7 +230,7 @@ static void test_controllers(void) {
     expect(EFI_NOT_FOUND, 0, 0);
 }
 
-static void setup_q8b_path(void) {
+static void setup_qcom_macos_path(void) {
     setup();
     const UINT8 vendor[] = {0x66, 0x86, 0x07, 0xbb, 0xad, 0xc0, 0x1e, 0x41,
                             0x98, 0x18, 0x3a, 0xc5, 0xe7, 0x68, 0x0b, 0x47};
@@ -238,20 +238,20 @@ static void setup_q8b_path(void) {
     f.path_offset = offsetof(struct test_path, root);
 }
 
-static void test_q8b_controller_prefix(void) {
-    setup_q8b_path();
+static void test_qcom_macos_controller_prefix(void) {
+    setup_qcom_macos_path();
     expect(EFI_SUCCESS, 2, 307);
-    setup_q8b_path();
+    setup_qcom_macos_path();
     ++f.whole.vendor_guid[15];
     expect(EFI_NOT_FOUND, 0, 0);
-    setup_q8b_path();
+    setup_qcom_macos_path();
     ++f.target.hops[2][5];
     expect(EFI_NOT_FOUND, 0, 0);
-    setup_q8b_path();
+    setup_qcom_macos_path();
     ++f.whole.uid;
     ++f.target.uid;
     expect(EFI_NOT_FOUND, 0, 0);
-    setup_q8b_path();
+    setup_qcom_macos_path();
     f.peer = f.target;
     expect(EFI_UNSUPPORTED, 0, 0);
 }
@@ -311,7 +311,7 @@ static void test_installer(void) {
 
 static void test_shell(void) {
     struct nvme_shell_request request;
-    CHAR16 *args[] = {u"fs0:\\qcom_macos-installer.efi", u"ufs", u"install", u"10.0.2.15", u"10.0.2.2",
+    CHAR16 *args[] = {u"fs0:\\QcomMacos-Installer.efi", u"ufs", u"install", u"10.0.2.15", u"10.0.2.2",
                       u"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"};
     assert(!nvme_shell_parse(1, args, &request));
     assert(nvme_shell_parse(2, args, &request) && request.ufs && !request.mode && !request.legacy);
@@ -320,18 +320,23 @@ static void test_shell(void) {
     assert(request.board == args[3] && request.host == args[4] && request.digest == args[5]);
     args[2] = u"repair";
     assert(nvme_shell_parse(6, args, &request) && request.mode == NVME_PLAN_REPAIR);
+    args[2] = u"RESET";
+    assert(nvme_shell_parse(6, args, &request) && request.ufs && request.mode == NVME_PLAN_RESET);
     args[1] = u"nvme";
+    assert(nvme_shell_parse(6, args, &request) && !request.ufs && request.mode == NVME_PLAN_RESET);
     assert(nvme_shell_parse(2, args, &request) && !request.ufs && !request.mode && !request.legacy);
     args[2] = u"update";
     assert(nvme_shell_parse(6, args, &request) && !request.ufs && request.mode == NVME_PLAN_UPDATE);
     args[1] = u"ufs1";
     assert(!nvme_shell_parse(6, args, &request));
-    args[1] = u"qcom_macos-installer.efi";
+    args[1] = u"QcomMacos-Installer.efi";
     assert(!nvme_shell_parse(5, args + 1, &request));
     args[1] = u"FS0:\\EFI\\Q8BNVMEINSTALL.EFI";
     assert(nvme_shell_parse(1, args + 1, &request) && request.legacy && !request.ufs && !request.mode);
     assert(nvme_shell_parse(5, args + 1, &request) && request.legacy && request.mode == NVME_PLAN_UPDATE);
     args[2] = u"repair";
+    assert(!nvme_shell_parse(5, args + 1, &request));
+    args[2] = u"reset";
     assert(!nvme_shell_parse(5, args + 1, &request));
 }
 
@@ -439,7 +444,7 @@ int main(void) {
     test_installer();
     test_shell();
     test_controllers();
-    test_q8b_controller_prefix();
+    test_qcom_macos_controller_prefix();
     test_paths();
     test_services();
     test_replies();

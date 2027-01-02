@@ -1,48 +1,48 @@
-#ifndef Q8B_BOOT_LOG_READER_H
-#define Q8B_BOOT_LOG_READER_H
+#ifndef QCOM_MACOS_BOOT_LOG_READER_H
+#define QCOM_MACOS_BOOT_LOG_READER_H
 
 #include "../fastboot/fb_uefi_ext.h"
-#include "../../board/package/Q8BRecoveryTransaction.h"
+#include "../../board/package/QcomMacosRecoveryTransaction.h"
 
 /* The release GPT and the native UFS reader both allow 128 entries. */
-enum { BOOT_LOG_GPT_ENTRIES = 128, Q8B_ROOT_BLOCKS = 4297728 };
+enum { BOOT_LOG_GPT_ENTRIES = 128, QCOM_MACOS_ROOT_BLOCKS = 4297728 };
 
 /* Fixed image extents and identities. Zero denotes the variable Data length
  * or log start. Resolve both from the selected disk's native-sector edges. */
-enum { Q8B_EFI, Q8B_SYSTEM, Q8B_DATA, Q8B_LOG, Q8B_PARTITIONS };
-struct q8b_partition {
+enum { QCOM_MACOS_EFI, QCOM_MACOS_SYSTEM, QCOM_MACOS_DATA, QCOM_MACOS_LOG, QCOM_MACOS_PARTITIONS };
+struct qcom_macos_partition {
     const char *name;
     UINT32 first_4k, blocks_4k;
     EFI_GUID type, unique;
 };
 
-static const struct q8b_partition q8b_full[Q8B_PARTITIONS] = {
-    [Q8B_EFI] = {
+static const struct qcom_macos_partition qcom_macos_full[QCOM_MACOS_PARTITIONS] = {
+    [QCOM_MACOS_EFI] = {
         "efi", 256, 131072,
         {0xc12a7328, 0xf81f, 0x11d2, {0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b}},
         {0xb8a21cc3, 0xff53, 0x4af4, {0xad, 0xb3, 0x67, 0x24, 0x15, 0xb8, 0xdb, 0xda}}
     },
-    [Q8B_SYSTEM] = {
-        "macos-system", 131328, Q8B_ROOT_BLOCKS + 1024,
+    [QCOM_MACOS_SYSTEM] = {
+        "macos-system", 131328, QCOM_MACOS_ROOT_BLOCKS + 1024,
         {0x5d59b988, 0xf356, 0x5bc0, {0x89, 0x7b, 0xdc, 0x32, 0xe8, 0xb6, 0x98, 0xde}},
         {0xe5d704f9, 0x4d0c, 0x5c18, {0x9e, 0x4f, 0x2a, 0x93, 0x4a, 0x36, 0x9d, 0x89}}
     },
-    [Q8B_DATA] = {
+    [QCOM_MACOS_DATA] = {
         "macos-data", 4430080, 0,
         {0x7c3457ef, 0x0000, 0x11aa, {0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac}},
         {0x5f5ca125, 0xa768, 0x5251, {0x8f, 0x14, 0x8f, 0x43, 0x1f, 0x07, 0xcd, 0x73}}
     },
-    [Q8B_LOG] = {
+    [QCOM_MACOS_LOG] = {
         "q8b-log", 0, 8192,
         {0x51da5b7e, 0xaf33, 0x58e7, {0x8b, 0x27, 0x68, 0x3b, 0xbe, 0xf0, 0x4f, 0x77}},
         {0x8f127ff0, 0x8f61, 0x55b4, {0xab, 0x10, 0xe6, 0x8c, 0x04, 0xac, 0xbb, 0x6a}}
     }
 };
 
-static const EFI_GUID q8b_userdata_guid = {
+static const EFI_GUID qcom_macos_userdata_guid = {
     0x91a50c01, 0x7d42, 0x4888, {0x9f, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70}
 };
-static const EFI_GUID q8b_dual_userdata_guid = {
+static const EFI_GUID qcom_macos_dual_userdata_guid = {
     0x124c6960, 0x40fe, 0x4d48, {0x8d, 0x66, 0x27, 0x4c, 0x51, 0xe5, 0x9c, 0xea}
 };
 
@@ -127,7 +127,7 @@ static int boot_log_valid_extent(const HARDDRIVE_DEVICE_PATH *hd, UINT32 block_s
 
 /* Block I/O may require stricter alignment than AllocatePool provides.
  * Keep the allocation base for FreePool, including on a failed transfer. */
-static inline EFI_STATUS q8b_io_buffer(EFI_BOOT_SERVICES *bs, UINTN bytes, UINTN alignment,
+static inline EFI_STATUS qcom_macos_io_buffer(EFI_BOOT_SERVICES *bs, UINTN bytes, UINTN alignment,
                                        void **pool, void **aligned) {
     const UINTN mask = alignment ? alignment - 1 : 0;
     if ((alignment & mask) || bytes > UINT64_MAX - mask) return EFI_UNSUPPORTED;
@@ -143,20 +143,20 @@ static inline EFI_STATUS q8b_io_buffer(EFI_BOOT_SERVICES *bs, UINTN bytes, UINTN
 }
 
 /* limit is the exclusive end of the dedicated log, in native sectors. */
-static int boot_log_partition_edges(UINT64 scale, UINT64 limit, UINT64 edges[Q8B_PARTITIONS + 1]) {
+static int boot_log_partition_edges(UINT64 scale, UINT64 limit, UINT64 edges[QCOM_MACOS_PARTITIONS + 1]) {
     const UINT64 mib = 256 * scale;
-    const UINT64 log_blocks = q8b_full[Q8B_LOG].blocks_4k * scale;
+    const UINT64 log_blocks = qcom_macos_full[QCOM_MACOS_LOG].blocks_4k * scale;
     if (limit % mib || limit > (1ULL << 32) * scale - mib ||
-        limit <= q8b_full[Q8B_DATA].first_4k * scale + log_blocks) return 0;
-    for (UINTN i = 0; i < Q8B_LOG; ++i) edges[i] = q8b_full[i].first_4k * scale;
-    edges[Q8B_LOG] = limit - log_blocks;
-    edges[Q8B_PARTITIONS] = limit;
+        limit <= qcom_macos_full[QCOM_MACOS_DATA].first_4k * scale + log_blocks) return 0;
+    for (UINTN i = 0; i < QCOM_MACOS_LOG; ++i) edges[i] = qcom_macos_full[i].first_4k * scale;
+    edges[QCOM_MACOS_LOG] = limit - log_blocks;
+    edges[QCOM_MACOS_PARTITIONS] = limit;
     return 1;
 }
 
 /* Only the partition area rounds down to MiB. The backup GPT header stays
  * at the physical LastBlock, including a fractional MiB at the tail. */
-static inline int boot_log_full_edges(UINT32 sector, UINT64 last, UINT64 edges[Q8B_PARTITIONS + 1]) {
+static inline int boot_log_full_edges(UINT32 sector, UINT64 last, UINT64 edges[QCOM_MACOS_PARTITIONS + 1]) {
     if ((sector != 512 && sector != 4096) || last >= UINT64_MAX / sector) return 0;
     const UINT64 mib = (1 << 20) / sector;
     const UINT64 aligned_end = (last + 1) / mib * mib;
@@ -164,8 +164,8 @@ static inline int boot_log_full_edges(UINT32 sector, UINT64 last, UINT64 edges[Q
 }
 
 static int boot_log_slot_matches(const HARDDRIVE_DEVICE_PATH *hd, UINTN slot, const UINT64 *edges) {
-    return slot < Q8B_PARTITIONS && hd->PartitionNumber == slot + 1 &&
-           boot_log_equal(hd->Signature, &q8b_full[slot].unique, sizeof(EFI_GUID)) &&
+    return slot < QCOM_MACOS_PARTITIONS && hd->PartitionNumber == slot + 1 &&
+           boot_log_equal(hd->Signature, &qcom_macos_full[slot].unique, sizeof(EFI_GUID)) &&
            hd->PartitionStart == edges[slot] && hd->PartitionSize == edges[slot + 1] - edges[slot];
 }
 
@@ -202,20 +202,20 @@ static EFI_STATUS boot_log_find_userdata(EFI_BOOT_SERVICES *bs, const struct boo
                 return EFI_UNSUPPORTED;
         }
         seen[used++] = hd;
-        for (UINTN slot = Q8B_SYSTEM; slot < Q8B_PARTITIONS; slot++) {
-            if (!boot_log_equal(hd->Signature, &q8b_full[slot].unique, sizeof(EFI_GUID))) continue;
+        for (UINTN slot = QCOM_MACOS_SYSTEM; slot < QCOM_MACOS_PARTITIONS; slot++) {
+            if (!boot_log_equal(hd->Signature, &qcom_macos_full[slot].unique, sizeof(EFI_GUID))) continue;
             EFI_BLOCK_IO_PROTOCOL *io = boot_log_io(bs, &part);
             if (!io || io->Media->BlockSize != block_size) return EFI_UNSUPPORTED;
             full = 1;
             break;
         }
-        int dual = boot_log_equal(hd->Signature, &q8b_dual_userdata_guid, sizeof(EFI_GUID));
+        int dual = boot_log_equal(hd->Signature, &qcom_macos_dual_userdata_guid, sizeof(EFI_GUID));
         if (dual && (hd->PartitionNumber != 3 || hd->PartitionStart != 23658752 * scale ||
                      hd->PartitionSize != 7587328 * scale || esp->hd->PartitionNumber != 1 ||
                      esp->hd->PartitionStart != 256 * scale || esp->hd->PartitionSize != 65536 * scale))
             return EFI_UNSUPPORTED;
-        if (dual || boot_log_equal(hd->Signature, &q8b_userdata_guid, sizeof(EFI_GUID)) ||
-            boot_log_equal(hd->Signature, &q8b_full[Q8B_LOG].unique, sizeof(EFI_GUID))) {
+        if (dual || boot_log_equal(hd->Signature, &qcom_macos_userdata_guid, sizeof(EFI_GUID)) ||
+            boot_log_equal(hd->Signature, &qcom_macos_full[QCOM_MACOS_LOG].unique, sizeof(EFI_GUID))) {
             if (userdata->handle) return EFI_UNSUPPORTED;
             *userdata = part;
         }
@@ -223,10 +223,10 @@ static EFI_STATUS boot_log_find_userdata(EFI_BOOT_SERVICES *bs, const struct boo
     /* A partially enumerated four-partition disk must never fall back to
      * legacy userdata. Every visible HD() must agree with its slot. */
     if (full) {
-        if (!userdata->handle || userdata->hd->PartitionNumber != Q8B_LOG + 1 ||
-            !boot_log_equal(userdata->hd->Signature, &q8b_full[Q8B_LOG].unique, sizeof(EFI_GUID)))
+        if (!userdata->handle || userdata->hd->PartitionNumber != QCOM_MACOS_LOG + 1 ||
+            !boot_log_equal(userdata->hd->Signature, &qcom_macos_full[QCOM_MACOS_LOG].unique, sizeof(EFI_GUID)))
             return EFI_UNSUPPORTED;
-        UINT64 edges[Q8B_PARTITIONS + 1];
+        UINT64 edges[QCOM_MACOS_PARTITIONS + 1];
         if (parent) {
             EFI_BLOCK_IO_PROTOCOL *io = NULL;
             if (bs->HandleProtocol(parent, (EFI_GUID *)&gEfiBlockIoProtocolGuid, (void **)&io) ||
@@ -389,10 +389,10 @@ _Static_assert(sizeof(struct boot_gpt_header) == 92, "GPT header");
 _Static_assert(sizeof(struct boot_gpt_entry) == 128, "GPT entry");
 enum { BOOT_GPT_BYTES = BOOT_LOG_GPT_ENTRIES * sizeof(struct boot_gpt_entry) };
 
-static const EFI_GUID q8b_nvme_disk_guid = {
+static const EFI_GUID qcom_macos_nvme_disk_guid = {
     0x0e84a0e9, 0x934e, 0x4fd8, {0xbc, 0x73, 0x96, 0xb7, 0xc0, 0x83, 0x38, 0xac}
 };
-static const EFI_GUID q8b_ufs_disk_guid = {
+static const EFI_GUID qcom_macos_ufs_disk_guid = {
     0x8a4e5138, 0x4200, 0x4d41, {0x83, 0x4f, 0x53, 0x32, 0x37, 0x32, 0x30, 0x32}
 };
 
@@ -402,8 +402,8 @@ static int boot_log_check_layout(EFI_BOOT_SERVICES *bs, struct boot_gpt_header *
     if (!boot_log_equal(gpt, "EFI PART", 8) || gpt->header.Revision != 0x10000 ||
         gpt->header.HeaderSize != sizeof(*gpt) || gpt->header.Reserved ||
         gpt->current != current || gpt->alternate != alternate || gpt->table != table ||
-        gpt->first != edges[Q8B_EFI] || gpt->last != edges[Q8B_PARTITIONS] - 1 ||
-        !boot_log_equal(&gpt->disk, nvme ? &q8b_nvme_disk_guid : &q8b_ufs_disk_guid, sizeof(EFI_GUID)) ||
+        gpt->first != edges[QCOM_MACOS_EFI] || gpt->last != edges[QCOM_MACOS_PARTITIONS] - 1 ||
+        !boot_log_equal(&gpt->disk, nvme ? &qcom_macos_nvme_disk_guid : &qcom_macos_ufs_disk_guid, sizeof(EFI_GUID)) ||
         gpt->count != BOOT_LOG_GPT_ENTRIES || gpt->entry_bytes != sizeof(struct boot_gpt_entry))
         return 0;
 
@@ -415,15 +415,15 @@ static int boot_log_check_layout(EFI_BOOT_SERVICES *bs, struct boot_gpt_header *
         bs->CalculateCrc32(entries, BOOT_GPT_BYTES, &crc) != EFI_SUCCESS || crc != gpt->entries_crc)
         return 0;
 
-    for (UINTN i = 0; i < Q8B_PARTITIONS; i++) {
-        const struct q8b_partition *part = &q8b_full[i];
+    for (UINTN i = 0; i < QCOM_MACOS_PARTITIONS; i++) {
+        const struct qcom_macos_partition *part = &qcom_macos_full[i];
         struct boot_gpt_entry expected = {
             .type = part->type, .unique = part->unique, .first = edges[i], .last = edges[i + 1] - 1
         };
         for (UINTN n = 0; part->name[n]; n++) expected.name[n] = part->name[n];
         if (!boot_log_equal(entries + i * sizeof(expected), &expected, sizeof(expected))) return 0;
     }
-    for (UINTN i = Q8B_PARTITIONS * sizeof(struct boot_gpt_entry); i < BOOT_GPT_BYTES; i++)
+    for (UINTN i = QCOM_MACOS_PARTITIONS * sizeof(struct boot_gpt_entry); i < BOOT_GPT_BYTES; i++)
         if (entries[i]) return 0;
     return 1;
 }
@@ -479,7 +479,7 @@ static EFI_STATUS boot_log_read_disk(EFI_BOOT_SERVICES *bs, const struct boot_lo
                                      EFI_BLOCK_IO_PROTOCOL *esp_io, const EFI_BLOCK_IO_MEDIA *esp_media,
                                      EFI_HANDLE *handles, UINTN count, struct boot_log_media *media,
                                      void *block, UINT64 *first_lba) {
-    const HARDDRIVE_DEVICE_PATH *visible[Q8B_PARTITIONS] = {esp->hd};
+    const HARDDRIVE_DEVICE_PATH *visible[QCOM_MACOS_PARTITIONS] = {esp->hd};
     EFI_BLOCK_IO_PROTOCOL *disk = NULL;
     int found_esp = 0;
     const UINT32 sector = media->block_size;
@@ -505,7 +505,7 @@ static EFI_STATUS boot_log_read_disk(EFI_BOOT_SERVICES *bs, const struct boot_lo
         const HARDDRIVE_DEVICE_PATH *hd = part.hd;
         EFI_BLOCK_IO_PROTOCOL *io = boot_log_io(bs, &part);
         if (!io || io->Media->BlockSize != sector || !boot_log_valid_extent(hd, sector) ||
-            hd->PartitionNumber > Q8B_PARTITIONS || visible[hd->PartitionNumber - 1])
+            hd->PartitionNumber > QCOM_MACOS_PARTITIONS || visible[hd->PartitionNumber - 1])
             return EFI_UNSUPPORTED;
         visible[hd->PartitionNumber - 1] = hd;
     }
@@ -520,10 +520,10 @@ static EFI_STATUS boot_log_read_disk(EFI_BOOT_SERVICES *bs, const struct boot_lo
     media->last_lba = last;
     if (!media->nvme && !media->virtio && (sector != 4096 || last > UINT32_MAX))
         return EFI_UNSUPPORTED;
-    UINT64 edges[Q8B_PARTITIONS + 1];
+    UINT64 edges[QCOM_MACOS_PARTITIONS + 1];
     if (!boot_log_full_edges(sector, last, edges)) return EFI_UNSUPPORTED;
     const UINT64 scale = 4096 / sector;
-    for (UINTN i = 0; i < Q8B_PARTITIONS; i++) {
+    for (UINTN i = 0; i < QCOM_MACOS_PARTITIONS; i++) {
         const HARDDRIVE_DEVICE_PATH *hd = visible[i];
         if (hd && !boot_log_slot_matches(hd, i, edges)) return EFI_UNSUPPORTED;
     }
@@ -531,7 +531,7 @@ static EFI_STATUS boot_log_read_disk(EFI_BOOT_SERVICES *bs, const struct boot_lo
     const UINTN bytes = sector + BOOT_GPT_BYTES;
     const UINT64 backup = last - BOOT_GPT_BYTES / sector;
     void *pool = NULL, *buffer = NULL;
-    EFI_STATUS status = q8b_io_buffer(bs, bytes, original.IoAlign, &pool, &buffer);
+    EFI_STATUS status = qcom_macos_io_buffer(bs, bytes, original.IoAlign, &pool, &buffer);
     if (status != EFI_SUCCESS) return status;
     UINT8 *data = buffer;
     media->stage = "primary";
@@ -553,22 +553,22 @@ static EFI_STATUS boot_log_read_disk(EFI_BOOT_SERVICES *bs, const struct boot_lo
          * even a torn job to Recovery, and tolerate unrelated guard bytes
          * from older installations which never initialized this page. */
         media->stage = "recovery";
-        status = boot_log_disk_read(disk, &original, Q8B_RECOVERY_TXN_BLOCK * scale,
-                                    sizeof(struct q8b_recovery_transaction), data);
-        if (status == EFI_SUCCESS && boot_log_equal(data, Q8B_RECOVERY_MAGIC, sizeof(Q8B_RECOVERY_MAGIC) - 1)) {
+        status = boot_log_disk_read(disk, &original, QCOM_MACOS_RECOVERY_TXN_BLOCK * scale,
+                                    sizeof(struct qcom_macos_recovery_transaction), data);
+        if (status == EFI_SUCCESS && boot_log_equal(data, QCOM_MACOS_RECOVERY_MAGIC, sizeof(QCOM_MACOS_RECOVERY_MAGIC) - 1)) {
             media->recovery_pending = 1;
             status = EFI_NOT_READY;
         }
     }
     if (status == EFI_SUCCESS) {
         media->stage = "log";
-        status = boot_log_disk_read(disk, &original, edges[Q8B_LOG], 4096, data);
+        status = boot_log_disk_read(disk, &original, edges[QCOM_MACOS_LOG], 4096, data);
         EFI_STATUS esp_status = boot_log_media_status(esp_io->Media, esp_media);
         if (esp_status != EFI_SUCCESS) status = esp_status;
         media->verified = status != BOOT_LOG_NO_MEDIA && status != BOOT_LOG_MEDIA_CHANGED;
         if (status == EFI_SUCCESS) {
             __builtin_memcpy(block, data, 4096);
-            *first_lba = edges[Q8B_LOG] / scale;
+            *first_lba = edges[QCOM_MACOS_LOG] / scale;
         }
     }
     bs->FreePool(pool);
@@ -594,7 +594,7 @@ static inline EFI_STATUS read_boot_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, vo
     media->valid_esp = 1;
     const int require_disk = media->automatic || media->nvme || media->apfs;
     media->stage = "esp";
-    if (!boot_log_equal(source.hd->Signature, &q8b_full[Q8B_EFI].unique, sizeof(EFI_GUID))) return EFI_UNSUPPORTED;
+    if (!boot_log_equal(source.hd->Signature, &qcom_macos_full[QCOM_MACOS_EFI].unique, sizeof(EFI_GUID))) return EFI_UNSUPPORTED;
     EFI_BLOCK_IO_PROTOCOL *esp_io = boot_log_io(bs, &source);
     if (!esp_io) return EFI_UNSUPPORTED;
     const EFI_BLOCK_IO_MEDIA esp_media = *esp_io->Media;
@@ -623,7 +623,7 @@ static inline EFI_STATUS read_boot_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, vo
     EFI_BLOCK_IO_PROTOCOL *io = boot_log_io(bs, &userdata);
     if (!io || !io->ReadBlocks || io->Media->BlockSize != block_size) return EFI_UNSUPPORTED;
     const UINT64 sectors_per_4k = log_block_bytes / block_size;
-    const UINT64 window = q8b_full[Q8B_LOG].blocks_4k * sectors_per_4k;
+    const UINT64 window = qcom_macos_full[QCOM_MACOS_LOG].blocks_4k * sectors_per_4k;
     if (userdata.hd->PartitionSize < window) return EFI_UNSUPPORTED;
     UINT64 relative = userdata.hd->PartitionSize - window;
     UINT64 absolute = userdata.hd->PartitionStart + relative;
@@ -631,7 +631,7 @@ static inline EFI_STATUS read_boot_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE esp, vo
 
     UINT32 media_id = io->Media->MediaId;
     void *pool = NULL, *aligned = NULL;
-    status = q8b_io_buffer(bs, log_block_bytes, io->Media->IoAlign, &pool, &aligned);
+    status = qcom_macos_io_buffer(bs, log_block_bytes, io->Media->IoAlign, &pool, &aligned);
     if (EFI_ERROR(status)) return status;
     status = io->ReadBlocks(io, media_id, relative, log_block_bytes, aligned);
     if (status == EFI_SUCCESS) {

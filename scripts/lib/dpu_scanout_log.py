@@ -12,14 +12,14 @@ from aqua_motion_check import check_motion, read_pixels
 from dpu_vblank_trace import VBlank, report_vblank
 
 
-_GOP = 0xc6200000  # Q8BDisplay.cpp supportedVideo()
+_GOP = 0xc6200000  # RadxaQ8BDisplay.cpp supportedVideo()
 _IOVAS = (0x10000000, 0x10800000)  # Each 8 MiB slot starts with 2025 4 KiB display pages.
-_BOOT_FENCE = 2  # Q8BAdrenoClient.cpp kBootFence precedes all client jobs.
+_BOOT_FENCE = 2  # RadxaQ8BAdrenoClient.cpp kBootFence precedes all client jobs.
 _PROBE = set("mode ver start hw pitch offer formats".split())
 _DIRECT = set("mode rc pipe base frame us wr err ws surf addr fmt ref fence flip copy pin".split())
 _STOP = set("mode rc stop base flip copy err pin".split())
 _VB_COUNTERS = ("irq", "hw", "us", "work", "done", "repeat", "gaps", "dup", "last")
-_MISR_GENERATIONS = (1, 4, 16, 64)  # Q8BDpu.cpp sampleOutput()
+_MISR_GENERATIONS = (1, 4, 16, 64)  # RadxaQ8BDpu.cpp sampleOutput()
 _MISR = re.compile(
     r"generation=(?P<generation>[1-9][0-9]{0,9}) addr=(?P<addr>[0-9a-f]{8}) fp=(?P<fp>[0-9a-f]{8}) "
     r"fence=(?P<fence>[1-9][0-9]{0,9}) ok=(?P<ok>[01]) hw=(?P<hw>[0-9]{1,10}/[0-9]{1,10}) "
@@ -138,7 +138,7 @@ def _misr_samples(messages):
             raise ValueError(f"DPU MISR 第 {row['generation']} 代{kind}采样失败，"
                              f"INTF6={armed}→{frame}，ctl={row['ctl']}")
         del row["hw"]
-        # Q8BDpuMisr::collect discards the partial frame and allows counter wrap.
+        # RadxaQ8BDpuMisr::collect discards the partial frame and allows counter wrap.
         elapsed = (frame - armed) & 0xffffffff
         if 0xffffffff in (armed, frame) or not 2 <= elapsed < 0x80000000:
             raise ValueError("DPU MISR 未跨越两个有效硬件帧")
@@ -169,7 +169,7 @@ def check_misr(messages: bytes, last_generation: Optional[int] = None, *,
     if len(schedule) < 2 or len(samples) != 2 * len(schedule):
         raise ValueError("DPU MISR 双采样缺失或重复")
 
-    # Q8BDpuMisr requires ENABLE and READY. Only programmed bits may echo.
+    # RadxaQ8BDpuMisr requires ENABLE and READY. Only programmed bits may echo.
     initial = samples[0][0]
     control = int(initial["ctl"], 16)
     if control & 0x300 != 0x300 or control & ~0x81000301:
@@ -239,7 +239,7 @@ class _Sample:
 
 
 def _probe(seconds, row, slot):
-    # BootLog samples CNTPCT a few rows after q8b_dpu_status. Slot uptime
+    # BootLog samples CNTPCT a few rows after radxa_q8b_dpu_status. Slot uptime
     # alone is rounded to seconds and the GOP vsync callback is synthetic.
     times = re.findall(r"^\[timebase\] (.*)$", slot, re.M)
     if len(times) != 1:

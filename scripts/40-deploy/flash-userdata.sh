@@ -19,11 +19,11 @@ done
 
 LOCAL_HDR_SHA=$(head -c 4096 "$IMAGE" | shasum -a 256 | awk '{print $1}')
 IMG_BYTES=$(wc -c < "$IMAGE" | tr -d ' ')
-MAX_BYTES=$((Q8B_USERDATA_BLOCKS * 4096))
+MAX_BYTES=$((QCOM_MACOS_USERDATA_BLOCKS * 4096))
 [ "$IMG_BYTES" -le "$MAX_BYTES" ] || die "镜像超出 userdata 容量 ($IMG_BYTES > $MAX_BYTES)"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  log "dry-run: will flash $IMAGE ($IMG_BYTES bytes, hdr_sha256=$LOCAL_HDR_SHA) -> /dev/sda3 (userdata, $Q8B_USERDATA_BLOCKS x 4K blocks)"
+  log "dry-run: will flash $IMAGE ($IMG_BYTES bytes, hdr_sha256=$LOCAL_HDR_SHA) -> /dev/sda3 (userdata, $QCOM_MACOS_USERDATA_BLOCKS x 4K blocks)"
   exit 0
 fi
 
@@ -32,7 +32,7 @@ adb shell "set -e
 LABEL=\$(blkid -s PARTLABEL -o value /dev/sda3)
 BLOCKS=\$(( \$(blockdev --getsize64 /dev/sda3) / 4096 ))
 test \"\$LABEL\" = \"userdata\"
-test \"\$BLOCKS\" = \"$Q8B_USERDATA_BLOCKS\"
+test \"\$BLOCKS\" = \"$QCOM_MACOS_USERDATA_BLOCKS\"
 echo \"preflight OK: sda3 PARTLABEL=\$LABEL blocks=\$BLOCKS\""
 
 log "刷写 $IMAGE -> Q8B /dev/sda3"

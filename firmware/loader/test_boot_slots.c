@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "boot_slots.h"
-#include "../../board/package/Q8BBootHealth.h"
+#include "../../board/package/QcomMacosBootHealth.h"
 #include "../probe/uefi.h"
 
 enum fault {
@@ -13,31 +13,31 @@ enum fault {
 };
 
 struct medium {
-    struct q8b_slot_page page[2], before;
-    struct q8b_slot_binding live;
-    struct q8b_slot_payload payload[2];
+    struct qcom_macos_slot_page page[2], before;
+    struct qcom_macos_slot_binding live;
+    struct qcom_macos_slot_payload payload[2];
     enum fault fault;
     unsigned writes, flushes, target, cut;
     int reading_back;
 };
 
-static const struct q8b_slot_binding binding = {
+static const struct qcom_macos_slot_binding binding = {
     .device = {1}, .disk = {2}, .build = {3}, .installation = 4, .log_first_4k = 31237888
 };
-static const struct q8b_slot_payload a = {.release = 5, .build = {3}, .sha256 = {6}};
-static const struct q8b_slot_payload b = {.release = 7, .build = {3}, .sha256 = {8}};
+static const struct qcom_macos_slot_payload a = {.release = 5, .build = {3}, .sha256 = {6}};
+static const struct qcom_macos_slot_payload b = {.release = 7, .build = {3}, .sha256 = {8}};
 static struct medium disk;
-static struct q8b_slots slots;
-static struct q8b_slot_choice choice;
-static struct q8b_health_block health;
-static struct q8b_slot_receipt ready;
-static const struct q8b_slot_ack proof = {.health = &health, .ready = &ready};
+static struct qcom_macos_slots slots;
+static struct qcom_macos_slot_choice choice;
+static struct qcom_macos_health_block health;
+static struct qcom_macos_slot_receipt ready;
+static const struct qcom_macos_slot_ack proof = {.health = &health, .ready = &ready};
 
-static void seal(struct q8b_slot_page *page) {
-    page->crc = q8b_health_crc(page, offsetof(struct q8b_slot_page, crc));
+static void seal(struct qcom_macos_slot_page *page) {
+    page->crc = qcom_macos_health_crc(page, offsetof(struct qcom_macos_slot_page, crc));
 }
 
-static int read_page(void *ctx, unsigned page, struct q8b_slot_page *out) {
+static int read_page(void *ctx, unsigned page, struct qcom_macos_slot_page *out) {
     struct medium *m = ctx;
     assert(page < 2);
     if (m->fault == NO_READ && !page) return 0;
@@ -52,7 +52,7 @@ static int read_page(void *ctx, unsigned page, struct q8b_slot_page *out) {
     return 1;
 }
 
-static int write_page(void *ctx, unsigned page, const struct q8b_slot_page *data) {
+static int write_page(void *ctx, unsigned page, const struct qcom_macos_slot_page *data) {
     struct medium *m = ctx;
     assert(page < 2);
     ++m->writes;
@@ -79,19 +79,19 @@ static int flush_page(void *ctx, unsigned page) {
     return 1;
 }
 
-static int bound(void *ctx, const struct q8b_slot_binding *expected) {
+static int bound(void *ctx, const struct qcom_macos_slot_binding *expected) {
     struct medium *m = ctx;
     return !memcmp(&m->live, expected, sizeof *expected);
 }
 
-static int verify(void *ctx, unsigned slot, const struct q8b_slot_payload *payload) {
+static int verify(void *ctx, unsigned slot, const struct qcom_macos_slot_payload *payload) {
     struct medium *m = ctx;
     assert(slot < 2);
     if (m->fault == SWAP_DURING_VERIFY) ++m->live.disk[0];
     return !memcmp(&m->payload[slot], payload, sizeof *payload);
 }
 
-static const struct q8b_slot_io io = {
+static const struct qcom_macos_slot_io io = {
     .ctx = &disk, .read = read_page, .write = write_page, .flush = flush_page,
     .bound = bound, .verify = verify
 };
@@ -99,7 +99,7 @@ static const struct q8b_slot_io io = {
 static void reopen(void) {
     disk.fault = OK;
     disk.reading_back = 0;
-    assert(q8b_slots_open(&slots, &io, &binding));
+    assert(qcom_macos_slots_open(&slots, &io, &binding));
 }
 
 static void setup(void) {
@@ -107,29 +107,29 @@ static void setup(void) {
     disk.live = binding;
     disk.payload[0] = a;
     disk.payload[1] = b;
-    assert(q8b_slots_seed(&disk.page[0], &binding, Q8B_SLOT_A, &a));
+    assert(qcom_macos_slots_seed(&disk.page[0], &binding, QCOM_MACOS_SLOT_A, &a));
     disk.page[1] = disk.page[0];
     reopen();
 }
 
 static void stage(void) {
     setup();
-    assert(q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
-    assert(slots.state.remaining == 3 && !slots.state.attempt && slots.state.stable == Q8B_SLOT_A);
+    assert(qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
+    assert(slots.state.remaining == 3 && !slots.state.attempt && slots.state.stable == QCOM_MACOS_SLOT_A);
     assert(disk.target == 1 && disk.writes == 1 && disk.flushes == 1);
     reopen();
 }
 
-static void trial(unsigned number, const struct q8b_slot_ack *ack) {
+static void trial(unsigned number, const struct qcom_macos_slot_ack *ack) {
     uint64_t prior = slots.state.generation;
     unsigned old = slots.current;
-    assert(q8b_slots_select(&slots, ack, 0, &choice));
-    assert(choice.slot == Q8B_SLOT_B && choice.attempt > prior);
+    assert(qcom_macos_slots_select(&slots, ack, 0, &choice));
+    assert(choice.slot == QCOM_MACOS_SLOT_B && choice.attempt > prior);
     assert(!memcmp(&choice.payload, &b, sizeof b));
     assert(disk.target == 1 - old && disk.page[old].state.generation == prior);
     reopen();
     assert(slots.state.attempt == choice.attempt && slots.state.remaining == 3 - number);
-    assert(slots.state.stable == Q8B_SLOT_A && slots.state.candidate == Q8B_SLOT_B);
+    assert(slots.state.stable == QCOM_MACOS_SLOT_A && slots.state.candidate == QCOM_MACOS_SLOT_B);
 }
 
 static void acknowledge(void) {
@@ -139,19 +139,19 @@ static void acknowledge(void) {
         .slots_written = 3, .rounds = 3, .state = 2
     };
     memcpy(log.magic, "SHLOG001", sizeof log.magic);
-    struct q8b_health sample = {.attempt = choice.attempt, .required = Q8BHealthAll};
+    struct qcom_macos_health sample = {.attempt = choice.attempt, .required = QcomMacosHealthAll};
     for (unsigned i = 1; i <= 3; ++i)
-        q8b_health_sample(&sample, i, Q8BHealthAll, 2, 0, 0);
-    q8b_health_encode(&health, &log, &sample);
-    assert(q8b_slots_receipt(&ready, &binding, &choice, log.boot_id));
+        qcom_macos_health_sample(&sample, i, QcomMacosHealthAll, 2, 0, 0);
+    qcom_macos_health_encode(&health, &log, &sample);
+    assert(qcom_macos_slots_receipt(&ready, &binding, &choice, log.boot_id));
 }
 
 static void stable(unsigned slot) {
-    assert(slots.state.stable == slot && slots.state.candidate == Q8B_SLOT_NONE);
+    assert(slots.state.stable == slot && slots.state.candidate == QCOM_MACOS_SLOT_NONE);
     assert(!slots.state.attempt && !slots.state.remaining);
     unsigned before = disk.writes;
     reopen();
-    assert(q8b_slots_select(&slots, &proof, 0, &choice));
+    assert(qcom_macos_slots_select(&slots, &proof, 0, &choice));
     assert(choice.slot == slot && !choice.attempt && disk.writes == before);
     assert(!memcmp(&choice.payload, &disk.payload[slot], sizeof choice.payload));
 }
@@ -161,24 +161,24 @@ static void test_success_and_revert(void) {
         stage();
         for (unsigned i = 1; i <= success; ++i) trial(i, NULL);
         acknowledge();
-        assert(q8b_slots_select(&slots, &proof, 0, &choice));
-        assert(choice.slot == Q8B_SLOT_B && !choice.attempt);
+        assert(qcom_macos_slots_select(&slots, &proof, 0, &choice));
+        assert(choice.slot == QCOM_MACOS_SLOT_B && !choice.attempt);
         assert(!memcmp(&slots.state.payload[0], &a, sizeof a));
-        stable(Q8B_SLOT_B);
-        assert(q8b_slots_revert(&slots));
-        stable(Q8B_SLOT_A);
-        assert(q8b_slots_revert(&slots));
-        stable(Q8B_SLOT_B);
+        stable(QCOM_MACOS_SLOT_B);
+        assert(qcom_macos_slots_revert(&slots));
+        stable(QCOM_MACOS_SLOT_A);
+        assert(qcom_macos_slots_revert(&slots));
+        stable(QCOM_MACOS_SLOT_B);
         disk.payload[0].release++;
-        assert(!q8b_slots_revert(&slots));
+        assert(!qcom_macos_slots_revert(&slots));
         reopen();
-        stable(Q8B_SLOT_B);
-        assert(q8b_slots_stage(&slots, Q8B_SLOT_A, &disk.payload[0]));
-        assert(q8b_slots_select(&slots, &proof, 0, &choice));
-        assert(choice.slot == Q8B_SLOT_A && choice.attempt);
+        stable(QCOM_MACOS_SLOT_B);
+        assert(qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_A, &disk.payload[0]));
+        assert(qcom_macos_slots_select(&slots, &proof, 0, &choice));
+        assert(choice.slot == QCOM_MACOS_SLOT_A && choice.attempt);
         acknowledge();
-        assert(q8b_slots_select(&slots, &proof, 0, &choice));
-        stable(Q8B_SLOT_A);
+        assert(qcom_macos_slots_select(&slots, &proof, 0, &choice));
+        stable(QCOM_MACOS_SLOT_A);
     }
 }
 
@@ -189,21 +189,21 @@ static void test_budget_and_replay(void) {
     uint64_t first = choice.attempt;
     trial(2, NULL);
     trial(3, &proof);
-    assert(q8b_slots_select(&slots, &proof, 0, &choice));
-    assert(choice.slot == Q8B_SLOT_A && !choice.attempt);
-    stable(Q8B_SLOT_A);
-    assert(!q8b_slots_revert(&slots));
+    assert(qcom_macos_slots_select(&slots, &proof, 0, &choice));
+    assert(choice.slot == QCOM_MACOS_SLOT_A && !choice.attempt);
+    stable(QCOM_MACOS_SLOT_A);
+    assert(!qcom_macos_slots_revert(&slots));
     reopen();
-    assert(q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
+    assert(qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
     trial(1, &proof);
     assert(choice.attempt > first);
     trial(2, &proof);
     acknowledge();
-    assert(q8b_slots_select(&slots, &proof, 1, &choice));
-    stable(Q8B_SLOT_A);
+    assert(qcom_macos_slots_select(&slots, &proof, 1, &choice));
+    stable(QCOM_MACOS_SLOT_A);
 
     stage();
-    choice = (struct q8b_slot_choice){.slot = Q8B_SLOT_B, .attempt = slots.state.generation + 1, .payload = b};
+    choice = (struct qcom_macos_slot_choice){.slot = QCOM_MACOS_SLOT_B, .attempt = slots.state.generation + 1, .payload = b};
     acknowledge();
     trial(1, &proof);
     assert(choice.attempt > health.attempt);
@@ -221,9 +221,9 @@ static void test_lost_ticket(void) {
     uint64_t lost = choice.attempt;
     disk.page[slots.current].crc ^= 1;
     reopen();
-    assert(slots.degraded && q8b_slots_select(&slots, NULL, 0, &choice));
-    stable(Q8B_SLOT_A);
-    assert(q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
+    assert(slots.degraded && qcom_macos_slots_select(&slots, NULL, 0, &choice));
+    stable(QCOM_MACOS_SLOT_A);
+    assert(qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
     trial(1, NULL);
     assert(choice.attempt > lost);
     trial(2, &proof);
@@ -235,22 +235,22 @@ static void test_ack_binding(void) {
     trial(1, NULL);
     acknowledge();
     struct medium pending = disk;
-    struct q8b_slot_receipt good = ready;
+    struct qcom_macos_slot_receipt good = ready;
     for (size_t i = 0; i < sizeof ready; ++i) {
         disk = pending;
         reopen();
         ready = good;
         ((uint8_t *)&ready)[i] ^= 1;
-        if (i < offsetof(struct q8b_slot_receipt, crc))
-            ready.crc = q8b_health_crc(&ready, offsetof(struct q8b_slot_receipt, crc));
+        if (i < offsetof(struct qcom_macos_slot_receipt, crc))
+            ready.crc = qcom_macos_health_crc(&ready, offsetof(struct qcom_macos_slot_receipt, crc));
         trial(2, &proof);
     }
     ready = good;
-    struct q8b_health_block healthy = health;
+    struct qcom_macos_health_block healthy = health;
     for (unsigned i = 0; i < 9; ++i) {
         disk = pending;
         reopen();
-        struct q8b_slot_ack ack = proof;
+        struct qcom_macos_slot_ack ack = proof;
         health = healthy;
         switch (i) {
         case 0: ack.health = NULL; break;
@@ -258,84 +258,84 @@ static void test_ack_binding(void) {
         case 2: ++health.attempt; break;
         case 3: ++health.log.first_lba; break;
         case 4: health.data_state = 3; break;
-        case 5: health.required = Q8BHealthInit; break;
-        case 6: health.observed &= ~Q8BHealthUsb; break;
+        case 5: health.required = QcomMacosHealthInit; break;
+        case 6: health.observed &= ~QcomMacosHealthUsb; break;
         case 7: ++health.log.boot_id; break;
         case 8: ++health.crc; break;
         }
-        if (i != 8) health.crc = q8b_health_crc(&health, offsetof(struct q8b_health_block, crc));
+        if (i != 8) health.crc = qcom_macos_health_crc(&health, offsetof(struct qcom_macos_health_block, crc));
         trial(2, &ack);
     }
 }
 
 static void test_guards(void) {
     setup();
-    assert(!q8b_slots_stage(&slots, Q8B_SLOT_A, &a));
+    assert(!qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_A, &a));
     reopen();
-    struct q8b_slot_payload other = b;
+    struct qcom_macos_slot_payload other = b;
     ++other.build[0];
     disk.payload[1] = other;
-    assert(!q8b_slots_stage(&slots, Q8B_SLOT_B, &other));
+    assert(!qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &other));
     reopen();
-    assert(!q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
+    assert(!qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
     assert(!disk.writes);
     stage();
-    assert(!q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
+    assert(!qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
     reopen();
     trial(1, NULL);
     acknowledge();
     disk.payload[1].sha256[3]++;
-    assert(q8b_slots_select(&slots, &proof, 0, &choice));
-    stable(Q8B_SLOT_A);
+    assert(qcom_macos_slots_select(&slots, &proof, 0, &choice));
+    stable(QCOM_MACOS_SLOT_A);
     disk.payload[0].sha256[0]++;
-    assert(!q8b_slots_select(&slots, NULL, 0, &choice));
-    assert(choice.slot == Q8B_SLOT_NONE);
+    assert(!qcom_macos_slots_select(&slots, NULL, 0, &choice));
+    assert(choice.slot == QCOM_MACOS_SLOT_NONE);
 
     stage();
-    struct q8b_slots stale;
-    assert(q8b_slots_open(&stale, &io, &binding));
+    struct qcom_macos_slots stale;
+    assert(qcom_macos_slots_open(&stale, &io, &binding));
     trial(1, NULL);
     unsigned writes = disk.writes;
-    assert(!q8b_slots_select(&stale, NULL, 0, &choice));
-    assert(disk.writes == writes && choice.slot == Q8B_SLOT_NONE);
+    assert(!qcom_macos_slots_select(&stale, NULL, 0, &choice));
+    assert(disk.writes == writes && choice.slot == QCOM_MACOS_SLOT_NONE);
     ++disk.live.installation;
-    assert(!q8b_slots_select(&slots, NULL, 0, &choice));
-    assert(disk.writes == writes && choice.slot == Q8B_SLOT_NONE);
-    assert(!q8b_slots_open(&slots, &io, &disk.live));
-    assert(!q8b_slots_open(&slots, &io, &binding));
+    assert(!qcom_macos_slots_select(&slots, NULL, 0, &choice));
+    assert(disk.writes == writes && choice.slot == QCOM_MACOS_SLOT_NONE);
+    assert(!qcom_macos_slots_open(&slots, &io, &disk.live));
+    assert(!qcom_macos_slots_open(&slots, &io, &binding));
 }
 
 static void test_pages(void) {
     setup();
     memset(disk.page, 0, sizeof disk.page);
-    assert(!q8b_slots_open(&slots, &io, &binding));
-    assert(!q8b_slots_select(&slots, NULL, 0, &choice));
-    assert(!disk.writes && choice.slot == Q8B_SLOT_NONE);
+    assert(!qcom_macos_slots_open(&slots, &io, &binding));
+    assert(!qcom_macos_slots_select(&slots, NULL, 0, &choice));
+    assert(!disk.writes && choice.slot == QCOM_MACOS_SLOT_NONE);
     setup();
     disk.fault = NO_READ;
-    assert(!q8b_slots_open(&slots, &io, &binding));
+    assert(!qcom_macos_slots_open(&slots, &io, &binding));
     setup();
     disk.page[1].state.payload[0].release++;
     seal(&disk.page[1]);
-    assert(!q8b_slots_open(&slots, &io, &binding));
+    assert(!qcom_macos_slots_open(&slots, &io, &binding));
     setup();
     disk.page[1].state.generation = UINT64_MAX;
     seal(&disk.page[1]);
     reopen();
-    assert(!q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
+    assert(!qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
     assert(!disk.writes);
     reopen();
-    stable(Q8B_SLOT_A);
+    stable(QCOM_MACOS_SLOT_A);
     stage();
     disk.page[slots.current].state.generation = UINT64_MAX;
     seal(&disk.page[slots.current]);
     reopen();
-    assert(!q8b_slots_select(&slots, NULL, 0, &choice));
-    assert(choice.slot == Q8B_SLOT_NONE && disk.writes == 1);
+    assert(!qcom_macos_slots_select(&slots, NULL, 0, &choice));
+    assert(choice.slot == QCOM_MACOS_SLOT_NONE && disk.writes == 1);
     stage();
     disk.page[slots.current].state.remaining = 4;
     seal(&disk.page[slots.current]);
-    assert(!q8b_slots_open(&slots, &io, &binding));
+    assert(!qcom_macos_slots_open(&slots, &io, &binding));
 
     for (unsigned i = 0; i < 2; ++i) {
         stage();
@@ -345,9 +345,9 @@ static void test_pages(void) {
         disk.page[i].reserved[3700] ^= 1;
         reopen();
         assert(slots.degraded);
-        assert(q8b_slots_select(&slots, NULL, 0, &choice));
-        assert(choice.slot == Q8B_SLOT_A && disk.target == i);
-        stable(Q8B_SLOT_A);
+        assert(qcom_macos_slots_select(&slots, NULL, 0, &choice));
+        assert(choice.slot == QCOM_MACOS_SLOT_A && disk.target == i);
+        stable(QCOM_MACOS_SLOT_A);
     }
 }
 
@@ -357,17 +357,17 @@ static void test_faults(void) {
         disk.fault = f;
         disk.cut = 2048;
         unsigned current = slots.current;
-        struct q8b_slot_page old = disk.page[current];
-        assert(!q8b_slots_select(&slots, NULL, 0, &choice));
-        assert(choice.slot == Q8B_SLOT_NONE && !choice.attempt);
-        assert(!q8b_slots_select(&slots, NULL, 0, &choice));
+        struct qcom_macos_slot_page old = disk.page[current];
+        assert(!qcom_macos_slots_select(&slots, NULL, 0, &choice));
+        assert(choice.slot == QCOM_MACOS_SLOT_NONE && !choice.attempt);
+        assert(!qcom_macos_slots_select(&slots, NULL, 0, &choice));
         if (f == SWAP_DURING_VERIFY) assert(disk.writes == 1);
         if (f != ALIASED_WRITE) assert(!memcmp(&old, &disk.page[current], sizeof old));
         disk.live = binding;
         reopen();
-        assert(slots.state.stable == Q8B_SLOT_A);
-        assert(q8b_slots_select(&slots, NULL, 1, &choice));
-        stable(Q8B_SLOT_A);
+        assert(slots.state.stable == QCOM_MACOS_SLOT_A);
+        assert(qcom_macos_slots_select(&slots, NULL, 1, &choice));
+        stable(QCOM_MACOS_SLOT_A);
     }
 }
 
@@ -387,20 +387,20 @@ static void test_cuts(void) {
             }
             disk.cut = cuts[i];
             disk.fault = TORN_WRITE;
-            if (!phase) assert(!q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
-            else assert(!q8b_slots_select(&slots, phase == 2 ? &proof : NULL, 0, &choice));
+            if (!phase) assert(!qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
+            else assert(!qcom_macos_slots_select(&slots, phase == 2 ? &proof : NULL, 0, &choice));
             reopen();
-            assert(slots.state.stable == Q8B_SLOT_A);
+            assert(slots.state.stable == QCOM_MACOS_SLOT_A);
             /* With a zero-length prefix the old pair is still valid. A
              * retried charge may then go ahead. Let it fail unattended. */
             for (unsigned boots = 0; ; ++boots) {
-                assert(boots <= Q8B_SLOT_TRIALS);
-                assert(q8b_slots_select(&slots, NULL, 0, &choice));
-                if (choice.slot == Q8B_SLOT_A) break;
-                assert(phase == 1 && choice.slot == Q8B_SLOT_B && choice.attempt);
+                assert(boots <= QCOM_MACOS_SLOT_TRIALS);
+                assert(qcom_macos_slots_select(&slots, NULL, 0, &choice));
+                if (choice.slot == QCOM_MACOS_SLOT_A) break;
+                assert(phase == 1 && choice.slot == QCOM_MACOS_SLOT_B && choice.attempt);
                 reopen();
             }
-            stable(Q8B_SLOT_A);
+            stable(QCOM_MACOS_SLOT_A);
         }
     }
 }
@@ -415,7 +415,7 @@ enum file_fault {
 static struct {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL fs;
     EFI_FILE_PROTOCOL root, file;
-    struct q8b_slot_layout live;
+    struct qcom_macos_slot_layout live;
     enum file_fault fault;
     unsigned page, probes;
     int root_open, file_open, writing, positioned;
@@ -433,9 +433,9 @@ static EFI_STATUS open_file(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out, CH
     assert(root == &efi.root && efi.root_open && !efi.file_open && !attrs);
     assert(mode == EFI_FILE_MODE_READ || mode == (EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE));
     if (efi.fault == ABSENT) return EFI_NOT_FOUND;
-    if (!memcmp(path, Q8B_SLOT_STATE0_PATH, sizeof Q8B_SLOT_STATE0_PATH)) efi.page = 0;
+    if (!memcmp(path, QCOM_MACOS_SLOT_STATE0_PATH, sizeof QCOM_MACOS_SLOT_STATE0_PATH)) efi.page = 0;
     else {
-        assert(!memcmp(path, Q8B_SLOT_STATE1_PATH, sizeof Q8B_SLOT_STATE1_PATH));
+        assert(!memcmp(path, QCOM_MACOS_SLOT_STATE1_PATH, sizeof QCOM_MACOS_SLOT_STATE1_PATH));
         efi.page = 1;
     }
     efi.writing = !!(mode & EFI_FILE_MODE_WRITE);
@@ -502,7 +502,7 @@ static EFI_STATUS file_flush(EFI_FILE_PROTOCOL *file) {
 }
 
 static int probe(void *ctx, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs,
-                 const struct q8b_slot_binding *expected, struct q8b_slot_layout *live) {
+                 const struct qcom_macos_slot_binding *expected, struct qcom_macos_slot_layout *live) {
     assert(fs == &efi.fs && !efi.root_open && !efi.file_open);
     ++efi.probes;
     *live = efi.live;
@@ -516,51 +516,51 @@ static void test_efi(void) {
         .Close = close_file, .GetInfo = file_info, .SetPosition = position,
         .Read = file_read, .Write = file_write, .Flush = file_flush
     };
-    const struct q8b_slot_layout layout = {
+    const struct qcom_macos_slot_layout layout = {
         .esp_start = 1 << 20, .esp_bytes = 512 << 20, .page_start = {4 << 20, 5 << 20}
     };
-    struct q8b_slot_files files = {
+    struct qcom_macos_slot_files files = {
         .fs = &efi.fs, .ctx = &disk, .probe = probe, .verify = verify, .layout = layout
     };
-    struct q8b_slot_io backend;
+    struct qcom_macos_slot_io backend;
     files.layout.page_start[1] = layout.page_start[0];
-    assert(!q8b_slots_efi_io(&backend, &files));
+    assert(!qcom_macos_slots_efi_io(&backend, &files));
     files.layout.page_start[1] += 2048;
-    assert(!q8b_slots_efi_io(&backend, &files));
+    assert(!qcom_macos_slots_efi_io(&backend, &files));
     files.layout.page_start[1] = layout.esp_start + layout.esp_bytes;
-    assert(!q8b_slots_efi_io(&backend, &files));
+    assert(!qcom_macos_slots_efi_io(&backend, &files));
     files.layout = layout;
     files.layout.esp_bytes = UINT64_MAX - 4095;
-    assert(!q8b_slots_efi_io(&backend, &files));
+    assert(!qcom_macos_slots_efi_io(&backend, &files));
     files.layout = efi.live = layout;
-    assert(q8b_slots_efi_io(&backend, &files));
+    assert(qcom_macos_slots_efi_io(&backend, &files));
     for (enum file_fault f = ABSENT; f <= FAILED_CLOSE; ++f) {
         stage();
         efi.fault = f;
-        if (f <= SHORT_READ) assert(!q8b_slots_open(&slots, &backend, &binding));
+        if (f <= SHORT_READ) assert(!qcom_macos_slots_open(&slots, &backend, &binding));
         else {
-            assert(q8b_slots_open(&slots, &backend, &binding));
-            assert(!q8b_slots_select(&slots, NULL, 0, &choice));
-            assert(choice.slot == Q8B_SLOT_NONE);
+            assert(qcom_macos_slots_open(&slots, &backend, &binding));
+            assert(!qcom_macos_slots_select(&slots, NULL, 0, &choice));
+            assert(choice.slot == QCOM_MACOS_SLOT_NONE);
         }
         if (f <= READ_ONLY) assert(disk.writes == 1);
         assert(!efi.file_open && !efi.root_open && !files.pending);
     }
     efi.fault = FILE_OK;
     setup();
-    assert(q8b_slots_open(&slots, &backend, &binding));
+    assert(qcom_macos_slots_open(&slots, &backend, &binding));
     efi.live.page_start[0] += 4096;
-    assert(!q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
+    assert(!qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
     assert(!disk.writes);
     efi.live = layout;
-    assert(q8b_slots_open(&slots, &backend, &binding));
-    assert(q8b_slots_stage(&slots, Q8B_SLOT_B, &b));
-    assert(q8b_slots_select(&slots, NULL, 0, &choice));
-    assert(choice.slot == Q8B_SLOT_B && choice.attempt);
+    assert(qcom_macos_slots_open(&slots, &backend, &binding));
+    assert(qcom_macos_slots_stage(&slots, QCOM_MACOS_SLOT_B, &b));
+    assert(qcom_macos_slots_select(&slots, NULL, 0, &choice));
+    assert(choice.slot == QCOM_MACOS_SLOT_B && choice.attempt);
     acknowledge();
-    assert(q8b_slots_open(&slots, &backend, &binding));
-    assert(q8b_slots_select(&slots, &proof, 0, &choice));
-    assert(choice.slot == Q8B_SLOT_B && !choice.attempt);
+    assert(qcom_macos_slots_open(&slots, &backend, &binding));
+    assert(qcom_macos_slots_select(&slots, &proof, 0, &choice));
+    assert(choice.slot == QCOM_MACOS_SLOT_B && !choice.attempt);
     assert(disk.writes == 3 && disk.flushes == 3 && efi.probes);
     assert(!efi.file_open && !efi.root_open && !files.pending);
 }

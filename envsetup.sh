@@ -1,125 +1,136 @@
-# Optional shell integration for the Q8B unixnu CLI.
+# Optional shell integration for the QcomMacos unixnu CLI.
 # Usage: source ./envsetup.sh   (compatible with both bash and zsh)
 
 if [ -n "${BASH_SOURCE:-}" ]; then
-  _q8b_src="${BASH_SOURCE[0]}"
+  _qcom_macos_src="${BASH_SOURCE[0]}"
 elif [ -n "${ZSH_VERSION:-}" ]; then
-  _q8b_src="${(%):-%x}"
+  _qcom_macos_src="${(%):-%x}"
 else
-  _q8b_src="$0"
+  _qcom_macos_src="$0"
 fi
 
-_q8b_previous="${Q8B_TOP:-}"
-export Q8B_TOP="$(cd "$(dirname "$_q8b_src")" && pwd)"
-unset _q8b_src
+_qcom_macos_previous="${QCOM_MACOS_TOP:-}"
+export QCOM_MACOS_TOP="$(cd "$(dirname "$_qcom_macos_src")" && pwd)"
+unset _qcom_macos_src
 
-if [ -n "$_q8b_previous" ] && [ "$Q8B_TOP" != "$_q8b_previous" ]; then
-  if [ "${Q8B_DL_DIR:-}" = "$_q8b_previous/dl" ]; then unset Q8B_DL_DIR; fi
-  if [ "${Q8B_OUT_DIR:-}" = "$_q8b_previous/out" ]; then unset Q8B_OUT_DIR; fi
-  unset Q8B_CONFIG Q8B_ENV_CONFIG Q8B_STORAGE Q8B_ENV_STORAGE
+if [ -n "$_qcom_macos_previous" ] && [ "$QCOM_MACOS_TOP" != "$_qcom_macos_previous" ]; then
+  if [ "${QCOM_MACOS_DL_DIR:-}" = "$_qcom_macos_previous/dl" ]; then unset QCOM_MACOS_DL_DIR; fi
+  if [ "${QCOM_MACOS_OUT_DIR:-}" = "$_qcom_macos_previous/out" ]; then unset QCOM_MACOS_OUT_DIR; fi
+  unset QCOM_MACOS_CONFIG QCOM_MACOS_ENV_CONFIG QCOM_MACOS_STORAGE QCOM_MACOS_ENV_STORAGE
 fi
-unset _q8b_previous
-if [ -z "${Q8B_CONFIG:-}" ] || [ "$Q8B_CONFIG" = "${Q8B_ENV_CONFIG:-}" ]; then
-  Q8B_CONFIG="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --selected)" || return $?
-  export Q8B_ENV_CONFIG="$Q8B_CONFIG"
+unset _qcom_macos_previous
+if [ -z "${QCOM_MACOS_CONFIG:-}" ] || [ "$QCOM_MACOS_CONFIG" = "${QCOM_MACOS_ENV_CONFIG:-}" ]; then
+  QCOM_MACOS_CONFIG="$(python3 -B "$QCOM_MACOS_TOP/scripts/lib/board_config.py" --selected)" || return $?
+  export QCOM_MACOS_ENV_CONFIG="$QCOM_MACOS_CONFIG"
 fi
-export Q8B_CONFIG
-if [ -z "${Q8B_STORAGE:-}" ] || [ "$Q8B_STORAGE" = "${Q8B_ENV_STORAGE:-}" ]; then
-  Q8B_STORAGE="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --storage)" || return $?
-  export Q8B_ENV_STORAGE="$Q8B_STORAGE"
+export QCOM_MACOS_CONFIG
+if [ -z "${QCOM_MACOS_STORAGE:-}" ] || [ "$QCOM_MACOS_STORAGE" = "${QCOM_MACOS_ENV_STORAGE:-}" ]; then
+  QCOM_MACOS_STORAGE="$(python3 -B "$QCOM_MACOS_TOP/scripts/lib/board_config.py" --storage)" || return $?
+  export QCOM_MACOS_ENV_STORAGE="$QCOM_MACOS_STORAGE"
 fi
-export Q8B_STORAGE
+export QCOM_MACOS_STORAGE
 
-if [ -z "${Q8B_BACKEND:-}" ]; then
+if [ -z "${QCOM_MACOS_BACKEND:-}" ]; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    Q8B_BACKEND="docker"
+    QCOM_MACOS_BACKEND="docker"
   else
-    Q8B_BACKEND="host"
+    QCOM_MACOS_BACKEND="host"
   fi
 fi
-export Q8B_BACKEND
-export Q8B_DOCKER_IMAGE="${Q8B_DOCKER_IMAGE:-qcom-macos-builder:sdk-lite}"
-export Q8B_DL_DIR="${Q8B_DL_DIR:-$Q8B_TOP/dl}"
-export Q8B_OUT_DIR="${Q8B_OUT_DIR:-$Q8B_TOP/out}"
+export QCOM_MACOS_BACKEND
+export QCOM_MACOS_DOCKER_IMAGE="${QCOM_MACOS_DOCKER_IMAGE:-qcom-macos-builder:sdk-lite}"
+export QCOM_MACOS_DL_DIR="${QCOM_MACOS_DL_DIR:-$QCOM_MACOS_TOP/dl}"
+export QCOM_MACOS_OUT_DIR="${QCOM_MACOS_OUT_DIR:-$QCOM_MACOS_TOP/out}"
 
 croot() {
-  cd "$Q8B_TOP" || return $?
+  cd "$QCOM_MACOS_TOP" || return $?
 }
 
 unixnu() {
-  "$Q8B_TOP/unixnu" "$@" || return $?
+  "$QCOM_MACOS_TOP/unixnu" "$@" || return $?
   case " $* " in
     *" target select "*|*" defconfig "*)
-      Q8B_CONFIG="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --selected)" || return $?
-      Q8B_STORAGE="$(python3 -B "$Q8B_TOP/scripts/lib/board_config.py" --storage)" || return $?
-      export Q8B_CONFIG Q8B_ENV_CONFIG="$Q8B_CONFIG" Q8B_STORAGE Q8B_ENV_STORAGE="$Q8B_STORAGE" ;;
+      QCOM_MACOS_CONFIG="$(python3 -B "$QCOM_MACOS_TOP/scripts/lib/board_config.py" --selected)" || return $?
+      QCOM_MACOS_STORAGE="$(python3 -B "$QCOM_MACOS_TOP/scripts/lib/board_config.py" --storage)" || return $?
+      export QCOM_MACOS_CONFIG QCOM_MACOS_ENV_CONFIG="$QCOM_MACOS_CONFIG" QCOM_MACOS_STORAGE QCOM_MACOS_ENV_STORAGE="$QCOM_MACOS_STORAGE" ;;
   esac
 }
 
-q8b_configs() {
+qcom_macos_configs() {
   unixnu target list
 }
 
-q8b_lunch() {
+qcom_macos_lunch() {
   local chosen="${1:-}"
   if [ -z "$chosen" ]; then
     echo "Available qcom_macos defconfigs:"
-    q8b_configs
-    echo "Usage: q8b_lunch [defconfig_name] [--storage ufs|nvme]"
+    qcom_macos_configs
+    echo "Usage: qcom_macos_lunch [defconfig_name] [--storage ufs|nvme]"
     return 0
   fi
   unixnu target select "$@"
 }
 
-q8b_make() {
-  make -C "$Q8B_TOP" --no-print-directory "$@"
+qcom_macos_make() {
+  make -C "$QCOM_MACOS_TOP" --no-print-directory "$@"
 }
 
-q8b_docker_build() {
+qcom_macos_docker_build() {
   local target="${1:-sdk-lite}"
   case "$target" in
-    sdk-lite) q8b_make docker-image ;;
-    full-xnu) q8b_make docker-image-full ;;
-    *) echo "Usage: q8b_docker_build [sdk-lite|full-xnu]" >&2; return 1 ;;
+    sdk-lite) qcom_macos_make docker-image ;;
+    full-xnu) qcom_macos_make docker-image-full ;;
+    *) echo "Usage: qcom_macos_docker_build [sdk-lite|full-xnu]" >&2; return 1 ;;
   esac
 }
 
-q8b_docker_shell() {
-  q8b_make docker-shell
+qcom_macos_docker_shell() {
+  qcom_macos_make docker-shell
 }
 
-q8b_flash() {
+qcom_macos_flash() {
   local mode="${1:-edl}"
   shift || true
   case "$mode" in
-    edl)      q8b_make flash-edl FLASH_ARGS="$*" ;;
-    fastboot) q8b_make flash-fastboot FLASH_ARGS="$*" ;;
-    adb-dev)  q8b_make flash-adb-dev FLASH_ARGS="$*" ;;
-    *) echo "Usage: q8b_flash [edl|fastboot|adb-dev] [args...]" >&2; return 1 ;;
+    edl)      qcom_macos_make flash-edl FLASH_ARGS="$*" ;;
+    fastboot) qcom_macos_make flash-fastboot FLASH_ARGS="$*" ;;
+    adb-dev)  qcom_macos_make flash-adb-dev FLASH_ARGS="$*" ;;
+    *) echo "Usage: qcom_macos_flash [edl|fastboot|adb-dev] [args...]" >&2; return 1 ;;
   esac
 }
 
-q8b_qemu() {
-  q8b_make qemu-smoke
+qcom_macos_qemu() {
+  qcom_macos_make qemu-smoke
 }
 
-q8b_tla() {
-  q8b_make verify-tla
+qcom_macos_tla() {
+  qcom_macos_make verify-tla
 }
 
-q8b_doctor() {
-  q8b_make doctor
+qcom_macos_doctor() {
+  qcom_macos_make doctor
 }
+
+# Entry points used by pre-Installer shell scripts.
+q8b_configs() { qcom_macos_configs "$@"; }
+q8b_lunch() { qcom_macos_lunch "$@"; }
+q8b_make() { qcom_macos_make "$@"; }
+q8b_docker_build() { qcom_macos_docker_build "$@"; }
+q8b_docker_shell() { qcom_macos_docker_shell "$@"; }
+q8b_flash() { qcom_macos_flash "$@"; }
+q8b_qemu() { qcom_macos_qemu "$@"; }
+q8b_tla() { qcom_macos_tla "$@"; }
+q8b_doctor() { qcom_macos_doctor "$@"; }
 
 echo "================================================================"
-echo " qcom_macos build environment ready"
-echo "   Q8B_TOP          = $Q8B_TOP"
-echo "   Q8B_CONFIG       = $Q8B_CONFIG"
-echo "   Q8B_STORAGE      = $Q8B_STORAGE"
-echo "   Q8B_BACKEND      = $Q8B_BACKEND"
-echo "   Q8B_DOCKER_IMAGE = $Q8B_DOCKER_IMAGE"
-echo "   Q8B_DL_DIR       = $Q8B_DL_DIR"
+echo " QcomMacos build environment ready"
+echo "   QCOM_MACOS_TOP          = $QCOM_MACOS_TOP"
+echo "   QCOM_MACOS_CONFIG       = $QCOM_MACOS_CONFIG"
+echo "   QCOM_MACOS_STORAGE      = $QCOM_MACOS_STORAGE"
+echo "   QCOM_MACOS_BACKEND      = $QCOM_MACOS_BACKEND"
+echo "   QCOM_MACOS_DOCKER_IMAGE = $QCOM_MACOS_DOCKER_IMAGE"
+echo "   QCOM_MACOS_DL_DIR       = $QCOM_MACOS_DL_DIR"
 echo "   Commands: unixnu --help | unixnu target list | unixnu build"
-echo "             q8b_configs | q8b_lunch | q8b_docker_build | q8b_make"
-echo "             q8b_qemu | q8b_tla | q8b_flash | q8b_doctor | croot"
+echo "             qcom_macos_configs | qcom_macos_lunch | qcom_macos_docker_build | qcom_macos_make"
+echo "             qcom_macos_qemu | qcom_macos_tla | qcom_macos_flash | qcom_macos_doctor | croot"
 echo "================================================================"

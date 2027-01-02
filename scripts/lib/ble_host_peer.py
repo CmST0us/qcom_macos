@@ -10,8 +10,8 @@ import time
 from boot_observation_timeline import _check_tag
 
 
-_READY = b"Q8B_BLE_PEER READY\n"
-_TAIL = b"Q8B_BLE_PEER READ\nQ8B_BLE_PEER PASS\n"
+_READY = b"QCOM_MACOS_BLE_PEER READY\n"
+_TAIL = b"QCOM_MACOS_BLE_PEER READ\nQCOM_MACOS_BLE_PEER PASS\n"
 _READY_TIMEOUT = 30
 _EXIT_TIMEOUT = 5
 _STOP_TIMEOUT = 2
@@ -78,7 +78,7 @@ def ble_peer(root: Path, directory: Path, tag: str, seconds: int):
         _check_directory(directory)
         if os.path.lexists(directory / "ble-peer.log"):
             raise ValueError("本轮 ble-peer.log 已存在")
-        command = [root / "build/radio/q8b-ble-peer", "--timeout", str(seconds + _CYCLE_ALLOWANCE)]
+        command = [root / "build/radio/QcomMacosBLEPeer", "--timeout", str(seconds + _CYCLE_ALLOWANCE)]
         peer = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     except OSError as error:
         raise ValueError(f"无法启动宿主 BLE 外设，{error}") from error

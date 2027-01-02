@@ -8,10 +8,10 @@ services:
     working_dir: /workspace
     volumes:
       - ..:/workspace
-      - ${Q8B_DL_DIR:-../dl}:/workspace/dl
+      - ${QCOM_MACOS_DL_DIR:-../dl}:/workspace/dl
     environment:
-      - Q8B_CONFIG=${Q8B_CONFIG:-q8b_macos27_edl_standalone_defconfig}
-      - Q8B_BACKEND=host
+      - QCOM_MACOS_CONFIG=${QCOM_MACOS_CONFIG:-${Q8B_CONFIG:-radxa-q8b-macos_defconfig}}
+      - QCOM_MACOS_BACKEND=host
       - TLA2TOOLS_JAR=/opt/tla/tla2tools.jar
 
   builder-full:
@@ -23,9 +23,9 @@ services:
     working_dir: /workspace
     volumes:
       - ..:/workspace
-      - ${Q8B_DL_DIR:-../dl}:/workspace/dl
+      - ${QCOM_MACOS_DL_DIR:-../dl}:/workspace/dl
     environment:
-      - Q8B_CONFIG=${Q8B_CONFIG:-q8b_macos27_edl_standalone_defconfig}
-      - Q8B_BACKEND=host
+      - QCOM_MACOS_CONFIG=${QCOM_MACOS_CONFIG:-${Q8B_CONFIG:-radxa-q8b-macos_defconfig}}
+      - QCOM_MACOS_BACKEND=host
       - TLA2TOOLS_JAR=/opt/tla/tla2tools.jar
       - UNIXNU_TOOLCHAIN=/opt/unixnu-linux

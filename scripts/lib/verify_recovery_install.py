@@ -66,7 +66,7 @@ def _check_manifest(plan, layout, storage, action, identity, system_index, efi_i
     from recovery_content import CHUNK, SYSTEM_BYTES
     from ufs_layout import ALIGN, BLOCK
 
-    mode = {"install": 1, "update": 2, "repair": 3}[action]
+    mode = {"install": 1, "update": 2, "repair": 3, "reset": 4}[action]
     medium = {"ufs": 1, "nvme": 2}[storage]
     sector = layout.sector_size
     install = action == "install"
@@ -134,7 +134,9 @@ def _check_storage_plans(work: Path) -> None:
                 ("ufs", BLOCK, minimum + ALIGN + 13, "install"),
                 ("nvme", 512, (1 << 32) + 1, "install"),
                 ("nvme", BLOCK, minimum + ALIGN + 13, "update"),
-                ("ufs", BLOCK, minimum, "repair")):
+                ("ufs", BLOCK, minimum, "repair"),
+                ("ufs", BLOCK, minimum + 13, "reset"),
+                ("nvme", 512, (1 << 32) + 1, "reset")):
             identity = hashlib.sha256(f"{storage}/{sector}/{count}".encode()).digest()
             disk = f"{sector}:{count}:{identity.hex()}"
             layout, probed = storage_target(storage, "192.0.2.1", disk, "192.0.2.2")
@@ -180,7 +182,9 @@ def _storage_kit(ordered) -> None:
     # follows the imported API, including when it delegates serialization.
     import storage_kit
 
-    if (not {"storage_plan", "storage_tcp", "storage_geometry", "install_boot", "release_names"} <= set(storage_kit.MODULES)
+    required = {"storage_plan", "storage_tcp", "storage_geometry", "install_boot", "release_names",
+                "recovery_usb", "recovery_media", "installer_devices", "installer_media", "installer_ui", "installer_source"}
+    if (not required <= set(storage_kit.MODULES)
             or "storage_firehose" not in storage_kit.USB_MODULES
             or "legacy_ufs" in (*storage_kit.MODULES, *storage_kit.USB_MODULES)):
         raise ValueError("StorageInstall package must ship the universal plan and transport modules")
@@ -194,15 +198,16 @@ def _storage_kit(ordered) -> None:
             "hashes[INDEX] != SYSTEM_INDEX", 'hashes["esp.img"]', "storage=list(kit.MEDIA)",
             "layout_version=LAYOUT_VERSION", 'data_mode="on-board"', "_check_inputs(revisions)", forbidden=prebuilt)
     ordered("scripts/lib/storage_kit.py", "INSTALLER_EFI as RECEIVER", 'command.add_argument("--storage"',
-            "required=True", "development=False", "def _unpack(", 'info["data_mode"] != "on-board"',
+            "required=True", "development=False", "def _metadata(", 'info["data_mode"] != "on-board"',
             'info["system"]["sha256"] != IMAGE_SHA256', "files[INDEX] != SYSTEM_INDEX",
-            'if args.action in ("install", "verify")', "names.append(HANDOFF)", "def _system(",
-            'args.action in ("update", "repair")', "return None", "SystemReader(", "def _tcp(",
+            "def _unpack(", 'args.action in ("install", "reset", "export", "verify")', "names.append(HANDOFF)",
+            "def _system(", 'args.action in ("update", "repair", "reset")', "return None", "SystemReader(", "def _tcp(",
             "storage_target(args.storage, args.tcp, args.disk, args.peer_ip)",
             "build_storage_plan(layout, fingerprint, action=args.action, esp=esp, system=system, digests=digests)",
             "if args.yes:", "transfer(args.tcp, plan,", "def _usb(", "if not args.yes:", "return",
             "storage_edl.bootstrap(args.storage,", "cable_fastboot.transfer(", "storage_edl.deploy(args.storage, args.action,",
-            "def run(", 'esp = work / "esp.img"', 'if args.action == "install":', 'if args.transport == "cable":',
+            "def run(", 'esp = work / "esp.img"', 'if args.action in ("install", "reset"):',
+            'if args.action == "install":', 'if args.transport == "cable":',
             "session = secrets.token_hex(16)", "materialize(esp, work / HANDOFF, prepared, session=session)",
             "esp = prepared", "_tcp(args, esp, system,", "_usb(args, esp, system,", forbidden=prebuilt)
     ordered("scripts/lib/install_boot.py", "def handoff_index(", "hashlib.sha256(table).hexdigest() != SYSTEM_INDEX",
@@ -223,12 +228,12 @@ def check_storage_install() -> None:
 
     geometry = image_geometry()
     _config("StorageInstall", dict(geometry, EspParts=64),
-            "TypeOK Geometry TargetBinding WriteBoundary ExistingData Publication Acceptance",
+            "TypeOK Geometry TargetBinding WriteBoundary ExistingData ResetAuthorization Publication Acceptance",
             "TransferOrder Resolves")
     if (CHUNK, CHECK, WRITE, ZERO, PORT) != (8 << 20, 2, 3, 4, 54572):
         raise ValueError("StorageInstall record ABI or TCP4 port mismatch")
-    transaction = (REPO_ROOT / "board/package/Q8BRecoveryTransaction.h").read_text(encoding="utf-8")
-    pin = transaction.partition("#define Q8B_RECOVERY_SYSTEM_INDEX")[2].partition("}")[0]
+    transaction = (REPO_ROOT / "board/package/QcomMacosRecoveryTransaction.h").read_text(encoding="utf-8")
+    pin = transaction.partition("#define QCOM_MACOS_RECOVERY_SYSTEM_INDEX")[2].partition("}")[0]
     digest = bytes(int(byte, 16) for byte in re.findall(r"0x[0-9a-fA-F]+", pin))
     if (digest.hex() != recovery_usb.SYSTEM_INDEX or digest.hex() != SYSTEM_INDEX_SHA256
             or recovery_usb.SYSTEM_SHA != IMAGE_SHA256):
@@ -238,6 +243,9 @@ def check_storage_install() -> None:
     ordered = source_order_checker("StorageInstall", REPO_ROOT, errors)
     _storage_kit(ordered)
     _edl_writes(REPO_ROOT / "scripts/lib/storage_edl.py")
+    ordered("specs/tla/StorageInstall.tla", "Wire == [install |-> 1, update |-> 2, repair |-> 3, reset |-> 4]",
+            "action |-> Wire[mode]", r'fault = "Menu6" => Offer.action \in {Wire.update, Wire.repair}',
+            r"mode \in DOMAIN Wire")
     ordered("scripts/lib/storage_tcp.py", 'plan.action == "install"', "record.op == CHECK", "raise ValueError(",
             "def transmit(", "_require_tcp_plan(plan)", "plan.check_inputs()", "hashlib.sha256(plan.manifest)",
             '_message(connection, 1, b"H")', "_receive(connection, 64) != plan.fingerprint + digest",
@@ -246,8 +254,8 @@ def check_storage_install() -> None:
             '_message(connection, index, b"V")', "written += record.size", '_message(connection, count, b"R")',
             "plan.check_inputs()", "connection.sendall(digest)", '_message(connection, count, b"F")',
             "TOTAL.unpack(", "if written != actual:", "def transfer(", "Q8BNvmeInstall.efi",
-            "{INSTALLER_EFI} {plan.storage}", "plan.action", "{mode} {address} {peer} {digest}")
-    ordered("scripts/lib/q8b_edl.py", "def _transfer(", "*self._memory_args", '"--lun", "0"',
+            "{INSTALLER_EFI} {plan.storage}", "mode = plan.action\n", "{mode} {address} {peer} {digest}")
+    ordered("scripts/lib/qcom_macos_edl.py", "def _transfer(", "*self._memory_args", '"--lun", "0"',
             "self._parse_receipt(output, lba, blocks, writing)", "serial != self._serial",
             "raise FirehoseError(", forbidden=r'''["']--lun["'](?!,\s*["']0["'])''')
     ordered("scripts/lib/storage_firehose.py", "def _ufs_identity(", "ufs_layout_from_probe(",
@@ -259,25 +267,33 @@ def check_storage_install() -> None:
     ordered("scripts/lib/storage_edl.py", "def _image_batches(", "record.op not in allowed",
             "record.lba * sector != offset", "offset != (first_block + blocks) * BLOCK",
             "def _program(", "plan.check_inputs()", "target._write(batch.lba, batch.size)",
-            "_mismatch(target, plan, batch)", "if mismatch is not None:", "def _execute(",
+            "_mismatch(target, plan, batch)", "if mismatch is not None:", "def _require_single_slot(target):",
+            "target.fetch(ALIGN * target.scale + first", 'for component in (b"EFI        ", b"Q8B        ")',
+            '{b"STATE0  BIN", b"STATE1  BIN", b"SLOT0   BIN", b"SLOT1   BIN"}',
+            "if any(name in markers for name, _, _ in entries(root)):", "raise ValueError(",
+            "def _execute(", 'install = plan.action == "install"\n', 'reset = plan.action == "reset"\n',
             "transaction = store - target.scale", "_metadata(records[main], WRITE if install else CHECK, 0, primary)",
             "_metadata(records[mirror], WRITE if install else CHECK, tail, backup)",
             "_metadata(records[plan.commit - 1], ZERO, transaction, bytes(BLOCK))",
-            "layout.root_blocks, check=system is None", "ALIGN, layout.efi_blocks, check=False",
+            "layout.root_blocks, check=not install or system is None", "ALIGN, layout.efi_blocks, check=False",
+            "def check_data():", "if reset:", "if target.fetch(transaction, 2 * BLOCK) != headers:",
+            "raise ValueError(", "elif target.fetch(store, BLOCK) != nxsb:", "raise ValueError(",
             "check_gpt()", "headers = target.fetch(transaction, 2 * BLOCK)", 'headers.startswith(b"Q8BREC01")',
+            "raise ValueError(", "if reset and any(headers[:BLOCK]):",
             "raise ValueError(", "nxsb = headers[BLOCK:]", "validate_superblock(nxsb, layout.data_pages)",
+            "if reset:\n            _require_single_slot(target)",
             "enumerate(system_batches", "_mismatch(target, plan, batch)", "if not install", "raise ValueError(",
             "if system is None:", "raise ValueError(", "_program(target, plan, batch)",
-            'target.put("Recovery transaction", transaction, bytes(BLOCK))',
+            'target.put("Recovery transaction", transaction, bytes(BLOCK))', "elif reset:", "check_data()",
             "for batch in efi_batches:", "_program(target, plan, batch)", "if install:",
             'target.put("backup GPT", tail, plan.payload(mirror))', 'target.put("primary GPT", 0, plan.payload(main))',
-            "check_gpt()", "if not install and target.fetch(store, BLOCK) != nxsb:", "plan.check_inputs()",
+            "check_gpt()", "if not install:", "check_data()", "plan.check_inputs()",
             "deployment_session(", "def deploy(", "fingerprint = target.namespace.fingerprint",
             "build_storage_plan(target.layout, fingerprint", "(plan.storage, plan.action, plan.fingerprint) !=",
             "(storage, action, fingerprint)", "return _execute(")
     if errors:
         raise ValueError("\n".join(errors))
-    with tempfile.TemporaryDirectory(prefix="q8b-storage-plan-") as work:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-storage-plan-") as work:
         _check_storage_plans(Path(work))
 
 
@@ -323,16 +339,16 @@ def check_recovery_install() -> None:
     # firmware boot, a real flush or a successful board-side APFS mount.
     errors = []
     ordered = source_order_checker("RecoveryInstall", REPO_ROOT, errors)
-    ordered("firmware/recovery/menu.c", "int q8b_recovery_select_disk(", "static int confirm_write(",
+    ordered("firmware/recovery/menu.c", "int qcom_macos_recovery_select_disk(", "static int confirm_write(",
             'ui->ufs ? u"UFS0" : u"J3"', 'u"EFI"', 'u"ERASE"',
             "if (!valid_disk(target)) target = NULL", "select_action(&ui, target, local)",
-            "mode == Q8B_RECOVERY_INSTALL", "mode == Q8B_RECOVERY_REPAIR",
+            "mode == QCOM_MACOS_RECOVERY_INSTALL", "mode == QCOM_MACOS_RECOVERY_REPAIR",
             "if (!confirm_write(&ui, target, &request)) continue", "*choice = request")
     ordered("firmware/recovery/layout.h", "whole = disk->sectors / mib",
-            "table->edges[Q8B_LOG] = table->edges[Q8B_PARTITIONS] - log_size",
-            "disk->data_blocks != (table->edges[Q8B_LOG] - table->edges[Q8B_DATA]) / scale",
+            "table->edges[QCOM_MACOS_LOG] = table->edges[QCOM_MACOS_PARTITIONS] - log_size",
+            "disk->data_blocks != (table->edges[QCOM_MACOS_LOG] - table->edges[QCOM_MACOS_DATA]) / scale",
             "last = disk->sectors - 1", "table->backup_lba = last - BOOT_GPT_BYTES / sector",
-            "disk->ufs ? q8b_ufs_disk_guid : q8b_nvme_disk_guid", "boot_log_check_layout(")
+            "disk->ufs ? qcom_macos_ufs_disk_guid : qcom_macos_nvme_disk_guid", "boot_log_check_layout(")
     ordered("firmware/recovery/ufs_target.h", "recovery_ufs_lun0(", "target->hd",
             "boot_log_ufs_vendor(node, 0)", "boot_log_ufs_vendor(node, 1)",
             "address[0] == 0 && address[1] == 0", "recovery_ufs_identify(",
@@ -340,7 +356,7 @@ def check_recovery_install() -> None:
             'boot_log_equal(info.type, "UFS", 3)', "recovery_serial_digest(payload, length, digest)")
     ordered("firmware/recovery/media.c", 'boot_log_equal(m->magic, "Q8BMED03", 8)',
             "if (m->flags == FULL_MEDIA)", "REQUIRE(!universal_media(m))",
-            "disk->ufs && !universal_media(&manifest)", "return Q8B_MEDIA_INCOMPATIBLE",
+            "disk->ufs && !universal_media(&manifest)", "return QCOM_MACOS_MEDIA_INCOMPATIBLE",
             "if (disk->ufs) REQUIRE(universal_media(&manifest) && !lab && !slots && (!install || onboard))")
     ordered("firmware/installer/nvme_install.c", "static EFI_STATUS blocks(",
             "if (!same_disk()) return BOOT_LOG_MEDIA_CHANGED", "disk->WriteBlocks(",
@@ -350,8 +366,8 @@ def check_recovery_install() -> None:
             "static EFI_STATUS revalidate(", "selected->ufs != target_ufs", "TRY(identify())", "generation != media.MediaId",
             "selected->nsid != target_nsid", "selected->sector != media.BlockSize",
             "selected->sectors != media.LastBlock + 1", "selected->data_blocks != data_pages",
-            "!boot_log_equal(selected->fingerprint, fingerprint, 32)", "q8b_recovery_select_disk(",
-            "q8b_recovery_menu(",
+            "!boot_log_equal(selected->fingerprint, fingerprint, 32)", "qcom_macos_recovery_select_disk(",
+            "qcom_macos_recovery_menu(",
             "TRY(revalidate(&selected))", "return recovery_local(")
     ordered("firmware/recovery/layout.h", "static inline EFI_STATUS recovery_write_verified(",
             "io->transfer(lba, bytes, data, 1)", "if (!status) status = io->flush()",
@@ -366,7 +382,7 @@ def check_recovery_install() -> None:
             "write_verified(io, lba, size)")
     ordered("firmware/recovery/media.c", "static EFI_STATUS prepare_data(",
             "recovery_prepare(&transaction", "write_checked(io, transaction_lba(disk)",
-            "write_checked(io, gpt.edges[Q8B_DATA], NVME_PLAN_BLOCK)",
+            "write_checked(io, gpt.edges[QCOM_MACOS_DATA], NVME_PLAN_BLOCK)",
             "TRY(io->revalidate(disk))", "if (disk->ufs) return recovery_runtime_boot_ufs(attempt)",
             "return recovery_runtime_boot(disk->nsid, attempt)")
     ordered("firmware/recovery/media.c", "static EFI_STATUS execute(",
@@ -377,28 +393,28 @@ def check_recovery_install() -> None:
             "TRY(recovery_runtime_load(", "GetNextMonotonicCount(&attempt)",
             "if (finish)", "system_index[0], COMPARE_TARGET", "system_index[SYSTEM_PARTS - 1], COMPARE_TARGET",
             "system_check = install ? VERIFY_SOURCE : COMPARE_TARGET", "if (install && onboard) system_check = CHECK_LENGTHS",
-            "Q8B_SYSTEM, system_check", "TRY(io->revalidate(disk))",
+            "QCOM_MACOS_SYSTEM, system_check", "TRY(io->revalidate(disk))",
             "if (check_ready) return resume_job(disk, io, 0)",
             "if (lab)", "return recovery_runtime_boot(disk->nsid, 0)",
-            "if (mode == Q8B_RECOVERY_CHECK)", "Q8B_EFI, COMPARE_TARGET",
+            "if (mode == QCOM_MACOS_RECOVERY_CHECK)", "QCOM_MACOS_EFI, COMPARE_TARGET",
             "return check_data(io, disk->data_blocks, 0)", "if (install)", "if (onboard)",
-            "write_checked(io, gpt.edges[Q8B_EFI], NVME_PLAN_BLOCK)", "Q8B_SYSTEM, APPLY",
+            "write_checked(io, gpt.edges[QCOM_MACOS_EFI], NVME_PLAN_BLOCK)", "QCOM_MACOS_SYSTEM, APPLY",
             "write_checked(io, 16 * (NVME_PLAN_BLOCK / sector), NVME_PLAN_BLOCK)",
-            "write_checked(io, gpt.edges[Q8B_LOG], NVME_PLAN_BLOCK)",
+            "write_checked(io, gpt.edges[QCOM_MACOS_LOG], NVME_PLAN_BLOCK)",
             "if (onboard) return prepare_data(", "TRY(blank_data(io, dir, sector, APPLY))",
             "TRY(check_data(io, disk->data_blocks, 0))", "TRY(io->revalidate(disk))",
-            "if (finish) TRY(resume_job(", "Q8B_EFI, APPLY", "if (install || finish)",
+            "if (finish) TRY(resume_job(", "QCOM_MACOS_EFI, APPLY", "if (install || finish)",
             "if (finish) TRY(resume_job(", "write_checked(io, gpt.backup_lba, gpt.backup_bytes)",
             "write_checked(io, 0, gpt.primary_bytes)", "TRY(check_gpt(io))", "if (finish)",
             "TRY(check_data(io, disk->data_blocks, 0))", "write_checked(io, transaction_lba(disk), NVME_PLAN_BLOCK)",
             "return check_data(io, disk->data_blocks, 0)")
-    ordered("board/runtime/q8b_recovery_data.h", f"Q8B_BLOCK = {BLOCK}",
-            f"Q8B_DATA_FIRST = {constants['DataFirst']}", f"Q8B_TAIL_BLOCKS = {constants['LogPages']} + 256",
-            "r->initialize &&", "r->first == Q8B_DATA_FIRST", "static bool allowed_window(",
+    ordered("board/runtime/qcom_macos_recovery_data.h", f"QCOM_MACOS_BLOCK = {BLOCK}",
+            f"QCOM_MACOS_DATA_FIRST = {constants['DataFirst']}", f"QCOM_MACOS_TAIL_BLOCKS = {constants['LogPages']} + 256",
+            "r->initialize &&", "r->first == QCOM_MACOS_DATA_FIRST", "static bool allowed_window(",
             "valid_device_request(r)", "w->authorized && w->whole && w->writable && w->idle",
-            "w->registry_id == r->registry_id", "w->first == r->first", "w->block_size == Q8B_BLOCK",
-            "w->size == r->bytes", "w->blocks == r->bytes / Q8B_BLOCK")
-    ordered("board/runtime/q8b_recovery_data.c", "static bool checkpoint(", "u64(nx + 40) != blocks",
+            "w->registry_id == r->registry_id", "w->first == r->first", "w->block_size == QCOM_MACOS_BLOCK",
+            "w->size == r->bytes", "w->blocks == r->bytes / QCOM_MACOS_BLOCK")
+    ordered("board/runtime/qcom_macos_recovery_data.c", "static bool checkpoint(", "u64(nx + 40) != blocks",
             "checkpoint_objects(fd,", "static bool verify_template(", "VERIFY, &expected", "COUNT, &actual",
             "allowed_window(&s->request, window)", "if (ok && !fresh) ok = checkpoint(fd, s->request.bytes)",
             "static int install(", "PREFLIGHT, &count", "!check_device(s, true)",

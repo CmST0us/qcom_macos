@@ -6,7 +6,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
-#include "Q8BNvmeHost.h"
+#include "QcomMacosNvmeHost.h"
 
 enum {
   PsciFeatures = 0x8400000au,
@@ -14,7 +14,7 @@ enum {
   PsciSystemReset = 0x84000009u,
 };
 
-static uint64_t q8b_psci(uint64_t fid, uint64_t a1) {
+static uint64_t radxa_q8b_psci(uint64_t fid, uint64_t a1) {
   register uint64_t x0 __asm__("x0") = fid;
   register uint64_t x1 __asm__("x1") = a1;
   register uint64_t x2 __asm__("x2") = 0;
@@ -32,53 +32,53 @@ static int g_reset_ok = 0;
 volatile int32_t boot_reset_wdt_stats[4] = {0, 0, 0, 0};
 
 extern void boot_log_panic_flush(void) __attribute__((weak_import));
-extern void q8b_ufs_log_panic_dump(const char *panic_text) __attribute__((weak_import));
+extern void radxa_q8b_ufs_log_panic_dump(const char *panic_text) __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
-extern int q8b_ufs_log_early_active(void);
+extern int radxa_q8b_ufs_log_early_active(void);
 
 // halt_all_cpus may request a restart before IOPlatformExpert exists.
 // Only a timed RAM trial still owning the early UFS queue can use this path.
-void q8b_early_restart(void) {
+void qcom_macos_early_restart(void) {
   unsigned trial = 0, seconds = 0;
-  if (PE_halt_restart || !q8b_ufs_log_early_active() || !&q8b_ufs_log_panic_dump ||
+  if (PE_halt_restart || !radxa_q8b_ufs_log_early_active() || !&radxa_q8b_ufs_log_panic_dump ||
       !PE_parse_boot_argn("q8b-ram", &trial, sizeof trial) || trial != 1 ||
       !PE_parse_boot_argn("autoreset", &seconds, sizeof seconds) || !seconds) return;
-  q8b_ufs_log_panic_dump(&boot_progress_panic_text ? boot_progress_panic_text : NULL);
-  if ((int32_t)q8b_psci(PsciFeatures, PsciSystemReset) >= 0)
-    (void)q8b_psci(PsciSystemReset, 0);
+  radxa_q8b_ufs_log_panic_dump(&boot_progress_panic_text ? boot_progress_panic_text : NULL);
+  if ((int32_t)radxa_q8b_psci(PsciFeatures, PsciSystemReset) >= 0)
+    (void)radxa_q8b_psci(PsciSystemReset, 0);
 }
 
-static int q8b_halt_restart(unsigned type) {
+static int qcom_macos_halt_restart(unsigned type) {
   IOLog("[q8b-power] request=%u off=%d reset=%d\n", type, g_off_ok, g_reset_ok);
   switch (type) {
     case kPEHaltCPU:
     case kPEUPSDelayHaltCPU:
       if (g_off_ok) {
-        (void)q8b_nvme_shutdown();
-        (void)q8b_psci(PsciSystemOff, 0);
+        (void)qcom_macos_nvme_shutdown();
+        (void)radxa_q8b_psci(PsciSystemOff, 0);
       }
       return -1;
     case kPERestartCPU:
       if (g_reset_ok) {
-#ifdef Q8B_NVME_RECOVERY
-        q8b_recovery_uart("restart", type);
+#ifdef QCOM_MACOS_NVME_RECOVERY
+        qcom_macos_recovery_uart("restart", type);
 #endif
-        (void)q8b_nvme_shutdown();
-        (void)q8b_psci(PsciSystemReset, 0);
+        (void)qcom_macos_nvme_shutdown();
+        (void)radxa_q8b_psci(PsciSystemReset, 0);
       }
       return -1;
     case kPEPanicRestartCPU:
     case kPEPanicRestartCPUNoCallouts:
-#ifdef Q8B_NVME_RECOVERY
-      q8b_recovery_uart("panic", type);
+#ifdef QCOM_MACOS_NVME_RECOVERY
+      qcom_macos_recovery_uart("panic", type);
       if (&boot_progress_panic_text && boot_progress_panic_text[0])
-        q8b_recovery_uart(boot_progress_panic_text, type);
+        qcom_macos_recovery_uart(boot_progress_panic_text, type);
 #endif
       if (&boot_log_panic_flush) boot_log_panic_flush();
-      if (&q8b_ufs_log_panic_dump) {
-        q8b_ufs_log_panic_dump(&boot_progress_panic_text ? boot_progress_panic_text : NULL);
+      if (&radxa_q8b_ufs_log_panic_dump) {
+        radxa_q8b_ufs_log_panic_dump(&boot_progress_panic_text ? boot_progress_panic_text : NULL);
       }
-      if (g_reset_ok) (void)q8b_psci(PsciSystemReset, 0);
+      if (g_reset_ok) (void)radxa_q8b_psci(PsciSystemReset, 0);
       return -1;
     case kPEPanicSync:
     case kPEPagingOff:
@@ -93,11 +93,11 @@ static int q8b_halt_restart(unsigned type) {
 }
 
 void boot_reset_install_platform(void) {
-  g_off_ok = (int32_t)q8b_psci(PsciFeatures, PsciSystemOff) >= 0;
-  g_reset_ok = (int32_t)q8b_psci(PsciFeatures, PsciSystemReset) >= 0;
+  g_off_ok = (int32_t)radxa_q8b_psci(PsciFeatures, PsciSystemOff) >= 0;
+  g_reset_ok = (int32_t)radxa_q8b_psci(PsciFeatures, PsciSystemReset) >= 0;
   int (*expected)(unsigned) = NULL;
   (void)__atomic_compare_exchange_n(&PE_halt_restart, &expected,
-                                    q8b_halt_restart, 0, __ATOMIC_ACQ_REL,
+                                    qcom_macos_halt_restart, 0, __ATOMIC_ACQ_REL,
                                     __ATOMIC_ACQUIRE);
   IOLog("[q8b-power] PSCI handler installed off=%d reset=%d\n", g_off_ok, g_reset_ok);
 }

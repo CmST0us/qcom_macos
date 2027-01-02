@@ -3,7 +3,7 @@
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
 #include "NvmeRoot.h"
 
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
 static constexpr bool kRecoveryStorage = true;
 #else
 static constexpr bool kRecoveryStorage = false;
@@ -710,8 +710,8 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
 // ---- LUN 0 write windows --------------------------------------------------------------------------------------------
 // Each extent is half-open, in absolute 4 KiB LBAs. A snapshot replaces the store for the whole boot.
 // Even in save mode, the gaps between extents (including SHNGDATA) are never part of the window.
-struct Q8BSnapshotExtent { uint64_t first, end; };
-static constexpr Q8BSnapshotExtent kSnapshotExtents[] = {
+struct QcomMacosSnapshotExtent { uint64_t first, end; };
+static constexpr QcomMacosSnapshotExtent kSnapshotExtents[] = {
   { 27957504, 28123392 }, { 28133632, 28362240 }, { 30999040, 31031552 }
 };
 static constexpr uint64_t kSnapshotLogFirst = 31172352, kSnapshotUserEnd = 31246080;
@@ -766,8 +766,8 @@ static bool hostInWindow (uint64_t lba, uint32_t blocks)
 static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 {
   if (!blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
-#if __has_include(<Q8BRecoveryBuild.h>)
-  if (first != Q8B_RECOVERY_TXN_BLOCK + 1 || gHostPanic) return false;
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+  if (first != QCOM_MACOS_RECOVERY_TXN_BLOCK + 1 || gHostPanic) return false;
 #endif
   IOLockLock (gSlotLock);
   const bool ok = !gStoreOpen && !hostSnapshotMode () && (!kRecoveryStorage || !gStoreBlocks) &&
@@ -857,16 +857,16 @@ static IOReturn hostSyncCache (void)
   return gNvme.flush () ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
 // The caller holds the GPT lock after draining Data. Consume the one-shot
 // permission before submission, even if the device later fails to respond.
 static bool gUfsReceiptIssued;
-static bool hostWriteRecoveryReady (const q8b_recovery_transaction &ready)
+static bool hostWriteRecoveryReady (const qcom_macos_recovery_transaction &ready)
 {
   if (gUfsReceiptIssued || gNvme.active () || !gHost.ready || gHost.poisoned || gHostPanic ||
       gStoreOpen || gLogOpen || hostSnapshotMode () || ready.nsid || !ready.attempt ||
       !gStoreBlocks || ready.first != gStoreFirst || ready.blocks != gStoreBlocks ||
-      ready.phase != Q8B_RECOVERY_READY || ready.sector != sizeof (ready)) return false;
+      ready.phase != QCOM_MACOS_RECOVERY_READY || ready.sector != sizeof (ready)) return false;
   gUfsReceiptIssued = true;
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
@@ -875,7 +875,7 @@ static bool hostWriteRecoveryReady (const q8b_recovery_transaction &ready)
     return false;
   }
   uint8_t cdb[10] = { 0x2a, 0x08 }; // WRITE(10), FUA, one fixed 4 KiB guard page
-  putBe32 (cdb + 2, Q8B_RECOVERY_TXN_BLOCK);
+  putBe32 (cdb + 2, QCOM_MACOS_RECOVERY_TXN_BLOCK);
   cdb[8] = 1;
   memcpy (slot.data, &ready, sizeof (ready));
   uint32_t scsi = 0;

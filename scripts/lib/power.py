@@ -115,7 +115,7 @@ def cycle(url, sid, port, off_seconds):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--port", type=int, default=int(os.environ.get("Q8B_POWER_PORT", "3")))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("RADXA_Q8B_POWER_PORT", "3")))
     ap.add_argument("--off-seconds", type=float, default=4.0)
     ap.add_argument("--skill-path", default=os.environ.get("IONBRIDGE_SKILL_PATH", DEFAULT_SKILL_PATH))
     ap.add_argument("--dry-run", action="store_true")

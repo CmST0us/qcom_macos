@@ -11,9 +11,9 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/bootshim"
 helper="$work/bootshim/apfs_boot_util"
 xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -O2 -Wall -Wextra -Werror \
-    -DQ8B_ABSENT_STANDIN=1 -fblocks -framework CoreFoundation \
+    -DQCOM_MACOS_ABSENT_STANDIN=1 -fblocks -framework CoreFoundation \
     "$BOARD_DIR/runtime/apfs_boot_util.c" -o "$helper"
-codesign --force --sign - --pagesize 16384 --identifier org.unixnu.q8b.apfs_boot_util "$helper"
+codesign --force --sign - --pagesize 16384 --identifier org.unixnu.QcomMacos.apfs_boot_util "$helper"
 codesign --verify --strict "$helper"
 hash=$(codesign --display --verbose=4 "$helper" 2>&1 | sed -n 's/^CDHash=//p')
 [[ "$hash" =~ ^[0-9a-f]{40}$ ]] || die "缺少挂载工具的 CDHash"

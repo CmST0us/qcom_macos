@@ -242,7 +242,7 @@ RadioReturn ==
           /\ bus' = IF stop' = "Stopped" THEN "Off" ELSE bus
           /\ seen' = IF stop' = "Stopped" /\ port = {"WiFi"} THEN seen \cup {"StopOK"} ELSE seen
 
-\* A timed-out open or q8b_bt_serial_stop wakes a waiting front end. On
+\* A timed-out open or qcom_macos_bt_serial_stop wakes a waiting front end. On
 \* pump return, error or cancellation, close the backend before USB. A
 \* failed close still requires USB cleanup and preserves any earlier error.
 CleanupH4 ==

@@ -1,4 +1,4 @@
-"""Send one locally approved Q8B installation to a UEFI TCP4 receiver."""
+"""Send one locally approved QcomMacos installation to a UEFI TCP4 receiver."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -164,7 +164,10 @@ def transfer(address: str, plan: Plan, progress, *, peer_ip=None, ready=None) ->
     peer = _unicast(peer_ip) if peer_ip is not None else source
     if source == address or peer == address:
         raise ValueError("Board and host must have distinct addresses")
-    progress("Run this command in the target board's UEFI Shell")
+    if mode == "reset":
+        progress("恢复出厂设置会清除账户与文件。请在目标板 UEFI Shell 运行下方 reset 命令。")
+    else:
+        progress("Run this command in the target board's UEFI Shell")
     progress(f"{command} {mode} {address} {peer} {digest}")
     # Preconnecting through a NAT can leave half-open flows queued ahead
     # of the real client on a one-shot EFI listener.

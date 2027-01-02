@@ -117,7 +117,7 @@ class TransportTests(unittest.TestCase):
                         patch.object(tcp, "_connect", return_value=nullcontext(connection)) as connect:
                     result = tcp.transfer("192.0.2.5", plan, messages.append, peer_ip="192.0.2.243")
                     connect.assert_called_once_with("192.0.2.5", "192.0.2.3")
-                    self.assertIn(f"qcom_macos-installer.efi {storage} {action} 192.0.2.5 192.0.2.243 {digest.hex()}", messages)
+                    self.assertIn(f"QcomMacos-Installer.efi {storage} {action} 192.0.2.5 192.0.2.243 {digest.hex()}", messages)
                     self.assertEqual(peer.received, [tcp.LENGTH.pack(len(plan.manifest)) + plan.manifest,
                                                      plan.payload(1), digest])
                     self.assertFalse(peer.remaining)

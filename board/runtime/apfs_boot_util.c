@@ -5,9 +5,9 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include "q8b_login_trial.h"
-#include "q8b_radio_trial.h"
-#include "q8b_snapshot_marker.h"
+#include "qcom_macos_login_trial.h"
+#include "qcom_macos_radio_trial.h"
+#include "qcom_macos_snapshot_marker.h"
 #include <copyfile.h>
 #include <dirent.h>
 #include <err.h>
@@ -23,7 +23,7 @@
 #include <sysexits.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)
+#if defined(__APPLE__) && defined(QCOM_MACOS_ABSENT_STANDIN)
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <xpc/xpc.h>
@@ -80,7 +80,7 @@ static bool read_boot_string(const char *name, char *buffer, size_t capacity)
            strnlen(buffer, size) == size - 1;
 }
 
-static int snapshot_trial(struct q8b_snapshot_marker *current)
+static int snapshot_trial(struct qcom_macos_snapshot_marker *current)
 {
     char args[2048];
     if (!read_boot_string("kern.bootargs", args, sizeof(args)))
@@ -116,16 +116,16 @@ static int snapshot_trial(struct q8b_snapshot_marker *current)
     if ((strcmp(values[MODE], "1") && strcmp(values[MODE], "2")) ||
         strlen(values[TAG]) != sizeof(current->tag))
         return 0;
-    memcpy(current->magic, Q8B_SNAPSHOT_MARKER_MAGIC, sizeof(current->magic));
+    memcpy(current->magic, QCOM_MACOS_SNAPSHOT_MARKER_MAGIC, sizeof(current->magic));
     memcpy(current->tag, values[TAG], sizeof(current->tag));
     current->newline = '\n';
-    if (!q8b_snapshot_marker_valid(current))
+    if (!qcom_macos_snapshot_marker_valid(current))
         return 0;
 
     // The shared gate checks the timer, RAM, persistence, trace, optional
     // lab=1 and conflicting initialization/FUA selectors.
-    enum q8b_login_volume volume;
-    if (!q8b_login_trial_options(&volume) || volume == Q8B_RESUME_UFS)
+    enum qcom_macos_login_volume volume;
+    if (!qcom_macos_login_trial_options(&volume) || volume == QCOM_MACOS_RESUME_UFS)
         return 0;
 
     // The loader reports the window span including reserved holes.
@@ -142,7 +142,7 @@ static int snapshot_trial(struct q8b_snapshot_marker *current)
 // observer's metadata, without reading the executable or any login records.
 static bool has_auth_observer(int dir, const fsid_t *data)
 {
-    int fd = openat(dir, "Library/PrivilegedHelperTools/q8b-loginlog",
+    int fd = openat(dir, "Library/PrivilegedHelperTools/QcomMacosLogin",
                     O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return false;
@@ -164,9 +164,9 @@ static bool same_file(const struct stat *a, const struct stat *b)
 }
 
 static bool read_marker(int dir, const fsid_t *data, const struct stat *created,
-                        struct q8b_snapshot_marker *source)
+                        struct qcom_macos_snapshot_marker *source)
 {
-    const char *name = Q8B_SNAPSHOT_MARKER_NAME;
+    const char *name = QCOM_MACOS_SNAPSHOT_MARKER_NAME;
     struct stat before, opened, after;
     if (fstatat(dir, name, &before, AT_SYMLINK_NOFOLLOW) || !marker_file(&before, sizeof(*source)) ||
         (created && !same_file(&before, created)))
@@ -177,17 +177,17 @@ static bool read_marker(int dir, const fsid_t *data, const struct stat *created,
     bool safe = !check_filesystem(fd, data) && !fstat(fd, &opened) &&
                 same_file(&before, &opened) && marker_file(&opened, sizeof(*source));
     bool valid = safe && read(fd, source, sizeof(*source)) == sizeof(*source) &&
-                 q8b_snapshot_marker_valid(source);
+                 qcom_macos_snapshot_marker_valid(source);
     if (close(fd) || !valid)
         return false;
     return !fstatat(dir, name, &after, AT_SYMLINK_NOFOLLOW) &&
            same_file(&opened, &after) && marker_file(&after, sizeof(*source));
 }
 
-static bool save_marker(int dir, const fsid_t *data, const struct q8b_snapshot_marker *current,
-                        struct q8b_snapshot_marker *source)
+static bool save_marker(int dir, const fsid_t *data, const struct qcom_macos_snapshot_marker *current,
+                        struct qcom_macos_snapshot_marker *source)
 {
-    const char *name = Q8B_SNAPSHOT_MARKER_NAME;
+    const char *name = QCOM_MACOS_SNAPSHOT_MARKER_NAME;
     int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
         return false;
@@ -209,7 +209,7 @@ static void snapshot_marker(const char *phase, const fsid_t *data)
 {
     if (strcmp(phase, "2") || geteuid() != 0)
         return;
-    struct q8b_snapshot_marker current;
+    struct qcom_macos_snapshot_marker current;
     int mode = snapshot_trial(&current);
     if (!mode)
         return;
@@ -219,7 +219,7 @@ static void snapshot_marker(const char *phase, const fsid_t *data)
         int dir = open(DATA_VOLUME, O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
         if (dir < 0 || check_filesystem(dir, data) || !has_auth_observer(dir, data))
             _exit(MARKER_FAILED);
-        struct q8b_snapshot_marker source;
+        struct qcom_macos_snapshot_marker source;
         bool ok;
         if (mode == MARKER_SAVE)
             ok = save_marker(dir, data, &current, &source);
@@ -361,7 +361,7 @@ static void walk_template(struct template_run *run, int fd, const char *source, 
 static void prepare_template(const char *phase, const struct statfs *system,
                              const struct statfs *data, const char *source, const char *destination)
 {
-    if (strcmp(phase, "2") || !q8b_login_trial_seconds())
+    if (strcmp(phase, "2") || !qcom_macos_login_trial_seconds())
         return;
 
     struct template_run run = {
@@ -423,8 +423,8 @@ static bool linear_display(void)
         return false;
     }
     if (value[RAM]) {
-        enum q8b_login_volume volume;
-        return !value[APFS] && q8b_login_trial_options(&volume) && volume != Q8B_RESUME_UFS;
+        enum qcom_macos_login_volume volume;
+        return !value[APFS] && qcom_macos_login_trial_options(&volume) && volume != QCOM_MACOS_RESUME_UFS;
     }
     return !value[TIMER] && !strcmp(value[PERSIST], "2") && value[APFS] && !strcmp(value[APFS], "1");
 }
@@ -487,7 +487,7 @@ static bool prepare_bluetool(const fsid_t *data, bool h4)
 // a live H4 controller and stays up after this mount task exits.
 static void load_radio_firmware(const fsid_t *data, bool relay, bool resident)
 {
-    static const char helper[] = DATA_VOLUME "/Library/PrivilegedHelperTools/q8b-radio";
+    static const char helper[] = DATA_VOLUME "/Library/PrivilegedHelperTools/QcomMacosRadio";
     int fd = open(helper, O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
@@ -496,7 +496,7 @@ static void load_radio_firmware(const fsid_t *data, bool relay, bool resident)
     close(fd);
     if (!valid) return;
     pid_t child;
-    char *const args[] = {"q8b-radio", relay ? "--relay" : "--preload", NULL};
+    char *const args[] = {"QcomMacosRadio", relay ? "--relay" : "--preload", NULL};
     char *const env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
     int ready[2] = {-1, -1};
     posix_spawn_file_actions_t actions;
@@ -547,14 +547,14 @@ static void load_radio_firmware(const fsid_t *data, bool relay, bool resident)
 
 static void prepare_radio(const fsid_t *data)
 {
-    struct q8b_radio_options options;
-    if (!q8b_radio_boot(&options) || !options.system_bt) return;
+    struct qcom_macos_radio_options options;
+    if (!qcom_macos_radio_boot(&options) || !options.system_bt) return;
     if (options.resident && !options.h4) return;
     if (!options.resident && !prepare_bluetool(data, options.h4)) return;
     if (options.wmt_only || options.h4) load_radio_firmware(data, options.h4, options.resident);
 }
 
-#if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)
+#if defined(__APPLE__) && defined(QCOM_MACOS_ABSENT_STANDIN)
 static void refuse_mach_service(const char *name)
 {
     xpc_connection_t listener = xpc_connection_create_mach_service(
@@ -626,7 +626,7 @@ static void prepare_absent_standin(const fsid_t *data)
 
 int main(int argc, char **argv)
 {
-#if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)
+#if defined(__APPLE__) && defined(QCOM_MACOS_ABSENT_STANDIN)
     if (argc == 1) {
         const char *service_label = getenv("XPC_SERVICE_NAME");
         if (service_label && service_label[0] != '\0')
@@ -644,7 +644,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "1")) {
         dprintf(STDERR_FILENO, "q8b-data: bsize=%u blocks=%llu available=%llu writable=1\n",
                 data.f_bsize, (unsigned long long)data.f_blocks, (unsigned long long)data.f_bavail);
-#if defined(__APPLE__) && defined(Q8B_ABSENT_STANDIN)
+#if defined(__APPLE__) && defined(QCOM_MACOS_ABSENT_STANDIN)
         prepare_absent_standin(&data.f_fsid);
 #endif
         prepare_scanout(&data.f_fsid);

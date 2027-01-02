@@ -1,24 +1,24 @@
 .PHONY: docker-image docker-image-full docker-shell
 
-ifneq ($(Q8B_OUT_DIR),$(Q8B_TOP)/out)
-ifeq ($(Q8B_BACKEND),docker)
-Q8B_OUTPUT_MOUNT := $(if $(filter /%,$(Q8B_OUT_DIR)),,$(CURDIR)/)$(Q8B_OUT_DIR)
+ifneq ($(QCOM_MACOS_OUT_DIR),$(QCOM_MACOS_TOP)/out)
+ifeq ($(QCOM_MACOS_BACKEND),docker)
+QCOM_MACOS_OUTPUT_MOUNT := $(if $(filter /%,$(QCOM_MACOS_OUT_DIR)),,$(CURDIR)/)$(QCOM_MACOS_OUT_DIR)
 endif
 endif
 
-ifeq ($(Q8B_BACKEND),docker)
+ifeq ($(QCOM_MACOS_BACKEND),docker)
 define RUN_IN_ENV
 docker run --rm \
-	-v "$(Q8B_TOP):/workspace" \
-	-v "$(Q8B_DL_DIR):/workspace/dl" \
-	$(if $(Q8B_OUTPUT_MOUNT),-v "$(Q8B_OUTPUT_MOUNT):/workspace/out",) \
+	-v "$(QCOM_MACOS_TOP):/workspace" \
+	-v "$(QCOM_MACOS_DL_DIR):/workspace/dl" \
+	$(if $(QCOM_MACOS_OUTPUT_MOUNT),-v "$(QCOM_MACOS_OUTPUT_MOUNT):/workspace/out",) \
 	-w /workspace \
-	-e Q8B_BACKEND=host \
-	-e Q8B_CONFIG="$(Q8B_CONFIG)" \
-	-e Q8B_DL_DIR=/workspace/dl \
-	-e Q8B_OUT_DIR=/workspace/out \
+	-e QCOM_MACOS_BACKEND=host \
+	-e QCOM_MACOS_CONFIG="$(QCOM_MACOS_CONFIG)" \
+	-e QCOM_MACOS_DL_DIR=/workspace/dl \
+	-e QCOM_MACOS_OUT_DIR=/workspace/out \
 	-e TLA2TOOLS_JAR=/opt/tla/tla2tools.jar \
-	"$(Q8B_DOCKER_IMAGE)" \
+	"$(QCOM_MACOS_DOCKER_IMAGE)" \
 	bash -lc '$(subst ','\'',$(1))'
 endef
 else

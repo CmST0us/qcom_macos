@@ -18,11 +18,11 @@ SWITCH = (0x58B94, 0x7BEEC, 0x7CFBC, 0x117350)
 class AccountEvidenceTests(unittest.TestCase):
     def test_account_exit_must_follow_one_matching_exec(self):
         report = runpy.run_path(str(ROOT / "scripts/50-verify/verify-boot-logs.py"))["account_status"]
-        start = "[ 123.42]: exec: pid 209 q8b-account\n"
-        done = "[ 456.66]: exit: pid 209 q8b-account status 0\n"
+        start = "[ 123.42]: exec: pid 209 QcomMacosUser\n"
+        done = "[ 456.66]: exit: pid 209 QcomMacosUser status 0\n"
         self.assertIn("属于管理员组", report(start + "exit: pid 209 xpcproxy status 0\n" + done))
         for sample in (done, start, done + start, start * 2 + done, start + done * 2,
-                       start + done.rstrip(), start + done + "flags=0x80000exit: pid 209 q8b-account status 0x100\n",
+                       start + done.rstrip(), start + done + "flags=0x80000exit: pid 209 QcomMacosUser status 0x100\n",
                        start + done.replace("status 0", "status 0x"), start + done.replace("status 0", "status 0???"),
                        start + done.replace("209", "219"), start + done.replace("status 0", "status 0x9"),
                        start + done.replace("status 0", "status 0x100")):

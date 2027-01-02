@@ -32,8 +32,8 @@ with patch.object(sys, "path", [*SCRIPT_DIRS, *sys.path]):
     import stage_payload
     from activation_diagnostics import handoff_arguments
 
-JOB = "Library/LaunchDaemons/org.unixnu.q8b.radio.plist"
-PROGRAM = "Library/PrivilegedHelperTools/q8b-radio"
+JOB = "Library/LaunchDaemons/org.unixnu.QcomMacos.radio.plist"
+PROGRAM = "Library/PrivilegedHelperTools/QcomMacosRadio"
 MODES = tuple(product(("probe", "usb", "load", "auto", "h4"), (False, True)))
 KERNEL = (str(UUID_DATA).upper().encode() + b" writable RAM Data online process worker stacks="
           b" q8b-login-trace kernel_stack_pages=2\0 [q8b-gop] NativeLegacyDisplay [q8b-uart] aks-keybag"
@@ -41,7 +41,7 @@ KERNEL = (str(UUID_DATA).upper().encode() + b" writable RAM Data online process 
           b" [q8b-dpu] mode=2 rc=%d restore=%x/%x shot=%u [q8b-vb] [Q8B] extended RAM trace period="
           b" shotstat=%u/%u/%u/%u/%u/%u/%u createerr=%u acctdone=%u acctstatus=%u"
           b" net=%u ntx=%u nrx=%u nerr=%u [q8b-radio] stage= [q8b-mtmcu] MT7925-PCIe q8b_radio_note q8b_bt_handoff"
-          b" WIFI_MT7925_PATCH_MCU_1_1_hdr.bin WIFI_RAM_CODE_MT7925_1_1.bin Q8BWifiInterface"
+          b" WIFI_MT7925_PATCH_MCU_1_1_hdr.bin WIFI_RAM_CODE_MT7925_1_1.bin QcomMacosWifiInterface"
           b" cu.BLTH\0q8b-bth4\0[q8b-blth] register= q8b_bt_h4_ready no-lc\0 [q8b-bt] match=external [q8b-lan] bridge=")
 KERNEL_4K60 = KERNEL + VIDEO_MARKERS + b" [q8b-vpu] rate=%u"
 KERNEL_HDR10 = KERNEL_4K60 + b" enc p010 stride=%u"
@@ -93,7 +93,7 @@ class RadioTests(unittest.TestCase):
 
     @classmethod
     def radio_fixture(cls, marker, *, resident=False):
-        helper, cache = diagnostic_fixture("org.unixnu.q8b.radio", PROGRAM, login=False,
+        helper, cache = diagnostic_fixture("org.unixnu.QcomMacos.radio", PROGRAM, login=False,
                                            payload=b"--preload\0/dev/q8b-bth4\0system=auto\0--relay\0" + marker)
         # Append just the signed radio helper to the sorted fifth trust module.
         files, base = cls.auth, cls.auth_cache
@@ -110,7 +110,7 @@ class RadioTests(unittest.TestCase):
     def radio_h4_fixture(cls, base_files, base_cache, *extra_records):
         type0, type0_rec = signed_fixture("org.unixnu.bluetooth.Type0", filetype=6)
         bluetool, tool_rec = entitled_fixture(
-            "org.unixnu.q8b.BlueTool", {"com.apple.private.security.no-container": True},
+            "org.unixnu.QcomMacos.BlueTool", {"com.apple.private.security.no-container": True},
             payload=b"kern.q8b_bt_h4_ready\0")
         daemon, daemon_rec = entitled_fixture(
             "com.apple.bluetoothd", {"com.apple.private.bluetooth": True},
@@ -539,11 +539,11 @@ class RadioTests(unittest.TestCase):
         build = runpy.run_path(str(ROOT / "scripts/30-storage/build-graphics-runtime.py"))
         bundle, cdhash = build["audio_hal"](self.root)
         record = struct.pack("<20sI", bytes.fromhex(cdhash), 2)
-        program = "Library/PrivilegedHelperTools/q8b-io"
+        program = "Library/PrivilegedHelperTools/QcomMacosIO"
         load_hash = build["diagnostic_program"](self.root, runtime.NVME_LOAD_ID, program,
-                                                "q8b_nvme_load.c", standard="c11")
+                                                "qcom_macos_nvme_load.c", standard="c11")
         load_record = struct.pack("<20sI", bytes.fromhex(load_hash), 2)
-        tool = self.root / "helpers/q8b-io"
+        tool = self.root / "helpers/QcomMacosIO"
         self.assertTrue(os.access(tool, os.X_OK))
         self.assertFalse((self.root / "jobs").exists())
         self.assertFalse((self.root / "agents").exists())
@@ -552,18 +552,18 @@ class RadioTests(unittest.TestCase):
                                               login=False, payload=b"login-log=1\0")
         files, trust = self.radio_h4_fixture({**radio, **login}, base, log_trust[-24:], record, load_record)
         files[program] = (0o755, tool.read_bytes())
-        prefix = "Library/Audio/Plug-Ins/HAL/Q8BAudio.driver/Contents/"
-        self.assertEqual(bundle.name, "Q8BAudio.driver")
+        prefix = "Library/Audio/Plug-Ins/HAL/RadxaQ8BAudio.driver/Contents/"
+        self.assertEqual(bundle.name, "RadxaQ8BAudio.driver")
         for path in (bundle / "Contents").rglob("*"):
             if path.is_file():
                 name = prefix + path.relative_to(bundle / "Contents").as_posix()
                 files[name] = (0o755 if os.access(path, os.X_OK) else 0o644, path.read_bytes())
         info = plistlib.loads(files[prefix + "Info.plist"][1])
-        self.assertEqual(info["CFBundleIdentifier"], "org.unixnu.q8b.audio")
+        self.assertEqual(info["CFBundleIdentifier"], "org.unixnu.RadxaQ8B.audio")
         factory = "7D6CF329-46EA-4C19-92F7-A644F1925D2F"
-        self.assertEqual(info["CFPlugInFactories"], {factory: "Q8BAudioFactory"})
+        self.assertEqual(info["CFPlugInFactories"], {factory: "RadxaQ8BAudioFactory"})
         self.assertEqual(info["CFPlugInTypes"], {"443ABAB8-E7B3-491A-B985-BEB9187030DB": [factory]})
-        self.assertEqual(info["AudioServerPlugIn_IOKitUserClients"], ["Q8BAudioUserClient"])
+        self.assertEqual(info["AudioServerPlugIn_IOKitUserClients"], ["RadxaQ8BAudioUserClient"])
         options = dict(gpu_mode=4, resident=True, radio=True, bt="h4", lan=True, dpu_mode=3,
                        commissioning_lan=True, commissioning_login=True, commissioning_audio=True)
         addon = addon_fixture(self.root / "addon", files, renderer=False)
@@ -588,11 +588,11 @@ class RadioTests(unittest.TestCase):
             ({**files, program: (0o755, stale)}, "Q8B-NVME-LOAD-1"),
             ({**files, program: (0o755, wrong_id)}, "signing identifier"),
             ({**files, program: (0o755, entitled)}, "entitlements"),
-            ({**files, "Library/LaunchDaemons/org.unixnu.q8b.io.plist": (0o644, b"job")}, "payload"),
+            ({**files, "Library/LaunchDaemons/org.unixnu.QcomMacos.io.plist": (0o644, b"job")}, "payload"),
         ):
             with self.subTest(error=error), self.assertRaisesRegex(SystemExit, error):
                 runtime.validate_sidecars(addon_fixture(self.root / "addon", changed, renderer=False), trust, **options)
-        for name in ("Info.plist", "_CodeSignature/CodeResources", "MacOS/Q8BAudio"):
+        for name in ("Info.plist", "_CodeSignature/CodeResources", "MacOS/RadxaQ8BAudio"):
             mode, body = files[prefix + name]
             damaged = {**files, prefix + name: (mode, body + b"x")}
             with self.subTest(name=name), self.assertRaises(SystemExit):
@@ -629,7 +629,7 @@ class RadioTests(unittest.TestCase):
                 validate({key: value for key, value in self.h4_files.items() if key != name})
             with self.subTest(mode=name), self.assertRaisesRegex(SystemExit, "permissions"):
                 validate({**self.h4_files, name: (0o644, self.h4_files[name][1])})
-        bad_tool, _ = entitled_fixture("org.unixnu.q8b.BlueTool", {"com.apple.private.security.no-container": True},
+        bad_tool, _ = entitled_fixture("org.unixnu.QcomMacos.BlueTool", {"com.apple.private.security.no-container": True},
                                        payload=b"missing")
         with self.assertRaisesRegex(SystemExit, "q8b_bt_h4_ready"):
             validate({**self.h4_files, "sbin/BlueTool": (0o755, bad_tool)})
@@ -644,7 +644,7 @@ class RadioTests(unittest.TestCase):
         mounts = (b"owner Data: addon /private/var/ngpu/lib over /usr/lib: 0\n"
                   b"owner Data: addon /private/var/ngpu/sbin over /usr/sbin: 0\n")
         log = (b"owner Data: GPU addon 17 files, 17 written, 0 same, 0 failed (0); "
-               b"GPUBundles stage 5, status 0, protected 41 (0)\n" + mounts + b"exec: pid 300 q8b-metal-test\n")
+               b"GPUBundles stage 5, status 0, protected 41 (0)\n" + mounts + b"exec: pid 300 QcomMacosMetal\n")
         with patch.object(ram, "MESSAGES", ram.MESSAGES + log):
             errors, output = ram.verify_window(trial, slot, slot)
             self.assertEqual(errors, [])
@@ -654,10 +654,10 @@ class RadioTests(unittest.TestCase):
                 ram.verify_window(trial, slot, slot)
 
     def test_wlan_requires_kernel_support_and_wireless_stage(self):
-        self.stage_runtime(kernel=KERNEL.replace(b"Q8BWifiInterface", b""))
+        self.stage_runtime(kernel=KERNEL.replace(b"QcomMacosWifiInterface", b""))
         for bt in ("probe", "usb"):
             self.pack(bt=bt)
-            with self.subTest(bt=bt), self.assertRaisesRegex(SystemExit, "Q8BWifiInterface"):
+            with self.subTest(bt=bt), self.assertRaisesRegex(SystemExit, "QcomMacosWifiInterface"):
                 self.pack(bt=bt, wlan=True)
             self.assertFalse((self.out / "trial.json").exists())
             self.assertFalse((self.out / "BOOT_XNU.FLAG").exists())
@@ -727,7 +727,7 @@ class RadioTests(unittest.TestCase):
     def test_make_and_cycle_select_only_native_one_shot_usb_trials(self):
         def recipe(config, target="_trial-pack", backend="host"):
             return subprocess.run(
-                ["make", "--no-print-directory", "-n", target, "ONESHOT_TRIAL_DIR=trial", f"Q8B_BACKEND={backend}",
+                ["make", "--no-print-directory", "-n", target, "ONESHOT_TRIAL_DIR=trial", f"QCOM_MACOS_BACKEND={backend}",
                  *(f"{key}={value}" for key, value in config.items())],
                 cwd=ROOT, env={"PATH": os.defpath}, capture_output=True, text=True)
 
@@ -822,7 +822,7 @@ class RadioTests(unittest.TestCase):
                 options = [] if lan is None else [f"LAN_PROBE={lan}"]
                 with self.subTest(target=target, radio=radio, lan=lan):
                     selected = subprocess.check_output(
-                        ["make", "--no-print-directory", "-f", ROOT / "Makefile", target, f"Q8B_PYTHON={probe}",
+                        ["make", "--no-print-directory", "-f", ROOT / "Makefile", target, f"QCOM_MACOS_PYTHON={probe}",
                          f"RADIO_TRIAL={radio}", "GPU_MODE=4", "USB_HOST=1", *options],
                         cwd=self.root, env={"PATH": os.defpath}, text=True)
                     self.assertEqual(selected, str(radio if lan is None else lan))
@@ -1018,7 +1018,7 @@ class RadioTests(unittest.TestCase):
         slot = (ram.ram_slot(trial["ram_seed_identity"]) + "[mem] max=12256MiB actual=12256MiB sane=12000MiB\n"
                 "A files=14 wr=14 same=0 fail=0 err=0 mount=5/0\n")
         log = (b"owner Data: GPU addon 14 files, 14 written, 0 same, 0 failed (0); "
-               b"GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 300 q8b-metal-test\n")
+               b"GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 300 QcomMacosMetal\n")
         with patch.object(ram, "MESSAGES", ram.MESSAGES + log):
             errors, output = ram.verify_window(trial, slot, slot)
             self.assertEqual(errors, [])

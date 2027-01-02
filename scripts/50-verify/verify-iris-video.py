@@ -19,9 +19,9 @@ def one(pattern, text, label):
 
 
 def check_probe(messages, *, uhd=False, hdr10=False):
-    launch = one(r"exec: pid ([1-9]\d{0,4}) q8b-video$", messages, "q8b-video 启动")
+    launch = one(r"exec: pid ([1-9]\d{0,4}) QcomMacosVideo$", messages, "QcomMacosVideo 启动")
     pid = launch[1]
-    exit_event = one(r"exit: pid (\d+) q8b-video status (.*)$", messages, "q8b-video 退出")
+    exit_event = one(r"exit: pid (\d+) QcomMacosVideo status (.*)$", messages, "QcomMacosVideo 退出")
     if exit_event[1] != pid:
         raise ValueError("视频自测启动与退出 PID 不一致")
     prefix = rf"^\[ *\d+\.\d+\]: \[q8b-vt\] pid={pid} \[q8b-video\] "
@@ -48,7 +48,7 @@ def check_probe(messages, *, uhd=False, hdr10=False):
     if not previous < done.start() < exit_event.start():
         raise ValueError("视频报告超出进程生命周期")
     if exit_event[2] != "0":
-        raise ValueError(f"q8b-video 进程异常结束，{exit_event[0]}")
+        raise ValueError(f"QcomMacosVideo 进程异常结束，{exit_event[0]}")
     sizes = ((3840, 2160),) if uhd else ((640, 480), (1920, 1080))
     if rows[0][1:3] != rows[-1][1:3] or rows[0][1:3] not in sizes:
         raise ValueError("视频测试尺寸不一致")

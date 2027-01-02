@@ -1,5 +1,5 @@
-#ifndef Q8B_RECOVERY_MENU_FONT_H
-#define Q8B_RECOVERY_MENU_FONT_H
+#ifndef QCOM_MACOS_RECOVERY_MENU_FONT_H
+#define QCOM_MACOS_RECOVERY_MENU_FONT_H
 
 /* Printable ASCII, five bits per row. The eighth row is for descenders. */
 static const UINT8 menu_font[127][8] = {

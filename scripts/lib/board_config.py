@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read Q8B defconfigs as data shared by Make and the image builders."""
+"""Read QcomMacos board profiles as data shared by Make and the image builders."""
 import re
 import stat
 import sys
@@ -11,37 +11,41 @@ from ufs_layout import ALIGN, BLOCK, EARLY_LOG, LAYOUT_VERSION
 RESIDENT_NAME = "radxa-q8b-macos"
 RESIDENT = RESIDENT_NAME + "_defconfig"
 PREVIOUS_RELEASE = "q8b-macos27-adreno-host-usb-dpu3-vpu"
-LEGACY_RESIDENT = "q8b_macos27_edl_adreno_defconfig"
+LEGACY_RESIDENT = "radxa_q8b_macos27_edl_adreno_defconfig"
 DEFAULT = RESIDENT
 STORAGE = ("ufs", "nvme")
 DEFAULT_STORAGE = "ufs"
 
 
 def config_path(name):
-    if name in (RESIDENT_NAME, "q8b_macos27_adreno_defconfig"):
+    if name.startswith("q8b_macos27_"):
+        name = "radxa_" + name
+    if name in (RESIDENT_NAME, "radxa_q8b_macos27_adreno_defconfig"):
         name = RESIDENT
     if not re.fullmatch(r"[a-zA-Z0-9_-]+_defconfig", name):
-        raise ValueError(f"Invalid Q8B_CONFIG: {name!r}")
+        raise ValueError(f"Invalid QCOM_MACOS_CONFIG: {name!r}")
     return Path("configs") / name
 
 
 def read_selection(root=Path(".")):
     """Read one snapshot. Original one-line selections have no disk preference."""
-    selected = root / ".q8b-config"
+    selected = root / ".qcom-macos-config"
+    if not selected.exists():
+        selected = root / ".q8b-config"
     try:
         lines = selected.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return DEFAULT, None
     if not 1 <= len(lines) <= 2:
-        raise ValueError("Invalid .q8b-config: expected a defconfig and optional Q8B_STORAGE")
+        raise ValueError("Invalid .qcom-macos-config: expected a defconfig and optional QCOM_MACOS_STORAGE")
     name = config_path(lines[0]).name
     if name == LEGACY_RESIDENT:
         name = RESIDENT
     if len(lines) == 1:
         return name, None
     key, _, storage = lines[1].partition("=")
-    if key != "Q8B_STORAGE" or storage not in STORAGE:
-        raise ValueError("Invalid .q8b-config: Q8B_STORAGE must be ufs or nvme")
+    if key not in ("QCOM_MACOS_STORAGE", "Q8B_STORAGE") or storage not in STORAGE:
+        raise ValueError("Invalid .qcom-macos-config: QCOM_MACOS_STORAGE must be ufs or nvme")
     return name, storage
 
 
@@ -51,12 +55,12 @@ def selected_config(root=Path(".")):
 
 # These names select existing release directories. Keep each bound to its role.
 ROLE_TARGETS = {
-    ("dualboot", "smp"): "q8b-macos27-dualboot-dev",
-    ("standalone", "smp"): "q8b-macos27-edl-standalone",
-    ("standalone", "single"): "q8b-macos27-edl-singlecore",
-    ("standalone", "data-init"): "q8b-macos27-edl-persistent-data",
-    ("standalone", "cpu-metal"): "q8b-macos27-edl-cpu-metal",
-    ("standalone", "adreno-metal"): "q8b-macos27-edl-adreno",
+    ("dualboot", "smp"): "radxa-q8b-macos27-dualboot-dev",
+    ("standalone", "smp"): "radxa-q8b-macos27-edl-standalone",
+    ("standalone", "single"): "radxa-q8b-macos27-edl-singlecore",
+    ("standalone", "data-init"): "radxa-q8b-macos27-edl-persistent-data",
+    ("standalone", "cpu-metal"): "radxa-q8b-macos27-edl-cpu-metal",
+    ("standalone", "adreno-metal"): "radxa-q8b-macos27-edl-adreno",
 }
 
 
@@ -70,38 +74,38 @@ def _board_fields(layout: str, profile: str) -> dict[str, str]:
     userdata_first = 23_658_752 if dual else FULL.system_first
     userdata_end = FULL.total - ALIGN
     fields = {
-        "Q8B_BOOT_MODE": "oneshot" if dual else "auto",
-        "Q8B_FLASH_METHOD": "adb-dev" if dual else "edl",
-        "Q8B_WANT_DATA_RAMDISK": "1" if profile in ("data-init", "cpu-metal") else "0",
-        "Q8B_LUN0_TOTAL_SECTORS": str(FULL.total),
-        "Q8B_SECTOR_SIZE": str(BLOCK),
-        "Q8B_EFI_FIRST_LBA": str(ALIGN),
-        "Q8B_EFI_LAST_LBA": str(ALIGN + efi_blocks - 1),
-        "Q8B_ESP_SIZE_MIB": str(efi_blocks // ALIGN),
-        "Q8B_USERDATA_FIRST_LBA": str(userdata_first),
-        "Q8B_USERDATA_LAST_LBA": str(userdata_end - 1),
-        "Q8B_USERDATA_BLOCKS": str(userdata_end - userdata_first),
-        "Q8B_BOOTLOG_BLOCKS": str(FULL.log_blocks),
-        "Q8B_EARLYLOG_START_LBA": str(EARLY_LOG),
-        "Q8B_EARLYLOG_COUNT": str(ALIGN - EARLY_LOG),
+        "QCOM_MACOS_BOOT_MODE": "oneshot" if dual else "auto",
+        "QCOM_MACOS_FLASH_METHOD": "adb-dev" if dual else "edl",
+        "QCOM_MACOS_WANT_DATA_RAMDISK": "1" if profile in ("data-init", "cpu-metal") else "0",
+        "QCOM_MACOS_LUN0_TOTAL_SECTORS": str(FULL.total),
+        "QCOM_MACOS_SECTOR_SIZE": str(BLOCK),
+        "QCOM_MACOS_EFI_FIRST_LBA": str(ALIGN),
+        "QCOM_MACOS_EFI_LAST_LBA": str(ALIGN + efi_blocks - 1),
+        "QCOM_MACOS_ESP_SIZE_MIB": str(efi_blocks // ALIGN),
+        "QCOM_MACOS_USERDATA_FIRST_LBA": str(userdata_first),
+        "QCOM_MACOS_USERDATA_LAST_LBA": str(userdata_end - 1),
+        "QCOM_MACOS_USERDATA_BLOCKS": str(userdata_end - userdata_first),
+        "QCOM_MACOS_BOOTLOG_BLOCKS": str(FULL.log_blocks),
+        "QCOM_MACOS_EARLYLOG_START_LBA": str(EARLY_LOG),
+        "QCOM_MACOS_EARLYLOG_COUNT": str(ALIGN - EARLY_LOG),
     }
     if profile == "adreno-metal":
-        fields["Q8B_UFS_LAYOUT"] = str(LAYOUT_VERSION)
+        fields["QCOM_MACOS_UFS_LAYOUT"] = str(LAYOUT_VERSION)
     return fields
 
 
-CAPABILITY_KEYS = {"Q8B_NETWORK", "Q8B_BLUETOOTH"}
+CAPABILITY_KEYS = {"QCOM_MACOS_NETWORK", "QCOM_MACOS_BLUETOOTH"}
 # Environment validation needs field names, never the geometry of an archived release.
-BOARD_KEYS = {"Q8B_TARGET_NAME", "Q8B_FLASH_LAYOUT", "Q8B_BOOT_PROFILE", *CAPABILITY_KEYS,
-              "Q8B_BOOT_MODE", "Q8B_FLASH_METHOD", "Q8B_WANT_DATA_RAMDISK", "Q8B_LUN0_TOTAL_SECTORS",
-              "Q8B_SECTOR_SIZE", "Q8B_EFI_FIRST_LBA", "Q8B_EFI_LAST_LBA", "Q8B_ESP_SIZE_MIB",
-              "Q8B_USERDATA_FIRST_LBA", "Q8B_USERDATA_LAST_LBA", "Q8B_USERDATA_BLOCKS",
-              "Q8B_BOOTLOG_BLOCKS", "Q8B_EARLYLOG_START_LBA", "Q8B_EARLYLOG_COUNT", "Q8B_UFS_LAYOUT"}
+BOARD_KEYS = {"QCOM_MACOS_TARGET_NAME", "QCOM_MACOS_FLASH_LAYOUT", "QCOM_MACOS_BOOT_PROFILE", *CAPABILITY_KEYS,
+              "QCOM_MACOS_BOOT_MODE", "QCOM_MACOS_FLASH_METHOD", "QCOM_MACOS_WANT_DATA_RAMDISK", "QCOM_MACOS_LUN0_TOTAL_SECTORS",
+              "QCOM_MACOS_SECTOR_SIZE", "QCOM_MACOS_EFI_FIRST_LBA", "QCOM_MACOS_EFI_LAST_LBA", "QCOM_MACOS_ESP_SIZE_MIB",
+              "QCOM_MACOS_USERDATA_FIRST_LBA", "QCOM_MACOS_USERDATA_LAST_LBA", "QCOM_MACOS_USERDATA_BLOCKS",
+              "QCOM_MACOS_BOOTLOG_BLOCKS", "QCOM_MACOS_EARLYLOG_START_LBA", "QCOM_MACOS_EARLYLOG_COUNT", "QCOM_MACOS_UFS_LAYOUT"}
 
 
 def ufs_config(cfg):
     """The archived XML packager and verifier use the original LUN 0 geometry."""
-    if cfg["Q8B_TARGET_NAME"] != RESIDENT_NAME:
+    if cfg["QCOM_MACOS_TARGET_NAME"] != RESIDENT_NAME:
         return cfg
     fields = _board_fields("standalone", "adreno-metal")
     if any(key in cfg and cfg[key] != value for key, value in fields.items()):
@@ -125,6 +129,10 @@ def _read_assignments(path: Path) -> dict[str, str]:
         if not line.strip(" \t") or line.lstrip(" \t").startswith("#"):
             continue
         key, separator, value = line.partition("=")
+        if key.startswith("Q8B_"):
+            key = "QCOM_MACOS_" + key[4:]
+            if key == "QCOM_MACOS_TARGET_NAME" and value.startswith("q8b-macos27-"):
+                value = "radxa-" + value
         if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             raise ValueError(f"{path}:{number}: expected KEY=value")
         if key in cfg:
@@ -138,26 +146,26 @@ def _read_assignments(path: Path) -> dict[str, str]:
 def parse_kv_config(path: Path) -> dict[str, str]:
     """Return validated strings in file order. Invalid assignments raise ValueError."""
     cfg = _read_assignments(path)
-    selectors = {"Q8B_TARGET_NAME", "Q8B_FLASH_LAYOUT", "Q8B_BOOT_PROFILE"}
+    selectors = {"QCOM_MACOS_TARGET_NAME", "QCOM_MACOS_FLASH_LAYOUT", "QCOM_MACOS_BOOT_PROFILE"}
     missing = selectors - cfg.keys()
     if missing:
         raise ValueError(f"{path}: missing keys: {', '.join(sorted(missing))}")
-    layout = cfg["Q8B_FLASH_LAYOUT"]
-    profile = cfg["Q8B_BOOT_PROFILE"]
-    target = cfg["Q8B_TARGET_NAME"]
+    layout = cfg["QCOM_MACOS_FLASH_LAYOUT"]
+    profile = cfg["QCOM_MACOS_BOOT_PROFILE"]
+    target = cfg["QCOM_MACOS_TARGET_NAME"]
     if len(target) > 255:
-        raise ValueError(f"{path}: Q8B_TARGET_NAME exceeds the directory name limit")
+        raise ValueError(f"{path}: QCOM_MACOS_TARGET_NAME exceeds the directory name limit")
     expected_target = ROLE_TARGETS.get((layout, profile))
     if expected_target is None:
-        raise ValueError(f"{path}: incompatible Q8B_FLASH_LAYOUT={layout} and Q8B_BOOT_PROFILE={profile}")
+        raise ValueError(f"{path}: incompatible QCOM_MACOS_FLASH_LAYOUT={layout} and QCOM_MACOS_BOOT_PROFILE={profile}")
     resident = profile == "adreno-metal" and target == RESIDENT_NAME
     reserved = {*ROLE_TARGETS.values(), RESIDENT_NAME}
     if not resident and target != expected_target and (target.lower() in reserved or profile == "adreno-metal"):
-        raise ValueError(f"{path}: Q8B_TARGET_NAME conflicts with Q8B_FLASH_LAYOUT={layout} "
-                         f"and Q8B_BOOT_PROFILE={profile}")
+        raise ValueError(f"{path}: QCOM_MACOS_TARGET_NAME conflicts with QCOM_MACOS_FLASH_LAYOUT={layout} "
+                         f"and QCOM_MACOS_BOOT_PROFILE={profile}")
 
     if resident:
-        fields = {"Q8B_BOOT_MODE": "auto", "Q8B_ESP_SIZE_MIB": "512", "Q8B_WANT_DATA_RAMDISK": "0"}
+        fields = {"QCOM_MACOS_BOOT_MODE": "auto", "QCOM_MACOS_ESP_SIZE_MIB": "512", "QCOM_MACOS_WANT_DATA_RAMDISK": "0"}
     else:
         fields = _board_fields(layout, profile)
     for key in CAPABILITY_KEYS:

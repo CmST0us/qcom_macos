@@ -6,10 +6,10 @@
 
 static EFI_SYSTEM_TABLE *table;
 static UNIXNU_LOADER_PROTOCOL loader;
-static const UINTN lengths[] = {Q8B_RELEASE_SIZES};
+static const UINTN lengths[] = {QCOM_MACOS_RELEASE_SIZES};
 static CHAR16 *const paths[] = {
-    Q8B_KERNEL_PATH, Q8B_KERNEL_PATH u".adt", Q8B_KERNEL_PATH u".vroot",
-    Q8B_KERNEL_PATH u".trustcache", Q8B_KERNEL_PATH u".gpuaddon"
+    QCOM_MACOS_KERNEL_PATH, QCOM_MACOS_KERNEL_PATH u".adt", QCOM_MACOS_KERNEL_PATH u".vroot",
+    QCOM_MACOS_KERNEL_PATH u".trustcache", QCOM_MACOS_KERNEL_PATH u".gpuaddon"
 };
 enum { FILE_COUNT = sizeof(paths) / sizeof(paths[0]) };
 _Static_assert(sizeof(lengths) / sizeof(lengths[0]) == FILE_COUNT + 1, "RAM files and seed");
@@ -30,8 +30,8 @@ static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_RE
         !request->Ramdisk || request->RamdiskSize != lengths[FILE_COUNT] ||
         request->DeviceTree || request->DeviceTreeSize || request->Kexts || request->KextCount)
         return EFI_INVALID_PARAMETER;
-    for (UINTN i = 0; i < sizeof(Q8B_KERNEL_PATH) / sizeof(CHAR16); ++i)
-        if (request->KernelPath[i] != Q8B_KERNEL_PATH[i]) return EFI_INVALID_PARAMETER;
+    for (UINTN i = 0; i < sizeof(QCOM_MACOS_KERNEL_PATH) / sizeof(CHAR16); ++i)
+        if (request->KernelPath[i] != QCOM_MACOS_KERNEL_PATH[i]) return EFI_INVALID_PARAMETER;
     for (UINTN i = 0; i < 8; ++i)
         if (((UINT8 *)request->Ramdisk)[i] != "DBRDISK1"[i]) return EFI_INVALID_PARAMETER;
 

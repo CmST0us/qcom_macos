@@ -9,13 +9,13 @@ device=(adb -s "$ADB_SERIAL")
 cd "$REPO_ROOT"
 
 paths=(build/usb-fastboot/usb.efi build/usb-fastboot/usb.dtb
-       build/usb-fastboot/usb.cpio.gz build/firmware/Q8BStart.efi)
+       build/usb-fastboot/usb.cpio.gz build/firmware/QcomMacosStart.efi)
 for file in "${paths[@]}"; do
     [ -s "$file" ] || die "缺少 $file，请先执行 build-uefi 和 usb-fastboot"
 done
 python3 - <<'PY'
 from pathlib import Path
-image = Path("build/firmware/Q8BStart.efi").read_bytes()
+image = Path("build/firmware/QcomMacosStart.efi").read_bytes()
 for name in ("USB_FASTBOOT.FLAG", "FBBOOT.LZ4"):
     if name.encode("utf-16-le") not in image:
         raise SystemExit("Rebuild Q8BStart.efi with USB boot support")
@@ -58,11 +58,12 @@ log "校验通过 $backup"
 stage=$("${device[@]}" shell mktemp -d /run/q8b-usb.XXXXXXXX)
 [[ "$stage" =~ ^/run/q8b-usb\.[a-zA-Z0-9]+$ ]] || die "无法创建暂存目录"
 cleanup() {
-    "${device[@]}" shell "rm -f $stage/usb.efi $stage/usb.dtb $stage/usb.cpio.gz $stage/Q8BStart.efi $stage/SHA256SUMS && rmdir $stage" || true
+    "${device[@]}" shell "rm -f $stage/usb.efi $stage/usb.dtb $stage/usb.cpio.gz $stage/Q8BStart.efi $stage/QcomMacosStart.efi $stage/SHA256SUMS && rmdir $stage" || true
 }
 trap cleanup EXIT
 "${device[@]}" push "${paths[@]}" "$stage/"
-shasum -a 256 "${paths[@]}" | sed 's|  .*/|  |' | "${device[@]}" shell -T "cat > $stage/SHA256SUMS"
+"${device[@]}" shell "mv $stage/QcomMacosStart.efi $stage/Q8BStart.efi"
+shasum -a 256 "${paths[@]}" | sed 's|  .*/|  |;s|  QcomMacosStart.efi$|  Q8BStart.efi|' | "${device[@]}" shell -T "cat > $stage/SHA256SUMS"
 "${device[@]}" shell -T sh -se -- "$stage" "$digest" <<'BOARD'
 cd "$1"
 sha256sum -c SHA256SUMS

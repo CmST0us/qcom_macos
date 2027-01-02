@@ -88,7 +88,7 @@ def run_tlc_specs(specs: tuple[str, ...] | None = None) -> list[str]:
             continue
         # TLC also writes counterexamples beside the module, outside -metadir.
         # Give each run its own sources and cwd. TLC checks deadlocks by default.
-        with tempfile.TemporaryDirectory(prefix=f"q8b-tlc-{spec}-") as tmp:
+        with tempfile.TemporaryDirectory(prefix=f"qcom-macos-tlc-{spec}-") as tmp:
             shutil.copy(tla, tmp)
             shutil.copy(cfg, tmp)
             cmd = [*tlc, "-workers", "2", "-config", cfg.name, tla.name]
@@ -156,9 +156,9 @@ def check_ufs_plan() -> None:
         raise ValueError("The resident build must select the shared Adreno defconfig and target")
     board = parse_kv_config(REPO_ROOT / "configs" / board_config.RESIDENT)
     layout = {key: value for key, value in board.items() if key not in board_config.CAPABILITY_KEYS}
-    if layout != dict(Q8B_TARGET_NAME="radxa-q8b-macos", Q8B_FLASH_LAYOUT="standalone",
-                     Q8B_BOOT_PROFILE="adreno-metal", Q8B_BOOT_MODE="auto",
-                     Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0"):
+    if layout != dict(QCOM_MACOS_TARGET_NAME="radxa-q8b-macos", QCOM_MACOS_FLASH_LAYOUT="standalone",
+                     QCOM_MACOS_BOOT_PROFILE="adreno-metal", QCOM_MACOS_BOOT_MODE="auto",
+                     QCOM_MACOS_ESP_SIZE_MIB="512", QCOM_MACOS_WANT_DATA_RAMDISK="0"):
         raise ValueError("Expected the storage-independent Adreno board profile")
     validate_adreno_layout(board)
     cfg = board_config.ufs_config(board)
@@ -167,10 +167,10 @@ def check_ufs_plan() -> None:
     log_first = usable - 8192
     data_pages = log_first - DATA_FIRST
     if LAYOUT_VERSION != 3 or cfg != dict(
-            board, Q8B_UFS_LAYOUT="3", Q8B_FLASH_METHOD="edl", Q8B_LUN0_TOTAL_SECTORS=str(FULL.total),
-            Q8B_SECTOR_SIZE="4096", Q8B_EFI_FIRST_LBA="256", Q8B_EFI_LAST_LBA="131327",
-            Q8B_USERDATA_FIRST_LBA="131328", Q8B_USERDATA_LAST_LBA=str(usable - 1), Q8B_USERDATA_BLOCKS=str(usable - 131328),
-            Q8B_BOOTLOG_BLOCKS="8192", Q8B_EARLYLOG_START_LBA="16", Q8B_EARLYLOG_COUNT="240"):
+            board, QCOM_MACOS_UFS_LAYOUT="3", QCOM_MACOS_FLASH_METHOD="edl", QCOM_MACOS_LUN0_TOTAL_SECTORS=str(FULL.total),
+            QCOM_MACOS_SECTOR_SIZE="4096", QCOM_MACOS_EFI_FIRST_LBA="256", QCOM_MACOS_EFI_LAST_LBA="131327",
+            QCOM_MACOS_USERDATA_FIRST_LBA="131328", QCOM_MACOS_USERDATA_LAST_LBA=str(usable - 1), QCOM_MACOS_USERDATA_BLOCKS=str(usable - 131328),
+            QCOM_MACOS_BOOTLOG_BLOCKS="8192", QCOM_MACOS_EARLYLOG_START_LBA="16", QCOM_MACOS_EARLYLOG_COUNT="240"):
         raise ValueError("Derived UFS layout_version=3 or LUN 0 geometry differs from the model")
     files = install_files()
     primary, backup = files["gpt_main0.bin"], files["gpt_backup0.bin"]
@@ -216,7 +216,7 @@ def check_ufs_plan() -> None:
                 raise ValueError(f"{name} incorrect range or target for {label}")
 
     # Development rawprogram and dynamic GPT patches use a separate generator.
-    with tempfile.TemporaryDirectory(prefix="q8b-tla-xml-") as folder:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-tla-xml-") as folder:
         write_rawprogram_and_patch(Path(folder), BLOCK, FULL.total, 256, 131072, 131328, 4297728, 8192, 16)
         for name, tag in (("rawprogram0.xml", "program"), ("patch0.xml", "patch")):
             root = ET.parse(Path(folder) / name).getroot()
@@ -237,7 +237,7 @@ def check_ufs_plan() -> None:
     ordered("scripts/lib/mk_edl_bundle.py", "def write_install_files(", "shutil.copyfile(data_image, directory / DATA_IMAGE)",
             "validate_image(directory / DATA_IMAGE, FULL.data_pages)", "board_config.ufs_config(image_config(",
             "auto = validate_esp_receipt(args.esp_image, meta,",
-            'if auto != (cfg["Q8B_TARGET_NAME"] == board_config.RESIDENT_NAME)', "raise SystemExit(",
+            'if auto != (cfg["QCOM_MACOS_TARGET_NAME"] == board_config.RESIDENT_NAME)', "raise SystemExit(",
             "validate_adreno_esp(args.esp_image, meta,", 'read_start(args.esp_image, "auto")',
             "write_install_files(staged, args.data_image)",
             "layout_version=LAYOUT_VERSION")
@@ -248,7 +248,7 @@ def check_ufs_plan() -> None:
             "FULL.store().items()", '(b"SHNGROOT", 2, FULL.root_blocks * BLOCK)',
             "DataImage(package / name, FULL.data_pages, hashes[name])", "def run(",
             "verify(package, media, install=install)", "with Firehose(")
-    ordered("scripts/lib/q8b_edl.py", "def _transfer(", "*self._memory_args", '"--lun", "0"',
+    ordered("scripts/lib/qcom_macos_edl.py", "def _transfer(", "*self._memory_args", '"--lun", "0"',
             "serial != self._serial", "raise FirehoseError(", "def write(", "if self._serial is None:",
             "raise FirehoseError(", '"--memory", "UFS"', "from legacy_ufs import FULL",
             forbidden=r"""["']--(?:memory["'](?!,\s*["']UFS["'])|lun["'](?!,\s*["']0["']))""")
@@ -450,7 +450,7 @@ def check_nvme_plan() -> None:
             "if (!onboard) TRY(data_check(mode == NVME_PLAN_INSTALL))", "TRY(verify_gpt())", "message('R'",
             "boot_log_equal(confirmed, approved", "TRY(write_part(part, data))", "TRY(disk->FlushBlocks(disk))",
             "TRY(verify_gpt())", "TRY(data_check(0))", "message('F'")
-    ordered("board/drivers/ShengUfs/NativeUfs.cpp", "static bool startNvmeRoot (", "q8b_nvme_start (",
+    ordered("board/drivers/ShengUfs/NativeUfs.cpp", "static bool startNvmeRoot (", "qcom_macos_nvme_start (",
             '!PE_parse_boot_argn ("q8b-nsid", &selected, sizeof (selected)) || selected != nsid',
             "return false;", "gNvme = {", "bool NativeUfs::start (", 'PE_parse_boot_argn ("q8b-nvme",',
             "nvme != 1 || probe || rootMode != 1", "return false;",
@@ -493,18 +493,18 @@ def check_cable_install() -> None:
             '_expect(client, "Q8B-next", str(COUNT))', '_run(client, "reboot")')
     ordered("firmware/fastboot/ram_install.c", f"ESP_CHUNKS = {ESP_COUNT}", "app->probe(ufs, &app->disk)",
             "recovery_gpt_build(", "app->phase = SELECTED", "static EFI_STATUS publish(",
-            "io->revalidate(&app->disk)", "Q8B_RECOVERY_TXN_BLOCK * scale", "gpt->edges[Q8B_EFI]",
+            "io->revalidate(&app->disk)", "QCOM_MACOS_RECOVERY_TXN_BLOCK * scale", "gpt->edges[QCOM_MACOS_EFI]",
             "gpt->backup_lba", "recovery_write_verified(io, 0, gpt->primary_bytes",
             'boot_log_equal(plan->magic, "Q8BRAM01", 8)', "boot_log_equal(plan->disk, app->disk.fingerprint",
             "app->phase = RECEIVING", "recovery_digest_is(data, size, app->plan.digest[app->next])",
             "app->next == 1 && io->revalidate", "recovery_write_verified(io, lba, NVME_CHUNK",
             "if (++app->next == ESP_CHUNKS)", "if (publish(app))", "app->phase = PUBLISHED")
-    ordered("firmware/fastboot/usb/cable.c", "Q8B_RECOVERY_SYSTEM_INDEX", "open_system_partition(esp, source)",
+    ordered("firmware/fastboot/usb/cable.c", "QCOM_MACOS_RECOVERY_SYSTEM_INDEX", "open_system_partition(esp, source)",
             "ROOT_BYTES - (uint64_t)chunk * CHUNK_BYTES", "next_chunk >= CHUNK_COUNT",
             "pwrite(system_fd, data + done, size - done, offset + done)", "if (!cable_target(", "size != expected",
             "memcmp(digest, hashes[next_chunk]", "write_chunk(data, size)", "next_chunk + 1 == CHUNK_COUNT",
             "fsync(system_fd)", "rename(INDEX_PATH, READY_PATH)", "syncfs(index_fd)")
-    ordered("firmware/loader/q8b_start.c", "CABLE.EFI", "CABLE.IDX", "CABLE.RDY",
+    ordered("firmware/loader/qcom_macos_start.c", "CABLE.EFI", "CABLE.IDX", "CABLE.RDY",
             "receiving == EFI_SUCCESS && ready == EFI_NOT_FOUND", "launch_usb_fastboot(",
             "receiving == EFI_NOT_FOUND && ready == EFI_SUCCESS", "launch_esp_tool(", '"CABLE_RECOVERY", installer')
     ordered("firmware/installer/nvme_install.c", "static EFI_STATUS reset_target(",
@@ -512,13 +512,13 @@ def check_cable_install() -> None:
             "recovery_cable(system_table, image, &marker, &selected, &io)")
     ordered("firmware/recovery/media.c", "static EFI_STATUS cable_index(", "REQUIRE(bytes == sizeof(system_index))",
             "if (*consumed) buffer[0] ^= 0xff", "boot_log_equal(buffer, system_index, sizeof(system_index))",
-            "EFI_STATUS recovery_cable(", "TRY(reset_source(", "transaction_lba(disk) == gpt.edges[Q8B_DATA] - scale",
+            "EFI_STATUS recovery_cable(", "TRY(reset_source(", "transaction_lba(disk) == gpt.edges[QCOM_MACOS_DATA] - scale",
             "TRY(cable_index(", "TRY(io->revalidate(disk))", "io->transfer(transaction_lba(disk), NVME_PLAN_BLOCK",
-            "if (boot_log_equal(io->readback, &transaction, sizeof(transaction)))", "if (!consumed)", "Q8B_RESET_RETRY",
+            "if (boot_log_equal(io->readback, &transaction, sizeof(transaction)))", "if (!consumed)", "QCOM_MACOS_RESET_RETRY",
             "TRY(check_gpt(io))", "TRY(check_data(io, disk->data_blocks, 1))", "TRY(resume_job(disk, io, 1))",
             "if (!consumed)", "system_index[0][0] ^ 0xff", "TRY(file->Write(file, &size, &byte))",
             "TRY(file->Flush(file))", "TRY(io->flush())", "TRY(cable_index(", "REQUIRE(consumed)",
-            "Q8B_RECOVERY_FINISH, Q8B_RESET_READY", "file->Delete(file)", "if (deleted) return deleted",
+            "QCOM_MACOS_RECOVERY_FINISH, QCOM_MACOS_RESET_READY", "file->Delete(file)", "if (deleted) return deleted",
             "ResetSystem(EfiResetCold")
     if errors:
         raise ValueError("\n".join(errors))
@@ -551,21 +551,21 @@ def check_data_boot() -> None:
             "reset = occupied == 0;", 'PE_parse_boot_argn("data-init-empty", &init, sizeof init) && init == 1;',
             "overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(), initEmpty)")
     native = "board/drivers/ShengUfs/NativeUfs.cpp"
-    ordered(native, "prepareStoreGeometry (", 'PE_parse_boot_argn ("q8b-apfs"', "apfs != (layout.q8bV3 ? 1U : 0U)",
-            "!q8bV3::validUfsGeometry ()", "hostLun0Blocks () != q8bV3::lunBlocks", "int native_ufs_store_open (",
-            "if (gStoreGeometry.q8bV3)", "hostStoreOpen (first, blocks)")
+    ordered(native, "prepareStoreGeometry (", 'PE_parse_boot_argn ("q8b-apfs"', "apfs != (layout.qcomMacosV3 ? 1U : 0U)",
+            "!qcomMacosV3::validUfsGeometry ()", "hostLun0Blocks () != qcomMacosV3::lunBlocks", "int native_ufs_store_open (",
+            "if (gStoreGeometry.qcomMacosV3)", "hostStoreOpen (first, blocks)")
     ordered(native, "bool validApfsSuperblock (", 'memcmp (block + 32, "NXSB", 4)',
-            "le32 (block + 36) != q8bV3::kBlockBytes", "le64 (block + 40) != q8bV3::dataBlocks ()",
+            "le32 (block + 36) != qcomMacosV3::kBlockBytes", "le64 (block + 40) != qcomMacosV3::dataBlocks ()",
             "le32 (block) == first", "le32 (block + 4) == second",
-            "openNativeApfs (", "!gStoreGeometry.q8bV3", "snapshotSelected ()", "storeMode () != 2",
+            "openNativeApfs (", "!gStoreGeometry.qcomMacosV3", "snapshotSelected ()", "storeMode () != 2",
             "reserveBlocks () != kLogReserveBlocks", "native_ufs_store_gpt_check ()", "if (native_data_persist_gpt)",
-            "hostRead4k (0, q8bV3::kDataFirst, 1, block)", "!validApfsSuperblock (block)",
+            "hostRead4k (0, qcomMacosV3::kDataFirst, 1, block)", "!validApfsSuperblock (block)",
             "native_ufs_store_gpt_check ()", "if (native_data_persist_gpt_after)",
-            "hostStoreOpen (q8bV3::kDataFirst, q8bV3::dataBlocks ())", "gStoreRegionFirst = q8bV3::kDataFirst",
-            "__atomic_store_n (&gStoreRegionBlocks, q8bV3::dataBlocks (), __ATOMIC_RELEASE)")
+            "hostStoreOpen (qcomMacosV3::kDataFirst, qcomMacosV3::dataBlocks ())", "gStoreRegionFirst = qcomMacosV3::kDataFirst",
+            "__atomic_store_n (&gStoreRegionBlocks, qcomMacosV3::dataBlocks (), __ATOMIC_RELEASE)")
     if errors:
         raise ValueError("\n".join(errors))
-    with tempfile.TemporaryDirectory(prefix="q8b-apfs-") as work:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-apfs-") as work:
         check_deployment(Path(work))
 
 
@@ -601,10 +601,10 @@ def check_native_io() -> None:
             "le64 (header + 32) != lunBlocks - 1", "le64 (header + 48) != logFirst () + kLogBlocks - 1",
             "matchesEntries (entries, 1, logFirst ())", "gNvme.alignedBlocks () <= (UINT64_C (1) << 32)",
             "gNvme.sectorCount - 1 - tableSectors", "matchesEntries (entries, scale, logFirst ())",
-            "tableLba = lunBlocks - 1 - kTableBlocks", "q8bV3::lunBlocks = hostLun0Blocks ()",
-            "q8bV3::matches (primary, gScratch)",
-            "q8bV3::mirrorMatches (primary, gScratch)", "version == 1 && !layout->q8bV3", "version == 2",
-            "imageBytes != q8bV3::kRootBlocks * 4096")
+            "tableLba = lunBlocks - 1 - kTableBlocks", "qcomMacosV3::lunBlocks = hostLun0Blocks ()",
+            "qcomMacosV3::matches (primary, gScratch)",
+            "qcomMacosV3::mirrorMatches (primary, gScratch)", "version == 1 && !layout->qcomMacosV3", "version == 2",
+            "imageBytes != qcomMacosV3::kRootBlocks * 4096")
     ordered("RootTransportLayout.h", "kDataMax = 131072")
     native = "NativeUfs.cpp"
     ordered(native, "int native_ufs_store_read (", "!blocks", "rel >= gStoreRegionBlocks", "blocks > gStoreRegionBlocks - rel",
@@ -615,32 +615,32 @@ def check_native_io() -> None:
             "int native_ufs_store_write (", "storeWrite (rel, blocks, src, true)",
             "int native_ufs_store_write_cached (", "storeWrite (rel, blocks, src, false)",
             "int native_ufs_store_sync (", "hostSyncCache ()")
-    ordered(native, "nativeApfsTransfer (", "kDataMax / q8bV3::kBlockBytes", "gHostPanic || gHost.poisoned",
+    ordered(native, "nativeApfsTransfer (", "kDataMax / qcomMacosV3::kBlockBytes", "gHostPanic || gHost.poisoned",
             "buffer->readBytes (done, stage, bytes) != bytes", "fua ? native_ufs_store_write (block, chunk, stage)",
             "native_ufs_store_write_cached (block, chunk, stage)", "if (!written) return kIOReturnIOError",
             "!native_ufs_store_read (block, chunk, stage)", "buffer->writeBytes (done, stage, bytes) != bytes",
             "done += bytes;", "block += chunk;", "count -= chunk;")
-    ordered(native, "gStoreGeometry.q8bV3 ? 0 : kExportBlocks", "first = q8bV3::logFirst ()",
-            "q8bV3::matches (primary, block)", "q8bV3::mirrorMatches (primary, block)",
+    ordered(native, "gStoreGeometry.qcomMacosV3 ? 0 : kExportBlocks", "first = qcomMacosV3::logFirst ()",
+            "qcomMacosV3::matches (primary, block)", "qcomMacosV3::mirrorMatches (primary, block)",
             '#include "NativeUfsData.h"', '"Q8B UFS layout v3')
     device = "NativeUfsData.h"
-    ordered(device, 'getProductString ()', '"Q8B native APFS Data"', "reportBlockSize (", "q8bV3::kBlockBytes",
-            "reportMaxValidBlock (", "q8bV3::dataBlocks () - 1", "NativeUfsData::start (",
+    ordered(device, 'getProductString ()', '"Q8B native APFS Data"', "reportBlockSize (", "qcomMacosV3::kBlockBytes",
+            "reportMaxValidBlock (", "qcomMacosV3::dataBlocks () - 1", "NativeUfsData::start (",
             "openNativeApfs (", "if (failure)", "return false;", 'PE_parse_boot_argn ("data-fua"',
             "registerService ();", "if (published)", "__atomic_store_n (&gNativeApfsDevice,",
             forbidden=r"SHNGDATA|DBRDISK1|Q8BINIT2|seed_identity|data_volume_uuid|data_uuid|data_sha256")
-    ordered(device, "NativeUfsData::doAsyncReadWrite (", "!count", "block >= q8bV3::dataBlocks ()",
-            "count > q8bV3::dataBlocks () - block", "buffer->getLength () < count * q8bV3::kBlockBytes",
+    ordered(device, "NativeUfsData::doAsyncReadWrite (", "!count", "block >= qcomMacosV3::dataBlocks ()",
+            "count > qcomMacosV3::dataBlocks () - block", "buffer->getLength () < count * qcomMacosV3::kBlockBytes",
             "kIODirectionIn", "kIODirectionOut", "return kIOReturnBadArgument;",
             "while (online && (!available || flushers))", "if (!online)", "available &= ~(1U << index)",
             "forceUnitAccess ||", "kIOStorageOptionForceUnitAccess", "nativeApfsTransfer (buffer, block, count,",
             "available |= 1U << index", "completion->action (", "status, done)",
             "NativeUfsData::flush (", "++flushers", "while (online && available != allocated)",
             "native_ufs_store_sync ()", "status = kIOReturnIOError", "closeNativeApfs ()")
-    ordered(device, "native_q8b_apfs_volume (", "disk->waitQuiet (", 'metaCast ("AppleAPFSVolume")',
+    ordered(device, "native_qcom_macos_apfs_volume (", "disk->waitQuiet (", 'metaCast ("AppleAPFSVolume")',
             "onNativeApfsDevice (media, disk)", "kIOMediaWritableKey", "selected.get () != media",
             "!selected", "selected->isInactive ()", "&gNativeApfsDevice, __ATOMIC_ACQUIRE) != disk",
-            "*device = candidate", "*bytes = q8bV3::dataBlocks () * q8bV3::kBlockBytes")
+            "*device = candidate", "*bytes = qcomMacosV3::dataBlocks () * qcomMacosV3::kBlockBytes")
     retry = "if (!hostRetryable (status, scsi, attempt)) break;"
     progress = ("if (status != kIOReturnSuccess) return status;", "done += chunk;")
     ordered("RootCommands.h", "kBusyRetries = 50;", "bool hostRetryable (",
@@ -723,8 +723,8 @@ def check_apfs_payload() -> None:
             raise ValueError("Installer accepted invalid automatic ESP storage metadata")
 
     markers = (b"Q8B UFS layout v3", b"Q8B native APFS Data")
-    kernel = b"\0".join((*markers, b"q8b-apfs", b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BEthernet",
-                         b"q8b-hid", b"aks-keybag", b"[q8b-gpu]", b"NativeAdrenoMetal", b"Q8BAdrenoClient"))
+    kernel = b"\0".join((*markers, b"q8b-apfs", b"[q8b-gop]", b"NativeLegacyDisplay", b"QcomMacosEthernet",
+                         b"q8b-hid", b"aks-keybag", b"[q8b-gpu]", b"NativeAdrenoMetal", b"RadxaQ8BAdrenoClient"))
     policy.validate_kernel(kernel, gpu_mode=4)
     for marker in markers:
         must_reject(f"missing {marker!r}", policy.validate_kernel, kernel.replace(marker, b""), gpu_mode=4)
@@ -782,7 +782,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             'if data_uuid is not None or "scratch-data.img" in payload:', "raise SystemExit(",
             "memory_map_keys(adt, resident_package_policy.ADRENO_MEMORY_MIB, native=True",
             "def adreno_stage_metadata(", "adreno_metadata(staged,", "adreno_stage_metadata(staged, manifest, usb_host=",
-            "marker = AUTO_STORAGE_MARKER if auto", "if marker not in q8b_start.read_bytes():", "raise SystemExit(",
+            "marker = AUTO_STORAGE_MARKER if auto", "if marker not in qcom_macos_start.read_bytes():", "raise SystemExit(",
             "selector = resident_package_policy.AUTO_DISK_ARG if auto else resident_package_policy.NVME_ARG",
             'staged["BOOT_ARGS.TXT"] = ', "{graphics['boot_args']} {selector}", "adreno_metadata(staged,",
             "nvme=nvme, auto=auto",
@@ -796,26 +796,26 @@ def check_boot_pipeline_conformance() -> list[str]:
             "def validate_adreno_esp(", "validate_native_storage(data,", "read_adreno_esp(image,",
             "auto=auto, nvme=nvme and not auto", 'data["kernel_sha256"] != hashlib.sha256(staged["kernel.macho"])')
 
-    start = "firmware/loader/q8b_start.c"
-    ordered(start, 'Q8BBootHealth.h"', "BOOT_FAIL.CNT", "read_attempt(", "!attempt->id", "q8b_health_crc(",
+    start = "firmware/loader/qcom_macos_start.c"
+    ordered(start, 'QcomMacosBootHealth.h"', "BOOT_FAIL.CNT", "read_attempt(", "!attempt->id", "qcom_macos_health_crc(",
             "store_attempt(", "file->Write(", "file->Flush(", "read_attempt(root, &check)", "boot_log_equal(",
             forbidden=r"delete_named_file\s*\([^;]*(?:counter_path|BOOT_FAIL\.CNT)")
     reader = "firmware/loader/boot_log_reader.h"
     ordered(reader, "boot_log_partition_edges(", "mib = 256 * scale",
-            "log_blocks = q8b_full[Q8B_LOG].blocks_4k * scale", "limit % mib",
-            "limit <= q8b_full[Q8B_DATA].first_4k * scale + log_blocks",
-            "edges[i] = q8b_full[i].first_4k * scale", "edges[Q8B_LOG] = limit - log_blocks",
-            "edges[Q8B_PARTITIONS] = limit", "boot_log_full_edges(", "mib = (1 << 20) / sector",
+            "log_blocks = qcom_macos_full[QCOM_MACOS_LOG].blocks_4k * scale", "limit % mib",
+            "limit <= qcom_macos_full[QCOM_MACOS_DATA].first_4k * scale + log_blocks",
+            "edges[i] = qcom_macos_full[i].first_4k * scale", "edges[QCOM_MACOS_LOG] = limit - log_blocks",
+            "edges[QCOM_MACOS_PARTITIONS] = limit", "boot_log_full_edges(", "mib = (1 << 20) / sector",
             "aligned_end = (last + 1) / mib * mib",
             "boot_log_partition_edges(4096 / sector, aligned_end - mib, edges)", "boot_log_slot_matches(",
             "hd->PartitionStart == edges[slot] && hd->PartitionSize == edges[slot + 1] - edges[slot]",
-            "boot_log_check_layout(", "gpt->last != edges[Q8B_PARTITIONS] - 1",
+            "boot_log_check_layout(", "gpt->last != edges[QCOM_MACOS_PARTITIONS] - 1",
             ".first = edges[i], .last = edges[i + 1] - 1")
     ordered(reader, "boot_log_find_userdata(", "part.parent_bytes != esp->parent_bytes",
             "!boot_log_equal(part.path, esp->path,", "boot_log_namespace(", "media->nvme_path = node->SubType == 0x17",
             "!boot_log_j3(esp->path, node)", "!media->nsid || media->nsid == UINT32_MAX",
             "if (media->automatic) media->nvme = media->nvme_path;", "if (media->nvme != media->nvme_path)",
-            "return 0;", "boot_log_check_layout(", "nvme ? &q8b_nvme_disk_guid : &q8b_ufs_disk_guid")
+            "return 0;", "boot_log_check_layout(", "nvme ? &qcom_macos_nvme_disk_guid : &qcom_macos_ufs_disk_guid")
     ordered(reader, "boot_log_media_status(", "now->MediaId != original->MediaId", "return BOOT_LOG_MEDIA_CHANGED;",
             "boot_log_disk_read(", "disk->ReadBlocks(disk, original->MediaId", "boot_log_media_status(disk->Media, original)",
             "boot_log_same_parent(", "!boot_log_equal(path, node,", "boot_log_read_disk(",
@@ -825,7 +825,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             "backup = last - BOOT_GPT_BYTES / sector",
             "boot_log_disk_read(disk, &original, 1,", "!boot_log_check_layout(bs, buffer, data + sector,",
             "boot_log_disk_read(disk, &original, backup,", "!boot_log_check_layout(bs, header, data,",
-            "boot_log_disk_read(disk, &original, edges[Q8B_LOG]", "boot_log_media_status(esp_io->Media, esp_media)",
+            "boot_log_disk_read(disk, &original, edges[QCOM_MACOS_LOG]", "boot_log_media_status(esp_io->Media, esp_media)",
             "media->verified = status != BOOT_LOG_NO_MEDIA && status != BOOT_LOG_MEDIA_CHANGED")
     ordered(reader, "read_boot_log(", "boot_log_path(bs, esp,", "!boot_log_namespace(&source, media)",
             "require_disk = media->automatic || media->nvme || media->apfs", "if (require_disk)",
@@ -833,15 +833,15 @@ def check_boot_pipeline_conformance() -> list[str]:
             "else", "boot_log_find_userdata(bs, &source,", "io->ReadBlocks(")
     ordered("firmware/fastboot/fb_storage.c", "static int matches_full_layout(",
             "!boot_log_full_edges(media->BlockSize, media->LastBlock, edges)",
-            "rd_u64_le(hdr + 48) != edges[Q8B_PARTITIONS] - 1", "&q8b_ufs_disk_guid",
+            "rd_u64_le(hdr + 48) != edges[QCOM_MACOS_PARTITIONS] - 1", "&qcom_macos_ufs_disk_guid",
             "!entry_matches(entry, part->name, &part->unique, edges[i], edges[i + 1] - edges[i])",
             "static void scan_gpt_on_disk(", "!boot_log_namespace(esp, &source) || source.nvme",
             "const UINT64 last = media.LastBlock", "backup = last - GPT_TABLE_BYTES / block",
             "boot_log_disk_read(disk, &media, backup, bytes, mirror)", "!gpt_header_ok(bs, hdr, entries, 1, last, 2)",
             "!gpt_header_ok(bs, mirror + GPT_TABLE_BYTES, mirror, last, 1, backup)",
             "!boot_log_equal(entries, mirror, GPT_TABLE_BYTES)", "matches_full_layout(hdr, entries, &media)",
-            "if (full && hd->PartitionNumber == Q8B_SYSTEM + 1) stor->part_userdata = io",
-            "!is_esp && size > Q8B_ROOT_BLOCKS * 4096ULL")
+            "if (full && hd->PartitionNumber == QCOM_MACOS_SYSTEM + 1) stor->part_userdata = io",
+            "!is_esp && size > QCOM_MACOS_ROOT_BLOCKS * 4096ULL")
     ordered(start, "required_health(", 'arg_equals(key, args, "q8b-boot")', 'arg_equals(key, args, "q8b-nsid")',
             'arg_equals(key, args, "q8b-ufs-lun")', 'arg_equals(key, args, "q8b-rtc")) return 0;',
             "boot_disk_mode(", "mode = DISK_UFS;",
@@ -857,7 +857,7 @@ def check_boot_pipeline_conformance() -> list[str]:
             "boot_disk_mode(args, &auto_offset)", ".automatic = mode == DISK_AUTO, .nvme = mode == DISK_NVME",
             "required_health(args)", "if (mode == DISK_INVALID || !required)", 'return "FASTBOOT_COUNTER_ARGS"',
             'lb_str(lb, "[Q8BStart] storage=auto', "read_boot_log(bs, esp, block, &first, &media)",
-            "if (q8b_health_matches(record, first, previous.id, previous.required))", "count = 0;", "record->attempt == id",
+            "if (qcom_macos_health_matches(record, first, previous.id, previous.required))", "count = 0;", "record->attempt == id",
             'if (nvme && !media.verified) return "FASTBOOT_NVME_MEDIA"',
             'if (!media.valid_esp || ((media.automatic || media.apfs) && !media.verified)) return "FASTBOOT_STORAGE_MEDIA"',
             'if (count >= 3) return "FASTBOOT_FAILSAFE"',
@@ -877,16 +877,16 @@ def check_boot_pipeline_conformance() -> list[str]:
             "memcpy(boot_args, retry_args,", begin, "SystemTable, 1)", *rescue,
             "req.Volume = li->DeviceHandle", "loader->Boot(loader, &req)")
 
-    ordered("board/package/Q8BBootHealth.h", "q8b_health_sample(", "Q8BHealthSamples", "q8b_health_encode(",
-            "record.attempt = health->attempt", "record.crc = q8b_health_crc(", "q8b_health_matches(",
-            "!attempt || record->attempt != attempt", "record->crc != q8b_health_crc(", '"SHLOG001"',
+    ordered("board/package/QcomMacosBootHealth.h", "qcom_macos_health_sample(", "QcomMacosHealthSamples", "qcom_macos_health_encode(",
+            "record.attempt = health->attempt", "record.crc = qcom_macos_health_crc(", "qcom_macos_health_matches(",
+            "!attempt || record->attempt != attempt", "record->crc != qcom_macos_health_crc(", '"SHLOG001"',
             "!log->boot_id", "log->first_lba != first_lba", "log->state != 2", "log->write_errors",
-            "record->ready_round < Q8BHealthSamples", "record->ready_round > log->rounds",
+            "record->ready_round < QcomMacosHealthSamples", "record->ready_round > log->rounds",
             "required == record->required", "(record->observed & required) == required")
     # A synced header carries the previous samples. Only then can this round count toward readiness.
-    ordered("board/package/BootLog.c", '"Q8BBootHealth.h"', 'PE_parse_boot_argn("q8b-boot", &boot_health.attempt',
-            "init_health();", "q8b_health_encode(boot_log_buffer,", "native_ufs_log_write(0, 1, boot_log_buffer)",
-            "native_ufs_log_sync()", "if (ok && !h.write_errors", "q8b_health_sample(")
+    ordered("board/package/BootLog.c", '"QcomMacosBootHealth.h"', 'PE_parse_boot_argn("q8b-boot", &boot_health.attempt',
+            "init_health();", "qcom_macos_health_encode(boot_log_buffer,", "native_ufs_log_write(0, 1, boot_log_buffer)",
+            "native_ufs_log_sync()", "if (ok && !h.write_errors", "qcom_macos_health_sample(")
     ordered("firmware/fastboot/usb/transport.c", '"clear-bootfail"', "clear_bootfail()")
     ordered("firmware/fastboot/usb/boot.c", "int clear_bootfail(", "select_route() != STANDALONE",
             'unlinkat(dir, "BOOT_FAIL.CNT",', "fsync(dir)")
@@ -902,19 +902,19 @@ def check_boot_pipeline_conformance() -> list[str]:
 def check_console_conformance() -> list[str]:
     errors = []
     ordered = source_order_checker("UartDebugConsole", REPO_ROOT, errors)
-    console = "board/package/Q8BConsole.cpp"
+    console = "board/package/QcomMacosConsole.cpp"
     ordered(console, "bool benchBoot(", "!attempt", 'matches("q8b-commission", 1)', 'matches("data-persist", 2)',
             'matches("q8b-apfs", 1)', 'matches("data-fua", 1)', '"q8b-ram"', '"data-init-empty"', "return true")
-    ordered(console, "configureConsole()", 'PE_parse_boot_argn("q8b-boot"', "#ifdef Q8B_BOOT_BENCH",
+    ordered(console, "configureConsole()", 'PE_parse_boot_argn("q8b-boot"', "#ifdef QCOM_MACOS_BOOT_BENCH",
             "if (!benchBoot(attempt)) return false", "commissioning = true", "#else", "return false",
-            'PE_parse_boot_argn("q8b-uart"', "q8b_persistent_login()", "!configureConsole()",
+            'PE_parse_boot_argn("q8b-uart"', "qcom_macos_persistent_login()", "!configureConsole()",
             "kernel_thread_start(console,")
     ordered(console, "bool dispatch(", "if (commissioning && data[0] > 3)", "memcmp(data, restart, sizeof restart)",
-            "q8b_radio_join(", "return networkCommand(")
+            "qcom_macos_radio_join(", "return networkCommand(")
     ordered(console, "void receive(", "if (restartScheduled) return", "memcmp(request.tag,", "request.checksum",
             "request.sequence <= sequence", "sequence = request.sequence", "dispatch(request.data)",
-            "if (!line(ack)) continue", "commissioning && ok && request.data[0] == 6", "q8b_schedule_reboot()")
-    ordered("board/package/BootLog.c", "int q8b_schedule_reboot(", "kernel_thread_start(clean_reboot,")
+            "if (!line(ack)) continue", "commissioning && ok && request.data[0] == 6", "qcom_macos_schedule_reboot()")
+    ordered("board/package/BootLog.c", "int qcom_macos_schedule_reboot(", "kernel_thread_start(clean_reboot,")
     if not errors:
         print("[tla-check] PASS UartDebugConsole source order (resident gate, dispatch, ACK and orderly reboot)")
     return errors
@@ -923,56 +923,56 @@ def check_console_conformance() -> list[str]:
 def check_radio_conformance() -> list[str]:
     errors = []
     ordered = source_order_checker("WirelessRadioHandoff", REPO_ROOT / "board", errors)
-    ordered("patches/xnu-12377/q8b-radio-dma.patch", "base <= (1ULL << 32) - Q8B_RADIO_POOL_SIZE",
-            "held == Q8B_RADIO_POOL_SIZE / PAGE_SIZE", "q8b_radio_pool_va = phystokv(base)")
-    ordered("package/Q8BMtDma.cpp", "pa < 0x80000000u", "uint64_t(pa) + bytes > (1ULL << 32)",
+    ordered("patches/xnu-12377/radxa-q8b-radio-dma.patch", "base <= (1ULL << 32) - QCOM_MACOS_RADIO_POOL_SIZE",
+            "held == QCOM_MACOS_RADIO_POOL_SIZE / PAGE_SIZE", "qcom_macos_radio_pool_va = phystokv(base)")
+    ordered("package/QcomMacosMtDma.cpp", "pa < 0x80000000u", "uint64_t(pa) + bytes > (1ULL << 32)",
             "ml_vtophys(va + off) != pa + off", "__atomic_store_n(&state, Ready")
-    ordered("package/Q8BRadio.cpp", "if (!q8b_mt_dma_pool_init(", "return false;", "q8b_pcie_wifi_start()")
-    ordered("patches/radio/q8b-firmware.patch", "ringReset(rxData)", "if (!q8b_pcie_wifi_master(true))",
+    ordered("package/QcomMacosRadio.cpp", "if (!qcom_macos_mt_dma_pool_init(", "return false;", "radxa_q8b_pcie_wifi_start()")
+    ordered("patches/radio/qcom-macos-firmware.patch", "ringReset(rxData)", "if (!radxa_q8b_pcie_wifi_master(true))",
             "GLO_TX_DMA_EN | GLO_RX_DMA_EN);")
-    ordered("patches/radio/q8b-firmware.patch", "q8b_pcie_wifi_master(false)", "if (!idle || !masterOff) return;",
+    ordered("patches/radio/qcom-macos-firmware.patch", "radxa_q8b_pcie_wifi_master(false)", "if (!idle || !masterOff) return;",
             "ringFree(txData)", "quiesced = true")
-    ordered("package/Q8BConsole.cpp", 'PE_parse_boot_argn("q8b-radio"', "&& radio) networkAllowed = false")
-    ordered("package/Q8BEthernet.cpp", "q8b_wireless_port()", "if (!wireless ||", '"Q8BTransport", "MT7925-PCIe"')
-    ordered("runtime/q8b_btusb_host.m", "[reader stop]", "[interface destroy]")
-    ordered("runtime/q8b_btusb_host.m", "bt->open_cleanup_error = [host close]",
-            "int q8b_btusb_close(", "return [host close]")
-    ordered("runtime/q8b_btusb_host.m", "rc = q8b_btusb_load_wmt(", "rc = q8b_btusb_probe(",
-            "@finally", "closed = q8b_btusb_close(&bt)", "if (closed ||", "result->interface_id = interface_id")
-    ordered("runtime/q8b_radio.m", "static int h4_bluetooth(", "rc = q8b_btusb_open(", "bt.open_cleanup_error",
-            "rc = q8b_btusb_load_wmt(", "rc = q8b_btusb_reopen(", "rc = q8b_btusb_resume_hci(",
-            'open("/dev/q8b-bth4"', "q8b_btusb_complete(&bt, 0x1009", "ioctl(port, Q8B_BT_H4_READY",
-            'write(STDOUT_FILENO, "R", 1)', "q8b_bt_h4_run(&bt, port,", "close(port)",
-            "closed = q8b_btusb_close(&bt)", "if (!rc) rc = closed")
-    ordered("runtime/q8b_btusb_host.m", "int q8b_btusb_reopen(", "rc = q8b_btusb_close(bt)",
+    ordered("package/QcomMacosConsole.cpp", 'PE_parse_boot_argn("q8b-radio"', "&& radio) networkAllowed = false")
+    ordered("package/QcomMacosEthernet.cpp", "qcom_macos_wireless_port()", "if (!wireless ||", '"QcomMacosTransport", "MT7925-PCIe"')
+    ordered("runtime/qcom_macos_btusb_host.m", "[reader stop]", "[interface destroy]")
+    ordered("runtime/qcom_macos_btusb_host.m", "bt->open_cleanup_error = [host close]",
+            "int qcom_macos_btusb_close(", "return [host close]")
+    ordered("runtime/qcom_macos_btusb_host.m", "rc = qcom_macos_btusb_load_wmt(", "rc = qcom_macos_btusb_probe(",
+            "@finally", "closed = qcom_macos_btusb_close(&bt)", "if (closed ||", "result->interface_id = interface_id")
+    ordered("runtime/qcom_macos_radio.m", "static int h4_bluetooth(", "rc = qcom_macos_btusb_open(", "bt.open_cleanup_error",
+            "rc = qcom_macos_btusb_load_wmt(", "rc = qcom_macos_btusb_reopen(", "rc = qcom_macos_btusb_resume_hci(",
+            'open("/dev/q8b-bth4"', "qcom_macos_btusb_complete(&bt, 0x1009", "ioctl(port, QCOM_MACOS_BT_H4_READY",
+            'write(STDOUT_FILENO, "R", 1)', "qcom_macos_bt_h4_run(&bt, port,", "close(port)",
+            "closed = qcom_macos_btusb_close(&bt)", "if (!rc) rc = closed")
+    ordered("runtime/qcom_macos_btusb_host.m", "int qcom_macos_btusb_reopen(", "rc = qcom_macos_btusb_close(bt)",
             "if (rc)", "open_session(bt, true, interface_id)")
-    ordered("runtime/q8b_btusb_host.m", "IORegistryEntryGetRegistryEntryID(service, &interfaceID)",
+    ordered("runtime/qcom_macos_btusb_host.m", "IORegistryEntryGetRegistryEntryID(service, &interfaceID)",
             "expectedID && interfaceID != expectedID", "initWithIOService:service",
             "openedID != expectedID", "desc->bInterfaceNumber != 0")
-    ordered("runtime/q8b_btusb_hci.c", "int q8b_btusb_resume_hci(", "int rc = identify(bt)",
+    ordered("runtime/qcom_macos_btusb_hci.c", "int qcom_macos_btusb_resume_hci(", "int rc = identify(bt)",
             "if (rc) return rc", "return reset_and_identify(")
-    ordered("runtime/q8b_bt_h4.c", "q8b_btusb_send(", "++h->commands", "q8b_btusb_event(", "++h->events")
+    ordered("runtime/qcom_macos_bt_h4.c", "qcom_macos_btusb_send(", "++h->commands", "qcom_macos_btusb_event(", "++h->events")
     ordered("runtime/apfs_boot_util.c", "static void load_radio_firmware(", '"--preload"', "posix_spawn(",
             "waitpid(", "if (options.wmt_only || options.h4) load_radio_firmware(")
-    ordered("runtime/q8b_radio.m", "static int preload(", "rc = q8b_btusb_load(", "auto_usb && !result.bluetooth_only",
-            "q8b_bt_compat(result.interface_id", "if (probe.cleanup_rc || stop_requested) return 3",
-            "if (!rc && result.interface_id && !stop_requested)", "rc = q8b_bt_publish(")
-    ordered("runtime/q8b_radio.m", "if (options.wmt_only || options.h4) {", 'sysctlbyname("kern.q8b_bt_handoff"',
-            "if (!rc) q8b_bt_observe(seconds, &stop_requested, ready_ms)", "return rc;")
-    ordered("runtime/q8b_radio.m", "rc = q8b_btusb_run_cancelable(", "result.nonce_reads && result.write_acks",
-            "rc == 0 || rc == -ENOENT", "result.scan.stopped", "q8b_bt_publish(", "q8b_bt_observe(")
-    ordered("runtime/q8b_bt_system.m", "int q8b_bt_publish(", "q8b_btusb_system_owner()", "system=handoff owner=")
-    ordered("runtime/q8b_btusb_peer.c", "++out->nonce_reads", "send_att(bt, handle, response + 1",
+    ordered("runtime/qcom_macos_radio.m", "static int preload(", "rc = qcom_macos_btusb_load(", "auto_usb && !result.bluetooth_only",
+            "qcom_macos_bt_compat(result.interface_id", "if (probe.cleanup_rc || stop_requested) return 3",
+            "if (!rc && result.interface_id && !stop_requested)", "rc = qcom_macos_bt_publish(")
+    ordered("runtime/qcom_macos_radio.m", "if (options.wmt_only || options.h4) {", 'sysctlbyname("kern.q8b_bt_handoff"',
+            "if (!rc) qcom_macos_bt_observe(seconds, &stop_requested, ready_ms)", "return rc;")
+    ordered("runtime/qcom_macos_radio.m", "rc = qcom_macos_btusb_run_cancelable(", "result.nonce_reads && result.write_acks",
+            "rc == 0 || rc == -ENOENT", "result.scan.stopped", "qcom_macos_bt_publish(", "qcom_macos_bt_observe(")
+    ordered("runtime/qcom_macos_bt_system.m", "int qcom_macos_bt_publish(", "qcom_macos_btusb_system_owner()", "system=handoff owner=")
+    ordered("runtime/qcom_macos_btusb_peer.c", "++out->nonce_reads", "send_att(bt, handle, response + 1",
             "read_att(bt, handle, 0x13", "if (!rc) ++out->write_acks")
-    ordered("runtime/q8b_radio_net.c", "state = probe(", "after = inspect(", "!same_path(&path, &current)",
+    ordered("runtime/qcom_macos_radio_net.c", "state = probe(", "after = inspect(", "!same_path(&path, &current)",
             "[q8b-net] stage=online dhcp=1")
-    ordered("package/Q8BRadio.cpp", 'self->quiesce("shutdown")', "self->quiesced", "record(8, result ? -1 : 0)")
-    ordered("package/Q8BRadio.cpp", "q8b_radio_shutdown()", "__atomic_store_n(&stopping", "__atomic_load_n(&finished",
+    ordered("package/QcomMacosRadio.cpp", 'self->quiesce("shutdown")', "self->quiesced", "record(8, result ? -1 : 0)")
+    ordered("package/QcomMacosRadio.cpp", "qcom_macos_radio_shutdown()", "__atomic_store_n(&stopping", "__atomic_load_n(&finished",
             "[q8b-radio] stop timeout")
-    ordered("package/Q8BUsb.cpp", "q8b_usb_shutdown()", "__atomic_store_n(&retire", "__atomic_load_n(&workerDone",
+    ordered("package/RadxaQ8BUsb.cpp", "radxa_q8b_usb_shutdown()", "__atomic_store_n(&retire", "__atomic_load_n(&workerDone",
             "USB MP removal pending at reboot")
-    ordered("package/BootLog.c", "static void clean_reboot(", "q8b_radio_shutdown();", "q8b_usb_shutdown();",
-            "q8b_gpu_shutdown();", "reboot_kernel(")
+    ordered("package/BootLog.c", "static void clean_reboot(", "qcom_macos_radio_shutdown();", "radxa_q8b_usb_shutdown();",
+            "radxa_q8b_gpu_shutdown();", "reboot_kernel(")
     if not errors:
         print("[tla-check] PASS WirelessRadioHandoff source order (DMA, port, USB handoff, network, ATT, shutdown)")
     return errors
@@ -981,36 +981,36 @@ def check_radio_conformance() -> list[str]:
 def check_lan_conformance() -> list[str]:
     errors = []
     ordered = source_order_checker("DualPortEthernet", REPO_ROOT, errors)
-    lan = "board/package/Q8BLan.cpp"
-    pcie = "board/package/Q8BLanPcie.cpp"
-    mac = "board/package/Q8BLanMac.cpp"
+    lan = "board/package/RadxaQ8BLan.cpp"
+    pcie = "board/package/RadxaQ8BLanPcie.cpp"
+    mac = "board/package/RadxaQ8BLanMac.cpp"
     replay = "scripts/lib/tc9563_lan_verify.py"
 
     ordered(pcie, "bool closeMaster()", "for (auto &window : pf)", "!command(window, busMaster, 0)",
             "for (auto &window : pf)", "!drainTransactions(window, false)",
             "!command(downstream, busMaster, 0)", "!command(upstream, busMaster, 0)",
             "return command(root, busMaster, 0) && ok")
-    ordered(pcie, "bool Q8BLanBridge::prepare()", "!assignBars(0) || !assignBars(1)", "!validMapping()",
-            "!translate()", "prepared = true", "bool Q8BLanBridge::master(", "if (!portMask) return closeMaster()",
+    ordered(pcie, "bool RadxaQ8BLanBridge::prepare()", "!assignBars(0) || !assignBars(1)", "!validMapping()",
+            "!translate()", "prepared = true", "bool RadxaQ8BLanBridge::master(", "if (!portMask) return closeMaster()",
             "validMapping() && translationValid()", "command(root, busMaster, busMaster)",
             "command(pf[i], busMaster, (portMask & (1u << i)) ? busMaster : 0)", "closeMaster();")
     ordered(lan, "memory->prepare() == kIOReturnSuccess", "bool start(unsigned port)", "!allocate()",
-            "phy.start(", "length >= Q8BLanMac::kDmaBytes", "mac.start(", "release();")
-    ordered(lan, "bool update()", "q8b_lan_publish(", "phy.link()", "q8b_lan_link(index, unsigned(speed), &active)",
+            "phy.start(", "length >= RadxaQ8BLanMac::kDmaBytes", "mac.start(", "release();")
+    ordered(lan, "bool update()", "radxa_q8b_lan_publish(", "phy.link()", "radxa_q8b_lan_link(index, unsigned(speed), &active)",
             "mac.setLink(active)", "void report()", "failed ? 0 : mac.speed()", "void pollPorts()",
-            "if (port.failed)", "q8b_lan_link(i, 0)", "port.mac.stop()", "port.report()")
-    ordered(mac, "kPage = 16384", "bool Q8BLanMac::start(", "PAGE_SIZE != kPage",
+            "if (port.failed)", "radxa_q8b_lan_link(i, 0)", "port.mac.stop()", "port.report()")
+    ordered(mac, "kPage = 16384", "bool RadxaQ8BLanMac::start(", "PAGE_SIZE != kPage",
             "dmaPA > (1ull << 36) - kDmaBytes", "ml_vtophys(dmaVA + offset) != dmaPA + offset",
             "if (reset() && configure()) return true")
-    ordered(mac, "bool Q8BLanMac::disable()", "gate(kDmaTx, kTxStopped)", "gate(kDmaRx, kRxStopped)",
-            "waitFor(kStatus, pendingStop_", "pendingStop_ = 0", "bool Q8BLanMac::stop()",
+    ordered(mac, "bool RadxaQ8BLanMac::disable()", "gate(kDmaTx, kTxStopped)", "gate(kDmaRx, kRxStopped)",
+            "waitFor(kStatus, pendingStop_", "pendingStop_ = 0", "bool RadxaQ8BLanMac::stop()",
             "if (!needsReset_ && !disable()) return false", "if (!reset()) return false", "dma_ = nullptr")
     ordered(lan, "void worker(", "bridge.prepare()", "ports[1].start(1)) ready |= 2",
             "ports[0].start(0)) ready |= 1", "ready && running() && bridge.master(ready)", "pollPorts();",
             'if (running()) failure = "link-lost"', "shutdownPorts();", "__atomic_store_n(&phase, Finished")
-    ordered(lan, "void shutdownPorts()", "q8b_lan_link_up() && (port.mac.stop()",
+    ordered(lan, "void shutdownPorts()", "radxa_q8b_lan_link_up() && (port.mac.stop()",
             "idle |= 1u << i", "masterOff = bridge.master(0)", "if (!masterOff || idle != ready) return;",
-            "ports[i].release()", "q8b_lan_stop_status(", "!= Finished) return 0",
+            "ports[i].release()", "radxa_q8b_lan_stop_status(", "!= Finished) return 0",
             "!failure && ready && ready == idle && masterOff")
     ordered(replay, "def _stop(", "stop=1 ready={mask} idle={mask} master=0", "for mask in (1 << port, 3)",
             "def _carrier(", "if int(mac) != port:", "if not bridge or ready:", "active.clear()",
@@ -1036,30 +1036,30 @@ def check_static_conformance() -> list[str]:
         else:
             print(f"[tla-check] PASS {msg}")
 
-    standalone_cfg = (REPO_ROOT / "configs/q8b_macos27_edl_standalone_defconfig").read_text(encoding="utf-8")
-    must("Q8B_EFI_FIRST_LBA=256" in standalone_cfg and "Q8B_EFI_LAST_LBA=131327" in standalone_cfg,
+    standalone_cfg = (REPO_ROOT / "configs/radxa_q8b_macos27_edl_standalone_defconfig").read_text(encoding="utf-8")
+    must("QCOM_MACOS_EFI_FIRST_LBA=256" in standalone_cfg and "QCOM_MACOS_EFI_LAST_LBA=131327" in standalone_cfg,
          "standalone defconfig efi LBA == 256..131327 (512 MiB)")
-    must("Q8B_ESP_SIZE_MIB=512" in standalone_cfg, "standalone defconfig ESP == 512 MiB")
-    dualboot_cfg = (REPO_ROOT / "configs/q8b_macos27_dualboot_dev_defconfig").read_text(encoding="utf-8")
+    must("QCOM_MACOS_ESP_SIZE_MIB=512" in standalone_cfg, "standalone defconfig ESP == 512 MiB")
+    dualboot_cfg = (REPO_ROOT / "configs/radxa_q8b_macos27_dualboot_dev_defconfig").read_text(encoding="utf-8")
     for name, config, first in (("standalone", standalone_cfg, 131328), ("dualboot", dualboot_cfg, 23658752)):
-        numbers = {key: int(value) for key, value in re.findall(r"^Q8B_(\w+)=(\d+)$", config, re.M)}
+        numbers = {key: int(value) for key, value in re.findall(r"^QCOM_MACOS_(\w+)=(\d+)$", config, re.M)}
         limit = numbers.get("LUN0_TOTAL_SECTORS", 0) - 256
         must(numbers.get("SECTOR_SIZE") == 4096 and numbers.get("USERDATA_FIRST_LBA") == first
              and limit > first and numbers.get("USERDATA_LAST_LBA") == limit - 1
              and numbers.get("USERDATA_BLOCKS") == limit - first,
              f"{name} development userdata fits its declared LUN 0 and leaves a 1 MiB margin")
 
-    q8b_start = (REPO_ROOT / "firmware/loader/q8b_start.c").read_text(encoding="utf-8")
-    must("AUTO_BOOT.FLAG" in q8b_start and "STANDALONE_AUTO" in q8b_start, "q8b_start.c supports persistent AUTO_BOOT.FLAG")
-    must("BOOT_XNU.FLAG" in q8b_start and "ONE_SHOT" in q8b_start, "q8b_start.c supports one-shot BOOT_XNU.FLAG")
-    must("ENTER_FASTBOOT.FLAG" in q8b_start and "BOOT_FAIL.CNT" in q8b_start and "Q8BFastboot.efi" in q8b_start,
-         "q8b_start.c integrates ENTER_FASTBOOT.FLAG, BOOT_FAIL.CNT failsafe, and Q8BFastboot.efi")
+    qcom_macos_start = (REPO_ROOT / "firmware/loader/qcom_macos_start.c").read_text(encoding="utf-8")
+    must("AUTO_BOOT.FLAG" in qcom_macos_start and "STANDALONE_AUTO" in qcom_macos_start, "qcom_macos_start.c supports persistent AUTO_BOOT.FLAG")
+    must("BOOT_XNU.FLAG" in qcom_macos_start and "ONE_SHOT" in qcom_macos_start, "qcom_macos_start.c supports one-shot BOOT_XNU.FLAG")
+    must("ENTER_FASTBOOT.FLAG" in qcom_macos_start and "BOOT_FAIL.CNT" in qcom_macos_start and "Q8BFastboot.efi" in qcom_macos_start,
+         "qcom_macos_start.c integrates ENTER_FASTBOOT.FLAG, BOOT_FAIL.CNT failsafe, and Q8BFastboot.efi")
 
-    q8b_probe = (REPO_ROOT / "firmware/probe/q8b_probe.c").read_text(encoding="utf-8")
-    must("EfiResetWarm" not in q8b_probe, "q8b_probe.c does not reference EfiResetWarm")
+    radxa_q8b_probe = (REPO_ROOT / "firmware/probe/radxa_q8b_probe.c").read_text(encoding="utf-8")
+    must("EfiResetWarm" not in radxa_q8b_probe, "radxa_q8b_probe.c does not reference EfiResetWarm")
 
     fb_proto = (REPO_ROOT / "firmware/fastboot/fb_proto.c").read_text(encoding="utf-8")
-    fb_main = (REPO_ROOT / "firmware/fastboot/q8b_fastboot.c").read_text(encoding="utf-8")
+    fb_main = (REPO_ROOT / "firmware/fastboot/qcom_macos_fastboot.c").read_text(encoding="utf-8")
     fb_stor = (REPO_ROOT / "firmware/fastboot/fb_storage.c").read_text(encoding="utf-8")
     must("scan_gpt_on_disk" in fb_stor and "hdr[0] != 'E'" in fb_stor and "hdr[4] != 'P'" in fb_stor and "hdr[7] != 'T'" in fb_stor,
          "fb_storage.c performs dynamic GPT partition discovery (EFI PART)")
@@ -1069,25 +1069,29 @@ def check_static_conformance() -> list[str]:
          "Q8BFastboot does not reference EfiResetWarm")
 
     mk_esp = (REPO_ROOT / "scripts/lib/mk_esp_image.py").read_text(encoding="utf-8")
-    must("Q8BFastboot.efi" in mk_esp, "mk_esp_image.py bundles Q8BFastboot.efi into ESP")
+    from release_names import ESP_APPLICATIONS
+    must(ESP_APPLICATIONS.get("QcomMacosFastboot.efi") == "Q8BFastboot.efi"
+         and "for host_name, opt_efi in ESP_APPLICATIONS.items():" in mk_esp
+         and 'f"::/EFI/Q8B/{opt_efi}"' in mk_esp,
+         "QcomMacos Fastboot is installed at the firmware's persistent ESP path")
 
     mk_edl = (REPO_ROOT / "scripts/lib/mk_edl_bundle.py").read_text(encoding="utf-8")
     must(set(re.findall(r'physical_partition_number="([^"]*)"', mk_edl)) == {"0"},
          "mk_edl_bundle.py targets physical_partition_number=\"0\" ONLY")
-    must('SECTOR_SIZE_IN_BYTES="{sector}"' in mk_edl and "Q8B_SECTOR_SIZE" in mk_edl,
+    must('SECTOR_SIZE_IN_BYTES="{sector}"' in mk_edl and "QCOM_MACOS_SECTOR_SIZE" in mk_edl,
          "mk_edl_bundle.py honors 4096-byte UFS sector size")
 
     dockerfile = (REPO_ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
     must("AS sdk-lite" in dockerfile and "AS full-xnu" in dockerfile, "docker/Dockerfile defines sdk-lite and full-xnu stages")
 
     envsetup = (REPO_ROOT / "envsetup.sh").read_text(encoding="utf-8")
-    must(all(fn in envsetup for fn in ("q8b_lunch", "q8b_make", "q8b_flash")),
-         "envsetup.sh provides q8b_lunch, q8b_make, q8b_flash")
+    must(all(fn in envsetup for fn in ("qcom_macos_lunch", "qcom_macos_make", "qcom_macos_flash")),
+         "envsetup.sh provides qcom_macos_lunch, qcom_macos_make, qcom_macos_flash")
 
-    ufs_log = (REPO_ROOT / "board/scripts/q8b_ufs_log.c").read_text(encoding="utf-8")
-    must(bool(re.search(r"#define\s+Q8B_LBA_HDR\s+16U", ufs_log)), "q8b_ufs_log.c Q8B_LBA_HDR == 16U")
-    must(bool(re.search(r"#define\s+Q8B_LBA_LOG_END\s+255U", ufs_log)), "q8b_ufs_log.c Q8B_LBA_LOG_END == 255U")
-    must("q8b_ufs_log_panic_dump" in ufs_log, "q8b_ufs_log.c defines q8b_ufs_log_panic_dump")
+    ufs_log = (REPO_ROOT / "board/scripts/radxa_q8b_ufs_log.c").read_text(encoding="utf-8")
+    must(bool(re.search(r"#define\s+QCOM_MACOS_LBA_HDR\s+16U", ufs_log)), "radxa_q8b_ufs_log.c QCOM_MACOS_LBA_HDR == 16U")
+    must(bool(re.search(r"#define\s+QCOM_MACOS_LBA_LOG_END\s+255U", ufs_log)), "radxa_q8b_ufs_log.c QCOM_MACOS_LBA_LOG_END == 255U")
+    must("radxa_q8b_ufs_log_panic_dump" in ufs_log, "radxa_q8b_ufs_log.c defines radxa_q8b_ufs_log_panic_dump")
 
     native_ufs = (REPO_ROOT / "board/drivers/ShengUfs/NativeUfs.cpp").read_text(encoding="utf-8")
     smmu_hdr = (REPO_ROOT / "board/drivers/ShengUfs/SmmuTakeover.h").read_text(encoding="utf-8")
@@ -1101,9 +1105,9 @@ def check_static_conformance() -> list[str]:
     panic_block_idx = boot_reset.find("case kPEPanicRestartCPU:")
     panic_block = boot_reset[panic_block_idx:] if panic_block_idx >= 0 else ""
     idx_flush = panic_block.find("boot_log_panic_flush();")
-    idx_dump = panic_block.find("q8b_ufs_log_panic_dump(")
+    idx_dump = panic_block.find("radxa_q8b_ufs_log_panic_dump(")
     idx_reset = panic_block.find("PsciSystemReset", max(0, idx_dump))
-    must(0 <= idx_flush < idx_dump < idx_reset, "BootReset.c orders boot_log_panic_flush -> q8b_ufs_log_panic_dump -> PsciSystemReset")
+    must(0 <= idx_flush < idx_dump < idx_reset, "BootReset.c orders boot_log_panic_flush -> radxa_q8b_ufs_log_panic_dump -> PsciSystemReset")
     must("EfiResetWarm" not in boot_reset, "BootReset.c does not reference EfiResetWarm")
 
     common_sh = (REPO_ROOT / "scripts/lib/common.sh").read_text(encoding="utf-8")
@@ -1123,7 +1127,7 @@ def check_static_conformance() -> list[str]:
 
     flash_ud = (REPO_ROOT / "scripts/40-deploy/flash-userdata.sh").read_text(encoding="utf-8")
     must("sda-gpt-orig.bin" in flash_ud and "sda1-efi-orig.img.gz" in flash_ud, "flash-userdata.sh checks backups before writing")
-    must("Q8B_USERDATA_BLOCKS" in flash_ud and "Q8B_USERDATA_BLOCKS=7587328" in common_sh and "userdata" in flash_ud,
+    must("QCOM_MACOS_USERDATA_BLOCKS" in flash_ud and "QCOM_MACOS_USERDATA_BLOCKS=7587328" in common_sh and "userdata" in flash_ud,
          "flash-userdata.sh verifies sda3 userdata and 7587328 4K blocks")
 
     return errs

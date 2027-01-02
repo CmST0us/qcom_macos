@@ -2,8 +2,8 @@
 # Shared constants and helpers for qcom_macos layered scripts.
 # All paths resolve strictly relative to this repository root.
 
-_Q8B_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$_Q8B_LIB_DIR/../.." && pwd)"
+_QCOM_MACOS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$_QCOM_MACOS_LIB_DIR/../.." && pwd)"
 BOARD_DIR="$REPO_ROOT/board"
 FIRMWARE_DIR="$REPO_ROOT/firmware"
 SPECS_DIR="$REPO_ROOT/specs/tla"
@@ -17,24 +17,24 @@ BACKUPS_DIR="$REPO_ROOT/backups"
 
 OS_PROFILE="macos-27.3-26C5035r"
 IPSW_BUILD="26C5035r"
-UNIXNU_WORK="$UNIXNU_DIR/out/q8b/$OS_PROFILE/q8b_macos"
+UNIXNU_WORK="$UNIXNU_DIR/out/RadxaQ8B/$OS_PROFILE/RadxaQ8B_macos"
 IPSW_DIR="$UNIXNU_DIR/out/ipsw/$IPSW_BUILD"
 
 # Verified LUN 0 4K geometry (matches specs/tla/UfsPartitionSafety.tla)
-Q8B_USERDATA_FIRST_LBA=23658752
-Q8B_USERDATA_LAST_LBA=31246079
-Q8B_USERDATA_BLOCKS=7587328
-Q8B_BOOTLOG_BLOCKS=8192
-Q8B_EARLYLOG_START_LBA=16
-Q8B_EARLYLOG_COUNT=240
-Q8B_UEFI_BOOTNEXT="000A"
+QCOM_MACOS_USERDATA_FIRST_LBA=23658752
+QCOM_MACOS_USERDATA_LAST_LBA=31246079
+QCOM_MACOS_USERDATA_BLOCKS=7587328
+QCOM_MACOS_BOOTLOG_BLOCKS=8192
+QCOM_MACOS_EARLYLOG_START_LBA=16
+QCOM_MACOS_EARLYLOG_COUNT=240
+QCOM_MACOS_UEFI_BOOTNEXT="000A"
 
 log() {
-  printf '[q8b] %s\n' "$*"
+  printf '[QcomMacos] %s\n' "$*"
 }
 
 die() {
-  printf '[q8b] ERROR: %s\n' "$*" >&2
+  printf '[QcomMacos] ERROR: %s\n' "$*" >&2
   exit 1
 }
 
@@ -115,7 +115,7 @@ detect_qemu_edk2() {
 }
 
 verify_qemu_adreno_stage() {
-  "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$1" <<'PY'
+  "${QCOM_MACOS_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$1" <<'PY'
 import json, re, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])

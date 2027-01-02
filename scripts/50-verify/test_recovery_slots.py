@@ -108,7 +108,7 @@ class SlotMediaTests(unittest.TestCase):
         with patch.object(policy, "NVME_MARKERS", (*policy.NVME_MARKERS, b"q8b-slot\0", b"Q8B UFS layout v3: lun0=")):
             cls.esp, pins = fixture.build_resident_esp("auto")
         cls.enterClassContext(patch.dict(slots.VERIFIER["USB_BLOBS"], pins))
-        cls.manager = root / "Q8BSlotStart.efi"
+        cls.manager = root / "QcomMacosSlotStart.efi"
         cls.manager.write_bytes(simulated_manager())
         header, _ = shngroot.layout(fixture.roots[0])
         cls.contents = header + b"System".ljust(usb.BLOCK, b"\0")

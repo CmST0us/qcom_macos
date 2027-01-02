@@ -37,7 +37,7 @@ RestartResults == {"ScheduleFailed", "Scheduled"}
 AckPhases == {"Sent", "WriteFailed"} \cup AckResults \cup RestartResults
 
 \* A/B represent distinct low 32-bit suffixes of nonzero q8b-boot IDs.
-\* SignIn represents an already validated q8b_persistent_login() trial.
+\* SignIn represents an already validated qcom_macos_persistent_login() trial.
 Legacy == [bench |-> FALSE, commission |-> 0, attempt |-> "Absent", fault |-> "Trial"]
 SignIn == [Legacy EXCEPT !.fault = "SignIn"]
 \* Vary one extra policy mismatch independently of build, opt-in and ID.

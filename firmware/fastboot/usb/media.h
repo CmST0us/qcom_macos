@@ -1,5 +1,5 @@
-#ifndef Q8B_USB_MEDIA_H
-#define Q8B_USB_MEDIA_H
+#ifndef QCOM_MACOS_USB_MEDIA_H
+#define QCOM_MACOS_USB_MEDIA_H
 
 #include "usb.h"
 #include <sys/types.h>

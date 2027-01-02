@@ -1,5 +1,5 @@
-#ifndef Q8B_FB_PROTO_H
-#define Q8B_FB_PROTO_H
+#ifndef QCOM_MACOS_FB_PROTO_H
+#define QCOM_MACOS_FB_PROTO_H
 
 #include <stddef.h>
 #include <stdint.h>

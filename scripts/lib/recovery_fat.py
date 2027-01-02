@@ -1,4 +1,4 @@
-"""Q8B Recovery 单 ESP 安装介质。布局按声明长度规划，文件内容只消费一遍。"""
+"""QcomMacos Recovery 单 ESP 安装介质。布局按声明长度规划，文件内容只消费一遍。"""
 from __future__ import annotations
 
 from contextlib import closing

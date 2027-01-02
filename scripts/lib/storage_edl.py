@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
+import struct
 import tempfile
 from typing import TYPE_CHECKING
 
@@ -77,10 +78,62 @@ def _metadata(record, op, lba, expected):
         raise ValueError(f"Invalid EDL metadata operation at LBA {lba}")
 
 
+def _require_single_slot(target):
+    """只读原盘 FAT32 的 EFI/Q8B 目录。发布新 ESP 后，板端已看不到原来的槽位标志。"""
+    sector = target.layout.sector_size
+    capacity = target.layout.efi_blocks * BLOCK
+
+    def read(offset, size):
+        if not 0 <= offset <= capacity - size:
+            raise ValueError("Directory outside the installed ESP")
+        first, skip = divmod(offset, sector)
+        count = (skip + size + sector - 1) // sector
+        return target.fetch(ALIGN * target.scale + first, count * sector)[skip:skip + size]
+
+    boot = read(0, 512)
+    bps, per_cluster, reserved, copies = struct.unpack_from("<HBHB", boot, 11)
+    total, fat_sectors, flags, version, root = struct.unpack_from("<IIHHI", boot, 32)
+    active = flags & 15 if flags & 0x80 else 0
+    if (bps != 512 or not per_cluster or per_cluster & (per_cluster - 1) or not reserved
+            or active >= copies or not fat_sectors or version or total * bps != capacity
+            or boot[82:90] != b"FAT32   " or boot[510:] != b"\x55\xaa"):
+        raise ValueError("Cannot verify the installed FAT32 ESP for reset")
+    fat = (reserved + active * fat_sectors) * bps
+    data = (reserved + copies * fat_sectors) * bps
+    size = per_cluster * bps
+    limit = min(2 + (capacity - data) // size, fat_sectors * bps // 4)
+
+    def entries(cluster):
+        seen = set()
+        while True:
+            if not 2 <= cluster < limit or cluster in seen or len(seen) * size >= 65536 * 32:
+                raise ValueError("Invalid FAT32 directory chain in the installed ESP")
+            seen.add(cluster)
+            directory = read(data + (cluster - 2) * size, size)
+            for name, attr, high, low in struct.iter_unpack("<11sB8xH4xH4x", directory):
+                if not name[0]:
+                    return
+                if name[0] != 0xe5 and not attr & 8:  # Skip deleted entries, volume labels and VFAT names.
+                    yield name.upper(), attr, high << 16 | low
+            cluster = int.from_bytes(read(fat + cluster * 4, 4), "little") & 0x0fffffff
+            if cluster >= 0x0ffffff8:
+                return
+
+    for component in (b"EFI        ", b"Q8B        "):
+        matches = [first for name, attr, first in entries(root) if name == component and attr & 0x10]
+        if len(matches) != 1:
+            raise ValueError("Missing or ambiguous EFI/Q8B directory in the installed ESP")
+        root = matches[0]
+    markers = {b"STATE0  BIN", b"STATE1  BIN", b"SLOT0   BIN", b"SLOT1   BIN"}
+    if any(name in markers for name, _, _ in entries(root)):
+        raise ValueError("A/B boot area detected. Reset requires a single-slot installation.")
+
+
 def _execute(target, plan: Plan, system, progress):
     layout = target.layout
     sector = layout.sector_size
     install = plan.action == "install"
+    reset = plan.action == "reset"
     records = plan.records
     primary, backup = layout.gpt()
     tail = layout.sector_count - len(backup) // sector
@@ -95,11 +148,18 @@ def _execute(target, plan: Plan, system, progress):
     system_indices = range(0, plan.commit - 1) if install else range(2, plan.commit)
     efi_indices = range(plan.commit, mirror if install else len(records))
     system_batches = _image_batches(plan, system_indices, sector, layout.system_first,
-                                    layout.root_blocks, check=system is None)
+                                    layout.root_blocks, check=not install or system is None)
     efi_batches = _image_batches(plan, efi_indices, sector, ALIGN, layout.efi_blocks, check=False)
 
     def check_gpt():
         layout.validate_gpt(target.fetch(0, len(primary)), target.fetch(tail, len(backup)))
+
+    def check_data():
+        if reset:
+            if target.fetch(transaction, 2 * BLOCK) != headers:
+                raise ValueError("Recovery transaction or APFS Data NXSB changed during reset")
+        elif target.fetch(store, BLOCK) != nxsb:
+            raise ValueError("APFS Data NXSB changed during EDL deployment")
 
     plan.check_inputs()
     if install:
@@ -111,8 +171,12 @@ def _execute(target, plan: Plan, system, progress):
         headers = target.fetch(transaction, 2 * BLOCK)
         if headers.startswith(b"Q8BREC01"):
             raise ValueError("Recovery pending. Finish installation on the board before updating EFI.")
+        if reset and any(headers[:BLOCK]):
+            raise ValueError("Reset requires an empty Recovery transaction page")
         nxsb = headers[BLOCK:]
         validate_superblock(nxsb, layout.data_pages)
+        if reset:
+            _require_single_slot(target)
 
     for number, batch in enumerate(system_batches, 1):
         if progress:
@@ -130,6 +194,8 @@ def _execute(target, plan: Plan, system, progress):
     plan.check_inputs()
     if install:
         target.put("Recovery transaction", transaction, bytes(BLOCK))
+    elif reset:
+        check_data()
     if progress:
         progress("[EDL] Writing and verifying EFI")
     for batch in efi_batches:
@@ -139,8 +205,8 @@ def _execute(target, plan: Plan, system, progress):
         target.put("backup GPT", tail, plan.payload(mirror))
         target.put("primary GPT", 0, plan.payload(main))
     check_gpt()
-    if not install and target.fetch(store, BLOCK) != nxsb:
-        raise ValueError("APFS Data NXSB changed during EDL deployment")
+    if not install:
+        check_data()
     plan.check_inputs()
     return dict(storage=plan.storage, action=plan.action, records=len(records),
                 sector_size=sector, sector_count=layout.sector_count,
@@ -165,7 +231,7 @@ def deploy(storage: str, action: str, *, esp: Path, system: SystemReader | None,
            edl: Path, loader: Path, location, work: Path, progress=print) -> dict:
     """按计划部署后复位。首装缺少 XZ 时，盘上 System 必须逐片匹配才能发布 EFI 和 GPT。"""
     if action not in ACTIONS:
-        raise ValueError("Expected install, update or repair")
+        raise ValueError("Expected install, update, repair or reset")
     inputs = {esp: _revision(esp)}
     with _target(storage, inputs, edl, loader, location, work, progress) as target:
         fingerprint = target.namespace.fingerprint

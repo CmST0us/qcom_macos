@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* Host-only EFI fixture. Define Q8B_TEST_NVME_HASH to link nvme_hash.cpp
+/* Host-only EFI fixture. Define QCOM_MACOS_TEST_NVME_HASH to link nvme_hash.cpp
  * and optionally pass a production SLOT0.BIN for a complete handoff test. */
 #include <assert.h>
 #include <stdio.h>
@@ -25,15 +25,15 @@ static const char release_args[] =
     "q8b-disk=auto\n";
 
 static UINT8 *slot;
-static struct q8b_slot_header *header;
-static struct q8b_slot_binding binding = {
+static struct qcom_macos_slot_header *header;
+static struct qcom_macos_slot_binding binding = {
     .device = {1}, .disk = {2}, .installation = 3, .log_first_4k = 31237888
 };
-static struct q8b_slot_choice choice;
+static struct qcom_macos_slot_choice choice;
 static unsigned cases;
 
 void nvme_digest(const void *data, UINTN bytes, UINT8 out[32]);
-#ifndef Q8B_TEST_NVME_HASH
+#ifndef QCOM_MACOS_TEST_NVME_HASH
 /* Fast deterministic substitute for the standalone C fault matrix. */
 void nvme_digest(const void *data, UINTN bytes, UINT8 out[32]) {
     const UINT8 *src = data;
@@ -64,33 +64,33 @@ static UINT8 *part(unsigned index) {
 }
 
 static void seal(unsigned index) {
-    struct q8b_slot_entry *entry = &header->entries[index];
+    struct qcom_macos_slot_entry *entry = &header->entries[index];
     nvme_digest(part(index), entry->bytes, entry->sha256);
 }
 
 static void arguments(const char *text) {
     assert(strlen(text) < 4096);
-    memset(part(Q8B_SLOT_ARGS), 0, 4096);
-    header->entries[Q8B_SLOT_ARGS].bytes = strlen(text);
-    memcpy(part(Q8B_SLOT_ARGS), text, strlen(text));
-    seal(Q8B_SLOT_ARGS);
+    memset(part(QCOM_MACOS_SLOT_ARGS), 0, 4096);
+    header->entries[QCOM_MACOS_SLOT_ARGS].bytes = strlen(text);
+    memcpy(part(QCOM_MACOS_SLOT_ARGS), text, strlen(text));
+    seal(QCOM_MACOS_SLOT_ARGS);
 }
 
 static void fixture(void) {
-    *header = (struct q8b_slot_header){
+    *header = (struct qcom_macos_slot_header){
         .version = 1, .header_bytes = sizeof *header,
-        .release = 7, .count = Q8B_SLOT_COUNT
+        .release = 7, .count = QCOM_MACOS_SLOT_COUNT
     };
-    memcpy(header->magic, Q8B_SLOT_MAGIC, sizeof header->magic);
-    memcpy(header->build, q8b_slot_build, 32);
+    memcpy(header->magic, QCOM_MACOS_SLOT_MAGIC, sizeof header->magic);
+    memcpy(header->build, qcom_macos_slot_build, 32);
     const unsigned lengths[] = {4101, 512, 96, 32, 64, sizeof release_args - 1, 512};
     UINTN offset = sizeof *header;
-    for (unsigned i = 0; i < Q8B_SLOT_COUNT; ++i) {
+    for (unsigned i = 0; i < QCOM_MACOS_SLOT_COUNT; ++i) {
         header->entries[i].offset = offset;
         header->entries[i].bytes = lengths[i];
         offset += (lengths[i] + 4095) & ~4095u;
     }
-    UINT8 *kernel = part(Q8B_SLOT_KERNEL);
+    UINT8 *kernel = part(QCOM_MACOS_SLOT_KERNEL);
     put32(kernel, 0xfeedfacf);
     put32(kernel + 4, 0x100000c);
     put32(kernel + 8, 2);
@@ -98,7 +98,7 @@ static void fixture(void) {
     put32(kernel + 16, 1);
     put32(kernel + 20, 8);
     put32(kernel + 36, 8);
-    UINT8 *tree = part(Q8B_SLOT_ADT);
+    UINT8 *tree = part(QCOM_MACOS_SLOT_ADT);
     put32(tree, 1);
     put32(tree + 4, 1);
     UINT8 *chosen = property(tree + 8, "name", "device-tree");
@@ -110,21 +110,21 @@ static void fixture(void) {
     p = property(p, "TrustCache", NULL);
     p = property(p, "RootPolicies", NULL);
     p = property(p, "GpuAddon", NULL);
-    header->entries[Q8B_SLOT_ADT].bytes = p - tree;
-    UINT8 *root = part(Q8B_SLOT_VROOT);
+    header->entries[QCOM_MACOS_SLOT_ADT].bytes = p - tree;
+    UINT8 *root = part(QCOM_MACOS_SLOT_VROOT);
     memcpy(root, "VROOTB01", 8);
     put64(root + 8, 1);
     put64(root + 16, 1);
-    put64(root + 24, lengths[Q8B_SLOT_VROOT]);
-    UINT8 *trust = part(Q8B_SLOT_TRUST);
+    put64(root + 24, lengths[QCOM_MACOS_SLOT_VROOT]);
+    UINT8 *trust = part(QCOM_MACOS_SLOT_TRUST);
     put32(trust, 1);
     put32(trust + 4, 8);
     put32(trust + 8, 2);
-    UINT8 *addon = part(Q8B_SLOT_ADDON);
+    UINT8 *addon = part(QCOM_MACOS_SLOT_ADDON);
     memcpy(addon, "NGPUADD2", 8);
-    put64(addon + 16, lengths[Q8B_SLOT_ADDON]);
+    put64(addon + 16, lengths[QCOM_MACOS_SLOT_ADDON]);
     arguments(release_args);
-    UINT8 *driver = part(Q8B_SLOT_DARWIN);
+    UINT8 *driver = part(QCOM_MACOS_SLOT_DARWIN);
     memcpy(driver, "MZ", 2);
     put32(driver + 60, 64);
     put32(driver + 64, 0x4550);
@@ -132,12 +132,12 @@ static void fixture(void) {
     put32(driver + 84, 240);
     put32(driver + 88, 0x20b);
     put32(driver + 156, 11);
-    for (unsigned i = 0; i < Q8B_SLOT_COUNT; ++i) seal(i);
+    for (unsigned i = 0; i < QCOM_MACOS_SLOT_COUNT; ++i) seal(i);
 }
 
 static void refused(void) {
-    struct q8b_slot_payload out = {0};
-    assert(EFI_ERROR(q8b_slot_inspect(slot, Q8B_SLOT_BYTES, &out)) && !out.release);
+    struct qcom_macos_slot_payload out = {0};
+    assert(EFI_ERROR(qcom_macos_slot_inspect(slot, QCOM_MACOS_SLOT_BYTES, &out)) && !out.release);
     ++cases;
 }
 
@@ -148,20 +148,20 @@ static void corrupt(UINTN offset) {
 }
 
 static void inspect_faults(void) {
-    struct q8b_slot_payload out;
-    assert(q8b_slot_inspect(NULL, Q8B_SLOT_BYTES, &out) == EFI_INVALID_PARAMETER);
-    assert(q8b_slot_inspect(slot, Q8B_SLOT_BYTES - 1, &out) == EFI_INVALID_PARAMETER);
-    assert(q8b_slot_inspect(slot, Q8B_SLOT_BYTES + 1, &out) == EFI_INVALID_PARAMETER);
-    assert(q8b_slot_inspect(slot, Q8B_SLOT_BYTES, NULL) == EFI_INVALID_PARAMETER);
+    struct qcom_macos_slot_payload out;
+    assert(qcom_macos_slot_inspect(NULL, QCOM_MACOS_SLOT_BYTES, &out) == EFI_INVALID_PARAMETER);
+    assert(qcom_macos_slot_inspect(slot, QCOM_MACOS_SLOT_BYTES - 1, &out) == EFI_INVALID_PARAMETER);
+    assert(qcom_macos_slot_inspect(slot, QCOM_MACOS_SLOT_BYTES + 1, &out) == EFI_INVALID_PARAMETER);
+    assert(qcom_macos_slot_inspect(slot, QCOM_MACOS_SLOT_BYTES, NULL) == EFI_INVALID_PARAMETER);
     refused(); /* unprovisioned slot */
     fixture();
-    const UINTN offsets[] = {0, 7, 8, 12, 24, 55, 56, 60, 400, 4095, Q8B_SLOT_BYTES - 1};
+    const UINTN offsets[] = {0, 7, 8, 12, 24, 55, 56, 60, 400, 4095, QCOM_MACOS_SLOT_BYTES - 1};
     for (unsigned i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) corrupt(offsets[i]);
     header->release = 0;
     refused();
     header->release = UINT64_MAX;
-    for (unsigned i = 0; i < Q8B_SLOT_COUNT; ++i) {
-        struct q8b_slot_entry *e = &header->entries[i], good = *e;
+    for (unsigned i = 0; i < QCOM_MACOS_SLOT_COUNT; ++i) {
+        struct qcom_macos_slot_entry *e = &header->entries[i], good = *e;
         e->offset += 4096;
         refused();
         e->offset = UINT64_MAX;
@@ -177,8 +177,8 @@ static void inspect_faults(void) {
     }
     /* Re-seal malformed inputs so preflight must reject their contents. */
     const struct { unsigned index, byte; } broken[] = {
-        {Q8B_SLOT_KERNEL, 4}, {Q8B_SLOT_VROOT, 24}, {Q8B_SLOT_TRUST, 4},
-        {Q8B_SLOT_ADDON, 16}, {Q8B_SLOT_DARWIN, 68}, {Q8B_SLOT_DARWIN, 156}
+        {QCOM_MACOS_SLOT_KERNEL, 4}, {QCOM_MACOS_SLOT_VROOT, 24}, {QCOM_MACOS_SLOT_TRUST, 4},
+        {QCOM_MACOS_SLOT_ADDON, 16}, {QCOM_MACOS_SLOT_DARWIN, 68}, {QCOM_MACOS_SLOT_DARWIN, 156}
     };
     for (unsigned i = 0; i < sizeof broken / sizeof broken[0]; ++i) {
         unsigned index = broken[i].index;
@@ -189,30 +189,30 @@ static void inspect_faults(void) {
         *byte ^= 1;
         seal(index);
     }
-    UINT8 *tree = part(Q8B_SLOT_ADT);
+    UINT8 *tree = part(QCOM_MACOS_SLOT_ADT);
     UINT8 original[512];
     memcpy(original, tree, sizeof original);
     put32(tree + 4, UINT32_MAX);
-    seal(Q8B_SLOT_ADT);
+    seal(QCOM_MACOS_SLOT_ADT);
     refused();
     memcpy(tree, original, sizeof original);
     put32(tree + 40, UINT32_MAX);
-    seal(Q8B_SLOT_ADT);
+    seal(QCOM_MACOS_SLOT_ADT);
     refused();
     memcpy(tree, original, sizeof original);
     /* Preserve the original "chosen" name, inject a second property. */
-    struct q8b_slot_entry *adt = &header->entries[Q8B_SLOT_ADT];
+    struct qcom_macos_slot_entry *adt = &header->entries[QCOM_MACOS_SLOT_ADT];
     UINTN insert = 8 + 36 + 12 + 8 + 36 + 8;
     memmove(tree + insert + 52, tree + insert, adt->bytes - insert);
     memset(tree + insert, 0, 52);
-    property(tree + insert, Q8B_SLOT_PROPERTY, NULL);
+    property(tree + insert, QCOM_MACOS_SLOT_PROPERTY, NULL);
     put32(tree + 56, 2);
     adt->bytes += 52;
-    seal(Q8B_SLOT_ADT);
+    seal(QCOM_MACOS_SLOT_ADT);
     refused();
     adt->bytes -= 52;
     memcpy(tree, original, sizeof original);
-    seal(Q8B_SLOT_ADT);
+    seal(QCOM_MACOS_SLOT_ADT);
     const char *bad[] = {
         "bt-transport-override=1", "no-lc=1", "bt-transport-override=1 no-lc=1",
         "q8b-disk=auto", "q8b-nvme=0", "q8b-nsid=1", "q8b-boot=1", "q8b-rtc=1", "q8b-ram=0",
@@ -226,7 +226,7 @@ static void inspect_faults(void) {
     snprintf(args, sizeof args, "%.*sq8b-dpu=3 vmm-hide=WindowServer,bluetoothd "
              "bt-transport-override=1 no-lc=1 %s", (int)(pm - release_args), release_args, sync);
     arguments(args);
-    assert(!q8b_slot_inspect(slot, Q8B_SLOT_BYTES, &out));
+    assert(!qcom_macos_slot_inspect(slot, QCOM_MACOS_SLOT_BYTES, &out));
     for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
         snprintf(args, sizeof args, "%s %s", bad[i], release_args);
         arguments(args);
@@ -245,11 +245,11 @@ static void inspect_faults(void) {
         refused();
     }
     arguments(release_args);
-    header->entries[Q8B_SLOT_ARGS].bytes = 991;
+    header->entries[QCOM_MACOS_SLOT_ARGS].bytes = 991;
     refused();
     arguments(release_args);
-    part(Q8B_SLOT_ARGS)[2] = 0;
-    seal(Q8B_SLOT_ARGS);
+    part(QCOM_MACOS_SLOT_ARGS)[2] = 0;
+    seal(QCOM_MACOS_SLOT_ARGS);
     refused();
     snprintf(args, sizeof args, "native-ufs-probe=0 %s", release_args);
     arguments(args);
@@ -257,7 +257,7 @@ static void inspect_faults(void) {
     strcpy(args, release_args);
     args[strlen(args) - 1] = 0;
     arguments(args);
-    assert(!q8b_slot_inspect(slot, Q8B_SLOT_BYTES, &out) && out.release == UINT64_MAX);
+    assert(!qcom_macos_slot_inspect(slot, QCOM_MACOS_SLOT_BYTES, &out) && out.release == UINT64_MAX);
     arguments(release_args);
 }
 
@@ -291,7 +291,7 @@ static int equal16(const CHAR16 *a, const CHAR16 *b) {
 }
 
 static EFI_STATUS allocate(EFI_MEMORY_TYPE type, UINTN size, void **out) {
-    assert(type == EfiLoaderData && size && size <= Q8B_SLOT_BYTES);
+    assert(type == EfiLoaderData && size && size <= QCOM_MACOS_SLOT_BYTES);
     if (++mock.allocations == mock.fail_allocation) return EFI_OUT_OF_RESOURCES;
     if (mock.fault == NULL_POOL) {
         *out = NULL;
@@ -324,7 +324,7 @@ static EFI_STATUS open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs, EFI_FILE_PROT
 static EFI_STATUS open_file(EFI_FILE_PROTOCOL *self, EFI_FILE_PROTOCOL **out, CHAR16 *name,
                             UINT64 mode, UINT64 attributes) {
     assert(self == &root && mock.root && !mock.file && mode == EFI_FILE_MODE_READ && !attributes);
-    assert(equal16(name, choice.slot ? Q8B_SLOT1_PATH : Q8B_SLOT0_PATH));
+    assert(equal16(name, choice.slot ? QCOM_MACOS_SLOT1_PATH : QCOM_MACOS_SLOT0_PATH));
     if (mock.fault == OPEN_FILE) return EFI_NOT_FOUND;
     mock.file = 1;
     mock.position = UINT64_MAX;
@@ -349,8 +349,8 @@ static EFI_STATUS info(EFI_FILE_PROTOCOL *self, EFI_GUID *guid, UINTN *size, voi
     assert(*size >= required);
     EFI_FILE_INFO *value = buffer;
     value->Size = required;
-    value->FileSize = Q8B_SLOT_BYTES - (mock.fault == WRONG_SIZE);
-    value->PhysicalSize = Q8B_SLOT_BYTES + (mock.fault == WRONG_ALLOCATION);
+    value->FileSize = QCOM_MACOS_SLOT_BYTES - (mock.fault == WRONG_SIZE);
+    value->PhysicalSize = QCOM_MACOS_SLOT_BYTES + (mock.fault == WRONG_ALLOCATION);
     value->Attribute = mock.fault == DIRECTORY ? EFI_FILE_DIRECTORY : 1;
     const CHAR16 *name = (choice.slot ^ (mock.fault == WRONG_NAME)) ? u"slot1.bin" : u"slot0.bin";
     memcpy((UINT8 *)buffer + offsetof(EFI_FILE_INFO, FileName), name, sizeof(u"slot0.bin"));
@@ -365,14 +365,14 @@ static EFI_STATUS seek(EFI_FILE_PROTOCOL *self, UINT64 position) {
 }
 
 static EFI_STATUS read_file(EFI_FILE_PROTOCOL *self, UINTN *bytes, void *buffer) {
-    assert(self == &file && mock.file && *bytes && mock.position <= Q8B_SLOT_BYTES - *bytes);
-    const struct q8b_slot_entry *last = &header->entries[Q8B_SLOT_DARWIN];
+    assert(self == &file && mock.file && *bytes && mock.position <= QCOM_MACOS_SLOT_BYTES - *bytes);
+    const struct qcom_macos_slot_entry *last = &header->entries[QCOM_MACOS_SLOT_DARWIN];
     /* Both the test disk and AllocatePool are zero-filled beyond the used data. */
     if (mock.position < last->offset + last->bytes && mock.fault != BLANK)
         memcpy(buffer, slot + mock.position, *bytes);
     if (mock.fault == CHANGED && !mock.position) ((UINT8 *)buffer)[16] ^= 1;
     mock.position += *bytes;
-    if (mock.position == Q8B_SLOT_BYTES) {
+    if (mock.position == QCOM_MACOS_SLOT_BYTES) {
         if (mock.fault == READ_ERROR) return EFI_DEVICE_ERROR;
         if (mock.fault == READ_WARNING) return 1;
         if (mock.fault == SHORT_READ) --*bytes;
@@ -405,7 +405,7 @@ static EFI_STATUS protocol(EFI_HANDLE handle, EFI_GUID *guid, void **out) {
             .Header = {4, 1, {sizeof hd, 0}}, .PartitionNumber = 1,
             .PartitionStart = 256, .PartitionSize = 131072, .SignatureType = 2, .MBRType = 2
         };
-        memcpy(hd.Signature, &q8b_full[Q8B_EFI].unique, 16);
+        memcpy(hd.Signature, &qcom_macos_full[QCOM_MACOS_EFI].unique, 16);
         memcpy(p, &hd, sizeof hd);
         memcpy(p + sizeof hd, (UINT8[]){0x7f, 0xff, 4, 0}, 4);
         *out = path;
@@ -420,7 +420,7 @@ static EFI_STATUS protocol(EFI_HANDLE handle, EFI_GUID *guid, void **out) {
 static EFI_STATUS load(BOOLEAN policy, EFI_HANDLE parent, void *path, void *data,
                        UINTN bytes, EFI_HANDLE *handle) {
     assert(!policy && parent == &image && !path && !mock.root && !mock.file && !mock.loaded);
-    assert(bytes == header->entries[Q8B_SLOT_DARWIN].bytes && !memcmp(data, part(Q8B_SLOT_DARWIN), bytes));
+    assert(bytes == header->entries[QCOM_MACOS_SLOT_DARWIN].bytes && !memcmp(data, part(QCOM_MACOS_SLOT_DARWIN), bytes));
     if (mock.fault == LOAD) return EFI_DEVICE_ERROR;
     if (mock.fault == NULL_DRIVER) return EFI_SUCCESS;
     *handle = &loader;
@@ -476,9 +476,9 @@ static EFI_RUNTIME_SERVICES rt = {.GetTime = get_time};
 static EFI_SYSTEM_TABLE system_table = {.BootServices = &bs, .RuntimeServices = &rt};
 
 static void check_tree(const UINT8 *data, UINTN length) {
-    const UINT8 *original = part(Q8B_SLOT_ADT);
-    const UINTN bytes = header->entries[Q8B_SLOT_ADT].bytes;
-    const UINTN extra = 36 + sizeof(struct q8b_slot_handoff);
+    const UINT8 *original = part(QCOM_MACOS_SLOT_ADT);
+    const UINTN bytes = header->entries[QCOM_MACOS_SLOT_ADT].bytes;
+    const UINTN extra = 36 + sizeof(struct qcom_macos_slot_handoff);
     assert(length == bytes + extra);
     UINTN node = 0, insert = 0;
     while (node < bytes && data[node] == original[node]) ++node;
@@ -501,7 +501,7 @@ static void check_tree(const UINT8 *data, UINTN length) {
     assert(chosen && insert <= bytes);
     assert(!memcmp(data + node + 4, original + node + 4, insert - node - 4));
     assert(!memcmp(data + insert + extra, original + insert, bytes - insert));
-    assert(!strcmp((const char *)data + insert, Q8B_SLOT_PROPERTY));
+    assert(!strcmp((const char *)data + insert, QCOM_MACOS_SLOT_PROPERTY));
     UINT32 size;
     memcpy(&size, data + insert + 32, 4);
     assert(size == 200);
@@ -511,8 +511,8 @@ static void check_tree(const UINT8 *data, UINTN length) {
 
 static void check_args(const CHAR16 *args) {
     char expected[BOOT_ARGS_CAP];
-    UINTN n = header->entries[Q8B_SLOT_ARGS].bytes;
-    memcpy(expected, part(Q8B_SLOT_ARGS), n);
+    UINTN n = header->entries[QCOM_MACOS_SLOT_ARGS].bytes;
+    memcpy(expected, part(QCOM_MACOS_SLOT_ARGS), n);
     if (expected[n - 1] == '\n') --n;
     expected[n] = 0;
     char *at = strstr(expected, "q8b-disk=auto");
@@ -529,9 +529,9 @@ static void check_args(const CHAR16 *args) {
     memmove(at, tail, strlen(tail) + 1);
     char rtc[32] = {0}, nsid[24] = {0};
     if (mock.nsid) {
-#ifdef Q8B_SLOT_TEST_SECONDS
+#ifdef QCOM_MACOS_SLOT_TEST_SECONDS
         if (mock.fault != BAD_RTC)
-            snprintf(rtc, sizeof rtc, " q8b-rtc=0x6d669970%08x", (unsigned)Q8B_SLOT_TEST_SECONDS);
+            snprintf(rtc, sizeof rtc, " q8b-rtc=0x6d669970%08x", (unsigned)QCOM_MACOS_SLOT_TEST_SECONDS);
 #endif
         snprintf(nsid, sizeof nsid, " q8b-nsid=0x%08x", mock.nsid);
     }
@@ -544,7 +544,7 @@ static void check_args(const CHAR16 *args) {
 
 static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_REQUEST *request) {
     assert(self == &loader && request->Volume == mock.ram && mock.ram && !mock.file && !mock.root);
-    assert(equal16(request->KernelPath, Q8B_KERNEL_PATH) && !request->DeviceTree && !request->DeviceTreeSize);
+    assert(equal16(request->KernelPath, QCOM_MACOS_KERNEL_PATH) && !request->DeviceTree && !request->DeviceTreeSize);
     assert(!request->Ramdisk && !request->RamdiskSize && !request->Kexts && !request->KextCount);
     check_args(request->BootArgs);
     ++mock.boots;
@@ -552,10 +552,10 @@ static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_RE
     assert(!mock.ram->OpenVolume(mock.ram, &dir));
     assert(dir->Open(dir, &input, u"\\EFI\\Q8B\\BOOT_ARGS.TXT", 1, 0) == EFI_NOT_FOUND);
     static const CHAR16 *const paths[] = {
-        Q8B_KERNEL_PATH, Q8B_KERNEL_PATH u".adt", Q8B_KERNEL_PATH u".vroot",
-        Q8B_KERNEL_PATH u".trustcache", Q8B_KERNEL_PATH u".gpuaddon"
+        QCOM_MACOS_KERNEL_PATH, QCOM_MACOS_KERNEL_PATH u".adt", QCOM_MACOS_KERNEL_PATH u".vroot",
+        QCOM_MACOS_KERNEL_PATH u".trustcache", QCOM_MACOS_KERNEL_PATH u".gpuaddon"
     };
-    for (unsigned i = 0; i < Q8B_SLOT_ARGS; ++i) {
+    for (unsigned i = 0; i < QCOM_MACOS_SLOT_ARGS; ++i) {
         assert(!dir->Open(dir, &input, (CHAR16 *)paths[i], EFI_FILE_MODE_READ, 0));
         UINTN size = 0;
         EFI_GUID guid = gEfiFileInfoGuid;
@@ -565,7 +565,7 @@ static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_RE
         UINTN bytes = details->FileSize;
         UINT8 *data = malloc(bytes);
         assert(data && !input->Read(input, &bytes, data) && bytes == details->FileSize);
-        if (i == Q8B_SLOT_ADT) check_tree(data, bytes);
+        if (i == QCOM_MACOS_SLOT_ADT) check_tree(data, bytes);
         else assert(bytes == header->entries[i].bytes && !memcmp(data, part(i), bytes));
         free(data);
         free(details);
@@ -589,7 +589,7 @@ static void dispatch(enum fault fault, unsigned fail_allocation, UINT32 nsid) {
     mock.attempt = choice.attempt ? choice.attempt : 0x100000005ULL;
     loader.Revision = fault == BAD_REVISION ? 1 : 0x20000;
     loader.Boot = fault == NO_BOOT ? NULL : boot;
-    EFI_STATUS status = q8b_slot_boot(&system_table, &image, &esp, &binding, &choice, nsid, mock.attempt);
+    EFI_STATUS status = qcom_macos_slot_boot(&system_table, &image, &esp, &binding, &choice, nsid, mock.attempt);
     assert(EFI_ERROR(status));
     if (fail_allocation || fault == NULL_POOL) assert(status == EFI_OUT_OF_RESOURCES);
     if (fault == BOOT_RETURN) assert(status == EFI_NOT_READY);
@@ -600,36 +600,36 @@ static void dispatch(enum fault fault, unsigned fail_allocation, UINT32 nsid) {
 }
 
 static void validate(void) {
-    assert(!q8b_slot_inspect(slot, Q8B_SLOT_BYTES, &choice.payload));
-    assert(choice.payload.release == header->release && !memcmp(choice.payload.build, q8b_slot_build, 32));
+    assert(!qcom_macos_slot_inspect(slot, QCOM_MACOS_SLOT_BYTES, &choice.payload));
+    assert(choice.payload.release == header->release && !memcmp(choice.payload.build, qcom_macos_slot_build, 32));
     UINT8 digest[32];
-    nvme_digest(slot, Q8B_SLOT_BYTES, digest);
+    nvme_digest(slot, QCOM_MACOS_SLOT_BYTES, digest);
     assert(!memcmp(choice.payload.sha256, digest, 32));
     ++cases;
 }
 
 static void efi_faults(void) {
-    choice.slot = Q8B_SLOT_B;
+    choice.slot = QCOM_MACOS_SLOT_B;
     choice.attempt = 0x123456789abcdef0ULL;
     validate();
     EFI_BOOT_SERVICES read_only = {.AllocatePool = allocate, .FreePool = release};
-    struct q8b_slot_payload payload;
-    assert(!q8b_slot_read(&read_only, &esp, Q8B_SLOT_B, &payload));
+    struct qcom_macos_slot_payload payload;
+    assert(!qcom_macos_slot_read(&read_only, &esp, QCOM_MACOS_SLOT_B, &payload));
     assert(!memcmp(&payload, &choice.payload, sizeof payload));
-    assert(!q8b_slot_verify(&read_only, &esp, Q8B_SLOT_B, &payload));
+    assert(!qcom_macos_slot_verify(&read_only, &esp, QCOM_MACOS_SLOT_B, &payload));
     payload.sha256[31] ^= 1;
-    assert(EFI_ERROR(q8b_slot_verify(&read_only, &esp, Q8B_SLOT_B, &payload)));
-    assert(EFI_ERROR(q8b_slot_read(&read_only, &esp, Q8B_SLOT_NONE, &payload)));
-    assert(EFI_ERROR(q8b_slot_boot(&system_table, &image, &esp, &binding, &choice, 7, 0)));
-    assert(EFI_ERROR(q8b_slot_boot(&system_table, &image, &esp, &binding, &choice, 7, 1)));
-    assert(EFI_ERROR(q8b_slot_boot(&system_table, &image, &esp, &binding, &choice, UINT32_MAX, choice.attempt)));
+    assert(EFI_ERROR(qcom_macos_slot_verify(&read_only, &esp, QCOM_MACOS_SLOT_B, &payload)));
+    assert(EFI_ERROR(qcom_macos_slot_read(&read_only, &esp, QCOM_MACOS_SLOT_NONE, &payload)));
+    assert(EFI_ERROR(qcom_macos_slot_boot(&system_table, &image, &esp, &binding, &choice, 7, 0)));
+    assert(EFI_ERROR(qcom_macos_slot_boot(&system_table, &image, &esp, &binding, &choice, 7, 1)));
+    assert(EFI_ERROR(qcom_macos_slot_boot(&system_table, &image, &esp, &binding, &choice, UINT32_MAX, choice.attempt)));
     binding.build[0] ^= 1;
-    assert(EFI_ERROR(q8b_slot_boot(&system_table, &image, &esp, &binding, &choice, 7, choice.attempt)));
+    assert(EFI_ERROR(qcom_macos_slot_boot(&system_table, &image, &esp, &binding, &choice, 7, choice.attempt)));
     binding.build[0] ^= 1;
     closed();
     for (enum fault fault = NONE; fault <= BOOT_RETURN; ++fault) dispatch(fault, 0, 7);
     for (unsigned i = 1; i <= 7; ++i) dispatch(NONE, i, 7);
-    choice.slot = Q8B_SLOT_A;
+    choice.slot = QCOM_MACOS_SLOT_A;
     choice.attempt = 0;
     dispatch(NONE, 0, 0);
     dispatch(NONE, 0, 0xfffffffeu);
@@ -647,18 +647,18 @@ static void efi_faults(void) {
 }
 
 int main(int argc, char **argv) {
-    slot = calloc(1, Q8B_SLOT_BYTES);
+    slot = calloc(1, QCOM_MACOS_SLOT_BYTES);
     assert(slot);
-    header = (struct q8b_slot_header *)slot;
-    memcpy(binding.build, q8b_slot_build, 32);
+    header = (struct qcom_macos_slot_header *)slot;
+    memcpy(binding.build, qcom_macos_slot_build, 32);
     if (argc == 1) {
         inspect_faults();
         efi_faults();
     } else {
-#ifdef Q8B_TEST_NVME_HASH
+#ifdef QCOM_MACOS_TEST_NVME_HASH
         assert(argc == 2);
         FILE *source = fopen(argv[1], "rb");
-        assert(source && fread(slot, 1, Q8B_SLOT_BYTES, source) == Q8B_SLOT_BYTES);
+        assert(source && fread(slot, 1, QCOM_MACOS_SLOT_BYTES, source) == QCOM_MACOS_SLOT_BYTES);
         assert(fgetc(source) == EOF && !ferror(source) && !fclose(source));
         validate();
         printf("Q8BSLOT1 SHA-256 ");
@@ -669,7 +669,7 @@ int main(int argc, char **argv) {
         dispatch(NONE, 0, 0);
 #else
         (void)argv;
-        assert(!"Use Q8B_TEST_NVME_HASH with a real slot");
+        assert(!"Use QCOM_MACOS_TEST_NVME_HASH with a real slot");
 #endif
     }
     free(slot);

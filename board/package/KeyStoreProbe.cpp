@@ -27,7 +27,7 @@ extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
 extern "C" volatile int native_owner_data_status __attribute__((weak_import));
 #endif
 extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
-extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_Q8BKeyStoreEvents.cpp");
+extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_QcomMacosKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" {
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;

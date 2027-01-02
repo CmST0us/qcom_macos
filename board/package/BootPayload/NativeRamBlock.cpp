@@ -7,8 +7,8 @@
 #include <machine/machine_routines.h>
 #include <sys/param.h>
 #include <vm/vm_kern.h>
-#include "Q8BNativeData.h"
-#include "../Q8BNvmeHost.h"
+#include "QcomMacosNativeData.h"
+#include "../QcomMacosNvmeHost.h"
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
@@ -22,13 +22,13 @@ volatile uint64_t native_data_persist_syncs, native_data_persist_errors, native_
 }
 
 // Arm normal shutdown only after XNU has drained filesystem buffers.
-extern "C" void q8b_save_checkpoint(int /*poweroff*/) {
-    if (!native_q8b_apfs_active()) return;
-    if (!native_q8b_apfs_sync()) {
+extern "C" void qcom_macos_save_checkpoint(int /*poweroff*/) {
+    if (!native_qcom_macos_apfs_active()) return;
+    if (!native_qcom_macos_apfs_sync()) {
         IOLog("Q8B APFS shutdown synchronization failed\n");
         return;
     }
-    q8b_nvme_arm_shutdown();
+    qcom_macos_nvme_arm_shutdown();
 }
 
 // The pinned XNU mount hook also has optional fields for memory-backed media.
@@ -40,7 +40,7 @@ extern "C" int native_ram_block_volume_seed(const char *, dev_t *device, char *p
     *base = 0;
     *bytes = 0;
     bzero(digest, 32);
-    return native_q8b_apfs_volume(device, path, capacity, bytes);
+    return native_qcom_macos_apfs_volume(device, path, capacity, bytes);
 }
 
 // The signed graphics addon has its own ADT range, separate from storage.

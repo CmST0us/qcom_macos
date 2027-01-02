@@ -1,5 +1,5 @@
-#ifndef Q8B_FB_STORAGE_H
-#define Q8B_FB_STORAGE_H
+#ifndef QCOM_MACOS_FB_STORAGE_H
+#define QCOM_MACOS_FB_STORAGE_H
 
 #include "fb_uefi_ext.h"
 #include "fb_proto.h"

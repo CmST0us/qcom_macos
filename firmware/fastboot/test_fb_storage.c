@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "fb_storage.h"
-#include "../../board/package/Q8BBootHealth.h"
+#include "../../board/package/QcomMacosBootHealth.h"
 
 struct device {
     UINT8 prefix[16];  /* Room for a full PCI/NVMe or Qualcomm LU device path. */
@@ -48,7 +48,7 @@ static EFI_STATUS release(void *ptr) {
 }
 
 static EFI_STATUS crc32_efi(const void *data, UINTN size, UINT32 *out) {
-    *out = q8b_health_crc(data, (unsigned)size);
+    *out = qcom_macos_health_crc(data, (unsigned)size);
     return EFI_SUCCESS;
 }
 
@@ -86,8 +86,8 @@ static EFI_STATUS read_gpt(EFI_BLOCK_IO_PROTOCOL *io, UINT32 id, UINT64 lba, UIN
     put64(hdr + 72, backup ? lba : 2);
     put32(hdr + 80, 128);
     put32(hdr + 84, 128);
-    put32(hdr + 88, q8b_health_crc(table, sizeof(entries)));
-    put32(hdr + 16, q8b_health_crc(hdr, 92));
+    put32(hdr + 88, qcom_macos_health_crc(table, sizeof(entries)));
+    put32(hdr + 16, qcom_macos_health_crc(hdr, 92));
     if (bad_crc && !backup) hdr[16] ^= 1;
     if (change_after_read == backup + 1) ++disk.media.MediaId;
     return EFI_SUCCESS;

@@ -164,7 +164,7 @@ def snapshot_power(tag):
 
 def verify_desktop(tag):
     # m3b-logs 会导出 display.png。只把六个输入文件映射到私有目录，保持原采集只读。
-    with tempfile.TemporaryDirectory(prefix="q8b-signin-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-signin-") as scratch:
         directory = Path(scratch).resolve()
         for name in ("trial.json", "XNU_PREBOOT.LOG", "early.bin", "logwin.bin", "store.bin", "display.bin"):
             source = capture_file(tag, name)
@@ -179,14 +179,14 @@ def verify_desktop(tag):
 
 def check_account(messages, expected):
     # 保留内核 wait status 的低字节，避免将异常退出当成正常退出码。
-    events = list(re.finditer(rb"(exec|exit): pid ([0-9]+) q8b-account\b", messages))
+    events = list(re.finditer(rb"(exec|exit): pid ([0-9]+) QcomMacosUser\b", messages))
     if (len(events) != 2 or events[0][1] != b"exec" or events[1][1] != b"exit"
             or not 1 < int(events[0][2]) <= 99999 or events[0][2] != events[1][2]
             or not messages.startswith(b"\n", events[0].end())):
-        raise ValueError("缺少唯一且同 PID 的 q8b-account 启动和退出记录")
+        raise ValueError("缺少唯一且同 PID 的 QcomMacosUser 启动和退出记录")
     end = login._EVENT_END.match(messages, events[1].end())
     if not end or not end[1] or int(end[1], 0) != expected << 8:
-        raise ValueError(f"需要 q8b-account 正常退出且退出码为 {expected}")
+        raise ValueError(f"需要 QcomMacosUser 正常退出且退出码为 {expected}")
 
 
 def confirmed_authorization(messages, starts, waits, desktop):
@@ -357,7 +357,7 @@ def check_desktop_transition(slots, first, uptime, *, autoreset=None):
             complete = "0" not in (ws, window, finder, dock) and setup == chooser == "0"
             desktop_start = absolute if complete else None
         previous, last = session, absolute
-    # q8b_loginlog.m 在 autoreset - 50 秒后开始枚举，up 是枚举结束时刻。
+    # qcom_macos_loginlog.m 在 autoreset - 50 秒后开始枚举，up 是枚举结束时刻。
     # 双轮入口使用清单给出的最早查询时刻，避免把枚举期间才出现的桌面算入覆盖范围。
     cutoff = autoreset - 50 if autoreset is not None else uptime
     if desktop_start is None or not desktop_start <= cutoff * rate <= uptime * rate <= last:

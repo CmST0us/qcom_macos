@@ -26,8 +26,8 @@ from stage_payload import (BOARD_DIR, UNIXNU_DIR, UNIXNU_WORK, config, devicetre
 from resident_package_policy import ADRENO_MEMORY_MIB, validate_original_trust, validate_sidecars
 
 
-LABEL = "org.unixnu.q8b.recovery"
-PROGRAM = "Library/PrivilegedHelperTools/q8b_recovery_data"
+LABEL = "org.unixnu.QcomMacos.recovery"
+PROGRAM = "Library/PrivilegedHelperTools/qcom_macos_recovery_data"
 TOOLS = UNIXNU_DIR / "scripts"
 BASE = ROOT / "build/data-boot/runtime"
 RECOVERY = ROOT / "build/recovery"
@@ -90,7 +90,7 @@ def prepare_boot_files(out, seed):
 
 def prepare_service(work, out):
     graphics = runpy.run_path(str(Path(__file__).with_name("build-graphics-runtime.py")))
-    helper = graphics["diagnostic_program"](work, LABEL, PROGRAM, "q8b_recovery_data.c",
+    helper = graphics["diagnostic_program"](work, LABEL, PROGRAM, "qcom_macos_recovery_data.c",
                                            ("-framework", "IOKit", "-framework", "CoreFoundation"),
                                            standard="c11")
     jobs = work / "jobs"

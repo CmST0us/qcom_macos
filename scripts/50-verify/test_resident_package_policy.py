@@ -22,9 +22,9 @@ sys.path.insert(0, str(ROOT / "scripts/lib"))
 import resident_package_policy  # noqa: E402
 from mk_esp_image import parse_kv_config  # noqa: E402
 
-RENDERER = "GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/q8b-renderd"
+RENDERER = "GPUBundles/XnuCpuMetal.bundle/Contents/Helpers/QcomMacosRender"
 POLICY_IMPORT = b"_ODRecordAuthenticationAllowed"
-PROBE_MARKERS = (b"q8b_adreno_compute", b"q8b_adreno_vertex", b"q8b_adreno_fragment",
+PROBE_MARKERS = (b"radxa_q8b_adreno_compute", b"radxa_q8b_adreno_vertex", b"radxa_q8b_adreno_fragment",
                  b"_MTLCopyAllDevices", b"registryID", b"Adreno 690")
 SCANOUT_HELPER = b"<key>CAEnableIOSurfaceCompression</key><false/>"
 VBLANK_HELPER = SCANOUT_HELPER + b"\0gop-hw-vblank\0"
@@ -107,11 +107,11 @@ def hardware_fixture(gpu, *, driver="libvulkan_freedreno.dylib", markers=PROBE_M
     files, records = {}, []
     if not resident:
         files, auth_trust = auth_fixture(account_fixture(symbol=POLICY_IMPORT), loginlog_fixture())
-        test, test_trust = diagnostic_fixture("com.q8b.metal-test", "Library/PrivilegedHelperTools/q8b-metal-test",
+        test, test_trust = diagnostic_fixture("org.unixnu.QcomMacos.metal-test", "Library/PrivilegedHelperTools/QcomMacosMetal",
                                              login=False, payload=b"\0".join(markers) if gpu == 4 else b"")
         files.update(test)
         records = [auth_trust[-48:-24], auth_trust[-24:], test_trust[-24:]]
-    mount, mount_record = signed_fixture("org.unixnu.q8b.apfs_boot_util", payload=mount_payload)
+    mount, mount_record = signed_fixture("org.unixnu.QcomMacos.apfs_boot_util", payload=mount_payload)
     files["bootshim/apfs_boot_util"] = 0o755, mount
     name = "XnuCpuMetal" if gpu == 3 else "NativeAdrenoMetal"
     contents = f"GPUBundles/{name}.bundle/Contents/"
@@ -125,18 +125,18 @@ def hardware_fixture(gpu, *, driver="libvulkan_freedreno.dylib", markers=PROBE_M
         # Put the dlopen string after the NUL-terminated LC_LOAD_DYLIB name in this one-page fixture.
         worker, record = renderd(backend=BACKEND + "\0/Library/" + contents + "Frameworks/" + driver)
         records.append(record)
-        sealed["Helpers/q8b-renderd"] = {"cdhash": record[:20]}
+        sealed["Helpers/QcomMacosRender"] = {"cdhash": record[:20]}
         files[RENDERER] = 0o755, worker
-        job = dict(Label="org.unixnu.q8b.renderd", UserName="_windowserver", ProcessType="Interactive",
+        job = dict(Label="org.unixnu.QcomMacos.renderd", UserName="_windowserver", ProcessType="Interactive",
                    RunAtLoad=True, KeepAlive=True, ThrottleInterval=5, ProgramArguments=["/Library/" + RENDERER])
-        files["Library/LaunchDaemons/org.unixnu.q8b.renderd.plist"] = 0o644, plistlib.dumps(job)
+        files["Library/LaunchDaemons/org.unixnu.QcomMacos.renderd.plist"] = 0o644, plistlib.dumps(job)
     else:
         files["GPUBundles/NativeAdrenoMetal.publish"] = 0o644, b"1\n"
         metadata = json.dumps(dict(board="Q8B", backend="native_adreno690", abi_version=2,
                                    m2v_runtime=False, turnip_runtime=False)).encode()
         files[contents + "Resources/gpu-build.json"] = 0o644, metadata
         sealed["Resources/gpu-build.json"] = {"hash2": hashlib.sha256(metadata).digest()}
-    label = "org.xnulinux.XnuCpuMetal" if gpu == 3 else "org.unixnu.q8b.NativeAdrenoMetal"
+    label = "org.xnulinux.XnuCpuMetal" if gpu == 3 else "org.unixnu.QcomMacos.NativeAdrenoMetal"
     info = plistlib.dumps(dict(CFBundleIdentifier=label, CFBundleExecutable=name, CFBundlePackageType="BNDL"))
     resources = plistlib.dumps({"files2": sealed})
     plugin, record = signed_fixture(label, filetype=8, bundle=(info, resources))
@@ -209,9 +209,9 @@ def adreno_stage_fixture(*, usb_host=False, dpu_mode=0, video=False):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         stage = root / "stage"
-        work = root / "unixnu/q8b/macos-27.3-26C5035r/q8b_macos"
-        markers = (b"Q8B UFS layout v3 Q8B native APFS Data [q8b-gop] NativeLegacyDisplay Q8BEthernet q8b-hid aks-keybag "
-                   b"[q8b-gpu] Q8BAdrenoClient NativeAdrenoMetal Q8BUsbXhci [q8b-usb]")
+        work = root / "unixnu/RadxaQ8B/macos-27.3-26C5035r/RadxaQ8B_macos"
+        markers = (b"Q8B UFS layout v3 Q8B native APFS Data [q8b-gop] NativeLegacyDisplay QcomMacosEthernet q8b-hid aks-keybag "
+                   b"[q8b-gpu] RadxaQ8BAdrenoClient NativeAdrenoMetal RadxaQ8BUsbXhci [q8b-usb]")
         if dpu_mode:
             markers += b" [q8b-dpu] mode=2 rc=%d vmm-hide"
         if dpu_mode == 3:
@@ -368,7 +368,7 @@ class StandaloneM4(unittest.TestCase):
             command = ["bash", ROOT / "scripts/30-storage/stage-payload.sh", "--profile", "data-resume",
                        "--out-dir", work / "stage", "--mount-runtime", work, "--kernel", work / "kernel",
                        "--vroot", work / "kernel", "--data-ramdisk", work / "seed"]
-            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", Q8B_PYTHON=sys.executable)
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", QCOM_MACOS_PYTHON=sys.executable)
             for pair in combinations(("--trial-bootlog", "--trial-account", "--trial-auth"), 2):
                 result = subprocess.run([*command, *pair], env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -431,14 +431,14 @@ class StandaloneM4(unittest.TestCase):
 
     def test_adreno_kernel_selects_matching_unixnu_inputs_only_for_one_shot_resume(self):
         # Print the staging arguments without reading any kernel or generating an ADT.
-        env = {"PATH": os.defpath, "Q8B_PYTHON": "echo"}
+        env = {"PATH": os.defpath, "QCOM_MACOS_PYTHON": "echo"}
         command = ["bash", "./scripts/30-storage/stage-payload.sh", "--profile", "data-resume",
                    "--trial-auth", "--memory-mib", "12256", "--out-dir", "build/data-boot/data-resume"]
         for tree, flags in (("data-boot", []), ("adreno", ["--adreno-kernel"])):
             with self.subTest(tree=tree):
                 output = subprocess.check_output([*command, *flags], cwd=ROOT, env=env, text=True)
                 out = ROOT / "build" / tree / "unixnu"
-                work = out / "q8b/macos-27.3-26C5035r/q8b_macos"
+                work = out / "RadxaQ8B/macos-27.3-26C5035r/RadxaQ8B_macos"
                 self.assertIn(f"--unixnu-out {out} ", output)
                 self.assertIn(f"--kernel {work}/kernel/kernel.macho ", output)
                 self.assertIn(f"--vroot {work}/tree/build/sheng-source-storage/root-policies.bin ", output)
@@ -464,7 +464,7 @@ class StandaloneM4(unittest.TestCase):
         source = packed(pages)
         kernel = (str(volume).encode() + b" writable RAM Data online [Q8B] extended RAM trace period="
                   b" process worker stacks= q8b-login-trace kernel_stack_pages=2\0 [q8b-gop]"
-                  b" NativeLegacyDisplay [q8b-uart] Q8BSoftwareMetal aks-keybag")
+                  b" NativeLegacyDisplay [q8b-uart] QcomMacosSoftwareMetal aks-keybag")
         marker = b"[Q8B] loginlog status="
         baseline = Mock()
         baseline.stat.return_value.st_size = 142950400
@@ -739,7 +739,7 @@ class StandaloneM4(unittest.TestCase):
                 validate(files, trust[:-24] + trust[-48:-24])
             with self.assertRaisesRegex(SystemExit, "ordered by CDHash"):
                 validate(files, trust[:-48] + trust[-24:] + trust[-48:-24])
-            job = "Library/LaunchDaemons/com.q8b.metal-test.plist"
+            job = "Library/LaunchDaemons/org.unixnu.QcomMacos.metal-test.plist"
             wrong = dict(plistlib.loads(files[job][1]), UserName="nobody")
             with self.assertRaisesRegex(SystemExit, "launchd job"):
                 validate({**files, job: (0o644, plistlib.dumps(wrong))}, trust)
@@ -836,8 +836,8 @@ class StandaloneM4(unittest.TestCase):
                       f"A files={count} wr={count} same=0 fail=0 err=0 mount=5/0\n")
             report = (f"owner Data: GPU addon {count} files, {count} written, 0 same, 0 failed (0); "
                       "GPUBundles stage 5, status 0, protected 41 (0)\n").encode()
-            renderd = b"exec: pid 200 q8b-renderd\n"
-            probe = b"exec: pid 300 q8b-metal-test\n"
+            renderd = b"exec: pid 200 QcomMacosRender\n"
+            probe = b"exec: pid 300 QcomMacosMetal\n"
             services = renderd if gpu == 3 else b""
             messages = ram.MESSAGES + report + services + probe
             with self.subTest(gpu=gpu), patch.object(ram, "MESSAGES", messages):
@@ -893,24 +893,24 @@ class StandaloneM4(unittest.TestCase):
             resident_package_policy.validate_sidecars(payload, trust_fixture([1, 1, 1, 7]))
 
     def test_layout(self):
-        cpu_profile = parse_kv_config(ROOT / "configs/q8b_macos27_edl_cpu_metal_defconfig")
-        old = parse_kv_config(ROOT / "configs/q8b_macos27_edl_persistent_data_defconfig")
-        self.assertEqual(cpu_profile, dict(old, Q8B_BOOT_PROFILE="cpu-metal", Q8B_TARGET_NAME="q8b-macos27-edl-cpu-metal"))
+        cpu_profile = parse_kv_config(ROOT / "configs/radxa_q8b_macos27_edl_cpu_metal_defconfig")
+        old = parse_kv_config(ROOT / "configs/radxa_q8b_macos27_edl_persistent_data_defconfig")
+        self.assertEqual(cpu_profile, dict(old, QCOM_MACOS_BOOT_PROFILE="cpu-metal", QCOM_MACOS_TARGET_NAME="radxa-q8b-macos27-edl-cpu-metal"))
 
     def test_adreno_layout_and_make_entry_points(self):
         from mk_edl_bundle import release_target
         from mk_esp_image import validate_adreno_layout
 
-        config = "q8b_macos27_edl_adreno_defconfig"
+        config = "radxa_q8b_macos27_edl_adreno_defconfig"
         cfg = parse_kv_config(ROOT / "configs" / config)
         validate_adreno_layout(cfg)
-        self.assertEqual(cfg["Q8B_UFS_LAYOUT"], "3")
-        self.assertEqual(cfg["Q8B_WANT_DATA_RAMDISK"], "0")
-        for key, value in (("Q8B_UFS_LAYOUT", "2"), ("Q8B_WANT_DATA_RAMDISK", "1")):
+        self.assertEqual(cfg["QCOM_MACOS_UFS_LAYOUT"], "3")
+        self.assertEqual(cfg["QCOM_MACOS_WANT_DATA_RAMDISK"], "0")
+        for key, value in (("QCOM_MACOS_UFS_LAYOUT", "2"), ("QCOM_MACOS_WANT_DATA_RAMDISK", "1")):
             with self.subTest(key=key), self.assertRaises(SystemExit):
                 validate_adreno_layout({**cfg, key: value})
-        for key in ("Q8B_EFI_LAST_LBA", "Q8B_USERDATA_FIRST_LBA", "Q8B_USERDATA_LAST_LBA",
-                    "Q8B_LUN0_TOTAL_SECTORS", "Q8B_EARLYLOG_START_LBA", "Q8B_SECTOR_SIZE", "Q8B_BOOT_MODE"):
+        for key in ("QCOM_MACOS_EFI_LAST_LBA", "QCOM_MACOS_USERDATA_FIRST_LBA", "QCOM_MACOS_USERDATA_LAST_LBA",
+                    "QCOM_MACOS_LUN0_TOTAL_SECTORS", "QCOM_MACOS_EARLYLOG_START_LBA", "QCOM_MACOS_SECTOR_SIZE", "QCOM_MACOS_BOOT_MODE"):
             with self.subTest(key=key), self.assertRaises(SystemExit):
                 validate_adreno_layout({**cfg, key: "0"})
         for backend, host, rescue, dpu in product(("host", "docker"), (0, 1), (0, 1), (None, 0, 2, 3)):
@@ -919,12 +919,12 @@ class StandaloneM4(unittest.TestCase):
                 output = subprocess.check_output(
                     ["make", "-n", "--no-print-directory", "stage", "esp-image", "edl-bundle", "qemu-smoke",
                      "qemu-usb-boot", "qemu-fastboot",
-                     "Q8B_CONFIG=" + config, f"Q8B_BACKEND={backend}", f"USB_HOST={host}", f"Q8B_USB_FASTBOOT={rescue}",
+                     "QCOM_MACOS_CONFIG=" + config, f"QCOM_MACOS_BACKEND={backend}", f"USB_HOST={host}", f"QCOM_MACOS_USB_FASTBOOT={rescue}",
                      *selection],
                     cwd=ROOT, env={"PATH": os.defpath}, text=True)
                 suffix = f"-dpu{dpu}" if dpu else ""
                 stage = "adreno-metal" + ("-host" if host else "") + suffix
-                target = "q8b-macos27-edl-adreno" + ("-host" if host else "") + ("-usb" if rescue else "") + suffix
+                target = "radxa-q8b-macos27-edl-adreno" + ("-host" if host else "") + ("-usb" if rescue else "") + suffix
                 self.assertEqual(release_target(cfg, usb_host=host, usb_fastboot=rescue, dpu_mode=dpu or 0), target)
                 self.assertIn(f'--out-dir "build/stage/{stage}"', output)
                 self.assertIn(f'--stage-dir "build/stage/{stage}"', output)
@@ -942,9 +942,9 @@ class StandaloneM4(unittest.TestCase):
 
     def test_adreno_shell_uses_native_apfs(self):
         command = ["bash", "./scripts/30-storage/stage-payload.sh", "--profile", "adreno-metal", "--boot-mode", "auto"]
-        env = {"PATH": os.defpath, "Q8B_PYTHON": "echo", "Q8B_DATA_RAMDISK": "trial.dbr"}
+        env = {"PATH": os.defpath, "QCOM_MACOS_PYTHON": "echo", "QCOM_MACOS_DATA_RAMDISK": "trial.dbr"}
         args = subprocess.check_output(command, cwd=ROOT, env=env, text=True)
-        work = ROOT / "build/adreno/unixnu/q8b/macos-27.3-26C5035r/q8b_macos"
+        work = ROOT / "build/adreno/unixnu/RadxaQ8B/macos-27.3-26C5035r/RadxaQ8B_macos"
         self.assertIn(f"--kernel {work}/kernel/kernel.macho ", args)
         self.assertIn(f"--vroot {work}/tree/build/sheng-source-storage/root-policies.bin ", args)
         words = args.split()
@@ -963,21 +963,21 @@ class StandaloneM4(unittest.TestCase):
     def test_dpu_scanout_log_make_and_shell_reject_mixed_inputs(self):
         from mk_esp_image import image_config
 
-        config = "q8b_macos27_edl_adreno_defconfig"
-        cpu_profile = "q8b_macos27_edl_cpu_metal_defconfig"
-        make = ["make", "--no-print-directory", "-n", "Q8B_BACKEND=docker"]
-        env = {"PATH": os.defpath, "Q8B_PYTHON": "echo"}
+        config = "radxa_q8b_macos27_edl_adreno_defconfig"
+        cpu_profile = "radxa_q8b_macos27_edl_cpu_metal_defconfig"
+        make = ["make", "--no-print-directory", "-n", "QCOM_MACOS_BACKEND=docker"]
+        env = {"PATH": os.defpath, "QCOM_MACOS_PYTHON": "echo"}
         invalid = [[f"DPU_MODE={mode}"] for mode in ("", "1", "02", "03", "2 ", "2 0", "3 2", "4", "-1")]
         for mode in (2, 3):
-            self.assertEqual(image_config(ROOT / "configs" / config, mode)["Q8B_BOOT_PROFILE"], "adreno-metal")
+            self.assertEqual(image_config(ROOT / "configs" / config, mode)["QCOM_MACOS_BOOT_PROFILE"], "adreno-metal")
             with self.assertRaisesRegex(SystemExit, "DPU_MODE"):
                 image_config(ROOT / "configs" / cpu_profile, mode)
             invalid += [[f"DPU_MODE={mode}", entry] for entry in (
-                "Q8B_CONFIG=" + cpu_profile, "GPU_MODE=3", "GPU_MODE=0", "Q8B_BOOT_MODE=oneshot", "trial-pack",
+                "QCOM_MACOS_CONFIG=" + cpu_profile, "GPU_MODE=3", "GPU_MODE=0", "QCOM_MACOS_BOOT_MODE=oneshot", "trial-pack",
                 "TRIAL_TRACE=auth", "RAM_DATA_SEED=trial.dbr", "RAM_SNAPSHOT=save", "TRIAL_UART=1")]
         for flags in invalid:
             with self.subTest(flags=flags):
-                result = subprocess.run([*make, "stage", "Q8B_CONFIG=" + config, *flags], cwd=ROOT,
+                result = subprocess.run([*make, "stage", "QCOM_MACOS_CONFIG=" + config, *flags], cwd=ROOT,
                                         env=env, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("DPU_MODE", result.stderr)
@@ -985,7 +985,7 @@ class StandaloneM4(unittest.TestCase):
         for mode in (1, 2, 3):
             trial = subprocess.check_output(
                 [*make, "_trial-pack", "ONESHOT_TRIAL_DIR=trial", "TRIAL_SESSION=setup", "TRIAL_TRACE=auth", "TRIAL_UART=1",
-                 "TRIAL_MEMORY_MIB=12256", "GPU_MODE=4", f"DPU_MODE={mode}", "Q8B_CONFIG=" + cpu_profile],
+                 "TRIAL_MEMORY_MIB=12256", "GPU_MODE=4", f"DPU_MODE={mode}", "QCOM_MACOS_CONFIG=" + cpu_profile],
                 cwd=ROOT, env=env, text=True)
             self.assertEqual(trial.count("--dpu"), 1)
             self.assertIn(f'--dpu "{mode}"', trial)
@@ -1111,7 +1111,7 @@ class StandaloneM4(unittest.TestCase):
                         resident_package_policy.validate_boot_args(args + " " + extra, gpu_mode=4)
                 with self.assertRaises(SystemExit):
                     resident_package_policy.validate_boot_args(args)
-                for marker in (b"[q8b-gpu]", b"Q8BAdrenoClient", b"NativeAdrenoMetal",
+                for marker in (b"[q8b-gpu]", b"RadxaQ8BAdrenoClient", b"NativeAdrenoMetal",
                                b"Q8B UFS layout v3", b"Q8B native APFS Data"):
                     with self.subTest(marker=marker), self.assertRaises(SystemExit):
                         resident_package_policy.validate_kernel(payload["kernel.macho"].replace(marker, b""), gpu_mode=4)
@@ -1168,8 +1168,8 @@ class StandaloneM4(unittest.TestCase):
                         adreno_stage_metadata({**payload, "BOOT_ARGS.TXT": args}, manifest, video=True, **options)
 
     def test_adreno_video_make_targets_and_trial_isolation(self):
-        make = ["make", "-n", "--no-print-directory", "Q8B_BACKEND=docker", "VIDEO_CODEC=1", "USB_HOST=1",
-                "Q8B_CONFIG=q8b_macos27_edl_adreno_defconfig", "Q8B_USB_FASTBOOT=1", "stage"]
+        make = ["make", "-n", "--no-print-directory", "QCOM_MACOS_BACKEND=docker", "VIDEO_CODEC=1", "USB_HOST=1",
+                "QCOM_MACOS_CONFIG=radxa_q8b_macos27_edl_adreno_defconfig", "QCOM_MACOS_USB_FASTBOOT=1", "stage"]
         for mode, suffix in ((0, "-vpu"), (3, "-dpu3-vpu")):
             output = subprocess.check_output([*make, "esp-image", "edl-bundle", "qemu-smoke", "qemu-usb-boot",
                                               "qemu-fastboot", f"DPU_MODE={mode}"], cwd=ROOT, env={"PATH": os.defpath},
@@ -1177,10 +1177,10 @@ class StandaloneM4(unittest.TestCase):
             self.assertEqual(output.count("--video"), 6)
             self.assertEqual(output.count("--usb-host"), 6)
             self.assertIn(f'--out-dir "build/stage/adreno-metal-host{suffix}"', output)
-            self.assertIn(f'--out-dir "out/release/q8b-macos27-edl-adreno-host-usb{suffix}"', output)
+            self.assertIn(f'--out-dir "out/release/radxa-q8b-macos27-edl-adreno-host-usb{suffix}"', output)
             self.assertIn(f'qemu-fastboot-smoke.sh "adreno-metal-host{suffix}"', output)
         for wrong in ("GPU_MODE=3", "RAM_DATA_SEED=trial", "TRIAL_TRACE=auth", "bench-trial",
-                      "Q8B_CONFIG=q8b_macos27_edl_cpu_metal_defconfig"):
+                      "QCOM_MACOS_CONFIG=radxa_q8b_macos27_edl_cpu_metal_defconfig"):
             result = subprocess.run([*make, wrong], cwd=ROOT, env={"PATH": os.defpath}, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"VIDEO_CODEC", result.stderr)
@@ -1370,7 +1370,7 @@ class StandaloneM4(unittest.TestCase):
         seed = seed_fixture(volume)
         (work / "seed").write_bytes(seed)
         (work / "policy").write_bytes(b"fixture")
-        markers = b"data-init-empty [q8b-gop] NativeLegacyDisplay Q8BEthernet Q8BSoftwareMetal q8b-hid aks-keybag"
+        markers = b"data-init-empty [q8b-gop] NativeLegacyDisplay QcomMacosEthernet QcomMacosSoftwareMetal q8b-hid aks-keybag"
         (work / "kernel").write_bytes(str(volume).encode() + markers)
         original = work / "original.trustcache"
         original.write_bytes(trust_fixture([1, 1, 1]))
@@ -1412,7 +1412,7 @@ class StandaloneM4(unittest.TestCase):
             resident_package_policy.validate_kernel(markers, usb_host=True)
         with self.assertRaisesRegex(SystemExit, "USB host"):
             resident_package_policy.validate_boot_args(args, usb_host=True)
-        (work / "kernel").write_bytes(str(volume).encode() + markers + b" Q8BUsbXhci [q8b-usb]")
+        (work / "kernel").write_bytes(str(volume).encode() + markers + b" RadxaQ8BUsbXhci [q8b-usb]")
         subprocess.run([*command, "--usb-host"], check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         usb_args = (stage / "BOOT_ARGS.TXT").read_text().strip()
         self.assertEqual(usb_args.split(), [*args.split(), "q8b-usb=1"])

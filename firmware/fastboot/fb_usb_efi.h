@@ -1,5 +1,5 @@
-#ifndef Q8B_FB_USB_EFI_H
-#define Q8B_FB_USB_EFI_H
+#ifndef QCOM_MACOS_FB_USB_EFI_H
+#define QCOM_MACOS_FB_USB_EFI_H
 
 #include "../probe/uefi.h"
 #include "fb_proto.h"

@@ -42,11 +42,12 @@ LOCAL = "10.0.2.15"
 HOST = "10.0.2.2"
 STORAGE_HEADER = Struct("<8sIIIIQII32s")
 MEDIUM = {"ufs": 1, "nvme": 2}
-MODE = {"install": 1, "update": 2, "repair": 3}
+MODE = {"install": 1, "update": 2, "repair": 3, "reset": 4}
 EFI_INVALID_PARAMETER = (1 << 63) + 2
 EFI_NOT_READY = (1 << 63) + 6
 EFI_DEVICE_ERROR = (1 << 63) + 7
 STATUS = {None: 0, "pending": EFI_NOT_READY, "payload": EFI_INVALID_PARAMETER,
+          "dirty": EFI_NOT_READY, "mode": EFI_INVALID_PARAMETER,
           "fingerprint": EFI_INVALID_PARAMETER, "medium": EFI_INVALID_PARAMETER,
           "nxsb": EFI_INVALID_PARAMETER, "system": EFI_DEVICE_ERROR}
 SYSTEM_WRITES = len(reset.HEAD) + len(reset.TAIL)
@@ -123,7 +124,8 @@ def boot(work, efi, bios, layout, *, storage=None, plan=None, fault=None):
     application = INSTALLER_EFI if storage else "Q8BNvmeInstall.efi"
     command = f"{application} {storage}" if storage else application
     if plan:
-        mode = plan.action
+        # Approve the actual reset manifest under an ordinary update command.
+        mode = "update" if fault == "mode" else plan.action
         manifest = wire_manifest(plan, fault)
         command += f" {mode} {LOCAL} {HOST} {hashlib.sha256(manifest).hexdigest()}"
     size = layout.sector_size
@@ -168,8 +170,8 @@ def boot(work, efi, bios, layout, *, storage=None, plan=None, fault=None):
                     raise RuntimeError("QEMU exited before the EFI result")
                 log.extend(chunk)
                 if plan and report is None and b"Q8B listening" in log:
-                    if fault == "pending":
-                        raise ValueError("Wired writer accepted a pending Recovery transaction")
+                    if fault in ("pending", "dirty"):
+                        raise ValueError("Wired writer accepted a conflicting Recovery transaction")
                     with socket.create_connection(("127.0.0.1", port), timeout=180) as client:
                         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         if fault:
@@ -199,8 +201,9 @@ def boot(work, efi, bios, layout, *, storage=None, plan=None, fault=None):
     selector = f"--storage {storage} " if storage else ""
     match = re.search(selector + r"--disk ((?:512|4096):[0-9]+:[a-fA-F0-9]{64})", compact)
     expected = STATUS[fault]
-    if fault == "pending":
-        if "Recovery pending" not in text or "Q8B listening" in text:
+    if fault in ("pending", "dirty"):
+        diagnostic = "Recovery pending" if fault == "pending" else "empty Recovery transaction page"
+        if diagnostic not in text or "Q8B listening" in text:
             raise ValueError("Missing Recovery conflict diagnostic")
         report = {}
     if not match or re.findall(r"Q8B result (\d+)", text) != [str(expected)] or (plan and report is None):
@@ -326,6 +329,7 @@ def make_test_plan(layout, identity, action, esp, system=None):
 
 def check_storage_disk(image, layout, plan, report, esp, data, witnesses):
     install = plan.action == "install"
+    handoff = plan.action in ("install", "reset")
     primary, backup = layout.gpt()
     gpt_bytes = len(primary) + len(backup)
     sent = CHUNK + (SYSTEM_WRITES + gpt_bytes if install else 0)
@@ -340,10 +344,10 @@ def check_storage_disk(image, layout, plan, report, esp, data, witnesses):
         layout.validate_gpt(disk.read(len(primary)), os.pread(fd, len(backup), image.stat().st_size - len(backup)))
         if os.pread(fd, CHUNK, ESP_START) != source.read(CHUNK):
             raise ValueError(f"Wrong EFI contents after {plan.action}")
-        cable = {name for name in health.q8b_files(disk) if name.startswith("CABLE.")}
-        if cable != ({"CABLE.EFI", "CABLE.RDY"} if install else set()):
+        cable = {name for name in health.qcom_macos_files(disk) if name.startswith("CABLE.")}
+        if cable != ({"CABLE.EFI", "CABLE.RDY"} if handoff else set()):
             raise ValueError(f"Unexpected Loader handoff files after {plan.action}: {cable}")
-        if install and (health.read_file(disk, "CABLE.EFI") != CABLE_APP
+        if handoff and (health.read_file(disk, "CABLE.EFI") != CABLE_APP
                         or health.read_file(disk, "CABLE.RDY") != reset.SYSTEM_INDEX):
             raise ValueError("Board provisioner or ready System index differs from the installation")
         actual = os.pread(fd, layout.data_bytes, layout.store_first * BLOCK)
@@ -428,16 +432,24 @@ def verify_storage(work, efi, bios, storage, reader):
     provision.write(image, system, reset.HEAD[:1])
     _, report = run(plan=repair)
     check_storage_disk(image, layout, repair, report, formal, live_data, witnesses)
+
+    factory = make_test_plan(layout, installed, "reset", cable)
+    run(plan=factory, fault="mode")
+    provision.write(image, data_start - BLOCK, bytes(BLOCK - 1) + b"!")
+    run(plan=factory, fault="dirty")
+    provision.write(image, data_start - BLOCK, bytes(BLOCK))
+    _, report = run(plan=factory)
+    check_storage_disk(image, layout, factory, report, cable, live_data, witnesses)
     print(f"[qemu-nvme-installer] PASS V2 {storage} target rejection, board handoff, "
-          "update, same-version EFI repair and Data retention", flush=True)
+          "update, same-version EFI repair and deferred factory reset", flush=True)
 
 
 def main(efi):
     bios = str(Path(health.detect_edk2()).resolve(strict=True))
     for sector in (512, BLOCK):
-        with tempfile.TemporaryDirectory(prefix="q8b-nvme-tcp-") as folder:
+        with tempfile.TemporaryDirectory(prefix="qcom-macos-nvme-tcp-") as folder:
             verify(Path(folder), efi, bios, sector)
-    with tempfile.TemporaryDirectory(prefix="q8b-storage-") as folder:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-storage-") as folder:
         work = Path(folder)
         storage_esp(work / "cable.img", install=True)
         storage_esp(work / "formal.img", install=False)

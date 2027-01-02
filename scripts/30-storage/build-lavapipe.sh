@@ -5,10 +5,10 @@ set -euo pipefail
 source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 cd "$REPO_ROOT"
 for cmd in cmake ninja xcrun curl shasum tar glslangValidator patch; do require_cmd "$cmd"; done
-python="${Q8B_PYTHON:-python3.13}"
-jobs="${Q8B_BUILD_JOBS:-8}"
+python="${QCOM_MACOS_PYTHON:-python3.13}"
+jobs="${QCOM_MACOS_BUILD_JOBS:-8}"
 work="$BUILD_DIR/cpu-metal"
-downloads="${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-cpu-metal"
+downloads="${QCOM_MACOS_DL_DIR:-$REPO_ROOT/dl}/q8b-cpu-metal"
 upstream="$THIRD_PARTY_DIR/xnulinux/gpu/xnu-cpu-metal"
 llvm_rev=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
 llvm="$work/llvm-project-$llvm_rev"
@@ -64,7 +64,7 @@ if [ ! -x "$venv/bin/python3" ]; then "$python" -m venv "$venv"; fi
 "$venv/bin/python3" -m pip install --disable-pip-version-check meson==1.10.2 mako==1.3.10 \
     pyyaml==6.0.3 packaging==26.0 MarkupSafe==3.0.3
 
-patches=("$upstream"/patches/mesa/*.patch "$BOARD_DIR/runtime/q8b-lavapipe.patch")
+patches=("$upstream"/patches/mesa/*.patch "$BOARD_DIR/runtime/qcom-macos-lavapipe.patch")
 shasum -a 256 "${patches[@]}" | cut -d' ' -f1 > "$stage/inputs"
 if ! cmp -s "$stage/inputs" "$mesa/.q8b-patches"; then
     tar xf "$downloads/mesa-26.3.1.tar.xz" -C "$stage"
@@ -75,8 +75,8 @@ if ! cmp -s "$stage/inputs" "$mesa/.q8b-patches"; then
     if [ -d "$mesa" ]; then mv "$mesa" "$stage/previous"; fi
     mv "$stage/mesa-26.3.1" "$mesa"
 fi
-target="$mesa/src/gallium/auxiliary/gallivm/q8b_shader_memory.h"
-cmp -s "$BOARD_DIR/runtime/q8b_shader_memory.h" "$target" || cp "$BOARD_DIR/runtime/q8b_shader_memory.h" "$target"
+target="$mesa/src/gallium/auxiliary/gallivm/qcom_macos_shader_memory.h"
+cmp -s "$BOARD_DIR/runtime/qcom_macos_shader_memory.h" "$target" || cp "$BOARD_DIR/runtime/qcom_macos_shader_memory.h" "$target"
 export CC=/usr/bin/clang CXX=/usr/bin/clang++ OBJC=/usr/bin/clang OBJCXX=/usr/bin/clang++
 export PATH="$venv/bin:$work/llvm-q8b/bin:$PATH"
 output="$work/mesa-q8b"

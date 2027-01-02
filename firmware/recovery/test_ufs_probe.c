@@ -4,7 +4,7 @@
 /* build_efi uses -ffreestanding. The hosted build below uses synthetic media. */
 EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     (void)image;
-    return q8b_ufs_probe_console(system);
+    return radxa_q8b_ufs_probe_console(system);
 }
 #else
 
@@ -100,7 +100,7 @@ static EFI_SYSTEM_TABLE system_table = {.ConOut = &console, .BootServices = &ser
 static void check(EFI_STATUS expected, const char *summary) {
     fixture.length = fixture.releases = fixture.paths = 0;
     fixture.output[0] = 0;
-    assert(q8b_ufs_probe_console(&system_table) == expected);
+    assert(radxa_q8b_ufs_probe_console(&system_table) == expected);
     assert(fixture.releases == 1);
     assert(strstr(fixture.output, summary));
     assert(!strstr(fixture.output, "987654321"));
@@ -200,7 +200,7 @@ static void limits_and_errors(void) {
     fixture.output_status = EFI_DEVICE_ERROR;
     check(EFI_DEVICE_ERROR, "");
     assert(!fixture.length);
-    assert(q8b_ufs_probe_console(NULL) == EFI_INVALID_PARAMETER);
+    assert(radxa_q8b_ufs_probe_console(NULL) == EFI_INVALID_PARAMETER);
 }
 
 /* Synthetic controller data. Check the bytes passed to the digest, not
@@ -210,7 +210,7 @@ void nvme_digest(const void *data, UINTN size, UINT8 out[32]) {
     memset(out, 0x5a, 32);
 }
 
-static EFI_STATUS get_descriptor(struct q8b_ufs_config *config, BOOLEAN read, UINT8 id,
+static EFI_STATUS get_descriptor(struct qcom_macos_ufs_config *config, BOOLEAN read, UINT8 id,
                                  UINT8 index, UINT8 selector, UINT8 *data, UINT32 *size) {
     assert(config && read && !selector && *size >= 32);
     if (!id) {
@@ -226,7 +226,7 @@ static EFI_STATUS get_descriptor(struct q8b_ufs_config *config, BOOLEAN read, UI
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS card_info(struct q8b_card_protocol *card, struct q8b_card_info *info) {
+static EFI_STATUS card_info(struct radxa_q8b_card_protocol *card, struct radxa_q8b_card_info *info) {
     assert(card);
     memcpy(info->type, "UFS", 4);
     memcpy(info->serial, "\0A\0B", 4);
@@ -235,8 +235,8 @@ static EFI_STATUS card_info(struct q8b_card_protocol *card, struct q8b_card_info
 }
 
 static EFI_STATUS controller(EFI_HANDLE handle, EFI_GUID *guid, void **out) {
-    static struct q8b_ufs_config config = {get_descriptor};
-    static struct q8b_card_protocol card = {0x10003, card_info};
+    static struct qcom_macos_ufs_config config = {get_descriptor};
+    static struct radxa_q8b_card_protocol card = {0x10003, card_info};
     if (handle == &fixture.devices[0] && guid->Data1 == 0xb81bfab0) *out = &config;
     else if (handle == &fixture.devices[1] && guid->Data1 == 0x85c1f7d2) *out = &card;
     else return EFI_UNSUPPORTED;
@@ -266,11 +266,11 @@ static void recovery_targets(void) {
         EFI_STATUS status = recovery_ufs_identify(&bs, &target, digest, model);
         assert(i == 2 ? status == EFI_UNSUPPORTED : !status && digest[0] == 0x5a);
     }
-    struct q8b_recovery_disk selected = {.sector = 4096, .sectors = 31246336 + 269,
+    struct qcom_macos_recovery_disk selected = {.sector = 4096, .sectors = 31246336 + 269,
                                          .data_blocks = 26807808 + 256, .ufs = 1};
     struct recovery_gpt table;
     assert(!recovery_gpt_build(&bs, &selected, &table));
-    assert(table.backup_lba + 5 == selected.sectors && table.edges[Q8B_LOG] == 31237888 + 256);
+    assert(table.backup_lba + 5 == selected.sectors && table.edges[QCOM_MACOS_LOG] == 31237888 + 256);
     assert(table.primary[450] == 0xee && !table.primary[448] && !table.primary[451]);
     selected.nsid = 1;
     assert(recovery_gpt_build(&bs, &selected, &table) == EFI_UNSUPPORTED);

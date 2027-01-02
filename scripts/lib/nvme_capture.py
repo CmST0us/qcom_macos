@@ -60,7 +60,7 @@ def _preboot(image, layout):
     length = len(files["BOOT_ARGS.TXT"].rstrip(b" \t\r\n\0"))
     lines = [line for line in files["XNU_PREBOOT.LOG"].decode("ascii").splitlines()
              if line.startswith("[Q8BStart] NVMe")]
-    # report_nvme() in q8b_start.c prints the static length before q8b-boot.
+    # report_nvme() in qcom_macos_start.c prints the static length before q8b-boot.
     expected = (rf"\[Q8BStart\] NVMe nsid=([1-9][0-9]{{0,9}}) bps={layout.sector_size} "
                 rf"last={layout.sector_count - 1} log4k={layout.log_first} args={length} "
                 rf"stage=log status=0x0000000000000000 ack=([01])")

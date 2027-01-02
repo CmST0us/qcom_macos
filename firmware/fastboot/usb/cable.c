@@ -13,7 +13,7 @@
 #define INDEX_PATH ESP_MOUNT "/EFI/Q8B/CABLE.IDX"
 #define READY_PATH ESP_MOUNT "/EFI/Q8B/CABLE.RDY"
 #define SESSION_PATH ESP_MOUNT "/EFI/Q8B/CABLE.ID"
-#define ROOT_BYTES (Q8B_ROOT_BLOCKS * 4096ULL)
+#define ROOT_BYTES (QCOM_MACOS_ROOT_BLOCKS * 4096ULL)
 enum {
     CHUNK_BYTES = 8 << 20,
     CHUNK_COUNT = (ROOT_BYTES + CHUNK_BYTES - 1) / CHUNK_BYTES
@@ -47,7 +47,7 @@ void cable_init(int esp, enum esp_source source) {
     int id = open(SESSION_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     ssize_t bytes = id < 0 ? -1 : read(id, session_id, sizeof(session_id));
     if (id >= 0) close(id);
-    static const uint8_t expected[] = Q8B_RECOVERY_SYSTEM_INDEX;
+    static const uint8_t expected[] = QCOM_MACOS_RECOVERY_SYSTEM_INDEX;
     uint8_t digest[SHA256_DIGEST_LENGTH];
     if (bytes == 32 && strspn(session_id, "0123456789abcdef") == 32 &&
         index_present() && pread(index_fd, hashes, sizeof(hashes), 0) == (ssize_t)sizeof(hashes) &&

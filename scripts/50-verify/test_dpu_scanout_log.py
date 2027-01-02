@@ -154,7 +154,7 @@ class MisrEvidence(unittest.TestCase):
         self.assertEqual(check_misr(messages), expected)
         short = b"".join(rows[:4]).replace(b"crc=00000000", b"crc=00000001", 2)
         self.assertEqual(check_misr(short, 15), {1: 1, 4: 0})
-        # Q8BDpuMisr accepts the minimal control echo, idle zero and uint32 wrap.
+        # RadxaQ8BDpuMisr accepts the minimal control echo, idle zero and uint32 wrap.
         short = short.replace(b"81000301", b"300").replace(b"1000000/1000000", b"0/0")
         short = short.replace(b"2137/2139", b"4294967294/0").replace(b"2139/2141", b"0/2")
         self.assertEqual(check_misr(short), {1: 1, 4: 0})

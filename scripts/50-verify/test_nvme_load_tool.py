@@ -31,9 +31,9 @@ struct passwd *test_account(uid_t uid) {
     return &entry;
 }
 """)
-            exe = work / "q8b-io"
+            exe = work / "QcomMacosIO"
             subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                            "-Dgetpwuid=test_account", ROOT / "board/runtime/q8b_nvme_load.c",
+                            "-Dgetpwuid=test_account", ROOT / "board/runtime/qcom_macos_nvme_load.c",
                             account, "-o", exe], check=True, cwd=work, timeout=30)
 
             def invoke(*args, ok=True):

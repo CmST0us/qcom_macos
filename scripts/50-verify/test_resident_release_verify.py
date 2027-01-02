@@ -43,7 +43,7 @@ class Release(unittest.TestCase):
         self.release = Path(directory.name)
         self.cfg = esp.image_config(release_verify.LEGACY_CONFIG, 3)
         self.info = dict(
-            target="q8b-macos27-edl-adreno-host-usb-dpu3-vpu", layout="standalone", boot_mode="auto",
+            target="radxa-q8b-macos27-edl-adreno-host-usb-dpu3-vpu", layout="standalone", boot_mode="auto",
             boot_profile="adreno-metal", usb_fastboot=True, userdata_linked=False, lun=0, sector_size=4096,
             total_sectors=31246336, partitions=[
                 dict(label="efi", first_lba=256, last_lba=131327, sectors=131072),
@@ -112,7 +112,7 @@ class Release(unittest.TestCase):
         for record, field, value in (
                 (self.info, "lun", False), (self.info, "sector_size", 512), (self.info, "total_sectors", 31246335),
                 (self.info, "layout", "dualboot"), (self.info, "boot_mode", "oneshot"),
-                (self.info, "boot_profile", "cpu-metal"), (self.info, "target", "q8b-macos27-edl-adreno"),
+                (self.info, "boot_profile", "cpu-metal"), (self.info, "target", "radxa-q8b-macos27-edl-adreno"),
                 (self.info, "usb_fastboot", 1), (self.info, "userdata_linked", True),
                 (efi, "first_lba", 257), (userdata, "first_lba", 23658752), (userdata, "last_lba", 31246080),
                 (self.info["storage"], "store_first_lba", 28362416), (self.info["storage"], "log_reserve_mib", 512),
@@ -153,7 +153,7 @@ class Release(unittest.TestCase):
     def test_archived_fastboot_help_recognizes_the_previous_installer_filename(self):
         plan = edl.install_files()
         name = "flash-fastboot.sh"
-        previous = plan[name].replace(b"qcom_macos-radxa_q8b-installer.zip", b"Q8B-Install.zip")
+        previous = plan[name].replace(b"QcomMacos-Installer.zip", b"Q8B-Install.zip")
         self.assertNotEqual(previous, plan[name])
         (self.release / name).write_bytes(previous)
         release_verify.verify_files(self.release, {name: hashlib.sha256(previous).hexdigest()}, plan)
@@ -230,8 +230,8 @@ class Release(unittest.TestCase):
                 self.roots = self.prepare_native_stage(stage)
                 start += b"BootHealth: accepted" + UUID(legacy_ufs.FULL.partitions()[-1]["guid"]).bytes_le
                 start += b"[Q8BStart] storage=auto\0q8b-ufs-lun\0" if transport == "auto" else b"[Q8BStart] NVMe nsid="
-            files = {"Q8BStart.efi": efi_fixture(start),
-                     "Q8BFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
+            files = {"QcomMacosStart.efi": efi_fixture(start),
+                     "QcomMacosFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
                      "DarwinBoot.efi": efi_fixture(b"DARWINBOOT"),
                      "usb.cpio.gz": initramfs(b"cannot clear standalone boot counter"), **usb}
             for name, content in files.items():
@@ -471,7 +471,7 @@ esac
         variables = "".join(f"(bootloader) {k}: {v}\n" for k, v in self.variables.items())
         self.log.write_text("")
         env = dict(os.environ, PATH=str(self.package) + os.pathsep + os.environ["PATH"],
-                   Q8B_PYTHON=sys.executable, FASTBOOT_BIN=str(self.fastboot), ANDROID_SERIAL=serial,
+                   QCOM_MACOS_PYTHON=sys.executable, FASTBOOT_BIN=str(self.fastboot), ANDROID_SERIAL=serial,
                    FB_LOG=str(self.log), FB_VARS=variables + extra, FB_STATUS=status, FB_FAIL=fail,
                    FLASH_CONFIRM="1")
         result = subprocess.run(["bash", self.script, *args], cwd=self.package.parent, env=env,
@@ -493,7 +493,7 @@ esac
             result = self.invoke(*args)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("EFI rescue only", result.stdout)
-            self.assertIn("qcom_macos-radxa_q8b-installer.zip --install --dry-run", result.stdout)
+            self.assertIn("QcomMacos-Installer.zip --install --dry-run", result.stdout)
             self.assertIn("ANDROID_SERIAL=tcp:", result.stdout)
             self.assertEqual(self.calls, [])
         for args in (("--yes", "--dry-run"), ("--dry-run", "--yes"), ("--install",), ("--yes", "efi")):

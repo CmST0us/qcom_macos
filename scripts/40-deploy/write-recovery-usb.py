@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Q8B Recovery USB writer. Run from the repository or an extracted distribution."""
+"""QcomMacos Recovery USB writer. Run from the repository or an extracted distribution."""
 from pathlib import Path
 import sys
 

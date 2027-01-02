@@ -2,22 +2,27 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from functools import partial
 import hashlib
+import json
 import mmap
 from pathlib import Path
 from struct import Struct
 
-from nvme_install import _check_inputs, _data_runs, _open_input, _revision
+from apfs_partition import TEMPLATE_DIGEST
+from artifact_publish import media_writer, publication, write_receipt
+from nvme_install import _check_inputs, _data_runs, _digest, _open_input, _revision
 from recovery_content import CHUNK, INDEX, SYSTEM_BYTES, SystemReader
-from recovery_fat import StreamFile, write_image
-from recovery_usb import NVME_TARGET, UNIVERSAL_TARGET, UFS_LOADER_MARKERS, media_magic
+from recovery_fat import SECTOR, StreamFile, write_image
+from recovery_usb import (LOADER, MANIFEST, NVME_TARGET, SUMS, UNIVERSAL_TARGET, UFS_LOADER_MARKERS,
+                          WIRED_UFS_MARKERS, media_magic)
+from release_names import RECOVERY_IMAGES, previous_names
 from shngroot import IMAGE_SHA256
 from ufs_layout import BLOCK, EFI_BLOCKS, LAYOUT_VERSION
 from ufs_sparse import CHUNK as FILE_BYTES
 
 
-LOADER = "EFI/BOOT/BOOTAA64.EFI"
 SYSTEM_INDEX_SHA256 = "043253b8efad44296ed65cfe0b53cdc0a0363c82f80e0376470b35d08ef67178"
 BOOT_BYTES = EFI_BLOCKS * BLOCK
 INDEX_BYTES = (SYSTEM_BYTES + CHUNK - 1) // CHUNK * 32
@@ -32,6 +37,30 @@ RUNTIME_ENTRY = Struct("<Q32s")
 SLOT_INDEX = Struct("<8sQ32s32s")
 UFS_REQUIREMENT = ("--require-ufs needs a current universal single-slot ESP, UFS-capable Recovery firmware "
                    "and, for installation, a current on-board Data creation runtime (--runtime)")
+
+
+@dataclass(frozen=True)
+class RuntimeExtent:
+    """A runtime file stored in a verified input, optionally pinned by its embedded entry."""
+
+    path: Path
+    offset: int
+    size: int
+    digest: bytes | None = None
+
+
+def check_runtime(metadata):
+    if (not isinstance(metadata, dict) or metadata.get("format") != "q8b-recovery-runtime-v1"
+            or metadata.get("system_build") != "26C5035r" or metadata.get("board") != "Radxa Dragon Q8B"
+            or metadata.get("template_sha256") != TEMPLATE_DIGEST or not isinstance(metadata.get("files"), dict)
+            or set(metadata["files"]) != set(RUNTIME_FILES)):
+        raise ValueError("Incompatible Recovery runtime")
+
+
+def sha(path):
+    revision = _revision(path)
+    with _open_input(path, revision) as stream:
+        return _digest(stream, revision[2])
 
 
 def _separate(output: Path, paths: Iterable[Path]) -> None:
@@ -60,14 +89,14 @@ def _extents(data, blocks, revision):
     return ranges
 
 
-def _boot(source, revision, start, length, digests=None):
+def _read_range(source, revision, start, length, digests=None):
     with _open_input(source, revision) as stream:
         stream.seek(start)
         for offset in range(0, length, CHUNK):
             size = min(CHUNK, length - offset)
             chunk = stream.read(size)
             if len(chunk) != size:
-                raise ValueError("Truncated boot image")
+                raise ValueError(f"Truncated Recovery payload: {source.name}")
             if digests is not None:
                 digests.extend(hashlib.sha256(chunk).digest())
             yield chunk
@@ -92,7 +121,7 @@ def _add_update(add_stream, pins, boot, revision, slots):
                               bytes.fromhex(pins["Q8B/BOOT.IDX"]))
 
     # FAT chains cannot overlap. Stream the verified extent directly into its own chain.
-    add_stream("Q8B/UPDATE.BIN", SLOT_BYTES, partial(_boot, boot, revision, start, SLOT_BYTES))
+    add_stream("Q8B/UPDATE.BIN", SLOT_BYTES, partial(_read_range, boot, revision, start, SLOT_BYTES))
     add_stream("Q8B/SLOTS.IDX", SLOT_INDEX.size, index)
 
 
@@ -115,20 +144,36 @@ def _system_file(chunks, start, length):
         yield contents
 
 
-def _payload_digest(path, revision, markers=()):
+def _payload_digest(path, revision, markers=(), *, start=0, size=None):
     """Check capability markers in the same file used for the payload pin."""
+    if size is None:
+        size = revision[2]
     with _open_input(path, revision) as stream:
-        if not markers or not revision[2]:
-            return hashlib.file_digest(stream, "sha256").digest(), False
+        if not markers or not size:
+            stream.seek(start)
+            return bytes.fromhex(_digest(stream, size)), False
         with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            return hashlib.sha256(data).digest(), all(data.find(marker) >= 0 for marker in markers)
+            end = start + size
+            with memoryview(data)[start:end] as payload:
+                return hashlib.sha256(payload).digest(), all(data.find(marker, start, end) >= 0 for marker in markers)
+
+
+def make_minimal(output: Path, *, loader: Path, require_ufs: bool = False) -> dict:
+    digest, wired_ufs = _payload_digest(loader, _revision(loader), WIRED_UFS_MARKERS)
+    if require_ufs and not wired_ufs:
+        raise ValueError("The minimal disk requires a UFS-capable TCP4 receiver")
+    info = write_image(output, {LOADER: loader})
+    info["pins"] = {LOADER: digest.hex()}
+    info["installation_target"] = UNIVERSAL_TARGET if wired_ufs else NVME_TARGET
+    return info
 
 
 def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
                data: Path | None = None, data_blocks: int = 0, expected_sha256: str = IMAGE_SHA256,
-               repair_only: bool = False, runtime: dict[str, Path] | None = None,
+               repair_only: bool = False, runtime: dict[str, Path | RuntimeExtent] | None = None,
                verified_inputs: dict | None = None, slots: dict | None = None,
-               ufs_esp: bool = False, require_ufs: bool = False) -> dict:
+               ufs_esp: bool = False, require_ufs: bool = False, index: dict | None = None,
+               index_only: bool = False) -> dict:
     """Build a full disk or a smaller same-version repair disk.
 
     Consume the source once in insertion order, including the last generator
@@ -168,7 +213,7 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
 
         files[name] = StreamFile(size, pinned)
 
-    add_stream("Q8B/BOOT.IMG", BOOT_BYTES, partial(_boot, boot, inputs[boot], 0, BOOT_BYTES, boot_index))
+    add_stream("Q8B/BOOT.IMG", BOOT_BYTES, partial(_read_range, boot, inputs[boot], 0, BOOT_BYTES, boot_index))
     add_stream("Q8B/BOOT.IDX", BOOT_BYTES // CHUNK * 32, lambda: (bytes(boot_index),))
     if slots is not None:
         _add_update(add_stream, pins, boot, inputs[boot], slots)
@@ -186,25 +231,30 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
             raise ValueError("Incomplete board-side Recovery runtime")
         for name in RUNTIME_FILES:
             source = runtime[name]
-            inputs[source] = _revision(source)
-            length = inputs[source][2]
-            if not 0 < length <= 256 << 20:
+            if isinstance(source, Path):
+                inputs[source] = _revision(source)
+                source = RuntimeExtent(source, 0, inputs[source][2])
+            revision = inputs[source.path]
+            if not 0 < source.size <= 256 << 20 or not 0 <= source.offset <= revision[2] - source.size:
                 raise ValueError(f"Invalid Recovery runtime length: {name}")
-            if universal and name == "KERNEL.BIN":
-                digest, universal = _payload_digest(source, inputs[source], (b"q8b-ufs-lun",))
+            markers = (b"q8b-ufs-lun",) if universal and name == "KERNEL.BIN" else ()
+            digest, supported = _payload_digest(source.path, revision, markers, start=source.offset, size=source.size)
+            if source.digest is not None and digest != source.digest:
+                raise ValueError(f"Recovery runtime digest mismatch: {name}")
+            if markers:
+                universal = supported
                 if require_ufs and not universal:
                     raise ValueError(UFS_REQUIREMENT)
-            else:
-                digest, _ = _payload_digest(source, inputs[source])
-            data_index.extend(RUNTIME_ENTRY.pack(length, digest))
-            files["RUNTIME/" + name] = source
+            data_index.extend(RUNTIME_ENTRY.pack(source.size, digest))
+            read = partial(_read_range, source.path, revision, source.offset, source.size)
+            files["RUNTIME/" + name] = StreamFile(source.size, read)
             pins["RUNTIME/" + name] = digest.hex()
         files["RUNTIME/FILES.IDX"] = bytes(data_index)
         pins["RUNTIME/FILES.IDX"] = hashlib.sha256(data_index).hexdigest()
 
     target = UNIVERSAL_TARGET if universal else NVME_TARGET
     magic = media_magic(target, slots=slots is not None)
-    index_only = repair_only and system.name == INDEX
+    index_only = repair_only and (index_only or system.name == INDEX)
     if index_only:
         inputs[system] = _revision(system, INDEX_BYTES)
         system_index = system.read_bytes()
@@ -212,7 +262,7 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
             raise ValueError("Wrong system release index")
         files["Q8B/" + INDEX] = system_index
     else:
-        reader = SystemReader(system, expected_sha256=expected_sha256, size=SYSTEM_BYTES)
+        reader = SystemReader(system, expected_sha256=expected_sha256, size=SYSTEM_BYTES, index=index)
         chunks = reader.iter_chunks()
         if not repair_only:
             for offset in range(0, SYSTEM_BYTES, FILE_BYTES):
@@ -267,3 +317,32 @@ def make_image(output: Path, *, loader: Path, boot: Path, system: Path,
     finally:
         if not index_only:
             chunks.close()
+
+
+def publish(kind, out, build_image, *, inputs, system=None, runtime=None, data_blocks=0):
+    """Publish an image and its receipts together, after the final input checks."""
+    sources = [*inputs, system] if system is not None else inputs
+    destination = out.resolve()
+    if out.is_symlink() or any(path.resolve().is_relative_to(destination) for path in sources):
+        raise ValueError("Choose a separate Recovery destination")
+    name = RECOVERY_IMAGES[kind]
+    retired = previous_names((name,))
+    with media_writer(out), publication(out, commit_last=(MANIFEST, SUMS), optional=retired) as staged:
+        image = staged / name
+        info = build_image(image)
+        digest = sha(image)
+        mode = "on-board" if runtime is not None else "prebuilt" if data_blocks else "none"
+        metadata = dict(format="q8b-recovery-disk-v1", board="Radxa Dragon Q8B", system_build="26C5035r",
+                        layout_version=LAYOUT_VERSION, kind=kind, logical_sector_bytes=SECTOR,
+                        data_mode=mode, data_bytes=data_blocks * BLOCK, firmware_sha256=info["pins"][LOADER],
+                        image=name, sha256=digest, **info)
+        if kind != "minimal":
+            metadata.update(system_sha256=IMAGE_SHA256, system_index_sha256=SYSTEM_INDEX_SHA256,
+                            boot_sha256=info["pins"]["Q8B/BOOT.IMG"])
+        if runtime is not None:
+            metadata["runtime"] = runtime
+        manifest = json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        write_receipt(staged / MANIFEST, manifest)
+        write_receipt(staged / SUMS, f"{digest}  {name}\n{sha(staged / MANIFEST)}  {MANIFEST}\n")
+        _check_inputs(inputs)
+    return metadata

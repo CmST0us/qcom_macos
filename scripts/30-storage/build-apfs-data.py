@@ -354,7 +354,7 @@ def _produce(dest, data_bytes=None):
     blocks = _data_blocks(data_bytes)
     if os.geteuid() != 0 or sys.platform != "darwin":
         raise ValueError("The template copy requires macOS filesystem ownership privileges")
-    work = Path(tempfile.mkdtemp(prefix="q8b-apfs-")).resolve()
+    work = Path(tempfile.mkdtemp(prefix="qcom-macos-apfs-")).resolve()
     raw = work / "partition.raw"
     system = work / "system"
     mount = work / "mount"

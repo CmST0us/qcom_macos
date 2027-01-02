@@ -1,5 +1,5 @@
-#ifndef Q8B_NVME_PLAN_H
-#define Q8B_NVME_PLAN_H
+#ifndef QCOM_MACOS_NVME_PLAN_H
+#define QCOM_MACOS_NVME_PLAN_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -40,7 +40,7 @@ _Static_assert(sizeof(struct nvme_plan_header_v2) == 72 &&
 _Static_assert(sizeof(struct nvme_part) == 48 && offsetof(struct nvme_part, sha) == 16,
                "NVMe plan entry ABI");
 
-enum { NVME_PLAN_INSTALL = 1, NVME_PLAN_UPDATE = 2, NVME_PLAN_REPAIR = 3 };
+enum { NVME_PLAN_INSTALL = 1, NVME_PLAN_UPDATE = 2, NVME_PLAN_REPAIR = 3, NVME_PLAN_RESET = 4 };
 enum { NVME_PLAN_UFS = 1, NVME_PLAN_NVME = 2, NVME_PLAN_LAYOUT = 3 };
 enum { NVME_PLAN_CHECK = 2, NVME_PLAN_WRITE = 3, NVME_PLAN_ZERO = 4 };
 enum { NVME_PLAN_BLOCK = 4096, NVME_PLAN_CHUNK_BLOCKS = NVME_CHUNK / NVME_PLAN_BLOCK };
@@ -81,22 +81,22 @@ static inline int nvme_plan_records(const struct nvme_part *parts, uint32_t coun
      * Neither the original LU capacity nor its Data length is a wire limit. */
     enum {
         align_blocks = (1u << 20) / NVME_PLAN_BLOCK,
-        root_parts = (Q8B_ROOT_BLOCKS + NVME_PLAN_CHUNK_BLOCKS - 1) / NVME_PLAN_CHUNK_BLOCKS
+        root_parts = (QCOM_MACOS_ROOT_BLOCKS + NVME_PLAN_CHUNK_BLOCKS - 1) / NVME_PLAN_CHUNK_BLOCKS
     };
     if (!parts || (sector_size != 512 && sector_size != NVME_PLAN_BLOCK) ||
         sector_count > UINT64_MAX / sector_size || count > NVME_PART_MAX || commit >= count) return 0;
 
     const uint32_t scale = NVME_PLAN_BLOCK / sector_size;
     const uint32_t sectors_per_mib = align_blocks * scale;
-    const uint32_t efi_blocks = q8b_full[Q8B_EFI].blocks_4k;
+    const uint32_t efi_blocks = qcom_macos_full[QCOM_MACOS_EFI].blocks_4k;
     const uint32_t efi_parts = (efi_blocks + NVME_PLAN_CHUNK_BLOCKS - 1) / NVME_PLAN_CHUNK_BLOCKS;
-    const uint64_t efi_lba = (uint64_t)q8b_full[Q8B_EFI].first_4k * scale;
-    const uint64_t root_lba = (uint64_t)q8b_full[Q8B_SYSTEM].first_4k * scale;
-    const uint64_t data_lba = (uint64_t)q8b_full[Q8B_DATA].first_4k * scale;
+    const uint64_t efi_lba = (uint64_t)qcom_macos_full[QCOM_MACOS_EFI].first_4k * scale;
+    const uint64_t root_lba = (uint64_t)qcom_macos_full[QCOM_MACOS_SYSTEM].first_4k * scale;
+    const uint64_t data_lba = (uint64_t)qcom_macos_full[QCOM_MACOS_DATA].first_4k * scale;
     /* Round down for the log and 1 MiB reserve. GPT ends at the physical tail. */
     const uint64_t aligned = sector_count / sectors_per_mib * align_blocks;
-    const uint32_t reserve = q8b_full[Q8B_LOG].blocks_4k + align_blocks;
-    if (aligned <= q8b_full[Q8B_DATA].first_4k + reserve || (v2 && aligned > (UINT64_C(1) << 32)))
+    const uint32_t reserve = qcom_macos_full[QCOM_MACOS_LOG].blocks_4k + align_blocks;
+    if (aligned <= qcom_macos_full[QCOM_MACOS_DATA].first_4k + reserve || (v2 && aligned > (UINT64_C(1) << 32)))
         return 0;
     const uint64_t log_lba = (aligned - reserve) * scale;
     const uint32_t backup_size = BOOT_GPT_BYTES + sector_size;
@@ -132,7 +132,7 @@ static inline int nvme_plan_records(const struct nvme_part *parts, uint32_t coun
     }
     if (!update && (!nvme_plan_exact(parts + count - 2, backup, backup_size, NVME_PLAN_WRITE) ||
                     !nvme_plan_exact(parts + count - 1, 0, primary_size, NVME_PLAN_WRITE))) return 0;
-    return nvme_plan_image(parts + (update ? 2 : 0), root_lba, Q8B_ROOT_BLOCKS, scale, update) &&
+    return nvme_plan_image(parts + (update ? 2 : 0), root_lba, QCOM_MACOS_ROOT_BLOCKS, scale, update) &&
            nvme_plan_image(parts + commit, efi_lba, efi_blocks, scale, 0);
 }
 
@@ -154,7 +154,7 @@ static inline int nvme_plan_v2_valid(const struct nvme_plan_header_v2 *header,
         (medium != NVME_PLAN_UFS && medium != NVME_PLAN_NVME) ||
         (medium == NVME_PLAN_UFS && (sector_size != NVME_PLAN_BLOCK || sector_count > (UINT64_C(1) << 32))) ||
         (header->mode != NVME_PLAN_INSTALL && header->mode != NVME_PLAN_UPDATE &&
-         header->mode != NVME_PLAN_REPAIR)) return 0;
+         header->mode != NVME_PLAN_REPAIR && header->mode != NVME_PLAN_RESET)) return 0;
     if (!boot_log_equal(header->magic, "Q8BINS02", sizeof(header->magic))) return 0;
     return nvme_plan_records(parts, header->count, header->commit, sector_size, sector_count,
                              header->mode != NVME_PLAN_INSTALL, 1);

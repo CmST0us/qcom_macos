@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 with patch.object(sys, "path", [str(HERE.parent / "lib"), str(HERE), *sys.path]):
     import cable_edl
     from nvme_layout import NvmeLayout
-    import q8b_edl
+    import qcom_macos_edl
     import recovery_content
     import recovery_usb
     import storage_edl
@@ -66,7 +67,7 @@ class StorageEdlTests(unittest.TestCase):
                          location=None, progress=None)
         stack.enter_context(patch.object(runpy, "run_path", side_effect=AssertionError("source-tree lookup")))
         stack.enter_context(patch.object(subprocess, "Popen", side_effect=AssertionError("real command")))
-        stack.enter_context(patch.multiple(q8b_edl, _LOCK=base / "lock", _run=self.command,
+        stack.enter_context(patch.multiple(qcom_macos_edl, _LOCK=base / "lock", _run=self.command,
                                            _usb_devices=lambda: self.devices))
 
     def select(self, storage, sector, *, count=None):
@@ -102,6 +103,24 @@ class StorageEdlTests(unittest.TestCase):
         self.disk.load(self.system, self.root)
         self.disk.load(self.store, superblock(self.layout.data_pages))
 
+    def installed_for_reset(self, marker=None):
+        self.installed()
+        self.disk.load(self.txn, bytes(BLOCK))
+        # Root and EFI occupy clusters 2 and 3. EFI/Q8B spans clusters 4 and 6.
+        esp = bytearray(11 * BLOCK)
+        struct.pack_into("<HBHB", esp, 11, 512, 8, 32, 2)
+        struct.pack_into("<IIHHI", esp, 32, BATCH // 512, 8, 0, 0, 2)
+        esp[82:90] = b"FAT32   "
+        esp[510:512] = b"\x55\xaa"
+        for table in (4 * BLOCK, 5 * BLOCK):
+            struct.pack_into("<5I", esp, table + 8, 0x0fffffff, 0x0fffffff, 6, 0, 0x0fffffff)
+        struct.pack_into("<11sB14xH", esp, 6 * BLOCK, b"EFI        ", 0x10, 3)
+        struct.pack_into("<11sB14xH", esp, 7 * BLOCK, b"Q8B        ", 0x10, 4)
+        esp[8 * BLOCK:9 * BLOCK:32] = b"\xe5" * (BLOCK // 32)
+        if marker:
+            struct.pack_into("<11sB", esp, 10 * BLOCK, marker, 0x20)
+        self.disk.load(self.efi_lba, bytes(esp))
+
     def command(self, args, timeout, *, pass_fds):
         prefix = [self.args["edl"], "--loader", self.args["loader"], "--memory", self.memory]
         if self.storage == "nvme":
@@ -125,7 +144,7 @@ class StorageEdlTests(unittest.TestCase):
             self.reads.append((lba, count * sector))
             path.write_bytes(self.disk.get(lba, count))
             events.extend([f"ReadToStream: LUN0, Slot: 0, FirstSector: {lba}, LastSector: {lba + count - 1}, "
-                           f"SectorSize: {sector}", q8b_edl._READ_RAW, q8b_edl._READ_ACK])
+                           f"SectorSize: {sector}", qcom_macos_edl._READ_RAW, qcom_macos_edl._READ_ACK])
         else:
             self.assertEqual(op, "write-sector")
             self.assertIn(int(params[0].name), pass_fds)
@@ -138,7 +157,7 @@ class StorageEdlTests(unittest.TestCase):
                 self.after_write(lba)
             events.extend([f"PROGRAM (from stream): LUN0, Slot: 0, StartSector: {lba}, numSectorsForXml: {count}, "
                            f"TotalBytesToStream: {len(payload)}, SectorSize: {sector}, File: input",
-                           q8b_edl._WRITE_RAW, q8b_edl._WRITE_ACK])
+                           qcom_macos_edl._WRITE_RAW, qcom_macos_edl._WRITE_ACK])
         self.assertLessEqual(lba + count, self.layout.sector_count)
         return "".join(f"[DEBUG] {line}\n" for line in events).encode()
 
@@ -205,7 +224,7 @@ class StorageEdlTests(unittest.TestCase):
     def test_reset_failure_is_reported_after_readback(self):
         self.select("ufs", BLOCK)
         self.reset_reply = b"Reset command NACKed"
-        with self.assertRaisesRegex(q8b_edl.FirehoseError, "reset failed"):
+        with self.assertRaisesRegex(qcom_macos_edl.FirehoseError, "reset failed"):
             storage_edl.bootstrap("ufs", **self.args)
         self.assertEqual(self.resets, 1)
         self.assertFalse(list(self.work.iterdir()))
@@ -228,7 +247,7 @@ class StorageEdlTests(unittest.TestCase):
 
     def test_pending_first_boot_keeps_its_efi_until_recovery_finishes(self):
         for storage, sector in MEDIA:
-            for action in ("update", "repair"):
+            for action in ("update", "repair", "reset"):
                 with self.subTest(storage=storage, sector=sector, action=action):
                     self.select(storage, sector)
                     self.installed()
@@ -236,6 +255,60 @@ class StorageEdlTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Recovery pending"):
                         self.deploy(action)
                     self.assertEqual((self.writes, self.resets), ([], 0))
+
+    def test_factory_reset_reuses_system_and_only_publishes_efi(self):
+        self.reader.source.unlink()
+        for storage, sector in MEDIA:
+            with self.subTest(storage=storage, sector=sector):
+                self.select(storage, sector)
+                self.installed_for_reset()
+                before = self.disk.get(self.txn, 2 * self.scale)
+                result = self.deploy("reset")
+                self.assertEqual((result["action"], result["written_bytes"]), ("reset", BATCH))
+                self.assertEqual(self.writes, [(self.efi_lba, BATCH)])
+                self.assertEqual(self.disk.get(self.efi_lba, BATCH // sector), self.efi)
+                self.assertEqual(self.disk.get(self.txn, 2 * self.scale), before)
+                self.assertIn((self.system + BATCH // sector, len(self.root) - BATCH), self.reads)
+                self.assertEqual(self.resets, 1)
+
+    def test_factory_reset_requires_single_slot_and_empty_transaction(self):
+        for marker in (b"STATE0  BIN", b"STATE1  BIN", b"SLOT0   BIN", b"SLOT1   BIN"):
+            with self.subTest(marker=marker):
+                self.select("nvme", 512)
+                self.installed_for_reset(marker)
+                with self.assertRaisesRegex(ValueError, "A/B"):
+                    self.deploy("reset")
+                self.assertEqual((self.writes, self.resets), ([], 0))
+                self.assertFalse(any(lba >= self.efi_lba and lba < self.system and size > BLOCK
+                                     for lba, size in self.reads))
+        for area in ("main", "tail", "system", "store", "esp", "txn"):
+            with self.subTest(area=area):
+                self.select("ufs", BLOCK)
+                self.installed_for_reset()
+                lba = dict(main=0, tail=self.tail, system=self.system + BATCH // BLOCK,
+                           store=self.store, esp=self.efi_lba, txn=self.txn)[area]
+                self.disk.load(lba, bytes(BLOCK - 1) + b"!")
+                with self.assertRaises(ValueError):
+                    self.deploy("reset")
+                self.assertEqual((self.writes, self.resets), ([], 0))
+
+    def test_factory_reset_rechecks_guard_before_writing_and_before_reboot(self):
+        for changed_during in ("system", "efi"):
+            with self.subTest(changed_during=changed_during):
+                self.select("nvme", BLOCK)
+                self.installed_for_reset()
+                self.args["progress"] = None
+                if changed_during == "system":
+                    def interrupt(message):
+                        if "System 2/" in message:
+                            self.disk.load(self.txn, b"!" * BLOCK)
+                    self.args["progress"] = interrupt
+                else:
+                    self.after_write = lambda _: self.disk.load(self.txn, b"!" * BLOCK)
+                with self.assertRaisesRegex(ValueError, "changed during reset"):
+                    self.deploy("reset")
+                self.assertEqual(self.writes, [] if changed_during == "system" else [(self.efi_lba, BATCH)])
+                self.assertEqual(self.resets, 0)
 
     def test_mismatches_stop_publication_and_reset(self):
         for area in ("main", "tail", "system", "store"):
@@ -264,7 +337,7 @@ class StorageEdlTests(unittest.TestCase):
     def test_dynamic_ufs_requires_lun_zero_and_reprobes_identity(self):
         self.select("ufs", BLOCK)
         for changes in (dict(lun=1), dict(block_size=512), dict(serial_num=0), dict(mem_type="NVMe")):
-            with self.subTest(changes=changes), patch.dict(self.info, changes), self.assertRaises(q8b_edl.FirehoseError):
+            with self.subTest(changes=changes), patch.dict(self.info, changes), self.assertRaises(qcom_macos_edl.FirehoseError):
                 self.deploy("install", self.reader)
         self.installed()
 
@@ -273,7 +346,7 @@ class StorageEdlTests(unittest.TestCase):
                 self.info["serial_num"] += 1
 
         self.args["progress"] = swap
-        with self.assertRaisesRegex(q8b_edl.FirehoseError, "identity changed"):
+        with self.assertRaisesRegex(qcom_macos_edl.FirehoseError, "identity changed"):
             self.deploy("repair")
         self.assertEqual((self.writes, self.resets), ([], 0))
         disk = storage_firehose.Namespace(self.layout, 45)

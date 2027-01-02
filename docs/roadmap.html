@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
-<title>Q8B 主力机路线图 · macOS 27.3</title>
+<title>RadxaQ8B 主力机路线图 · macOS 27.3</title>
 <style>
 :root {
   --ink: var(--foreground, #172337);
@@ -314,6 +314,9 @@ dialog .eBody { font-size:12px }
   .badge { font-size:10px }
   summary { font-size:13px; gap:7px }
 }
+@media(max-width:460px) {
+  .hero h1 em { display:block }
+}
 @media(max-width:355px) {
   .grid .label code,.rounditem code { display:none }
   .mobileSwitch button { font-size:11px }
@@ -335,7 +338,7 @@ dialog .eBody { font-size:12px }
 <body>
 <main id="roadmap">
   <div class="top">
-    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><b>Dragon Q8B</b><span class="divider"></span><span class="model sub">SC8280XP · 16 GiB</span></div>
+    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><b>RadxaQ8B</b><span class="divider"></span><span class="model sub">SC8280XP · 16 GiB</span></div>
     <div class="tools">
       <span class="store" id="store">本地计划</span>
       <button class="btn" id="loadPlan">导入</button>
@@ -346,7 +349,7 @@ dialog .eBody { font-size:12px }
   <header class="hero">
     <div>
       <div class="eyebrow"><span>macOS 27.3 · 26C5035r</span><span>基线 2026.12.31</span><span class="revision mono">GPT v3</span></div>
-      <h1><em>Q8B</em> 主力机路线图</h1>
+      <h1><em>QcomMacos</em> 主力机路线图</h1>
       <p class="lead" id="lead"><strong>Q8B 拔除 UFS 后已从 NVMe 独立启动。</strong>SN530 上已完成板端建账、冷启动密码登录和 32 MiB 文件校验。接下来复验系统盘恢复和实体键鼠独立登录。</p>
       <div class="stats"><span>新增验收 <b id="tally"></b></span><span class="meter"><i id="progress"></i></span><button id="baseline" class="textlink">查看已有成果 ↗</button></div>
     </div>
@@ -449,10 +452,10 @@ const evidence = {
   boot: {
     title: "UFS 与 NVMe 通用安装和恢复",
     kind: "部分验证",
-    fact: "通用安装器按 UFS 或 J3 实盘容量生成 GPT v3，板端快速格式化 APFS。更新和修复只写 EFI。",
+    fact: "QcomMacos Installer 统一安装、固件维护、制盘与重置。UFS 和 J3 按实盘容量动态分区，板端快速格式化 Data。",
     gap: "V2 仍需在实体盘完成空盘首装、板端建账、EFI 修复与保留 Data 更新。",
     command: "./unixnu build release\n./unixnu install --storage ufs --transport cable --dry-run",
-    result: "已构建一套安装 ZIP、压缩系统和三种 USB 介质。macOS 和断网 Linux 均通过独立预演。此前真机上，原容量 UFS 通过 USB-C 完成板端制卷和正式启动，SN530 通过旧版有线安装并独立冷启。",
+    result: "Installer 在 macOS 和断网 Linux 独立运行。三种维护盘与三个 EFI 导出均经核对。历史实测覆盖 UFS 线刷、SN530 有线安装和独立冷启。",
     refs: ["双介质发行包|./milestones.md#双介质通用安装包与动态分区", "UFS 真机线刷|./milestones.md#ufs-正式-usb-c-线刷", "GPT v3 真机首装|./milestones.md#gpt-v3-真机首装与冷启动登录", "GPT v2 空盘实测|./milestones.md#空盘首次安装", "发布与救援操作|../README.md", "发布包核验|../scripts/lib/storage_kit.py"]
   },
   counter: {
@@ -462,7 +465,7 @@ const evidence = {
     gap: "装机时使用串口观察和输入。还需断开调试连接，连续 10 次冷启，在同一账户下用实体键鼠登录。",
     command: "make verify-resident-capture READBACK_CAPTURE=build/commissioning/readback-2 PREVIOUS_CAPTURE=build/commissioning/readback-1 CAPTURE_EXPECT=resume",
     result: "GPT v3 装机版 0f6b32f0 → 0f6b32f1，分别在上电后 52.04 秒和 33.95 秒收到回执。第二轮接受前一轮回执，原生卷身份一致，两轮写错误均为零。",
-    refs: ["引导计数|../firmware/loader/q8b_start.c", "内核回执|../board/package/Q8BBootHealth.h", "连续启动|../scripts/50-verify/verify-resident-capture.py", "启动模型|../specs/tla/BootPipelineLifecycle.tla"]
+    refs: ["引导计数|../firmware/loader/qcom_macos_start.c", "内核回执|../board/package/QcomMacosBootHealth.h", "连续启动|../scripts/50-verify/verify-resident-capture.py", "启动模型|../specs/tla/BootPipelineLifecycle.tla"]
   },
   rollback: {
     title: "升级中断与版本回退已在虚拟盘复现", kind: "部分验证",
@@ -485,32 +488,32 @@ const evidence = {
     title: "板端建账、Secure Token 与改密", kind: "部分验证",
     fact: "已在板端完成建账和首次设密。NVMe 装机版修正了用户认证请求误计入设备失败次数的问题。同卷冷启动后用密码进入 Finder，UID 501，Secure Token 已启用。",
     gap: "继续核对管理员授权弹窗、改密与登录钥匙串，并跟踪高写入量下的 NVMe 失联。独立用户密钥袋与 FileVault 仍需验证。",
-    command: "python3 -I -B ./out/install/q8b-macos27/qcom_macos-radxa_q8b-installer.zip install --storage ufs --dry-run\npython3 -B scripts/50-verify/test_q8b_keystore_fv.py",
+    command: "python3 -I -B ./out/install/QcomMacos-Installer.zip install --storage ufs --dry-run\npython3 -B scripts/50-verify/test_qcom_macos_keystore_fv.py",
     result: "旧版首次建账交接使设备失败数从 0 升至 4，恢复时升至 5。保卷修复后稳定在 5。新卷 0f3fa677 与 0f3fa678 两轮完成 2 次断电后登录、10 次锁屏解锁、3 次注销重登，设备与目录失败数均为 0。",
-    refs: ["账户锁定实测|./milestones.md#nvme-账户锁定与密钥袋归属","装机诊断|./desktop-graphics-session.md#nvme-登录诊断","GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","板端制卷首装|../scripts/lib/storage_kit.py","KeyStore FV 服务|../board/package/Q8BKeyStoreEvents.cpp","GPT v2 改密实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_q8b_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
+    refs: ["账户锁定实测|./milestones.md#nvme-账户锁定与密钥袋归属","装机诊断|./desktop-graphics-session.md#nvme-登录诊断","GPT v3 建账与登录|./milestones.md#gpt-v3-真机首装与冷启动登录","板端制卷首装|../scripts/lib/storage_kit.py","KeyStore FV 服务|../board/package/QcomMacosKeyStoreEvents.cpp","GPT v2 改密实测|./milestones.md#板端原生设置助理首次建账secure-token-与改密2026-12-30上海时间","单测回归|../scripts/50-verify/test_qcom_macos_keystore_fv.py","Apple 安全令牌|https://support.apple.com/zh-cn/guide/deployment/dep24dbdcf9e/web"]
   },
   lan: {
     title: "NVMe 装机版登录前自动连接千兆有线网络", kind: "真机通过",
     fact: "TC9563 端口 1 在同一镜像两次 UEFI 冷启动后自动获得租约并成为 IPv4 主接口。六次绑定 DNS 和 HTTP 正文检查均通过，Wi-Fi 未关联。",
     gap: "AX210 同时在线的两轮冷启动中，端口 1 有千兆链路和租约，独立联网检查停在 DNS。待核对解析响应、日常发布镜像、端口 0 接线及长时间双向吞吐。",
-    refs: ["构建与串口验收|./ethernet-wifi-bluetooth.md","有线服务|../board/runtime/q8b_radio_net.c","驱动|../board/package/Q8BLan.cpp","实测记录|./milestones.md#nvme-常驻系统登录前有线联网"],
-    command: 'python3.13 -B scripts/40-deploy/resident-uart-console.py --port "$Q8B_UART" --output out/reports/nvme-wired',
+    refs: ["构建与串口验收|./ethernet-wifi-bluetooth.md","有线服务|../board/runtime/qcom_macos_radio_net.c","驱动|../board/package/RadxaQ8BLan.cpp","实测记录|./milestones.md#nvme-常驻系统登录前有线联网"],
+    command: 'python3.13 -B scripts/40-deploy/resident-uart-console.py --port "$RADXA_Q8B_UART" --output out/reports/nvme-wired',
     result: "0f385e6c 和 0f385e6d 分别完成 2 次和 4 次在线检查。每次均为 primary=1、http=200、content=1、errors=0。"
   },
   wifi: {
     title: "AX210 原生扫描、连接和登录前自动重连", kind: "部分验证",
     fact: "NVMe 装机版从控制中心加入 5 GHz WPA2 个人网络。手动连接后验证了无线网关、独立 DNS 和 HTTPS。两轮登录前各完成两次 CoreWLAN 主动扫描和三次无线 DHCP、DNS、HTTP 200 正文校验。",
     gap: "待复验 MT7925 原生选网、忘记后重新加入、拔掉网线的浏览和五次有线无线切换。默认 DNS 随出口切换和正式发布镜像需单独复核。",
-    refs: ["构建与回放|./ethernet-wifi-bluetooth.md#nvme-装机版原生-wi-fi","Wi-Fi 观测|../board/runtime/q8b_radio_cw.m","真机记录|./milestones.md#ax210-原生扫描与自动加入"],
-    command: "./unixnu build nvme-audio-esp --backend host\npython3.13 -B board/scripts/test_q8b_radio.py",
+    refs: ["构建与回放|./ethernet-wifi-bluetooth.md#nvme-装机版原生-wi-fi","Wi-Fi 观测|../board/runtime/qcom_macos_radio_cw.m","真机记录|./milestones.md#ax210-原生扫描与自动加入"],
+    command: "./unixnu build nvme-audio-esp --backend host\npython3.13 -B board/scripts/test_qcom_macos_radio.py",
     result: "0f35b9ab 手动连接信道 64，en0 单次下行约 17.8 Mb/s、上行约 25.3 Mb/s。0f35b9ac 冷启自动连接信道 161。0f38c0bc 和 0f32135b 自动连接信道 64，四次主动扫描各返回 6 项，缓存峰值分别为 27 和 31 条。"
   },
   bt: {
     title: "AX210 已通过系统蓝牙和 BLE 双向读写", kind: "部分验证",
     fact: "UFS 装机版由系统 CoreBluetooth 发现并连接测试 Mac，读出随机值并原样写回。正式版启动时 bluetoothd 已接管 AX210，Wi-Fi 同时自动重连，千兆有线已起链路。",
     gap: "待验收实体键鼠配对、跨启动记忆与自动重连、耳机播放。当前 H4 转发器接收 Command 和 ACL，通话还需补齐语音传输路径。",
-    refs: ["真机记录|./milestones.md#ax210-在-ufs-常驻系统上的蓝牙接管与-ble-读写","中央设备|../board/runtime/q8b_ble_central.m","验收步骤|./ethernet-wifi-bluetooth.md#用-corebluetooth-验证-gatt-双向读写"],
-    command: "make ble-host-peer\n./build/radio/q8b-ble-peer --timeout 180",
+    refs: ["真机记录|./milestones.md#ax210-在-ufs-常驻系统上的蓝牙接管与-ble-读写","中央设备|../board/runtime/qcom_macos_ble_central.m","验收步骤|./ethernet-wifi-bluetooth.md#用-corebluetooth-验证-gatt-双向读写"],
+    command: "make ble-host-peer\n./build/radio/QcomMacosBLEPeer --timeout 180",
     result: "0f689e96 双端通过 16 字节读写并断开。0f6924ab 正式版报告 HCI 13、厂商 2、复位和版本查询各成功 1 次，初始化错误为 0。"
   },
   display: {
@@ -524,7 +527,7 @@ const evidence = {
     title: "系统应用和第三方应用需分测", kind: "代码限制",
     fact: "Finder、计算器、WindowServer 与 Metal 自测有记录。当前 Adreno 客户端按受支持的调用方身份分配角色，普通第三方客户端直接打开设备会被拒绝。",
     gap: "逐个检查浏览器、沟通软件和编辑器的真实渲染与兼容路径。现有构建工作流使用外部 Mac 的 SDK 和签名工具，本机开发能力还需单测。",
-    refs: ["客户端 200–224、1218|../board/package/Q8BAdrenoClient.cpp","Metal 交互 573|./milestones.md","宿主边界 168–171|../README.md"]
+    refs: ["客户端 200–224、1218|../board/package/RadxaQ8BAdrenoClient.cpp","Metal 交互 573|./milestones.md","宿主边界 168–171|../README.md"]
   },
   video: {
     title: "硬件视频回环已通过", kind: "真机通过",
@@ -543,7 +546,7 @@ const evidence = {
     title: "HDMI 音频已随 Safari 视频启动", kind: "部分验证",
     fact: "NVMe 联网装机版将 Q8B HDMI 设为 48 kHz 双声道默认输出。Safari 播放 B 站 HEVC 与 AAC 分轨到 07:32，丢帧 3/13,531。暂停后 DSP 与视频计数同时停止，恢复后每秒约 100 包、30 帧。",
     gap: "需在常驻版验证 HDMI 接收端出声、音画偏差和长时间播放。标准 USB 耳麦、摄像头和移动盘仍需单独实测。",
-    refs: ["Safari 与 HDMI 同机播放|./milestones.md#safari-与-hdmi-同机播放","硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info","USB 主机 136–154|./desktop-graphics-session.md","USB 初始化|../board/package/Q8BUsb.cpp"]
+    refs: ["Safari 与 HDMI 同机播放|./milestones.md#safari-与-hdmi-同机播放","硬件接口|https://docs.radxa.com/dragon/q8b/hardware-use/hardware-info","USB 主机 136–154|./desktop-graphics-session.md","USB 初始化|../board/package/RadxaQ8BUsb.cpp"]
   }
 };
 
@@ -749,7 +752,7 @@ const format = "q8b-daily-1";
 const builtIn = JSON.parse(el("seed").textContent);
 const storeKey = format + "-" + baseline + "-" + (builtIn?.edition || "default");
 const startingNotes = {
-  "OS-1":"V2 发行包已按实盘计算分区，独立 ZIP 和 USB 维护盘共用正式 EFI。待真机执行新版空盘安装、登录和保留 Data 的同版修复。",
+  "OS-1":"统一 Installer 按实盘计算分区，三种 USB 维护盘按需生成。待实机验证新版安装、登录、同版修复和重置。",
   "OS-2":"0f6b32f0 与 0f6b32f1 回执配对通过。还需断开调试连接做 10 次实体键鼠冷启登录。",
   "FS-1":"SN530 上 0f2e0caa → 0f2e0cac → 0f3e4c78 跨断电复核通过。原样本、改名后文件和高偏移内容均匹配，删除结果保留。",
   "FS-4":"SN530 经 ASM1182 已通过 10 次冷启、EFI 更新、密码登录、1 小时 236 轮文件比对及 448 GiB 偏移复核。温度采样在返回 UEFI 后进行。直连拓扑和负载中温度仍待实测。",
@@ -1116,7 +1119,7 @@ function openScope(){
   };
 }
 function help(){
-  popup("如何用这张图排期","Q8B · 使用说明",`
+  popup("如何用这张图排期","RadxaQ8B · 使用说明",`
     <h3>先定刚需，再分工</h3>
     <p>在“使用场景”填入本人每天必须完成的任务。蓝色左边线标记本轮建议。本轮优先完成 USB 救援、持久文件写回、常驻有线和必用软件清单。</p>
     <h3>一块板怎么排</h3>
@@ -1142,7 +1145,7 @@ function download(name,mime,content) {
 function roundBrief() {
   const picks=openRound();
   if (!picks.length) return;
-  const md=["# Q8B 本轮任务","", "项目 qcom_macos · 基线 "+baseline+" · macOS 27.3 26C5035r","",
+  const md=["# RadxaQ8B 本轮任务","", "项目 qcom_macos · 基线 "+baseline+" · macOS 27.3 26C5035r","",
     plan.scenario || "默认场景为固定单屏、有线网络、USB 键鼠及耳麦、中文办公与开发。","",
     "各项可并行准备，单台实机串行使用。每次记录版本、标签、结果和下一步。整盘安装仅针对已获准的专用目标。",""];
   for (const t of picks) {
@@ -1152,7 +1155,7 @@ function roundBrief() {
       ...t.checks.map((line,i)=>"- ["+(r.checks[i]?"x":" ")+"] "+line),"",
       "参考 "+t.refs.flatMap(k=>evidence[k].refs).map(item=>item.split("|")[0]).join("、"),"",r.note,"");
   }
-  download("Q8B-本轮任务.md","text/markdown;charset=utf-8",md.join("\n"));
+  download("RadxaQ8B-本轮任务.md","text/markdown;charset=utf-8",md.join("\n"));
 }
 function exportMenu() {
   popup("导出计划","离线保存与分工",`
@@ -1163,14 +1166,14 @@ function exportMenu() {
   el("mdOut").onclick=()=>{dialog.close();roundBrief();};
   el("jsonOut").onclick=()=>{
     dialog.close();
-    download("Q8B-排期.json","application/json;charset=utf-8",JSON.stringify(plan,null,2));
+    download("RadxaQ8B-排期.json","application/json;charset=utf-8",JSON.stringify(plan,null,2));
   };
   el("htmlOut").onclick=()=>{
     const clone=template.cloneNode(true);
     const instance={...plan,edition:Date.now().toString(36)};
     clone.querySelector("#seed").textContent=JSON.stringify(instance).replaceAll("<","\\u003c");
     dialog.close();
-    download("Q8B-主力机路线图.html","text/html;charset=utf-8","<!doctype html>\n"+clone.outerHTML);
+    download("RadxaQ8B-主力机路线图.html","text/html;charset=utf-8","<!doctype html>\n"+clone.outerHTML);
   };
 }
 async function readFile(e) {

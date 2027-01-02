@@ -21,7 +21,7 @@ class RecoveryInstallTests(unittest.TestCase):
         source = config.read_text(encoding="utf-8")
         for name, value in (("UfsPages", (1 << 26) + 3), ("J3Sectors512", (1 << 29) + 1)):
             source = re.sub(rf"{name} = \d+", f"{name} = {value}", source)
-        with tempfile.TemporaryDirectory(prefix="q8b-recovery-capacity-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="qcom-macos-recovery-capacity-") as tmp:
             folder = Path(tmp)
             (folder / config.name).write_text(source, encoding="utf-8")
             with patch.object(tla, "SPECS_DIR", folder):
@@ -30,7 +30,7 @@ class RecoveryInstallTests(unittest.TestCase):
     def test_disabled_protection(self):
         config = tla.SPECS_DIR / "RecoveryInstall.cfg"
         original = config.read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory(prefix="q8b-recovery-config-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="qcom-macos-recovery-config-") as tmp:
             folder = Path(tmp)
             for changed in (original.replace("ExistingData", r"\* ExistingData"),
                             original + "\nCHECK_DEADLOCK FALSE\n"):
@@ -49,7 +49,7 @@ class RecoveryInstallTests(unittest.TestCase):
         if fault == "Swap":
             focus += r' /\ target.bus = "NVMe"'
         mutant = source.replace(before, after).replace("Spec == Init", f"Spec == {focus}")
-        with tempfile.TemporaryDirectory(prefix="q8b-recovery-mutation-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="qcom-macos-recovery-mutation-") as tmp:
             folder = Path(tmp)
             (folder / "RecoveryInstall.tla").write_text(mutant, encoding="utf-8")
             config = tla.SPECS_DIR / "RecoveryInstall.cfg"

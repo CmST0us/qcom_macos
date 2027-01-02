@@ -214,7 +214,7 @@ def check_login_runtime(slot, messages, expected, *, gpu_mode=0, motion=False, r
         raise ValueError("图形组件安装数量与 GPU 模式不符")
     report = re.findall(r"owner Data: GPU addon (\d+) files, (\d+) written, (\d+) same, "
                         r"0 failed \(0\); GPUBundles stage 5, status 0, protected [1-9]\d* \(0\)", messages)
-    renderd = re.search(r"exec: pid [1-9]\d* q8b-renderd\b", messages)
+    renderd = re.search(r"exec: pid [1-9]\d* QcomMacosRender\b", messages)
     if report != rows or bool(renderd) != (gpu_mode != 4):
         raise ValueError("组件保护、挂载或渲染服务启动记录与运行模式不符")
     if h4_userland and (
@@ -223,9 +223,9 @@ def check_login_runtime(slot, messages, expected, *, gpu_mode=0, motion=False, r
     ):
         raise ValueError("缺少 H4 系统蓝牙运行组件 /usr/lib 或 /usr/sbin 联合挂载成功记录")
     if gpu_mode in (3, 4):
-        probes = re.findall(r"exec: pid ([1-9]\d*) q8b-metal-test$", messages, re.M)
+        probes = re.findall(r"exec: pid ([1-9]\d*) QcomMacosMetal$", messages, re.M)
         if len(probes) != 1 or not 1 < int(probes[0]) <= 99999:
-            raise ValueError("缺少唯一的 q8b-metal-test 启动记录")
+            raise ValueError("缺少唯一的 QcomMacosMetal 启动记录")
     label = f"Adreno GPU={gpu_mode}" if gpu_mode else "CPU Metal UFS"
     print(f"[{label}] 运行组件 {files} 项，写入 {written} 项，复用 {same} 项")
 
@@ -342,7 +342,7 @@ def account_status(messages, *, policy=False, configured=False, persistent=False
     # executable match in both events. Ignore the same PID's xpcproxy exit.
     # Count even a record joined to the preceding printk. A trailing "0"
     # without a newline can be the first byte of a truncated 0x100 failure.
-    events = list(re.finditer(r"(exec|exit): pid ([0-9]+) q8b-account\b", messages))
+    events = list(re.finditer(r"(exec|exit): pid ([0-9]+) QcomMacosUser\b", messages))
     if (len(events) != 2 or events[0][1] != "exec" or events[1][1] != "exit"
             or events[0][2] != events[1][2] or not 1 < int(events[0][2]) <= 99999
             or not messages.startswith("\n", events[0].end())):

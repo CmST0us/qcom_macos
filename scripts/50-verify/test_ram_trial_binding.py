@@ -141,7 +141,7 @@ class RamSeedTests(unittest.TestCase):
             self.assertEqual(not errors, identities == [CONFIGURED])
 
     def test_prepared_account_cannot_be_classified_as_new(self):
-        record = "exec: pid 251 q8b-account\nexit: pid 251 q8b-account status "
+        record = "exec: pid 251 QcomMacosUser\nexit: pid 251 QcomMacosUser status "
         check = VERIFY["account_status"]
         self.assertIn("预置管理员、", check(record + "0x1100\n", configured=True, policy=True))
         self.assertNotIn("核验通过", check(record + "0x1100\n", policy=True))

@@ -77,7 +77,7 @@ if [ -n "$ESP_INPUT" ]; then
   ESP_BYTES=$(wc -c < "$ESP_IMG" | tr -d ' ')
   ESP_MIB=$((ESP_BYTES / 1048576))
   if [ "$PROFILE" = adreno-metal ]; then
-    "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$ESP_INPUT" "$ESP_IMG" "$DPU_MODE" "$USB_HOST" "$VIDEO" <<'PY'
+    "${QCOM_MACOS_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$ESP_INPUT" "$ESP_IMG" "$DPU_MODE" "$USB_HOST" "$VIDEO" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -101,11 +101,11 @@ PY
 else
   require_cmd mformat "brew install mtools"
   require_cmd mmd "brew install mtools"
-  Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
+  QCOM_MACOS_START="$BUILD_DIR/firmware/QcomMacosStart.efi"
   DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
   STAGE_DIR="$BUILD_DIR/stage/$STAGE_NAME"
   if [ "$ONESHOT_MODE" = 1 ]; then STAGE_DIR="$BUILD_DIR/data-boot/$PROFILE"; fi
-  [ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
+  [ -f "$QCOM_MACOS_START" ] || die "缺少 $QCOM_MACOS_START，请先运行 build-uefi"
   [ -f "$DARWIN_BOOT" ] || die "缺少 $DARWIN_BOOT，请先运行 build-darwinboot"
   [ -f "$STAGE_DIR/kernel.macho" ] || die "缺少 $STAGE_DIR/kernel.macho，请先运行 stage --profile $PROFILE"
   if [ "$PROFILE" = adreno-metal ]; then verify_qemu_adreno_stage "$STAGE_DIR"; fi
@@ -162,7 +162,7 @@ PY
   dd if=/dev/zero of="$ESP_IMG" bs=1048576 count="$ESP_MIB" status=none
   MTOOLS_SKIP_CHECK=1 mformat -F -i "$ESP_IMG" -v Q8BQEMU ::
   MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Drivers ::/EFI/Q8B
-  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
+  MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QCOM_MACOS_START" ::/EFI/BOOT/BOOTAA64.EFI
   MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$DARWIN_BOOT" ::/EFI/UniXNU/Drivers/DarwinBoot.efi
   if [ "$ONESHOT_MODE" = 1 ]; then
     MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$BUILD_DIR/data-boot/runtime/original.trustcache" ::/EFI/Q8B/kernel.macho.trustcache
@@ -176,10 +176,10 @@ PY
   if [ "$BOOT_MODE" = usb-boot ]; then
     # Exercise the Linux publisher against test files. The simulated ESP has
     # no resident kernel, so a successful DarwinBoot handoff requires RAM I/O.
-    [ "$(uname -s)" = Linux ] || die "请在 Linux 或 Q8B_BACKEND=docker 下运行 qemu-usb-boot"
+    [ "$(uname -s)" = Linux ] || die "请在 Linux 或 QCOM_MACOS_BACKEND=docker 下运行 qemu-usb-boot"
     FB="$FIRMWARE_DIR/fastboot"
     LZ4="$THIRD_PARTY_DIR/lz4/lib"
-    cc -O2 -Wall -Wextra -Werror -DQ8B_BOOT_FIXTURE -I"$LZ4" \
+    cc -O2 -Wall -Wextra -Werror -DQCOM_MACOS_BOOT_FIXTURE -I"$LZ4" \
       "$FB/test_usb_boot.c" "$FB/usb/boot.c" "$FB/boot_image.c" "$LZ4/lz4.c" \
       -lz -o "$QEMU_DIR/test_usb_boot"
     (cd "$QEMU_DIR" && ./test_usb_boot "$STAGE_DIR/kernel.macho")
@@ -367,7 +367,7 @@ cat "$PREBOOT_LOG"
 
 if [[ "$PROFILE" = adreno-metal || ( "$PROFILE" = cpu-metal && "$BOOT_MODE" = auto ) ]]; then
   grep -Fq 'ArgsSource: BOOT_ARGS.TXT' "$PREBOOT_LOG" || die "$PROFILE 未读取常驻引导参数"
-  "${Q8B_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" "$PROFILE" "$ESP_IMG" "$DPU_MODE" "$VIDEO" <<'PY'
+  "${QCOM_MACOS_PYTHON:-python3}" -B - "$SCRIPTS_DIR/lib" "$PREBOOT_LOG" "$PROFILE" "$ESP_IMG" "$DPU_MODE" "$VIDEO" <<'PY'
 import re
 import sys
 from pathlib import Path

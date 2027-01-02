@@ -5,10 +5,10 @@ source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 dry_run=0
 lab=0
 volume=""
-user_name="${Q8B_LAB_USER:-}"
-gib="${Q8B_DATA_GIB:-10}"
-python="${Q8B_PYTHON:-python3.13}"
-dest="${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-data-seed/data.dbr}"
+user_name="${QCOM_MACOS_LAB_USER:-}"
+gib="${QCOM_MACOS_DATA_GIB:-10}"
+python="${QCOM_MACOS_PYTHON:-python3.13}"
+dest="${QCOM_MACOS_DATA_RAMDISK:-${QCOM_MACOS_DL_DIR:-$REPO_ROOT/dl}/q8b-data-seed/data.dbr}"
 original="$dest"
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -60,10 +60,10 @@ PY
   fi
 fi
 if [ -n "$user_name" ]; then
-  Q8B_LAB_USER="$user_name" "$python" -c '
+  QCOM_MACOS_LAB_USER="$user_name" "$python" -c '
 import getpass, json, os
-print(json.dumps(dict(name=os.environ["Q8B_LAB_USER"],
-                      password=os.getenv("Q8B_LAB_PASSWORD") or getpass.getpass())))' |
+print(json.dumps(dict(name=os.environ["QCOM_MACOS_LAB_USER"],
+                      password=os.getenv("QCOM_MACOS_LAB_PASSWORD") or getpass.getpass())))' |
     "${cmd[@]}" --user-stdin
 else
   "${cmd[@]}"

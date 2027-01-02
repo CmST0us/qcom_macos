@@ -138,7 +138,7 @@ def run_tcp(args, before, pages):
     if not args.yes and args.action == "install" and args.data_image is None:
         progress("Local EFI and system verified. A new APFS Data image will be built at installation.")
         return
-    with tempfile.TemporaryDirectory(prefix="q8b-j3-") as folder:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-j3-") as folder:
         data = data_for(args, layout, Path(folder), pages)
         plan = build_plan(layout, fingerprint, args.system, args.esp, data,
                           update=args.action == "update", verified_inputs=before)
@@ -179,7 +179,7 @@ def run(args):
             return
     location = int(args.location, 0) if args.location and sys.platform == "darwin" else args.location
     installer = runpy.run_path(str(Path(__file__).with_name("install-ufs.py")))
-    with tempfile.TemporaryDirectory(prefix="q8b-j3-") as folder:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-j3-") as folder:
         work = Path(folder)
         edl, loader = installer["tools"](ROOT / "docker/vendor", work, loader=args.loader)
         with NvmeFirehose(edl, loader, location=location) as session:

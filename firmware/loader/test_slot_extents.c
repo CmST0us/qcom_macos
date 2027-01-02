@@ -7,14 +7,14 @@
 enum {
     SECTOR = 512, BLOCK = 4096, FAT_SECTORS = 1024, FAT_START = 32,
     DATA = (FAT_START + 2 * FAT_SECTORS) * SECTOR,
-    LIMIT = 2 + (Q8B_SLOT_ESP_BYTES - DATA) / BLOCK,
-    SLOT_CLUSTERS = Q8B_SLOT_BYTES / BLOCK, EOC = 0x0fffffff,
+    LIMIT = 2 + (QCOM_MACOS_SLOT_ESP_BYTES - DATA) / BLOCK,
+    SLOT_CLUSTERS = QCOM_MACOS_SLOT_BYTES / BLOCK, EOC = 0x0fffffff,
     ROOT = 2, EFI = 3, Q8B = 4, BOOT = 5, EXTRA = 6,
     STATE0 = 8, STATE1 = 65536, SLOT0 = LIMIT - SLOT_CLUSTERS, SLOT1 = 4094
 };
 
-static struct q8b_slot_extent_work work;
-static struct q8b_slot_extents out;
+static struct qcom_macos_slot_extent_work work;
+static struct qcom_macos_slot_extents out;
 
 /* Only the reserved sectors, two FATs and five directory blocks exist. */
 static struct medium {
@@ -71,7 +71,7 @@ static void setup(void) {
     put16(boot + 14, FAT_START);
     boot[16] = 2;
     boot[21] = 0xf8;
-    put32(boot + 32, Q8B_SLOT_ESP_BYTES / SECTOR);
+    put32(boot + 32, QCOM_MACOS_SLOT_ESP_BYTES / SECTOR);
     put32(boot + 36, FAT_SECTORS);
     put32(boot + 44, ROOT);
     put16(boot + 48, 1);
@@ -92,10 +92,10 @@ static void setup(void) {
     link_fat(7, 57000);
     link_fat(57000, EOC);
     directory(Q8B, EFI);
-    record(entry(Q8B, 2), "SLOT0   BIN", 32, SLOT0, Q8B_SLOT_BYTES);
+    record(entry(Q8B, 2), "SLOT0   BIN", 32, SLOT0, QCOM_MACOS_SLOT_BYTES);
     record(entry(Q8B, 3), "STATE1  BIN", 32, STATE1, BLOCK);
     record(entry(Q8B, 4), "STATE0  BIN", 32, STATE0, BLOCK);
-    record(entry(Q8B, 5), "SLOT1   BIN", 32, SLOT1, Q8B_SLOT_BYTES);
+    record(entry(Q8B, 5), "SLOT1   BIN", 32, SLOT1, QCOM_MACOS_SLOT_BYTES);
     link_fat(STATE0, EOC);
     link_fat(STATE1, 0x0ffffff8);
     for (unsigned i = 0; i < SLOT_CLUSTERS; ++i) {
@@ -107,7 +107,7 @@ static void setup(void) {
 static int read_sectors(void *ctx, uint32_t sector, uint32_t count, void *buffer) {
     struct medium *m = ctx;
     assert(sector % 8 == 0 && (count == 8 || count == 32));
-    assert(sector <= Q8B_SLOT_ESP_BYTES / SECTOR - count);
+    assert(sector <= QCOM_MACOS_SLOT_ESP_BYTES / SECTOR - count);
     ++m->reads;
     assert(m->reads <= 321);
     m->bytes += count * SECTOR;
@@ -123,11 +123,11 @@ static int read_sectors(void *ctx, uint32_t sector, uint32_t count, void *buffer
 static void probe(int success) {
     disk.reads = disk.bytes = 0;
     memset(&out, 0xff, sizeof out);
-    assert(q8b_slot_extents_probe(read_sectors, &disk, Q8B_SLOT_ESP_BYTES, &work, &out) == success);
+    assert(qcom_macos_slot_extents_probe(read_sectors, &disk, QCOM_MACOS_SLOT_ESP_BYTES, &work, &out) == success);
     if (success) {
         assert(out.state[0] == offset(STATE0) && out.state[1] == offset(STATE1));
         assert(out.payload[0] == offset(SLOT0) && out.payload[1] == offset(SLOT1));
-        assert(out.payload[0] + Q8B_SLOT_BYTES == Q8B_SLOT_ESP_BYTES);
+        assert(out.payload[0] + QCOM_MACOS_SLOT_BYTES == QCOM_MACOS_SLOT_ESP_BYTES);
         assert(disk.reads < 80 && disk.bytes < 1200 * 1024);
     } else {
         assert(!out.state[0] && !out.state[1] && !out.payload[0] && !out.payload[1]);
@@ -146,12 +146,12 @@ static void inputs_and_io(void) {
     disk.fail_at = 0;
     probe(1);
     disk.reads = 0;
-    assert(!q8b_slot_extents_probe(NULL, &disk, Q8B_SLOT_ESP_BYTES, &work, &out));
-    assert(!q8b_slot_extents_probe(read_sectors, &disk, Q8B_SLOT_ESP_BYTES, NULL, &out));
-    assert(!q8b_slot_extents_probe(read_sectors, &disk, Q8B_SLOT_ESP_BYTES, &work, NULL));
-    assert(!q8b_slot_extents_probe(read_sectors, &disk, Q8B_SLOT_ESP_BYTES - BLOCK, &work, &out));
-    assert(!q8b_slot_extents_probe(read_sectors, &disk, Q8B_SLOT_ESP_BYTES + BLOCK, &work, &out));
-    assert(!q8b_slot_extents_probe(read_sectors, &disk, UINT64_MAX, &work, &out));
+    assert(!qcom_macos_slot_extents_probe(NULL, &disk, QCOM_MACOS_SLOT_ESP_BYTES, &work, &out));
+    assert(!qcom_macos_slot_extents_probe(read_sectors, &disk, QCOM_MACOS_SLOT_ESP_BYTES, NULL, &out));
+    assert(!qcom_macos_slot_extents_probe(read_sectors, &disk, QCOM_MACOS_SLOT_ESP_BYTES, &work, NULL));
+    assert(!qcom_macos_slot_extents_probe(read_sectors, &disk, QCOM_MACOS_SLOT_ESP_BYTES - BLOCK, &work, &out));
+    assert(!qcom_macos_slot_extents_probe(read_sectors, &disk, QCOM_MACOS_SLOT_ESP_BYTES + BLOCK, &work, &out));
+    assert(!qcom_macos_slot_extents_probe(read_sectors, &disk, UINT64_MAX, &work, &out));
     assert(!disk.reads);
 }
 
@@ -204,10 +204,10 @@ static void ownership(void) {
     bad_record(Q8B, 3, "STATE1  BIN", 32, LIMIT, BLOCK);
     bad_record(Q8B, 3, "STATE1  BIN", 32, STATE1, BLOCK - 1);
     bad_record(Q8B, 3, "STATE1  BIN", 33, STATE1, BLOCK);
-    bad_record(Q8B, 2, "SLOT0   BIN", 32, SLOT1, Q8B_SLOT_BYTES);
-    bad_record(Q8B, 2, "SLOT0   BIN", 32, SLOT0 + 1, Q8B_SLOT_BYTES);
-    bad_record(Q8B, 2, "SLOT0   BIN", 32, UINT32_MAX, Q8B_SLOT_BYTES);
-    bad_record(Q8B, 5, "SLOT1   BIN", 32, SLOT1, Q8B_SLOT_BYTES + 1);
+    bad_record(Q8B, 2, "SLOT0   BIN", 32, SLOT1, QCOM_MACOS_SLOT_BYTES);
+    bad_record(Q8B, 2, "SLOT0   BIN", 32, SLOT0 + 1, QCOM_MACOS_SLOT_BYTES);
+    bad_record(Q8B, 2, "SLOT0   BIN", 32, UINT32_MAX, QCOM_MACOS_SLOT_BYTES);
+    bad_record(Q8B, 5, "SLOT1   BIN", 32, SLOT1, QCOM_MACOS_SLOT_BYTES + 1);
     bad_record(Q8B, 5, "SLOT1   BIN", 16, SLOT1, 0);
     bad_record(BOOT, 3, "OTHER   BIN", 32, STATE1, 1);
     bad_record(BOOT, 3, "OTHER   BIN", 32, SLOT0 + SLOT_CLUSTERS - 2, 2 * BLOCK);
@@ -247,7 +247,7 @@ static void name_checks(void) {
     bad_record(Q8B, 6, "state0  bin", 32, 0, 0);
     bad_record(Q8B, 6, "SLOT1   BIN", 32, 0, 0);
     bad_record(Q8B, 7, "LATE    BIN", 32, 0, 0);
-    bad_record(Q8B, 2, "ABSENT  BIN", 32, SLOT0, Q8B_SLOT_BYTES);
+    bad_record(Q8B, 2, "ABSENT  BIN", 32, SLOT0, QCOM_MACOS_SLOT_BYTES);
     const struct { unsigned dir, pos; const char *name; } protected[] = {
         {ROOT, 1, "efi"}, {EFI, 2, "Q8B"}, {Q8B, 2, "slot0.bin"}, {Q8B, 4, "other.bin"},
         {BOOT, 2, "EFI"}, {BOOT, 2, "q8b"}, {BOOT, 2, "State0.Bin"}, {BOOT, 2, "SLOT1.BIN"},
@@ -326,7 +326,7 @@ static int image_read(void *ctx, uint32_t sector, uint32_t count, void *buffer) 
 static void check_image(const char *path) {
     FILE *image = fopen(path, "rb");
     assert(image && !fseek(image, 0, SEEK_END));
-    assert(q8b_slot_extents_probe(image_read, image, ftell(image), &work, &out));
+    assert(qcom_macos_slot_extents_probe(image_read, image, ftell(image), &work, &out));
     assert(!fclose(image));
     assert(out.payload[0] == 1081344 && out.payload[1] == 202407936);
     assert(out.state[0] == 403734528 && out.state[1] == 403738624);

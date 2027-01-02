@@ -44,7 +44,7 @@ static EFI_STATUS fixture_log(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, void *bl
 #define memcpy loader_memcpy
 #define memset loader_memset
 #define memmove loader_memmove
-#include "q8b_start.c"
+#include "qcom_macos_start.c"
 #undef memcpy
 #undef memset
 #undef memmove
@@ -262,7 +262,7 @@ static void boot_args(CHAR16 *args, const char *expected, int count) {
         assert(reason && !strcmp(reason, expected));
         return;
     }
-    assert(!reason && saved.count == '0' + count && saved.required == Q8BHealthAll);
+    assert(!reason && saved.count == '0' + count && saved.required == QcomMacosHealthAll);
     assert(native_apfs(args));
     char actual[BOOT_ARGS_CAP], suffix[64];
     unsigned i = 0;
@@ -297,26 +297,26 @@ static void receipt(UINT64 id, unsigned required) {
         .first_lba = log_first, .window_blocks = 8192, .state = 2, .rounds = 8, .slots_written = 8
     };
     memcpy(h.magic, "SHLOG001", sizeof h.magic);
-    struct q8b_health health = {.attempt = id, .required = required};
+    struct qcom_macos_health health = {.attempt = id, .required = required};
     for (unsigned i = 1; i <= 2; ++i)
-        q8b_health_sample(&health, i, required, 2, 107, 108);
-    q8b_health_sample(&health, 3, required & ~Q8BHealthUsb, 2, 107, 108);
-    q8b_health_sample(&health, 4, required, 2, 107, 108);
-    q8b_health_sample(&health, 5, required, 2, 109, 110);
-    q8b_health_sample(&health, 6, required, 2, 109, 110);
-    if (required == Q8BHealthAll) assert(!health.ready_round);
-    q8b_health_sample(&health, 7, required, 2, 109, 110);
-    q8b_health_sample(&health, 8, Q8BHealthData, 2, 0, 0); // orderly UI exit
+        qcom_macos_health_sample(&health, i, required, 2, 107, 108);
+    qcom_macos_health_sample(&health, 3, required & ~QcomMacosHealthUsb, 2, 107, 108);
+    qcom_macos_health_sample(&health, 4, required, 2, 107, 108);
+    qcom_macos_health_sample(&health, 5, required, 2, 109, 110);
+    qcom_macos_health_sample(&health, 6, required, 2, 109, 110);
+    if (required == QcomMacosHealthAll) assert(!health.ready_round);
+    qcom_macos_health_sample(&health, 7, required, 2, 109, 110);
+    qcom_macos_health_sample(&health, 8, QcomMacosHealthData, 2, 0, 0); // orderly UI exit
     assert(health.ready_round);
-    q8b_health_encode(log_block, &h, &health);
-    q8b_health_sample(&health, 9, 0, 7, 0, 0);
-    if (required & Q8BHealthData) assert(!health.ready_round);
+    qcom_macos_health_encode(log_block, &h, &health);
+    qcom_macos_health_sample(&health, 9, 0, 7, 0, 0);
+    if (required & QcomMacosHealthData) assert(!health.ready_round);
 }
 
 static void check_limits(void) {
     for (unsigned i = 0; i < 11; ++i) {
         boot(NULL, 1);
-        receipt(saved.id, Q8BHealthAll);
+        receipt(saved.id, QcomMacosHealthAll);
     }
     boot(NULL, 1);
     boot(NULL, 2); // stale receipt, same counter ticks
@@ -324,22 +324,22 @@ static void check_limits(void) {
     boot("FASTBOOT_FAILSAFE", 0);
     boot("FASTBOOT_FAILSAFE", 0);
     assert(saved.count == '3');
-    receipt(saved.id, Q8BHealthAll);
+    receipt(saved.id, QcomMacosHealthAll);
     boot(NULL, 1); // healthy third attempt beats the threshold
-    receipt(saved.id, Q8BHealthAll);
-    struct q8b_health_block fresh;
+    receipt(saved.id, QcomMacosHealthAll);
+    struct qcom_macos_health_block fresh;
     memcpy(&fresh, log_block, sizeof fresh);
     fresh.data_state = 3; // A legacy initialization receipt cannot acknowledge native APFS.
-    fresh.crc = q8b_health_crc(&fresh, sizeof fresh - sizeof fresh.crc);
+    fresh.crc = qcom_macos_health_crc(&fresh, sizeof fresh - sizeof fresh.crc);
     memcpy(log_block, &fresh, sizeof fresh);
     boot(NULL, 2);
-    receipt(saved.id, Q8BHealthAll);
+    receipt(saved.id, QcomMacosHealthAll);
     boot(NULL, 1);
-    receipt(0, Q8BHealthAll);
+    receipt(0, QcomMacosHealthAll);
     boot(NULL, 2); // RAM or USB boot
-    receipt(saved.id, Q8BHealthInit);
+    receipt(saved.id, QcomMacosHealthInit);
     boot(NULL, 3); // weaker policy
-    receipt(saved.id, Q8BHealthAll);
+    receipt(saved.id, QcomMacosHealthAll);
     read_result = EFI_DEVICE_ERROR;
     boot("FASTBOOT_FAILSAFE", 0);
     read_result = EFI_SUCCESS;
@@ -355,9 +355,9 @@ static void check_data_args(void) {
     static const CHAR16 expected[] = u"data-persist=2 q8b-apfs=1 log-reserve=32";
     assert(copy_boot_args(args, native, sizeof native, u"") == sizeof native - 3);
     assert(!memcmp(args, expected, sizeof expected) && native_apfs(args));
-    assert(required_health(args) == (Q8BHealthInit | Q8BHealthData));
-    assert(required_health(u"q8b-apfs=1") == (Q8BHealthInit | Q8BHealthData));
-    assert(required_health(u"q8b-apfs=10 other=q8b-apfs=1") == Q8BHealthInit);
+    assert(required_health(args) == (QcomMacosHealthInit | QcomMacosHealthData));
+    assert(required_health(u"q8b-apfs=1") == (QcomMacosHealthInit | QcomMacosHealthData));
+    assert(required_health(u"q8b-apfs=10 other=q8b-apfs=1") == QcomMacosHealthInit);
     assert(!native_apfs(u"q8b-ram=1 data-persist=0"));
     assert(!native_apfs(u"data-init-empty=1 data-persist=2"));
     assert(!copy_boot_args(args, NULL, 0, u"-v"));
@@ -385,22 +385,22 @@ static void check_nvme(void) {
     recovery_pending = 0;
     boot_nvme(NULL, 1);
     for (unsigned i = 0; i < 10; i++) {
-        receipt(saved.id, Q8BHealthAll);
+        receipt(saved.id, QcomMacosHealthAll);
         boot_nvme(NULL, 1);
         assert(strstr(console, "log4k=67100416") && strstr(console, "ack=1"));
     }
     /* A valid receipt from the original UFS offset must fail on a larger
      * namespace, even if its attempt and health mask match the ESP. */
     log_first = 31237888;
-    receipt(saved.id, Q8BHealthAll);
+    receipt(saved.id, QcomMacosHealthAll);
     log_first = 67100416;
     boot_nvme(NULL, 2);
     assert(strstr(console, "ack=0"));
     boot_nvme(NULL, 3);
     boot_nvme("FASTBOOT_FAILSAFE", 0);
-    receipt(saved.id, Q8BHealthAll);
+    receipt(saved.id, QcomMacosHealthAll);
     boot_nvme(NULL, 1);
-    receipt(saved.id, Q8BHealthAll);
+    receipt(saved.id, QcomMacosHealthAll);
     log_first = 31237888;
     boot(NULL, 2); /* The UFS log must reject a receipt from the NVMe offset. */
 
@@ -484,13 +484,13 @@ static void check_auto(int nvme) {
         no_log_buffer = 0;
         boot_args(args, NULL, 1);
         expect_handoff(args, line, 0, 1);
-        receipt(saved.id, Q8BHealthAll);
+        receipt(saved.id, QcomMacosHealthAll);
     }
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         set_args(args, cases[i].line);
         boot_args(args, NULL, 1);
         expect_handoff(args, nvme ? cases[i].nvme : cases[i].ufs, nvme, 1);
-        receipt(saved.id, Q8BHealthAll);
+        receipt(saved.id, QcomMacosHealthAll);
     }
     /* Log failure alone is not an identity failure. A verified disk can
      * still boot up to the usual limit, without accepting the old receipt. */
@@ -502,7 +502,7 @@ static void check_auto(int nvme) {
     set_args(args, AUTO_LINE);
     boot_args(args, "FASTBOOT_FAILSAFE", 0);
     read_result = EFI_SUCCESS;
-    receipt(saved.id, Q8BHealthAll);
+    receipt(saved.id, QcomMacosHealthAll);
     set_args(args, AUTO_LINE);
     boot_args(args, NULL, 1);
     assert(strstr(log_text, "BootHealth: accepted"));
@@ -527,7 +527,7 @@ static void check_auto(int nvme) {
     expect_handoff(args, selected, nvme, 1);
     if (nvme) assert(strstr(log_text, "Q8B RTC: unavailable"));
     clock_unavailable = 0;
-    receipt(saved.id, Q8BHealthAll);
+    receipt(saved.id, QcomMacosHealthAll);
     set_args(args, AUTO_LINE);
     error = FLUSH_ERROR;
     boot_args(args, "FASTBOOT_COUNTER_WRITE", 0);
@@ -692,27 +692,27 @@ static void check_failures(void) {
     boot(NULL, 3);
     saved.crc ^= 1;
     boot("FASTBOOT_COUNTER_READ", 0);
-    assert(required_health(u"log=1") == Q8BHealthInit);
-    assert(required_health(u"data-persist=2") == (Q8BHealthInit | Q8BHealthData));
+    assert(required_health(u"log=1") == QcomMacosHealthInit);
+    assert(required_health(u"data-persist=2") == (QcomMacosHealthInit | QcomMacosHealthData));
     assert(!required_health(u"q8b-boot=0x1 log=1"));
     assert(!required_health(u"q8b-nsid=1 log=1"));
     assert(!required_health(u"q8b-rtc=1 log=1"));
-    assert(q8b_store_ready(2, 0, 0, 0, 0, 4430080, 26807808, 0));
-    assert(q8b_store_ready(3, 1, 1, 0, 0, 1, 1, 0));
-    assert(!q8b_store_ready(3, 1, 0, 0, 0, 1, 1, 0));
-    assert(!q8b_store_ready(2, 0, 0, 0, 1, 1, 1, 0));
-    assert(!q8b_store_ready(2, 0, 0, 0, 0, 1, 1, 1));
+    assert(qcom_macos_store_ready(2, 0, 0, 0, 0, 4430080, 26807808, 0));
+    assert(qcom_macos_store_ready(3, 1, 1, 0, 0, 1, 1, 0));
+    assert(!qcom_macos_store_ready(3, 1, 0, 0, 0, 1, 1, 0));
+    assert(!qcom_macos_store_ready(2, 0, 0, 0, 1, 1, 1, 0));
+    assert(!qcom_macos_store_ready(2, 0, 0, 0, 0, 1, 1, 1));
     for (unsigned state = 0; state < 8; ++state) {
-        if (state != 2 && state != 3) assert(!q8b_store_ready(state, 0, 1, 0, 0, 1, 1, 0));
+        if (state != 2 && state != 3) assert(!qcom_macos_store_ready(state, 0, 1, 0, 0, 1, 1, 0));
     }
-    receipt(19, Q8BHealthAll);
-    struct q8b_health_block record;
+    receipt(19, QcomMacosHealthAll);
+    struct qcom_macos_health_block record;
     memcpy(&record, log_block, sizeof record);
-    assert(q8b_health_matches(&record, 31237888, 19, Q8BHealthAll));
-    assert(!q8b_health_matches(&record, 31237889, 19, Q8BHealthAll));
+    assert(qcom_macos_health_matches(&record, 31237888, 19, QcomMacosHealthAll));
+    assert(!qcom_macos_health_matches(&record, 31237889, 19, QcomMacosHealthAll));
     record.log.state = 5;
-    record.crc = q8b_health_crc(&record, sizeof record - 4);
-    assert(!q8b_health_matches(&record, 31237888, 19, Q8BHealthAll));
+    record.crc = qcom_macos_health_crc(&record, sizeof record - 4);
+    assert(!qcom_macos_health_matches(&record, 31237888, 19, QcomMacosHealthAll));
 }
 
 int main(void) {

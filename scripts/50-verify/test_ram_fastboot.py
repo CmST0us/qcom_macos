@@ -12,7 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 import cable_fastboot as cable
-import q8b_edl
+import qcom_macos_edl
 import ram_boot
 
 
@@ -22,7 +22,7 @@ class RamBootTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as files:
             root = Path(folder)
             manifest = root / "sample.json"
-            app = root / "Q8BRamFastboot.efi"
+            app = root / "RadxaQ8BRamFastboot.efi"
             prefix = bytearray(192)
             prefix[0:2] = b"MZ"
             prefix[60] = 64
@@ -89,16 +89,16 @@ class RamBootTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(cable, "_binary", return_value=["fastboot"]))
             stack.enter_context(patch.object(cable, "_usb_target", return_value=None))
-            stack.enter_context(patch.object(q8b_edl, "_usb_devices", return_value=[(0x9008, 123, 1)]))
+            stack.enter_context(patch.object(qcom_macos_edl, "_usb_devices", return_value=[(0x9008, 123, 1)]))
             connect = stack.enter_context(patch.object(cable, "_connect"))
             with self.assertRaisesRegex(ValueError, "9008.*--ram-manifest"):
-                cable.start_ram(Path("Q8BRamFastboot.efi"), None, dry_run=False)
+                cable.start_ram(Path("RadxaQ8BRamFastboot.efi"), None, dry_run=False)
             connect.assert_not_called()
 
     def test_sahara_handoff_requires_a_new_instance_on_the_same_port(self):
         old = (0x9008, 123, 3)
         new = (0x9008, 123, 4)
-        with patch.object(ram_boot.time, "sleep"), patch.object(q8b_edl, "_usb_devices") as usb:
+        with patch.object(ram_boot.time, "sleep"), patch.object(qcom_macos_edl, "_usb_devices") as usb:
             usb.side_effect = [[old], FileNotFoundError(), [], [new], [new]]
             self.assertEqual(ram_boot._next_device(old[1:]), new[1:])
             usb.side_effect = [[(0x9008, 456, 4)]]

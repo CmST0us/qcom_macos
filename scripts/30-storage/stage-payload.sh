@@ -55,11 +55,11 @@ fi
 BOOT_ARGS="$(boot_args_for_profile "$base_profile")"
 if [[ "$base_profile" == data-* ]]; then
   if [ "$(uname -s)" = Darwin ]; then export PATH="$BUILD_DIR/data-boot/python/bin:$PATH"; fi
-  work="$out/q8b/$OS_PROFILE/q8b_macos"
+  work="$out/RadxaQ8B/$OS_PROFILE/RadxaQ8B_macos"
   if [ "$PROFILE" = adreno-metal ]; then
     BOOT_ARGS+=" q8b-apfs=1"
   elif [ "$custom_ramdisk" = 0 ]; then
-    EXTRA_ARGS+=(--data-ramdisk "${Q8B_DATA_RAMDISK:-${Q8B_DL_DIR:-$REPO_ROOT/dl}/q8b-data-seed/data.dbr}")
+    EXTRA_ARGS+=(--data-ramdisk "${QCOM_MACOS_DATA_RAMDISK:-${QCOM_MACOS_DL_DIR:-$REPO_ROOT/dl}/q8b-data-seed/data.dbr}")
   fi
   EXTRA_ARGS=(--kernel "$work/kernel/kernel.macho" --unixnu-out "$out"
               --vroot "$work/tree/build/sheng-source-storage/root-policies.bin"
@@ -67,5 +67,5 @@ if [[ "$base_profile" == data-* ]]; then
               ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
 fi
 log "暂存 payload (profile=$PROFILE, boot_mode=$BOOT_MODE)"
-"${Q8B_PYTHON:-python3}" "$SCRIPTS_DIR/lib/stage_payload.py" --profile "$PROFILE" \
+"${QCOM_MACOS_PYTHON:-python3}" "$SCRIPTS_DIR/lib/stage_payload.py" --profile "$PROFILE" \
   --boot-mode "$BOOT_MODE" --boot-args "$BOOT_ARGS" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

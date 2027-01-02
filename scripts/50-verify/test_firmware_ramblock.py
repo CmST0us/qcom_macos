@@ -44,7 +44,7 @@ class BuildTests(unittest.TestCase):
         return path
 
     def build_script(self, script, *args, success=True):
-        env = dict(os.environ, Q8B_PYTHON=sys.executable, TMPDIR=str(self.root),
+        env = dict(os.environ, QCOM_MACOS_PYTHON=sys.executable, TMPDIR=str(self.root),
                    CLANG_MODULE_CACHE_PATH=str(self.root / "modules"))
         result = subprocess.run(["bash", self.root / "scripts" / script, *args], cwd=self.root,
                                 env=env, text=True, stdin=subprocess.DEVNULL, capture_output=True)
@@ -62,10 +62,10 @@ class BuildTests(unittest.TestCase):
         for i, name in enumerate(("init-empty", "ram-trial", "snapshot", "direct-store")):
             self.write(patches / f"{name}.patch",
                        f"--- a/Driver.h\n+++ b/Driver.h\n@@ -1 +1 @@\n-#define STEP {i}\n+#define STEP {i + 1}\n")
-        self.write(patches / "Q8BRamTrial.h", "#define RESULT 0\n")
-        self.write(patches / "Q8BSnapshot.h", "#define EXPECTED 4\n")
-        self.write("board/scripts/test_q8b_ram_trial.cpp",
-                   '#include "Driver.h"\n#include "Q8BRamTrial.h"\n#include "Q8BSnapshot.h"\n'
+        self.write(patches / "QcomMacosRamTrial.h", "#define RESULT 0\n")
+        self.write(patches / "QcomMacosSnapshot.h", "#define EXPECTED 4\n")
+        self.write("board/scripts/test_qcom_macos_ram_trial.cpp",
+                   '#include "Driver.h"\n#include "QcomMacosRamTrial.h"\n#include "QcomMacosSnapshot.h"\n'
                    "int main() { return STEP == EXPECTED ? RESULT : 1; }\n")
         return src
 
@@ -82,7 +82,7 @@ class BuildTests(unittest.TestCase):
         self.build_script(RAMBLOCK)
         self.assertEqual((output / "Driver.h").read_text(), "#pragma once\n#define STEP 4\n")
         self.assertEqual(set(snapshot(output)), {"LICENSE", "Driver.cpp", "Driver.h", "Test",
-                                                 "Test/persist.cpp", "Q8BRamTrial.h", "Q8BSnapshot.h"})
+                                                 "Test/persist.cpp", "QcomMacosRamTrial.h", "QcomMacosSnapshot.h"})
         self.assertEqual((src / "Driver.h").read_text(), "#pragma once\n#define STEP 0\n")
         self.assertEqual(sibling.read_text(), "keep")
         self.assertEqual(set(output.parent.iterdir()), {output, sibling.parent})
@@ -92,17 +92,17 @@ class BuildTests(unittest.TestCase):
         self.build_script(RAMBLOCK)
         previous = snapshot(self.build)
         self.write(src / "Driver.cpp", "int changed;\n")
-        self.write("board/patches/ramblock/Q8BRamTrial.h", "#define RESULT 7\n")
+        self.write("board/patches/ramblock/QcomMacosRamTrial.h", "#define RESULT 7\n")
         self.assertEqual(self.build_script(RAMBLOCK, success=False).returncode, 7)
         self.assertEqual(snapshot(self.build), previous)
-        self.write("board/patches/ramblock/Q8BRamTrial.h", "#define RESULT 0\n")
+        self.write("board/patches/ramblock/QcomMacosRamTrial.h", "#define RESULT 0\n")
         self.write("board/patches/ramblock/snapshot.patch", "invalid patch\n")
         self.build_script(RAMBLOCK, success=False)
         self.assertEqual(snapshot(self.build), previous)
 
     def uefi_sources(self):
-        for name in ("loader/q8b_start", "probe/q8b_probe", "probe/q8b_ufs_probe",
-                     "probe/q8b_ramtest", "fastboot/q8b_fastboot"):
+        for name in ("loader/qcom_macos_start", "probe/radxa_q8b_probe", "probe/radxa_q8b_ufs_probe",
+                     "probe/radxa_q8b_ramtest", "fastboot/qcom_macos_fastboot"):
             self.write(f"firmware/{name}.c", "int efi_main(void) { return 0; }\n")
         for name in ("loader/kernel_volume", "fastboot/boot_image", "fastboot/fb_proto",
                      "fastboot/fb_storage", "fastboot/fb_tcp"):
@@ -118,8 +118,8 @@ class BuildTests(unittest.TestCase):
         images = snapshot(self.firmware)
         self.assertEqual(images.pop("DarwinBoot.efi"), b"driver")
         self.assertEqual(images.pop("other.efi"), b"other")
-        self.assertEqual(set(images), {"Q8BStart.efi", "Q8BProbe.efi", "Q8BUfsProbe.efi",
-                                       "Q8BRamTest.efi", "Q8BFastboot.efi"})
+        self.assertEqual(set(images), {"QcomMacosStart.efi", "RadxaQ8BProbe.efi", "RadxaQ8BUfsProbe.efi",
+                                       "RadxaQ8BRamTest.efi", "QcomMacosFastboot.efi"})
         for name, data in images.items():
             pe, = struct.unpack_from("<I", data, 60)
             self.assertEqual(data[pe:pe + 6], b"PE\0\0\x64\xaa", name)
@@ -135,24 +135,24 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(self.build_script(UEFI, success=False).returncode, 7)
         self.assertEqual(snapshot(self.build), {})
         host_test.write_text("int main(void) { return 0; }\n")
-        self.write("build/firmware/Q8BStart.efi", "published")
+        self.write("build/firmware/QcomMacosStart.efi", "published")
         self.write("build/firmware/DarwinBoot.efi", "keep")
         previous = snapshot(self.build)
-        self.write("firmware/fastboot/q8b_fastboot.c", "#error fail last application\n")
+        self.write("firmware/fastboot/qcom_macos_fastboot.c", "#error fail last application\n")
         self.assertIn("fail last application", self.build_script(UEFI, success=False).stderr)
         self.assertEqual(snapshot(self.build), previous)
 
     def test_failed_final_replacement_rolls_back_other_images(self):
         self.uefi_sources()
-        self.write("build/firmware/Q8BStart.efi/other", "keep")
-        self.write("build/firmware/Q8BProbe.efi", "published")
+        self.write("build/firmware/QcomMacosStart.efi/other", "keep")
+        self.write("build/firmware/RadxaQ8BProbe.efi", "published")
         previous = snapshot(self.build)
         failure = self.build_script(UEFI, success=False)
         self.assertIn("Expected a regular output file", failure.stderr)
         self.assertEqual(snapshot(self.build), previous)
 
     def test_darwinboot_rebuild_checks_driver_before_replacing_only_its_file(self):
-        other = self.write("build/firmware/Q8BStart.efi", "keep")
+        other = self.write("build/firmware/QcomMacosStart.efi", "keep")
         self.write("build/firmware/DarwinBoot.efi", "published")
         previous = snapshot(self.build)
         self.assertIn("--rebuild", self.build_script(DARWIN, success=False).stderr)

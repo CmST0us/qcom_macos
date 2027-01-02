@@ -39,7 +39,7 @@ _ENABLED = "[Q8B] activation-report enabled"
 _REPORT = re.compile(rf"\[Q8B\] activation-report pid={_PID} category=([123])$")
 _SCAN = re.compile(r"\[Q8B\] activation-scan files=(\d{1,3}) read=(\d{1,3}) errors=(\d{1,3}) matched=\d{1,3}$", re.M)
 
-# Numeric printk records from board/package/Q8BBootLogSummary.h.
+# Numeric printk records from board/package/QcomMacosBootLogSummary.h.
 _BOOTLOG = "[Q8B] bootlog"
 _UINT = r"(0|[1-9][0-9]{0,9})"
 _SUMMARY = re.compile(rf" status={_UINT} events={_UINT} count={_UINT} "

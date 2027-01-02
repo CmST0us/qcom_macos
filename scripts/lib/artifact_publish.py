@@ -42,13 +42,16 @@ def file_revision(path):
 
 def write_receipt(path, text):
     """Check the serialized manifest or index that readers will actually open."""
-    path.write_text(text, encoding="utf-8")
-    if path.read_bytes() != text.encode("utf-8"):
+    raw = text.encode("utf-8")
+    path.write_bytes(raw)
+    if path.read_bytes() != raw:
         raise OSError(f"Staged receipt failed readback: {path.name}")
 
 
 def _exchange(staged, current):
     """Swap two populated directories in one syscall on Darwin and Linux."""
+    if os.name == "nt":
+        return False
     libc = ctypes.CDLL(None, use_errno=True)
     source, target = os.fsencode(staged), os.fsencode(current)
     if hasattr(libc, "renamex_np"):
@@ -195,10 +198,18 @@ def publication(output, *, commit_last, keep_media=False, optional=()):
 
 @contextmanager
 def media_writer(output):
-    import fcntl
     # Keep the writer lock on a stable inode across directory swaps.
     parent = output.resolve().parent
     parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import msvcrt
+
+        with (parent / ".QcomMacos-media.lock").open("a+b") as lock:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            yield
+        return
+    import fcntl
+
     directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)

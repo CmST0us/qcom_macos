@@ -22,11 +22,11 @@ RECORD = struct.Struct("<I37s3x6I48I")
 # Test the actual Foundation pipe reader and atomic publisher without querying the host.
 HARNESS = r"""
 #include <stdint.h>
-#include "Q8BBootLogSummary.h"
-#undef Q8B_SUMMARY_PATH
-#define Q8B_SUMMARY_PATH "summary"
+#include "QcomMacosBootLogSummary.h"
+#undef QCOM_MACOS_SUMMARY_PATH
+#define QCOM_MACOS_SUMMARY_PATH "summary"
 #define main guest_main
-#include "q8b_bootlog.m"
+#include "qcom_macos_bootlog.m"
 #undef main
 
 int main(int argc, char **argv) {
@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     }
     @autoreleasepool {
         if (argc != 3 || !trial_arguments(argv[1])) return 2;
-        struct q8b_bootlog_summary s = {.version = Q8B_SUMMARY_VERSION, .boot_uuid = TEST_BOOT};
+        struct qcom_macos_bootlog_summary s = {.version = QCOM_MACOS_SUMMARY_VERSION, .boot_uuid = TEST_BOOT};
         bool timeout = !strcmp(argv[2], "stall");
         char *const command[] = {timeout ? argv[0] : argv[2], timeout ? "stall" : "input", NULL};
         s.hardware_error = directory_error(".");
@@ -78,7 +78,7 @@ class BootLogGuestTests(unittest.TestCase):
         subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-x", "objective-c", "-std=gnu11",
                         "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-framework", "Foundation",
                         "-I", BOARD / "package", "-I", BOARD / "runtime",
-                        f'-DQ8B_ACTIVATION_UUID="{ARM64E.lower()}"', f'-DTEST_BOOT="{BOOT}"',
+                        f'-DQCOM_MACOS_ACTIVATION_UUID="{ARM64E.lower()}"', f'-DTEST_BOOT="{BOOT}"',
                         "-", "-o", cls.program], input=HARNESS, text=True, check=True)
         timebase = subprocess.check_output([cls.program, "timebase"], text=True)
         numer, denom = map(int, timebase.split())

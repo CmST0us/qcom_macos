@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 TOP = Path(__file__).resolve().parents[2]
-CACHE = Path(os.environ.get("Q8B_DL_DIR") or TOP / "dl").resolve() / "q8b-adreno/nativemetal"
+CACHE = Path(os.environ.get("QCOM_MACOS_DL_DIR") or TOP / "dl").resolve() / "q8b-adreno/nativemetal"
 BUILD = TOP / "build/adreno/nativemetal"
 RUNTIME = TOP / "board/runtime"
 DRIVERS = TOP / "third_party/UniXNU/drivers"
@@ -347,7 +347,7 @@ def build_mesa(gao, tools, plugin, compiler_identity):
     return src, out
 
 
-def q8b_inputs(src):
+def qcom_macos_inputs(src):
     """Drop other platforms' transport, GL broker and compositor hooks before applying Q8B code."""
     backend = src / "rust/backend-xnu-adreno/src"
     transport = backend / "transport.rs"
@@ -386,7 +386,7 @@ def q8b_inputs(src):
 
 def stage(work, gao, tools):
     os.environ["GK3_UPSTREAM_DIR"] = str(work)
-    patches = {name: RUNTIME / f"q8b-nativemetal-{name}.patch"
+    patches = {name: RUNTIME / f"qcom-macos-nativemetal-{name}.patch"
                for name in ("abi", "sysmem", "build", "probe")}
     apply(tools, patches["build"])
     apply(gao, patches["probe"])
@@ -394,7 +394,7 @@ def stage(work, gao, tools):
     if upstream.PINS["NativeMetal-latest"] != NATIVE or upstream.PINS["UniXNU-latest"] != UNIXNU:
         raise SystemExit("Gaokun3 input pin mismatch")
     src, _ = upstream.stage_full_a690_tree(work)
-    q8b_inputs(src)
+    qcom_macos_inputs(src)
     apply(src, patches["abi"])
     apply(src, patches["sysmem"])
     inputs = [Path(__file__), *patches.values()]
@@ -412,7 +412,7 @@ def check_io(src):
         raise SystemExit("Unexpected alternate GPU path in Objective-C frontend")
     run("cargo", "test", "--locked", "--offline", "--manifest-path", src / "Cargo.toml",
         "--target-dir", BUILD / "host-tests", "-p", "backend-xnu-adreno", "-p", "metal-plan", "--lib",
-        "--", "q8b_", "xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract",
+        "--", "qcom_macos_", "xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract",
         "mid_call_error_cleanup_leaks_zero_bos_tokens_or_iova", "xnu_backend_method19_submit_manifest",
         log="transport.log")
 

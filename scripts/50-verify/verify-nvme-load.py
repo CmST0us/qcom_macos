@@ -21,7 +21,7 @@ PAGES_PER_MIB = 256  # Data 每页 4096 字节。
 WRITE_KEYS = {"wbegin", "wend", "wpages"}
 DESKTOP_KEYS = ("ws", "login", "finder", "dock")
 LIVE_KEYS = set("ws login setup chooser finder dock frame logstate rounds logerr rooterr dataerr wrmib".split())
-SCOPE = "串口仅核验桌面负载。文件完成须另验 q8b-io run 的结果，check 复核完成标记和末轮样本。"
+SCOPE = "串口仅核验桌面负载。文件完成须另验 QcomMacosIO run 的结果，check 复核完成标记和末轮样本。"
 
 
 def receipt(row):
@@ -117,7 +117,7 @@ def link(body):
     if not UART["NVME_LINK"].fullmatch(body):
         raise ValueError("NVMe 链路字段缺失或格式无效")
     fields = dict(item.split("=") for item in body.decode().split()[1:4])
-    # Q8BNvmePcie.h 的 FAULT / REPLAY 锁存首错。BLOCKED 仅表示探测提前结束。
+    # RadxaQ8BNvmePcie.h 的 FAULT / REPLAY 锁存首错。BLOCKED 仅表示探测提前结束。
     failed = fields["fault"] == "1" or bool(int(fields["checks"], 16) & 0x18000)
     ready = int(fields["csts"], 16) & 3 == 1  # RDY 且无 CFS
     return fields, failed or not ready
@@ -215,7 +215,7 @@ def replay(rows, mib=TOTAL_MIB):
                     faults.setdefault("link", f"第 {number} 行 NVMe 链路异常 {detail}")
             elif body.startswith(b"[q8b-nvme-health"):
                 sample = health(body, previous)
-                # Q8BConsole 先发 LIVE，随后广播缓存。重复样本不能换绑更新的 wrmib。
+                # QcomMacosConsole 先发 LIVE，随后广播缓存。重复样本不能换绑更新的 wrmib。
                 if sample != previous and live_count == last_seen:
                     raise ValueError("SMART 新样本缺少独立 LIVE")
                 last_seen = live_count

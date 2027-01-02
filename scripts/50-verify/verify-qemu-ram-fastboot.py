@@ -25,7 +25,7 @@ ESP_BYTES = 512 << 20
 CHUNK = 8 << 20
 CHUNKS = ESP_BYTES // CHUNK
 TRANSACTION = b"\xa5" * BLOCK
-APPLICATION = "Q8BRamFastbootTest.efi"
+APPLICATION = "RadxaQ8BRamFastbootTest.efi"
 
 
 def exchange(stream, payload, label, expected=b"OKAY"):
@@ -249,7 +249,7 @@ def main():
     # Leave a fractional MiB so the backup GPT must use the physical last LBA.
     layout = NvmeLayout(512, 17_346 * (1048576 // 512) + 13)
     start = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="q8b-ram-fastboot-") as folder:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-ram-fastboot-") as folder:
         work = Path(folder)
         digests = prepare_esp(work / "esp.img")
         witnesses = prepare_disk(work / "nvme.img", layout)

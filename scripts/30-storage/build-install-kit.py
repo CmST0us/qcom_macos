@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the portable Q8B installation core. The OS media is shared across board releases."""
+"""Build the portable QcomMacos installation core. The OS media is shared across board releases."""
 import argparse
 import hashlib
 import importlib

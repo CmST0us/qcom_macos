@@ -22,17 +22,17 @@ DPU_MODE ?= 0
 .PHONY: data-seed oneshot-stage oneshot-pack lab-data-seed apfs-role-seed apfs-container-seed apfs-sibling-seed apfs-group-seed
 .PHONY: layout ufs-layout
 layout ufs-layout:
-	@$(UNIXNU_CLI) $@ $(if $(Q8B_DISK),--disk "$(Q8B_DISK)")
+	@$(UNIXNU_CLI) $@ $(if $(QCOM_MACOS_DISK),--disk "$(QCOM_MACOS_DISK)")
 
 data-seed:
-	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh
+	@QCOM_MACOS_DL_DIR="$(QCOM_MACOS_DL_DIR)" QCOM_MACOS_DATA_RAMDISK="$(QCOM_MACOS_DATA_RAMDISK)" bash ./scripts/30-storage/make-data-seed.sh
 
 lab-data-seed:
-	@Q8B_DL_DIR="$(Q8B_DL_DIR)" Q8B_DATA_RAMDISK="$(Q8B_DATA_RAMDISK)" \
+	@QCOM_MACOS_DL_DIR="$(QCOM_MACOS_DL_DIR)" QCOM_MACOS_DATA_RAMDISK="$(QCOM_MACOS_DATA_RAMDISK)" \
 		bash ./scripts/30-storage/make-data-seed.sh --lab-output "$(RAM_DATA_SEED)"
 
 apfs-role-seed apfs-container-seed apfs-sibling-seed apfs-group-seed:
-	@"$(Q8B_PYTHON)" -B ./scripts/30-storage/build-apfs-role-seed.py --output "$(RAM_DATA_SEED)" \
+	@"$(QCOM_MACOS_PYTHON)" -B ./scripts/30-storage/build-apfs-role-seed.py --output "$(RAM_DATA_SEED)" \
 		$(if $(filter apfs-container-seed,$@),--initialize-container,) \
 		$(if $(filter apfs-sibling-seed,$@),--retain-sibling,) \
 		$(if $(filter apfs-group-seed,$@),--pair-system,)
@@ -40,11 +40,11 @@ apfs-role-seed apfs-container-seed apfs-sibling-seed apfs-group-seed:
 oneshot-stage:
 	@$(call RUN_IN_ENV,bash ./scripts/30-storage/stage-payload.sh --profile "$(DATA_BOOT_PROFILE)" \
 		--boot-mode oneshot --out-dir "build/data-boot/$(DATA_BOOT_PROFILE)" \
-		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))
+		$(if $(QCOM_MACOS_DATA_RAMDISK),--data-ramdisk "$(QCOM_MACOS_DATA_RAMDISK)",))
 
 .PHONY: delta-baseline trial-pack gop-trial-pack
 delta-baseline:
-	@Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(Q8B_PYTHON)" -u ./scripts/40-deploy/dualboot-trial-device.py baseline
+	@RADXA_Q8B_ADB_SERIAL="$(ADB_SERIAL)" "$(QCOM_MACOS_PYTHON)" -u ./scripts/40-deploy/dualboot-trial-device.py baseline
 
 # Hold the host device lock across staging and packing. The child make writes
 # a private directory, so it cannot accidentally publish a half-built trial.
@@ -135,7 +135,7 @@ _trial-pack:
 		$(if $(filter-out 0,$(GPU_MODE)),--adreno-kernel,) \
 		$(if $(filter activation,$(TRIAL_TRACE_MODE)),--trial-bootlog,) $(if $(filter login,$(TRIAL_TRACE_MODE)),--trial-account,) \
 		$(if $(filter auth,$(TRIAL_TRACE_MODE)),--trial-auth,) \
-		$(if $(Q8B_DATA_RAMDISK),--data-ramdisk "$(Q8B_DATA_RAMDISK)",))
+		$(if $(QCOM_MACOS_DATA_RAMDISK),--data-ramdisk "$(QCOM_MACOS_DATA_RAMDISK)",))
 	@$(call RUN_IN_ENV,$(ONESHOT_BUNDLE_CMD) build/data-boot/data-resume \
 		--display --session "$(TRIAL_SESSION)" $(if $(filter 1,$(TRIAL_UART)),--uart,) \
 		$(if $(filter 1,$(USB_HOST)),--usb,) \
@@ -154,4 +154,4 @@ _oneshot-pack: oneshot-stage
 	@$(call RUN_IN_ENV,$(ONESHOT_BUNDLE_CMD) "build/data-boot/$(DATA_BOOT_PROFILE)")
 
 make-data-seed:
-	@bash "$(Q8B_TOP)/scripts/30-storage/make-data-seed.sh" --dry-run
+	@bash "$(QCOM_MACOS_TOP)/scripts/30-storage/make-data-seed.sh" --dry-run

@@ -1,5 +1,5 @@
-#ifndef Q8B_BOOT_ARGS_H
-#define Q8B_BOOT_ARGS_H
+#ifndef QCOM_MACOS_BOOT_ARGS_H
+#define QCOM_MACOS_BOOT_ARGS_H
 
 #include "../probe/uefi.h"
 

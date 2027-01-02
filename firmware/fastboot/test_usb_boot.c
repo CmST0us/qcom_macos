@@ -1,5 +1,5 @@
 /* Run under Linux in a new, empty working directory. */
-#ifndef Q8B_BOOT_FIXTURE
+#ifndef QCOM_MACOS_BOOT_FIXTURE
 #error "Use the file-backed test ESP and variables"
 #endif
 

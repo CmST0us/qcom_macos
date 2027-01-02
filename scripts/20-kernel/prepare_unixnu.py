@@ -196,11 +196,11 @@ def main():
     mode.add_argument("--workspace", nargs=4, type=Path, metavar=("UNIXNU", "OUT", "WORK", "VENV"),
                       help="Prepare the kernel workspace after validating downloads")
     args = parser.parse_args()
-    downloads = Path(os.environ.get("Q8B_DL_DIR") or TOP / "dl")
+    downloads = Path(os.environ.get("QCOM_MACOS_DL_DIR") or TOP / "dl")
     cache, indexes = cache_headers(downloads, args.from_cache)
     if args.workspace:
         prepare_workspace(*args.workspace, cache, indexes)
-    print(f"[q8b] Verified {len(indexes)} XNU indexes and {len(HEADERS)} TrustCache headers in {cache}")
+    print(f"[QcomMacos] Verified {len(indexes)} XNU indexes and {len(HEADERS)} TrustCache headers in {cache}")
 
 
 if __name__ == "__main__":

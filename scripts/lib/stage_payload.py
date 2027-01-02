@@ -18,7 +18,7 @@ from ufs_layout import ALIGN, BLOCK, LOG_BLOCKS
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UNIXNU_DIR = REPO_ROOT / "third_party" / "UniXNU"
 BOARD_DIR = REPO_ROOT / "board"
-UNIXNU_WORK = UNIXNU_DIR / "out" / "q8b" / "macos-27.3-26C5035r" / "q8b_macos"
+UNIXNU_WORK = UNIXNU_DIR / "out" / "RadxaQ8B" / "macos-27.3-26C5035r" / "RadxaQ8B_macos"
 IPSW_DIR = UNIXNU_DIR / "out" / "ipsw" / "26C5035r"
 VIDEO_VARIANTS = {
     name + suffix: (name, suffix)

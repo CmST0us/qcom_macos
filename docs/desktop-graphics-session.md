@@ -1,4 +1,4 @@
-# Q8B 桌面图形会话与快照构建诊断
+# QcomMacos 桌面图形会话与快照构建诊断
 
 硬件为 Radxa Dragon Q8B，SC8280XP，16 KiB 页，8 核。目标系统为 macOS 27.3 26C5035r，XNU 12377.121.6。图形启动沿用 [持久化 Data 的真机布局、APFS 种子和恢复步骤](./persistent-data-boot.md)。
 
@@ -11,8 +11,8 @@
 ```sh
 source ./envsetup.sh
 make fetch
-make Q8B_BACKEND=host data-kernel
-make Q8B_BACKEND=docker firmware
+make QCOM_MACOS_BACKEND=host data-kernel
+make QCOM_MACOS_BACKEND=docker firmware
 make test-cpu-metal-render
 make cpu-metal-runtime
 make delta-baseline ADB_SERIAL="$ADB_SERIAL"
@@ -21,15 +21,15 @@ make delta-baseline ADB_SERIAL="$ADB_SERIAL"
 主机保留已验证 ESP 快照，从中提取 142,950,400 B 的开发内核作为差量基线。QFD3 以 256 KiB 分块，基于邻近的相同字节选择偏移，压缩前反向还原逐字节校验。加载器验证偏移表和每次读取长度，最后核对完整 QFB2 内容的 CRC32。每次试验重新打包获得唯一标签。`TRIAL_SECONDS` 为 BootLog 开始写入后的观察窗口，实际等待还包括原系统正常关机、冷启动、UEFI 和 Ubuntu 恢复时间。供电端口 3 对应本台架的 C2。
 
 ```sh
-make Q8B_BACKEND=docker trial-pack TRIAL_SECONDS=180
-make Q8B_BACKEND=docker qemu-delta
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SECONDS=180
+make QCOM_MACOS_BACKEND=docker qemu-delta
 make dualboot-check ADB_SERIAL="$ADB_SERIAL"
-make dualboot-run ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3
+make dualboot-run ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3
 make display-verify
 make desktop-verify
 ```
 
-`dualboot-run` 检查 GPT、Data、原始 ESP、恢复后的启动顺序和 PID 1。单次发布只更新 Q8BStart 和一次性 `BOOT_XNU.FLAG`，选择 `BootNext=000A`。手动供电的台架沿用 `dualboot-arm` 和 `dualboot-capture`。只有 GOP 和 en0 的排障包使用 `make Q8B_BACKEND=docker gop-trial-pack` 与 `make Q8B_BACKEND=docker qemu-oneshot`。
+`dualboot-run` 检查 GPT、Data、原始 ESP、恢复后的启动顺序和 PID 1。单次发布只更新 QcomMacosStart 和一次性 `BOOT_XNU.FLAG`，选择 `BootNext=000A`。手动供电的台架沿用 `dualboot-arm` 和 `dualboot-capture`。只有 GOP 和 en0 的排障包使用 `make QCOM_MACOS_BACKEND=docker gop-trial-pack` 与 `make QCOM_MACOS_BACKEND=docker qemu-oneshot`。
 
 ## 单轮回归与离线回放
 
@@ -43,12 +43,12 @@ make capture-replay CAPTURE_TAG=m3b-af7312bc REPLAY_FORMAT=json
 
 时间线使用板端系统启动秒。设置稳定时间取同一设置助理 PID 连续出现三槽的第三槽。事件时间缺失用 `null`，APFS 错误次数和账户退出码独立保留。四个桌面进程同槽出现是定位线索，持续桌面和跨冷启动的验收分别使用 `desktop-verify` 与 `signin-pair-verify`。
 
-完成上文主机准备及持久化 Data 备份后，在 16 GiB 双系统台架上设置 `ADB_SERIAL` 和 `Q8B_UART`。只做打包和预演时执行 `bench-preflight`。要跑真机，直接执行 `bench-trial`，它包含本次新标签的预检。以下两条命令各自独立。
+完成上文主机准备及持久化 Data 备份后，在 16 GiB 双系统台架上设置 `ADB_SERIAL` 和 `RADXA_Q8B_UART`。只做打包和预演时执行 `bench-preflight`。要跑真机，直接执行 `bench-trial`，它包含本次新标签的预检。以下两条命令各自独立。
 
 ```sh
-make Q8B_BACKEND=docker bench-preflight TRIAL_GOAL=setup ADB_SERIAL="$ADB_SERIAL"
-make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=setup SETUP_GUIDE=form \
-    ADB_SERIAL="$ADB_SERIAL" Q8B_UART="$Q8B_UART" Q8B_POWER_PORT=3
+make QCOM_MACOS_BACKEND=docker bench-preflight TRIAL_GOAL=setup ADB_SERIAL="$ADB_SERIAL"
+make QCOM_MACOS_BACKEND=docker bench-trial TRIAL_GOAL=setup SETUP_GUIDE=form \
+    ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_UART="$RADXA_Q8B_UART" RADXA_Q8B_POWER_PORT=3
 ```
 
 | TRIAL_GOAL | 默认观察秒数 | Data 来源和单轮判据 |
@@ -65,8 +65,8 @@ make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=setup SETUP_GUIDE=form \
 已在台架完成第 54 轮快速故障复现。需要有人在建账页接手，尽早完成表单。使用原始种子的 RAM 副本，免去另行制卷。
 
 ```sh
-make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=account SETUP_GUIDE=form TRIAL_SECONDS=480 \
-    ADB_SERIAL="$ADB_SERIAL" Q8B_UART="$Q8B_UART" Q8B_POWER_PORT=3
+make QCOM_MACOS_BACKEND=docker bench-trial TRIAL_GOAL=account SETUP_GUIDE=form TRIAL_SECONDS=480 \
+    ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_UART="$RADXA_Q8B_UART" RADXA_Q8B_POWER_PORT=3
 make capture-replay REPLAY_FORMAT=json
 ```
 
@@ -106,14 +106,14 @@ make capture-replay REPLAY_TAGS=m3b-b36ff708,m3b-4b9a300f,m3b-fea5fe64,m3b-697dc
 完成上方主机准备后，用当前源码编译内核、固件和运行组件。在同一个终端设置板卡序列号和调试串口，执行以下命令。首次试验前的 `dualboot-backup` 会将现卷保存为 `backups/dualboot-trial/resume-<全区摘要>.img.gz`，校验解压长度、SHA-256 和已有同名副本。请将备份作为本机私有数据保管。
 
 ```sh
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=signin TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth TRIAL_SECONDS=1440
-make Q8B_BACKEND=docker qemu-delta
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=signin TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth TRIAL_SECONDS=1440
+make QCOM_MACOS_BACKEND=docker qemu-delta
 make dualboot-backup ADB_SERIAL="$ADB_SERIAL"
 make dualboot-check ADB_SERIAL="$ADB_SERIAL"
-make trial-console UART_NET=1 Q8B_UART="$Q8B_UART"
+make trial-console UART_NET=1 RADXA_Q8B_UART="$RADXA_Q8B_UART"
 ```
 
-在第二个终端用 `make dualboot-run ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3` 发起一次冷启动。只在已核实 C2 供电的本台架使用端口 3。通过设置助理创建本地账户，按设备所有者的选择完成初装。确认登录框焦点后手动提交密码，录入时关闭回显并暂停预览。记录 Finder、Dock 和实际窗口交互。恢复 Ubuntu 后退出串口控制台，从本轮清单读取标签。下次启动前执行回读。
+在第二个终端用 `make dualboot-run ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3` 发起一次冷启动。只在已核实 C2 供电的本台架使用端口 3。通过设置助理创建本地账户，按设备所有者的选择完成初装。确认登录框焦点后手动提交密码，录入时关闭回显并暂停预览。记录 Finder、Dock 和实际窗口交互。恢复 Ubuntu 后退出串口控制台，从本轮清单读取标签。下次启动前执行回读。
 
 ```sh
 make boot-log-verify CAPTURE_TAG="$SIGNIN_FIRST"
@@ -138,10 +138,10 @@ make signin-pair-verify SIGNIN_FIRST="$SIGNIN_FIRST" SIGNIN_SECOND="$SIGNIN_SECO
 完成主机准备，连接调试串口和 USB-A 键鼠。双系统台架以 `USB_HOST=1` 在一次性 RAM 试验中启用原生 xHCI。默认值为 0。可选目标为 `display` 和 `desktop`，使用串口，关闭 `RAM_SNAPSHOT`。后者先按[独立 RAM 卷复现桌面](#独立-ram-卷复现桌面)创建本地试验种子。每条命令独立执行。
 
 ```sh
-make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=display USB_HOST=1 TRIAL_JOBS=2 TRIAL_SECONDS=180 \
-    ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3 Q8B_UART="$Q8B_UART"
-make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=desktop USB_HOST=1 TRIAL_JOBS=2 TRIAL_SECONDS=390 \
-    RAM_DATA_SEED="$trial_seed" ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3 Q8B_UART="$Q8B_UART"
+make QCOM_MACOS_BACKEND=docker bench-trial TRIAL_GOAL=display USB_HOST=1 TRIAL_JOBS=2 TRIAL_SECONDS=180 \
+    ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3 RADXA_Q8B_UART="$RADXA_Q8B_UART"
+make QCOM_MACOS_BACKEND=docker bench-trial TRIAL_GOAL=desktop USB_HOST=1 TRIAL_JOBS=2 TRIAL_SECONDS=390 \
+    RAM_DATA_SEED="$trial_seed" ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3 RADXA_Q8B_UART="$RADXA_Q8B_UART"
 ```
 
 USB-A 接在 `0x0a400000` 的固定 Host。主控沿用固件开启的电源与 PHY，通过 INTID 165 处理主中断，在工作循环分派另外两个事件环的待处理中断。仅将 SID `0x800` 从共享 CB6 切到独立上下文，页表覆盖 XNU 接管的 RAM。USB-C 的 Fastboot 和 ADB 使用另一颗控制器。对应地址见[硬件清单](./hardware-inventory.md)。
@@ -155,25 +155,25 @@ USB-A 接在 `0x0a400000` 的固定 Host。主控沿用固件开启的电源与 
 
 ## 独立 RAM 卷复现桌面
 
-适用于已完成持久化 Data 初始化的 16 GiB 开发板。先核对开发板的供电端口和串口，设置 `ADB_SERIAL`、`Q8B_UART`。在已完成许可确认的测试环境中，保留原始 Data 种子 A，为本次登录生成独立种子 B。下面的路径相对项目根，输出文件须为新文件。
+适用于已完成持久化 Data 初始化的 16 GiB 开发板。先核对开发板的供电端口和串口，设置 `ADB_SERIAL`、`RADXA_Q8B_UART`。在已完成许可确认的测试环境中，保留原始 Data 种子 A，为本次登录生成独立种子 B。下面的路径相对项目根，输出文件须为新文件。
 
 ```sh
 trial_seed=build/cpu-metal/first-signin.dbr
 make lab-data-seed RAM_DATA_SEED="$trial_seed"
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth TRIAL_SECONDS=840 RAM_DATA_SEED="$trial_seed"
-make Q8B_BACKEND=docker qemu-delta
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth TRIAL_SECONDS=840 RAM_DATA_SEED="$trial_seed"
+make QCOM_MACOS_BACKEND=docker qemu-delta
 make dualboot-check ADB_SERIAL="$ADB_SERIAL"
-make trial-console UART_NET=1 Q8B_UART="$Q8B_UART"
+make trial-console UART_NET=1 RADXA_Q8B_UART="$RADXA_Q8B_UART"
 ```
 
-`lab-data-seed` 在 macOS 宿主使用 sudo 保留系统模板的属主。默认由 UniXNU 制卷工具通过终端询问临时管理员名称和密码，设置了 `Q8B_LAB_USER` 时沿用标准输入模式。交互制卷采用 `--skip-setup` 和 `--interactive-user`，设置初装完成标记，仍需在原生登录框手动提交密码。第 35 轮实机采用这条路径。保管好本地测试卷和一次性包，两者权限为 `0600`。
+`lab-data-seed` 在 macOS 宿主使用 sudo 保留系统模板的属主。默认由 UniXNU 制卷工具通过终端询问临时管理员名称和密码，设置了 `QCOM_MACOS_LAB_USER` 时沿用标准输入模式。交互制卷采用 `--skip-setup` 和 `--interactive-user`，设置初装完成标记，仍需在原生登录框手动提交密码。第 35 轮实机采用这条路径。保管好本地测试卷和一次性包，两者权限为 `0600`。
 
 第 35 轮验证的是 UniXNU 预置本地账户的登录与图形会话。该制卷工具为软件密钥库配置的账户不具备 Secure Token。第 36 轮同内核空白卷通过原生设置助理建账，写入卷解锁记录时仍返回 `ENXIO`。验证卷所有权、FileVault 和跨冷启动登录需要单独的证据。
 
 在第二个终端启动。以下供电参数对应本台架 C2。
 
 ```sh
-make dualboot-run ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3
+make dualboot-run ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3
 ```
 
 1. 在控制台用 `small` 查看实时画面，必要时用 `frame` 核对焦点。出现本地账户和输入框后，通过串口键盘逐键提交登录，录入期间关闭终端回显并暂停预览。
@@ -184,17 +184,17 @@ make dualboot-run ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3
 
 在保持既有 10 GiB `SHNGDATA` 全区只读不变的前提下，可在 `/dev/sda3` 内 3 段已核验全零区（绝对 4 KiB LBA `[27957504,28123392)`、`[28133632,28362240)`、`[30999040,31031552)`，合计 427,008 块 / 1,668 MiB）保存和恢复独立 RAM Data 的已提交页。
 
-- **提交与恢复机制**：`RAM_SNAPSHOT=save`（内核参数 `q8s=1`）要求预检阶段快照区全零，挂载 Data 时由 `apfs_boot_util` 写入 `.q8b-snapshot-v1` 标记，有序关机阶段由 `Q8BSnapshot` 按独立暂存与压缩缓冲区逐组执行 LZ4 压缩写入 3 个物理区间，写完后执行全量回读并重算 SHA-256，校验与表头完全一致后才以 FUA 写入块 0 提交头 `Q8BSNAP1`。`RAM_SNAPSHOT=restore`（`q8s=2`）在预检阶段核对前序 `save` 采集、逻辑种子与 `SHNGDATA` 摘要一致，冷启动时在内核直接按 3 区间回放全部页并由 `apfs_boot_util` 回读校验跨启动标记。
-- **渲染守护有序关机**：`board/runtime/q8b_renderd.c` 中 worker 忽略 `SIGTERM` 并在 Metal 客户端通道 EOF 时正常退出 `0`，主监督进程收到 `SIGTERM` 后停止新派发并等待活跃 worker 排空退出，避免 `WindowServer` 在关机收尾阶段失去渲染后端而触发 `SIGSEGV`。
+- **提交与恢复机制**：`RAM_SNAPSHOT=save`（内核参数 `q8s=1`）要求预检阶段快照区全零，挂载 Data 时由 `apfs_boot_util` 写入 `.q8b-snapshot-v1` 标记，有序关机阶段由 `QcomMacosSnapshot` 按独立暂存与压缩缓冲区逐组执行 LZ4 压缩写入 3 个物理区间，写完后执行全量回读并重算 SHA-256，校验与表头完全一致后才以 FUA 写入块 0 提交头 `Q8BSNAP1`。`RAM_SNAPSHOT=restore`（`q8s=2`）在预检阶段核对前序 `save` 采集、逻辑种子与 `SHNGDATA` 摘要一致，冷启动时在内核直接按 3 区间回放全部页并由 `apfs_boot_util` 回读校验跨启动标记。
+- **渲染守护有序关机**：`board/runtime/qcom_macos_renderd.c` 中 worker 忽略 `SIGTERM` 并在 Metal 客户端通道 EOF 时正常退出 `0`，主监督进程收到 `SIGTERM` 后停止新派发并等待活跃 worker 排空退出，避免 `WindowServer` 在关机收尾阶段失去渲染后端而触发 `SIGSEGV`。
 - **双轮复现与验收**：先按上文用 `make lab-data-seed` 生成预置管理员的独立测试卷（权限 `0600`），在同一 Ubuntu 启动周期内连续执行保存轮与恢复轮，两轮均在原生登录页通过串口键盘手动键入密码并操作 Finder，最后执行官方双轮验收（收工后按需清零快照区并删除一次性测试种子）：
 
 ```sh
 trial_seed=build/cpu-metal/snapshot-lab.dbr
 make lab-data-seed RAM_DATA_SEED="$trial_seed"
 TRIAL_GOAL=desktop RAM_SNAPSHOT=save TRIAL_JOBS=2 RAM_DATA_SEED="$trial_seed" TRIAL_SECONDS=400 \
-    ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3 Q8B_UART="$Q8B_UART" make bench-trial
+    ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3 RADXA_Q8B_UART="$RADXA_Q8B_UART" make bench-trial
 TRIAL_GOAL=desktop RAM_SNAPSHOT=restore TRIAL_JOBS=2 RAM_DATA_SEED="$trial_seed" TRIAL_SECONDS=400 \
-    ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3 Q8B_UART="$Q8B_UART" make bench-trial
+    ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3 RADXA_Q8B_UART="$RADXA_Q8B_UART" make bench-trial
 make ram-snapshot-verify SIGNIN_FIRST="$SIGNIN_FIRST" SIGNIN_SECOND="$SIGNIN_SECOND" \
     OBSERVED_FIRST="$SIGNIN_FIRST" OBSERVED_SECOND="$SIGNIN_SECOND"
 ```
@@ -215,7 +215,7 @@ make ram-snapshot-verify SIGNIN_FIRST="$SIGNIN_FIRST" SIGNIN_SECOND="$SIGNIN_SEC
 ```sh
 trial_seed=build/cpu-metal/role-data.dbr
 make apfs-role-seed RAM_DATA_SEED="$trial_seed"
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth \
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth \
     RAM_DATA_SEED="$trial_seed" RAM_FIRST_INSTALL=1 TRIAL_SECONDS=1440
 ```
 
@@ -223,14 +223,14 @@ make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY
 
 ### APFS 卷组元数据对照
 
-在独立 RAM 初装镜像中用 `diskutil apfs addVolume` 的 `-role S -groupWith` 选项为 Data 配对空的 `Q8BSystem` 卷。该卷仅作为卷组成员，实际系统继续从板上的只读镜像引导。要与原始单卷比较，复用相同内核、加载器和窗口，另跑一次省略 `RAM_DATA_SEED` 和 `TRIAL_EXPECT_LAYOUT` 的命令。
+在独立 RAM 初装镜像中用 `diskutil apfs addVolume` 的 `-role S -groupWith` 选项为 Data 配对空的 `QcomMacosSystem` 卷。该卷仅作为卷组成员，实际系统继续从板上的只读镜像引导。要与原始单卷比较，复用相同内核、加载器和窗口，另跑一次省略 `RAM_DATA_SEED` 和 `TRIAL_EXPECT_LAYOUT` 的命令。
 
 ```sh
 trial_seed=build/cpu-metal/group-trial.dbr
 make apfs-group-seed RAM_DATA_SEED="$trial_seed"
-make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=account SETUP_GUIDE=form TRIAL_SECONDS=505 \
+make QCOM_MACOS_BACKEND=docker bench-trial TRIAL_GOAL=account SETUP_GUIDE=form TRIAL_SECONDS=505 \
     RAM_DATA_SEED="$trial_seed" TRIAL_EXPECT_LAYOUT=group \
-    ADB_SERIAL="$ADB_SERIAL" Q8B_UART="$Q8B_UART" Q8B_POWER_PORT=3
+    ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_UART="$RADXA_Q8B_UART" RADXA_Q8B_POWER_PORT=3
 ```
 
 制卷时核对临时磁盘归属、两个设备的角色和卷 UUID、原始容器编号及唯一卷组。打包后只读回挂、复查成员，运行 `fsck_apfs -n`。生成和试启动均沿当前检查点读取两个有效卷超级块，核对 Data 的原始 UUID、组 UUID、角色、事务编号和卷组特性位。Data 超级块只允许上述元数据和相应校验值变化。镜像仅用于 `data-persist=0` 的一次性初装。
@@ -244,7 +244,7 @@ make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=account SETUP_GUIDE=form TRIAL_SE
 ```sh
 trial_seed=build/cpu-metal/container-trial.dbr
 make apfs-container-seed RAM_DATA_SEED="$trial_seed"
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth \
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth \
     RAM_DATA_SEED="$trial_seed" RAM_FIRST_INSTALL=1 TRIAL_SECONDS=1200
 ```
 
@@ -257,8 +257,8 @@ make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY
 ```sh
 trial_seed=build/cpu-metal/sibling-trial.dbr
 make apfs-sibling-seed RAM_DATA_SEED="$trial_seed"
-make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=account SETUP_GUIDE=form TRIAL_SECONDS=720 \
-    RAM_DATA_SEED="$trial_seed" ADB_SERIAL="$ADB_SERIAL" Q8B_UART="$Q8B_UART" Q8B_POWER_PORT=3
+make QCOM_MACOS_BACKEND=docker bench-trial TRIAL_GOAL=account SETUP_GUIDE=form TRIAL_SECONDS=720 \
+    RAM_DATA_SEED="$trial_seed" ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_UART="$RADXA_Q8B_UART" RADXA_Q8B_POWER_PORT=3
 ```
 
 制卷和首次安装打包均检查当前映射。两个卷须有独立 UUID，首卷的有效超级块与原始 Data 逐字节相同，第二卷为指定名称格式的无角色辅助卷。制卷还核对只读回挂前后的辅助卷身份和锁定状态，用 `fsck_apfs -n` 完整检查 Data，以 `fsck_apfs -n -M` 验证容器元数据。后者按预期跳过锁定辅助卷的加密文件树。此镜像限 RAM 初装对照，正式持久卷仍使用单卷种子。
@@ -266,8 +266,8 @@ make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=account SETUP_GUIDE=form TRIAL_SE
 若只复核启动早期的读取错误，用同一份试验卷运行短测。显示验收检查 GOP 及恢复，读取错误见串口和回放。对照时把种子换为上一节的 `container-trial.dbr`。
 
 ```sh
-make Q8B_BACKEND=docker bench-trial TRIAL_GOAL=display TRIAL_SECONDS=120 \
-    RAM_DATA_SEED="$trial_seed" ADB_SERIAL="$ADB_SERIAL" Q8B_UART="$Q8B_UART" Q8B_POWER_PORT=3
+make QCOM_MACOS_BACKEND=docker bench-trial TRIAL_GOAL=display TRIAL_SECONDS=120 \
+    RAM_DATA_SEED="$trial_seed" ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_UART="$RADXA_Q8B_UART" RADXA_Q8B_POWER_PORT=3
 make capture-replay REPLAY_FORMAT=json
 ```
 
@@ -276,13 +276,13 @@ make capture-replay REPLAY_FORMAT=json
 在已接好 Q8B 调试 UART 的主机上按以下顺序执行。内存试验从现有初装种子启动。内核只为实际写入的页分配内存，压缩器模式 2 将压缩页留在内存中。主机在启动前和恢复后分别读取整个 10 GiB SHNGDATA 页区、位图和表头，并核对 SHA-256。试验结束后从日志与截图取证。
 
 ```sh
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_SECONDS=840
-make Q8B_BACKEND=docker qemu-delta
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_SECONDS=840
+make QCOM_MACOS_BACKEND=docker qemu-delta
 make dualboot-check ADB_SERIAL="$ADB_SERIAL"
 make trial-console
 ```
 
-在第二个终端执行 `make dualboot-run ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3`。控制台自动选择唯一的 `cu.usbserial-*`，多个设备时用 `Q8B_UART` 指定端口。等本次标签的 `LIVE` 行出现，且 `frame` 大于零时请求画面。按 `quit` 释放串口。
+在第二个终端执行 `make dualboot-run ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3`。控制台自动选择唯一的 `cu.usbserial-*`，多个设备时用 `RADXA_Q8B_UART` 指定端口。等本次标签的 `LIVE` 行出现，且 `frame` 大于零时请求画面。按 `quit` 释放串口。
 
 上述命令适用于 16 GiB 开发板的大内存串口试验，观察上限为 840 秒。默认 `TRIAL_MEMORY_MIB=6144`，内存盘驻留上限 2 GiB，观察上限为 600 秒。选择 `TRIAL_MEMORY_MIB=12256` 时要求 `TRIAL_SESSION=setup`。此时从实测的 `0x101000000` 开始，窗口结束于 `0x3ff000000`，保留顶端 16 MiB 空间。DarwinBoot 按最终 EFI 内存图填充排除表。内核根据实际窗口分配内存盘预算，窗口达到 11 GiB 才允许 3 GiB 驻留。大窗口试验将压缩池限定为 294,912 个 16 KiB 页，输入页数按 3 倍系数计算，冻结进程的交换文件地址空间预算为一个文件。主机核对板卡容量、QEMU 交权窗口和真机 XNU 可用内存。
 
@@ -301,7 +301,7 @@ make trial-console
 如果设置助理停在辅助功能页，先看验收输出中网络设置等待 `mdmclient` 的样本数。诊断同时核对主线程同步 XPC、网络设置的设备注册查询调用栈和本次采样的对端 PID。要同时观察服务端，在上面的串口流程中使用以下打包命令。
 
 ```sh
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=network TRIAL_SECONDS=1440
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=network TRIAL_SECONDS=1440
 ```
 
 该配置使用内核内置的两页栈参数，实测命令行占 989 字节。支持扩展采样的内核把此配置的上限延长到 1,440 秒。超过 840 秒的试验在前 180 秒和最后 35 秒每 2 秒写一次快照，中段每 4 秒写一次，复用原有 447 个快照槽。定时抓帧安排在重启前 18 秒。统计持续时间时读取每个槽的 `t` 字段。
@@ -317,8 +317,8 @@ Q8B 允许系统原版 `mobileactivationd` 按需启动。串口 `LIVE` 和快�
 ```sh
 make test-cpu-metal-render
 make cpu-metal-runtime
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=activation TRIAL_SECONDS=720
-make Q8B_BACKEND=docker qemu-delta
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=activation TRIAL_SECONDS=720
+make QCOM_MACOS_BACKEND=docker qemu-delta
 make dualboot-check ADB_SERIAL="$ADB_SERIAL"
 ```
 
@@ -327,13 +327,13 @@ make dualboot-check ADB_SERIAL="$ADB_SERIAL"
 - **调用端**　`STKU` 对齐同槽语言选择器 PID，工作线程的 `mdmclient` 对端唯一时计一次。`STKT` 采用网络模式的定向采样，核对相同 PID 的服务栈和同步查询。第 22 轮旧采样器的 `STKT` 记录 loginwindow，只能从 `STKU` 看到服务名和 PID。
 - **异常现场**　同一 PID 的 `exec`、类型 6、类型 10、`exit` 按顺序配对。四槽异常环按序号去重，核对两条异常的 PC、ESR 和首个返回地址。类型 10 是退出通知。同一进程只计一次崩溃。新版记录可执行镜像 UUID，旧版回放在内存中核对 PC 附近 32 字节的摘要。26C5035r 的调用点还需同时匹配 16 KiB 对齐的镜像基址和首个返回地址。
 - **原生报告**　仅在串口 RAM 专项启用。已有低优先级线程在观察到服务退出后，轮转读取系统 DiagnosticReports 顶层的 `mobileactivationd-*.ips`。每次最多 2 页目录、8 个候选和 512 KiB 内容，单文件上限 256 KiB。全程最多扫描 16 次，记录至多 4 个不同 PID。仅含信号的报告最多占前两个名额，最后一个名额留给同时写明 OIC 失败和 SEP 通信原因的报告。核对报告类型、启动 UUID、进程名、PID、异常类型和信号。BootLog 只记录扫描计数、PID 和类别。类别 1 表示匹配 SIGTRAP，2 表示报告明确写出 OIC 校验失败，3 要求同一条诊断还包含 `SEP communication`。报告可能在重启前尚未生成，或省略了错误说明。查看 `activation-scan` 的读取和错误计数。整个采集过程使用消息环，GOP 继续独占抓帧导出区。
-- **日历时钟**　专项包的静态命令行仍受 990 字节限制。Q8BStart 校验 QFB2 后只读 EFI `GetTime`，接受 2025–2099 年的有效日期，时区为 UTC 或未指定时按本台架板钟的 UTC 约定解释，排除生效中的夏令时。读数有效时，交权参数追加 `q8b-rtc`。高 32 位是 POSIX UTC 秒，低 32 位是当时的物理计数器整秒。XNU 在 `EARLY_BOOT` 注册 ArmDTPlatform 只读回调，随后在 `IOKitInitializeTime` 初始化日历时读取板钟，按 `CNTPCT_EL0 / CNTFRQ_EL0` 补偿交接耗时。读取失败沿用平台时间下限。验收从预引导日志重建参数并逐字比对，再用 `[q8b-clock]` 的回调读数 `read`、平台下限 `floor`、实际日历 `utc` 和 `[timebase]` 的物理计数器核对时钟来源及偏差。
+- **日历时钟**　专项包的静态命令行仍受 990 字节限制。QcomMacosStart 校验 QFB2 后只读 EFI `GetTime`，接受 2025–2099 年的有效日期，时区为 UTC 或未指定时按本台架板钟的 UTC 约定解释，排除生效中的夏令时。读数有效时，交权参数追加 `q8b-rtc`。高 32 位是 POSIX UTC 秒，低 32 位是当时的物理计数器整秒。XNU 在 `EARLY_BOOT` 注册 ArmDTPlatform 只读回调，随后在 `IOKitInitializeTime` 初始化日历时读取板钟，按 `CNTPCT_EL0 / CNTFRQ_EL0` 补偿交接耗时。读取失败沿用平台时间下限。验收从预引导日志重建参数并逐字比对，再用 `[q8b-clock]` 的回调读数 `read`、平台下限 `floor`、实际日历 `utc` 和 `[timebase]` 的物理计数器核对时钟来源及偏差。
 
 ### 试验包的统一日志与渲染等待
 
 `make cpu-metal-runtime` 在 `./build/cpu-metal/runtime/` 生成普通组件，在 `activation/` 和 `login/` 分别生成激活摘要与首次登录试验组件。打包时核对模式、程序执行权限、launchd 启动任务与运行身份，检查辅助程序的 CodeDirectory 摘要在对应信任模块中唯一匹配。常驻镜像按写入 ESP 的实际字节再次核对。
 
-[一次性采集器](../board/runtime/q8b_bootlog.m)等系统启动满 120 秒后检查 Hardware、MobileActivation 和 FactoryData 三个目录，随后通过系统 `log show --last boot` 查询原版进程。按本次启动 UUID、进程路径、arm64e 镜像 UUID 和 PID 校验。限时 12 秒，输入最多 4 MiB、2,048 条事件和 16 个 PID。RAM 盘只发布数字摘要。第 24 轮使用 196 字节的首版格式，第二版为 260 字节，增加逐个 PID 的校验文案与隐私占位符标记。内核独立轮询摘要与崩溃报告，查询失败时仍可获得目录状态。
+[一次性采集器](../board/runtime/qcom_macos_bootlog.m)等系统启动满 120 秒后检查 Hardware、MobileActivation 和 FactoryData 三个目录，随后通过系统 `log show --last boot` 查询原版进程。按本次启动 UUID、进程路径、arm64e 镜像 UUID 和 PID 校验。限时 12 秒，输入最多 4 MiB、2,048 条事件和 16 个 PID。RAM 盘只发布数字摘要。第 24 轮使用 196 字节的首版格式，第二版为 260 字节，增加逐个 PID 的校验文案与隐私占位符标记。内核独立轮询摘要与崩溃报告，查询失败时仍可获得目录状态。
 
 | 主机输出 | 解释 |
 | --- | --- |
@@ -344,7 +344,7 @@ make dualboot-check ADB_SERIAL="$ADB_SERIAL"
 
 渲染服务把每条计算管线的工作组上限与执行宽度随创建回复一起交给客户端。旧版回复只含成功标志时，客户端继续逐项查询。专项内存试验由 `_windowserver` 在 RAM 盘创建私有目录，供同轮渲染进程复用 Mesa 与 metal2vulkan 的着色器缓存，配置容量分别为 64 MiB 和 32 MiB。目录创建失败时沿用进程内缓存。`make test-cpu-metal-render` 在主机上对比关闭缓存、冷缓存和热缓存的 1080p MPS 输出，并核对连续读取 64 对属性的额外回复数。
 
-[Metal 客户端](../board/runtime/q8b_render_queue.h)按队列序号跟踪已提交的命令缓冲。常规绘制达到三个在途缓冲时，创建或提交下一缓冲的线程释放发送锁并等待完成通知。没有完成回调时，复用原有状态查询推进回收。含显式事件等待的队列允许信号生产者继续提交。宿主测试连续提交 24 帧，核对完成回调、在途峰值和末帧全部像素。
+[Metal 客户端](../board/runtime/qcom_macos_render_queue.h)按队列序号跟踪已提交的命令缓冲。常规绘制达到三个在途缓冲时，创建或提交下一缓冲的线程释放发送锁并等待完成通知。没有完成回调时，复用原有状态查询推进回收。含显式事件等待的队列允许信号生产者继续提交。宿主测试连续提交 24 帧，核对完成回调、在途峰值和末帧全部像素。
 
 ### 串口观测和输入
 
@@ -369,14 +369,14 @@ python3.13 -B scripts/30-storage/build-commissioning-esp.py \
     --release out/release/radxa-q8b-macos --nvme --radio --login-log
 ```
 
-`login-log=1` 只在 NVMe 无线装机版启用。[观察器](../board/runtime/q8b_loginlog.m)在启动后第 30 至 600 秒内定期查询本轮统一日志的固定格式，按启动 UUID 原子发布数字摘要。串口行 `[q8b-login]` 的 `up` 是采样秒数，`status=0` 表示查询成功，`scanned` 为命中过滤条件的条数。`kinds` 是十六进制累计位图，每个[事件编号](../board/package/Q8BLoginLog.h)对应 `1ULL << kind`。`od`、`pam`、`account` 分别给出最近的目录验证、PAM 认证和账户检查公开错误码。零值可能表示系统未提供公开整数。桌面验收还需核对 Finder、Dock 及实际交互。
+`login-log=1` 只在 NVMe 无线装机版启用。[观察器](../board/runtime/qcom_macos_loginlog.m)在启动后第 30 至 600 秒内定期查询本轮统一日志的固定格式，按启动 UUID 原子发布数字摘要。串口行 `[q8b-login]` 的 `up` 是采样秒数，`status=0` 表示查询成功，`scanned` 为命中过滤条件的条数。`kinds` 是十六进制累计位图，每个[事件编号](../board/package/QcomMacosLoginLog.h)对应 `1ULL << kind`。`od`、`pam`、`account` 分别给出最近的目录验证、PAM 认证和账户检查公开错误码。零值可能表示系统未提供公开整数。桌面验收还需核对 Finder、Dock 及实际交互。
 
 排查重复锁定时，先在登录窗口等到第一组策略快照。按启动标签核对以下三类记录。
 
 | 记录 | 读法 |
 | --- | --- |
 | `[q8b-policy]` | `local` 为本地 UID 501 的目录策略，`auth` 为按同一账户名查找并核对 GUID 的认证节点策略。0 表示允许，−1 至 −4 依次表示未知、缺失、歧义、身份不符。`failed` 是本地目录的失败计数。`wait` 和 `denied` 取两节点已知的最大等待秒数和未满足策略条数。`aks` 与 `delay` 为内核另行采样的设备密钥袋失败计数和剩余等待秒数。−1 表示缺少可用读数。 |
-| `[q8b-aks]` | [驱动](../board/package/Q8BKeyStoreEvents.cpp)在同一把锁下记录操作前后计数。`op=1` 表示载入持久状态，`after` 是这一轮的起点。只把后续请求中 `after > before` 的差值计入本轮增量。按 `seq` 去重，出现缺号要标记观测不完整。 |
+| `[q8b-aks]` | [驱动](../board/package/QcomMacosKeyStoreEvents.cpp)在同一把锁下记录操作前后计数。`op=1` 表示载入持久状态，`after` 是这一轮的起点。只把后续请求中 `after > before` 的差值计入本轮增量。按 `seq` 去重，出现缺号要标记观测不完整。 |
 | `[q8b-login]` | `account=1024` 表示临时锁定，`1025` 表示账户检查报告锁定。新版 `account_at` 为最近一次账户检查失败的启动相对秒数。累计日志的同一条事件可以连续出现在多个快照里。对照实际输入、操作序列和登录窗口提示确认触发时点。 |
 
 操作码 2 至 10 依次为标量解锁、认证上下文解锁、结构体解锁、打包验证、附带上下文的验证、内核验证、设置、移除、空请求。`scope` 的 0 至 4 依次表示设备、系统钥匙串、显式用户、当前会话、其他句柄。`result` 的 0 至 7 依次表示成功、不匹配、等待、拒绝、不支持、参数错误、其他、目标缺失。新版记录的 `caller` 将有效 UID 分为 root、低于 501 的非 root、其余三类。`role` 的 0 至 5 依次表示未分类、securityd、loginwindow、opendirectoryd、coreauthd、authorizationhost。角色仅供归因。内核保留最近 32 条操作，串口每次心跳最多传 6 条。对齐不同来源时以事件序号、同源时钟和宿主收包顺序为准。
@@ -385,7 +385,7 @@ python3.13 -B scripts/30-storage/build-commissioning-esp.py \
 
 如果桌面退出且磁盘日志停止，继续读取同一启动标签的 `LIVE`。[存储心跳](../board/package/BootLog.c)从内存读取 `logstate`、日志轮次 `rounds`、日志错误 `logerr`、根卷读失败 `rooterr`、Data 错误 `dataerr` 及 Data 累计写入量 `wrmib`（MiB）。正常写盘时 `logstate=2` 且 `rounds` 递增。状态 3 表示打开失败或连续写入失败，状态 4 表示 GPT 复核异常。按同一标签对照最后一条已落盘记录与后续心跳。
 
-[装机控制台](../board/package/Q8BConsole.cpp)接管串口后，在内存保留首条 NVMe 命令失败记录并随心跳重发。`[q8b-nvme]` 行给出失败类别、队列号、命令号、操作码、命名空间、命令字及完成与控制器状态。按启动标签去重，首次出现时间是串口观测时间。预览传输期间，心跳可能延后。
+[装机控制台](../board/package/QcomMacosConsole.cpp)接管串口后，在内存保留首条 NVMe 命令失败记录并随心跳重发。`[q8b-nvme]` 行给出失败类别、队列号、命令号、操作码、命名空间、命令字及完成与控制器状态。按启动标签去重，首次出现时间是串口观测时间。预览传输期间，心跳可能延后。
 
 GENI 控制器复用固件的 `0x00884000`、115200 8N1 配置。独立线程收发每条 28 字节的输入请求及有界预览。请求绑定本次标签、单调序号与 CRC32。控制台在 `build/data-boot/trial/<标签>/` 保存引导摘要和预览，`preview-<请求序号>-<帧号>-<尺寸>.png` 区分同帧的不同请求，`frame-<帧号>.png` 指向该帧最后一次成功接收的内容。完整画面由 BootLog 另行采集。默认的持久化试启动使用 `TRIAL_SESSION=persistent`。使用 `TRIAL_SESSION=setup` 且未启用串口时，诊断程序只在看到 Language Chooser 后发送一次回车。
 
@@ -394,37 +394,37 @@ GENI 控制器复用固件的 `0x00884000`、115200 8N1 配置。独立线程收
 第 26、27 轮均已通过串口联网进入“创建 Mac 账户”页。主机需要安装 libslirp 4.9 或更高版本及 pkg-config。先按上面的流程生成内核和图形运行组件。以下命令从项目根执行，串口归第一个终端独占。
 
 ```sh
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=activation TRIAL_SECONDS=600
-make Q8B_BACKEND=docker qemu-delta
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=activation TRIAL_SECONDS=600
+make QCOM_MACOS_BACKEND=docker qemu-delta
 make dualboot-check ADB_SERIAL="$ADB_SERIAL"
 make trial-console UART_NET=1
 ```
 
-在第二个终端运行 `make dualboot-run ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3`。首个终端收到本轮 LIVE 后发起握手。控制台输入 `net` 查看数字统计。观察 `rx_dhcp_offer`、`rx_dhcp_ack`，再核对 `tx_dns`、`rx_dns` 和双向 TCP 计数。板端 `net` 表示主机握手有效，`ntx`、`nrx`、`nerr` 表示串口网络发帧、收帧与错误数。网络可在 UART 的 `setup` 和 `signin` 试验中按需启用。默认运行 `make trial-console` 使用离线模式。
+在第二个终端运行 `make dualboot-run ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3`。首个终端收到本轮 LIVE 后发起握手。控制台输入 `net` 查看数字统计。观察 `rx_dhcp_offer`、`rx_dhcp_ack`，再核对 `tx_dns`、`rx_dns` 和双向 TCP 计数。板端 `net` 表示主机握手有效，`ntx`、`nrx`、`nerr` 表示串口网络发帧、收帧与错误数。网络可在 UART 的 `setup` 和 `signin` 试验中按需启用。默认运行 `make trial-console` 使用离线模式。
 
-[网络适配器](../scripts/40-deploy/q8b-slirp.c)通过本地数据报套接字连接[控制台](../scripts/40-deploy/trial-uart-console.py)。主机向板卡提供 10.0.2.0/24 IPv4 网络和出站转发，禁用主机环回访问。板端使用[现有 Ethernet 接口](../board/package/Q8BEthernet.cpp)的 MAC 地址。网络帧保留在内存中，`boot.log` 记录序号与计数。握手后 30 秒内若没有续期或成功收帧，板端撤销链路。断开时丢弃排队帧。
+[网络适配器](../scripts/40-deploy/qcom-macos-slirp.c)通过本地数据报套接字连接[控制台](../scripts/40-deploy/trial-uart-console.py)。主机向板卡提供 10.0.2.0/24 IPv4 网络和出站转发，禁用主机环回访问。板端使用[现有 Ethernet 接口](../board/package/QcomMacosEthernet.cpp)的 MAC 地址。网络帧保留在内存中，`boot.log` 记录序号与计数。握手后 30 秒内若没有续期或成功收帧，板端撤销链路。断开时丢弃排队帧。
 
 调试串口为 115200 8N1，网络与截屏共用带宽。主机等对应序号的 READY 后每 5 ms 至多发送 32 个十六进制字符。板端核对 14–1514 字节的长度和 CRC32。网络收发繁忙时优先处理一条输入，1 秒后丢弃未发出的按键或点击。先确认预览与 ACK，再执行下一步。
 
 复现时依次确认欢迎页、英语、美国地区、设置为新设备、书写与口述语言、辅助功能的 Not Now 和数据与隐私说明。账户设置由设备所有者决定。RAM 试验结束后重启回到 Ubuntu，本轮初装进度随 RAM 盘释放。用 `make display-verify` 确认完整画面，用 `make desktop-verify` 单独校验桌面进程。
 
-本地保留采集时，可用 `make display-verify CAPTURE_TAG=m3b-b84e3612` 重放第 27 轮，或用 `CAPTURE_TAG=m3b-b369d6ac` 对照第 25 轮。查看 `[Setup]` 的工作线程配对与主线程等待两个计数。后台仍在查询时，设置助理也可能切换页面。串口网络错误和主机适配器的丢包分别计数，主机端以 `q8b-slirp` 退出统计为准。
+本地保留采集时，可用 `make display-verify CAPTURE_TAG=m3b-b84e3612` 重放第 27 轮，或用 `CAPTURE_TAG=m3b-b369d6ac` 对照第 25 轮。查看 `[Setup]` 的工作线程配对与主线程等待两个计数。后台仍在查询时，设置助理也可能切换页面。串口网络错误和主机适配器的丢包分别计数，主机端以 `qcom-macos-slirp` 退出统计为准。
 
 ### 首次登录诊断
 
 从空白初装种子启动，沿用上文的主机工具、串口和供电配置。更新内核、加载器和挂载工具后依次执行以下命令。
 
 ```sh
-make Q8B_BACKEND=host data-kernel
-make Q8B_BACKEND=docker firmware
+make QCOM_MACOS_BACKEND=host data-kernel
+make QCOM_MACOS_BACKEND=docker firmware
 make cpu-metal-runtime
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=login TRIAL_SECONDS=1440
-make Q8B_BACKEND=docker qemu-delta
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=login TRIAL_SECONDS=1440
+make QCOM_MACOS_BACKEND=docker qemu-delta
 make dualboot-check ADB_SERIAL="$ADB_SERIAL"
 make trial-console UART_NET=1
 ```
 
-在第二个终端执行 `make dualboot-run ADB_SERIAL="$ADB_SERIAL" Q8B_POWER_PORT=3`。此模式沿用只读 EFI 板钟和扩展采样周期。第 28 轮的会话切换在约 5 分钟后才出现登录提示，需为新会话另留启动时间。根据实际页面操作，录入密码前核对焦点并关闭终端回显，录入期间暂停预览。许可条款由设备所有者决定。
+在第二个终端执行 `make dualboot-run ADB_SERIAL="$ADB_SERIAL" RADXA_Q8B_POWER_PORT=3`。此模式沿用只读 EFI 板钟和扩展采样周期。第 28 轮的会话切换在约 5 分钟后才出现登录提示，需为新会话另留启动时间。根据实际页面操作，录入密码前核对焦点并关闭终端回显，录入期间暂停预览。许可条款由设备所有者决定。
 
 登录试验在重启前 30 秒开始尝试全屏抓帧。采集器每槽分配一次缓存，在 120 ms 内最多尝试三次。GOP 正在写入或帧号变化时丢弃该次数据，间隔 11 ms 再试。达到上限后留待下一槽。`shotstat` 依次记录尝试总数、写入冲突、帧号变化、分配失败、导出成功、本槽成功时的尝试序号及超时次数。核对首次发布成功的 `shot` 和后续样本，按采样时间计算稳定时长。
 
@@ -432,7 +432,7 @@ make trial-console UART_NET=1
 
 从第 30 轮起，挂载程序在 `mount -P 2` 时检查 Data 的用户模板。仅将精确指向只读系统模板相同相对位置的软链接替换为普通文件。复制保留元数据，先在同目录写完临时文件，复查原链接再重命名。该步骤和账户检查均要求有效的定时重启参数。RAM 登录试验使用 `q8b-login-trace=1 q8b-ram=1 data-persist=0`。持久化登录试验使用 `q8b-login-trace=2 data-persist=2 data-fua=1`。原始种子和 UFS Data 的身份由试验前后摘要独立核对。
 
-登录试验专用的 `q8b-account` 作业以 `nobody` 身份查询本地目录。默认种子的首个普通 UID 为 501。作业从开机第 60 秒开始，每次查询后间隔 12 秒，单次调用限时 10 秒。初装要求先观测到空记录，随后查到唯一账户、主目录属主一致且系统确认属于管理员组。主机按进程名和 PID 配对启动、退出日志。检查结果见 `make boot-log-verify` 的 `[Account]` 行。`setup` 的进度随 RAM 盘释放，`signin` 写入已初始化的 UFS Data。
+登录试验专用的 `QcomMacosUser` 作业以 `nobody` 身份查询本地目录。默认种子的首个普通 UID 为 501。作业从开机第 60 秒开始，每次查询后间隔 12 秒，单次调用限时 10 秒。初装要求先观测到空记录，随后查到唯一账户、主目录属主一致且系统确认属于管理员组。主机按进程名和 PID 配对启动、退出日志。检查结果见 `make boot-log-verify` 的 `[Account]` 行。`setup` 的进度随 RAM 盘释放，`signin` 写入已初始化的 UFS Data。
 
 新构建的账户作业还会核对认证节点的同 UID 记录与本地用户 GUID，并用 `ODRecordAuthenticationAllowed` 查询当时的账户策略。清单含 `account_policy=true` 时，退出码 0 表示上述检查均通过，10–16 表示已核实管理员身份后遇到的目录或策略问题。旧包的退出码 0 只证明本地账户三项检查成功。
 
@@ -447,10 +447,10 @@ make trial-console UART_NET=1
 在完成上面的内核和运行组件构建后，将打包命令改为下列命令，后续 QEMU、板端预检、串口和试启动步骤相同。
 
 ```sh
-make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth TRIAL_SECONDS=1440
+make QCOM_MACOS_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY_MIB=12256 TRIAL_TRACE=auth TRIAL_SECONDS=1440
 ```
 
-`TRIAL_TRACE=auth` 在 RAM 初装和 UFS 登录试验中都加入独立的 [q8b-loginlog](../board/runtime/q8b_loginlog.m)。该作业以系统 LaunchDaemon 默认身份在开机时间达到 `autoreset - 50` 秒后查询一次本次启动的 OSLogStore。仅匹配 26C5035r 上四个系统进程的静态日志格式，对明确的单整数错误模板读取数字错误码。摘要包含各进程条数、PID、事件类别、次数及首末时间。查询失败、超限和无匹配分别报告。作业原子发布摘要，内核校验文件属性、启动 UUID 和记录范围后输出数字行。错误事件的 `code=0` 表示缺少可用错误码。`kind=29` 只表示命中改密限制相关模板，判断实际结果还需对照 OD 与 PAM 的返回事件。
+`TRIAL_TRACE=auth` 在 RAM 初装和 UFS 登录试验中都加入独立的 [q8b-loginlog](../board/runtime/qcom_macos_loginlog.m)。该作业以系统 LaunchDaemon 默认身份在开机时间达到 `autoreset - 50` 秒后查询一次本次启动的 OSLogStore。仅匹配 26C5035r 上四个系统进程的静态日志格式，对明确的单整数错误模板读取数字错误码。摘要包含各进程条数、PID、事件类别、次数及首末时间。查询失败、超限和无匹配分别报告。作业原子发布摘要，内核校验文件属性、启动 UUID 和记录范围后输出数字行。错误事件的 `code=0` 表示缺少可用错误码。`kind=29` 只表示命中改密限制相关模板，判断实际结果还需对照 OD 与 PAM 的返回事件。
 
 登录内核逐槽输出 `[q8b-volume]`。其中 `ioctl` 计数已分派的 vnode 控制调用，`bio` 计数块 I/O 完成，`mapping` 计数 IOMedia 与 IOBlockStorageDriver 经 IOService 的状态转换。从第 56 轮起，`open` 计数块设备和字符设备的 vnode 打开，`fsync`、`blockmap` 分别计数 vnode 同步和块映射。第 58 轮新增 `diskopen`，只统计块设备及经 `chrtoblk` 能映射到块设备的原始字符设备。它是 `open` 的子集。各自记录总调用、`ENXIO` 命中、最近错误的启动相对微秒和映射状态码。计数覆盖全系统。对比错误前后相邻快照，先核对调用数增长，再解读错误数。
 
@@ -461,30 +461,30 @@ make Q8B_BACKEND=docker trial-pack TRIAL_SESSION=setup TRIAL_UART=1 TRIAL_MEMORY
 使用上面生成的内核、首次设置种子和运行环境，并按 [持久化 Data 独立包](./persistent-data-boot.md)准备 SHNGROOT 与 USB 救援输入。从项目根目录构建。
 
 ```sh
-export Q8B_CONFIG=q8b_macos27_edl_cpu_metal_defconfig
+export QCOM_MACOS_CONFIG=radxa_q8b_macos27_edl_cpu_metal_defconfig
 export USB_HOST=1
-export Q8B_USB_FASTBOOT=1
-make -j1 Q8B_BACKEND=docker test-resident-policy stage esp-image
-make Q8B_BACKEND=host Q8B_COPY_USERDATA=1 edl-bundle
-make Q8B_BACKEND=docker qemu-smoke
-cd out/release/q8b-macos27-edl-cpu-metal-host-usb
+export QCOM_MACOS_USB_FASTBOOT=1
+make -j1 QCOM_MACOS_BACKEND=docker test-resident-policy stage esp-image
+make QCOM_MACOS_BACKEND=host QCOM_MACOS_COPY_USERDATA=1 edl-bundle
+make QCOM_MACOS_BACKEND=docker qemu-smoke
+cd out/release/radxa-q8b-macos27-edl-cpu-metal-host-usb
 shasum -a 256 -c SHA256SUMS
 ./flash-edl.sh --dry-run
 ./flash-fastboot.sh --dry-run
 ```
 
-`USB_HOST=1` 将 `q8b-usb=1` 写入常驻引导参数，使用 `build/stage/cpu-metal-host` 和带 `-host` 的发布目录。`Q8B_USB_FASTBOOT=1` 在 ESP 中加入独立的 USB-C 救援环境，追加目录后缀 `-usb`。两个开关分别生效。保持各构建阶段的选择一致。常驻包使用首次设置种子，实体键鼠登录试验另用独立预置卷。
+`USB_HOST=1` 将 `q8b-usb=1` 写入常驻引导参数，使用 `build/stage/cpu-metal-host` 和带 `-host` 的发布目录。`QCOM_MACOS_USB_FASTBOOT=1` 在 ESP 中加入独立的 USB-C 救援环境，追加目录后缀 `-usb`。两个开关分别生效。保持各构建阶段的选择一致。常驻包使用首次设置种子，实体键鼠登录试验另用独立预置卷。
 
-Docker 也支持 `Q8B_COPY_USERDATA=1 edl-bundle`，需要为完整根镜像预留空间。macOS 主机在同一 APFS 卷上使用写时复制，发布目录内的根镜像是独立文件。常驻包使用 512 MiB ESP、完整内核和 `AUTO_BOOT.FLAG`。整包面向独占 LUN 0 的安装目标，会重新分区。保留 Ubuntu 的双系统板使用上方一次性试启动流程。
+Docker 也支持 `QCOM_MACOS_COPY_USERDATA=1 edl-bundle`，需要为完整根镜像预留空间。macOS 主机在同一 APFS 卷上使用写时复制，发布目录内的根镜像是独立文件。常驻包使用 512 MiB ESP、完整内核和 `AUTO_BOOT.FLAG`。整包面向独占 LUN 0 的安装目标，会重新分区。保留 Ubuntu 的双系统板使用上方一次性试启动流程。
 
 ## 图形链路
 
-1. DarwinBoot 传递 UEFI GOP。`Q8BDisplay.cpp` 从 `PE_current_console` 读取起始地址 `0xc6200000`、1920×1080、每行 7680 字节。仅映射实际的 8,294,400 字节 BGRX 表面。XNU 已在启动阶段选择串口，控制台交接时重复选择直接返回。
-2. `IOMobileGraphicsFamily` 加载后初始化 `NativeLegacyDisplay`。等 `IOKitBSDInit` 发布 IOBSD，`IOSurfaceRoot` 匹配后把显示服务挂到 `/arm-io/gop-display`。CPU 拷贝或转换半浮点 IOSurface，使用 60 Hz 软件定时。`Q8BEthernet` 注册 en0，TimeSync 可读取本地管理的单播地址。串口内存试验通过握手后接通主机网络，默认链路为断开状态。
-3. `Q8BSoftwareMetal` 在 `IOGraphicsFamily` 下注册 `IOAccelerator`。`XnuCpuMetal` 负责 Metal API，`q8b-renderd` 负责 metal2vulkan、Lavapipe 和 LLVM MCJIT。每个图形进程与独立渲染进程共享一对 4 MiB 环，内核维护配对和映射生命周期。`launchd` 以 `_windowserver` 启动管理进程。每个渲染进程核验签名、安装路径和运行身份。
-4. [版本锁](../third_party/pins.json)固定 xnulinux 源码。`build-graphics-runtime.py` 核验其 `v2026.12.7` 发布包、提取 arm64e、构建本地通信层和渲染服务，校验最终签名并加入板级开发信任模块。`build-lavapipe.sh` 锁定 Mesa 26.3.1 与 LLVM 22.1.8，复用上游四个 Mesa 补丁。着色器代码页由 `Q8BShaderMapper` 申请，使用 `MAP_JIT`，重定位期间可写，完成后交由 LLVM 设置只读执行和指令缓存同步。`q8b-renderd` 使用 `com.apple.security.cs.allow-jit`。
+1. DarwinBoot 传递 UEFI GOP。`RadxaQ8BDisplay.cpp` 从 `PE_current_console` 读取起始地址 `0xc6200000`、1920×1080、每行 7680 字节。仅映射实际的 8,294,400 字节 BGRX 表面。XNU 已在启动阶段选择串口，控制台交接时重复选择直接返回。
+2. `IOMobileGraphicsFamily` 加载后初始化 `NativeLegacyDisplay`。等 `IOKitBSDInit` 发布 IOBSD，`IOSurfaceRoot` 匹配后把显示服务挂到 `/arm-io/gop-display`。CPU 拷贝或转换半浮点 IOSurface，使用 60 Hz 软件定时。`QcomMacosEthernet` 注册 en0，TimeSync 可读取本地管理的单播地址。串口内存试验通过握手后接通主机网络，默认链路为断开状态。
+3. `QcomMacosSoftwareMetal` 在 `IOGraphicsFamily` 下注册 `IOAccelerator`。`XnuCpuMetal` 负责 Metal API，`QcomMacosRender` 负责 metal2vulkan、Lavapipe 和 LLVM MCJIT。每个图形进程与独立渲染进程共享一对 4 MiB 环，内核维护配对和映射生命周期。`launchd` 以 `_windowserver` 启动管理进程。每个渲染进程核验签名、安装路径和运行身份。
+4. [版本锁](../third_party/pins.json)固定 xnulinux 源码。`build-graphics-runtime.py` 核验其 `v2026.12.7` 发布包、提取 arm64e、构建本地通信层和渲染服务，校验最终签名并加入板级开发信任模块。`build-lavapipe.sh` 锁定 Mesa 26.3.1 与 LLVM 22.1.8，复用上游四个 Mesa 补丁。着色器代码页由 `QcomMacosShaderMapper` 申请，使用 `MAP_JIT`，重定位期间可写，完成后交由 LLVM 设置只读执行和指令缓存同步。`QcomMacosRender` 使用 `com.apple.security.cs.allow-jit`。
 5. SC8280XP 缺少硬件 DIT 和 SB。EL0 遇到可选时序操作时采用 `DSB SY` 和 `ISB`，读取 DIT 返回实际保存状态。该兼容路径提供指令屏障，处理器仍缺少硬件数据无关时序保证。
-6. `Q8BInput` 在 IOHIDFamily 加载后通过 IOHIDResource 注册虚拟键盘与绝对指针。输入报告分别为 8 字节和 6 字节。`q8b-hid=1` 只注册。`q8b-hid=2` 发送一次中性键盘报告和绝对坐标 (12288, 16384)，对应 1920×1080 屏幕的 (720, 540)。实体 USB 键鼠由 `Q8BUsbXhci` 下的原生 USB Host 和 HID 驱动处理。
+6. `QcomMacosInput` 在 IOHIDFamily 加载后通过 IOHIDResource 注册虚拟键盘与绝对指针。输入报告分别为 8 字节和 6 字节。`q8b-hid=1` 只注册。`q8b-hid=2` 发送一次中性键盘报告和绝对坐标 (12288, 16384)，对应 1920×1080 屏幕的 (720, 540)。实体 USB 键鼠由 `RadxaQ8BUsbXhci` 下的原生 USB Host 和 HID 驱动处理。
 
 ## 证据与故障诊断
 

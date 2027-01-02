@@ -60,9 +60,9 @@ def main():
     if bundle.parent != args.assembly.parent or not bundle.stem.isalnum() or bundle.suffix not in (".bin", ".payload"):
         raise ValueError("Use an adjacent Recovery payload with a simple filename")
     args.assembly.write_text(
-        '.section .rdata,"dr"\n.balign 16\n.ascii "Q8BCableIndexV01"\n.global q8b_lab_start\nq8b_lab_start:\n'
+        '.section .rdata,"dr"\n.balign 16\n.ascii "Q8BCableIndexV01"\n.global qcom_macos_lab_start\nqcom_macos_lab_start:\n'
         f'.incbin "{bundle.name}"\n'
-        '.global q8b_lab_end\nq8b_lab_end:\n', encoding="ascii")
+        '.global qcom_macos_lab_end\nqcom_macos_lab_end:\n', encoding="ascii")
 
 
 if __name__ == "__main__":

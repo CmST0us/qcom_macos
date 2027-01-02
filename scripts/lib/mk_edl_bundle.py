@@ -140,7 +140,7 @@ REPO_TOP="$(cd "$PKG_DIR/../../.." 2>/dev/null && pwd || true)"
 YES=0
 DO_RESET=1
 VERIFY_ALL=0
-LOADER="${Q8B_EDL_LOADER:-}"
+LOADER="${QCOM_MACOS_EDL_LOADER:-}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -156,7 +156,7 @@ done
 # Locate Firehose loader
 if [ -z "$LOADER" ]; then
   for cand in \
-    "${Q8B_DL_DIR:-}/prog_firehose_ufs.elf" \
+    "${QCOM_MACOS_DL_DIR:-}/prog_firehose_ufs.elf" \
     "$REPO_TOP/dl/prog_firehose_ufs.elf" \
     "$HOME/.cache/q8b-ufs-provision/prog_firehose_ufs.elf"; do
     if [ -n "$cand" ] && [ -f "$cand" ]; then
@@ -171,7 +171,7 @@ EDL_BIN="${EDL_NG_BIN:-$(command -v edl-ng || true)}"
 QDL_BIN="${QDL_BIN:-$(command -v qdl || true)}"
 if [ -z "$EDL_BIN" ]; then
   for zipcand in \
-    "${Q8B_DL_DIR:-}"/edl-ng-dist-*.zip \
+    "${QCOM_MACOS_DL_DIR:-}"/edl-ng-dist-*.zip \
     "$REPO_TOP"/dl/edl-ng-dist-*.zip \
     "$HOME/.cache/q8b-ufs-provision"/edl-ng-dist-*.zip; do
     if [ -f "$zipcand" ]; then
@@ -263,7 +263,7 @@ echo "[flash-fastboot] DONE"
 INSTALL_EDL_SH = r'''#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-exec "${Q8B_PYTHON:-python3}" -B ./install-ufs.py "$@"
+exec "${QCOM_MACOS_PYTHON:-python3}" -B ./install-ufs.py "$@"
 '''
 
 INSTALL_FASTBOOT_SH = r'''#!/usr/bin/env bash
@@ -280,7 +280,7 @@ case "$#:${1-}" in
   *) echo "Usage: flash-fastboot.sh [--dry-run|--yes]" >&2; exit 2 ;;
 esac
 
-exec "${Q8B_PYTHON:-python3}" -I -B - <<'PY'
+exec "${QCOM_MACOS_PYTHON:-python3}" -I -B - <<'PY'
 import hashlib
 import json
 import os
@@ -398,7 +398,7 @@ PY
 PROJECT = Path(__file__).resolve().parents[2]
 INSTALL_SCRIPTS = {
     "install-ufs.py": PROJECT / "scripts/40-deploy/install-ufs.py",
-    "q8b_edl.py": PROJECT / "scripts/lib/q8b_edl.py",
+    "qcom_macos_edl.py": PROJECT / "scripts/lib/qcom_macos_edl.py",
     "ufs_layout.py": PROJECT / "scripts/lib/ufs_layout.py",
     "legacy_ufs.py": PROJECT / "scripts/lib/legacy_ufs.py",
     "ufs_sparse.py": PROJECT / "scripts/lib/ufs_sparse.py",
@@ -431,7 +431,7 @@ def write_install_files(directory, data_image):
         (directory / name).write_bytes(data)
         if name.endswith(".sh"):
             (directory / name).chmod(0o755)
-    dl = Path(os.environ.get("Q8B_DL_DIR") or PROJECT / "dl")
+    dl = Path(os.environ.get("QCOM_MACOS_DL_DIR") or PROJECT / "dl")
     for name, source in ((ARCHIVE, PROJECT / "docker/vendor" / ARCHIVE),
                          (LOADER, dl / "q8b-261015" / LOADER)):
         if not source.is_file() or sha256_file(source) != TOOL_PINS[name]:
@@ -546,7 +546,7 @@ def validate_adreno_esp(image, meta, *, usb_host, dpu_mode=0, video=False, nvme=
 
 
 def release_target(cfg, *, usb_host, usb_fastboot, dpu_mode, video=False):
-    target = cfg["Q8B_TARGET_NAME"]
+    target = cfg["QCOM_MACOS_TARGET_NAME"]
     if target == board_config.RESIDENT_NAME:
         return target
     if usb_host:
@@ -594,23 +594,23 @@ def build_bundle(args, staged):
     from legacy_ufs import FULL
 
     cfg = board_config.ufs_config(image_config(args.config, args.dpu))
-    layout = cfg["Q8B_FLASH_LAYOUT"]
-    profile = cfg["Q8B_BOOT_PROFILE"]
+    layout = cfg["QCOM_MACOS_FLASH_LAYOUT"]
+    profile = cfg["QCOM_MACOS_BOOT_PROFILE"]
     resident = profile in resident_package_policy.RESIDENT_PROFILES
     native = profile == "adreno-metal"
     if args.video and not native:
         raise SystemExit("--video requires adreno-metal")
     if layout != "standalone":
-        raise SystemExit(f"edl-bundle requires Q8B_FLASH_LAYOUT=standalone (got {layout}); dualboot preserves Ubuntu on sda2")
+        raise SystemExit(f"edl-bundle requires QCOM_MACOS_FLASH_LAYOUT=standalone (got {layout}); dualboot preserves Ubuntu on sda2")
 
-    sector = int(cfg["Q8B_SECTOR_SIZE"])
-    total_sectors = int(cfg["Q8B_LUN0_TOTAL_SECTORS"])
-    efi_first = int(cfg["Q8B_EFI_FIRST_LBA"])
-    efi_last = int(cfg["Q8B_EFI_LAST_LBA"])
-    ud_first = int(cfg["Q8B_USERDATA_FIRST_LBA"])
-    ud_last = int(cfg["Q8B_USERDATA_LAST_LBA"])
-    bootlog_blocks = int(cfg["Q8B_BOOTLOG_BLOCKS"])
-    earlylog_lba = int(cfg["Q8B_EARLYLOG_START_LBA"])
+    sector = int(cfg["QCOM_MACOS_SECTOR_SIZE"])
+    total_sectors = int(cfg["QCOM_MACOS_LUN0_TOTAL_SECTORS"])
+    efi_first = int(cfg["QCOM_MACOS_EFI_FIRST_LBA"])
+    efi_last = int(cfg["QCOM_MACOS_EFI_LAST_LBA"])
+    ud_first = int(cfg["QCOM_MACOS_USERDATA_FIRST_LBA"])
+    ud_last = int(cfg["QCOM_MACOS_USERDATA_LAST_LBA"])
+    bootlog_blocks = int(cfg["QCOM_MACOS_BOOTLOG_BLOCKS"])
+    earlylog_lba = int(cfg["QCOM_MACOS_EARLYLOG_START_LBA"])
 
     if not args.esp_image.is_file():
         raise SystemExit(f"missing esp image: {args.esp_image}")
@@ -619,7 +619,7 @@ def build_bundle(args, staged):
 
     if bool(args.data_image) != native:
         raise ValueError("Only the native APFS release requires --data-image")
-    persistent = native or cfg.get("Q8B_WANT_DATA_RAMDISK") == "1"
+    persistent = native or cfg.get("QCOM_MACOS_WANT_DATA_RAMDISK") == "1"
     inputs = [args.esp_image, args.userdata_image]
     receipt = args.esp_image.with_suffix(".json")
     if args.usb_fastboot or persistent:
@@ -644,7 +644,7 @@ def build_bundle(args, staged):
 
     if args.usb_host and not resident:
         raise SystemExit("USB host requires a standalone graphics image")
-    if resident and (not persistent or cfg["Q8B_BOOT_MODE"] != "auto" or sector != 4096):
+    if resident and (not persistent or cfg["QCOM_MACOS_BOOT_MODE"] != "auto" or sector != 4096):
         raise SystemExit("Resident graphics require auto boot, persistent Data and 4096-byte UFS sectors")
     esp_sha = None
     if args.usb_fastboot or persistent:
@@ -656,7 +656,7 @@ def build_bundle(args, staged):
             raise SystemExit("Rebuild the matching ESP before bundling")
     if native:
         auto = validate_esp_receipt(args.esp_image, meta, size=esp_bytes, usb_fastboot=args.usb_fastboot)
-        if auto != (cfg["Q8B_TARGET_NAME"] == board_config.RESIDENT_NAME):
+        if auto != (cfg["QCOM_MACOS_TARGET_NAME"] == board_config.RESIDENT_NAME):
             raise SystemExit("ESP storage transport does not match the selected Adreno target")
         validate_adreno_esp(args.esp_image, meta, usb_host=args.usb_host, dpu_mode=args.dpu, video=args.video)
         if auto:
@@ -740,8 +740,8 @@ def build_bundle(args, staged):
                                  dpu_mode=args.dpu, video=args.video),
         "usb_fastboot": args.usb_fastboot,
         "layout": layout,
-        "boot_mode": cfg["Q8B_BOOT_MODE"],
-        "boot_profile": cfg["Q8B_BOOT_PROFILE"],
+        "boot_mode": cfg["QCOM_MACOS_BOOT_MODE"],
+        "boot_profile": cfg["QCOM_MACOS_BOOT_PROFILE"],
         "lun": 0,
         "sector_size": sector,
         "total_sectors": total_sectors,

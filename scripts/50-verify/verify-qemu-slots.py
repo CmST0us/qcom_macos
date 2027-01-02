@@ -49,7 +49,7 @@ def driver(work, clang, linker, slot):
     source = HERE.parents[1] / "firmware/loader/test_slot_driver.c"
     subprocess.run([clang, "--target=aarch64-unknown-windows", "-ffreestanding", "-fno-stack-protector",
                     "-fno-builtin", "-fshort-wchar", "-O2", "-Wall", "-Wextra", "-Werror",
-                    f"-DQ8B_TEST_SLOT={slot}", "-c", source, "-o", "driver.obj"], cwd=work, check=True)
+                    f"-DQCOM_MACOS_TEST_SLOT={slot}", "-c", source, "-o", "driver.obj"], cwd=work, check=True)
     subprocess.run([linker, "/subsystem:efi_boot_service_driver", "/entry:efi_main", "/nodefaultlib",
                     "/opt:ref", "/timestamp:0", "/out:DarwinBoot.efi", "driver.obj"], cwd=work, check=True)
     return (work / "DarwinBoot.efi").read_bytes()
@@ -147,7 +147,7 @@ class Slots:
         self.bios = str(Path(health.detect_edk2()).resolve(strict=True))
         with tempfile.TemporaryDirectory(dir=work, prefix="esp-") as folder:
             self.args, self.payloads, self.offsets, self.update = fixture(Path(folder), disk, loader)
-        # Q8B_NVME_EMULATION accepts this System marker. Data uses a checksummed NXSB.
+        # QCOM_MACOS_NVME_EMULATION accepts this System marker. Data uses a checksummed NXSB.
         self.write(LAYOUT.system_first * BLOCK, b"S" * BLOCK)
         self.write(LAYOUT.store_first * BLOCK, superblock(LAYOUT.data_pages))
         self.binding = None
@@ -246,8 +246,8 @@ class Slots:
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("loader", type=Path, help="Q8BSlotStartTest.efi")
+    parser.add_argument("loader", type=Path, help="QcomMacosSlotStartTest.efi")
     loader = parser.parse_args().loader.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="q8b-slots-") as temp:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-slots-") as temp:
         with (Path(temp) / "ssd.img").open("x+b") as disk:
             Slots(Path(temp), disk, loader).verify()

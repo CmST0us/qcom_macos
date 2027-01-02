@@ -26,8 +26,8 @@ with patch.object(sys, "path", [*SCRIPT_DIRS, *sys.path]):
     from activation_diagnostics import handoff_arguments
 
     BUILDER = runpy.run_path(str(ROOT / "scripts/30-storage/build-graphics-runtime.py"))
-AGENT = "Library/LaunchAgents/org.unixnu.q8b.motion.plist"
-PROGRAM = "Library/PrivilegedHelperTools/q8b-motion"
+AGENT = "Library/LaunchAgents/org.unixnu.QcomMacos.motion.plist"
+PROGRAM = "Library/PrivilegedHelperTools/QcomMacosMotion"
 MARKERS = b"--ram-motion\0q8b-ram\0lab\0q8s\0/private/tmp/q8b-motion-v2\0"
 
 
@@ -213,7 +213,7 @@ class MotionTests(unittest.TestCase):
         files = {name.decode(): entry for name, entry in entries.items()}
         trust = (self.native / "motion/kernel.macho.trustcache").read_bytes()
         job = plistlib.loads(files[AGENT][1])
-        self.assertEqual(job, dict(Label="org.unixnu.q8b.motion", ProgramArguments=["/" + PROGRAM, "--ram-motion"],
+        self.assertEqual(job, dict(Label="org.unixnu.QcomMacos.motion", ProgramArguments=["/" + PROGRAM, "--ram-motion"],
                                    LimitLoadToSessionType="Aqua", ProcessType="Interactive",
                                    RunAtLoad=True, LaunchOnlyOnce=True))
 
@@ -254,7 +254,7 @@ class MotionTests(unittest.TestCase):
             slot = (ram.ram_slot(trial["ram_seed_identity"]) + "[mem] max=12256MiB actual=12256MiB sane=12000MiB\n"
                     f"A files={count} wr={count} same=0 fail=0 err=0 mount=5/0\n")
             log = (f"owner Data: GPU addon {count} files, {count} written, 0 same, 0 failed (0); "
-                   "GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 300 q8b-metal-test\n")
+                   "GPUBundles stage 5, status 0, protected 41 (0)\nexec: pid 300 QcomMacosMetal\n")
             with patch.object(ram, "MESSAGES", ram.MESSAGES + log.encode()):
                 errors, output = ram.verify_window(trial, slot, slot)
                 self.assertEqual(errors, [])

@@ -3,8 +3,8 @@
 @@ -23,5 +23,5 @@
  #include "PersistOverlay.h"
  #include "DirectDisk.h"
--#include "Q8BRamTrial.h"
-+#include "Q8BSnapshot.h"
+-#include "QcomMacosRamTrial.h"
++#include "QcomMacosSnapshot.h"
 
  extern "C" {
 @@ -72,4 +72,9 @@
@@ -19,8 +19,8 @@
    OSDeclareDefaultStructors(NativeRamBlock)
 @@ -84,4 +89,6 @@
    bool isBig = false;
-   Q8BRamTrial trial;
-+  Q8BSnapshot *snapshot = nullptr;
+   QcomMacosRamTrial trial;
++  QcomMacosSnapshot *snapshot = nullptr;
 +  char checkpointTag[16] = {};
    uint8_t seedHash[32] = {};
    persist::Overlay overlay;
@@ -30,7 +30,7 @@
 +  void saveCheckpoint() {
 +    IOLockLock(gate);
 +    bool ok = online && storeAttached && native_ram_block_writes && !native_ram_block_failures &&
-+              !q8b_ram_invalid && !q8b_ram_offline && snapshot->save(trial, seedHash, checkpointTag);
++              !qcom_macos_ram_invalid && !qcom_macos_ram_offline && snapshot->save(trial, seedHash, checkpointTag);
 +    IOLog("[Q8B] snapshot commit=%d records=%u bytes=%llu\n", ok, snapshot->records(), snapshot->bytes());
 +    IOLockUnlock(gate);
 +  }
@@ -40,12 +40,12 @@
 @@ -392,4 +407,20 @@
  OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
 
-+#if __has_include(<Q8BRecoveryBuild.h>)
-+extern "C" void q8b_recovery_shutdown(void);
++#if __has_include(<QcomMacosRecoveryBuild.h>)
++extern "C" void qcom_macos_recovery_shutdown(void);
 +#endif
-+extern "C" void q8b_save_checkpoint(int poweroff) {
-+#if __has_include(<Q8BRecoveryBuild.h>)
-+  q8b_recovery_shutdown();
++extern "C" void qcom_macos_save_checkpoint(int poweroff) {
++#if __has_include(<QcomMacosRecoveryBuild.h>)
++  qcom_macos_recovery_shutdown();
 +  return;
 +#endif
 +  if (poweroff) return; // Only an orderly reboot publishes the RAM checkpoint.
@@ -69,11 +69,11 @@
 +        !PE_parse_boot_argn("q8b-login-trace", &trace, sizeof trace) || trace != 1 ||
 +        !PE_parse_boot_argn("autoreset", &timer, sizeof timer) || timer < 100 || timer > 1440 ||
 +        !PE_parse_boot_argn("build-tag", checkpointTag, sizeof checkpointTag) ||
-+        !Q8BSnapshot::validTag(checkpointTag) || !q8b_snapshot_open(mode)) {
++        !QcomMacosSnapshot::validTag(checkpointTag) || !qcom_macos_snapshot_open(mode)) {
 +      IOLog("[Q8B] snapshot window refused\n");
 +      return false;
 +    }
-+    snapshot = static_cast<Q8BSnapshot *>(IOMallocZeroData(sizeof(Q8BSnapshot)));
++    snapshot = static_cast<QcomMacosSnapshot *>(IOMallocZeroData(sizeof(QcomMacosSnapshot)));
 +    if (!snapshot) return false;
 +    if (mode == 1) {
 +      if (!snapshot->blank()) {
@@ -103,6 +103,6 @@
 @@ -703,4 +764,5 @@
  void NativeRamBlock::free()
  {
-+  if (snapshot) IOFreeData(snapshot, sizeof(Q8BSnapshot));
++  if (snapshot) IOFreeData(snapshot, sizeof(QcomMacosSnapshot));
    trial.close();
    if (flushCall) { thread_call_cancel_wait(flushCall); thread_call_free(flushCall); flushCall = nullptr; }

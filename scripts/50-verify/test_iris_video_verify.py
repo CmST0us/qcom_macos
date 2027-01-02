@@ -12,11 +12,11 @@ with patch.object(sys, "path", sys.path.copy()):
 
 RESULT = ("width=640 height=480 frames=12 enc_hw=1 dec_hw=1 encoded=12 decoded=12 "
           "verified=12 bytes=5921 stage=done status=0 rc=0")
-LOG = f"""[  20.100000]: exec: pid 129 q8b-video
+LOG = f"""[  20.100000]: exec: pid 129 QcomMacosVideo
 [  36.000000]: [q8b-vt] pid=129 [q8b-video] codec=h264 {RESULT}
 [  37.000000]: [q8b-vt] pid=129 [q8b-video] codec=hevc {RESULT}
 [  37.000002]: [q8b-vt] pid=129 [q8b-video] done=1 passed=2 total=2 rc=0
-[  37.100000]: exit: pid 129 q8b-video status 0
+[  37.100000]: exit: pid 129 QcomMacosVideo status 0
 """
 SLOT = """[video] 6 0 24000102 92 92 1 0 0 1 1 0 0 0/0 7 0 512 0 video-firmware.2.4.2
 [video hfi] enc=12/12 dec=12/12
@@ -30,10 +30,10 @@ class VideoTests(unittest.TestCase):
         report = ("width=3840 height=2160 frames=600 enc_hw=1 dec_hw=1 encoded=600 decoded=600 "
                   "verified=600 bytes=9327400 stage=done status=0 rc=0 fps=60 enc_ns=9000000000 "
                   "dec_ns=7000000000 depth=10 sps=1 sei=3 pixels10=600")
-        probe = f"""[  12.040000]: exec: pid 190 q8b-video
+        probe = f"""[  12.040000]: exec: pid 190 QcomMacosVideo
 [  60.120000]: [q8b-vt] pid=190 [q8b-video] codec=hevc {report}
 [  60.121000]: [q8b-vt] pid=190 [q8b-video] done=1 passed=1 total=1 rc=0
-[  60.130000]: exit: pid 190 q8b-video status 0
+[  60.130000]: exit: pid 190 QcomMacosVideo status 0
 """
         slot = """[video] 6 0 24000207 2310 2310 2 0 0 2 1 0 0 0/0 7 0 1024 0 video-firmware.2.4.2
 [video vt] 2 3 3032 0 | 2 1200 1200 0 0 0/0

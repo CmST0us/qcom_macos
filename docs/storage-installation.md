@@ -1,4 +1,4 @@
-# Q8B 安装通道与磁盘布局
+# QcomMacos 安装通道与磁盘布局
 
 ## 当前实现
 
@@ -13,7 +13,7 @@
 
 ## USB-C 线刷
 
-使用 `./unixnu install --storage ufs --transport cable` 或 `./unixnu install --storage nvme --transport cable` 预演。在安装包目录可直接运行 `python3 -I -B qcom_macos-radxa_q8b-installer.zip install --storage ufs --transport cable`。安装电脑需提供 Android platform-tools 的 `fastboot`。**添加 `--yes` 会重建所选盘的分区和 Data**。
+使用 `./unixnu install --storage ufs --transport cable` 或 `./unixnu install --storage nvme --transport cable` 预演。在安装包目录可直接运行 `python3 -I -B QcomMacos-Installer.zip install --storage ufs --transport cable`。安装电脑需提供 Android platform-tools 的 `fastboot`。**添加 `--yes` 会重建所选盘的分区和 Data**。
 
 主机自动选择唯一的 9008 设备。`--location` 可指定 Mac 的 USB locationID 或 Linux 的 USB 端口。主机传输结束后继续供电，等待板端收尾和自动启动。[128 GB UFS 实测](./milestones.md#ufs-正式-usb-c-线刷) 使用原始 System 线刷。通用安装包在主机上直接按需解码 XZ，再交给同一套 Fastboot 写入服务。
 
@@ -21,7 +21,7 @@
 
 Qualcomm 的 [qdl ks](https://github.com/qualcomm/qdl/blob/master/docs/kickstart.md) 根据设备发起的 Sahara 请求发送相应映像。USB 模式要求 qdl 2.9 或以上。独立 [Fastboot EFI](https://github.com/qualcomm/fastboot.efi) 使用 UEFI Boot Services，需要固件完成 DDR 初始化和应用交接。[Q8B 公开固件](https://dl.radxa.com/dragon/q8b/images/)提供常规 Firehose，尚未找到适配 Q8B 的 USB flashless 启动包。
 
-取得厂商物料后，在包旁按[主机映射格式](../scripts/lib/ram_boot.py)生成本地 JSON。顶层字段为 `board=Q8B`、`soc=SC8280XP`、`boot=flashless`、厂商版本 `bsp` 和数组 `images`。每项填写由厂商定义的数字 `id`、相对路径 `path`、`sha256` 和 `role`。前级用 `firmware`。交付载荷二选一，由前级请求 `efi`（路径固定为 `Q8BRamFastboot.efi`），或使用含该应用的厂商成品 `package`，额外填写打包回执里的 `application_sha256`。主机按指定的映像校验摘要，板级启动策略由原厂固件执行。
+取得厂商物料后，在包旁按[主机映射格式](../scripts/lib/ram_boot.py)生成本地 JSON。顶层字段为 `board=Q8B`、`soc=SC8280XP`、`boot=flashless`、厂商版本 `bsp` 和数组 `images`。每项填写由厂商定义的数字 `id`、相对路径 `path`、`sha256` 和 `role`。前级用 `firmware`。交付载荷二选一，由前级请求 `efi`（路径固定为 `RadxaQ8BRamFastboot.efi`），或使用含该应用的厂商成品 `package`，额外填写打包回执里的 `application_sha256`。主机按指定的映像校验摘要，板级启动策略由原厂固件执行。
 
 每次 `qdl ks` 对应一个 `stage`。同一次连接内请求多个映像时均使用默认值 1。厂商要求引导前级传输完成后重新枚举时，下一次调用的映像填 `stage=2`，此后依次递增。主机逐阶段检查板端请求和接收结果，等待同端口出现新的 9008 实例。最终以独立的 Fastboot 握手为准。若发行版的 qdl 在 macOS 上因重复 LC_RPATH 无法启动，可在 [qdl v2.9.1 源码](https://github.com/qualcomm/qdl/tree/v2.9.1)目录执行 `meson setup build -Dzip-container=disabled -Dtests=disabled -Dnbdkit=disabled` 和 `ninja -C build qdl`，用 `QDL_BIN` 指向该程序。
 
@@ -37,8 +37,8 @@ Qualcomm 的 [qdl ks](https://github.com/qualcomm/qdl/blob/master/docs/kickstart
 
 1. 主机在 ESP 副本加入 `CABLE.EFI`、`CABLE.IDX` 和本次会话标识 `CABLE.ID`。常驻 Fastboot 位于该镜像内。正式 `cable` 通道由 Firehose 识别目标盘，按实盘几何处理事务页、ESP 和主备 GPT。
 2. 可选的 `ram-fastboot` 通道另外包含 `RAMFB.EFI`，由[独立应用](../firmware/fastboot/ram_install.c)处理引导写入。主机识别 `18d1:d00d` 和 `Q8B-mode=ram`，发送选盘命令、含目标指纹的 `q8b-plan` 和 64 个 8 MiB EFI 分片。板端先暂存首片，写入其余分片后再提交首片和双 GPT。
-3. 重启后 Q8BStart 看到 IDX 就启动常驻 USB Fastboot，枚举为 `18d1:4ee0`。主机核对 `Q8B-mode=cable`、会话标识和存储类型，发送 2099 块，末块 4 MiB。板端逐块核对序号、长度和摘要，只向同盘 System 写入。最后同步后将 IDX 改名为 RDY。传输中 USB 路径改变时，主机重新识别设备，核对 EFI 阶段的盘指纹或 System 阶段的会话标识，从板端报告的 `Q8B-next` 继续。进度只在本次运行中有效。重新发起完整首装需要重新指定目标并确认覆盖。
-4. Q8BStart 看到 RDY 后从同盘启动 Recovery。板端快速创建 Data，重启后自动核对 READY 并完成 Finish。已消费的标志只允许收尾，清除后进入常驻系统。若在 PREPARED 时断电，自动流程停止，重新首装需再次明确清盘。
+3. 重启后 QcomMacosStart 看到 IDX 就启动常驻 USB Fastboot，枚举为 `18d1:4ee0`。主机核对 `Q8B-mode=cable`、会话标识和存储类型，发送 2099 块，末块 4 MiB。板端逐块核对序号、长度和摘要，只向同盘 System 写入。最后同步后将 IDX 改名为 RDY。传输中 USB 路径改变时，主机重新识别设备，核对 EFI 阶段的盘指纹或 System 阶段的会话标识，从板端报告的 `Q8B-next` 继续。进度只在本次运行中有效。重新发起完整首装需要重新指定目标并确认覆盖。
+4. QcomMacosStart 看到 RDY 后从同盘启动 Recovery。板端快速创建 Data，重启后自动核对 READY 并完成 Finish。已消费的标志只允许收尾，清除后进入常驻系统。若在 PREPARED 时断电，自动流程停止，重新首装需再次明确清盘。
 5. 主机命令成功表示已发送 System 并请求重启。正式流程使用 USB-C、HDMI 和实体键鼠。串口仅供可选的被动观察。系统在板端启动设置助理，用户自行建账和登录。
 
 **救援和中断恢复。** 按 F 进入常驻 USB 文件救援。若安装中断并需要重新首装，进入原厂 EDL 并重新执行对应的首装命令。只有显式选择独立 EFI 的开发镜像才提供 R 和 `EFI/Q8B/RAMFB.EFI` 重装入口。
@@ -52,12 +52,16 @@ Qualcomm 的 [qdl ks](https://github.com/qualcomm/qdl/blob/master/docs/kickstart
 | 用途 | 示例 |
 | --- | --- |
 | 本地布局预览 | `./unixnu layout --storage ufs --disk 4096:67108864` |
-| UEFI Shell 识盘 | `qcom_macos-installer.efi ufs` 或 `qcom_macos-installer.efi nvme` |
+| UEFI Shell 识盘 | `QcomMacos-Installer.efi ufs` 或 `QcomMacos-Installer.efi nvme` |
 | 有线首装预演 | `./unixnu install --storage ufs --tcp BOARD_IP --disk SIZE:COUNT:FINGERPRINT` |
 | EFI 更新预演 | `./unixnu update --storage nvme --transport edl` |
 | EFI 修复预演 | `./unixnu repair --storage ufs --transport cable` |
 
 [双介质 TCP4 操作步骤](./recovery.md#有线安装与更新)包括 Shell 与菜单两种入口。每次执行从本次探测结果生成计划，介质、几何、指纹和模式都参与计算。首装在 System 就绪后交由独立 Recovery 执行 `newfs_apfs`、恢复初始模板和首次建账准备。保留 EFI 与 System 仅清空 Data 时，从选中盘自己的 ESP 运行[单文件重置程序](./recovery.md#单文件重置-data)。
+
+### 恢复出厂设置
+
+`./unixnu reset --storage ufs` 和 `./unixnu reset --storage nvme` 使用 V2 模式 4。加 `--yes` 后，主机通过 EDL 或独立 TCP4 接收器核对现有单槽布局、空事务页、同版 System 和 APFS 容器头，只向 ESP 写入本版引导和 `CABLE.RDY`。目标盘重启后由 Recovery 快速格式化 Data，清除账户和个人文件并自动收尾。旧 J3 V1 与菜单 6 均拒绝此模式。保留原 EFI 时可用 `./unixnu installer export reset` 后在本机 ESP 运行工具。
 
 ## 改造前的审查基线
 
@@ -77,7 +81,7 @@ Qualcomm 的 [qdl ks](https://github.com/qualcomm/qdl/blob/master/docs/kickstart
 - [TCP4 收发](../firmware/installer/nvme_tcp.c)只管理网卡、地址、超时和字节流。[块读写](../firmware/installer/nvme_install.c)使用 UEFI Block I/O。两种接口可分别复用。UEFI 规范分别定义了 [TCP4](https://uefi.org/specs/UEFI/2.11/28_Network_Protocols_TCP_IP_and_Configuration.html) 和 [Block I/O](https://uefi.org/specs/UEFI/2.11/13_Protocols_Media_Access.html)。
 - 固件 `run()` 在解析操作前就调用 `identify()`，只接受唯一的 J3 NVMe 命名空间。[控制器探测](../firmware/installer/nvme_probe.h)及指纹依赖 NVMe 设备路径、NSID 和控制器身份。[主机](../scripts/lib/storage_tcp.py)读取板端指纹后直接构造 `NvmeLayout`。
 - [主机清单](../scripts/lib/storage_plan.py)和[板端校验](../firmware/installer/nvme_plan.h)使用 `Q8BNVI01`。清单头有几何和指纹，缺少显式介质类型、布局版本。8 MiB 分片、8192 条上限和固件暂存的 64 段 EFI 加两份 GPT 属于这一版协议的约定。
-- 有线安装端口为 `54572`。[TCP Fastboot](../firmware/fastboot/fb_tcp.c) 使用 `5554` 和另一套握手。[救援入口](../firmware/loader/q8b_start.c)只允许 UFS 转入 TCP Fastboot，NVMe 走 USB。即使共用网络代码，两套命令的目标验证和写入权限仍须各自核对。
+- 有线安装端口为 `54572`。[TCP Fastboot](../firmware/fastboot/fb_tcp.c) 使用 `5554` 和另一套握手。[救援入口](../firmware/loader/qcom_macos_start.c)只允许 UFS 转入 TCP Fastboot，NVMe 走 USB。即使共用网络代码，两套命令的目标验证和写入权限仍须各自核对。
 
 ### 固定容量如何影响 UFS
 
@@ -86,10 +90,10 @@ Qualcomm 的 [qdl ks](https://github.com/qualcomm/qdl/blob/master/docs/kickstart
 | 环节 | 固定值或假设 | 修改时要同时覆盖 |
 | --- | --- | --- |
 | 发布和制卷 | [FULL](../scripts/lib/ufs_layout.py) 绑定整盘块数。[板型适配](../scripts/lib/board_config.py)在 UFS 打包时注入该几何 | [生成器](../scripts/lib/mk_edl_bundle.py)、[安装 ZIP](../scripts/30-storage/build-install-kit.py)、[安装器](../scripts/40-deploy/install-ufs.py)和[发布校验](../scripts/50-verify/verify-resident-release.py)一起绑定 GPT、XML、清单、稀疏 Data |
-| EDL | [Firehose](../scripts/lib/q8b_edl.py)已读取 `total_blocks`，随后强制等于独立常量 `TOTAL`。越界检查也使用该值 | 以本次只读探测的身份、LUN 和实际几何约束每次 I/O，发现变化立即停止 |
-| UEFI | [父盘校验](../firmware/loader/boot_log_reader.h)先核对固定整盘容量，再计算分区边界。[探针](../firmware/probe/q8b_ufs_probe.c)也用固定末 LBA 识别目标 | 原厂私有路径可能缺少标准 UFS 节点。空盘还没有 GPT，需从板级控制器路径和 LUN 身份独立证明目标 |
-| XNU | [RootLayout](../board/drivers/ShengUfs/RootLayout.h)固定备表位置、Data 长度、日志首块。[驱动](../board/drivers/ShengUfs/NativeUfs.cpp)用 [READ CAPACITY](../board/drivers/ShengUfs/Q8BSnapshotWindow.h)比对固定值 | 先读取容量，再复算主备表边界。原生 APFS 的 NXSB 块数必须等于 Data 实际长度。旧双系统快照继续使用专属物理窗口 |
-| 回执和救援 | [Q8BStart](../firmware/loader/q8b_start.c)接受 UFS 原生回执时比较固定日志首块 `31237888`。[TCP Fastboot](../firmware/fastboot/fb_storage.c)按旧几何授权，[USB 救援](../firmware/fastboot/usb/esp.c)固定查找 `sda1` 并核对分区身份 | 以本轮已验证的整盘、ESP 和日志窗口为准，错盘及旧位置的回执均拒绝。文件系统候选有歧义时停止写入 |
+| EDL | [Firehose](../scripts/lib/qcom_macos_edl.py)已读取 `total_blocks`，随后强制等于独立常量 `TOTAL`。越界检查也使用该值 | 以本次只读探测的身份、LUN 和实际几何约束每次 I/O，发现变化立即停止 |
+| UEFI | [父盘校验](../firmware/loader/boot_log_reader.h)先核对固定整盘容量，再计算分区边界。[探针](../firmware/probe/radxa_q8b_ufs_probe.c)也用固定末 LBA 识别目标 | 原厂私有路径可能缺少标准 UFS 节点。空盘还没有 GPT，需从板级控制器路径和 LUN 身份独立证明目标 |
+| XNU | [RootLayout](../board/drivers/ShengUfs/RootLayout.h)固定备表位置、Data 长度、日志首块。[驱动](../board/drivers/ShengUfs/NativeUfs.cpp)用 [READ CAPACITY](../board/drivers/ShengUfs/QcomMacosSnapshotWindow.h)比对固定值 | 先读取容量，再复算主备表边界。原生 APFS 的 NXSB 块数必须等于 Data 实际长度。旧双系统快照继续使用专属物理窗口 |
+| 回执和救援 | [QcomMacosStart](../firmware/loader/qcom_macos_start.c)接受 UFS 原生回执时比较固定日志首块 `31237888`。[TCP Fastboot](../firmware/fastboot/fb_storage.c)按旧几何授权，[USB 救援](../firmware/fastboot/usb/esp.c)固定查找 `sda1` 并核对分区身份 | 以本轮已验证的整盘、ESP 和日志窗口为准，错盘及旧位置的回执均拒绝。文件系统候选有歧义时停止写入 |
 | 模型和测试 | [UfsPartitionSafety](../specs/tla/UfsPartitionSafety.tla)、[NativeApfsIO](../specs/tla/NativeApfsIO.tla)、[源码一致性检查](../scripts/lib/verify_tla_conformance.py)含当前实盘数字 | 保留原盘作为已知答案，增加不同容量、尾部对齐及故障模型，校验公式和事务顺序 |
 
 ### 容量对照结果
@@ -121,6 +125,6 @@ NVMe 另测了 4Kn 的 16 TiB 与 16 TiB 加 1 MiB 两个边界。两者均通�
 
 ## 验收范围
 
-- 版本与发布物按 [release 构建图](./architecture.md#从目标到交付件) 生成。正式分发清单关联三类 USB 镜像与 ZIP 的启动组件。归档 XML 只用于已有固定版物料。详见[本轮交付和验证记录](./milestones.md#双介质通用安装包与动态分区)。
-- [QEMU 有线安装](../scripts/50-verify/verify-qemu-nvme-installer.py) 用 4 KiB 虚拟块设备模拟 UFS，检查 TCP4 的首装、更新、修复、身份错配和落盘范围。真实 UFS 控制器的识别、刷新和断电冷启动需单独取证。
+- 版本与发布物按 [release 构建图](./architecture.md#从目标到交付件) 生成。Installer 包含 EFI、板端制卷环境和制盘程序，按需组合三类 USB 镜像。归档 XML 只用于已有固定版物料。详见[本轮交付和验证记录](./milestones.md#qcommacos-installer-统一交付)。
+- [QEMU 有线安装](../scripts/50-verify/verify-qemu-nvme-installer.py) 在 4 KiB 虚拟块设备上模拟 UFS，在 512 B 虚拟盘上模拟 NVMe，检查首装、更新、修复、重置交接、身份错配和落盘范围。真实 UFS 控制器的识别、刷新和断电冷启动需单独取证。
 - 硬件进度见[安装与恢复路线图](./storage-roadmap.html)。原 UFS 的 USB 线刷与桥接 SN530 的旧版 TCP4 安装均有历史真机记录。新容量 UFS、V2 有线实盘、J3 直连 Firehose 和实体双盘交叉启动列入待验。

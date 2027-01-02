@@ -1,5 +1,5 @@
-#ifndef Q8B_NVME_INSTALL_H
-#define Q8B_NVME_INSTALL_H
+#ifndef QCOM_MACOS_NVME_INSTALL_H
+#define QCOM_MACOS_NVME_INSTALL_H
 
 #include "nvme_probe.h"
 #include "nvme_plan.h"
@@ -88,6 +88,7 @@ static inline int nvme_shell_parse(UINTN argc, CHAR16 *const *argv, struct nvme_
     if (nvme_argument(argv[action], u"install")) request->mode = NVME_PLAN_INSTALL;
     else if (nvme_argument(argv[action], u"update")) request->mode = NVME_PLAN_UPDATE;
     else if (!request->legacy && nvme_argument(argv[action], u"repair")) request->mode = NVME_PLAN_REPAIR;
+    else if (!request->legacy && nvme_argument(argv[action], u"reset")) request->mode = NVME_PLAN_RESET;
     else return 0;
     request->board = argv[action + 1];
     request->host = argv[action + 2];
@@ -99,7 +100,7 @@ static inline int nvme_j3_namespace(const struct boot_log_partition *disk, UINT3
     UINTN prefix = nvme_probe_prefix(disk);
     if (!prefix) return 0;
     const EFI_DEVICE_PATH_PROTOCOL *ns = (const void *)((const UINT8 *)disk->path + prefix);
-#ifndef Q8B_NVME_EMULATION
+#ifndef QCOM_MACOS_NVME_EMULATION
     /* Only the Q8B vendor path, ACPI UID 2, and the direct or ASM1182 route. */
     if (disk->path->Type != 1 || disk->path->SubType != 4 || !boot_log_j3(disk->path, ns)) return 0;
 #endif

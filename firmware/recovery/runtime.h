@@ -1,5 +1,5 @@
-#ifndef Q8B_RECOVERY_RUNTIME_H
-#define Q8B_RECOVERY_RUNTIME_H
+#ifndef QCOM_MACOS_RECOVERY_RUNTIME_H
+#define QCOM_MACOS_RECOVERY_RUNTIME_H
 
 #include "../probe/uefi.h"
 

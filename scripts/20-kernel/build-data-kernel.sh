@@ -3,37 +3,37 @@
 set -euo pipefail
 source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 cd "$REPO_ROOT"
-export Q8B_DL_DIR="${Q8B_DL_DIR:-$REPO_ROOT/dl}"
-if [[ "$Q8B_DL_DIR" != /* ]]; then Q8B_DL_DIR="$REPO_ROOT/$Q8B_DL_DIR"; fi
+export QCOM_MACOS_DL_DIR="${QCOM_MACOS_DL_DIR:-$REPO_ROOT/dl}"
+if [[ "$QCOM_MACOS_DL_DIR" != /* ]]; then QCOM_MACOS_DL_DIR="$REPO_ROOT/$QCOM_MACOS_DL_DIR"; fi
 seed=""
 steps=(kernel)
 extra=()
-if [ "${Q8B_NATIVE_APFS:-0}" = 1 ]; then
-    [ -z "${Q8B_DATA_RAMDISK:-}" ] || die "原生 APFS 与 RAM Data 参数冲突"
+if [ "${QCOM_MACOS_NATIVE_APFS:-0}" = 1 ]; then
+    [ -z "${QCOM_MACOS_DATA_RAMDISK:-}" ] || die "原生 APFS 与 RAM Data 参数冲突"
     provider="$BOARD_DIR/package/BootPayload"
     export CPATH="$provider"
 else
     provider="$BUILD_DIR/data-boot/RamBlock"
-    seed="${Q8B_DATA_RAMDISK:-$Q8B_DL_DIR/q8b-data-seed/data.dbr}"
+    seed="${QCOM_MACOS_DATA_RAMDISK:-$QCOM_MACOS_DL_DIR/q8b-data-seed/data.dbr}"
     [ -s "$seed" ] || die "先用 make data-seed 准备试验卷"
     steps+=(runtime)
     extra=(--data-ramdisk "$seed" --trust-cache "$BUILD_DIR/data-boot/runtime/original.trustcache")
 fi
 out="$BUILD_DIR/data-boot/unixnu"
-if [ "${Q8B_RECOVERY_BUILD:-0}" = 1 ]; then
-    [[ -n "$seed" && "${Q8B_BUILD_ADRENO:-0}" = 0 && "${Q8B_BOOT_BENCH:-0}" = 0 ]] ||
+if [ "${QCOM_MACOS_RECOVERY_BUILD:-0}" = 1 ]; then
+    [[ -n "$seed" && "${QCOM_MACOS_BUILD_ADRENO:-0}" = 0 && "${QCOM_MACOS_BOOT_BENCH:-0}" = 0 ]] ||
         die "Recovery 只使用独立 RAM Data 内核"
     out="$BUILD_DIR/recovery/unixnu"
     export CPATH="$BOARD_DIR/package/Recovery"
-elif [ "${Q8B_BUILD_ADRENO:-0}" = 1 ]; then
+elif [ "${QCOM_MACOS_BUILD_ADRENO:-0}" = 1 ]; then
     out="$BUILD_DIR/adreno/unixnu"
-    if [ "${Q8B_BOOT_BENCH:-0}" = 1 ]; then out="$BUILD_DIR/commissioning/unixnu"; fi
-    export Q8B_ADRENO_FIRMWARE="$Q8B_DL_DIR/q8b-adreno"
-    export Q8B_VIDEO_FIRMWARE="$Q8B_DL_DIR/q8b-video"
+    if [ "${QCOM_MACOS_BOOT_BENCH:-0}" = 1 ]; then out="$BUILD_DIR/commissioning/unixnu"; fi
+    export RADXA_Q8B_ADRENO_FIRMWARE="$QCOM_MACOS_DL_DIR/q8b-adreno"
+    export RADXA_Q8B_VIDEO_FIRMWARE="$QCOM_MACOS_DL_DIR/q8b-video"
 fi
 source "$SCRIPTS_DIR/20-kernel/kernel-workspace.sh"
 opts=(-D "$BOARD_DIR" --out "$out" --local-module "driver:RamBlock=$provider")
-"${unixnu[@]}" defconfig q8b_macos_defconfig "${opts[@]}"
+"${unixnu[@]}" defconfig RadxaQ8B_macos_defconfig "${opts[@]}"
 "${unixnu[@]}" build "${steps[@]}" "${opts[@]}" \
     --kernelcache "$IPSW_DIR/kernelcache.decompressed" ${extra[@]+"${extra[@]}"}
 python3 - "$UNIXNU_DIR" "$work" "$seed" <<'PY'
@@ -66,7 +66,7 @@ for path in [work / '.config', work / 'tree/build/xnu/owner-data-volume.h', work
     if volume.encode() not in path.read_bytes():
         raise SystemExit(f"Data UUID mismatch in {path.name}")
 print(f"Q8B kernel Data UUID {volume}")
-if os.environ.get("Q8B_RECOVERY_BUILD") == "1":
+if os.environ.get("QCOM_MACOS_RECOVERY_BUILD") == "1":
     image = (directory / "kernel.macho").read_bytes()
     for marker in (b"q8b-recovery", b"Q8BRecoveryInitialize", b"Q8BRecoveryComplete",
                    b"writable RAM Data online", b"[q8b-nvme-pcie]"):

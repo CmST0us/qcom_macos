@@ -166,7 +166,7 @@ class UserTemplateTests(unittest.TestCase):
     def test_metadata_writable_copy_and_idempotent_retry(self):
         source, copy = self.link("Non_localized/A file; $()")
         os.utime(source, (1700000000, 1700000000))
-        attribute = "org.unixnu.q8b.test"
+        attribute = "org.unixnu.QcomMacos.test"
         subprocess.run(["xattr", "-w", attribute, "preserved", source], cwd=self.folder,
                        env=self.env, check=True)
         original = source.stat()

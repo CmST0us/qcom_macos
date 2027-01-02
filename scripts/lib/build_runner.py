@@ -10,7 +10,7 @@ import sys
 from artifact_publish import media_writer, publication
 from build_graph import identity
 from mk_edl_bundle import retired_data_files
-from release_names import previous_names
+from release_names import PREVIOUS_DIRECTORY, previous_names
 
 
 class Runner:
@@ -81,7 +81,11 @@ class Runner:
                                                   optional=retired) as staged:
             if kit:
                 for path in task.outputs:
-                    if path.name.startswith("macos-system-") and path.is_file() and not path.is_symlink():
+                    if not path.name.startswith("macos-system-"):
+                        continue
+                    if not path.exists():
+                        path = directory / PREVIOUS_DIRECTORY / path.name
+                    if path.is_file() and not path.is_symlink():
                         try:
                             os.link(path, staged / path.name)
                         except OSError:
@@ -123,15 +127,15 @@ class Runner:
         argv = list(task.command)
         if staging:
             argv[argv.index(task.publish[1]) + 1] = str(staging)
-        env = dict(Q8B_DL_DIR=str(self.plan.dl.absolute()), Q8B_OUT_DIR=str(self.plan.out.absolute()),
-                   Q8B_CONFIG=self.plan.target.config.name, PYTHONDONTWRITEBYTECODE="1", **task.environment)
+        env = dict(QCOM_MACOS_DL_DIR=str(self.plan.dl.absolute()), QCOM_MACOS_OUT_DIR=str(self.plan.out.absolute()),
+                   QCOM_MACOS_CONFIG=self.plan.target.config.name, PYTHONDONTWRITEBYTECODE="1", **task.environment)
         if task.backend == "docker":
-            env.update(Q8B_BACKEND="host", Q8B_PYTHON="python3")
+            env.update(QCOM_MACOS_BACKEND="host", QCOM_MACOS_PYTHON="python3")
             command = self.docker_command(argv, env, preview)
             if task.name == "docker-shell":
                 command.insert(2, "-it")
             return command, {}
-        env.update(Q8B_BACKEND="host", Q8B_PYTHON=self.plan.python)
+        env.update(QCOM_MACOS_BACKEND="host", QCOM_MACOS_PYTHON=self.plan.python)
         return argv, env
 
     def run(self, task, staging=None):
@@ -139,9 +143,9 @@ class Runner:
         child = self.plan.env.copy()
         # Do not leak caller Make flags into upstream make/ninja or select a
         # different kernel via variables inherited from a diagnostic session.
-        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "Q8B_DATA_RAMDISK",
-                    "Q8B_BUILD_VIDEO", "Q8B_BUILD_RADIO", "Q8B_BUILD_AUDIO", "Q8B_BUILD_ADRENO",
-                    "Q8B_BOOT_BENCH", "Q8B_NATIVE_APFS", "Q8B_RECOVERY_BUILD"):
+        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "QCOM_MACOS_DATA_RAMDISK",
+                    "QCOM_MACOS_BUILD_VIDEO", "QCOM_MACOS_BUILD_RADIO", "QCOM_MACOS_BUILD_AUDIO", "QCOM_MACOS_BUILD_ADRENO",
+                    "QCOM_MACOS_BOOT_BENCH", "QCOM_MACOS_NATIVE_APFS", "QCOM_MACOS_RECOVERY_BUILD"):
             child.pop(key, None)
         child.update(env)
         subprocess.run(argv, env=child, check=True)

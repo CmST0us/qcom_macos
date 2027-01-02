@@ -10,7 +10,7 @@ import mt7925_radio_verify as radio
 
 
 _REPORT = "port stage iface link dhcp ipv4 bound dns http content tx rx timeout online probes errors"
-# 与 board/runtime/q8b_radio_net.c 的 note_lan 一致，顺序为 iface、link、ipv4、dhcp、dns。
+# 与 board/runtime/qcom_macos_radio_net.c 的 note_lan 一致，顺序为 iface、link、ipv4、dhcp、dns。
 _STAGES = {
     "interface": (0, 0, 0, 0, 0),
     "link": (1, 0, 0, 0, 0),
@@ -25,9 +25,9 @@ _STAGES = {
 }
 _MAC_PERIOD = 5
 _PROBE_SECONDS = 3 * 2 + 5  # 最多三个 DNS 服务器，每个 2 秒，HTTP 5 秒。
-_LAN_RECHECK = 60 - _PROBE_SECONDS  # q8b_radio_net.c 为另一端口预留一次完整事务。
+_LAN_RECHECK = 60 - _PROBE_SECONDS  # qcom_macos_radio_net.c 为另一端口预留一次完整事务。
 _FRESH = 60 + 1 + _PROBE_SECONDS
-# board/package/Q8BLan.cpp 的物理计数是 uint64_t，助手的 probes 和 errors 是 uint32_t。
+# board/package/RadxaQ8BLan.cpp 的物理计数是 uint64_t，助手的 probes 和 errors 是 uint32_t。
 _COUNTER = r"(0|[1-9][0-9]{0,19})"
 _STATS = re.compile(rf"speed=(0|10|100|1000|2500) tx={_COUNTER} rx={_COUNTER} drop={_COUNTER}")
 
@@ -100,7 +100,7 @@ def _carrier(events, port, end):
                          or sample.rx < previous.rx or sample.drop < previous.drop):
             raise ValueError("TC9563 时钟重复或物理计数回退")
         previous = sample
-        # Q8BLanMac::setLink 在非零速率间切换也会停用并重建 DMA 环。
+        # RadxaQ8BLanMac::setLink 在非零速率间切换也会停用并重建 DMA 环。
         if not sample.speed or (active and (sample.speed != active[-1].speed
                                             or sample.at - active[-1].at > 2 * _MAC_PERIOD)):
             active.clear()

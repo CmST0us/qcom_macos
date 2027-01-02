@@ -28,7 +28,7 @@ DETACH = ["hdiutil", "detach", "disk9"]
 REMOVE = ["diskutil", "apfs", "deleteVolume", "disk10s2"]
 CHECK = ["/sbin/fsck_apfs", "-n", "/dev/rdisk9"]
 IMAGES = ["hdiutil", "info", "-plist"]
-PAIR = ["diskutil", "apfs", "addVolume", "disk10", "APFS", "Q8BSystem",
+PAIR = ["diskutil", "apfs", "addVolume", "disk10", "APFS", "QcomMacosSystem",
         "-role", "S", "-groupWith", "disk10s1", "-nomount"]
 GROUPS = ["diskutil", "apfs", "listVolumeGroups", "-plist", "disk10"]
 
@@ -104,7 +104,7 @@ class RoleSeedTests(unittest.TestCase):
             return plistlib.dumps(self.peer_info)
         if command == PAIR:
             self.assertEqual(self.volume["Roles"], ["Data"])
-            self.peer.update(Name="Q8BSystem", Roles=["System"], Encryption=False, Locked=False)
+            self.peer.update(Name="QcomMacosSystem", Roles=["System"], Encryption=False, Locked=False)
             self.container["Volumes"].append(self.peer)
             return b""
         if command == GROUPS:
@@ -112,7 +112,7 @@ class RoleSeedTests(unittest.TestCase):
                                                          VolumeGroups=[self.group])]))
         if command[:3] == ["diskutil", "apfs", "addVolume"]:
             self.assertEqual(command[3:5], ["disk10", "APFS"])
-            self.assertRegex(command[5], r"^Q8BTrial-[0-9a-f]{24}$")
+            self.assertRegex(command[5], r"^QcomMacosTrial-[0-9a-f]{24}$")
             self.assertEqual(command[6:], ["-stdinpassphrase", "-nomount"])
             self.assertTrue(kwargs["input"].endswith(b"\n"))
             self.assertGreater(len(kwargs["input"]), 48)

@@ -44,8 +44,8 @@ static struct {
 } test;
 static unsigned cases;
 
-#ifndef Q8B_TEST_NVME_HASH
-/* Standalone C test double. Define Q8B_TEST_NVME_HASH to link nvme_hash.cpp. */
+#ifndef QCOM_MACOS_TEST_NVME_HASH
+/* Standalone C test double. Define QCOM_MACOS_TEST_NVME_HASH to link nvme_hash.cpp. */
 void nvme_digest(const void *src, UINTN bytes, UINT8 out[32]) {
     const UINT8 *data = src;
     memset(out, 0, 32);
@@ -251,7 +251,7 @@ static void check_file(EFI_FILE_PROTOCOL *directory, CHAR16 *path, unsigned whic
 
 static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_REQUEST *request) {
     assert(self == &loader && test.started && test.volume && request->Volume == test.volume);
-    assert(!test.root_open && !test.file_open && same(request->KernelPath, Q8B_KERNEL_PATH));
+    assert(!test.root_open && !test.file_open && same(request->KernelPath, QCOM_MACOS_KERNEL_PATH));
     assert(!request->DeviceTree && !request->DeviceTreeSize && !request->Kexts && !request->KextCount);
     assert(request->RamdiskSize == source[SEED].length && request->Ramdisk != source[SEED].data);
     assert(!memcmp(request->Ramdisk, source[SEED].data, request->RamdiskSize));
@@ -283,12 +283,12 @@ static EFI_STATUS boot(UNIXNU_LOADER_PROTOCOL *self, const UNIXNU_LOADER_BOOT_RE
     EFI_FILE_PROTOCOL *directory = NULL, *other = NULL;
     assert(!test.volume->OpenVolume(test.volume, &directory));
     assert(directory->Open(directory, &other, u"\\BOOT_ARGS.TXT", EFI_FILE_MODE_READ, 0) == EFI_NOT_FOUND);
-    check_file(directory, Q8B_KERNEL_PATH, KERNEL);
+    check_file(directory, QCOM_MACOS_KERNEL_PATH, KERNEL);
     if (test.fault == EARLY_RETURN) return EFI_TIMEOUT;
-    check_file(directory, Q8B_KERNEL_PATH u".adt", TREE);
-    check_file(directory, Q8B_KERNEL_PATH u".trustcache", TRUST);
-    check_file(directory, Q8B_KERNEL_PATH u".gpuaddon", ADDON);
-    check_file(directory, Q8B_KERNEL_PATH u".vroot", ROOT);
+    check_file(directory, QCOM_MACOS_KERNEL_PATH u".adt", TREE);
+    check_file(directory, QCOM_MACOS_KERNEL_PATH u".trustcache", TRUST);
+    check_file(directory, QCOM_MACOS_KERNEL_PATH u".gpuaddon", ADDON);
+    check_file(directory, QCOM_MACOS_KERNEL_PATH u".vroot", ROOT);
     assert(!directory->Close(directory));
     return test.fault == SUCCESS_RETURN ? EFI_SUCCESS : EFI_TIMEOUT;
 }
@@ -314,7 +314,7 @@ static void check_closed(void) {
 static EFI_STATUS esp_vroot(EFI_FILE_PROTOCOL *self, EFI_FILE_PROTOCOL **out,
                             CHAR16 *path, UINT64 mode, UINT64 attributes) {
     assert(self == &root && test.root_open && !test.file_open);
-    assert(same(path, Q8B_KERNEL_PATH u".vroot") && mode == EFI_FILE_MODE_READ && !attributes);
+    assert(same(path, QCOM_MACOS_KERNEL_PATH u".vroot") && mode == EFI_FILE_MODE_READ && !attributes);
     test.file_open = 1;
     *out = &file;
     return EFI_SUCCESS;
@@ -326,7 +326,7 @@ static void check_vroot_sources(void) {
     setup(NONE, 0);
     struct kernel_volume volume = {.bs = &services};
     EFI_FILE_PROTOCOL *dir = NULL, *entry = NULL;
-    CHAR16 *path = Q8B_KERNEL_PATH u".vroot";
+    CHAR16 *path = QCOM_MACOS_KERNEL_PATH u".vroot";
     assert(!kernel_volume_install(&volume));
     assert(!test.volume->OpenVolume(test.volume, &dir));
     assert(dir->Open(dir, &entry, path, EFI_FILE_MODE_READ, 0) == EFI_NOT_FOUND);

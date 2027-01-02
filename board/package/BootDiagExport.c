@@ -685,16 +685,16 @@ static int unixnu_require_root(const struct sysctl_req *req) {
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
 
-static bool q8b_usb_h4_enabled(void) {
+static bool radxa_q8b_usb_h4_enabled(void) {
   unsigned usb = 0, transport = 0;
   return PE_parse_boot_argn("q8b-usb", &usb, sizeof usb) && usb == 1 &&
          PE_parse_boot_argn("bt-transport-override", &transport, sizeof transport) && transport == 1;
 }
 
-static int q8b_trial_client(const char *selector, const char *program) {
+static int qcom_macos_trial_client(const char *selector, const char *program) {
   unsigned enabled = 0, ram = 0, persist = 1;
   // The USB relay shares its status channel with the timed radio trials.
-  const bool relay = !strcmp(selector, "q8b-radio") && q8b_usb_h4_enabled();
+  const bool relay = !strcmp(selector, "q8b-radio") && radxa_q8b_usb_h4_enabled();
   if (!relay &&
       (!PE_parse_boot_argn(selector, &enabled, sizeof enabled) || enabled != 1 ||
        !PE_parse_boot_argn("q8b-ram", &ram, sizeof ram) || ram != 1 ||
@@ -706,12 +706,12 @@ static int q8b_trial_client(const char *selector, const char *program) {
   return strcmp(name, program) ? EPERM : 0;
 }
 
-extern void q8b_console_network_note(const char *row);
+extern void qcom_macos_console_network_note(const char *row);
 
 // Keep video reports out of the radio helper's PID-bound event stream.
-static int q8b_trial_note(struct sysctl_req *req, bool video) {
+static int qcom_macos_trial_note(struct sysctl_req *req, bool video) {
   if (!req->newptr) return EPERM;
-  int result = video ? q8b_trial_client("q8v", "q8b-video") : q8b_trial_client("q8b-radio", "q8b-radio");
+  int result = video ? qcom_macos_trial_client("q8v", "QcomMacosVideo") : qcom_macos_trial_client("q8b-radio", "QcomMacosRadio");
   if (result) return result;
   char row[320];
   if (req->newlen < 11 || req->newlen >= (video ? sizeof row : 256)) return EINVAL;
@@ -725,7 +725,7 @@ static int q8b_trial_note(struct sysctl_req *req, bool video) {
   } else if (strncmp(row, "[q8b-btusb] ", 12) && strncmp(row, "[q8b-net] ", 10) &&
       strncmp(row, "[q8b-lan] port=", 15) &&
       strncmp(row, "[q8b-bt] ", 9)) return EINVAL;
-  if (!video) q8b_console_network_note(row);
+  if (!video) qcom_macos_console_network_note(row);
   // A preceding driver can leave an unterminated or multi-line printk.
   // Record the same uptime clock on a fresh physical line in one call.
   extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
@@ -736,62 +736,62 @@ static int q8b_trial_note(struct sysctl_req *req, bool video) {
          video ? "q8b-vt" : "q8b-helper", proc_selfpid(), row);
   return 0;
 }
-static int q8b_video_note SYSCTL_HANDLER_ARGS {
+static int qcom_macos_video_note SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  return q8b_trial_note(req, true);
+  return qcom_macos_trial_note(req, true);
 }
-static const char d_q8b_video_note[] BDE_DC = "Q8B VideoToolbox trial progress";
+static const char d_qcom_macos_video_note[] BDE_DC = "Q8B VideoToolbox trial progress";
 SYSCTL_PROC(_kern, OID_AUTO, q8b_video_note, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
-            NULL, 0, q8b_video_note, "S", d_q8b_video_note);
-static int q8b_radio_note SYSCTL_HANDLER_ARGS {
+            NULL, 0, qcom_macos_video_note, "S", d_qcom_macos_video_note);
+static int qcom_macos_radio_note SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  return q8b_trial_note(req, false);
+  return qcom_macos_trial_note(req, false);
 }
-static const char d_q8b_radio_note[] BDE_DC = "Q8B radio progress";
+static const char d_qcom_macos_radio_note[] BDE_DC = "Q8B radio progress";
 SYSCTL_PROC(_kern, OID_AUTO, q8b_radio_note, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
-            NULL, 0, q8b_radio_note, "S", d_q8b_radio_note);
+            NULL, 0, qcom_macos_radio_note, "S", d_qcom_macos_radio_note);
 
-extern int q8b_publish_bt_controller(uint64_t) __attribute__((weak_import));
-static uint64_t q8b_bt_ready_ms;
+extern int qcom_macos_publish_bt_controller(uint64_t) __attribute__((weak_import));
+static uint64_t qcom_macos_bt_ready_ms;
 
-void q8b_bt_mark_ready(void) {
+void qcom_macos_bt_mark_ready(void) {
   extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
   uint64_t ns;
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-  __atomic_store_n(&q8b_bt_ready_ms, ns / 1000000, __ATOMIC_RELEASE);
+  __atomic_store_n(&qcom_macos_bt_ready_ms, ns / 1000000, __ATOMIC_RELEASE);
 }
 
-static int q8b_bt_handoff SYSCTL_HANDLER_ARGS {
+static int qcom_macos_bt_handoff SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  int result = q8b_trial_client("q8b-radio", "q8b-radio");
+  int result = qcom_macos_trial_client("q8b-radio", "QcomMacosRadio");
   if (result) return result;
-  uint64_t ready = __atomic_load_n(&q8b_bt_ready_ms, __ATOMIC_ACQUIRE);
+  uint64_t ready = __atomic_load_n(&qcom_macos_bt_ready_ms, __ATOMIC_ACQUIRE);
   if (!req->newptr) return SYSCTL_OUT(req, &ready, sizeof ready);
   if (ready) return EALREADY;
-  if (!&q8b_publish_bt_controller) return ENOTSUP;
+  if (!&qcom_macos_publish_bt_controller) return ENOTSUP;
   uint64_t interface = 0;
   if (req->newlen != sizeof interface) return EINVAL;
   result = SYSCTL_IN(req, &interface, sizeof interface);
   if (result) return result;
-  result = q8b_publish_bt_controller(interface);
-  if (!result) q8b_bt_mark_ready();
+  result = qcom_macos_publish_bt_controller(interface);
+  if (!result) qcom_macos_bt_mark_ready();
   return result;
 }
-static const char d_q8b_bt_handoff[] BDE_DC = "Publish the initialized USB Bluetooth controller";
+static const char d_qcom_macos_bt_handoff[] BDE_DC = "Publish the initialized USB Bluetooth controller";
 SYSCTL_PROC(_kern, OID_AUTO, q8b_bt_handoff, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
-            NULL, 0, q8b_bt_handoff, "S", d_q8b_bt_handoff);
+            NULL, 0, qcom_macos_bt_handoff, "S", d_qcom_macos_bt_handoff);
 
-static int q8b_bt_h4_ready SYSCTL_HANDLER_ARGS {
+static int qcom_macos_bt_h4_ready SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) return EPERM;
-  if (!q8b_usb_h4_enabled()) return ENOTSUP;
+  if (!radxa_q8b_usb_h4_enabled()) return ENOTSUP;
   if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
-  int value = __atomic_load_n(&q8b_bt_ready_ms, __ATOMIC_ACQUIRE) ? 0 : EAGAIN;
+  int value = __atomic_load_n(&qcom_macos_bt_ready_ms, __ATOMIC_ACQUIRE) ? 0 : EAGAIN;
   return SYSCTL_OUT(req, &value, sizeof value);
 }
-static const char d_q8b_bt_h4_ready[] BDE_DC = "USB Bluetooth H4 bridge readiness for BlueTool";
+static const char d_qcom_macos_bt_h4_ready[] BDE_DC = "USB Bluetooth H4 bridge readiness for BlueTool";
 SYSCTL_PROC(_kern, OID_AUTO, q8b_bt_h4_ready, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
-            NULL, 0, q8b_bt_h4_ready, "I", d_q8b_bt_h4_ready);
+            NULL, 0, qcom_macos_bt_h4_ready, "I", d_qcom_macos_bt_h4_ready);
 
 static int unixnu_power_mode SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -1184,11 +1184,11 @@ void boot_cache_loader_log_capture(unsigned now) {
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <uuid/uuid.h>
-#include "Q8BActivationReport.h"
-#include "Q8BBootLogValidate.h"
-#include "Q8BLoginLog.h"
-#include "../runtime/q8b_motion_report.h"
-#include "../runtime/q8b_snapshot_marker.h"
+#include "QcomMacosActivationReport.h"
+#include "QcomMacosBootLogValidate.h"
+#include "QcomMacosLoginLog.h"
+#include "../runtime/qcom_macos_motion_report.h"
+#include "../runtime/qcom_macos_snapshot_marker.h"
 extern uuid_string_t bootsessionuuid_string;
 
 // Only boot_process_probe owns the summary state, PID list and directory cursor.
@@ -1219,31 +1219,31 @@ static bool read_trial_summary(const char *path, void *output, int size) {
   return read_owned_trial_summary(path, output, size, 0);
 }
 
-static void q8b_motion_capture(void) {
+static void qcom_macos_motion_capture(void) {
   static bool reported;
-  static const char path[] BDE_DC = Q8B_MOTION_PATH;
+  static const char path[] BDE_DC = QCOM_MACOS_MOTION_PATH;
   unsigned seconds = 0;
   uuid_t boot;
-  struct q8b_motion_report s;
+  struct qcom_macos_motion_report s;
   if (reported || !bootsessionuuid_string[0] ||
       !PE_parse_boot_argn("autoreset", &seconds, sizeof seconds) ||
-      !q8b_motion_trial(PE_boot_args(), seconds) || uuid_parse(bootsessionuuid_string, boot) ||
-      !read_owned_trial_summary(path, &s, sizeof s, Q8B_MOTION_UID) || uuid_compare(s.boot_uuid, boot)) return;
+      !qcom_macos_motion_trial(PE_boot_args(), seconds) || uuid_parse(bootsessionuuid_string, boot) ||
+      !read_owned_trial_summary(path, &s, sizeof s, QCOM_MACOS_MOTION_UID) || uuid_compare(s.boot_uuid, boot)) return;
   uint64_t now_ns;
   absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-  if (!q8b_motion_report_valid(&s, seconds, now_ns / 1000)) return;
+  if (!qcom_macos_motion_report_valid(&s, seconds, now_ns / 1000)) return;
   reported = true;
   printf("[Q8B] motion pid=%u begin=%llu end=%llu cpu=%llu samples=%u/%u/%u at=%llu/%llu/%llu span=%u\n",
          s.pid, s.begin_us, s.end_us, s.cpu_us, s.pixels[0], s.pixels[1], s.pixels[2],
-         s.at_us[0], s.at_us[1], s.at_us[2], Q8B_MOTION_SECONDS);
+         s.at_us[0], s.at_us[1], s.at_us[2], QCOM_MACOS_MOTION_SECONDS);
 }
 
-void q8b_bootlog_capture(void) {
+void qcom_macos_bootlog_capture(void) {
   static bool reported;
-  static const char path[] BDE_DC = Q8B_SUMMARY_PATH;
-  struct q8b_bootlog_summary summary;
+  static const char path[] BDE_DC = QCOM_MACOS_SUMMARY_PATH;
+  struct qcom_macos_bootlog_summary summary;
   if (reported || !bootsessionuuid_string[0] || !read_trial_summary(path, &summary, sizeof summary) ||
-      !q8b_bootlog_validate(&summary, bootsessionuuid_string)) return;
+      !qcom_macos_bootlog_validate(&summary, bootsessionuuid_string)) return;
 
   reported = true;
   printf("[Q8B] bootlog status=%u events=%u count=%u hardware=%u activation=%u factory=%u\n",
@@ -1257,14 +1257,14 @@ void q8b_bootlog_capture(void) {
 
 // The commissioning worker reads the atomic snapshot outside the UART thread.
 // Only event kinds and public numeric results from this boot reach the wire.
-extern void q8b_console_login_note(const char *row);
+extern void qcom_macos_console_login_note(const char *row);
 extern void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
 
 static void commission_policy_capture(void) {
-  static const char path[] BDE_DC = Q8B_LOGIN_POLICY_PATH;
+  static const char path[] BDE_DC = QCOM_MACOS_LOGIN_POLICY_PATH;
   static unsigned previous;
-  struct q8b_login_policy p;
-  if (!read_trial_summary(path, &p, sizeof p) || !q8b_login_policy_valid(&p, bootsessionuuid_string) ||
+  struct qcom_macos_login_policy p;
+  if (!read_trial_summary(path, &p, sizeof p) || !qcom_macos_login_policy_valid(&p, bootsessionuuid_string) ||
       p.uptime <= previous) return;
   previous = p.uptime;
 
@@ -1286,32 +1286,32 @@ static void commission_policy_capture(void) {
            "limit=%d denied=%d aks=%d delay=%lld",
            p.uptime, p.utc, p.local, p.auth, (long long)p.wait, p.failed, p.last,
            p.limit, p.denied, failures, delay);
-  q8b_console_login_note(row);
+  qcom_macos_console_login_note(row);
 }
 
-void q8b_commission_login_capture(void) {
-  static const char path[] BDE_DC = Q8B_LOGIN_LOG_PATH;
-  static struct q8b_login_log summary;
+void qcom_macos_commission_login_capture(void) {
+  static const char path[] BDE_DC = QCOM_MACOS_LOGIN_LOG_PATH;
+  static struct qcom_macos_login_log summary;
   static unsigned previous;
   if (!bootsessionuuid_string[0]) return;
   commission_policy_capture();
   if (!read_trial_summary(path, &summary, sizeof summary) ||
-      !q8b_login_log_valid(&summary, bootsessionuuid_string) || summary.uptime <= previous) return;
+      !qcom_macos_login_log_valid(&summary, bootsessionuuid_string) || summary.uptime <= previous) return;
   previous = summary.uptime;
   unsigned long long kinds = 0;
   unsigned od = 0, pam = 0, account = 0, od_at = 0, pam_at = 0, account_at = 0;
   for (unsigned i = 0; i < summary.count; ++i) {
-    const struct q8b_login_event *e = &summary.rows[i];
+    const struct qcom_macos_login_event *e = &summary.rows[i];
     kinds |= 1ULL << e->kind;
-    if ((e->kind == Q8B_OD_VERIFY_FAILED || e->kind == Q8B_OD_AUTH_FAILED) && e->last >= od_at) {
+    if ((e->kind == QCOM_MACOS_OD_VERIFY_FAILED || e->kind == QCOM_MACOS_OD_AUTH_FAILED) && e->last >= od_at) {
       od = e->code;
       od_at = e->last;
     }
-    if (e->kind == Q8B_PAM_AUTH_FAILED && e->last >= pam_at) {
+    if (e->kind == QCOM_MACOS_PAM_AUTH_FAILED && e->last >= pam_at) {
       pam = e->code;
       pam_at = e->last;
     }
-    if (e->kind == Q8B_PAM_ACCOUNT_FAILED && e->last >= account_at) {
+    if (e->kind == QCOM_MACOS_PAM_ACCOUNT_FAILED && e->last >= account_at) {
       account = e->code;
       account_at = e->last;
     }
@@ -1320,20 +1320,20 @@ void q8b_commission_login_capture(void) {
   snprintf(row, sizeof row, "[q8b-login] up=%u status=%u scanned=%u kinds=%llx od=%u pam=%u "
            "account_at=%u account=%u",
            summary.uptime, summary.status, summary.scanned, kinds, od, pam, account_at, account);
-  q8b_console_login_note(row);
+  qcom_macos_console_login_note(row);
 }
 
-void q8b_loginlog_capture(void) {
-  q8b_motion_capture();
+void qcom_macos_loginlog_capture(void) {
+  qcom_macos_motion_capture();
   static bool reported;
-  static const char path[] BDE_DC = Q8B_LOGIN_LOG_PATH;
-  static struct q8b_login_log summary;
+  static const char path[] BDE_DC = QCOM_MACOS_LOGIN_LOG_PATH;
+  static struct qcom_macos_login_log summary;
   static bool marker_reported;
   unsigned mode = 0;
   if (!marker_reported && PE_parse_boot_argn("q8s", &mode, sizeof mode) && (mode == 1 || mode == 2)) {
-    static const char marker_path[] BDE_DC = "/System/Volumes/Data/" Q8B_SNAPSHOT_MARKER_NAME;
-    struct q8b_snapshot_marker marker;
-    if (read_trial_summary(marker_path, &marker, sizeof marker) && q8b_snapshot_marker_valid(&marker)) {
+    static const char marker_path[] BDE_DC = "/System/Volumes/Data/" QCOM_MACOS_SNAPSHOT_MARKER_NAME;
+    struct qcom_macos_snapshot_marker marker;
+    if (read_trial_summary(marker_path, &marker, sizeof marker) && qcom_macos_snapshot_marker_valid(&marker)) {
       char source[sizeof marker.tag + 1] = {0};
       memcpy(source, marker.tag, sizeof marker.tag);
       printf("[Q8B] snapshot marker mode=%u source=%s\n", mode, source);
@@ -1341,13 +1341,13 @@ void q8b_loginlog_capture(void) {
     }
   }
   if (reported || !bootsessionuuid_string[0] || !read_trial_summary(path, &summary, sizeof summary) ||
-      !q8b_login_log_valid(&summary, bootsessionuuid_string)) return;
+      !qcom_macos_login_log_valid(&summary, bootsessionuuid_string)) return;
   reported = true;
   printf("[Q8B] loginlog status=%u up=%u scanned=%u count=%u od=%u host=%u agent=%u login=%u\n",
          summary.status, summary.uptime, summary.scanned, summary.count, summary.directory,
          summary.host, summary.agent, summary.login);
   for (unsigned i = 0; i < summary.count; ++i) {
-    const struct q8b_login_event *event = &summary.rows[i];
+    const struct qcom_macos_login_event *event = &summary.rows[i];
     printf("[Q8B] loginlog pid=%u kind=%u code=%u n=%u first=%u last=%u\n",
            event->pid, event->kind, event->code, event->count, event->first, event->last);
   }
@@ -1383,7 +1383,7 @@ static void activation_report_read(vnode_t file, vfs_context_t ctx, struct activ
   unsigned pid = 0, category = 0;
   if (!error && !resid) {
     ++scan->read;
-    category = (unsigned)q8b_classify_activation_report(data, length, bootsessionuuid_string, &pid);
+    category = (unsigned)qcom_macos_classify_activation_report(data, length, bootsessionuuid_string, &pid);
   }
   IOFreeData(data, length);
   if (category < 1 || category > 3 || pid <= 1) return;
@@ -1397,7 +1397,7 @@ static void activation_report_read(vnode_t file, vfs_context_t ctx, struct activ
   printf("[Q8B] activation-report pid=%u category=%u\n", pid, category);
 }
 
-void q8b_activation_report_capture(unsigned exits) {
+void qcom_macos_activation_report_capture(unsigned exits) {
   const unsigned limit = exits < ActivationLimit ? exits : ActivationLimit;
   if (activation_report_count >= limit || !bootsessionuuid_string[0]) return;
   vfs_context_t ctx = vfs_context_kernel();

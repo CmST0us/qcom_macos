@@ -37,7 +37,7 @@ SIZES = {"esp.img": (ESP_BYTES,), "logwin.bin": (graphics.LOG_BLOCKS * BLOCK,),
          "early.bin": (240 * BLOCK,)}
 BYTE_COUNTS = bytes(bin(value).count("1") for value in range(256))
 STATES = {3: "fresh", 2: "resume"}
-HEALTH = struct.Struct("<4sIQIIII")  # Q8BBootHealth.h, byte 256 in SHLOG001 v5.
+HEALTH = struct.Struct("<4sIQIIII")  # QcomMacosBootHealth.h, byte 256 in SHLOG001 v5.
 
 
 class Invalid(ValueError):

@@ -4,6 +4,7 @@ out/
 backups/
 states/
 dl/
+.qcom-macos-config
 .q8b-config
 .q8b-build.lock
 **/__pycache__/

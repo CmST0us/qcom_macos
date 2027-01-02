@@ -3,7 +3,7 @@ EXTENDS Naturals
 
 \* 一轮 q8b-lan=1，单个 MMIO worker，两个端口共用一个 TC9563 桥。
 \* 集合对应驱动位掩码。一次运行同时计算 verify(port=0/1) 的结果。
-\* 依据（相对项目根）为 board/package/Q8BLan{,Pcie,Mac}.cpp 和
+\* 依据（相对项目根）为 board/package/RadxaQ8BLan{,Pcie,Mac}.cpp 和
 \* scripts/lib/tc9563_lan_verify.py。启动身份、同轮助手及日志格式由回放入口校验。
 Ports == {0, 1}
 Starting == {"PF1", "PF0"}

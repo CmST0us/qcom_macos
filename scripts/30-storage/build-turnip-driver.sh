@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 cd "$REPO_ROOT"
 
-python="${Q8B_PYTHON:-python3.13}"
+python="${QCOM_MACOS_PYTHON:-python3.13}"
 for tool in "$python" xcrun ninja glslangValidator flex make m4 git curl tar; do
     require_cmd "$tool"
 done

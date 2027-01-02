@@ -168,7 +168,7 @@ static EFI_STATUS write_esp_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path,
  * require exactly one Q8B ESP. Never combine handles from different LUNs. */
 static int find_esp(EFI_BOOT_SERVICES *bs, EFI_HANDLE source, EFI_HANDLE *handles,
                     UINTN count, struct boot_log_partition *esp) {
-    const EFI_GUID *guid = &q8b_full[Q8B_EFI].unique;
+    const EFI_GUID *guid = &qcom_macos_full[QCOM_MACOS_EFI].unique;
     if (source && boot_log_path(bs, source, esp))
         return boot_log_equal(esp->hd->Signature, guid, sizeof(*guid));
     for (UINTN i = 0; i < count; i++) {
@@ -283,29 +283,29 @@ static int full_type_matches(const UINT8 *entry, UINTN slot) {
     static const EFI_GUID data_type_v2 = {
         0xe4499e69, 0xc08a, 0x5323, {0x8a, 0xf9, 0x97, 0x13, 0xdc, 0x7f, 0xcc, 0x57}
     };
-    return boot_log_equal(entry, &q8b_full[slot].type, sizeof(EFI_GUID)) ||
-           (slot == Q8B_DATA && boot_log_equal(entry, &data_type_v2, sizeof(EFI_GUID)));
+    return boot_log_equal(entry, &qcom_macos_full[slot].type, sizeof(EFI_GUID)) ||
+           (slot == QCOM_MACOS_DATA && boot_log_equal(entry, &data_type_v2, sizeof(EFI_GUID)));
 }
 
 static int matches_full_layout(const UINT8 *hdr, const UINT8 *entries,
                                const EFI_BLOCK_IO_MEDIA *media) {
-    UINT64 edges[Q8B_PARTITIONS + 1];
+    UINT64 edges[QCOM_MACOS_PARTITIONS + 1];
     if (!boot_log_full_edges(media->BlockSize, media->LastBlock, edges) ||
-        rd_u64_le(hdr + 40) != edges[Q8B_EFI] || rd_u64_le(hdr + 48) != edges[Q8B_PARTITIONS] - 1 ||
-        !boot_log_equal(hdr + 56, &q8b_ufs_disk_guid, sizeof(EFI_GUID))) return 0;
+        rd_u64_le(hdr + 40) != edges[QCOM_MACOS_EFI] || rd_u64_le(hdr + 48) != edges[QCOM_MACOS_PARTITIONS] - 1 ||
+        !boot_log_equal(hdr + 56, &qcom_macos_ufs_disk_guid, sizeof(EFI_GUID))) return 0;
 
     /* The old differential Data layout ended exactly one MiB before
      * the physical end. Only APFS permits a fractional MiB beyond it. */
-    const UINT8 *data = entries + Q8B_DATA * GPT_ENTRY_BYTES;
-    if (!boot_log_equal(data, &q8b_full[Q8B_DATA].type, sizeof(EFI_GUID)) &&
-        media->LastBlock + 1 - edges[Q8B_PARTITIONS] != (1U << 20) / media->BlockSize) return 0;
-    for (UINTN i = 0; i < Q8B_PARTITIONS; i++) {
+    const UINT8 *data = entries + QCOM_MACOS_DATA * GPT_ENTRY_BYTES;
+    if (!boot_log_equal(data, &qcom_macos_full[QCOM_MACOS_DATA].type, sizeof(EFI_GUID)) &&
+        media->LastBlock + 1 - edges[QCOM_MACOS_PARTITIONS] != (1U << 20) / media->BlockSize) return 0;
+    for (UINTN i = 0; i < QCOM_MACOS_PARTITIONS; i++) {
         const UINT8 *entry = entries + i * GPT_ENTRY_BYTES;
-        const struct q8b_partition *part = &q8b_full[i];
+        const struct qcom_macos_partition *part = &qcom_macos_full[i];
         if (rd_u64_le(entry + 48) || !full_type_matches(entry, i) ||
             !entry_matches(entry, part->name, &part->unique, edges[i], edges[i + 1] - edges[i])) return 0;
     }
-    for (UINTN i = Q8B_PARTITIONS * GPT_ENTRY_BYTES; i < GPT_TABLE_BYTES; i++) {
+    for (UINTN i = QCOM_MACOS_PARTITIONS * GPT_ENTRY_BYTES; i < GPT_TABLE_BYTES; i++) {
         if (entries[i]) return 0;
     }
     return 1;
@@ -314,15 +314,15 @@ static int matches_full_layout(const UINT8 *hdr, const UINT8 *entries,
 /* Legacy disks can have a smaller ESP and additional partitions. Reject
  * any partial match to a dedicated system, Data or log before fallback. */
 static int legacy_layout(const UINT8 *entries, UINT64 scale) {
-    if (!full_type_matches(entries, Q8B_EFI) ||
-        !boot_log_equal(entries + 16, &q8b_full[Q8B_EFI].unique, 16) ||
+    if (!full_type_matches(entries, QCOM_MACOS_EFI) ||
+        !boot_log_equal(entries + 16, &qcom_macos_full[QCOM_MACOS_EFI].unique, 16) ||
         rd_u64_le(entries + 32) != 256 * scale || rd_u64_le(entries + 40) >= 131328 * scale) return 0;
     for (UINTN i = 1; i < BOOT_LOG_GPT_ENTRIES; i++) {
         const UINT8 *entry = entries + i * GPT_ENTRY_BYTES;
-        for (UINTN slot = Q8B_SYSTEM; slot < Q8B_PARTITIONS; slot++) {
+        for (UINTN slot = QCOM_MACOS_SYSTEM; slot < QCOM_MACOS_PARTITIONS; slot++) {
             if (full_type_matches(entry, slot) ||
-                boot_log_equal(entry + 16, &q8b_full[slot].unique, 16) ||
-                entry_named(entry, q8b_full[slot].name)) return 0;
+                boot_log_equal(entry + 16, &qcom_macos_full[slot].unique, 16) ||
+                entry_named(entry, qcom_macos_full[slot].name)) return 0;
         }
         if (!mem_is_zero16(entry) && rd_u64_le(entry + 32) <= rd_u64_le(entries + 40)) return 0;
     }
@@ -347,7 +347,7 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
     void *base = NULL, *buffer = NULL;
     const UINTN alignment = media.IoAlign;
     const UINTN stride = alignment ? (bytes + alignment - 1) & ~(alignment - 1) : bytes;
-    if (q8b_io_buffer(bs, stride + bytes, alignment, &base, &buffer) != EFI_SUCCESS) return;
+    if (qcom_macos_io_buffer(bs, stride + bytes, alignment, &base, &buffer) != EFI_SUCCESS) return;
     UINT8 *hdr = buffer, *entries = hdr + block, *mirror = hdr + stride;
     const UINT64 backup = last - GPT_TABLE_BYTES / block;
     if (boot_log_disk_read(disk, &media, 1, bytes, hdr) != EFI_SUCCESS ||
@@ -387,17 +387,17 @@ static void scan_gpt_on_disk(fb_storage_t *stor, EFI_BLOCK_IO_PROTOCOL *disk,
         const int is_esp = part.handle == esp->handle;
         // v2 and v3 share labels and partition IDs. Report APFS only for verified v3 Data.
         const char *type = is_esp ? "vfat" : "raw";
-        if (full && hd->PartitionNumber == Q8B_DATA + 1 &&
-            boot_log_equal(entry, &q8b_full[Q8B_DATA].type, sizeof(EFI_GUID))) type = "apfs";
+        if (full && hd->PartitionNumber == QCOM_MACOS_DATA + 1 &&
+            boot_log_equal(entry, &qcom_macos_full[QCOM_MACOS_DATA].type, sizeof(EFI_GUID))) type = "apfs";
         if (!add_gpt_part(stor, name, &part, io, type)) goto ambiguous;
         if (is_esp && (full || legacy)) stor->part_efi = io;
-        if (full && hd->PartitionNumber == Q8B_SYSTEM + 1) stor->part_userdata = io;
+        if (full && hd->PartitionNumber == QCOM_MACOS_SYSTEM + 1) stor->part_userdata = io;
         /* These are the two existing Linux userdata extents. They never
          * determine the Data or log boundary of a four-partition disk. */
         if (legacy && boot_log_equal(entry, &linux_type, sizeof(EFI_GUID)) &&
-            ((hd->PartitionNumber == 2 && entry_matches(entry, "userdata", &q8b_userdata_guid,
+            ((hd->PartitionNumber == 2 && entry_matches(entry, "userdata", &qcom_macos_userdata_guid,
                                                         131328 * scale, 31114752 * scale)) ||
-             (hd->PartitionNumber == 3 && entry_matches(entry, "userdata", &q8b_dual_userdata_guid,
+             (hd->PartitionNumber == 3 && entry_matches(entry, "userdata", &qcom_macos_dual_userdata_guid,
                                                         23658752 * scale, 7587328 * scale))))
             stor->part_userdata = io;
     }
@@ -593,14 +593,14 @@ static int update_partition(fb_storage_t *stor, const char *target, const UINT8 
     const UINT32 id = io->Media->MediaId;
     if (erase) size = block;
     if ((!erase && !data) || !size || size % block || size > (io->Media->LastBlock + 1) * block ||
-        (!is_esp && size > Q8B_ROOT_BLOCKS * 4096ULL)) {
+        (!is_esp && size > QCOM_MACOS_ROOT_BLOCKS * 4096ULL)) {
         set_err(err, err_cap, "image size invalid or unaligned");
         return -1;
     }
 
     const UINTN chunk = size < 1024 * 1024 ? size : 1024 * 1024;
     void *base = NULL, *buffer = NULL;
-    EFI_STATUS status = q8b_io_buffer(stor->bs, chunk, io->Media->IoAlign, &base, &buffer);
+    EFI_STATUS status = qcom_macos_io_buffer(stor->bs, chunk, io->Media->IoAlign, &base, &buffer);
     if (status != EFI_SUCCESS) {
         set_err(err, err_cap, "cannot allocate aligned partition buffer");
         return -1;
@@ -707,7 +707,7 @@ int fb_storage_erase_target(void *user, const char *target, char *err, size_t er
             return -1;
         }
         void *pool = NULL, *zero = NULL;
-        if (q8b_io_buffer(stor->bs, 4096, disk->Media->IoAlign, &pool, &zero) != EFI_SUCCESS) {
+        if (qcom_macos_io_buffer(stor->bs, 4096, disk->Media->IoAlign, &pool, &zero) != EFI_SUCCESS) {
             set_err(err, err_cap, "out of memory");
             return -1;
         }
@@ -779,7 +779,7 @@ int fb_storage_oem_cmd(void *user, const char *args, fb_info_fn info, void *info
             return -1;
         }
         void *pool = NULL, *buffer = NULL;
-        if (q8b_io_buffer(stor->bs, 4096, disk->Media->IoAlign, &pool, &buffer) != EFI_SUCCESS) {
+        if (qcom_macos_io_buffer(stor->bs, 4096, disk->Media->IoAlign, &pool, &buffer) != EFI_SUCCESS) {
             set_err(err, err_cap, "cannot allocate aligned log buffer");
             return -1;
         }
@@ -870,7 +870,7 @@ EFI_STATUS fb_storage_boot_darwin(fb_storage_t *stor, EFI_HANDLE volume) {
     UINT8 *rp = (UINT8 *)&req;
     for (UINTN i = 0; i < sizeof(req); i++) rp[i] = 0;
     req.Volume = volume;
-    req.KernelPath = Q8B_KERNEL_PATH;
+    req.KernelPath = QCOM_MACOS_KERNEL_PATH;
     req.BootArgs = boot_args;
     req.Ramdisk = rd_sz ? rd_buf : NULL;
     req.RamdiskSize = rd_sz;

@@ -12,10 +12,10 @@
 #include <kern/thread.h>
 #include "BootTime.h"
 
-#if __has_include(<Q8BRecoveryBuild.h>)
-#include <Q8BRecoveryBuild.h>
-#include "Q8BNvmeHost.h"
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+#include <QcomMacosRecoveryBuild.h>
+#include "QcomMacosNvmeHost.h"
+#if __has_include(<QcomMacosNativeData.h>)
 #error Recovery requires the RAM Data provider
 #endif
 extern "C" volatile uint32_t native_ram_block_ready;
@@ -25,8 +25,8 @@ extern "C" volatile uint64_t native_ram_block_bytes;
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void source_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 extern "C" void source_storage_ufs_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");
-#if __has_include(<Q8BNativeData.h>)
-#include <Q8BNativeData.h>
+#if __has_include(<QcomMacosNativeData.h>)
+#include <QcomMacosNativeData.h>
 #else
 extern "C" void source_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
 #endif
@@ -65,7 +65,7 @@ static int matched_service(const char *name)
     return 1;
 }
 
-extern "C" void q8b_storage_services(unsigned events)
+extern "C" void qcom_macos_storage_services(unsigned events)
 {
     const unsigned long long start = boot_mach_us(mach_absolute_time());
     const int container = matched_service("AppleAPFSContainer");
@@ -81,8 +81,8 @@ extern "C" void q8b_storage_services(unsigned events)
 
 static void startup_mark(const char *stage)
 {
-#if __has_include(<Q8BRecoveryBuild.h>)
-    q8b_recovery_uart(stage, native_ufs_root_step);
+#if __has_include(<QcomMacosRecoveryBuild.h>)
+    qcom_macos_recovery_uart(stage, native_ufs_root_step);
 #endif
     if (!startup_probe_enabled) return;
     printf("SourceStorage: startup %s\n", stage);
@@ -321,8 +321,8 @@ static void start_data_disk(IOService *provider, const char *name)
     const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" :
                        !disk->start(provider) ? "start" : nullptr;
     if (step) panic("SourceStorage: %s %s failed", name, step);
-#if __has_include(<Q8BNativeData.h>)
-    if (!native_q8b_apfs_active()) panic("SourceStorage: native APFS device unavailable");
+#if __has_include(<QcomMacosNativeData.h>)
+    if (!native_qcom_macos_apfs_active()) panic("SourceStorage: native APFS device unavailable");
 #endif
     printf("SourceStorage: %s Data disk started\n", name);
 }
@@ -367,7 +367,7 @@ extern "C" void native_source_storage_start(void)
     source_storage_base_init();
     // NativeUfs.cpp owns both the verified windows and NativeUfsData.
     source_storage_ufs_init();
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosNativeData.h>)
     if (!nativeApfs) panic("SourceStorage: native APFS argument required");
 #else
     if (nativeApfs) panic("SourceStorage: wrong Data provider");
@@ -394,14 +394,14 @@ extern "C" void native_source_storage_start(void)
               native_ufs_root_failure ? native_ufs_root_failure : "no reason recorded");
     printf("SourceStorage: %s started through public IOStorageFamily interface\n", transport);
     startup_mark("data-start");
-#if __has_include(<Q8BNativeData.h>)
+#if __has_include(<QcomMacosNativeData.h>)
     start_data_disk(storageDriver, "NativeUfsData");
 #else
     IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
     const bool seed = map && (map->getProperty("PackedRAMDisk") || map->getProperty("RAMDisk"));
     OSSafeReleaseNULL(map);
     if (seed) start_data_disk(provider, "NativeRamBlock");
-#if __has_include(<Q8BRecoveryBuild.h>)
+#if __has_include(<QcomMacosRecoveryBuild.h>)
     // NativeUfs has already authenticated the boot mode and verified System.
     // Only the RAM disk supplies the boot volume. The auxiliary disk is a
     // child of the selected NVMe transport and has its own admission checks.

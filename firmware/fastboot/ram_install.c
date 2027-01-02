@@ -3,7 +3,7 @@
 #include "ram_install.h"
 #include "fb_proto.h"
 #include "../recovery/transaction.h"
-#ifdef Q8B_NVME_EMULATION
+#ifdef QCOM_MACOS_NVME_EMULATION
 #include "fb_tcp.h"
 #else
 #include "fb_usb_efi.h"
@@ -21,13 +21,13 @@ struct ram_install {
     const struct recovery_io *io;
     ram_probe_fn probe;
     const fb_ctx_t *protocol;
-    struct q8b_recovery_disk disk;
+    struct qcom_macos_recovery_disk disk;
     struct recovery_gpt gpt;
     struct esp_plan plan;
     enum phase phase;
     unsigned next;
     UINT8 *download;
-#ifdef Q8B_NVME_EMULATION
+#ifdef QCOM_MACOS_NVME_EMULATION
     fb_tcp_t tcp;
 #endif
 };
@@ -68,7 +68,7 @@ static void hex_digest(char *value, const UINT8 digest[32]) {
     value[64] = 0;
 }
 
-static void model_name(const struct q8b_recovery_disk *disk, char *out, size_t capacity) {
+static void model_name(const struct qcom_macos_recovery_disk *disk, char *out, size_t capacity) {
     size_t pos = 0;
     while (pos < 40 && pos + 1 < capacity && disk->model[pos]) {
         CHAR16 c = disk->model[pos];
@@ -109,7 +109,7 @@ static int select_storage(void *user, const char *args, fb_info_fn info, void *c
     if (equal(args, "storage-list")) {
         if (app->phase != IDLE) return reject(err, capacity, "storage already selected");
         for (int ufs = 0; ufs <= 1; ++ufs) {
-            struct q8b_recovery_disk disk = {0};
+            struct qcom_macos_recovery_disk disk = {0};
             char line[64] = "nvme ";
             if (app->probe(ufs, &disk) || !recovery_known_controller(app->io->identity)) continue;
             if (ufs) copy_text(line, sizeof(line), "ufs  ");
@@ -129,8 +129,8 @@ static int select_storage(void *user, const char *args, fb_info_fn info, void *c
     if (app->probe(ufs, &app->disk) || !recovery_known_controller(app->io->identity))
         return reject(err, capacity, ufs ? "UFS LUN 0 unavailable" : "J3 namespace unavailable");
     if (recovery_gpt_build(app->system->BootServices, &app->disk, &app->gpt) ||
-        (app->gpt.edges[Q8B_SYSTEM] - app->gpt.edges[Q8B_EFI]) * app->disk.sector != ESP_CHUNKS * NVME_CHUNK ||
-        app->gpt.edges[Q8B_DATA] != (Q8B_RECOVERY_TXN_BLOCK + 1) * (NVME_PLAN_BLOCK / app->disk.sector))
+        (app->gpt.edges[QCOM_MACOS_SYSTEM] - app->gpt.edges[QCOM_MACOS_EFI]) * app->disk.sector != ESP_CHUNKS * NVME_CHUNK ||
+        app->gpt.edges[QCOM_MACOS_DATA] != (QCOM_MACOS_RECOVERY_TXN_BLOCK + 1) * (NVME_PLAN_BLOCK / app->disk.sector))
         return reject(err, capacity, "unsupported storage layout");
     app->phase = SELECTED;
     info(ctx, ufs ? "UFS LUN 0 selected" : "J3 NVMe selected");
@@ -171,9 +171,9 @@ static EFI_STATUS publish(struct ram_install *app) {
     EFI_STATUS status = io->revalidate(&app->disk);
     if (status) return status;
     __builtin_memset(app->download, 0, NVME_PLAN_BLOCK);
-    status = recovery_write_verified(io, Q8B_RECOVERY_TXN_BLOCK * scale, NVME_PLAN_BLOCK, app->download);
+    status = recovery_write_verified(io, QCOM_MACOS_RECOVERY_TXN_BLOCK * scale, NVME_PLAN_BLOCK, app->download);
     if (status) return status;
-    status = recovery_write_verified(io, gpt->edges[Q8B_EFI], NVME_CHUNK, io->buffer);
+    status = recovery_write_verified(io, gpt->edges[QCOM_MACOS_EFI], NVME_CHUNK, io->buffer);
     if (status) return status;
     __builtin_memcpy(io->buffer, gpt->backup, gpt->backup_bytes);
     status = recovery_write_verified(io, gpt->backup_lba, gpt->backup_bytes, io->buffer);
@@ -208,7 +208,7 @@ static int flash(void *user, const char *name, const uint8_t *data, size_t size,
     }
     /* Recheck the discovery fingerprint immediately before the first write.
      * The last check in publish() is before either GPT copy changes. */
-    const UINT64 lba = app->gpt.edges[Q8B_EFI] + (UINT64)app->next * (NVME_CHUNK / app->disk.sector);
+    const UINT64 lba = app->gpt.edges[QCOM_MACOS_EFI] + (UINT64)app->next * (NVME_CHUNK / app->disk.sector);
     if ((app->next == 1 && io->revalidate(&app->disk)) ||
         recovery_write_verified(io, lba, NVME_CHUNK, app->download)) {
         app->phase = FAILED;
@@ -229,7 +229,7 @@ static void *download_buffer(void *user, size_t size) {
     return size <= NVME_CHUNK ? app->download : NULL;
 }
 
-#ifdef Q8B_NVME_EMULATION
+#ifdef QCOM_MACOS_NVME_EMULATION
 /* Only the QEMU binary substitutes a loopback TCP transport for Qualcomm USB. */
 static int send_tcp(void *user, const void *data, size_t length) {
     struct ram_install *app = user;
@@ -268,7 +268,7 @@ EFI_STATUS ram_fastboot(EFI_SYSTEM_TABLE *system, const struct recovery_io *io, 
     fb_ctx_t fb;
     fb_proto_init(&fb, &ops, &app);
     app.protocol = &fb;
-#ifdef Q8B_NVME_EMULATION
+#ifdef QCOM_MACOS_NVME_EMULATION
     status = test_serve(&app, &fb);
 #else
     system->ConOut->OutputString(system->ConOut, u"Q8B RAM Fastboot - connect USB-C (Q to return)\r\n");

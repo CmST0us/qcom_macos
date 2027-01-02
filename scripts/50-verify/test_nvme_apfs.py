@@ -1,4 +1,4 @@
-"""Per-disk APFS images. Q8B_TEST_NATIVE_APFS=1 also exercises private macOS disk images."""
+"""Per-disk APFS images. QCOM_MACOS_TEST_NATIVE_APFS=1 also exercises private macOS disk images."""
 from contextlib import ExitStack, redirect_stdout
 import hashlib
 import io
@@ -166,7 +166,7 @@ class PerDiskTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
 
-@unittest.skipUnless(sys.platform == "darwin" and os.environ.get("Q8B_TEST_NATIVE_APFS") == "1",
+@unittest.skipUnless(sys.platform == "darwin" and os.environ.get("QCOM_MACOS_TEST_NATIVE_APFS") == "1",
                      "opt in to macOS virtual disk tests")
 class NativeImageTests(unittest.TestCase):
     def test_blank_native_images(self):

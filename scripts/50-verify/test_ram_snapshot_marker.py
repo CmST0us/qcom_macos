@@ -198,7 +198,7 @@ int main(int argc, char **argv)
 class SnapshotMarkerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        temp = tempfile.TemporaryDirectory(prefix="q8b-marker-")
+        temp = tempfile.TemporaryDirectory(prefix="qcom-macos-marker-")
         cls.addClassCleanup(temp.cleanup)
         cls.root = Path(temp.name).resolve()
         cls.program = cls.root / "test-marker"
@@ -214,7 +214,7 @@ class SnapshotMarkerTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
         self.data = self.folder / "data"
-        self.observer = self.data / "Library/PrivilegedHelperTools/q8b-loginlog"
+        self.observer = self.data / "Library/PrivilegedHelperTools/QcomMacosLogin"
         self.observer.parent.mkdir(parents=True)
         self.observer.touch(mode=0o755)
         (self.data / "Library/User Template").mkdir()

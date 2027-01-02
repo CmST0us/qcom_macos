@@ -1,5 +1,5 @@
-#ifndef Q8B_RECOVERY_UFS_PROBE_H
-#define Q8B_RECOVERY_UFS_PROBE_H
+#ifndef QCOM_MACOS_RECOVERY_UFS_PROBE_H
+#define QCOM_MACOS_RECOVERY_UFS_PROBE_H
 
 #include "../fastboot/fb_uefi_ext.h"
 
@@ -142,7 +142,7 @@ static inline int ufs_probe_disk(struct ufs_probe_console *console, EFI_BOOT_SER
 /* EFI_SUCCESS means the diagnostic ran. The count covers visible markers
  * on present whole disks only, including read-only disks of any capacity.
  * An incomplete scan must never report a unique marker. */
-static inline EFI_STATUS q8b_ufs_probe_console(EFI_SYSTEM_TABLE *system) {
+static inline EFI_STATUS radxa_q8b_ufs_probe_console(EFI_SYSTEM_TABLE *system) {
     if (!system || !system->ConOut || !system->ConOut->OutputString) return EFI_INVALID_PARAMETER;
     EFI_BOOT_SERVICES *bs = system->BootServices;
     if (!bs || !bs->LocateHandleBuffer || !bs->HandleProtocol || !bs->FreePool)

@@ -24,7 +24,7 @@ HEADER = Struct("<8sIIIIQ32s")
 STORAGE_HEADER = Struct("<8sIIIIQII32s")
 LEGACY_MAGIC = b"Q8BNVI01"
 STORAGE_MAGIC = b"Q8BINS02"
-ACTIONS = ("install", "update", "repair")  # Wire values start at 1.
+ACTIONS = ("install", "update", "repair", "reset")  # V2 wire values 1..4. V1 accepts only 1..2.
 MEDIA = ("ufs", "nvme")
 ENTRY = Struct("<QII32s")
 CHUNK = 8 << 20
@@ -239,9 +239,9 @@ def build_storage_plan(layout: NativeGeometry, identity: bytes, *, action: str, 
                        system: SystemReader | None, digests: bytes) -> Plan:
     """从发布版 SYSTEM.IDX 生成 TCP4 和 EDL 共用的部署计划。
 
-    调用方提供已注入 CABLE.RDY 的首装 EFI 或同版正式 EFI。首装按需读取
-    System。仅 EDL 可在首装时传入 None，先核对盘上同版 System，再清事务页。
-    更新和修复传入 None，只核对 GPT 和 System，写入 EFI。Data 由板端管理。
+    首装按需读取 System。仅 EDL 可在首装时传入 None，核对盘上 System 后清事务页。
+    更新、修复和重置传入 None，只核对 GPT 和同版 System，写入 EFI。调用方仅在
+    首装或重置时提供带 CABLE.RDY 的 EFI，由板端下次启动时制卷。
     """
     # The original standalone Recovery ZIP ships only the V1 dependencies.
     from recovery_usb import SYSTEM_INDEX
@@ -251,7 +251,7 @@ def build_storage_plan(layout: NativeGeometry, identity: bytes, *, action: str, 
     if not isinstance(identity, bytes) or len(identity) != 32 or not any(identity):
         raise ValueError("Expected a nonzero 32-byte storage fingerprint")
     if action not in ACTIONS or not isinstance(esp, Path):
-        raise ValueError("Expected install, update or repair and an EFI image path")
+        raise ValueError("Expected install, update, repair or reset and an EFI image path")
     install = action == "install"
 
     system_size = layout.root_blocks * BLOCK

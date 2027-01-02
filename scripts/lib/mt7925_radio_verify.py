@@ -132,7 +132,7 @@ def _capture(directory, tag, *, manager=False):
 
 # printk may append an exec or a diagnostic to an unterminated preceding message.
 # Accept its complete suffix with one physical-line clock, never an unframed helper claim.
-_MARKER = re.compile(rb"(?:exec|exit): pid \d+ q8b-radio\b|Q8BEthernet: |\[q8b-bt\] match=external(?=\n$)|"
+_MARKER = re.compile(rb"(?:exec|exit): pid \d+ QcomMacosRadio\b|QcomMacosEthernet: |\[q8b-bt\] match=external(?=\n$)|"
                      rb"\[q8b-lan\] (?:bridge|mac)=|"
                      rb"\[q8b-(?:helper|pcie|radio|wifi|mtdma|mtmcu)\]|WTLWireless: (?:command|reload)")
 _SYSTEM_MARKER = re.compile(_MARKER.pattern + rb"|(?:exec|exit): pid \S+ bluetoothd\b")
@@ -188,7 +188,7 @@ def _sidecar(path, limit):
 
 
 def host_receipt(directory, tag):
-    rows = ("Q8B_BLE_PEER READY", "Q8B_BLE_PEER READ", "Q8B_BLE_PEER PASS", "EXIT 0")
+    rows = ("QCOM_MACOS_BLE_PEER READY", "QCOM_MACOS_BLE_PEER READ", "QCOM_MACOS_BLE_PEER PASS", "EXIT 0")
     expected = "".join(f"Q8B {tag} {row}\n" for row in rows).encode("ascii")
     try:
         raw = _sidecar(directory / "ble-peer.log", len(expected))
@@ -262,7 +262,7 @@ def _startup(events):
     if any(re.search(r"fail|timeout|stall:| ok=0|misc=ffffffff|masterOff=0|idle=0|WTLWireless: ", e.text)
            for e in driver):
         raise ValueError("PCIe、DMA、MCU 或网络接口报告错误")
-    registered = [e for e in driver if e.text == "Q8BEthernet: registered=1"]
+    registered = [e for e in driver if e.text == "QcomMacosEthernet: registered=1"]
     previous = -1
     for prefix, pattern in _INIT:
         rows = [(i, event) for i, event in enumerate(driver) if event.text.startswith(prefix)]
@@ -270,7 +270,7 @@ def _startup(events):
             raise ValueError(f"无线初始化缺失、重复或异常 {prefix.strip()}")
         previous, current = rows[0]
     if len(registered) != 1 or registered[0].at > current.at:
-        raise ValueError("缺少关联前注册的 Q8BEthernet 接口")
+        raise ValueError("缺少关联前注册的 QcomMacosEthernet 接口")
     patch, total = [int(e.text.rsplit("=", 1)[1]) for e in driver
                     if e.text.startswith(("[q8b-mtmcu] W3 patch ", "[q8b-mtmcu] W3 RAM "))]
     if total - patch != 1087744:
@@ -342,7 +342,7 @@ def _wifi(samples, events):
     if last["joins"]:
         _association(events, active)
     else:
-        if any(e.text.startswith(("[q8b-wifi] W5 ", "Q8BEthernet: link=1")) for e in events):
+        if any(e.text.startswith(("[q8b-wifi] W5 ", "QcomMacosEthernet: link=1")) for e in events):
             raise ValueError("关联事件与 Wi-Fi 计数不符")
         recent = [r for at, r in active if end - at <= 40]
         if last["scans"] < 2 or any(last[k] <= recent[0][k] for k in ("scans", "beacon", "events")):
@@ -368,16 +368,16 @@ def _stop(directory, tag, last, *, required):
 
 def _relay_helper(events, timer):
     """An early exclusive USB pump overlaps the launchd network observer."""
-    launches = [e for e in events if re.fullmatch(r"exec: pid [1-9]\d{0,4} q8b-radio", e.text)]
-    exits = [e for e in events if re.match(r"exit: pid \d+ q8b-radio\b", e.text)]
+    launches = [e for e in events if re.fullmatch(r"exec: pid [1-9]\d{0,4} QcomMacosRadio", e.text)]
+    exits = [e for e in events if re.match(r"exit: pid \d+ QcomMacosRadio\b", e.text)]
     if len(launches) != 2 or len(exits) != 2:
         raise ValueError("H4 需要独立的转发进程和系统观察进程")
     relay, observer = [int(e.text.split()[2]) for e in launches]
     if (relay == observer or min(relay, observer) <= 1
             or not launches[0].at < 30 or not launches[0].at < launches[1].at < exits[0].at < exits[1].at
             or not timer - 14 <= exits[0].at < timer - 10 or not timer - 10 <= exits[1].at <= timer
-            or exits[0].text != f"exit: pid {relay} q8b-radio status 0"
-            or exits[1].text != f"exit: pid {observer} q8b-radio status 0"):
+            or exits[0].text != f"exit: pid {relay} QcomMacosRadio status 0"
+            or exits[1].text != f"exit: pid {observer} QcomMacosRadio status 0"):
         raise ValueError("H4 进程生命周期或退出状态异常")
     notes = []
     started = {relay: "[q8b-bt] relay=1", observer: "[q8b-bt] helper=1"}
@@ -457,15 +457,15 @@ def _usb942(text):
 
 
 def _helper(events, timer, *, preload=False):
-    launches = [e for e in events if re.match(r"exec: pid \d+ q8b-radio\b", e.text)]
-    exits = [e for e in events if re.match(r"exit: pid \d+ q8b-radio\b", e.text)]
+    launches = [e for e in events if re.match(r"exec: pid \d+ QcomMacosRadio\b", e.text)]
+    exits = [e for e in events if re.match(r"exit: pid \d+ QcomMacosRadio\b", e.text)]
     if preload:
         if (len(launches) != 2 or len(exits) != 2 or launches[0].text == launches[1].text
                 or not launches[0].at < exits[0].at < launches[1].at < exits[1].at
                 or exits[0].at - launches[0].at > 15):
             raise ValueError("WMT 装载进程与系统观察进程重叠、重复或超时")
-        match = re.fullmatch(r"exec: pid ([1-9]\d{0,4}) q8b-radio", launches[0].text)
-        if not match or int(match[1]) <= 1 or exits[0].text != f"exit: pid {match[1]} q8b-radio status 0":
+        match = re.fullmatch(r"exec: pid ([1-9]\d{0,4}) QcomMacosRadio", launches[0].text)
+        if not match or int(match[1]) <= 1 or exits[0].text != f"exit: pid {match[1]} QcomMacosRadio status 0":
             raise ValueError("提前装载蓝牙固件未正常退出")
         early = []
         prefix = f"[q8b-helper] pid={match[1]} "
@@ -492,13 +492,13 @@ def _helper(events, timer, *, preload=False):
             raise ValueError("蓝牙助手未读回本轮固件交接状态")
         return early[1:] + late, exit_at, status
     if len(launches) != 1 or len(exits) != 1:
-        raise ValueError("需要唯一的 q8b-radio 启动与退出记录")
+        raise ValueError("需要唯一的 QcomMacosRadio 启动与退出记录")
     start, exit_event = launches[0], exits[0]
-    match = re.fullmatch(r"exec: pid ([1-9]\d{0,4}) q8b-radio", start.text)
+    match = re.fullmatch(r"exec: pid ([1-9]\d{0,4}) QcomMacosRadio", start.text)
     if not match or int(match[1]) <= 1:
         raise ValueError("无线助手 PID 无效")
     pid = match[1]
-    status = re.fullmatch(rf"exit: pid {pid} q8b-radio status (0|0x300)", exit_event.text)
+    status = re.fullmatch(rf"exit: pid {pid} QcomMacosRadio status (0|0x300)", exit_event.text)
     if not status or not timer - 10 <= exit_event.at <= timer:
         raise ValueError("无线助手退出码、PID 或运行期限异常")
     notes = []
@@ -571,7 +571,7 @@ def _firmware(text, *, wmt_only=False):
 
 def _usb_attempt(usb):
     # launchd can beat hub enumeration. Only a complete no-device attempt with
-    # zero activity may precede the single successful open (q8b_radio.m).
+    # zero activity may precede the single successful open (qcom_macos_radio.m).
     empty = "queries=0 sections=0 skipped=0 blocks=0 bytes=0 retries=0 warm=0 resets=0 versions=0"
     absent = ("stage=usb-open rc=-19 events=0 reports=0 malformed=0 stopped=0 matches=0 "
               "connected=0 nonce_reads=0 write_acks=0 disconnected=0")
@@ -675,7 +675,7 @@ def _system_start(rows, trial, timer):
 
     h4 = trial.get("radio_bt_transport") == "h4"
     interface = take("[q8b-btusb] ")
-    # q8b_btusb_open reports only the enumeration on -ENODEV. No probe
+    # qcom_macos_btusb_open reports only the enumeration on -ENODEV. No probe
     # summary, error, matched device or second chance after a successful open.
     while h4 and re.fullmatch(r"interfaces=(?:0|[1-9]\d{0,4}) matches=0 valid=1", interface.text):
         retry = take("[q8b-btusb] ")
@@ -1065,7 +1065,7 @@ def _manager(events, active):
                 completed = at
             requested = None
         elif text.startswith("manager="):
-            # Q8BRadio counts successful GET11 copyouts and emits cumulative
+            # QcomMacosRadio counts successful GET11 copyouts and emits cumulative
             # totals at EIO (end of list), including cached and empty lists.
             row = _fields(text, "manager lists delivered")
             delta = row["delivered"] - delivered
@@ -1084,7 +1084,7 @@ def _manager(events, active):
 
 
 def _network(notes):
-    # Flags emitted by q8b_radio_net.c in IPv4, DHCP, DNS order. A path change
+    # Flags emitted by qcom_macos_radio_net.c in IPv4, DHCP, DNS order. A path change
     # invalidates the just-probed lease and can trigger an immediate new probe.
     stages = {"interface": (0, 0, 0), "link": (0, 0, 0), "ipv4": (0, 0, 0), "dhcp": (1, 0, 0),
               "resolver": (1, 1, 0), "path_changed": (1, 1, 0), "dns": (1, 1, 0),
@@ -1099,7 +1099,7 @@ def _network(notes):
         text = text.removeprefix("[q8b-net] ")
         if text.startswith("stage=online "):
             result = _fields(text, "stage dhcp ipv4 dns http content tx rx online")
-            # q8b_radio_net.c sends a fixed 106-byte request and reads a bounded, complete Success page.
+            # qcom_macos_radio_net.c sends a fixed 106-byte request and reads a bounded, complete Success page.
             if (not all(result[k] == 1 for k in ("dhcp", "ipv4", "dns", "content", "online"))
                     or result["http"] != 200 or result["tx"] != 106 or not 85 <= result["rx"] <= 8192):
                 raise ValueError("在线探测的 DHCP、IPv4、DNS、HTTP 或正文证据不完整")
@@ -1121,16 +1121,16 @@ def _network(notes):
 
 def _association(events, active):
     joins = [e for e in events if e.text.startswith("[q8b-wifi] W5 ")]
-    links = [e for e in events if e.text.startswith("Q8BEthernet: link=")]
+    links = [e for e in events if e.text.startswith("QcomMacosEthernet: link=")]
     # The last committed window can extend into orderly shutdown. A link
     # down is expected only after DMA has stopped and before stage 8.
-    if len(links) == 2 and links[1].text == "Q8BEthernet: link=0 ok=1":
+    if len(links) == 2 and links[1].text == "QcomMacosEthernet: link=0 ok=1":
         end = [e.text for e in events if e.at > active[-1][0] and
-               e.text.startswith(("[q8b-pcie] master=", "[q8b-mtmcu] stop ", "Q8BEthernet: link=",
+               e.text.startswith(("[q8b-pcie] master=", "[q8b-mtmcu] stop ", "QcomMacosEthernet: link=",
                                   "[q8b-radio] stopped=", "[q8b-radio] stage="))]
         if end == ["[q8b-pcie] master=0 ok=1",
                    "[q8b-mtmcu] stop shutdown drv=1 idle=1 reset=1 masterOff=1",
-                   "Q8BEthernet: link=0 ok=1", "[q8b-radio] stopped=1 chip=1 dma=1",
+                   "QcomMacosEthernet: link=0 ok=1", "[q8b-radio] stopped=1 chip=1 dma=1",
                    "[q8b-radio] stage=8 rc=0"]:
             links.pop()
     traffic = [e for e in events if e.text == "[q8b-wifi] W6 Wi-Fi TX and RX active"]
@@ -1138,7 +1138,7 @@ def _association(events, active):
     if (len(joins) != 3 or not re.fullmatch(rf"\[q8b-wifi\] W5 joining ch {channel} rssi -?\d+", joins[0].text)
             or joins[1].text != "[q8b-wifi] W5 associated, 4-way handshake"
             or joins[2].text != f"[q8b-wifi] W5 associated ch {channel} protected 1"
-            or len(links) != 1 or links[0].text != "Q8BEthernet: link=1 ok=1"
+            or len(links) != 1 or links[0].text != "QcomMacosEthernet: link=1 ok=1"
             or len(traffic) != 1 or not joins[-1].at <= links[0].at <= traffic[0].at):
         raise ValueError("缺少唯一的 WPA2 关联、链路开启和双向流量证据")
     if any(r["joins"] for at, r in active if at < joins[0].at):
@@ -1149,7 +1149,7 @@ def _association(events, active):
 
 
 def _online(events, active, probes, exit_at):
-    # q8b_radio_net waits 60 s, polls at 1 s and allows up to three 2 s DNS attempts plus 5 s for HTTP.
+    # qcom_macos_radio_net waits 60 s, polls at 1 s and allows up to three 2 s DNS attempts plus 5 s for HTTP.
     last = active[-1][1]
     if not probes or not last["joins"] or exit_at - probes[-1] > 72:
         raise ValueError("缺少近期的 WPA2 联网探测")

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RELEASE = runpy.run_path(str(ROOT / "scripts/50-verify/verify-resident-release.py"))
 esp = RELEASE["esp"]
 OUT = ROOT / "build/commissioning"
-WORK = OUT / "unixnu/q8b/macos-27.3-26C5035r/q8b_macos"
+WORK = OUT / "unixnu/RadxaQ8B/macos-27.3-26C5035r/RadxaQ8B_macos"
 OUTPUT = OUT / "bench-esp.img"
 NVME_SUFFIX = RELEASE["policy"].NVME_SUFFIX
 NVME_MARKERS = RELEASE["policy"].NVME_MARKERS
@@ -92,7 +92,7 @@ def boot_image_receipt(original, *, nvme):
         raise ValueError("发布镜像和清单必须是普通文件")
     info = json.loads(receipt.read_bytes(), object_pairs_hook=RELEASE["unique_object"])
     cfg = esp.image_config(RELEASE["CONFIG"], RELEASE["PROFILE"]["dpu_mode"])
-    size = int(cfg["Q8B_ESP_SIZE_MIB"]) << 20
+    size = int(cfg["QCOM_MACOS_ESP_SIZE_MIB"]) << 20
     if original.stat().st_size != size:
         raise ValueError("发布镜像尺寸与板型配置不符")
     try:
@@ -117,9 +117,9 @@ def verify_image_copy(image, info, kernel, vroot, *, nvme):
 def add_ble_central(work, payload):
     """Sign the manual CoreBluetooth client for this diagnostic copy only."""
     tools = runpy.run_path(str(ROOT / "scripts/30-storage/build-graphics-runtime.py"))
-    program = "Library/PrivilegedHelperTools/q8b-ble-central"
+    program = "Library/PrivilegedHelperTools/QcomMacosBLE"
     digest = tools["diagnostic_program"](
-        work, "org.unixnu.q8b.ble-central", program, "q8b_ble_central.m",
+        work, "org.unixnu.QcomMacos.ble-central", program, "qcom_macos_ble_central.m",
         ["-fobjc-arc", "-framework", "Foundation", "-framework", "CoreBluetooth"])
     updates = []
     for name, tool, extra in (

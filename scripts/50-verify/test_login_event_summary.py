@@ -43,7 +43,7 @@ class LoginLogTests(unittest.TestCase):
 
     def test_account_policy_requires_a_matching_guest(self):
         status = runpy.run_path(str(ROOT / "scripts/50-verify/verify-boot-logs.py"))["account_status"]
-        messages = "exec: pid 201 q8b-account\nexit: pid 201 q8b-account status "
+        messages = "exec: pid 201 QcomMacosUser\nexit: pid 201 QcomMacosUser status "
         self.assertNotIn("策略", status(messages + "0\n"))
         self.assertIn("策略允许认证", status(messages + "0\n", policy=True))
         for code in range(10, 17):
@@ -128,17 +128,17 @@ static TestDirectory *localNode, *searchNode;
 #define ODQuery TestDirectory
 #define ODRecord TestRecord
 #define main loginlog_main
-#include "q8b_loginlog.m"
+#include "qcom_macos_loginlog.m"
 #undef main
 
-static struct q8b_login_policy inspect(int local, int auth) {
-    struct q8b_login_policy p = {.version = 1, .uptime = 30,
-        .local = Q8B_POLICY_UNKNOWN, .auth = Q8B_POLICY_UNKNOWN,
+static struct qcom_macos_login_policy inspect(int local, int auth) {
+    struct qcom_macos_login_policy p = {.version = 1, .uptime = 30,
+        .local = QCOM_MACOS_POLICY_UNKNOWN, .auth = QCOM_MACOS_POLICY_UNKNOWN,
         .wait = -1, .denied = -1, .limit = -1, .failed = -1};
     NSString *boot = NSUUID.UUID.UUIDString;
     assert([boot getCString:p.boot_uuid maxLength:sizeof p.boot_uuid encoding:NSASCIIStringEncoding]);
     inspect_policy(&p);
-    assert(sizeof p == 88 && q8b_login_policy_valid(&p, boot.UTF8String));
+    assert(sizeof p == 88 && qcom_macos_login_policy_valid(&p, boot.UTF8String));
     assert(p.local == local && p.auth == auth);
     return p;
 }
@@ -149,58 +149,58 @@ int main(void) {
         localNode = [TestDirectory new];
         searchNode = [TestDirectory new];
         localNode.rows = @[];
-        inspect(Q8B_POLICY_MISSING, Q8B_POLICY_UNKNOWN);
+        inspect(QCOM_MACOS_POLICY_MISSING, QCOM_MACOS_POLICY_UNKNOWN);
         localNode.rows = @[record, other];
-        inspect(Q8B_POLICY_AMBIGUOUS, Q8B_POLICY_UNKNOWN);
+        inspect(QCOM_MACOS_POLICY_AMBIGUOUS, QCOM_MACOS_POLICY_UNKNOWN);
         localNode.rows = @[record];
         NSString *guid = NSUUID.UUID.UUIDString;
         record.guids = @[guid];
-        inspect(0, Q8B_POLICY_MISSING);
+        inspect(0, QCOM_MACOS_POLICY_MISSING);
         record.recordName = @"";
-        inspect(0, Q8B_POLICY_MISSING);
+        inspect(0, QCOM_MACOS_POLICY_MISSING);
         record.recordName = NSUUID.UUID.UUIDString;
         record.guids = @[];
-        inspect(0, Q8B_POLICY_MISSING);
+        inspect(0, QCOM_MACOS_POLICY_MISSING);
         record.guids = @[guid, guid];
-        inspect(0, Q8B_POLICY_AMBIGUOUS);
+        inspect(0, QCOM_MACOS_POLICY_AMBIGUOUS);
         assert(searchNode.queries == 0);
 
         record.guids = @[guid];
         searchNode.rows = @[];
-        inspect(0, Q8B_POLICY_MISSING);
+        inspect(0, QCOM_MACOS_POLICY_MISSING);
         searchNode.rows = @[record, other];
-        inspect(0, Q8B_POLICY_AMBIGUOUS);
+        inspect(0, QCOM_MACOS_POLICY_AMBIGUOUS);
         searchNode.rows = @[other];
         searchNode.queryError = [NSError errorWithDomain:ODFrameworkErrorDomain
             code:kODErrorQueryTimeout userInfo:nil];
-        inspect(0, Q8B_POLICY_UNKNOWN);
+        inspect(0, QCOM_MACOS_POLICY_UNKNOWN);
         searchNode.rows = nil;
         searchNode.queryError = [NSError errorWithDomain:ODFrameworkErrorDomain
             code:kODErrorRecordNoLongerExists userInfo:nil];
-        inspect(0, Q8B_POLICY_MISSING);
+        inspect(0, QCOM_MACOS_POLICY_MISSING);
         searchNode.queryError = [NSError errorWithDomain:@"other" code:kODErrorRecordNoLongerExists userInfo:nil];
-        inspect(0, Q8B_POLICY_UNKNOWN);
+        inspect(0, QCOM_MACOS_POLICY_UNKNOWN);
         searchNode.queryError = nil;
         searchNode.rows = @[other];
         other.guidError = [NSError errorWithDomain:ODFrameworkErrorDomain
             code:kODErrorRecordAttributeNotFound userInfo:nil];
-        inspect(0, Q8B_POLICY_MISSING);
+        inspect(0, QCOM_MACOS_POLICY_MISSING);
         other.guidError = nil;
         other.guids = @[];
-        inspect(0, Q8B_POLICY_MISSING);
+        inspect(0, QCOM_MACOS_POLICY_MISSING);
         other.guids = @[guid, guid];
-        inspect(0, Q8B_POLICY_AMBIGUOUS);
+        inspect(0, QCOM_MACOS_POLICY_AMBIGUOUS);
         other.guids = @[@"invalid"];
-        inspect(0, Q8B_POLICY_UNKNOWN);
+        inspect(0, QCOM_MACOS_POLICY_UNKNOWN);
         uuid_t empty = {0};
         other.guids = @[[[NSUUID alloc] initWithUUIDBytes:empty].UUIDString];
-        inspect(0, Q8B_POLICY_UNKNOWN);
+        inspect(0, QCOM_MACOS_POLICY_UNKNOWN);
         other.guids = @[NSUUID.UUID.UUIDString];
-        inspect(0, Q8B_POLICY_MISMATCH);
+        inspect(0, QCOM_MACOS_POLICY_MISMATCH);
         assert(other.checks == 0);
 
         other.guids = @[guid.lowercaseString];
-        struct q8b_login_policy p = inspect(0, 0);
+        struct qcom_macos_login_policy p = inspect(0, 0);
         assert(other.checks == 1 && p.wait == -1 && p.denied == -1);
         NSDictionary *failed = @{kODPolicyKeyPolicySatisfied: @NO};
         NSError *longer = [NSError errorWithDomain:ODFrameworkErrorDomain code:5304 userInfo:@{
@@ -233,7 +233,7 @@ int main(void) {
         source = r"""
 #include <assert.h>
 #define main loginlog_main
-#include "q8b_loginlog.m"
+#include "qcom_macos_loginlog.m"
 #undef main
 @interface Entry : NSObject
 @property NSString *process;
@@ -256,15 +256,15 @@ int main(void) {
 @end
 int main(void) {
     @autoreleasepool {
-        struct q8b_login_policy p = {.version = 1, .uptime = 35,
+        struct qcom_macos_login_policy p = {.version = 1, .uptime = 35,
             .boot_uuid = "11223344-0102-0102-0102-010203040506",
             .local = -1, .auth = -1, .failed = -1, .limit = -1, .denied = -1, .wait = -1};
-        assert(q8b_login_policy_valid(&p, p.boot_uuid));
-        assert(!q8b_login_policy_valid(&p, "21223344-0102-0102-0102-010203040506"));
+        assert(qcom_macos_login_policy_valid(&p, p.boot_uuid));
+        assert(!qcom_macos_login_policy_valid(&p, "21223344-0102-0102-0102-010203040506"));
         assert(policy_decision(YES, nil, &p) == 0);
-        assert(policy_decision(NO, nil, &p) == Q8B_POLICY_UNKNOWN);
+        assert(policy_decision(NO, nil, &p) == QCOM_MACOS_POLICY_UNKNOWN);
         NSError *unknown = [NSError errorWithDomain:@"other" code:5305 userInfo:nil];
-        assert(policy_decision(NO, unknown, &p) == Q8B_POLICY_UNKNOWN);
+        assert(policy_decision(NO, unknown, &p) == QCOM_MACOS_POLICY_UNKNOWN);
         NSError *locked = [NSError errorWithDomain:ODFrameworkErrorDomain code:5305 userInfo:@{
             kODBackOffSeconds: @120, kODPolicyKeyEvaluationDetails: @[
                 @{kODPolicyKeyPolicySatisfied: @YES}, @{kODPolicyKeyPolicySatisfied: @NO}]}];
@@ -282,13 +282,13 @@ int main(void) {
             @{@"failedLoginCount": @0, @"failedLoginTimestamp": @1798750100.25}
             format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
         retry_metadata(test, &p);
-        assert(p.failed == 0 && p.last == 1798750100 && q8b_login_policy_valid(&p, p.boot_uuid));
+        assert(p.failed == 0 && p.last == 1798750100 && qcom_macos_login_policy_valid(&p, p.boot_uuid));
         p.wait = -2;
-        assert(!q8b_login_policy_valid(&p, p.boot_uuid));
+        assert(!qcom_macos_login_policy_valid(&p, p.boot_uuid));
         p.wait = UINT32_MAX;
-        assert(q8b_login_policy_valid(&p, p.boot_uuid));
+        assert(qcom_macos_login_policy_valid(&p, p.boot_uuid));
         p.failed = 65536;
-        assert(!q8b_login_policy_valid(&p, p.boot_uuid));
+        assert(!qcom_macos_login_policy_valid(&p, p.boot_uuid));
         const char *base = "login-log=1 q8b-commission=1 q8b-nvme=1 q8b-apfs=1 data-persist=2 "
                            "data-fua=1 q8b-radio=1 q8b-usb=1";
         char args[256];
@@ -301,13 +301,13 @@ int main(void) {
             snprintf(args, sizeof args, "%s %s", base, suffix.UTF8String);
             assert(!commissioning_args(args));
         }
-        struct q8b_login_log s = {.version=1, .boot_uuid="11223344-0102-0102-0102-010203040506", .uptime=1390};
+        struct qcom_macos_login_log s = {.version=1, .boot_uuid="11223344-0102-0102-0102-010203040506", .uptime=1390};
         Entry *e = [Entry new];
         e.processIdentifier = 2468;
         NSPredicate *predicate = login_filter();
         e.process = @"opendirectoryd";
         e.formatString = @"Looked up directory service record";
-        for (unsigned i = 0; i < Q8B_LOGIN_LOG_LIMIT + 1; ++i) {
+        for (unsigned i = 0; i < QCOM_MACOS_LOGIN_LOG_LIMIT + 1; ++i) {
             @autoreleasepool {
                 assert(![predicate evaluateWithObject:e]);
             }
@@ -316,14 +316,14 @@ int main(void) {
         assert([predicate evaluateWithObject:e]);
         e.formatString = @"Failed creating unlock record %{public,uuid_t}.16P: failed to set unlock record: %{darwin.errno}d";
         assert([predicate evaluateWithObject:e]);
-        struct q8b_login_log other = {0};
+        struct qcom_macos_login_log other = {0};
         e.components = @[[Number new]];
         e.formatString = @"Failed to set unlock record (%d)";
         assert([predicate evaluateWithObject:e] && add_event(&other, (OSLogEntryLog *)(id)e, 373));
-        assert(other.rows[0].kind == Q8B_OD_UNLOCK_WRITE_ERROR && !other.rows[0].code);
+        assert(other.rows[0].kind == QCOM_MACOS_OD_UNLOCK_WRITE_ERROR && !other.rows[0].code);
         e.formatString = @"operation failed to get unlock record";
         assert([predicate evaluateWithObject:e] && add_event(&other, (OSLogEntryLog *)(id)e, 374));
-        assert(other.rows[1].kind == Q8B_OD_UNLOCK_READ_ERROR && !other.rows[1].code);
+        assert(other.rows[1].kind == QCOM_MACOS_OD_UNLOCK_READ_ERROR && !other.rows[1].code);
         e.process = @"authorizationhost";
         e.formatString = @"pam_authenticate failed: %d";
         assert([predicate evaluateWithObject:e]);
@@ -336,25 +336,25 @@ int main(void) {
         assert(add_event(&s, row, 1244) && add_event(&s, row, 1156));
         assert(s.scanned == 2 && s.count == 1 && s.rows[0].count == 2);
         assert(s.rows[0].first == 1156 && s.rows[0].last == 1244 && s.rows[0].code == 9);
-        assert(s.rows[0].kind == Q8B_PAM_AUTH_FAILED);
+        assert(s.rows[0].kind == QCOM_MACOS_PAM_AUTH_FAILED);
         e.formatString = @"pam_authenticate failed: %@";
         e.components = @[[NSObject new]];
         assert(add_event(&s, row, 1300) && s.count == 1 && s.host == 3);
         e.process = @"opendirectoryd";
         e.formatString = @"Password change succeeded for '%@'";
         assert(add_event(&s, row, 1360) && s.count == 2 && s.rows[1].code == 0);
-        assert(q8b_login_log_valid(&s, s.boot_uuid));
-        assert(!q8b_login_log_valid(&s, "21223344-0102-0102-0102-010203040506"));
+        assert(qcom_macos_login_log_valid(&s, s.boot_uuid));
+        assert(!qcom_macos_login_log_valid(&s, "21223344-0102-0102-0102-010203040506"));
         s.rows[1] = s.rows[0];
-        assert(!q8b_login_log_valid(&s, s.boot_uuid));
-        s.count = Q8B_LOGIN_LOG_SLOTS;
+        assert(!qcom_macos_login_log_valid(&s, s.boot_uuid));
+        s.count = QCOM_MACOS_LOGIN_LOG_SLOTS;
         assert(!add_event(&s, row, 1340));
-        assert(!q8b_login_log_valid(&s, s.boot_uuid));
+        assert(!qcom_macos_login_log_valid(&s, s.boot_uuid));
         s.count = 1;
-        s.status = Q8B_LOGIN_TIMEOUT;
-        assert(!q8b_login_log_valid(&s, s.boot_uuid));
+        s.status = QCOM_MACOS_LOGIN_TIMEOUT;
+        assert(!qcom_macos_login_log_valid(&s, s.boot_uuid));
 
-        s = (struct q8b_login_log){.version=1, .boot_uuid="11223344-0102-0102-0102-010203040506", .uptime=1390};
+        s = (struct qcom_macos_login_log){.version=1, .boot_uuid="11223344-0102-0102-0102-010203040506", .uptime=1390};
         e.process = @"authorizationhost";
         e.formatString = @"pam_authenticate failed: %d";
         e.components = @[[Number new]];
@@ -362,31 +362,31 @@ int main(void) {
         e.components = @[[OtherNumber new]];
         assert(add_event(&s, row, 1244));
         assert(s.count == 2 && s.rows[0].code == 9 && s.rows[1].code == 7);
-        assert(q8b_login_log_valid(&s, s.boot_uuid));
+        assert(qcom_macos_login_log_valid(&s, s.boot_uuid));
 
-        s = (struct q8b_login_log){.version=1, .boot_uuid="11223344-0102-0102-0102-010203040506", .uptime=1390};
+        s = (struct qcom_macos_login_log){.version=1, .boot_uuid="11223344-0102-0102-0102-010203040506", .uptime=1390};
         e.process = @"loginwindow";
         e.formatString = @"%s | ERROR | Unable to Fast User Switch: Unable to communicate with SecurityAgent";
         assert([predicate evaluateWithObject:e] && add_event(&s, row, 700));
-        assert(s.rows[0].kind == Q8B_LOGIN_AGENT_UNAVAILABLE);
+        assert(s.rows[0].kind == QCOM_MACOS_LOGIN_AGENT_UNAVAILABLE);
         e.formatString = @"%s |      pam_authenticate failed with error: %d";
         e.components = @[[Number new], [Number new]];
         assert([predicate evaluateWithObject:e] && add_event(&s, row, 701));
-        assert(s.rows[1].kind == Q8B_PAM_AUTH_FAILED && !s.rows[1].code);
+        assert(s.rows[1].kind == QCOM_MACOS_PAM_AUTH_FAILED && !s.rows[1].code);
         e.process = @"opendirectoryd";
         e.formatString = @"Failed to replace user record: Missing or invalid password attribute.";
         assert([predicate evaluateWithObject:e] && add_event(&s, row, 702));
-        assert(s.rows[2].kind == Q8B_OD_PASSWORD_MISSING);
-        while (s.count < Q8B_LOGIN_LOG_SLOTS) {
+        assert(s.rows[2].kind == QCOM_MACOS_OD_PASSWORD_MISSING);
+        while (s.count < QCOM_MACOS_LOGIN_LOG_SLOTS) {
             ++e.processIdentifier;
             assert(add_event(&s, row, 703));
         }
         assert(add_event(&s, row, 704));
-        assert(s.rows[Q8B_LOGIN_LOG_SLOTS - 1].count == 2 && q8b_login_log_valid(&s, s.boot_uuid));
+        assert(s.rows[QCOM_MACOS_LOGIN_LOG_SLOTS - 1].count == 2 && qcom_macos_login_log_valid(&s, s.boot_uuid));
         ++e.processIdentifier;
         assert(!add_event(&s, row, 705));
-        s = (struct q8b_login_log){.scanned=Q8B_LOGIN_LOG_LIMIT - 1, .directory=Q8B_LOGIN_LOG_LIMIT - 1};
-        assert(add_event(&s, row, 706) && s.scanned == Q8B_LOGIN_LOG_LIMIT);
+        s = (struct qcom_macos_login_log){.scanned=QCOM_MACOS_LOGIN_LOG_LIMIT - 1, .directory=QCOM_MACOS_LOGIN_LOG_LIMIT - 1};
+        assert(add_event(&s, row, 706) && s.scanned == QCOM_MACOS_LOGIN_LOG_LIMIT);
         assert(!add_event(&s, row, 707));
     }
 }

@@ -94,14 +94,14 @@ class GraphTests(unittest.TestCase):
 
     def test_boot_log_consumers_track_recovery_transactions(self):
         recipes = Plan({"recovery-reset"}, {}).recipes
-        header = Path("board/package/Q8BRecoveryTransaction.h")
+        header = Path("board/package/QcomMacosRecoveryTransaction.h")
         for name in ("build-uefi", "fastboot-test-efi", "nvme-installer", "usb-fastboot", "ram-fastboot",
                      "slot-manager", "recovery", "recovery-lab", "recovery-reset"):
             with self.subTest(name=name):
                 self.assertIn(header, recipes[name].inputs)
 
     def test_recovery_writer_repackages_changed_scripts_and_reuses_the_zip(self):
-        plan = Plan({"recovery-writer"}, {"Q8B_OUT_DIR": str(self.work), "Q8B_PYTHON": sys.executable})
+        plan = Plan({"recovery-writer"}, {"QCOM_MACOS_OUT_DIR": str(self.work), "QCOM_MACOS_PYTHON": sys.executable})
         writer, = plan.tasks
         copies = {path: self.work / path.name for path in writer.inputs}
         for path, copy in copies.items():
@@ -130,14 +130,14 @@ class GraphTests(unittest.TestCase):
     def test_release_outputs_are_distinct_by_purpose(self):
         tasks = Plan({"os-release"}, {}).recipes
         expected = {
-            "storage-installer": "qcom_macos-installer.efi",
-            "recovery-reset": "qcom_macos-reset_data.efi",
-            "recovery": "qcom_macos-recovery.efi",
-            "recovery-writer": "qcom_macos-radxa_q8b-recovery_usb_writer.zip",
-            "recovery-media": "qcom_macos-radxa_q8b-recovery_install.img",
-            "recovery-rescue": "qcom_macos-radxa_q8b-recovery_repair.img",
-            "recovery-minimal": "qcom_macos-radxa_q8b-recovery_network.img",
-            "os-package": "qcom_macos-radxa_q8b-installer.zip",
+            "storage-installer": "QcomMacos-Installer.efi",
+            "recovery-reset": "QcomMacos-RadxaQ8B-ResetData.efi",
+            "recovery": "QcomMacos-Recovery.efi",
+            "recovery-writer": "QcomMacos-RecoveryUsbWriter.zip",
+            "recovery-media": "QcomMacos-RadxaQ8B-RecoveryInstall.img",
+            "recovery-rescue": "QcomMacos-RadxaQ8B-RecoveryRepair.img",
+            "recovery-minimal": "QcomMacos-RecoveryNetwork.img",
+            "os-package": "QcomMacos-Installer.zip",
         }
         for task, filename in expected.items():
             with self.subTest(task=task):
@@ -146,11 +146,11 @@ class GraphTests(unittest.TestCase):
     def test_boot_packages_read_only_the_esp_and_signed_policies(self):
         for name in ("boot-update", "boot-slots"):
             with self.subTest(name=name):
-                options = {"Q8B_BOOT_VERSION": "9"}
+                options = {"QCOM_MACOS_BOOT_VERSION": "9"}
                 plan = Plan({name}, options)
                 self.assertIn("esp-image", plan.recipes[name].dependencies)
                 self.assertNotIn("userdata", [task.name for task in plan.tasks])
-                plan = Plan({name}, dict(options, Q8B_INPUT_RELEASE="saved"))
+                plan = Plan({name}, dict(options, QCOM_MACOS_INPUT_RELEASE="saved"))
                 task = plan.recipes[name]
                 self.assertEqual(task.dependencies, ("slot-manager",) if name == "boot-slots" else ())
                 self.assertEqual("--manager" in task.command, name == "boot-slots")
@@ -170,7 +170,7 @@ class GraphTests(unittest.TestCase):
         consumers = ("boot-update", "boot-slots", "recovery-media", "recovery-rescue", "recovery-writer",
                      "recovery-reset", "recovery-minimal", "recovery-runtime")
         goals = set(consumers)
-        plan = Plan(goals, {"Q8B_BOOT_VERSION": "7"})
+        plan = Plan(goals, {"QCOM_MACOS_BOOT_VERSION": "7"})
         usb = Path("scripts/lib/recovery_usb.py")
         copy = self.work / usb.name
         copy.write_bytes((ROOT / usb).read_bytes())
@@ -186,8 +186,8 @@ class GraphTests(unittest.TestCase):
 
     def test_recovery_tracks_the_programs_used_by_each_mode(self):
         goals = {"recovery-media", "recovery-rescue", "recovery-minimal", "recovery-reset"}
-        plan = Plan(goals, {"Q8B_BOOT_VERSION": "7"})
-        self.assertEqual([task.name for task in plan.tasks].count("recovery-writer"), 1)
+        plan = Plan(goals, {"QCOM_MACOS_BOOT_VERSION": "7"})
+        self.assertNotIn("recovery-writer", [task.name for task in plan.tasks])
         usb = Path("scripts/lib/recovery_usb.py")
         for name in ("recovery-media", "recovery-rescue"):
             task = plan.recipes[name]
@@ -198,7 +198,7 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(task.command[task.command.index("--boot-version") + 1], "7")
             self.assertCountEqual(task.tools, ("mcopy", "mdir", "mformat", "mmd", "mshowfat", "mattrib"))
             plain = Plan({name}, {})
-            self.assertIn("recovery-writer", [item.name for item in plain.tasks])
+            self.assertNotIn("recovery-writer", [item.name for item in plain.tasks])
             self.assertNotIn("recovery-writer", plain.recipes[name].dependencies)
             self.assertNotIn("slot-manager", plain.recipes[name].dependencies)
             self.assertNotIn(Path("scripts/lib/boot_slot_media.py"), plain.recipes[name].inputs)
@@ -223,7 +223,7 @@ class GraphTests(unittest.TestCase):
             self.assertIn(usb, plan.recipes[name].inputs)
 
     def test_universal_recovery_uses_one_existing_esp_for_both_targets(self):
-        options = {"Q8B_INPUT_RELEASE": "saved", "Q8B_STORAGE": "both"}
+        options = {"QCOM_MACOS_INPUT_RELEASE": "saved", "QCOM_MACOS_STORAGE": "both"}
         goals = {"recovery-media", "recovery-rescue"}
         plan = Plan(goals, options)
         for goal in goals:
@@ -234,17 +234,17 @@ class GraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "single existing release"):
             Plan(goals | {"verify-release"}, options)
         with self.assertRaisesRegex(ValueError, "single-slot"):
-            Plan(goals, {**options, "Q8B_BOOT_VERSION": "1"})
+            Plan(goals, {**options, "QCOM_MACOS_BOOT_VERSION": "1"})
 
     def test_recovery_preflight_uses_the_selected_data_and_system_producers(self):
         data = "build/images/macos-data.simg"
-        plan = Plan({"recovery-media", "apfs-data", "nvme-commissioning-esp"}, {"Q8B_RECOVERY_DATA": data})
+        plan = Plan({"recovery-media", "apfs-data", "nvme-commissioning-esp"}, {"QCOM_MACOS_RECOVERY_DATA": data})
         install = plan.recipes["recovery-media"]
         self.assertIn("apfs-data", install.dependencies)
         self.assertNotIn(Path(data), install.inputs)
         self.assertNotIn("recovery-runtime", install.dependencies)
         self.assertIn("esp-image", plan.recipes["nvme-commissioning-esp"].dependencies)
-        options = {"Q8B_INPUT_RELEASE": "saved"}
+        options = {"QCOM_MACOS_INPUT_RELEASE": "saved"}
         for goals in ({"recovery-rescue"}, {"recovery-rescue", "recovery-reset"}):
             task = Plan(goals, options).recipes["recovery-rescue"]
             system = Path(task.command[task.command.index("--system") + 1])
@@ -255,7 +255,7 @@ class GraphTests(unittest.TestCase):
         for name, source in (("recovery-rescue", "saved/SYSTEM.IDX"), ("recovery-media", "segments"),
                              ("recovery-media", "external.simg.xz")):
             with self.subTest(name=name, source=source):
-                options = {"Q8B_INPUT_RELEASE": "saved", "Q8B_RECOVERY_SOURCE": source}
+                options = {"QCOM_MACOS_INPUT_RELEASE": "saved", "QCOM_MACOS_RECOVERY_SOURCE": source}
                 plan = Plan({name}, options)
                 task = plan.recipes[name]
                 self.assertTrue({"esp-image", "userdata"}.isdisjoint(t.name for t in plan.tasks))
@@ -267,7 +267,7 @@ class GraphTests(unittest.TestCase):
                     self.assertIn(Path(path), task.inputs)
 
         with self.assertRaisesRegex(ValueError, "recovery-rescue"):
-            Plan({"recovery-media"}, {"Q8B_RECOVERY_SOURCE": "saved/SYSTEM.IDX"})
+            Plan({"recovery-media"}, {"QCOM_MACOS_RECOVERY_SOURCE": "saved/SYSTEM.IDX"})
 
     def test_reset_accepts_the_pinned_index_without_a_system_image(self):
         index = self.work / "SYSTEM.IDX"
@@ -294,15 +294,15 @@ class GraphTests(unittest.TestCase):
         self.assertIn(index, reset.inputs)
         self.assertNotIn("userdata", {task.name for task in plan.tasks})
         self.assertNotIn("userdata-root.img", {p.name for task in plan.tasks for p in task.inputs})
-        options = {"Q8B_RECOVERY_SOURCE": str(self.work)}
+        options = {"QCOM_MACOS_RECOVERY_SOURCE": str(self.work)}
         segments = Plan({"recovery-reset"}, options).recipes["recovery-reset"]
         self.assertIn(self.work, segments.inputs)
         index.write_bytes(bytes(67168))
         self.assertEqual(Plan({"recovery-reset"}, options).recipes["recovery-reset"], reset)
 
     def test_install_exports_the_index_for_selected_repair_targets(self):
-        options = {"Q8B_OUT_DIR": str(self.work), "Q8B_BACKEND": "docker",
-                   "Q8B_RECOVERY_SOURCE": "external.simg.xz"}
+        options = {"QCOM_MACOS_OUT_DIR": str(self.work), "QCOM_MACOS_BACKEND": "docker",
+                   "QCOM_MACOS_RECOVERY_SOURCE": "external.simg.xz"}
         plan = Plan({"recovery-media", "recovery-rescue", "recovery-reset"}, options)
         install = plan.recipes["recovery-media"]
         index = self.work / "recovery/install/SYSTEM.IDX"
@@ -322,8 +322,8 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(command[-2:], ["--source", "/workspace/out/recovery/install/SYSTEM.IDX"])
 
     def test_recovery_source_keeps_raw_inputs_only_for_the_wired_kit(self):
-        options = {"Q8B_INPUT_RELEASE": "saved", "Q8B_RECOVERY_SOURCE": "external.simg.xz",
-                   "Q8B_RECOVERY_DATA": "blank.simg", "Q8B_RECOVERY_DISK": "512:1000215216"}
+        options = {"QCOM_MACOS_INPUT_RELEASE": "saved", "QCOM_MACOS_RECOVERY_SOURCE": "external.simg.xz",
+                   "QCOM_MACOS_RECOVERY_DATA": "blank.simg", "QCOM_MACOS_RECOVERY_DISK": "512:1000215216"}
         wired = Plan({"recovery-media", "recovery-kit"}, options).recipes["recovery-kit"]
         self.assertIn("userdata-root.img", {p.name for p in wired.inputs})
         plan = Plan({"recovery-media", "recovery-kit", "recovery-reset"}, options)
@@ -338,7 +338,7 @@ class GraphTests(unittest.TestCase):
         package = Plan({"os-package"}, options).recipes["os-package"]
         source = next(path for path in package.outputs if path.suffix == ".xz")
         index = source.with_suffix(".json")
-        options["Q8B_RECOVERY_SOURCE"] = str(source)
+        options["QCOM_MACOS_RECOVERY_SOURCE"] = str(source)
         for name in ("recovery-media", "recovery-rescue"):
             plan = Plan({name, "os-package"}, options)
             task = plan.recipes[name]
@@ -349,14 +349,15 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(task.command[task.command.index("--source") + 1], str(source))
             self.assertLess(plan.tasks.index(plan.recipes["os-package"]), plan.tasks.index(task))
 
-        # A full release builds USB media from the raw producer and embeds
-        # their identities in the ZIP. The reset program cannot consume itself.
+        # The portable installer creates USB media on demand. Its own reset
+        # utility must still come from the original System producer.
         for producer in ("ufs-release", "nvme-release", "os-release"):
             plan = Plan({producer}, options)
             self.assertIn("userdata", plan.recipes["recovery-media"].dependencies)
-            self.assertIn("recovery-media", plan.recipes["recovery-reset"].dependencies)
+            self.assertIn("userdata", plan.recipes["recovery-reset"].dependencies)
             self.assertIn("recovery-reset", plan.recipes["os-package"].dependencies)
-            self.assertIn("recovery-rescue", plan.recipes["os-package"].dependencies)
+            self.assertNotIn("recovery-rescue", plan.recipes["os-package"].dependencies)
+            self.assertIn("recovery", plan.recipes["os-package"].dependencies)
             self.assertEqual(plan.tasks[-1].name, "os-package")
         reset = Plan({"os-package", "recovery-reset"}, options).recipes["recovery-reset"]
         self.assertIn("userdata", reset.dependencies)
@@ -382,9 +383,9 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(self.runner.calls, ["recovery-rescue"])
 
     def test_resident_h4_is_required_only_by_radio_runtime(self):
-        recipes = Plan({"radio-runtime", "video-runtime"}, {"Q8B_DL_DIR": str(self.work)}).recipes
+        recipes = Plan({"radio-runtime", "video-runtime"}, {"QCOM_MACOS_DL_DIR": str(self.work)}).recipes
         for name in ("radio-runtime", "video-runtime"):
-            self.assertIn(Path("board/scripts/q8b_ax210_fw.py"), recipes[name].inputs)
+            self.assertIn(Path("board/scripts/qcom_macos_ax210_fw.py"), recipes[name].inputs)
             self.assertIn(Path("third_party/WTLWireless"), recipes[name].inputs)
             self.assertIn(Path("third_party/pins.json"), recipes[name].inputs)
         resident = Path("build/adreno/native-runtime/resident-radio-h4")
@@ -406,8 +407,8 @@ class GraphTests(unittest.TestCase):
 
     def test_optional_ax210_pairs_invalidate_their_consumers(self):
         firmware = self.work / "q8b-ax210"
-        env = {"Q8B_CONFIG": RESIDENT, "Q8B_DL_DIR": str(self.work)}
-        blobs = runpy.run_path(str(ROOT / "board/scripts/q8b_ax210_fw.py"))["AX210_BLOBS"]
+        env = {"QCOM_MACOS_CONFIG": RESIDENT, "QCOM_MACOS_DL_DIR": str(self.work)}
+        blobs = runpy.run_path(str(ROOT / "board/scripts/qcom_macos_ax210_fw.py"))["AX210_BLOBS"]
         wifi = [firmware / blobs[key][0] for key in ("ucode", "pnvm")]
         bluetooth = [firmware / blobs[key][0] for key in ("bt_sfi", "bt_ddc")]
         kernels = ["radio-kernel", "video-kernel", "commissioning-kernel"]
@@ -433,7 +434,7 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(rebuild(), kernels)
         bluetooth[1].write_bytes(b"ddc")
         self.assertEqual(rebuild(), runtimes)
-        env.update(Q8B_DL_DIR=str(self.work / "other"), Q8B_AX210_FIRMWARE=str(firmware))
+        env.update(QCOM_MACOS_DL_DIR=str(self.work / "other"), QCOM_MACOS_AX210_FIRMWARE=str(firmware))
         self.assertEqual(rebuild(), [])
         wifi[0].write_bytes(b"edit")
         self.assertEqual(rebuild(), kernels)
@@ -554,7 +555,7 @@ class MakeTests(unittest.TestCase):
         return json.loads(self.make("plan", "BUILD_FORMAT=json", *args).stdout)
 
     def test_os_release_closure_matches_producer_consumer_order(self):
-        flags = ("Q8B_BACKEND=docker", "Q8B_STORAGE=ufs", "RESIDENT_RELEASE=older", "Q8B_OUT_DIR=out/qa")
+        flags = ("QCOM_MACOS_BACKEND=docker", "QCOM_MACOS_STORAGE=ufs", "RESIDENT_RELEASE=older", "QCOM_MACOS_OUT_DIR=out/qa")
         first = self.plan("os-install", "os-package", "os-release", *flags)
         self.assertEqual(first, self.plan("-j4", "os-release", "os-install", "os-package", *flags))
         names = [row["name"] for row in first["tasks"]]
@@ -564,7 +565,7 @@ class MakeTests(unittest.TestCase):
         self.assertIn("video-kernel", names)
         self.assertIn("adreno-runtime", names)
         self.assertIn("usb-fastboot", names)
-        self.assertIn("out/qa/install/q8b-macos27/qcom_macos-radxa_q8b-installer.zip", first["tasks"][-1]["command"])
+        self.assertIn("out/qa/install/QcomMacos-Installer.zip", first["tasks"][-1]["command"])
         self.assertNotIn("older", json.dumps(first))
         self.assertEqual(first["tasks"][-1]["backend"], "host")
         self.assertNotIn("--yes", json.dumps(first))
@@ -572,7 +573,7 @@ class MakeTests(unittest.TestCase):
     def test_native_apfs_is_formatted_on_the_board(self):
         tasks = {task["name"]: task for task in self.plan("ufs-release")["tasks"]}
         self.assertNotIn("install-seed", tasks)
-        self.assertEqual(tasks["video-kernel"]["environment"]["Q8B_NATIVE_APFS"], "1")
+        self.assertEqual(tasks["video-kernel"]["environment"]["QCOM_MACOS_NATIVE_APFS"], "1")
         self.assertNotIn("apfs-data", tasks)
         self.assertNotIn("edl-bundle", tasks)
         self.assertNotIn("--data-image", json.dumps(tasks))
@@ -582,7 +583,7 @@ class MakeTests(unittest.TestCase):
         for name in ("video-kernel", "stage", "esp-image", "os-package"):
             self.assertNotRegex(json.dumps(tasks[name]), r"data\.dbr|scratch-data\.img|--data-ramdisk")
         trial = self.plan("data-kernel")["tasks"][-1]
-        self.assertEqual(trial["environment"]["Q8B_NATIVE_APFS"], "0")
+        self.assertEqual(trial["environment"]["QCOM_MACOS_NATIVE_APFS"], "0")
         self.assertIn("test-ramblock-store", trial["dependencies"])
         self.assertIn("dl/q8b-data-seed/data.dbr", trial["inputs"])
 
@@ -590,10 +591,10 @@ class MakeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="out with spaces ") as directory:
             output = Path(directory) / "qa"
             for mode in ("-n", "--dry-run", "--just-print"):
-                command = self.make(mode, "ufs-install", "os-package", f"Q8B_OUT_DIR={output}",
-                                    "FLASH_ARGS=--yes", "Q8B_PYTHON=false").stdout
-                self.assertLess(command.index("build-storage-kit.py"), command.index("qcom_macos-radxa_q8b-installer.zip"))
-                self.assertIn("qa/install/q8b-macos27/qcom_macos-radxa_q8b-installer.zip", command)
+                command = self.make(mode, "ufs-install", "os-package", f"QCOM_MACOS_OUT_DIR={output}",
+                                    "FLASH_ARGS=--yes", "QCOM_MACOS_PYTHON=false").stdout
+                self.assertLess(command.index("build-storage-kit.py"), command.index("QcomMacos-Installer.zip"))
+                self.assertIn("qa/install/QcomMacos-Installer.zip", command)
                 self.assertFalse(output.exists())
         self.assertNotEqual(self.make("os-update", "os-install", check=False).returncode, 0)
 
@@ -602,11 +603,11 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(info["tasks"][-1]["name"], "os-package")
         self.assertNotIn("archived", json.dumps(info))
         self.assertEqual(info["installer"], "install kit")
-        self.assertEqual(self.plan("os-update", "Q8B_STORAGE=ufs")["tasks"][0]["name"], "ufs-update")
+        self.assertEqual(self.plan("os-update", "QCOM_MACOS_STORAGE=ufs")["tasks"][0]["name"], "ufs-update")
         self.assertTrue(all(row["name"] != "ufs-install" for row in self.plan()["tasks"]))
 
     def test_boot_and_verify_use_one_shared_image(self):
-        graph = self.plan("qemu-boot-health", "Q8B_STORAGE=both")
+        graph = self.plan("qemu-boot-health", "QCOM_MACOS_STORAGE=both")
         tasks = {row["name"]: row for row in graph["tasks"]}
         self.assertNotIn("edl-bundle", tasks)
         self.assertNotIn("apfs-data", tasks)
@@ -615,7 +616,7 @@ class MakeTests(unittest.TestCase):
             command = tasks[name]["command"]
             self.assertEqual(command[command.index("--esp") + 1], graph["esp"])
         self.assertIn("--with-ufs", tasks["qemu-nvme"]["command"])
-        verify = self.plan("verify-release", "Q8B_STORAGE=both")
+        verify = self.plan("verify-release", "QCOM_MACOS_STORAGE=both")
         tasks = {row["name"]: row for row in verify["tasks"]}
         self.assertEqual(set(tasks), {"verify-release"})
         self.assertIn("verify", tasks["verify-release"]["command"])
@@ -624,25 +625,25 @@ class MakeTests(unittest.TestCase):
 
     def test_make_install_selects_one_channel_without_starting_a_device(self):
         options = "FLASH_ARGS=--transport tcp --board-ip 192.0.2.30 --disk 512:1000215216:" + "12" * 32
-        graph = self.plan("install", "Q8B_STORAGE=nvme", options)
+        graph = self.plan("install", "QCOM_MACOS_STORAGE=nvme", options)
         self.assertEqual(graph["transport"], "tcp")
         self.assertEqual(graph["tasks"][-1]["name"], "nvme-install")
         self.assertIn("--dry-run", graph["tasks"][-1]["command"])
-        ufs = self.plan("repair", "Q8B_STORAGE=ufs", options.replace("512:", "4096:"))
+        ufs = self.plan("repair", "QCOM_MACOS_STORAGE=ufs", options.replace("512:", "4096:"))
         self.assertEqual(ufs["transport"], "tcp")
         self.assertIn("repair", ufs["tasks"][-1]["command"])
-        self.assertNotEqual(self.make("-n", "install", "Q8B_STORAGE=both", options, check=False).returncode, 0)
+        self.assertNotEqual(self.make("-n", "install", "QCOM_MACOS_STORAGE=both", options, check=False).returncode, 0)
 
     def test_audio_diagnostics_track_firmware_and_use_the_signed_radio_runtime(self):
         plan = Plan({"nvme-audio-esp"}, {})
         kernel = plan.recipes["commissioning-kernel"]
-        self.assertEqual(kernel.environment["Q8B_BUILD_AUDIO"], "1")
+        self.assertEqual(kernel.environment["QCOM_MACOS_BUILD_AUDIO"], "1")
         self.assertIn("adsp-firmware", kernel.dependencies)
         image = Path("dl/q8b-audio/qcadsp8280.mbn")
         self.assertIn(image, plan.recipes["adsp-firmware"].outputs)
         self.assertNotIn(image, kernel.inputs)  # A clean cache is populated by the dependency.
         runtime = plan.recipes["radio-runtime"]
-        self.assertIn(Path("board/runtime/q8b_nvme_load.c"), runtime.inputs)
+        self.assertIn(Path("board/runtime/qcom_macos_nvme_load.c"), runtime.inputs)
         self.assertIn(Path("build/adreno/native-runtime/commissioning-audio/kernel.macho.gpuaddon"),
                       runtime.outputs)
         esp = plan.recipes["nvme-audio-esp"]
@@ -651,7 +652,7 @@ class MakeTests(unittest.TestCase):
         self.assertIn(Path("scripts/lib/display_log_decoder.py"), esp.inputs)
         self.assertIn(Path("third_party/UniXNU/scripts/unixnu/devicetree.py"), esp.inputs)
         normal = Plan({"nvme-commissioning-esp"}, {}).recipes["commissioning-kernel"]
-        self.assertNotIn("Q8B_BUILD_AUDIO", normal.environment)
+        self.assertNotIn("QCOM_MACOS_BUILD_AUDIO", normal.environment)
 
     def test_commissioning_tracks_shared_runtime_headers(self):
         recipes = Plan({"nvme-audio-esp"}, {}).recipes
@@ -665,7 +666,7 @@ class MakeTests(unittest.TestCase):
 
     def test_nvme_commissioning_uses_only_the_existing_nvme_release(self):
         goal = "nvme-commissioning-esp"
-        plan = self.plan(goal, "Q8B_OUT_DIR=out/qa", "RESIDENT_RELEASE=archived-ufs")
+        plan = self.plan(goal, "QCOM_MACOS_OUT_DIR=out/qa", "RESIDENT_RELEASE=archived-ufs")
         cli = subprocess.check_output([ROOT / "unixnu", "plan", goal, "--out-dir", "out/qa", "--json"],
                                       cwd=ROOT, env={"PATH": os.defpath}, text=True)
         self.assertEqual(plan, json.loads(cli))
@@ -673,8 +674,8 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(plan["release"], release)
         self.assertEqual([row["name"] for row in plan["tasks"]], ["xnu-headers", "commissioning-kernel", goal])
         kernel, image = plan["tasks"][-2:]
-        self.assertEqual(kernel["environment"]["Q8B_BOOT_BENCH"], "1")
-        self.assertEqual(kernel["environment"]["Q8B_NATIVE_APFS"], "1")
+        self.assertEqual(kernel["environment"]["QCOM_MACOS_BOOT_BENCH"], "1")
+        self.assertEqual(kernel["environment"]["QCOM_MACOS_NATIVE_APFS"], "1")
         self.assertEqual(image["command"][-3:], ["--release", release, "--nvme"])
         self.assertEqual(image["outputs"], ["build/commissioning/nvme-esp.img"])
         for name in ("esp.img", "esp.json"):
@@ -698,25 +699,25 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(ufs["outputs"], ["build/commissioning/bench-esp.img"])
 
     def test_legacy_copy_flag_does_not_affect_portable_installers(self):
-        self.assertEqual(self.plan("os-release"), self.plan("os-release", "Q8B_COPY_USERDATA=0"))
+        self.assertEqual(self.plan("os-release"), self.plan("os-release", "QCOM_MACOS_COPY_USERDATA=0"))
 
     def test_conflicts_are_rejected_before_any_recipe(self):
-        for flag in ("GPU_MODE=3", "RAM_DATA_SEED=trial", "Q8B_BOOT_PROFILE=single",
-                     "Q8B_BACKEND=typo", "Q8B_CONFIG=../configs/bad_defconfig", "Q8B_DATA_RAMDISK=seed"):
+        for flag in ("GPU_MODE=3", "RAM_DATA_SEED=trial", "QCOM_MACOS_BOOT_PROFILE=single",
+                     "QCOM_MACOS_BACKEND=typo", "QCOM_MACOS_CONFIG=../configs/bad_defconfig", "QCOM_MACOS_DATA_RAMDISK=seed"):
             result = self.make("-n", "os-release", flag, check=False)
             self.assertNotEqual(result.returncode, 0, flag)
             self.assertNotIn("build-uefi-apps.sh", result.stdout)
-        wrong = self.make("-n", "fastboot-bundle", "verify-release", f"Q8B_CONFIG={RESIDENT}", "Q8B_STORAGE=ufs", "DPU_MODE=2",
-                          "VIDEO_CODEC=1", "USB_HOST=1", "Q8B_USB_FASTBOOT=1", check=False)
+        wrong = self.make("-n", "fastboot-bundle", "verify-release", f"QCOM_MACOS_CONFIG={RESIDENT}", "QCOM_MACOS_STORAGE=ufs", "DPU_MODE=2",
+                          "VIDEO_CODEC=1", "USB_HOST=1", "QCOM_MACOS_USB_FASTBOOT=1", check=False)
         self.assertNotEqual(wrong.returncode, 0)
         self.assertIn("verify-release", wrong.stderr)
 
     def test_cpu_host_and_dual_boot(self):
-        config = "Q8B_CONFIG=q8b_macos27_edl_cpu_metal_defconfig"
+        config = "QCOM_MACOS_CONFIG=radxa_q8b_macos27_edl_cpu_metal_defconfig"
         cmd = self.make("-n", "qemu-smoke", "USB_HOST=1", config).stdout
         self.assertIn('qemu-smoke.sh --profile "cpu-metal" --usb-host', cmd)
         self.assertIn('build/stage/cpu-metal-host', cmd)
-        self.assertNotEqual(self.make("-n", "release", "Q8B_CONFIG=q8b_macos27_dualboot_dev_defconfig",
+        self.assertNotEqual(self.make("-n", "release", "QCOM_MACOS_CONFIG=radxa_q8b_macos27_dualboot_dev_defconfig",
                                      check=False).returncode, 0)
 
     def test_legacy_oneshot_selector_is_order_independent(self):
@@ -726,13 +727,13 @@ class MakeTests(unittest.TestCase):
 
     def test_container_path_mapping_does_not_duplicate_custom_output(self):
         with tempfile.TemporaryDirectory() as directory:
-            plan = Plan({"os-package"}, {"Q8B_BACKEND": "docker", "Q8B_OUT_DIR": directory})
+            plan = Plan({"os-package"}, {"QCOM_MACOS_BACKEND": "docker", "QCOM_MACOS_OUT_DIR": directory})
             argv, _ = Runner(plan).command(plan.tasks[-1], preview=True)
-            self.assertEqual(argv[argv.index("--out") + 1], "/workspace/out/install/q8b-macos27")
+            self.assertEqual(argv[argv.index("--out") + 1], "/workspace/out/install")
             self.assertIn(f"{Path(directory).resolve()}:/workspace/out", argv)
 
     def test_standalone_efi_recipes_fingerprint_the_resolved_host_llvm(self):
-        plan = Plan({"recovery"}, {"Q8B_BACKEND": "host"})
+        plan = Plan({"recovery"}, {"QCOM_MACOS_BACKEND": "host"})
         runner = Runner(plan)
         with patch("shutil.which", return_value=None), patch("subprocess.check_output") as resolve:
             for name in ("recovery", "slot-manager", "recovery-reset", "nvme-installer"):

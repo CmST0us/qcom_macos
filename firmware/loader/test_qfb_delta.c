@@ -3,7 +3,7 @@
 #define memcpy loader_memcpy
 #define memset loader_memset
 #define memmove loader_memmove
-#include "q8b_start.c"
+#include "qcom_macos_start.c"
 #undef memcpy
 #undef memset
 #undef memmove
@@ -70,7 +70,7 @@ static EFI_STATUS open_file(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL **out,
         *out = &args_file;
         return EFI_SUCCESS;
     }
-    if (path_is(path, Q8B_KERNEL_PATH)) {
+    if (path_is(path, QCOM_MACOS_KERNEL_PATH)) {
         assert(mode == EFI_FILE_MODE_READ && esp.deleted && esp.reopened);
         assert(!esp.opened_base && !fault("no-base-access"));
         if (fault("missing")) return EFI_NOT_FOUND;

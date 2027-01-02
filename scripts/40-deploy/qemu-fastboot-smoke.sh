@@ -2,7 +2,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "$0")/../lib" && pwd)/common.sh"
 
-PORT="${Q8B_QEMU_FB_PORT:-15554}"
+PORT="${QCOM_MACOS_QEMU_FB_PORT:-15554}"
 TIMEOUT_S=25
 
 require_cmd qemu-system-aarch64 "brew install qemu"
@@ -14,13 +14,13 @@ require_cmd mdir "brew install mtools"
 require_cmd python3
 
 EDK2_CODE="$(detect_qemu_edk2)" || die "未找到 edk2-aarch64-code.fd"
-Q8B_START="$BUILD_DIR/firmware/Q8BStart.efi"
-Q8B_FASTBOOT="$BUILD_DIR/firmware/Q8BFastbootTest.efi"
+QCOM_MACOS_START="$BUILD_DIR/firmware/QcomMacosStart.efi"
+QCOM_MACOS_FASTBOOT="$BUILD_DIR/firmware/QcomMacosFastbootTest.efi"
 DARWIN_BOOT="$BUILD_DIR/firmware/DarwinBoot.efi"
 STAGE="$BUILD_DIR/stage/${1:-smp}"
 KERNEL=""
-[ -f "$Q8B_START" ] || die "缺少 $Q8B_START，请先运行 build-uefi"
-[ -f "$Q8B_FASTBOOT" ] || die "缺少 $Q8B_FASTBOOT，请先运行 ./unixnu build fastboot-test-efi"
+[ -f "$QCOM_MACOS_START" ] || die "缺少 $QCOM_MACOS_START，请先运行 build-uefi"
+[ -f "$QCOM_MACOS_FASTBOOT" ] || die "缺少 $QCOM_MACOS_FASTBOOT，请先运行 ./unixnu build fastboot-test-efi"
 
 QEMU_DIR="$(mktemp -d "${TMPDIR:-$BUILD_DIR}/q8b-fastboot.XXXXXXXX")"
 trap 'rm -rf "$QEMU_DIR"' EXIT
@@ -67,8 +67,8 @@ PY
 ESP_IMG="$DISK_IMG@@$ESP_OFFSET"
 MTOOLS_SKIP_CHECK=1 mformat -F -T "$ESP_SECTORS" -i "$ESP_IMG" -v Q8BFB ::
 MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/EFI/Q8B
-MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_START" ::/EFI/BOOT/BOOTAA64.EFI
-MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$Q8B_FASTBOOT" ::/EFI/Q8B/Q8BFastboot.efi
+MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QCOM_MACOS_START" ::/EFI/BOOT/BOOTAA64.EFI
+MTOOLS_SKIP_CHECK=1 mcopy -i "$ESP_IMG" "$QCOM_MACOS_FASTBOOT" ::/EFI/Q8B/Q8BFastboot.efi
 if [ -f "$STAGE/kernel.macho" ] && [ -f "$DARWIN_BOOT" ]; then
   KERNEL="$STAGE/kernel.macho"
   MTOOLS_SKIP_CHECK=1 mmd -i "$ESP_IMG" ::/EFI/UniXNU ::/EFI/UniXNU/Drivers

@@ -122,7 +122,7 @@ def rescue_boot(state, image, *, actions, writes, damaged=False):
             notice = "Invalid Recovery files" if damaged else "Offline FAT (EFI rescue)"
             menu = ui.menu(recovery.NO_TARGET if damaged else recovery.EFI_RESCUE, notice)
             enabled = "".join(key for key in "UR" if f"[{key}] " in menu)
-            if enabled != actions or "Q8B installation detected" not in menu:
+            if enabled != actions or "QcomMacos installation detected" not in menu:
                 raise ValueError(f"Expected rescue actions {actions!r}, got {menu!r}")
             yield ui
             recovery.verify_writes(work, [(Path(state.disk.name), slots.LAYOUT)], writes)
@@ -240,10 +240,10 @@ def verify(state, loader):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recovery", type=Path, help="Q8BRecoveryTest.efi")
-    parser.add_argument("manager", type=Path, help="Q8BSlotStartTest.efi")
+    parser.add_argument("recovery", type=Path, help="QcomMacosRecoveryTest.efi")
+    parser.add_argument("manager", type=Path, help="QcomMacosSlotStartTest.efi")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="q8b-slot-update-") as folder:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-slot-update-") as folder:
         work = Path(folder)
         with (work / "ssd.img").open("x+b", buffering=0) as disk:
             verify(slots.Slots(work, disk, args.manager.resolve(strict=True)), args.recovery.resolve(strict=True))

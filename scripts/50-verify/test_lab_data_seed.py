@@ -74,7 +74,7 @@ class LabSeedTests(unittest.TestCase):
         result = subprocess.run(
             [shutil.which("make", path=os.defpath), "lab-data-seed",
              f"RAM_DATA_SEED={output.relative_to(self.root)}", f"PATH={self.bin}"],
-            cwd=self.root, env={**env, "PATH": str(self.bin), "Q8B_PYTHON": sys.executable},
+            cwd=self.root, env={**env, "PATH": str(self.bin), "QCOM_MACOS_PYTHON": sys.executable},
             stdin=subprocess.DEVNULL, start_new_session=True, capture_output=True, text=True, timeout=15)
         self.assertEqual(self.original.read_bytes(), self.seed)
         after = self.original.stat()
@@ -100,7 +100,7 @@ class LabSeedTests(unittest.TestCase):
 
     def test_explicit_user_uses_stdin(self):
         (self.root / "getpass.py").write_text("def getpass():\n    return ''\n")
-        self.assert_published("--user-stdin", Q8B_LAB_USER="fixture")
+        self.assert_published("--user-stdin", QCOM_MACOS_LAB_USER="fixture")
 
     def test_rejects_existing_paths_before_writing(self):
         self.output.parent.mkdir()

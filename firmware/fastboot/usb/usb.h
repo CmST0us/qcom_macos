@@ -1,10 +1,10 @@
-#ifndef Q8B_USB_FASTBOOT_H
-#define Q8B_USB_FASTBOOT_H
+#ifndef QCOM_MACOS_USB_FASTBOOT_H
+#define QCOM_MACOS_USB_FASTBOOT_H
 
 #include "../fb_proto.h"
 
 #define USB_UDC "a600000.usb"
-#ifdef Q8B_BOOT_FIXTURE
+#ifdef QCOM_MACOS_BOOT_FIXTURE
 #define ESP_MOUNT "esp"
 #define EFIVARS "vars"
 #else

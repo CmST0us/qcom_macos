@@ -15,7 +15,7 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 | [BootPipelineLifecycle.tla](./BootPipelineLifecycle.tla) · [TLC 配置](./BootPipelineLifecycle.cfg) | Docker/Host 构建、通用 ESP 按父盘交权、常驻健康回执与连续失败救援、双系统单次请求、USB 临启回退、`Crashdump900E` 外部恢复 | `DualBootOrderPreserved`、`FixedWindowBudget`、`NativeBootPolicy`、`BootDiskBinding`、`AdtSidecarConsistency`、`GicSgiValidForSc8280xp`、`StandaloneAutoBootPersistent`、`DualBootOneShotConsumed`、`FastbootFailsafeBounded`、`AttemptBinding`、`RetryCoverage`、`CounterWriteOrder`、`StaleReceiptIgnored`、`HealthyBootRearms`、`AlwaysRecoverable`、`FailsafeReachesFastboot` |
 | [FastbootProtocol.tla](./FastbootProtocol.tla) | UEFI Fastboot 传输与状态机（`Idle`→`HandshakeOK`→`Downloading`→`ReadyToFlash`→`Flashing`→`ActionPending`）、任意断连恢复、`boot` 不覆写 `kernel.macho`、仅用 `ColdReset` | `NoPartialFlashCommit`、`NoStaleDownloadAfterDisconnect`、`KernelGoodPreservedOnRamBoot`、`ColdResetOnly`、`AlwaysReturnsToIdleOrAction` |
 | [UsbFastbootLifecycle.tla](./UsbFastbootLifecycle.tla) · [TLC 配置](./UsbFastbootLifecycle.cfg) | Q8B 一次性 Linux EFI stub、FunctionFS 断开与重连、ESP 单文件替换、超时及重启 | `BootSelection`、`EntryOrder`、`OneShot`、`NoStaleDownload`、`CompleteFilesOnly`、`OnlyRenamePublishes` 及下表五项活性 |
-| [FastbootBootLifecycle.tla](./FastbootBootLifecycle.tla) · [TLC 配置](./FastbootBootLifecycle.cfg) | 独立 Linux initramfs 中的 USB `fastboot boot`、一次性发布、Q8BStart 消费、DarwinBoot 读取和运行失败恢复 | `DefaultsPreserved`、`CompleteDownload`、`OneShot`、`PublishOrder`、`LoaderOrder`、`VerifiedHandoff`、`FaultDisposition` 及下表五项活性 |
+| [FastbootBootLifecycle.tla](./FastbootBootLifecycle.tla) · [TLC 配置](./FastbootBootLifecycle.cfg) | 独立 Linux initramfs 中的 USB `fastboot boot`、一次性发布、QcomMacosStart 消费、DarwinBoot 读取和运行失败恢复 | `DefaultsPreserved`、`CompleteDownload`、`OneShot`、`PublishOrder`、`LoaderOrder`、`VerifiedHandoff`、`FaultDisposition` 及下表五项活性 |
 | [PersistentDataBoot.tla](./PersistentDataBoot.tla) · [TLC 配置](./PersistentDataBoot.cfg) | 原生 APFS 挂载、板端建账与续启、旧版开发启动及 launchd 激活 | `WindowSafety`、`OneShot`、`DeltaSafety`、`DataSafety`、`NativeSafety`、`WriteOrder`、`Checkpoints` 及下表五项活性 |
 | [NativeApfsIO.tla](./NativeApfsIO.tla) · [TLC 配置](./NativeApfsIO.cfg) | LUN 0 分区相对地址、分段传输、持久化与有界重试 | `DirectRange`、`Completion`、`FlushGate`、`RetryOrder`、`Resolves` |
 | [RenderChannelLifecycle.tla](./RenderChannelLifecycle.tla) · [TLC 配置](./RenderChannelLifecycle.cfg) | 两组图形客户端、渲染进程、命令和帧回读 | 单次配对、先读后发布、断开和映射回收 |
@@ -38,9 +38,9 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 
 `BootDiskBinding` 在常驻直启和 USB 临启失败回退时都从加载 ESP 的父设备路径匹配唯一句柄。正常场景让另一种盘先枚举。TLC 分别注入父盘缺失、同路径重复句柄、同布局异盘、异种盘、NSID 失配、布局错误、换盘、重复选择器、混入旧版 `q8b-nvme` 和预填 `q8b-nsid`。每次拒绝都进入 Fastboot，保留原计数和尝试 ID。
 
-选中 J3 时，模型用 NSID 7 检查 `q8b-nvme=1` 原位替换、RTC 采样成功时的追加顺序、命名空间和尝试 ID。选中 UFS LUN 0 时移除自动选择器，只追加尝试 ID。模型用两侧参数表示保留的原文，字符级分隔符处理由 [Q8BStart](../../firmware/loader/q8b_start.c) 与[加载器夹具](../../firmware/loader/test_boot_attempt.c)核对。重启和异常退出清空本轮交权参数。旧镜像的显式 NVMe 和默认 UFS 路径沿用各自的校验。
+选中 J3 时，模型用 NSID 7 检查 `q8b-nvme=1` 原位替换、RTC 采样成功时的追加顺序、命名空间和尝试 ID。选中 UFS LUN 0 时移除自动选择器，只追加尝试 ID。模型用两侧参数表示保留的原文，字符级分隔符处理由 [QcomMacosStart](../../firmware/loader/qcom_macos_start.c) 与[加载器夹具](../../firmware/loader/test_boot_attempt.c)核对。重启和异常退出清空本轮交权参数。旧镜像的显式 NVMe 和默认 UFS 路径沿用各自的校验。
 
-`BootPipelineLifecycle` 用三个非零代号区分当前尝试、残留回执和新尝试。代号 0 表示临时启动或缺少有效绑定。健康条件由 [QBH1](../../board/package/Q8BBootHealth.h) 收敛为匹配、过期和无效等结果。向持久盘写入新尝试后才能加载已安装内核。临启交权前失败的回退路径也执行这一步。
+`BootPipelineLifecycle` 用三个非零代号区分当前尝试、残留回执和新尝试。代号 0 表示临时启动或缺少有效绑定。健康条件由 [QBH1](../../board/package/QcomMacosBootHealth.h) 收敛为匹配、过期和无效等结果。向持久盘写入新尝试后才能加载已安装内核。临启交权前失败的回退路径也执行这一步。
 
 第 3 次尝试的匹配回执优先于阈值判断。缺失、异盘或失配时保留原计数，连续三次失败后进入救援。计数文件读写失败直接进入救援。手动清除后可再次启动。TLC 覆盖状态转换和可达性，[固件夹具](../../firmware/loader/test_boot_attempt.c) 验证字节布局与写入故障，[QEMU](../../scripts/50-verify/verify-qemu-boot-health.py) 用真实 EFI 消费模拟回执。专盘实测另需核对 UFS 写回、物理上电和实际登录。
 
@@ -61,11 +61,11 @@ TLA+ 用于**设计期完备性校验**。TLC 穷举下列有限模型的可达�
 | 接收与解析 | 两块数据表示完整下载。空、部分接收和收齐后断连均丢弃。AOSP Android boot 只接受单个 ARM64 Mach-O，原始 XNU 直接校验 Mach-O。头部错误、附加载荷和无效内核均拒绝。 |
 | 发布前 | LZ4 压缩后在 `EFI/Q8B` 写满 `FBBOOT.TMP`，同步、关闭并回读。双系统只写一次 `BootNext=000A` 并复核，独立布局使用常驻 `AUTO_BOOT.FLAG`。短写、校验失败、提交前中止或改名失败均丢弃请求。即便临时文件和 `000A` 同时残留，固件消费 `BootNext` 后也只能回到默认引导。 |
 | 发布与冷重启 | 同目录 `rename` 发布 `FBBOOT.LZ4` 后才发送 `boot` 的 `OKAY`。主机丢失应答时仍执行 Linux 冷重启。正常用例要求两种应答结果都运行下载内核。 |
-| 入口优先级 | 固件选择 Q8BStart 时消费 `BootNext`。另有 `USB_FASTBOOT.FLAG` 时优先进入 USB 救援，保留已发布文件。假设这次救援空闲退出，双系统按原顺序回 Ubuntu，独立布局下次选择 Q8BStart 才处理待执行文件。 |
-| 一次性消费 | Q8BStart 读取后删除并复查。删除报错、文件仍在或回读异常均阻断交接。只有删除成功且复查为 `EFI_NOT_FOUND` 才解压，依次校验载荷头、解压结果、长度、CRC 和 XNU。 |
+| 入口优先级 | 固件选择 QcomMacosStart 时消费 `BootNext`。另有 `USB_FASTBOOT.FLAG` 时优先进入 USB 救援，保留已发布文件。假设这次救援空闲退出，双系统按原顺序回 Ubuntu，独立布局下次选择 QcomMacosStart 才处理待执行文件。 |
+| 一次性消费 | QcomMacosStart 读取后删除并复查。删除报错、文件仍在或回读异常均阻断交接。只有删除成功且复查为 `EFI_NOT_FOUND` 才解压，依次校验载荷头、解压结果、长度、CRC 和 XNU。 |
 | 交接与恢复 | 内存卷仅用下载内容提供 `kernel.macho`，配套文件来自原 ESP。`attempts` 计入失败调用，`received` 仅在 DarwinBoot 读完整个内核后记录其身份。读取中断、读完后返回错误和跳转后 panic 分别检查。每个请求最多调用一次，所有状态均保持 ESP 原内核、配套文件、`BootOrder` 和 `AUTO_BOOT.FLAG`。 |
 
-模型假设单写者、同目录改名原子可见，已同步的发布与经确认的删除在正常冷重启后有效。格式、压缩和校验按成功或错误结果抽象。字节级解析、FAT 断电持久性及实际硬件交接需单独验证。双系统下若删除失败或 USB 救援优先，Ubuntu 默认引导会绕过残留的 `FBBOOT.LZ4`。后续人工重选 Q8BStart 仍可能遇到该文件，超出本次普通重启的检查范围。
+模型假设单写者、同目录改名原子可见，已同步的发布与经确认的删除在正常冷重启后有效。格式、压缩和校验按成功或错误结果抽象。字节级解析、FAT 断电持久性及实际硬件交接需单独验证。双系统下若删除失败或 USB 救援优先，Ubuntu 默认引导会绕过残留的 `FBBOOT.LZ4`。后续人工重选 QcomMacosStart 仍可能遇到该文件，超出本次普通重启的检查范围。
 
 ## 统一安装、更新与同版修复
 
@@ -135,15 +135,15 @@ UFS 覆盖原盘和增加 269 个 4 KiB 块的 LUN 0。后一种布局给 Data �
 | 旧盘其他非零字节，魔数不匹配 | 拒绝 | 允许继续读日志 |
 | 事务页读取失败 | 拒绝 | 传播读取错误，停止启动 |
 
-`BootGuard` 覆盖单独发起的普通启动、重建中断、写入 `READY` 和完成 `FINISH` 后的启动探测。`boot_log_read_disk` 校验主备 GPT 后，用同一物理句柄在 `Q8B_RECOVERY_TXN_BLOCK × (4096 / sector)` 读取 4096 字节。前 8 字节匹配 `Q8BREC01` 就置 `recovery_pending`。读取失败与命中魔数都在读日志和写启动计数之前返回。`LogAllowed` 只表示可继续读取日志。见[事务页格式](../../board/package/Q8BRecoveryTransaction.h)、[读盘顺序](../../firmware/loader/boot_log_reader.h)和[普通启动入口](../../firmware/loader/q8b_start.c)。
+`BootGuard` 覆盖单独发起的普通启动、重建中断、写入 `READY` 和完成 `FINISH` 后的启动探测。`boot_log_read_disk` 校验主备 GPT 后，用同一物理句柄在 `QCOM_MACOS_RECOVERY_TXN_BLOCK × (4096 / sector)` 读取 4096 字节。前 8 字节匹配 `Q8BREC01` 就置 `recovery_pending`。读取失败与命中魔数都在读日志和写启动计数之前返回。`LogAllowed` 只表示可继续读取日志。见[事务页格式](../../board/package/QcomMacosRecoveryTransaction.h)、[读盘顺序](../../firmware/loader/boot_log_reader.h)和[普通启动入口](../../firmware/loader/qcom_macos_start.c)。
 
-回读 `PREPARED` 后，`Header` 仅使 Data 起点处的 4 KiB 旧卷头失效。`Format` 表示在授权范围内调用 newfs_apfs、恢复模板、只读核验和卸载。驱动排空 I/O 并关闭写窗口后才可写入、同步和回读 `READY`。模型记录最后一次核验成功的状态，同步或回读失败时本轮停止，实际落盘内容待重新探测。见[制卷流程](../../board/runtime/q8b_recovery_data.c)、[写窗口](../../board/drivers/ShengUfs/NativeUfsData.h)和[事务确认](../../board/drivers/ShengUfs/NativeUfs.cpp)。
+回读 `PREPARED` 后，`Header` 仅使 Data 起点处的 4 KiB 旧卷头失效。`Format` 表示在授权范围内调用 newfs_apfs、恢复模板、只读核验和卸载。驱动排空 I/O 并关闭写窗口后才可写入、同步和回读 `READY`。模型记录最后一次核验成功的状态，同步或回读失败时本轮停止，实际落盘内容待重新探测。见[制卷流程](../../board/runtime/qcom_macos_recovery_data.c)、[写窗口](../../board/drivers/ShengUfs/NativeUfsData.h)和[事务确认](../../board/drivers/ShengUfs/NativeUfs.cpp)。
 
 ### A/B 启动槽更新
 
 `BootSlotUpdate` 分别从 A、B 稳定槽开始，模拟一次离线更新。菜单仅在系统已安装、恢复事务已结束且相应版本可用时开放更新或回退。确认 `J3`、`UPDATE` 后，重新核对盘、状态页摘要、`SLOTS.IDX` 和 `UPDATE.BIN` 的版本及摘要。只写非活动槽，刷盘并比对后才登记候选。每次提交都写另一张状态页，刷盘、回读双页并复核绑定后才交权。见[菜单](../../firmware/recovery/menu.c)、[更新源核验](../../firmware/recovery/slot_media.c)、[载荷写入](../../firmware/recovery/slot_update.c)和[槽选择](../../firmware/loader/boot_slots.c)。
 
-候选最多试启动三次。先提交尝试 ID 并扣减次数，交权前断电也消耗一次。模型在指定的一次试启动注入回执或故障，其余尝试缺回执。完整 `QBH1` 就绪后，同一登录界面或桌面进程组合须连续通过三轮同步采样，后续日志轮次才能发布 `QBR1`。两份回执的尝试 ID、启动身份以及槽、介质和载荷绑定必须匹配，Data 状态须为 2。见[采样与编码](../../board/package/Q8BSlotHealth.h)和[日志提交](../../board/package/BootLog.c)。
+候选最多试启动三次。先提交尝试 ID 并扣减次数，交权前断电也消耗一次。模型在指定的一次试启动注入回执或故障，其余尝试缺回执。完整 `QBH1` 就绪后，同一登录界面或桌面进程组合须连续通过三轮同步采样，后续日志轮次才能发布 `QBR1`。两份回执的尝试 ID、启动身份以及槽、介质和载荷绑定必须匹配，Data 状态须为 2。见[采样与编码](../../board/package/QcomMacosSlotHealth.h)和[日志提交](../../board/package/BootLog.c)。
 
 第三次试启动的有效回执仍可使候选转正。次数耗尽且回执无效、强制回退、状态页降级或候选损坏时，加载器选回原稳定槽。降级回退时，模型将 `generation` 递增 3，覆盖遗失状态页时可能已使用的尝试 ID。手动恢复保留版本需另行确认 `J3`、`REVERT`，再核验状态和旧载荷。模型以校验结果表示状态页内容，文件读写和中断后的双页选择由[固件夹具](../../firmware/loader/test_boot_slots.c)模拟。
 
@@ -159,12 +159,12 @@ UFS 覆盖原盘和增加 269 个 4 KiB 块的 LUN 0。后一种布局给 Data �
 | 布局 | Data 从 17,305 MiB 延伸至整盘向下对齐 MiB 后减 33 MiB，随后是 32 MiB 的日志。512 B 与 4Kn 的主表含保护 MBR，分别占 34、6 个扇区，备表占 33、5 个扇区，表头位于物理末 LBA。写前拒绝尾部截断、越过隔离带、RAW 越界、容量不符和 32 位后端无法寻址的计划。见 [NVMe 布局](../../scripts/lib/nvme_layout.py)与 [UEFI 2.11 §5.3](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html)。 |
 | 首装 | 验证系统、早期日志头和启动日志头后使 Data 首块失效，校验其余 RAW 区段后提交 NXSB，依次写入 ESP、备 GPT、主 GPT。每步须同步并回读。逐步注入回读失败，另在备表完成后断电，此时 UEFI 拒绝从单表启动。 |
 | 原版 J3 有线提交与更新 | [主机](../../scripts/lib/storage_tcp.py)与[板端](../../firmware/installer/nvme_install.c)核对目标指纹和计划。更新只读检查两份 GPT、NXSB 与完整系统后才可写 ESP。模型覆盖计划失配、旧数据异常、提交前断线、输入更换和 ESP 回读失败，约束更新中的安装写入范围仅为 ESP。 |
-| 交接 | UEFI 在选中盘的 ESP 记录启动尝试。退出启动服务后先停用旧队列。使用 ASM1182 时，依次恢复并回读上行口和下行口的总线主控位，任一跳失败均终止接管。根桥与端点确认后再建立 XNU 队列。Identify、双份 GPT、根卷父盘、NXSB 容量和唯一可写卷均须匹配。见 [UEFI 2.11 §7.4.6](https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html)、[控制器](../../board/package/Q8BNvmeHostController.h)、[上游队列交接设计与许可](https://github.com/Ken-u/UniXNU-orangepi5/blob/729ba25f4d67225ff3853ba1e435b95af97e59e3/package/Rk3588Nvme/NvmeHost.h)与 [XNU 分区校验](../../board/drivers/ShengUfs/RootLayout.h)。 |
-| 可选管理命令 | 以 IDENTIFY 和建队后的 HCTM 温控命令、[请求持锁期间](../../board/package/Q8BNvmeHost.cpp)的台架 SMART 采样各代表一次管理队列操作。完成项的相位、CID、SQID、SQHD 须匹配。成功可继续，状态码为 `0x1`、`0x2`、`0x109` 或 `0x10e` 时还须满足 `RDY=1` 且 `CFS=0`。传输错误、完成项错配、超时或控制器失联均触发[首错停机](../../board/package/Q8BNvmeHostController.h)。 |
+| 交接 | UEFI 在选中盘的 ESP 记录启动尝试。退出启动服务后先停用旧队列。使用 ASM1182 时，依次恢复并回读上行口和下行口的总线主控位，任一跳失败均终止接管。根桥与端点确认后再建立 XNU 队列。Identify、双份 GPT、根卷父盘、NXSB 容量和唯一可写卷均须匹配。见 [UEFI 2.11 §7.4.6](https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html)、[控制器](../../board/package/QcomMacosNvmeHostController.h)、[上游队列交接设计与许可](https://github.com/Ken-u/UniXNU-orangepi5/blob/729ba25f4d67225ff3853ba1e435b95af97e59e3/package/Rk3588Nvme/NvmeHost.h)与 [XNU 分区校验](../../board/drivers/ShengUfs/RootLayout.h)。 |
+| 可选管理命令 | 以 IDENTIFY 和建队后的 HCTM 温控命令、[请求持锁期间](../../board/package/QcomMacosNvmeHost.cpp)的台架 SMART 采样各代表一次管理队列操作。完成项的相位、CID、SQID、SQHD 须匹配。成功可继续，状态码为 `0x1`、`0x2`、`0x109` 或 `0x10e` 时还须满足 `RDY=1` 且 `CFS=0`。传输错误、完成项错配、超时或控制器失联均触发[首错停机](../../board/package/QcomMacosNvmeHostController.h)。 |
 | 首错停机 | `FirstError` 检查 Data 提交门铃次数。门铃前失联（`LostBefore`）为零次，门铃后等待完成时失联（`LostWait`）为一次。控制器进入 `Retired` 后拒绝后续请求，`AccessOrder` 冻结最后的写命令、门铃计数、持久化确认和回执。门铃后失联时，介质实际写入结果未知。 |
 | 运行期 GPT 复核 | 分别在 Data、日志正文和健康回执写入前注入复核失败。`AccessOrder` 要求此后命令、持久化结果和回执保持原值。`Resolves` 检查每个故障都到达对应写入点并终止。主机回归让日志写入排在备表读取之后，验证失败后队列中的请求也被拒绝。 |
-| 运行与冷启 | 以 APFS 首块或末块代表一次 FUA 写，排空并 Flush 后记录持久化结果。日志正文试写日志末块，[QBH1](../../board/package/Q8BBootHealth.h) 限于日志首个 4 KiB 块。越界、超时或同步失败阻止本轮发布。冷启忽略异盘、过期和旧 UFS 偏移的回执，重新接管并挂载后核对 Data 写入标记。 |
-| 正常重启 | 模型在写入 QBH1 后触发重启。[XNU](../../board/patches/xnu-12377/q8b-snapshot.patch)确认 `nbusy=0` 后调用[常驻驱动](../../board/package/BootPayload/NativeRamBlock.cpp)，活动 APFS 卷同步成功才授予一次性许可。[主机](../../board/package/Q8BNvmeHost.cpp)消费许可、关闭请求入口、排空在途请求。[控制器](../../board/package/Q8BNvmeHostController.h)执行最终 Flush，依次删除 I/O SQ、CQ，检查 CC、CSTS 和剩余预算后写 `CC.SHN=01b`，进入 `WaitSHST`。仅观察到有效的 `CSTS.SHST=10b` 才进入 `ShutdownComplete`。 |
+| 运行与冷启 | 以 APFS 首块或末块代表一次 FUA 写，排空并 Flush 后记录持久化结果。日志正文试写日志末块，[QBH1](../../board/package/QcomMacosBootHealth.h) 限于日志首个 4 KiB 块。越界、超时或同步失败阻止本轮发布。冷启忽略异盘、过期和旧 UFS 偏移的回执，重新接管并挂载后核对 Data 写入标记。 |
+| 正常重启 | 模型在写入 QBH1 后触发重启。[XNU](../../board/patches/xnu-12377/qcom-macos-snapshot.patch)确认 `nbusy=0` 后调用[常驻驱动](../../board/package/BootPayload/NativeRamBlock.cpp)，活动 APFS 卷同步成功才授予一次性许可。[主机](../../board/package/QcomMacosNvmeHost.cpp)消费许可、关闭请求入口、排空在途请求。[控制器](../../board/package/QcomMacosNvmeHostController.h)执行最终 Flush，依次删除 I/O SQ、CQ，检查 CC、CSTS 和剩余预算后写 `CC.SHN=01b`，进入 `WaitSHST`。仅观察到有效的 `CSTS.SHST=10b` 才进入 `ShutdownComplete`。 |
 | 跳过与失败 | `ShutdownSafety` 和 `AccessOrder` 检查阶段顺序和首次失败的退出点。每步最多执行一次，已关闭的入口保持关闭至复位，保留已确认的 FUA 写入记录。同步失败、不可睡眠或 panic（含已获许可）均跳过通知。发出 SHN 后若失联、出现致命错误或超时，关机结果为未确认。[平台重启](../../board/package/BootReset.c)仍请求 PSCI 复位。[RAM 快照回调](../../board/patches/ramblock/snapshot.patch)只处理试验盘快照。 |
 
 `RaceCoverage` 在预检通过后的各操作之间检查一次拓扑变化是否可发生。模型假设发命令时能可靠复核介质身份，并把同步、回读和 GPT 校验抽象为结果。真实设备的换盘检测、在途 DMA、断电持久性和跨冷启文件内容仍需分别取证。
@@ -185,7 +185,7 @@ UFS 覆盖原盘和增加 269 个 4 KiB 块的 LUN 0。后一种布局给 Data �
 双系统正常路径从空表头检查和备份开始。第一次请求初始化 Data，回到 Ubuntu 后用新请求、同一种子续启，再回到 Ubuntu。每条路径选择一个场景，部分故障再枚举多种落盘结果。启动证据只在下一轮开始时清空。
 
 - 双系统先发布并回读 `EFI/Q8B/BOOT_XNU.FLAG`，再设置 `BootNext=000A`。模型假设单写者、同目录改名、固件消费 BootNext、成功删除跨重启生效，且 USB 入口空闲。发布中断时可能留下已提交的请求。重试只复用哈希相符的同一份文件。见[发布顺序](../../scripts/40-deploy/publish-oneshot-flag.sh)。
-- Q8BStart 完整读取、删除并确认 `EFI_NOT_FOUND` 后解包。内核、ADT、DBRDISK1、参数、TrustCache 及挂载工具必须属于同一请求。四段基础长度表前的扩展区携带本轮信任模块和挂载工具。VerifiedRoot 仍从 ESP 读取。模型按结果抽象 LZ4、CRC32 和各段校验。见 [QFB2 格式](../../firmware/fastboot/boot_payload.h)和[固件入口](../../firmware/loader/q8b_start.c)。
+- QcomMacosStart 完整读取、删除并确认 `EFI_NOT_FOUND` 后解包。内核、ADT、DBRDISK1、参数、TrustCache 及挂载工具必须属于同一请求。四段基础长度表前的扩展区携带本轮信任模块和挂载工具。VerifiedRoot 仍从 ESP 读取。模型按结果抽象 LZ4、CRC32 和各段校验。见 [QFB2 格式](../../firmware/fastboot/boot_payload.h)和[固件入口](../../firmware/loader/qcom_macos_start.c)。
 - `ticket` 表示本轮可初始化的条件。双系统在主机核对专用窗口、备份长度和 SHA-256 后发布一次性初始化请求。模型假设从核对到使用期间独占存储。独立布局使用预先划定的专用窗口。见[设备脚本](../../scripts/40-deploy/dualboot-trial-device.py)。
 - `load.reset=1` 表示本轮获得初始化许可。`StandaloneEDL` 与 `DualBootDev` 沿用 [RamBlock 初始化补丁](../../board/patches/ramblock/init-empty.patch)的全零表头判据。初始化先清位图并同步，再写 `SHNGDATA` 表头并同步。`Synced` 表示已同步的空位图，`Live` 表示已有持久页。`AfterCommit` 覆盖表头提交后、首个持久页写入前的中断。
 - 续启核对 APFS Data UUID、页数、表头校验和逻辑种子 SHA-256，位图可读且末页以外的位均为零。旧版 10 GiB 的 `SHNGSEED2` 摘要输入包含逻辑大小、非零页索引及内容。
@@ -256,9 +256,9 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 
 ## 调试与装机串口交互
 
-[控制台](../../board/package/Q8BConsole.cpp)先检查 `q8b-hid=1`。缺少 `q8b-boot` 的试验沿用[打包入口](../../mk/30-storage.mk)和[打包脚本](../../scripts/lib/oneshot_bundle.py)的 `TRIAL_UART=1` 路径，要求 `q8b-uart=1` 和有效的 `q8b-`（兼容历史回放 `m3b-`）标签。串口网络覆盖 RAM 试验及通过 [q8b_persistent_login](../../board/package/Q8BSignIn.h) 校验的 UFS 登录试验。两种试验都拒绝装机重启命令。
+[控制台](../../board/package/QcomMacosConsole.cpp)先检查 `q8b-hid=1`。缺少 `q8b-boot` 的试验沿用[打包入口](../../mk/30-storage.mk)和[打包脚本](../../scripts/lib/oneshot_bundle.py)的 `TRIAL_UART=1` 路径，要求 `q8b-uart=1` 和有效的 `q8b-`（兼容历史回放 `m3b-`）标签。串口网络覆盖 RAM 试验及通过 [qcom_macos_persistent_login](../../board/package/QcomMacosSignIn.h) 校验的 UFS 登录试验。两种试验都拒绝装机重启命令。
 
-标准常驻允许单向发送已同步的 QBH1 回执，默认关闭命令 RX。`CommissionGate` 检查装机诊断收发须同时满足[编译开关](../../board/scripts/build-q8b-display.py) `Q8B_BOOT_BENCH=1`、`q8b-commission=1`、非零 `q8b-boot`、`data-persist=2 q8b-apfs=1 data-fua=1` 和 `q8b-usb=1 log-display=1`。模型交叉枚举开关、启动代号、HID、RAM 和持久化模式，逐项注入其余配置错误，覆盖 `data-init-empty`、`autoreset`、`data-reset`、`q8b-login-trace`、`q8b-radio`、`q8b-uart`、`build-tag` 冲突。即使带齐试验串口参数，零代号也会拒绝。装机期间无线和串口网络请求均返回 `ERR`。
+标准常驻允许单向发送已同步的 QBH1 回执，默认关闭命令 RX。`CommissionGate` 检查装机诊断收发须同时满足[编译开关](../../board/scripts/build-radxa-q8b-display.py) `QCOM_MACOS_BOOT_BENCH=1`、`q8b-commission=1`、非零 `q8b-boot`、`data-persist=2 q8b-apfs=1 data-fua=1` 和 `q8b-usb=1 log-display=1`。模型交叉枚举开关、启动代号、HID、RAM 和持久化模式，逐项注入其余配置错误，覆盖 `data-init-empty`、`autoreset`、`data-reset`、`q8b-login-trace`、`q8b-radio`、`q8b-uart`、`build-tag` 冲突。即使带齐试验串口参数，零代号也会拒绝。装机期间无线和串口网络请求均返回 `ERR`。
 
 每个 28 字节请求都检查 `Q8I1`、标签、CRC32 和递增序号。装机标签取启动代号低 32 位的八位十六进制文本，模型假定 A、B 两轮后缀不同。序号 0 至 3 覆盖初始零、跳号、重复和回退。分发前即消费新序号，返回 `ERR` 或 ACK 写失败后重放也会被忽略。
 
@@ -288,7 +288,7 @@ RAM 驱动首次写入前的 `bootSeed` 独立于清单，重启后通过 BootLo
 | USB · `FlashResolves` | `FileStep` 弱公平，挂起的本地 I/O 最终返回。成功、失败或断开后回到命令或等待连接状态。 |
 | USB · `SilentHostRecovery` | 若连接、断开和报文活动最终停止，在上述四项弱公平条件下回到默认引导。两个时钟步代表空闲期限，持续活动可以推迟超时。 |
 | USB boot · `SuccessRuns`、`PriorityRescue` | `LinuxStep`、`BootStep` 和已请求冷重启的 `Restart` 弱公平。传输和本地操作最终返回，冷重启到达固件，优先救援最终结束。无故障请求必须进入 `Running`，竞争标志必须先到 `USBRescue`。 |
-| USB boot · `RuntimeFaultReached`、`FailureReturns` | 运行故障用例必须先到达 `Panic`。另假设 panic 后的 `Restart` 弱公平，拒绝后会话最终超时或重启，固件能继续选择默认入口。独立布局的临时内核校验失败或 DarwinBoot 返回时直接尝试默认引导，假设常驻内核与配套文件可用。若删除失败且文件仍在，后续重启依赖外部恢复动作 `Cleanup` 弱公平，即再次选择 Q8BStart 前存储恢复并清除残留。 |
+| USB boot · `RuntimeFaultReached`、`FailureReturns` | 运行故障用例必须先到达 `Panic`。另假设 panic 后的 `Restart` 弱公平，拒绝后会话最终超时或重启，固件能继续选择默认入口。独立布局的临时内核校验失败或 DarwinBoot 返回时直接尝试默认引导，假设常驻内核与配套文件可用。若删除失败且文件仍在，后续重启依赖外部恢复动作 `Cleanup` 弱公平，即再次选择 QcomMacosStart 前存储恢复并清除残留。 |
 | USB boot · `RestartReturns` | 成功运行和正常引导均可无限驻留。交接后若发生后续重启，固件最终回到原布局的默认入口。 |
 | UfsPartitionSafety · `DeploymentResolves`、`InterruptionCoverage` | `Next` 弱公平。安装和更新最终到达各场景指定的结果。GPT 写入中断后重新探测，撕裂或主备不一致时拒绝。重装时只写完备表就断电，或写完主表后断电，若双表已匹配则到达 `Recognized`。只有最终回读通过才到达 `Done`。主备 GPT 写入中断场景须实际到达对应写入阶段。 |
 | RecoveryDataReset · `Resolves` | `Next` 弱公平，假定 I/O 返回、场景指定的重启与再次选择发生。最多注入一次中断。中断必须经过 `PREPARED` 拦截，成功重建必须经过 `READY` 拦截和单独的完成确认。各路径到达预定的完成、只读检查、取消、拒绝或允许读日志状态。 |
@@ -330,7 +330,7 @@ python3 -B ./scripts/50-verify/test_storage_recovery_tla.py -v
 ./unixnu verify-tla --backend host
 
 # 或在 Docker 容器内
-make Q8B_BACKEND=docker verify-tla
+make QCOM_MACOS_BACKEND=docker verify-tla
 ```
 
 每次检查在独立临时目录中运行模型和配置副本，状态与反例随该次运行回收。入口启用 TLC 默认死锁检查，并保留既有静态一致性检查。
@@ -390,14 +390,14 @@ make Q8B_BACKEND=docker verify-tla
 
 | 阶段 | 模型判据与实现 |
 | --- | --- |
-| 接管与新帧 | `PublishTable` 对应 `prepare()` 安装仅映射 GOP 的 CB4 页表。`Pin` 固定新描述符，`Reserve` 核对当前 WindowServer 的整帧写记录、有序物理页和新 fence，取得写入保护租约。`ProducerDone` 要求同一票据的硬件进度达到目标并完成作业回收。此后 `Map` 才能发布 IOSurface 叶项，`VerifyMap` 回读通过后才提交。见 [reserveLocked](../../board/package/Q8BAdrenoClient.cpp) 和 [flip](../../board/package/Q8BDpu.cpp)。 |
+| 接管与新帧 | `PublishTable` 对应 `prepare()` 安装仅映射 GOP 的 CB4 页表。`Pin` 固定新描述符，`Reserve` 核对当前 WindowServer 的整帧写记录、有序物理页和新 fence，取得写入保护租约。`ProducerDone` 要求同一票据的硬件进度达到目标并完成作业回收。此后 `Map` 才能发布 IOSurface 叶项，`VerifyMap` 回读通过后才提交。见 [reserveLocked](../../board/package/RadxaQ8BAdrenoClient.cpp) 和 [flip](../../board/package/RadxaQ8BDpu.cpp)。 |
 | 重复呈现 | `Admission` 穷举四项检查的 16 种组合。仅当 IOSurface 和 IOMemoryDescriptor 分别与前台帧持有的对象相同、当前 IOVA 与管线复核通过、映射逐页复核通过，才走 `Repeat`。`RepeatHold` 要求仅记录此次重复，保留原租约和映射，禁止新增 fence、pin 或 flip。正常路径每帧重复一次，竞态路径可跳过重复。 |
-| 普通翻页 | `Confirm` 要求本次提交自己的锁存和旧读排空证据。即使地址重用，旧回执和单独的 flush 清除都不足以归还旧页。`UnmapOld` 包含旧槽撤映射和 TLB 同步，随后 `ReturnOld` 归还描述符与租约。见 [Q8BDpuPipe](../../board/package/Q8BDpuPipe.h)。 |
-| 直扫后停机 | `Close` 停止接纳新帧，已通过生产者检查的在途翻页可完成。切回 GOP 并确认排空后，`DisableCB4` 恢复固件控制位，`SyncCB4` 完成失效与同步，`RestoreCB4` 恢复并核对固件寄存器、故障状态和路由独占。`ReleaseTable` 释放页表后，`ReturnOld` 才归还最后一帧。`Stopped` 要求固件 CB4 已确认，页表、直扫映射、pin 和租约全部释放。见 [restoreLocked](../../board/package/Q8BDpuSmmu.h)。 |
+| 普通翻页 | `Confirm` 要求本次提交自己的锁存和旧读排空证据。即使地址重用，旧回执和单独的 flush 清除都不足以归还旧页。`UnmapOld` 包含旧槽撤映射和 TLB 同步，随后 `ReturnOld` 归还描述符与租约。见 [RadxaQ8BDpuPipe](../../board/package/RadxaQ8BDpuPipe.h)。 |
+| 直扫后停机 | `Close` 停止接纳新帧，已通过生产者检查的在途翻页可完成。切回 GOP 并确认排空后，`DisableCB4` 恢复固件控制位，`SyncCB4` 完成失效与同步，`RestoreCB4` 恢复并核对固件寄存器、故障状态和路由独占。`ReleaseTable` 释放页表后，`ReturnOld` 才归还最后一帧。`Stopped` 要求固件 CB4 已确认，页表、直扫映射、pin 和租约全部释放。见 [restoreLocked](../../board/package/RadxaQ8BDpuSmmu.h)。 |
 
 模型用一个页标识表示 2,025 个有序的 4 KiB 页逐项相等。驱动用指纹筛选写入记录，逐页比对 GPU 导入与 IOSurface，建立映射后再回读 CB4 叶项并核对指纹。模型按帧重新编号递增的生产者 fence，合并同一票据的轮询。`Race` 包含生产者、页序、fence 或回收证据不符，以及停机与翻页交错。恢复结果未确认时，`FaultRetention` 冻结软件持有状态，允许硬件迟到锁存。错误后的成功回滚、复制回退均在直扫成功判据之外。
 
-`Drain` 假定 `waitLatch()` 核对本次地址和帧边界、再跨一帧复核后旧 DMA 已排空。TLC 检查该假设下的所有权顺序。寄存器写入与失效时序由[管线测试](../../board/scripts/test_q8b_dpu_pipe.cpp)和 [SMMU 测试](../../board/scripts/test_q8b_dpu_smmu.cpp)模拟，实际取数、硬件帧进度、零复制和关机结果仍需[同轮实机验收](../../scripts/lib/dpu_scanout_log.py)。
+`Drain` 假定 `waitLatch()` 核对本次地址和帧边界、再跨一帧复核后旧 DMA 已排空。TLC 检查该假设下的所有权顺序。寄存器写入与失效时序由[管线测试](../../board/scripts/test_radxa_q8b_dpu_pipe.cpp)和 [SMMU 测试](../../board/scripts/test_radxa_q8b_dpu_smmu.cpp)模拟，实际取数、硬件帧进度、零复制和关机结果仍需[同轮实机验收](../../scripts/lib/dpu_scanout_log.py)。
 
 ## DPU 硬件 VBlank 与异步翻页
 
@@ -405,10 +405,10 @@ make Q8B_BACKEND=docker verify-tla
 
 | 阶段 | 模型检查 |
 | --- | --- |
-| 提交与中断 | `Submit` 写入 VIG2、触发 CTL2 并记录 INTF6 帧号。`Arm` 记录 IRQ 序号基线。模型额外允许两步间的提前中断，实机由同一中断锁保护这两步，物理帧仍可前进。中断只发布采样并唤醒工作循环。见[中断源](../../board/package/Q8BDpuIrq.h)和[显示驱动](../../board/package/Q8BDpu.cpp)。 |
-| 工作循环确认 | `CheckIRQ` 每次只消费一份新的 INTF6 快照。采样首尾帧号相同、相对提交基线向前、CTL2 的 VIG2 刷新位已清、VIG2 地址匹配，工作循环再从同一帧复核这些读数。先前的忙样本在刷新位随后清除时仍然失效。见[管线确认](../../board/package/Q8BDpuPipe.h)。 |
+| 提交与中断 | `Submit` 写入 VIG2、触发 CTL2 并记录 INTF6 帧号。`Arm` 记录 IRQ 序号基线。模型额外允许两步间的提前中断，实机由同一中断锁保护这两步，物理帧仍可前进。中断只发布采样并唤醒工作循环。见[中断源](../../board/package/RadxaQ8BDpuIrq.h)和[显示驱动](../../board/package/RadxaQ8BDpu.cpp)。 |
+| 工作循环确认 | `CheckIRQ` 每次只消费一份新的 INTF6 快照。采样首尾帧号相同、相对提交基线向前、CTL2 的 VIG2 刷新位已清、VIG2 地址匹配，工作循环再从同一帧复核这些读数。先前的忙样本在刷新位随后清除时仍然失效。见[管线确认](../../board/package/RadxaQ8BDpuPipe.h)。 |
 | 呈现时间 | `Capture` 按请求代次保存首个帧号稳定、地址匹配且刷新位已清的 INTF6 边沿。工作循环仅因回读跨帧而重试时可保留首戳。丢 IRQ、中断采样跨帧、首戳之后的忙或地址矛盾、工作循环回读矛盾都会使本代转为 `Discarded`，随后用最终确认边沿作为呈现时间。 |
-| 归还与完成 | `ReturnOld` 在确认后撤去旧映射、同步 TLB、归还旧租约。`Finish` 只完成仍匹配的队首。IOMFB 的 `pendingSwapTime` 使用 `shown`，`relbuf` 的 `pendingSwapAbsTime` 使用 `reported' = consumed`。归还和完成计数均依赖最终确认。后到的 IRQ 无法改写这两个时间。见 [IOMFB 补丁](../../board/patches/gpu/q8b-dpu-display.patch)。 |
+| 归还与完成 | `ReturnOld` 在确认后撤去旧映射、同步 TLB、归还旧租约。`Finish` 只完成仍匹配的队首。IOMFB 的 `pendingSwapTime` 使用 `shown`，`relbuf` 的 `pendingSwapAbsTime` 使用 `reported' = consumed`。归还和完成计数均依赖最终确认。后到的 IRQ 无法改写这两个时间。见 [IOMFB 补丁](../../board/patches/gpu/radxa-q8b-dpu-display.patch)。 |
 | 取消、超时、停机 | 完成、取消或进入关闭流程时清空本代时间戳。取消移除原队首，迟到的工作不能完成后继请求。超时保留原队首供恢复后重试。关闭期间停止提交和完成，屏蔽并同步中断，等待刷新位清除。确认 GOP 排空与 CB4 恢复后才归还全部租约。若无法确认恢复成功，进入 `Retained`，即使硬件迟到锁存也保留可能在用的页。 |
 
 按 Linux v6.12 `dpu_encoder_phys_vid_vblank_irq` 处理视频模式刷新的思路，模型假定合格的 VBlank 边界已经结束旧面取数，普通翻页可在该次工作循环归还旧面。TLC 以独立的 `scan` 和 `irq.owner` 记录硬件取数与本次有效锁存，工作循环只读取驱动可见的字段。实际 DMA 排空时序与 1080p 每秒新帧数由真机验收。

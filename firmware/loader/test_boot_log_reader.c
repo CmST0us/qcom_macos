@@ -6,7 +6,7 @@
 #include <string.h>
 
 #include "boot_log_reader.h"
-#include "../../board/package/Q8BBootHealth.h"
+#include "../../board/package/QcomMacosBootHealth.h"
 
 enum { REFERENCE_BLOCKS_4K = 31246336, REFERENCE_LOG_4K = 31237888 };
 
@@ -137,7 +137,7 @@ static EFI_STATUS read_blocks(EFI_BLOCK_IO_PROTOCOL *io, UINT32 media_id, UINT64
 }
 
 static EFI_STATUS calculate_crc(const void *data, UINTN bytes, UINT32 *out) {
-    *out = q8b_health_crc(data, (unsigned)bytes);
+    *out = qcom_macos_health_crc(data, (unsigned)bytes);
     return EFI_SUCCESS;
 }
 
@@ -232,9 +232,9 @@ static void put32(UINT8 *dst, UINT32 value) { memcpy(dst, &value, sizeof(value))
 static void put64(UINT8 *dst, UINT64 value) { memcpy(dst, &value, sizeof(value)); }
 
 static void sign_header(UINT8 *header, const UINT8 *entries) {
-    put32(header + 88, q8b_health_crc(entries, TABLE_BYTES));
+    put32(header + 88, qcom_macos_health_crc(entries, TABLE_BYTES));
     put32(header + 16, 0);
-    put32(header + 16, q8b_health_crc(header, 92));
+    put32(header + 16, qcom_macos_health_crc(header, 92));
 }
 
 static EFI_STATUS read_namespace(EFI_BLOCK_IO_PROTOCOL *io, UINT32 id, UINT64 lba,
@@ -293,11 +293,11 @@ static void setup_nvme(UINT32 sector, UINT64 capacity) {
         partition(parts[i], i + 1, ids[i], first, end - first, sector);
         nvme_path(parts[i]);
         UINT8 *entry = primary + sector + i * 128;
-        memcpy(entry, &q8b_full[i].type, 16);
+        memcpy(entry, &qcom_macos_full[i].type, 16);
         memcpy(entry + 16, ids[i], 16);
         put64(entry + 32, first);
         put64(entry + 40, end - 1);
-        for (unsigned n = 0; q8b_full[i].name[n]; n++) entry[56 + 2 * n] = q8b_full[i].name[n];
+        for (unsigned n = 0; qcom_macos_full[i].name[n]; n++) entry[56 + 2 * n] = qcom_macos_full[i].name[n];
     }
     memcpy(primary, "EFI PART", 8);
     put32(primary + 8, 0x10000);
@@ -536,7 +536,7 @@ static void test_auto_paths(void) {
     set_disk_prefix(vendor_ufs, sizeof(vendor_ufs));
     fixture.automatic = 0;
     fixture.apfs = 1;
-    fixture.phase = Q8B_RECOVERY_READY;
+    fixture.phase = QCOM_MACOS_RECOVERY_READY;
     assert(attempt() == EFI_NOT_READY && observed.recovery_pending && !fixture.reads);
     setup_auto(512, 0);
     set_disk_prefix(lu0, sizeof(lu0));
@@ -714,7 +714,7 @@ static void test_nvme(UINT32 sector) {
     setup_nvme(sector, capacity);
     backup[TABLE_BYTES + 88] ^= 1;
     put32(backup + TABLE_BYTES + 16, 0);
-    put32(backup + TABLE_BYTES + 16, q8b_health_crc(backup + TABLE_BYTES, 92));
+    put32(backup + TABLE_BYTES + 16, qcom_macos_health_crc(backup + TABLE_BYTES, 92));
     reject_before_read();
     setup_nvme(sector, capacity);
     fixture.read_status = EFI_TIMEOUT;

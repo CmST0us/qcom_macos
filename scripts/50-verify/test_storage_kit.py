@@ -33,8 +33,10 @@ class KitTests(unittest.TestCase):
                                          SYSTEM_INDEX=hashlib.sha256(self.index).hexdigest()))
         self.contents = {"esp.img": self.esp, kit.INDEX: self.index, kit.HANDOFF: b"boot delta",
                          "esp.json": json.dumps(dict(sha256=hashlib.sha256(self.esp).hexdigest())).encode(),
-                         kit.RECEIVER: b"receiver", **{name: name.encode() for name in self.pins}}
-        self.info = dict(format=kit.FORMAT, storage=list(kit.MEDIA), transports=["tcp", "edl", "cable"],
+                         kit.RECEIVER: b"receiver", kit.RECOVERY_EFI: b"recovery",
+                         **{name: name.encode() for name in self.pins}}
+        self.info = dict(format=kit.FORMAT, board="RadxaQ8B", reset_sha256="cd" * 32,
+                         storage=list(kit.MEDIA), transports=["tcp", "edl", "cable"],
                          layout_version=3, system_build="26C5035r", data_mode="on-board",
                          system=dict(sha256=kit.IMAGE_SHA256, bytes=kit.SYSTEM_BYTES),
                          sha256={name: hashlib.sha256(data).hexdigest() for name, data in self.contents.items()})
@@ -50,8 +52,9 @@ class KitTests(unittest.TestCase):
 
     def test_verify_distinguishes_a_standalone_zip_from_empty_disk_media(self):
         self.bundle()
-        with redirect_stdout(io.StringIO()) as report:
+        with redirect_stdout(io.StringIO()) as report, patch.object(kit, "export_reset") as extract:
             self.invoke("verify")
+        self.assertEqual(extract.call_args.kwargs["expected"], self.info["reset_sha256"])
         self.assertIn("空盘首装还需要同版 System XZ", report.getvalue())
 
     def test_maintenance_uses_clean_efi_without_media_or_first_boot(self):
@@ -140,19 +143,78 @@ class KitTests(unittest.TestCase):
             cable_fastboot.transfer(reader, table, storage="ufs", session="03" * 16)
         self.assertEqual(sent, [("q8b-0001", bytes(piece)), ("q8b-0002", b"C" * piece)])
 
-    def test_mixed_recovery_and_portable_efi_cannot_share_a_release(self):
-        (self.root / "qcom_macos-radxa_q8b-recovery_usb_writer.zip").write_bytes(b"writer")
-        for kind in ("install", "minimal", "rescue"):
-            folder = self.root / kind
-            folder.mkdir()
-            metadata = dict(kind=kind, installation_target=builder.UNIVERSAL_TARGET, layout_version=3,
-                            system_build="26C5035r", data_mode="on-board" if kind == "install" else "none",
-                            system_sha256=kit.IMAGE_SHA256, system_index_sha256=builder.SYSTEM_INDEX,
-                            boot_sha256="old" if kind == "rescue" else "current", image=builder.RECOVERY_IMAGES[kind],
-                            sha256="image", bytes=123)
-            (folder / "release.json").write_text(json.dumps(metadata))
-        with self.assertRaisesRegex(ValueError, "rescue"):
-            builder.recovery_receipts(self.root, "current")
+    def test_reset_prepares_onboard_recovery_without_system_or_install_mode(self):
+        self.bundle()
+        for storage in kit.MEDIA:
+            with self.subTest(storage=storage), patch.object(kit, "materialize") as prepare, \
+                    patch.object(kit, "_edl_tool"), patch.object(storage_edl, "deploy") as deploy:
+                deploy.return_value = dict(written_bytes=1, read_bytes=2)
+                self.invoke("reset", "--storage", storage, "--yes")
+                self.assertIsNone(prepare.call_args.kwargs["session"])
+                self.assertEqual(deploy.call_args.args, (storage, "reset"))
+                self.assertIsNone(deploy.call_args.kwargs["system"])
+                self.assertEqual(deploy.call_args.kwargs["esp"], prepare.call_args.args[2])
+
+    def test_export_reuses_the_pinned_tool(self):
+        self.bundle()
+        dest = self.root / "tools"
+        self.invoke("export", "receiver", "--output", str(dest))
+        self.assertEqual((dest / kit.RECEIVER).read_bytes(), b"receiver")
+        self.contents[kit.RECEIVER] = b"changed"
+        self.bundle()
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.invoke("export", "receiver", "--output", str(dest))
+        self.assertEqual((dest / kit.RECEIVER).read_bytes(), b"receiver")
+
+    def test_download_does_not_unpack_efi_or_discover_targets(self):
+        self.bundle()
+        with patch.object(kit, "acquire") as get, patch.object(kit, "_unpack") as unpack:
+            self.invoke("download", "--source", "https://example.invalid/system.xz")
+            self.assertEqual(get.call_args.args[:2], ("https://example.invalid/system.xz", self.root / kit.SYSTEM))
+            unpack.assert_not_called()
+
+    def test_publisher_records_only_stable_public_download_paths(self):
+        url = "https://example.invalid/os/system.simg.xz"
+        self.assertEqual(builder.published_url(url), url)
+        for bad in (url + "?query=1", "file:///tmp/my.xz", "https://name@example.invalid/a.xz"):
+            with self.assertRaises(ValueError):
+                builder.published_url(bad)
+
+    def test_interactive_usb_selects_one_confirmed_disk(self):
+        self.bundle()
+        disk = kit.recovery_usb.Disk("disk81", "USB", "demo", 40 << 30, ("port",))
+        with patch.object(kit.recovery_usb, "open_release") as opened, \
+                patch.object(kit.recovery_usb, "inventory", return_value=[disk]), \
+                patch.object(kit.recovery_usb, "deploy") as deploy, patch("builtins.input", side_effect=["1", "y"]):
+            release = opened.return_value.__enter__.return_value
+            release.metadata = dict(kind="rescue", image="repair.img", bytes=128, sha256="34" * 32)
+            self.invoke("usb", "repair", "--release", str(self.root), "--interactive")
+            deploy.assert_called_once_with(release, write=True, target=disk.name, confirm_id=disk.identity(release),
+                                           confirm_bytes=disk.capacity)
+            deploy.reset_mock()
+            with self.assertRaisesRegex(ValueError, "用途"):
+                self.invoke("usb", "install", "--release", str(self.root), "--interactive")
+            deploy.assert_not_called()
+
+    def test_wizard_reuses_explicit_storage_and_excludes_unavailable_transports(self):
+        self.info["transports"] = ["tcp"]
+        self.bundle()
+        disk = "512:1000215216:" + "12" * 32
+        with patch("builtins.input", side_effect=["2", "2", "1", "192.0.2.4", disk, "", "y"]), \
+                patch.object(kit, "_tcp") as tcp:
+            kit.run(self.archive, None)
+        args = tcp.call_args.args[0]
+        self.assertEqual((args.action, args.storage, args.transport, args.disk, args.yes),
+                         ("update", "nvme", "tcp", disk, True))
+
+    def test_user_cancellation_stops_before_any_transport(self):
+        with patch("builtins.input", side_effect=["4", "1", "1", "192.0.2.2", "disk", "", "n"]), \
+                patch.object(kit, "_tcp") as tcp:
+            self.info["transports"] = ["tcp"]
+            self.bundle()
+            with self.assertRaises(EOFError):
+                kit.run(self.archive, None)
+            tcp.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
-<title>Q8B 安装与恢复路线图</title>
+<title>QcomMacos 安装与恢复路线图</title>
 <style>
 :root {
   color-scheme: light;
@@ -370,10 +370,13 @@ dialog::backdrop { background: #0e214337; backdrop-filter: blur(3px) }
   #main.compact #path-picker { max-width: 125px }
   #main.compact #path-picker select { font-size: 12px; padding-left: 27px }
 }
+@media (max-width:440px) {
+  .brand b { display: none }
+  .brand h1 { border: 0; padding-left: 0 }
+}
 @media (max-width:365px) {
   .brand { gap: 6px }
   .brand h1 { font-size: 14px }
-  .brand b { font-size: 16px }
   .actions button.btn { font-size: 12px; padding-inline: 7px }
   .actions .search { width: 26px }
   #main.compact .legend .status { gap: 2px; font-size: 10px }
@@ -411,7 +414,7 @@ dialog::backdrop { background: #0e214337; backdrop-filter: blur(3px) }
 <body>
 <div id="app">
   <header>
-    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><b>Q8B</b><h1>安装与恢复路线图</h1></div>
+    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><b>QcomMacos</b><h1>安装与恢复路线图</h1></div>
     <nav class="nav" aria-label="视图">
       <button data-view="overview" aria-pressed="true"><i data-icon="map"></i>交付主线</button>
       <button data-view="tasks" aria-pressed="false"><i data-icon="tree"></i>任务依赖</button>
@@ -505,14 +508,14 @@ const references = {
   limit: ["固定容量影响面", "./storage-installation.md#固定容量如何影响-ufs"],
   update: ["启动确认与救援", "../README.md#常驻系统的启动确认与救援"],
   host: ["unixnu 现有接口", "../README.md#选择存储介质"],
-  rescue: ["USB Fastboot", "../README.md#q8b-usb-fastboot"],
+  rescue: ["USB Fastboot", "../README.md#qcommacos-usb-fastboot"],
   fabric: ["双介质有线安装", "./architecture.md#ufs-与-nvme-有线安装"],
   store: ["分区与升级边界", "../README.md#独占-ufs-的-gpt-v3"],
   daily: ["主力机路线图", "./roadmap.html"]
 };
 const groups = {
   baseline: {
-    title: "Q8B 启动基线", subtitle: "通用 ESP · 原生登录", icon: "chip", tone: "green", column: 0, row: 1,
+    title: "RadxaQ8B 启动基线", subtitle: "通用 ESP · 原生登录", icon: "chip", tone: "green", column: 0, row: 1,
     purpose: "复用 Q8B 上已经验证的启动、建账和交付能力。每项记录都限定了实际使用的介质与镜像。",
     basis: "真机基线 · 2027-01-01", note: "macOS 27.3（26C5035r），GPT v3。通用 ESP 已在单盘 SN530 真机冷启。128 GB UFS 已经由 9008 和常驻 Fastboot 安装并正式启动。双盘实测待验。",
     refs: ["common", "boot", "account", "nvme"]
@@ -532,7 +535,7 @@ const groups = {
   release: {
     title: "统一发布清单", subtitle: "同源系统 · 分段校验", icon: "box", tone: "blue", column: 1, row: 2,
     purpose: "一次构建生成可搬走的发行目录。离线大包、联网小包和驱动更新包共享系统内容、版本与兼容性描述。",
-    basis: "通用发布 · 2027-01-02", note: "独立安装 ZIP 约 153 MB。空盘另带 12.42 GB 压缩系统，主机从 263 帧中按需解码 2,099 个分片。三种 USB 介质和安装包使用同一版清单。",
+    basis: "QcomMacos Installer", note: "一个入口管理 USB-C、EDL、TCP4、三种维护盘和恢复出厂设置。System XZ 按需获取，内核和驱动可以单独更新。",
     refs: ["common", "build", "layout"]
   },
   rescue: {
@@ -568,7 +571,7 @@ const groups = {
   transport: {
     title: "通用写盘通道", subtitle: "TCP4 · EDL · USB Fastboot", icon: "plug", tone: "violet", column: 3, row: 2,
     purpose: "让有线传输与盘类型分别选择。离线和 TCP4 共用板端写入器，EDL 在主机执行同一套写入计划。",
-    basis: "双介质 TCP4 已通过 QEMU", note: "通用 V2 已在虚拟盘完成首装、更新和 EFI 修复。实机记录覆盖 SN530 旧版有线安装和原容量 UFS 线刷。两版 Firehose 打开桥接 NVMe 均报 50331650。直连 SSD 和原厂 UEFI 的 UFS TCP4 待验。",
+    basis: "双介质 TCP4 已通过 QEMU", note: "通用 V2 已在虚拟盘完成首装、更新、EFI 修复和重置交接。实机记录覆盖 SN530 旧版有线安装和原容量 UFS 线刷。两版 Firehose 打开桥接 NVMe 均报 50331650。直连 SSD 和原厂 UEFI 的 UFS TCP4 待验。",
     refs: ["wiring", "host", "fabric"]
   },
   updates: {
@@ -640,8 +643,8 @@ const tasks = [
     checks: ["由同一索引重建系统，17 个大段、263 个解码帧和 2,099 个传输片段与当前基线逐项一致。", "每个 FAT32 文件满足单文件上限，按需解码后校验摘要，损坏或截断时停止。", "同版更新仅携带索引和启动载荷也能复用原系统。"]
   },
   {
-    id: "portable-kit", group: "release", lane: 0, priority: 1, title: "独立通用安装包", needs: ["manifest"],
-    goal: "用同一份 qcom_macos-radxa_q8b-installer.zip 脱离源码树操作不同容量的 UFS 和 J3 NVMe。",
+    id: "portable-kit", group: "release", lane: 0, priority: 1, title: "QcomMacos Installer", needs: ["manifest"],
+    goal: "用同一份 QcomMacos-Installer.zip 脱离源码树操作不同容量的 UFS 和 J3 NVMe。",
     checks: ["交付主机程序、接收 EFI、启动载荷、系统索引与板端制卷程序。", "在干净 Linux 主机移开源码树和构建缓存后预演通过。", "缺安装 EFI、选择错误容量或混用系统时，在写盘前报告具体原因。"]
   },
   {
@@ -716,7 +719,7 @@ const tasks = [
   },
   {
     id: "media-tool", group: "media", lane: 0, priority: 2, title: "跨平台制作 U 盘", needs: ["first-login"],
-    goal: "在 Windows、Linux 和 macOS 上用 qcom_macos-radxa_q8b-recovery_usb_writer.zip 从 install/、rescue/ 或 minimal/ 制作安装盘、修复盘或联网盘。",
+    goal: "从 QcomMacos Installer 在 Windows、Linux 和 macOS 上制作完整盘、修复盘或联网盘。",
     checks: ["三种干净主机均能选择介质、预览目标与容量，完成写入和回读校验。", "离线盘完整携带恢复环境和系统，联网盘可以启动独立接收器。", "安装用户无需取得源码、编译缓存或自行运行 Mac 制卷工具。"]
   },
   {
@@ -912,7 +915,7 @@ const labels = {proven:"已验证", done:"已验收", ready:"可开始", working
 const engineering = {
   "limits": ["实现", "主机按原生扇区计算最后 LBA。固件、内核和日志按实盘派生 Data 与日志边界。EDL 的寻址范围由传输层限制。", "../scripts/lib/storage_geometry.py"],
   "edl": ["模拟盘", "UFS 与 NVMe 共用安装计划。已验证末扇区定位、同版 System 复用和保留 Data。制卷中断时维护操作保留原 EFI。V2 实板待验。", "../scripts/50-verify/test_storage_edl.py"],
-  "ufs-tcp": ["QEMU 通过，待实板", "4 KiB 虚拟块设备已跑通 V2 首装、更新与同版修复，Data 保持一致。还需在原厂 UEFI 核实 UFS 卡身份、写入与刷新、板端制卷及登录。", "./milestones.md#双介质通用安装包与动态分区"],
+  "ufs-tcp": ["QEMU 通过，待实板", "4 KiB 虚拟块设备通过 V2 首装、更新、同版修复和重置交接。还需在原厂 UEFI 核实 UFS 卡身份、写入与刷新、板端制卷及登录。", "./milestones.md#qcommacos-installer-统一交付"],
   "sahara-ram": ["待厂商物料", "高通 qdl 2.9.1 已在主机伪终端完成两阶段传输。十版公开固件中尚未找到 Q8B 专用无盘前级和映像映射。", "./milestones.md#sahara-主机互通"],
   "ram-fastboot": ["真机识盘", "原厂 UEFI 从已有 ESP 启动独立应用。USB SuperSpeed 已识别桥接 SN530，接收计划和 8 MiB 首片。QEMU 已写完 64 片 EFI 和双 GPT。", "./milestones.md#原生-usb-ram-fastboot"],
   "usb-install": ["UFS 已启动", "128 GB UFS 从 9008 经常驻 Fastboot 收齐 2099 片，板端完成 APFS 快速格式化和自动收尾。正式回执 observed=15。空白盘建账和 J3 直连待验。", "./milestones.md#ufs-正式-usb-c-线刷"],
@@ -921,23 +924,23 @@ const engineering = {
   "apfs-lab": ["真机", "256 MiB、513 MiB 的 RAM 文件制卷通过。随后在 SN530 真盘重建了 493.93 GB 的 APFS，核验模板和文件系统，重启后 FINISH 返回 0。", "./milestones.md#j3-的-apfs-快速格式化"],
   "template": ["真机", "SN530 恢复模板并只读复挂，核对目录、属主、权限、链接、ACL、扩展属性和摘要。装机版在新卷上完成建账，正式版回执 data=2、hdr=0。", "./milestones.md#sn530-新卷建账与登录"],
   "first-login": ["实盘重置", "装机版在设置助理创建 UID 501，注销后密码登录，1 MiB 样本的校验值、编号和权限一致。待实体 U 盘空盘安装后验证拔盘冷启登录。", "./milestones.md#sn530-新卷建账与登录"],
-  "manifest": ["统一发布", "release 同时生成 ZIP、压缩 System、通用接收器、重置程序和三种 USB 盘，清单绑定启动镜像与系统索引。", "../scripts/30-storage/build-storage-kit.py"],
+  "manifest": ["统一发布", "release 交付 Installer 和可复用的压缩 System。EFI、制盘程序和恢复环境随 Installer 提供，按需生成三种镜像。", "../scripts/30-storage/build-storage-kit.py"],
   "chunks": ["实现", "同一份 67,168 字节的 SYSTEM.IDX 定义 2,099 个分片。主机按需解码 64 MiB 的 XZ 帧，USB、EDL 与 TCP4 共用分片摘要。", "../scripts/lib/recovery_content.py"],
-  "portable-kit": ["主机预演", "同一 ZIP 在 macOS 和断网 Linux 容器中独立运行。空盘首装配套同版 XZ，更新与修复只需 ZIP。构建图可在缺少旧容量样本的检出中展开。", "../scripts/lib/storage_kit.py"],
+  "portable-kit": ["主机安装器", "153.2 MB 的 Installer 可在 macOS 和断网 Linux 独立运行。向导、命令行、三个 EFI 导出与制盘共用一份发布清单。", "../scripts/lib/storage_kit.py"],
   "data-window": ["实盘重置", "Q8B 在旧 PREPARED 中断后，仅更新事务页和必要的旧卷头，再把 Data 交给原生 newfs_apfs。制卷并封存了 120,588,288 块，外部空盘首装待验。", "./milestones.md#j3-的-apfs-快速格式化"],
   "local-install": ["QEMU", "全尺寸安装盘已在 EDK II 逐片写入并回读 2,099 片正式 System。用真实 513 MiB APFS 样本模拟制卷交接，重启后发布 EFI 和双 GPT。实物 U 盘冷启待验。", "./milestones.md#全尺寸离线安装与引导修复"],
   "repair": ["QEMU", "把模拟盘整个 512 MiB ESP 置零后，从全尺寸安装盘恢复，EFI 摘要与原件一致，System 和 APFS Data 全量比对通过。另测 512 B、4Kn 目标系统损坏时零写入。", "../scripts/50-verify/verify-qemu-release-media.py"],
-  "media-tool": ["宿主", "macOS 和只读离线 Linux 容器用同一制盘 ZIP 核验完整盘、修复盘和最小盘。模拟设备覆盖换盘、扩容、短写、刷新和回读异常。Windows 和实体写盘待验。", "../scripts/lib/recovery_usb.py"],
+  "media-tool": ["主机制盘", "macOS 从同一 ZIP 生成三种维护盘并复核，断网 Linux 生成的联网盘摘要相同。实体写入、Windows 和原厂 UEFI 冷启待验。", "../scripts/lib/installer_media.py"],
   "slot-migration": ["宿主", "固定 FAT 目录时间后，同版独立双槽 ESP、安装盘和修复盘中的启动镜像逐字节一致，三份 192 MiB 更新载荷一致。实机迁移前还需外部救援和设备身份验证。", "../scripts/lib/boot_slot_media.py"],
   "candidate": ["QEMU", "外部维护盘已将 B 槽写入并发布为候选，合计写入 192 MiB 和一个状态页。版本及摘要错配均零写入。", "../scripts/50-verify/verify-qemu-slot-update.py"],
   "receipt": ["QEMU", "8 次冷启覆盖单回执、错误 boot_id 和两份匹配回执。模拟用户态回执后，候选 B 晋升并持续启动。", "../scripts/50-verify/verify-qemu-slots.py"],
   "power-loss": ["QEMU", "三次试启动未确认后回到 A。已覆盖状态页撕裂、刷新失败和手动切换。实体断电与十次登录待验。", "../firmware/loader/boot_slots.c"],
   "installer-ui": ["实现", "新增双盘选择、分段进度和结果页。J3、UFS0 分别确认，结果页显示操作对象、状态与下一步。已有单盘虚拟键鼠操作记录，双盘交互待验。", "../firmware/recovery/menu.c"],
   "driver-update": ["QEMU", "通过外部 Recovery 更新 B 槽、试启动、配对回执、手动回退再冷启 A。系统、活动槽和 Data 逐字节核对。", "../firmware/recovery/slot_media.c"],
-  "tcp": ["QEMU 通过", "UFS 4096 B 与 NVMe 512 B 分别跑通首装 2,166 条、更新与修复各 2,165 条记录。错盘、错介质、制卷未完成与系统损坏均可识别。旧版 J3 的 512 B 和 4Kn 同时通过。", "./milestones.md#双介质通用安装包与动态分区"],
-  "cli": ["实现", "一次构建 release。install、update、repair 分别选择 --storage 和 --transport，layout 按实测几何预览 GPT。", "../scripts/lib/build_cli.py"],
+  "tcp": ["QEMU 通过", "UFS 4096 B 与 NVMe 512 B 分别完成首装 2,166 条，更新、修复、重置各 2,165 条记录。两类虚拟盘均拒绝从更新通道提交重置请求。", "./milestones.md#qcommacos-installer-统一交付"],
+  "cli": ["实现", "一次构建 release。安装器提供交互向导，install、update、repair 和 reset 接受 --storage 与 --transport。", "../scripts/lib/build_cli.py"],
   "geometry": ["主机与 QEMU", "UFS 样本共 67,108,877 个 4 KiB 块，备 GPT 位于 LBA 67,108,876。NVMe 六组几何完成 18 次 DarwinBoot 交权。双盘互换启动顺序时另一盘的 EFI 和日志摘要一致。", "./milestones.md#双介质通用安装包与动态分区"],
-  "transaction": ["TLA+ 通过", "StorageInstall 探索 11,172 个不同状态。首装按 System、交接页、EFI、备 GPT、主 GPT 提交。维护只写 EFI，保留未完成的制卷事务。", "../specs/tla/StorageInstall.tla"],
+  "transaction": ["TLA+ 通过", "StorageInstall 探索 14,056 个不同状态。首装提交 System、交接页、EFI、备 GPT 和主 GPT。更新与修复保持 Data，模式 4 独立提交重置请求。", "../specs/tla/StorageInstall.tla"],
   "identify": ["实现", "J3 检查控制器和 NSID，UFS 要求 LUN 0 路径、4 KiB 逻辑块及卡身份。换盘会使当前选择失效。", "../firmware/recovery/ufs_target.h"],
   "local-writer": ["实现", "Q8BMED03 单槽盘共用分片写入、板端 APFS 制卷和 EFI 修复。J3 与 UFS 使用各自的 GPT 标识、原生扇区和启动参数。", "../firmware/recovery/media.c"],
   "resume": ["离线安装", "首装重试逐片比对目标摘要，只读取缺失的源分片。外置盘 FINISH 核对同盘 READY、System 索引和首尾 12 MiB，菜单 2 可完整检查。", "../firmware/recovery/media.c"]
@@ -1875,7 +1878,7 @@ function download(filename, type, contents) {
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 function exportBrief() {
-  const lines = ["# Q8B 安装与恢复 · 本轮任务书", "", "基线为 2027-01-01 的 Q8B，macOS 27.3。任务按依赖顺序排列。", ""];
+  const lines = ["# QcomMacos 安装与恢复 · 本轮任务书", "", "基线为 2027-01-01 的 Q8B，macOS 27.3。任务按依赖顺序排列。", ""];
   for (const task of byRank.filter(t => included(t.id))) {
     const entry = plan.records[task.id] || blank();
     lines.push(`## ${task.title}`, "", `P${task.priority} · ${groupOf(task.id).title} · ${labels[taskState(task)]}`, "", task.goal, "");
@@ -1896,7 +1899,7 @@ function exportBrief() {
       lines.push("");
     }
   }
-  download("Q8B-本轮装机任务.md", "text/markdown;charset=utf-8", lines.join("\n"));
+  download("QcomMacos-本轮装机任务.md", "text/markdown;charset=utf-8", lines.join("\n"));
 }
 $("upload").onchange = async e => {
   const file = e.target.files[0];
@@ -1968,7 +1971,7 @@ const handlers = {
     setView("tasks");
   },
   brief: exportBrief,
-  download() { download("Q8B-安装与恢复计划.json","application/json",JSON.stringify(plan,null,2)+"\n"); },
+  download() { download("QcomMacos-安装与恢复计划.json","application/json",JSON.stringify(plan,null,2)+"\n"); },
   import() { $("upload").click(); },
   dismiss() { modal.close(); }
 };

@@ -4,7 +4,7 @@
 enum {
     SECTOR = 512, CLUSTER_SECTORS = 8, CLUSTER_BYTES = SECTOR * CLUSTER_SECTORS,
     RESERVED = 32, FAT_SECTORS = 1024, DATA_SECTOR = RESERVED + 2 * FAT_SECTORS,
-    SECTORS = Q8B_SLOT_ESP_BYTES / SECTOR,
+    SECTORS = QCOM_MACOS_SLOT_ESP_BYTES / SECTOR,
     CLUSTER_LIMIT = 2 + (SECTORS - DATA_SECTOR) / CLUSTER_SECTORS,
     FAT_WINDOW = 32, WINDOW_ENTRIES = FAT_WINDOW * SECTOR / 4,
     FAT_MASK = 0x0fffffff, EOC = 0x0ffffff8,
@@ -12,12 +12,12 @@ enum {
     MAX_DIRS = 128, WALK_READS = 256
 };
 
-_Static_assert((unsigned)Q8B_SLOT_PAGE_BYTES == CLUSTER_BYTES, "one cluster per state page");
-_Static_assert(Q8B_SLOT_PAYLOAD_BYTES % CLUSTER_BYTES == 0, "whole payload clusters");
+_Static_assert((unsigned)QCOM_MACOS_SLOT_PAGE_BYTES == CLUSTER_BYTES, "one cluster per state page");
+_Static_assert(QCOM_MACOS_SLOT_PAYLOAD_BYTES % CLUSTER_BYTES == 0, "whole payload clusters");
 _Static_assert(DATA_SECTOR % CLUSTER_SECTORS == 0, "aligned data area");
-_Static_assert(sizeof(((struct q8b_slot_extent_work *)0)->fat) == FAT_WINDOW * SECTOR,
+_Static_assert(sizeof(((struct qcom_macos_slot_extent_work *)0)->fat) == FAT_WINDOW * SECTOR,
                "FAT read window");
-_Static_assert(sizeof(((struct q8b_slot_extent_work *)0)->claimed) * 8 >= CLUSTER_LIMIT,
+_Static_assert(sizeof(((struct qcom_macos_slot_extent_work *)0)->claimed) * 8 >= CLUSTER_LIMIT,
                "one bit per data cluster");
 
 struct directory {
@@ -25,9 +25,9 @@ struct directory {
 };
 
 struct scan {
-    q8b_slot_read_sectors read;
+    qcom_macos_slot_read_sectors read;
     void *ctx;
-    struct q8b_slot_extent_work *work;
+    struct qcom_macos_slot_extent_work *work;
     uint32_t cached_sector, reads_left;
     struct directory dirs[MAX_DIRS];
     unsigned dir_count;
@@ -231,7 +231,7 @@ static int add_entry(struct scan *s, uint32_t dir, const uint16_t *name, unsigne
     } else if (dir == s->q8b) {
         for (unsigned i = 0; i < 4; ++i) {
             if (!equal(name, names[i], sizeof names[i])) continue;
-            uint32_t size = i < 2 ? Q8B_SLOT_PAGE_BYTES : Q8B_SLOT_PAYLOAD_BYTES;
+            uint32_t size = i < 2 ? QCOM_MACOS_SLOT_PAGE_BYTES : QCOM_MACOS_SLOT_PAYLOAD_BYTES;
             if ((attr & (DIRECTORY | READ_ONLY)) || bytes != size || !valid_cluster(first) ||
                 size / CLUSTER_BYTES > CLUSTER_LIMIT - first) return 0;
             s->first[i] = first;
@@ -295,7 +295,7 @@ static int directory(struct scan *s, const struct directory *dir) {
 static int allocation(const struct scan *s, uint32_t cluster, uint32_t next) {
     int owned = (s->work->claimed[cluster / 8] >> (cluster % 8)) & 1;
     for (unsigned i = 0; i < 4; ++i) {
-        uint32_t count = i < 2 ? 1 : Q8B_SLOT_PAYLOAD_BYTES / CLUSTER_BYTES;
+        uint32_t count = i < 2 ? 1 : QCOM_MACOS_SLOT_PAYLOAD_BYTES / CLUSTER_BYTES;
         uint32_t end = s->first[i] + count;
         if (cluster < s->first[i] || cluster >= end) {
             /* Check incoming edges against the mirrored snapshot itself. */
@@ -326,11 +326,11 @@ static int verify_fats(struct scan *s) {
     return 1;
 }
 
-int q8b_slot_extents_probe(q8b_slot_read_sectors read, void *ctx, uint64_t esp_bytes,
-                           struct q8b_slot_extent_work *work, struct q8b_slot_extents *out) {
+int qcom_macos_slot_extents_probe(qcom_macos_slot_read_sectors read, void *ctx, uint64_t esp_bytes,
+                           struct qcom_macos_slot_extent_work *work, struct qcom_macos_slot_extents *out) {
     if (!out) return 0;
-    *out = (struct q8b_slot_extents){0};
-    if (!read || !work || esp_bytes != Q8B_SLOT_ESP_BYTES) return 0;
+    *out = (struct qcom_macos_slot_extents){0};
+    if (!read || !work || esp_bytes != QCOM_MACOS_SLOT_ESP_BYTES) return 0;
     struct scan s = {.read = read, .ctx = ctx, .work = work, .reads_left = WALK_READS};
     if (!boot_sector(&s)) return 0;
     __builtin_memset(work->claimed, 0, sizeof work->claimed);

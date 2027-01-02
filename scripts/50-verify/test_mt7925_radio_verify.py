@@ -37,8 +37,8 @@ TRIAL = dict(tag=TAG, profile="data-resume", boot_args=ARGS, ram_trial="setup", 
              store_generation=1, store_before="a"*64, store_after="a"*64, esp_before="b"*64, esp_after="c"*64,
              seed_identity="d"*64, sha256="e"*64, kernel_sha256="f"*64, base_sha256="1"*64,
              loader_sha256="2"*64, addon_sha256="3"*64, trustcache="4"*64, vroot="5"*64)
-HOST = (f"Q8B {TAG} Q8B_BLE_PEER READY\nQ8B {TAG} Q8B_BLE_PEER READ\n"
-        f"Q8B {TAG} Q8B_BLE_PEER PASS\nQ8B {TAG} EXIT 0\n").encode()
+HOST = (f"Q8B {TAG} QCOM_MACOS_BLE_PEER READY\nQ8B {TAG} QCOM_MACOS_BLE_PEER READ\n"
+        f"Q8B {TAG} QCOM_MACOS_BLE_PEER PASS\nQ8B {TAG} EXIT 0\n").encode()
 BOOT_MESSAGES = """exec: pid 1 launchd
 pid 1 kern.initproc_spawned=1
 exec: pid 2 xpcproxy
@@ -48,8 +48,8 @@ exec: pid 2 xpcproxy
 exit: pid 3 apfs_boot_util status 0
 exit: pid 4 apfs_boot_util status 0
 owner Data: GPU addon 14 files, 14 written, 0 same, 0 failed (0); GPUBundles stage 5, status 0, protected 41 (0)
-exec: pid 211 q8b-metal-test
-[   13.100000]: Q8BEthernet: registered=1
+exec: pid 211 QcomMacosMetal
+[   13.100000]: QcomMacosEthernet: registered=1
 [   13.200000]: [q8b-radio] stage=1 rc=0
 [   16.210000]: [q8b-mtdma] pool ready pages=256 page_size=16384
 [   16.300000]: [q8b-radio] stage=4 rc=0
@@ -67,7 +67,7 @@ exec: pid 211 q8b-metal-test
 [   17.850000]: [q8b-wifi] W4 pass: station ready (MAC, domain, power), scanning from the tick
 [   17.860000]: [q8b-wifi] W6 interface attached (link down until a network is joined)
 [   17.870000]: [q8b-radio] stage=7 rc=0
-[   38.000000]: exec: pid 303 q8b-radio
+[   38.000000]: exec: pid 303 QcomMacosRadio
 [   38.100000]: [q8b-helper] pid=303 [q8b-bt] helper=1
 [   38.170000]: [q8b-helper] pid=303 [q8b-net] stage=link dhcp=0 ipv4=0 dns=0 timeout=0 online=0
 [   38.180000]: [q8b-helper] pid=303 [q8b-btusb] interfaces=7 matches=1 valid=1
@@ -83,7 +83,7 @@ SCAN = """[   48.210000]: [q8b-helper] pid=303 [q8b-btusb] stage=scan rc=-2 even
 JOIN = """[   51.300000]: [q8b-wifi] W5 joining ch 36 rssi -42
 [   51.350000]: [q8b-wifi] W5 associated, 4-way handshake
 [   51.480000]: [q8b-wifi] W5 associated ch 36 protected 1
-[   51.500000]: Q8BEthernet: link=1 ok=1
+[   51.500000]: QcomMacosEthernet: link=1 ok=1
 [   51.700000]: [q8b-wifi] W6 Wi-Fi TX and RX active
 """
 ONLINE = "[   59.100000]: [q8b-helper] pid=303 [q8b-net] stage=online dhcp=1 ipv4=1 dns=1 http=200 content=1 tx=106 rx=374 online=1\n"
@@ -94,7 +94,7 @@ def messages(*, peer=True, online=True, extra=""):
     firmware = f"[   48.200000]: [q8b-helper] pid=303 [q8b-btusb] {FIRMWARE}\n"
     exit_code = "0" if peer else "0x300"
     return (BOOT_MESSAGES + firmware + (PEER if peer else SCAN) + extra + (JOIN + ONLINE if online else "")
-            + f"[  110.500000]: exit: pid 303 q8b-radio status {exit_code}\n")
+            + f"[  110.500000]: exit: pid 303 QcomMacosRadio status {exit_code}\n")
 
 
 def radio_row(seconds, online=True):
@@ -241,7 +241,7 @@ class RadioReplayTests(unittest.TestCase):
     def test_final_link_down_requires_complete_dma_shutdown_after_last_live_slot(self):
         ending = ("[  131.100000]: [q8b-pcie] master=0 ok=1\n"
                   "[  131.110000]: [q8b-mtmcu] stop shutdown drv=1 idle=1 reset=1 masterOff=1\n"
-                  "[  131.120000]: Q8BEthernet: link=0 ok=1\n"
+                  "[  131.120000]: QcomMacosEthernet: link=0 ok=1\n"
                   "[  131.130000]: [q8b-radio] stopped=1 chip=1 dma=1\n"
                   "[  131.140000]: [q8b-radio] stage=8 rc=0\n")
         stopped = {60: slot(60).replace("stage=7", "stage=8")}
@@ -321,7 +321,7 @@ class RadioReplayTests(unittest.TestCase):
                          ("exit: pid 303", "exit: pid 302"), ("110.500000", "200.500000"),
                          ("[q8b-helper] pid=303 [q8b-bt] rc=", "[q8b-bt] rc="),
                          ("[q8b-bt] helper=1", "[q8b-bt] helper=0"), ("48.210000", "47.110000"),
-                         ("q8b-radio status 0", "q8b-radio status 0x300")):
+                         ("QcomMacosRadio status 0", "QcomMacosRadio status 0x300")):
             with self.subTest(old=old):
                 window(self.path, messages().replace(old, new, 1))
                 self.check("scan")

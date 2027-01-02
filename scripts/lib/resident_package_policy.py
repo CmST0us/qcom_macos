@@ -17,56 +17,56 @@ NVME_ARG = "q8b-nvme=1"
 NVME_SUFFIX = b" q8b-rtc=0x0000000000000000 q8b-nsid=0x00000000 q8b-boot=0x0000000000000000"
 NVME_MARKERS = (b"Q8B NVMe layout v3", b"q8b-nvme\0", b"q8b-nsid\0", b"[q8b-nvme-pcie] ASM1182")
 
-BOOTLOG_JOB = "org.unixnu.q8b.bootlog"
-BOOTLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-bootlog"
+BOOTLOG_JOB = "org.unixnu.QcomMacos.bootlog"
+BOOTLOG_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosBoot"
 BOOTLOG_FILES = {
     BOOTLOG_PROGRAM.encode(), f"Library/LaunchDaemons/{BOOTLOG_JOB}.plist".encode(),
 }
-ACCOUNT_JOB = "org.unixnu.q8b.account"
-ACCOUNT_PROGRAM = "Library/PrivilegedHelperTools/q8b-account"
+ACCOUNT_JOB = "org.unixnu.QcomMacos.account"
+ACCOUNT_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosUser"
 ACCOUNT_FILES = {
     ACCOUNT_PROGRAM.encode(), f"Library/LaunchDaemons/{ACCOUNT_JOB}.plist".encode(),
 }
-LOGINLOG_JOB = "org.unixnu.q8b.loginlog"
-LOGINLOG_PROGRAM = "Library/PrivilegedHelperTools/q8b-loginlog"
+LOGINLOG_JOB = "org.unixnu.QcomMacos.loginlog"
+LOGINLOG_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosLogin"
 LOGINLOG_FILES = {
     LOGINLOG_PROGRAM.encode(), f"Library/LaunchDaemons/{LOGINLOG_JOB}.plist".encode(),
 }
-AUDIO_BUNDLE = "Library/Audio/Plug-Ins/HAL/Q8BAudio.driver"
+AUDIO_BUNDLE = "Library/Audio/Plug-Ins/HAL/RadxaQ8BAudio.driver"
 AUDIO_CONTENTS = AUDIO_BUNDLE.encode() + b"/Contents/"
-AUDIO_PROGRAM = AUDIO_CONTENTS + b"MacOS/Q8BAudio"
+AUDIO_PROGRAM = AUDIO_CONTENTS + b"MacOS/RadxaQ8BAudio"
 AUDIO_FILES = {
     AUDIO_PROGRAM: 0o755,
     AUDIO_CONTENTS + b"Info.plist": 0o644,
     AUDIO_CONTENTS + b"_CodeSignature/CodeResources": 0o644,
 }
-NVME_LOAD_ID = "org.unixnu.q8b.io"
-NVME_LOAD_PROGRAM = "Library/PrivilegedHelperTools/q8b-io"
+NVME_LOAD_ID = "org.unixnu.QcomMacos.io"
+NVME_LOAD_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosIO"
 COMMISSIONING_AUDIO_FILES = AUDIO_FILES | {NVME_LOAD_PROGRAM.encode(): 0o755}
-AUDIO_FACTORY = "Q8BAudioFactory"
+AUDIO_FACTORY = "RadxaQ8BAudioFactory"
 AUDIO_FACTORY_UUID = "7D6CF329-46EA-4C19-92F7-A644F1925D2F"
 AUDIO_TYPE_UUID = "443ABAB8-E7B3-491A-B985-BEB9187030DB"  # kAudioServerPlugInTypeUUID
 AUDIO_INFO = dict(
-    CFBundleIdentifier="org.unixnu.q8b.audio", CFBundleName="Q8BAudio", CFBundleExecutable="Q8BAudio",
+    CFBundleIdentifier="org.unixnu.RadxaQ8B.audio", CFBundleName="RadxaQ8BAudio", CFBundleExecutable="RadxaQ8BAudio",
     CFBundlePackageType="BNDL", CFBundleInfoDictionaryVersion="6.0", CFBundleDevelopmentRegion="en",
     CFBundleVersion="1", CFBundleShortVersionString="1.0", CFBundleSupportedPlatforms=["MacOSX"],
     LSMinimumSystemVersion="27.0", CFPlugInFactories={AUDIO_FACTORY_UUID: AUDIO_FACTORY},
     CFPlugInTypes={AUDIO_TYPE_UUID: [AUDIO_FACTORY_UUID]},
-    AudioServerPlugIn_IOKitUserClients=["Q8BAudioUserClient"],
+    AudioServerPlugIn_IOKitUserClients=["RadxaQ8BAudioUserClient"],
 )
-METAL_TEST_JOB = "com.q8b.metal-test"
-METAL_TEST_PROGRAM = "Library/PrivilegedHelperTools/q8b-metal-test"
-NATIVE_PROBE_MARKERS = (b"q8b_adreno_compute", b"q8b_adreno_vertex", b"q8b_adreno_fragment",
+METAL_TEST_JOB = "org.unixnu.QcomMacos.metal-test"
+METAL_TEST_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosMetal"
+NATIVE_PROBE_MARKERS = (b"radxa_q8b_adreno_compute", b"radxa_q8b_adreno_vertex", b"radxa_q8b_adreno_fragment",
                         b"_MTLCopyAllDevices", b"registryID", b"Adreno 690")
 METAL_TEST_FILES = {
     METAL_TEST_PROGRAM.encode(), f"Library/LaunchDaemons/{METAL_TEST_JOB}.plist".encode(),
 }
-MOTION_JOB = "org.unixnu.q8b.motion"
-MOTION_PROGRAM = "Library/PrivilegedHelperTools/q8b-motion"
+MOTION_JOB = "org.unixnu.QcomMacos.motion"
+MOTION_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosMotion"
 MOTION_FILES = {MOTION_PROGRAM.encode(), f"Library/LaunchAgents/{MOTION_JOB}.plist".encode()}
-RADIO_JOB = "org.unixnu.q8b.radio"
-NETWORK_JOB = "org.unixnu.q8b.network"
-NETWORK_PROGRAM = "Library/PrivilegedHelperTools/q8b-network"
+RADIO_JOB = "org.unixnu.QcomMacos.radio"
+NETWORK_JOB = "org.unixnu.QcomMacos.network"
+NETWORK_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosNet"
 NETWORK_FILES = {
     NETWORK_PROGRAM.encode(): 0o755,
     f"Library/LaunchDaemons/{NETWORK_JOB}.plist".encode(): 0o644,
@@ -75,8 +75,8 @@ NETWORK_ARGS = ("q8b-radio=1", "q8b-wlan=1", "q8b-lan=1", "awdl=1")
 NETWORK_KEYS = {word.partition("=")[0] for word in NETWORK_ARGS}
 BLUETOOTH_ARGS = ("bt-transport-override=1", "no-lc=1")
 BLUETOOTH_KEYS = {word.partition("=")[0] for word in BLUETOOTH_ARGS}
-VIDEO_JOB = "org.unixnu.q8b.video"
-VIDEO_PROGRAM = "Library/PrivilegedHelperTools/q8b-video"
+VIDEO_JOB = "org.unixnu.QcomMacos.video"
+VIDEO_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosVideo"
 VIDEO_FILES = {VIDEO_PROGRAM.encode(), f"Library/LaunchDaemons/{VIDEO_JOB}.plist".encode()}
 VIDEO_1080P = dict(video_test=True, video_height=1080, video_resume=True)
 VIDEO_4K60 = dict(video_test=True, video_height=2160, video_resume=True, video_frames=600, video_fps=60)
@@ -88,7 +88,7 @@ VIDEO_ARGUMENTS = {
     VIDEO_4K60_SUFFIX: ("--4k60", "--resume"),
     VIDEO_HDR10_SUFFIX: ("--4k60", "--hdr10", "--resume"),
 }
-RADIO_PROGRAM = "Library/PrivilegedHelperTools/q8b-radio"
+RADIO_PROGRAM = "Library/PrivilegedHelperTools/QcomMacosRadio"
 RADIO_FILES = {RADIO_PROGRAM.encode(), f"Library/LaunchDaemons/{RADIO_JOB}.plist".encode()}
 RADIO_H4_TYPE0 = b"lib/QcaBTType0.dylib"
 RADIO_H4_BLUETOOL = b"sbin/BlueTool"
@@ -102,10 +102,10 @@ RADIO_H4_FILES = {
 DIAGNOSTIC_FILES = BOOTLOG_FILES | ACCOUNT_FILES | LOGINLOG_FILES | METAL_TEST_FILES | MOTION_FILES | RADIO_FILES | VIDEO_FILES
 
 MOUNT_PROGRAM = b"bootshim/apfs_boot_util"
-RENDER_JOB = "org.unixnu.q8b.renderd"
+RENDER_JOB = "org.unixnu.QcomMacos.renderd"
 RENDER_PLIST = f"Library/LaunchDaemons/{RENDER_JOB}.plist".encode()
 METAL_CONTENTS = b"GPUBundles/XnuCpuMetal.bundle/Contents/"
-RENDER_PROGRAM = METAL_CONTENTS + b"Helpers/q8b-renderd"
+RENDER_PROGRAM = METAL_CONTENTS + b"Helpers/QcomMacosRender"
 RENDER_BACKEND = METAL_CONTENTS + b"Frameworks/libxnu_renderer.dylib"
 LAVAPIPE_DRIVER = METAL_CONTENTS + b"Frameworks/libvulkan_lvp.dylib"
 TURNIP_DRIVER = METAL_CONTENTS + b"Frameworks/libvulkan_freedreno.dylib"
@@ -327,18 +327,18 @@ def validate_kernel(kernel: bytes, *, usb_host=False, gpu_mode=0, dpu_mode=0, vi
     if (type(gpu_mode) is not int or gpu_mode not in RESIDENT_PROFILES.values()
             or (b"[q8b-gpu]" in kernel) != (gpu_mode == 4)):
         raise SystemExit("Resident profile and Adreno kernel marker [q8b-gpu] do not match")
-    if usb_host and (b"Q8BUsbXhci" not in kernel or b"[q8b-usb]" not in kernel):
+    if usb_host and (b"RadxaQ8BUsbXhci" not in kernel or b"[q8b-usb]" not in kernel):
         raise SystemExit("Rebuild data-kernel with Q8B USB host support")
     if gpu_mode == 4:
         if not legacy and (b"Q8BINIT2" in kernel or b"SHNGDATA" in kernel):
             raise SystemExit("Native APFS kernel contains legacy Data overlay markers")
         storage = (b"data-init-empty",) if legacy else (b"Q8B UFS layout v3", b"Q8B native APFS Data")
-        metal = (b"NativeAdrenoMetal", b"Q8BAdrenoClient", *storage)
+        metal = (b"NativeAdrenoMetal", b"RadxaQ8BAdrenoClient", *storage)
     else:
-        metal = (b"Q8BSoftwareMetal",)
+        metal = (b"QcomMacosSoftwareMetal",)
     validate_dpu_kernel(kernel, dpu_mode)
     dpu = (b"vmm-hide",) if dpu_mode else ()
-    for marker in (b"[q8b-gop]", b"NativeLegacyDisplay", b"Q8BEthernet", b"q8b-hid", b"aks-keybag", *metal, *dpu):
+    for marker in (b"[q8b-gop]", b"NativeLegacyDisplay", b"QcomMacosEthernet", b"q8b-hid", b"aks-keybag", *metal, *dpu):
         if marker not in kernel:
             raise SystemExit(f"Missing resident graphics kernel marker {marker.decode()}")
 
@@ -373,8 +373,8 @@ def validate_radio_kernel(kernel: bytes, *, wlan=False, h4=False, lan=False):
                 b"WIFI_MT7925_PATCH_MCU_1_1_hdr.bin", b"WIFI_RAM_CODE_MT7925_1_1.bin")
     if any(marker not in kernel for marker in required):
         raise SystemExit("Rebuild radio-kernel with [q8b-radio] support, PCIe, WFDMA and both firmware images")
-    if wlan and b"Q8BWifiInterface" not in kernel:
-        raise SystemExit("WLAN_PROBE=1 requires an radio-kernel with Q8BWifiInterface")
+    if wlan and b"QcomMacosWifiInterface" not in kernel:
+        raise SystemExit("WLAN_PROBE=1 requires an radio-kernel with QcomMacosWifiInterface")
     if lan and b"[q8b-lan] bridge=" not in kernel:
         raise SystemExit("LAN_PROBE=1 requires an radio-kernel with [q8b-lan] bridge= support")
     if h4:
@@ -382,7 +382,7 @@ def validate_radio_kernel(kernel: bytes, *, wlan=False, h4=False, lan=False):
 
 
 def radio_trial(trial):
-    """Bind the radio selector and the owner of Q8BEthernet before launch or replay."""
+    """Bind the radio selector and the owner of QcomMacosEthernet before launch or replay."""
     words = trial["boot_args"].split()
     keys = {word.partition("=")[0] for word in words}
     enabled = trial.get("radio_test", False)
@@ -731,12 +731,12 @@ def _check_audio(entries):
     _, plist = entries.pop(AUDIO_CONTENTS + b"Info.plist")
     _, resources = entries.pop(AUDIO_CONTENTS + b"_CodeSignature/CodeResources")
     _, plugin = entries.pop(AUDIO_PROGRAM)
-    if _load_plist(plist, "Q8BAudio") != AUDIO_INFO:
-        raise SystemExit("Unexpected Q8BAudio HAL registration")
+    if _load_plist(plist, "RadxaQ8BAudio") != AUDIO_INFO:
+        raise SystemExit("Unexpected RadxaQ8BAudio HAL registration")
     end, limit, signature, symtab = _probe_commands(plugin, filetype=8)
     digest = _probe_cdhash(plugin, AUDIO_INFO["CFBundleIdentifier"], signature, limit, bundle=(plist, resources))
     if not _has_external_symbol(plugin, symtab, end, limit, f"_{AUDIO_FACTORY}\0".encode(), defined=True):
-        raise SystemExit(f"Q8BAudio HAL must export {AUDIO_FACTORY}")
+        raise SystemExit(f"RadxaQ8BAudio HAL must export {AUDIO_FACTORY}")
     return digest
 
 
@@ -744,7 +744,7 @@ def _check_nvme_load(entries):
     _, binary = entries.pop(NVME_LOAD_PROGRAM.encode())
     start, limit, signature, _ = _probe_commands(binary)
     if not re.search(rb"\bQ8B-NVME-LOAD-1\b", binary[start:limit]):
-        raise SystemExit("Missing Q8B-NVME-LOAD-1 in the signed q8b-io executable")
+        raise SystemExit("Missing Q8B-NVME-LOAD-1 in the signed QcomMacosIO executable")
     return _probe_cdhash(binary, NVME_LOAD_ID, signature, limit)
 
 
@@ -770,7 +770,7 @@ def _check_radio_h4(entries):
     start, limit, signature, _ = _probe_commands(bluetool, filetype=2)
     if b"kern.q8b_bt_h4_ready\0" not in bluetool[start:limit]:
         raise SystemExit("Rebuild radio-runtime: BlueTool is missing kern.q8b_bt_h4_ready")
-    tool_hash = _probe_cdhash(bluetool, "org.unixnu.q8b.BlueTool", signature, limit,
+    tool_hash = _probe_cdhash(bluetool, "org.unixnu.QcomMacos.BlueTool", signature, limit,
                               entitlements={"com.apple.private.security.no-container": True})
     _, limit, signature, _ = _probe_commands(daemon, filetype=2, required_dylib=RADIO_H4_DYLIB)
     daemon_hash = _probe_cdhash(daemon, "com.apple.bluetoothd", signature, limit, entitlements="preserve")
@@ -836,7 +836,7 @@ def _check_renderer(files, entries, *, activation, turnip=False):
                     KeepAlive=True, ProcessType="Interactive", ThrottleInterval=5,
                     ProgramArguments=["/Library/" + RENDER_PROGRAM.decode()])
     if activation:
-        expected["EnvironmentVariables"] = {"Q8B_TRIAL_CACHE": "1"}
+        expected["EnvironmentVariables"] = {"QCOM_MACOS_TRIAL_CACHE": "1"}
     if (job != expected or job["RunAtLoad"] is not True or job["KeepAlive"] is not True
             or type(job["ThrottleInterval"]) is not int):
         raise SystemExit("Unexpected renderd launchd job")
@@ -852,7 +852,7 @@ def _check_mount_helper(entries, trust, *, dpu_mode, usb_bt=False, preload=False
     # The mount helper belongs exclusively to module four, before the Metal module.
     _, mount = entries.pop(MOUNT_PROGRAM)
     body_start, limit, signature, _ = _probe_commands(mount)
-    mount_hash = _probe_cdhash(mount, "org.unixnu.q8b.apfs_boot_util", signature, limit)
+    mount_hash = _probe_cdhash(mount, "org.unixnu.QcomMacos.apfs_boot_util", signature, limit)
     if len(trust) < 24:
         raise SystemExit("Missing M5 trust modules")
     total, first, second, third, start, end = struct.unpack_from("<6I", trust)
@@ -877,7 +877,7 @@ def _check_mount_helper(entries, trust, *, dpu_mode, usb_bt=False, preload=False
 def _check_adreno_binaries(files, entries, gpu_mode):
     contents = NATIVE_CONTENTS if gpu_mode == 4 else METAL_CONTENTS
     name = "NativeAdrenoMetal" if gpu_mode == 4 else "XnuCpuMetal"
-    label = "org.unixnu.q8b.NativeAdrenoMetal" if gpu_mode == 4 else "org.xnulinux.XnuCpuMetal"
+    label = "org.unixnu.QcomMacos.NativeAdrenoMetal" if gpu_mode == 4 else "org.xnulinux.XnuCpuMetal"
     _, plist = entries.pop(contents + b"Info.plist")
     _, resources = entries.pop(contents + b"_CodeSignature/CodeResources")
     info = _load_plist(plist, "Metal bundle")
@@ -950,7 +950,7 @@ def validate_sidecars(addon: bytes, trust: bytes, *, activation=False, login=Fal
     if commissioning_login and not commissioning_lan:
         raise SystemExit("Login diagnostics require the NVMe commissioning profile")
     if type(commissioning_audio) is not bool or (commissioning_audio and not commissioning_login):
-        raise SystemExit("Q8BAudio requires the NVMe login commissioning profile")
+        raise SystemExit("RadxaQ8BAudio requires the NVMe login commissioning profile")
     if commissioning_lan:
         if not (resident and gpu_mode == 4 and h4_userland and lan) or motion or video or usb_bt:
             raise SystemExit("NVMe wired commissioning requires the resident radio H4 profile")

@@ -14,7 +14,7 @@ if [ ! -f "$SRC" ]; then
   die "未找到 ${SRC}。请先执行 ./third_party/UniXNU/scripts/build-darwinboot.sh 或传 --rebuild"
 fi
 
-"${Q8B_PYTHON:-python3}" -I -B - "$SCRIPTS_DIR/lib" "$SRC" "$OUT_FW" <<'PY'
+"${QCOM_MACOS_PYTHON:-python3}" -I -B - "$SCRIPTS_DIR/lib" "$SRC" "$OUT_FW" <<'PY'
 import hashlib
 from pathlib import Path
 import shutil

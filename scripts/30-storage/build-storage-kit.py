@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish the portable Q8B installation kit from a universal ESP and immutable System."""
+"""Publish the QcomMacos Installer and its reusable System media."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,6 @@ import json
 import lzma
 from pathlib import Path
 import runpy
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -19,11 +18,13 @@ LIB = ROOT / "scripts/lib"
 sys.path[:0] = [str(LIB), str(Path(__file__).resolve().parent)]
 from artifact_publish import add_zip_file, media_writer, publication, write_receipt
 from install_boot import build_handoff
+from installer_source import published_url
 from mk_esp_image import sha256_file
 from nvme_install import _check_inputs, _revision
 from recovery_content import INDEX
-from recovery_usb import SYSTEM_INDEX, UNIVERSAL_TARGET
-from release_names import RECOVERY_IMAGES, USB_WRITER, previous_names
+from recovery_media import check_runtime
+from recovery_usb import SYSTEM_INDEX, WIRED_UFS_MARKERS
+from release_names import BOARD, PRODUCT, RECOVERY_EFI, previous_names
 from shngroot import IMAGE_SHA256
 import storage_kit as kit
 from ufs_layout import ARCHIVE, LAYOUT_VERSION, LOADER, TOOL_PINS
@@ -32,40 +33,28 @@ LICENSES = ("third_party/UniXNU/LICENSE", "third_party/UniXNU/drivers/DarwinBoot
             "third_party/lz4/lib/LICENSE")
 
 
-def recovery_receipts(directory, esp_digest):
-    """Bind the separately downloadable USB images to the same EFI and System."""
-    writer = directory / USB_WRITER
-    records = {writer.name: {"sha256": sha256_file(writer), "bytes": writer.stat().st_size}}
-    for kind, image in RECOVERY_IMAGES.items():
-        receipt = json.loads((directory / kind / "release.json").read_bytes())
-        if (receipt["kind"] != kind or receipt["image"] != image or receipt["installation_target"] != UNIVERSAL_TARGET
-                or receipt["layout_version"] != LAYOUT_VERSION or receipt["system_build"] != "26C5035r"
-                or (kind == "install" and receipt["data_mode"] != "on-board")):
-            raise ValueError(f"Unexpected Recovery target: {kind}")
-        if kind != "minimal" and (receipt["boot_sha256"] != esp_digest
-                                  or receipt["system_index_sha256"] != SYSTEM_INDEX
-                                  or receipt["system_sha256"] != IMAGE_SHA256):
-            raise ValueError(f"Recovery {kind} uses a different boot image or System")
-        records[f"{kind}/{image}"] = {key: receipt[key] for key in ("sha256", "bytes")}
-    return records
-
-
 def publish(args, staged):
     installer = runpy.run_path(str(ROOT / "scripts/40-deploy/install-nvme.py"))
     revisions = installer["verify_media"](args.system, args.esp, full_hash=False)
     recovery = importlib.import_module("build-recovery-media")
     if not recovery.supports_ufs_esp(args.esp):
         raise ValueError("Build the universal GPT v3 boot image with automatic disk selection")
-    payload = {"esp.img": args.esp, "esp.json": args.esp.with_suffix(".json"), kit.RECEIVER: args.receiver}
+    payload = {"esp.img": args.esp, "esp.json": args.esp.with_suffix(".json"),
+               kit.RECEIVER: args.receiver, RECOVERY_EFI: args.menu}
     modules = kit.MODULES
     transports = ["tcp"]
     if args.loader:
         payload.update({ARCHIVE: ROOT / "docker/vendor" / ARCHIVE, LOADER: args.loader})
         modules += kit.USB_MODULES
         transports.extend(("edl", "cable"))
-    revisions.update({path: _revision(path) for path in (*payload.values(), args.recovery)})
+    revisions.update({path: _revision(path) for path in (*payload.values(), args.recovery, args.runtime)})
+    runtime = json.loads(args.runtime.read_bytes())
+    check_runtime(runtime)
+    menu = args.menu.read_bytes()
+    if not menu.startswith(b"MZ") or not all(marker in menu for marker in WIRED_UFS_MARKERS):
+        raise ValueError("Expected the universal Recovery menu")
     binary = args.receiver.read_bytes()
-    if not binary.startswith(b"MZ") or f"{kit.RECEIVER} ufs|nvme".encode("utf-16le") not in binary:
+    if not binary.startswith(b"MZ") or f"{kit.RECEIVER} ufs|nvme [install|update|repair|reset".encode("utf-16le") not in binary:
         raise ValueError(f"Expected the UFS and NVMe TCP4 receiver {kit.RECEIVER}")
 
     media, sparse = importlib.import_module("pack-system").prepare_media(
@@ -85,20 +74,18 @@ def publish(args, staged):
         for name, pin in TOOL_PINS.items():
             if name in hashes and hashes[name] != pin:
                 raise ValueError(f"EDL tool digest mismatch: {name}")
-        info = dict(format=kit.FORMAT, board="Radxa Dragon Q8B", system_build="26C5035r",
+        info = dict(format=kit.FORMAT, product=PRODUCT, board=BOARD, system_build=runtime["system_build"],
                     storage=list(kit.MEDIA), transports=transports, layout_version=LAYOUT_VERSION,
                     data_mode="on-board", system=sparse, sha256=hashes)
         info["reset_sha256"] = sha256_file(args.recovery)
-        if args.recovery_dir:
-            info["recovery"] = recovery_receipts(args.recovery_dir, hashes["esp.img"])
+        info["runtime"] = runtime
+        if args.system_url:
+            info["system_url"] = published_url(args.system_url)
         manifest = json.dumps(info, sort_keys=True, indent=2) + "\n"
         add_zip_file(archive, "release.json", manifest.encode("ascii"))
     handoff.unlink()
-    shutil.copyfile(args.receiver, staged / kit.RECEIVER)
-    shutil.copyfile(args.recovery, staged / kit.RESET)
     write_receipt(staged / "release.json", manifest)
     sums = {kit.KIT: sha256_file(staged / kit.KIT), media.name: sparse["compressed_sha256"],
-            kit.RECEIVER: hashes[kit.RECEIVER], kit.RESET: info["reset_sha256"],
             "release.json": hashlib.sha256(manifest.encode("ascii")).hexdigest()}
     write_receipt(staged / "SHA256SUMS", "".join(f"{digest}  {name}\n" for name, digest in sums.items()))
     _check_inputs(revisions)
@@ -118,10 +105,10 @@ def build(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for name in ("esp", "system", "recovery", "receiver", "out"):
+    for name in ("esp", "system", "recovery", "receiver", "menu", "runtime", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--loader", type=Path, help="Include EDL and USB cable installation tools")
-    parser.add_argument("--recovery-dir", type=Path, help="Bind the USB recovery media built in this release")
+    parser.add_argument("--system-url", help="Public URL of the matching compressed System image")
     args = parser.parse_args()
     try:
         build(args)

@@ -58,7 +58,7 @@ def media(work, loader):
             stream.write(tail * last)
     offsets = make_image(image, loader=loader, boot=boot, system=system, runtime=runtime_files(work),
                          expected_sha256=sha256_file(system))["offsets"]
-    # Prove the zero ranges skipped by Q8B_RECOVERY_ZERO_FIXTURE independently.
+    # Prove the zero ranges skipped by QCOM_MACOS_RECOVERY_ZERO_FIXTURE independently.
     with image.open("rb") as stream:
         start = offsets["Q8B/BOOT.IMG"]
         recovery.check_zero(stream, start + CHUNK, start + BOOT_BYTES - CHUNK)
@@ -84,7 +84,7 @@ def readback(path, offset, expected):
 
 @dataclass(frozen=True)
 class Receipt:
-    """Independent encoding of the 4 KiB Q8BRecoveryTransaction.h guard page."""
+    """Independent encoding of the 4 KiB QcomMacosRecoveryTransaction.h guard page."""
     layout: NvmeLayout
     attempt: int
     primary: bytes
@@ -116,7 +116,7 @@ def confirm(ui, action, word):
 
 
 def handoff(ui, *, lab, writes):
-    timeout = 7200 if os.environ.get("Q8B_RECOVERY_FULL_TEST") == "1" else 180
+    timeout = 7200 if os.environ.get("QCOM_MACOS_RECOVERY_FULL_TEST") == "1" else 180
     ui.expect("QEMU mock DarwinBoot RAM verified: ", timeout=timeout)
     args = ui.expect("QEMU mock handoff complete").replace("\n", "").split()
     ui.result(EFI_TIMEOUT, writes=writes)
@@ -311,7 +311,7 @@ class Provision:
         write(self.path, self.txn, ready.page())
         self.finish(expected, len(self.primary) + BLOCK)
         with self.boot() as ui:
-            ui.menu(INSTALLED, "Q8B installation detected")
+            ui.menu(INSTALLED, "QcomMacos installation detected")
             confirm(ui, 7, "LAB")
             handoff(ui, lab=True, writes=0)
         recovery.verify_disk(self.target, expected)
@@ -329,5 +329,5 @@ def verify(work, loader):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="q8b-provision-") as folder:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-provision-") as folder:
         verify(Path(folder), Path(sys.argv[1]).resolve(strict=True))

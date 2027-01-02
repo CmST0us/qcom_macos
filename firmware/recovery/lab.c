@@ -4,7 +4,7 @@
 #include "runtime.h"
 #include "ufs_probe.h"
 
-extern const UINT8 q8b_lab_start[], q8b_lab_end[];
+extern const UINT8 qcom_macos_lab_start[], qcom_macos_lab_end[];
 static UINT8 log_page[4096];
 static EFI_BOOT_SERVICES *services;
 
@@ -27,7 +27,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
     status = services->HandleProtocol(image, (EFI_GUID *)&gEfiLoadedImageProtocolGuid, (void **)&loaded);
     if (status || !loaded || !loaded->DeviceHandle) return EFI_UNSUPPORTED;
-    (void)q8b_ufs_probe_console(system);
+    (void)radxa_q8b_ufs_probe_console(system);
     UINT64 first = 0;
     struct boot_log_media media = {.nvme = 1};
     status = read_boot_log(services, loaded->DeviceHandle, log_page, &first, &media);
@@ -36,7 +36,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
         return EFI_UNSUPPORTED;
     }
     out->OutputString(out, u"Q8B Recovery: J3 verified, validating RAM payload\r\n");
-    status = recovery_embedded_load(system, image, q8b_lab_start, (UINTN)q8b_lab_end - (UINTN)q8b_lab_start);
+    status = recovery_embedded_load(system, image, qcom_macos_lab_start, (UINTN)qcom_macos_lab_end - (UINTN)qcom_macos_lab_start);
     if (status) {
         out->OutputString(out, u"Q8B Recovery: RAM payload preflight failed\r\n");
         return status;

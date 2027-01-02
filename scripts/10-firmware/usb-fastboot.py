@@ -13,7 +13,7 @@ import tempfile
 
 TOP = Path(__file__).resolve().parents[2]
 USB = TOP / "build" / "usb-fastboot"
-INPUTS = Path(os.environ.get("Q8B_DL_DIR", TOP / "dl")) / "q8b-usb"
+INPUTS = Path(os.environ.get("QCOM_MACOS_DL_DIR", TOP / "dl")) / "q8b-usb"
 SOURCES = TOP / "firmware" / "fastboot"
 LZ4 = TOP / "third_party" / "lz4" / "lib"
 
@@ -79,7 +79,7 @@ def build():
     cc = os.environ.get("USB_CC") or shutil.which("aarch64-linux-gnu-gcc") or "gcc"
     machine = subprocess.check_output([cc, "-dumpmachine"], text=True).strip()
     if not machine.startswith("aarch64") or "linux" not in machine:
-        raise SystemExit("Use make Q8B_BACKEND=docker usb-fastboot with a Linux arm64 builder")
+        raise SystemExit("Use make QCOM_MACOS_BACKEND=docker usb-fastboot with a Linux arm64 builder")
     USB.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=USB) as staging:
         tmp = Path(staging)

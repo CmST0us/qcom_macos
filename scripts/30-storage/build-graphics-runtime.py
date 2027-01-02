@@ -51,7 +51,7 @@ def digest(path):
 
 
 def source():
-    cache = Path(os.environ.get("Q8B_DL_DIR") or TOP / "dl") / "q8b-cpu-metal"
+    cache = Path(os.environ.get("QCOM_MACOS_DL_DIR") or TOP / "dl") / "q8b-cpu-metal"
     cache.mkdir(parents=True, exist_ok=True)
     archive = cache / f"XnuCpuMetal-{VERSION}.tar.gz"
     if not archive.exists():
@@ -88,7 +88,7 @@ def render_service(work, contents, host, gpu=0):
     src.mkdir()
     for name in ("client.c", "server.c", "gen.py", "proto.h"):
         shutil.copy(upstream / name, src)
-    run("patch", "-s", "-F", "0", "-d", src, "-p1", "-i", BOARD / "q8b-render.patch")
+    run("patch", "-s", "-F", "0", "-d", src, "-p1", "-i", BOARD / "qcom-macos-render.patch")
     subprocess.run([sys.executable, src / "gen.py", header], check=True, stdout=subprocess.DEVNULL)
     (src / "server.c").rename(src / "render_worker.inc")
 
@@ -104,19 +104,19 @@ def render_service(work, contents, host, gpu=0):
           "-Wno-unused-parameter", "-I", header.parent, "-I", src, "-I", BOARD,
           "-framework", "IOKit", "-framework", "CoreFoundation"]
     if host:
-        cc += ["-arch", "arm64e", "-DQ8B_RENDER_HOST_TEST=1", f'-DQ8B_RENDER_CONTENTS="{contents}"']
+        cc += ["-arch", "arm64e", "-DQCOM_MACOS_RENDER_HOST_TEST=1", f'-DQCOM_MACOS_RENDER_CONTENTS="{contents}"']
         queue_test = work / "test_render_queue"
-        run(*cc, TOP / "board/scripts/test_q8b_render_queue.c", "-o", queue_test)
+        run(*cc, TOP / "board/scripts/test_qcom_macos_render_queue.c", "-o", queue_test)
         run(queue_test)
     else:
         cc += ["-target", "arm64e-apple-macos27.0"]
     if gpu == 3:
-        cc += ["-DQ8B_TURNIP=1"]
+        cc += ["-DQCOM_MACOS_TURNIP=1"]
     run(*cc, "-dynamiclib", src / "client.c", "-install_name", "@rpath/" + bridge.name, "-o", bridge)
     sign(bridge)
-    worker = contents / "Helpers/q8b-renderd"
+    worker = contents / "Helpers/QcomMacosRender"
     worker.parent.mkdir()
-    run(*cc, BOARD / "q8b_renderd.c", "-L", frameworks, "-lxnu_renderer",
+    run(*cc, BOARD / "qcom_macos_renderd.c", "-L", frameworks, "-lxnu_renderer",
         "-Wl,-headerpad_max_install_names", "-o", worker)
     # launchd workers with restricted path expansion require a fixed, signed library path.
     install_dir = str(contents) if host else CONTENTS
@@ -124,11 +124,11 @@ def render_service(work, contents, host, gpu=0):
     run("xcrun", "install_name_tool", "-change", "@rpath/" + backend.name, installed, worker)
     links = subprocess.check_output(["xcrun", "otool", "-L", worker], text=True)
     if installed not in links or any(word in links for word in ("@rpath/", "@executable_path/", "@loader_path/")):
-        raise SystemExit("Unexpected runtime library search path in q8b-renderd")
+        raise SystemExit("Unexpected runtime library search path in QcomMacosRender")
     entitlements = {"com.apple.security.cs.allow-jit": True}
     policy = work / "renderer.plist"
     policy.write_bytes(plistlib.dumps(entitlements))
-    sign(worker, "--identifier", "org.unixnu.q8b.renderd", "--entitlements", policy)
+    sign(worker, "--identifier", "org.unixnu.QcomMacos.renderd", "--entitlements", policy)
     signed = subprocess.check_output(["codesign", "-d", "--entitlements", ":-", worker], stderr=subprocess.DEVNULL)
     if plistlib.loads(signed) != entitlements:
         raise SystemExit("Unexpected renderer entitlements")
@@ -140,12 +140,12 @@ def run_renderer_test(work, dest, test, *args, cache=None):
     memory = work / "channel"
     with memory.open("wb") as f:
         f.truncate(8 << 20)
-    env = dict(os.environ, Q8B_TEST_MEMORY=str(memory), LP_NUM_THREADS="3", MESA_SHADER_CACHE_DISABLE="true")
+    env = dict(os.environ, QCOM_MACOS_TEST_MEMORY=str(memory), LP_NUM_THREADS="3", MESA_SHADER_CACHE_DISABLE="true")
     env.pop("MESA_SHADER_CACHE_DIR", None)
     if cache:
         env.update(MESA_SHADER_CACHE_DISABLE="false", MESA_SHADER_CACHE_DIR=str(cache),
                    MESA_SHADER_CACHE_MAX_SIZE="64M", XNU_CPU_METAL_CACHE_MAX_MB="32")
-    worker = subprocess.Popen([dest / "Contents/Helpers/q8b-renderd"], env=env)
+    worker = subprocess.Popen([dest / "Contents/Helpers/QcomMacosRender"], env=env)
     try:
         subprocess.run([test, dest, *args], check=True, env=env, timeout=90)
         if worker.poll() is not None:
@@ -174,7 +174,7 @@ def host_test(work, dest):
     run_renderer_test(work, dest, test)
 
     test = work / "test_mps"
-    run(*cc, TOP / "board/scripts/test_q8b_mps.mm", "-Wall", "-Wextra", "-Werror",
+    run(*cc, TOP / "board/scripts/test_qcom_macos_mps.mm", "-Wall", "-Wextra", "-Werror",
         "-framework", "MetalPerformanceShaders", "-o", test)
     cache = work / "shaders"
     cache.mkdir(mode=0o700)
@@ -262,9 +262,9 @@ def resident_services(work, graphics, hashes, *, network, bluetooth):
     signed = list(hashes)
     extra_dirs = []
     if network:
-        flags = ["-DQ8B_NETWORK_SETUP=1", "-framework", "IOKit", "-framework", "SystemConfiguration",
+        flags = ["-DQCOM_MACOS_NETWORK_SETUP=1", "-framework", "IOKit", "-framework", "SystemConfiguration",
                  "-framework", "CoreFoundation"]
-        signed.append(diagnostic_service(services, NETWORK_JOB, NETWORK_PROGRAM, "q8b_radio_net.c", flags))
+        signed.append(diagnostic_service(services, NETWORK_JOB, NETWORK_PROGRAM, "qcom_macos_radio_net.c", flags))
     if bluetooth:
         # The mount helper launches the relay before bluetoothd starts. Do not
         # schedule the trial radio job or the interactive network probes.
@@ -404,10 +404,10 @@ def radio_h4_userland(work):
     bluetool = bt_sbin / "BlueTool"
     run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
         "-O2", "-Wall", "-Wextra", "-Werror", "-fblocks", "-fstack-protector-strong",
-        BOARD / "q8b_bluetool.c", "-o", bluetool)
+        BOARD / "qcom_macos_bluetool.c", "-o", bluetool)
     bt_ent = bt_build / "BlueTool.entitlements.plist"
     bt_ent.write_bytes(plistlib.dumps({"com.apple.private.security.no-container": True}))
-    sign(bluetool, "--identifier", "org.unixnu.q8b.BlueTool", "--entitlements", bt_ent)
+    sign(bluetool, "--identifier", "org.unixnu.QcomMacos.BlueTool", "--entitlements", bt_ent)
 
     # 3. Adapt local 26C5035r arm64e bluetoothd for standard H4 type-0 operation.
     source_daemon = bluetoothd_arm64e(bt_work, native_macos27.ORIGINAL_SHA256)
@@ -441,22 +441,22 @@ def radio_h4_userland(work):
 
 def radio_service(work, *, relay_only=False):
     sys.path.insert(0, str(TOP / "board/scripts"))
-    from q8b_radio import check_source, firmware_assembly
-    from q8b_ax210_fw import ax210_firmware_assembly
+    from qcom_macos_radio import check_source, firmware_assembly
+    from qcom_macos_ax210_fw import ax210_firmware_assembly
     check_source()
     firmware = firmware_assembly(work, bluetooth=True)
     ax210_bt = ax210_firmware_assembly(work, bluetooth=True, allow_missing=not relay_only)
     flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "IOKit", "-framework", "IOUSBHost",
-             "-framework", "CoreFoundation", BOARD / "q8b_btusb_host.m", BOARD / "q8b_btusb_hci.c",
-             BOARD / "q8b_btusb_intel.c", BOARD / "q8b_bt_h4.c", firmware, ax210_bt]
+             "-framework", "CoreFoundation", BOARD / "qcom_macos_btusb_host.m", BOARD / "qcom_macos_btusb_hci.c",
+             BOARD / "qcom_macos_btusb_intel.c", BOARD / "qcom_macos_bt_h4.c", firmware, ax210_bt]
     if relay_only:
-        flags.extend(("-DQ8B_H4_RELAY_ONLY=1", "-Wl,-dead_strip"))
-        return diagnostic_program(work, RADIO_JOB, RADIO_PROGRAM, "q8b_radio.m", flags)
+        flags.extend(("-DQCOM_MACOS_H4_RELAY_ONLY=1", "-Wl,-dead_strip"))
+        return diagnostic_program(work, RADIO_JOB, RADIO_PROGRAM, "qcom_macos_radio.m", flags)
     flags.extend(("-framework", "SystemConfiguration", "-framework", "OSLog", "-framework", "CoreWLAN",
                   "-framework", "IOBluetooth", "-lresolv"))
-    flags.extend(BOARD / name for name in ("q8b_btusb_peer.c", "q8b_bt_system.m", "q8b_bt_crash.m",
-                                          "q8b_radio_net.c", "q8b_radio_cw.m", "q8b_cw_log.m", "q8b_bt_compat.c"))
-    return diagnostic_service(work, RADIO_JOB, RADIO_PROGRAM, "q8b_radio.m", flags)
+    flags.extend(BOARD / name for name in ("qcom_macos_btusb_peer.c", "qcom_macos_bt_system.m", "qcom_macos_bt_crash.m",
+                                          "qcom_macos_radio_net.c", "qcom_macos_radio_cw.m", "qcom_macos_cw_log.m", "qcom_macos_bt_compat.c"))
+    return diagnostic_service(work, RADIO_JOB, RADIO_PROGRAM, "qcom_macos_radio.m", flags)
 
 
 def audio_hal(work):
@@ -468,7 +468,7 @@ def audio_hal(work):
     run("xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
         "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-bundle", "-I", TOP / "board/package",
         "-framework", "CoreAudio", "-framework", "CoreFoundation", "-framework", "IOKit",
-        f"-Wl,-exported_symbol,_{AUDIO_FACTORY}", BOARD / "Q8BAudioPlugIn.c", "-o", executable)
+        f"-Wl,-exported_symbol,_{AUDIO_FACTORY}", BOARD / "RadxaQ8BAudioPlugIn.c", "-o", executable)
     sign(bundle, "--identifier", AUDIO_INFO["CFBundleIdentifier"])
     return bundle, cdhash(executable)
 
@@ -476,11 +476,11 @@ def audio_hal(work):
 def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
     jobs = work / "jobs"
     jobs.mkdir()
-    job = dict(Label="org.unixnu.q8b.renderd", UserName="_windowserver", RunAtLoad=True,
+    job = dict(Label="org.unixnu.QcomMacos.renderd", UserName="_windowserver", RunAtLoad=True,
                KeepAlive=True, ProcessType="Interactive", ThrottleInterval=5,
-               ProgramArguments=[CONTENTS + "/Helpers/q8b-renderd"])
+               ProgramArguments=[CONTENTS + "/Helpers/QcomMacosRender"])
     if gpu != 4:
-        (jobs / "org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
+        (jobs / "org.unixnu.QcomMacos.renderd.plist").write_bytes(plistlib.dumps(job))
     if not gpu:
         write_runtime(work, OUT, hashes, graphics)
 
@@ -488,7 +488,7 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
     shutil.copytree(jobs, login / "jobs")
     account_flags = ["-framework", "CoreFoundation", "-framework", "OpenDirectory"]
     account = diagnostic_service(login, ACCOUNT_JOB, ACCOUNT_PROGRAM,
-                                 "q8b_account_check.c", account_flags, user="nobody")
+                                 "qcom_macos_account_check.c", account_flags, user="nobody")
     if not gpu:
         write_runtime(login, OUT / "login", [*hashes, account], graphics)
 
@@ -498,20 +498,20 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
     shutil.copytree(login, auth)
     login_flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "OSLog",
                    "-framework", "OpenDirectory", "-I", TOP / "board/package"]
-    loginlog = diagnostic_service(auth, LOGINLOG_JOB, LOGINLOG_PROGRAM, "q8b_loginlog.m", login_flags)
+    loginlog = diagnostic_service(auth, LOGINLOG_JOB, LOGINLOG_PROGRAM, "qcom_macos_loginlog.m", login_flags)
     if gpu:
         metal_flags = ["-fobjc-arc", "-framework", "Foundation", "-framework", "CoreGraphics",
                        "-framework", "Metal", "-framework", "MetalPerformanceShaders"]
         if gpu == 4:
-            metal_flags.extend(["-DQ8B_NATIVE_SHADERS=1", "-DQ8B_EXPECT_A690=1"])
-        test = diagnostic_service(auth, METAL_TEST_JOB, METAL_TEST_PROGRAM, "q8b_metal_test.m", metal_flags)
+            metal_flags.extend(["-DQCOM_MACOS_NATIVE_SHADERS=1", "-DRADXA_Q8B_EXPECT_A690=1"])
+        test = diagnostic_service(auth, METAL_TEST_JOB, METAL_TEST_PROGRAM, "qcom_macos_metal_test.m", metal_flags)
         base_hashes = [*hashes, account, loginlog, test]
         prefix = ""
         write_trial = write_runtime
         if video:
             flags = ["-framework", "CoreFoundation", "-framework", "CoreMedia",
                      "-framework", "CoreVideo", "-framework", "VideoToolbox", "-framework", "IOSurface"]
-            base_hashes.append(diagnostic_service(auth, VIDEO_JOB, VIDEO_PROGRAM, "q8b_video.c", flags))
+            base_hashes.append(diagnostic_service(auth, VIDEO_JOB, VIDEO_PROGRAM, "qcom_macos_video.c", flags))
             write_trial = write_video_variants
             write_trial(auth, GPU_OUTPUT[gpu] / "video", base_hashes, graphics)
             if not radio:
@@ -539,7 +539,7 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
                 bundle, audio_hash = audio_hal(work)
                 # Manual only. Stage after the last non-audio variant has been written.
                 load_hash = diagnostic_program(resident_radio, NVME_LOAD_ID, NVME_LOAD_PROGRAM,
-                                               "q8b_nvme_load.c", standard="c11")
+                                               "qcom_macos_nvme_load.c", standard="c11")
                 write_runtime(resident_radio, GPU_OUTPUT[gpu] / "commissioning-audio",
                               [*login_hashes, audio_hash, load_hash], graphics,
                               extra_dirs=[*h4_dirs, (AUDIO_BUNDLE, bundle)])
@@ -548,18 +548,18 @@ def write_variants(work, graphics, hashes, gpu=0, *, radio=False, video=False):
         if gpu == 4:
             flags = ["-fobjc-arc", "-framework", "AppKit", "-framework", "Foundation",
                      "-framework", "QuartzCore", "-framework", "CoreGraphics"]
-            motion = diagnostic_service(auth, MOTION_JOB, MOTION_PROGRAM, "q8b_motion.m", flags)
+            motion = diagnostic_service(auth, MOTION_JOB, MOTION_PROGRAM, "qcom_macos_motion.m", flags)
             write_runtime(auth, GPU_OUTPUT[gpu] / "motion", [*hashes, account, loginlog, test, motion], graphics)
         return
     write_runtime(auth, OUT / "auth", [*hashes, account, loginlog], graphics)
 
     activation = work / "activation"
     shutil.copytree(jobs, activation / "jobs")
-    job["EnvironmentVariables"] = {"Q8B_TRIAL_CACHE": "1"}
-    (activation / "jobs/org.unixnu.q8b.renderd.plist").write_bytes(plistlib.dumps(job))
+    job["EnvironmentVariables"] = {"QCOM_MACOS_TRIAL_CACHE": "1"}
+    (activation / "jobs/org.unixnu.QcomMacos.renderd.plist").write_bytes(plistlib.dumps(job))
     flags = ["-fobjc-arc", "-framework", "Foundation", "-I", TOP / "board/package",
-             f'-DQ8B_ACTIVATION_UUID="{IMAGE_UUID}"']
-    probe = diagnostic_service(activation, BOOTLOG_JOB, BOOTLOG_PROGRAM, "q8b_bootlog.m", flags)
+             f'-DQCOM_MACOS_ACTIVATION_UUID="{IMAGE_UUID}"']
+    probe = diagnostic_service(activation, BOOTLOG_JOB, BOOTLOG_PROGRAM, "qcom_macos_bootlog.m", flags)
     write_runtime(activation, OUT / "activation", [*hashes, probe], graphics)
 
 

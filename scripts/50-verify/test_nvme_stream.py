@@ -144,10 +144,10 @@ class StoragePlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             plan.payload(0)
 
-    def test_update_and_repair_check_gpt_and_system_without_a_reader(self):
+    def test_efi_only_modes_check_gpt_and_system_without_a_reader(self):
         self.system.unlink()
         for layout in self.layouts:
-            for action, mode in (("update", 2), ("repair", 3)):
+            for action, mode in (("update", 2), ("repair", 3), ("reset", 4)):
                 with self.subTest(layout=layout, action=action):
                     plan = self.plan(layout, action)
                     self.assertEqual(plan.action, action)
@@ -157,7 +157,8 @@ class StoragePlanTests(unittest.TestCase):
 
     def test_only_pinned_index_and_matching_install_reader_are_accepted(self):
         for changes in (dict(system=self.system), dict(action="update", system=self.reader),
-                        dict(action="repair", system=self.reader), dict(action="erase"), dict(identity=bytes(32)),
+                        dict(action="repair", system=self.reader), dict(action="reset", system=self.reader),
+                        dict(action="erase"), dict(identity=bytes(32)),
                         dict(identity=IDENTITY[:-1]), dict(digests=self.digests[:-1]),
                         dict(system=None, digests=bytes(len(self.digests))),
                         dict(action="repair", digests=bytes(len(self.digests)))):

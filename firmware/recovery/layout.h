@@ -1,5 +1,5 @@
-#ifndef Q8B_RECOVERY_LAYOUT_H
-#define Q8B_RECOVERY_LAYOUT_H
+#ifndef QCOM_MACOS_RECOVERY_LAYOUT_H
+#define QCOM_MACOS_RECOVERY_LAYOUT_H
 
 #include "../installer/nvme_install.h"
 #include "storage.h"
@@ -10,7 +10,7 @@ struct recovery_gpt {
     UINT8 primary[BOOT_GPT_BYTES + 2 * NVME_PLAN_BLOCK];
     UINT8 backup[BOOT_GPT_BYTES + NVME_PLAN_BLOCK];
     UINT32 primary_bytes, backup_bytes;
-    UINT64 backup_lba, edges[Q8B_PARTITIONS + 1];
+    UINT64 backup_lba, edges[QCOM_MACOS_PARTITIONS + 1];
 };
 
 /* The caller supplies an aligned source and the selected whole-device I/O. */
@@ -23,7 +23,7 @@ static inline EFI_STATUS recovery_write_verified(const struct recovery_io *io, U
     return boot_log_equal(data, io->readback, bytes) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }
 
-static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct q8b_recovery_disk *disk,
+static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct qcom_macos_recovery_disk *disk,
                                              struct recovery_gpt *table) {
     if (!disk || (disk->sector != 512 && disk->sector != NVME_PLAN_BLOCK) ||
         !disk->sectors || disk->sectors > UINT64_MAX / disk->sector) return EFI_INVALID_PARAMETER;
@@ -33,14 +33,14 @@ static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct 
     const UINT64 scale = NVME_PLAN_BLOCK / sector;
     const UINT64 mib = 256 * scale;
     const UINT64 whole = disk->sectors / mib;
-    const UINT64 log_size = q8b_full[Q8B_LOG].blocks_4k * scale;
+    const UINT64 log_size = qcom_macos_full[QCOM_MACOS_LOG].blocks_4k * scale;
     if (whole > (1ULL << 24) || whole <= 1 ||
-        (whole - 1) * mib <= q8b_full[Q8B_DATA].first_4k * scale + log_size) return EFI_UNSUPPORTED;
+        (whole - 1) * mib <= qcom_macos_full[QCOM_MACOS_DATA].first_4k * scale + log_size) return EFI_UNSUPPORTED;
     __builtin_memset(table, 0, sizeof(*table));
-    for (UINTN i = 0; i < Q8B_LOG; i++) table->edges[i] = q8b_full[i].first_4k * scale;
-    table->edges[Q8B_PARTITIONS] = (whole - 1) * mib;
-    table->edges[Q8B_LOG] = table->edges[Q8B_PARTITIONS] - log_size;
-    if (disk->data_blocks != (table->edges[Q8B_LOG] - table->edges[Q8B_DATA]) / scale)
+    for (UINTN i = 0; i < QCOM_MACOS_LOG; i++) table->edges[i] = qcom_macos_full[i].first_4k * scale;
+    table->edges[QCOM_MACOS_PARTITIONS] = (whole - 1) * mib;
+    table->edges[QCOM_MACOS_LOG] = table->edges[QCOM_MACOS_PARTITIONS] - log_size;
+    if (disk->data_blocks != (table->edges[QCOM_MACOS_LOG] - table->edges[QCOM_MACOS_DATA]) / scale)
         return EFI_INVALID_PARAMETER;
 
     const UINT64 last = disk->sectors - 1;
@@ -60,8 +60,8 @@ static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct 
     mbr[510] = 0x55;
     mbr[511] = 0xaa;
     UINT8 *entries = mbr + sector * 2;
-    for (UINTN i = 0; i < Q8B_PARTITIONS; ++i) {
-        const struct q8b_partition *slot = &q8b_full[i];
+    for (UINTN i = 0; i < QCOM_MACOS_PARTITIONS; ++i) {
+        const struct qcom_macos_partition *slot = &qcom_macos_full[i];
         struct boot_gpt_entry part = {
             .type = slot->type, .unique = slot->unique,
             .first = table->edges[i], .last = table->edges[i + 1] - 1,
@@ -72,8 +72,8 @@ static inline EFI_STATUS recovery_gpt_build(EFI_BOOT_SERVICES *bs, const struct 
     __builtin_memcpy(table->backup, entries, BOOT_GPT_BYTES);
     struct boot_gpt_header header = {
         .header = {.Revision = 0x10000, .HeaderSize = sizeof(struct boot_gpt_header)},
-        .first = table->edges[Q8B_EFI], .last = table->edges[Q8B_PARTITIONS] - 1,
-        .disk = disk->ufs ? q8b_ufs_disk_guid : q8b_nvme_disk_guid, .count = BOOT_LOG_GPT_ENTRIES,
+        .first = table->edges[QCOM_MACOS_EFI], .last = table->edges[QCOM_MACOS_PARTITIONS] - 1,
+        .disk = disk->ufs ? qcom_macos_ufs_disk_guid : qcom_macos_nvme_disk_guid, .count = BOOT_LOG_GPT_ENTRIES,
         .entry_bytes = sizeof(struct boot_gpt_entry)
     };
     __builtin_memcpy(&header, "EFI PART", 8);

@@ -1,4 +1,4 @@
-# qcom_macos
+# QcomMacos
 
 Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 27.3（`26C5035r`）** 的容器化构建与独立刷机包工程。用 [unixnu](./unixnu) 从源码构建、验证和打包。
 
@@ -6,17 +6,30 @@ Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 2
 
 ## 安装与更新
 
-正式板型执行一次 `./unixnu build release`，在 `./out/install/q8b-macos27/` 交付安装 ZIP、压缩系统和两个独立 EFI，在 `./out/recovery/` 交付制盘工具和[三种 USB 镜像](./docs/recovery.md#制作和启动维护盘)。UFS 和 NVMe 共用一份启动镜像。安装时选择目标盘和传输通道，实际容量决定 GPT 与 APFS Data 的边界。
+使用 Python 3.9 或更高版本直接运行 **QcomMacos Installer**。交互终端中会打开中文向导，可选目标盘、安装方式和维护操作。运行安装器的电脑无需检出源码。
 
-| 用户需要做什么 | 随身携带的文件 |
-| --- | --- |
-| 从主机向空盘安装 | `qcom_macos-radxa_q8b-installer.zip` 和同目录的 `macos-system-<SHA256>.simg.xz` |
-| 从主机更新或修复同版 EFI | `qcom_macos-radxa_q8b-installer.zip` |
-| 通过 UEFI Shell 有线部署 | 另将 `qcom_macos-installer.efi` 放到板端可读取的 FAT 卷 |
-| 重置已安装的单槽系统 | 同版 `qcom_macos-reset_data.efi`，从目标盘自己的 ESP 运行 |
-| 制作 USB 维护盘 | `qcom_macos-radxa_q8b-recovery_usb_writer.zip` 和所选目录，完整安装用 `install/`，修复用 `rescue/`，联网启动用 `minimal/` |
+```sh
+python3 -I -B QcomMacos-Installer.zip
+```
 
-`release.json` 记录适用介质、可用通道、启动镜像与 System 摘要、USB 盘身份。`SHA256SUMS` 列出交付文件的摘要。主机端使用 Python 3.9+ 直接运行安装 ZIP。USB 线刷使用 macOS 或 Linux，`cable` 首装还需 Android platform-tools 的 `fastboot`。用户拿到发行包后可以脱离源码目录操作。
+| 目标 | Installer 子命令 | 所需系统内容 |
+| --- | --- | --- |
+| 查看 9008 下载口与候选 U 盘 | `devices` | 安装包 |
+| 下载或导入系统 | `download --source URL或路径` | 与本版匹配的 System XZ |
+| 空盘首装、整盘重装 | `install --storage ufs --transport cable` | 安装包和 System XZ |
+| 更新内核、驱动或修复引导 | `update`、`repair` 加 `--storage ufs` 或 `--storage nvme` | 安装包和盘内同版系统 |
+| 恢复出厂设置 | `reset --storage ufs` 或 `reset --storage nvme` | 安装包和盘内同版单槽系统 |
+| 制作完整安装盘 | `usb install --interactive` | 安装包和 System XZ |
+| 制作修复盘或联网盘 | `usb repair --interactive`、`usb network --interactive` | 安装包 |
+| 导出 UEFI 接收器、单槽重置程序或维护菜单 | `export receiver`、`export reset`、`export recovery` | 安装包 |
+
+首次安装优先使用安装包旁的 `macos-system-<SHA256>.simg.xz`，也可用 `--media FILE` 指向已有文件。发行方提供下载地址时，安装器会在需要系统时自动续传并校验。用户可通过 `--source` 或 `QCOM_MACOS_SYSTEM_URL` 指定完整下载地址。未设置下载源时，向导会询问本地文件或地址。约 12.42 GB 的 System 只需准备一次。生成完整 U 盘镜像还需要约 18.34 GB 的可用空间。
+
+**数据影响**　`install` 会重建所选盘的分区。`reset` 会写入同版 EFI，并在目标盘下一次启动时快速格式化 Data，清除账户和个人文件。`update` 和 `repair` 只更新 EFI，保留 Data。四个命令默认预演，显式加 `--yes` 才向硬盘写入。向导会在写入前显示目标和操作。
+
+通过 USB-C 连接板端下载口时使用 macOS 或 Linux。选择 `cable` 首装还需 Android platform-tools 的 `fastboot`。已有 U 盘时参见[制作和启动维护盘](./docs/recovery.md#制作和启动维护盘)。
+
+在源码目录执行 `./unixnu build release` 会将安装器、System XZ 和发布清单写入 `./out/install/`。执行 `./unixnu installer` 打开同一个向导。发布方可在构建时用 `--system-url URL` 嵌入公开的系统下载地址。离线分发直接提供 ZIP 和同目录 XZ。板端 EFI 工具、USB 制盘程序和恢复环境已集成在 ZIP 中。
 
 ### 选择存储介质
 
@@ -35,15 +48,15 @@ Radxa Dragon Q8B（Qualcomm `SC8280XP` / Snapdragon 8cx Gen 3）裸机 **macOS 2
 ### 独占 UFS
 
 1. 下载口接入主机。在 Q8B 的 UEFI 倒计时按 F2，选择“重启到 EDL/9008 模式”。主机自动选择唯一的 `05c6:9008`。需要指定 USB 物理口时才传 `--location`。
-2. 在安装包目录按目的选择下表的一条命令。源码树内也可将 `python3 -I -B qcom_macos-radxa_q8b-installer.zip` 替换为 `./unixnu`。
+2. 在安装包目录按目的选择下表的一条命令。源码树内也可将 `python3 -I -B QcomMacos-Installer.zip` 替换为 `./unixnu`。
 3. 线刷首装经 Firehose 写入启动文件和分区表，再由常驻 USB Fastboot 接收 System。保持供电，等待板端 Recovery 快速制卷和自动收尾。进入 Apple 设置助理后用实体键鼠建账。
 
 | 操作 | 安装主机命令 |
 | --- | --- |
-| USB-C 首装 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip install --storage ufs --transport cable --yes` |
-| 通过 EDL 首装或同版重装 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip install --storage ufs --transport edl --yes` |
-| 更新启动组件 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip update --storage ufs --transport edl --yes` |
-| 同版 EFI 修复 | `python3 -I -B qcom_macos-radxa_q8b-installer.zip repair --storage ufs --transport edl --yes` |
+| USB-C 首装 | `python3 -I -B QcomMacos-Installer.zip install --storage ufs --transport cable --yes` |
+| 通过 EDL 首装或同版重装 | `python3 -I -B QcomMacos-Installer.zip install --storage ufs --transport edl --yes` |
+| 更新启动组件 | `python3 -I -B QcomMacos-Installer.zip update --storage ufs --transport edl --yes` |
+| 同版 EFI 修复 | `python3 -I -B QcomMacos-Installer.zip repair --storage ufs --transport edl --yes` |
 
 EDL 首装可以复用已匹配的 System。只带 ZIP 重装时，盘上 System 的 2,099 个分片须全部匹配。更新与修复核对双 GPT、完整 System 和原生 APFS 容器首块，只写 EFI。支持的命令和已验证的硬件范围见[安装通道](./docs/storage-installation.md)和[历史线刷记录](./docs/milestones.md#ufs-正式-usb-c-线刷)。
 
@@ -51,20 +64,20 @@ EDL 首装可以复用已匹配的 System。只带 ZIP 重装时，盘上 System
 
 ### J3 NVMe 系统盘
 
-**Q8B 已在拔除 UFS 后从 WD PC SN530 512 GB 独立启动 macOS。** 在靠近 microSD 的 J3 M.2 M Key 插槽使用 PCIe NVMe。原厂 SPI UEFI 从 SSD 的 EFI 分区启动。Q8BStart 根据启动路径取得命名空间，XNU 在同一盘读取系统、挂载 Data 并写入启动回执。实测 APFS 管理 493.93 GB。装机版连续 10 次断电上电均进入登录窗口，第 1 次和第 10 次手动密码登录 Finder 并校验文件。经有线网络更新到正式版后，冷启动健康回执通过。参见[板上实测拓扑](./docs/hardware-inventory.md#j3-nvme)和[真机记录](./docs/milestones.md#j3-nvme-独立启动)。
+**Q8B 已在拔除 UFS 后从 WD PC SN530 512 GB 独立启动 macOS。** 在靠近 microSD 的 J3 M.2 M Key 插槽使用 PCIe NVMe。原厂 SPI UEFI 从 SSD 的 EFI 分区启动。QcomMacosStart 根据启动路径取得命名空间，XNU 在同一盘读取系统、挂载 Data 并写入启动回执。实测 APFS 管理 493.93 GB。装机版连续 10 次断电上电均进入登录窗口，第 1 次和第 10 次手动密码登录 Finder 并校验文件。经有线网络更新到正式版后，冷启动健康回执通过。参见[板上实测拓扑](./docs/hardware-inventory.md#j3-nvme)和[真机记录](./docs/milestones.md#j3-nvme-独立启动)。
 
-J3 的 `install`、`update`、`repair` 与 UFS 使用同一份 ZIP。桥接 SN530 曾在 EDL 下报告 `50331650`，使用 UEFI TCP4 可经原厂固件访问。直连 SSD 的 USB-C 路径仍待实测。安装前可用 `./unixnu nvme-probe` 查询 Firehose 能否打开命名空间。
+J3 的 `install`、`update`、`repair` 和 `reset` 与 UFS 使用同一份 ZIP。桥接 SN530 曾在 EDL 下报告 `50331650`，使用 UEFI TCP4 可经原厂固件访问。直连 SSD 的 USB-C 路径仍待实测。安装前可用 `./unixnu nvme-probe` 查询 Firehose 能否打开命名空间。
 
 ### UEFI TCP4 有线安装
 
-1. 从 UEFI Shell 运行 `qcom_macos-installer.efi ufs` 或 `qcom_macos-installer.efi nvme`。也可从外部 Recovery 启动后选目标盘。核对屏幕给出的盘类型、扇区大小和数量，记录整段 `--disk`。在 UEFI 配置有线 IPv4，主机需可访问板端 TCP 54572。
-2. 将板端地址和本次探测输出分别赋给 `Q8B_IP` 与 `Q8B_DISK`。在主机执行下列示例中的一条，按目标替换 `--storage`。有源地址转换时加 `--peer-ip` 指定板端看到的主机地址。
+1. 用 `python3 -I -B QcomMacos-Installer.zip export receiver` 导出接收器，放到 UEFI 可读的 FAT 卷。从 UEFI Shell 运行 `QcomMacos-Installer.efi ufs` 或 `QcomMacos-Installer.efi nvme`。也可从外部 Recovery 启动后选目标盘。核对屏幕给出的盘类型、扇区大小和数量，记录整段 `--disk`。在 UEFI 配置有线 IPv4，主机需可访问板端 TCP 54572。
+2. 将板端地址和本次探测输出分别赋给 `QCOM_MACOS_IP` 与 `QCOM_MACOS_DISK`。在主机执行下列示例中的一条，按目标替换 `--storage`。有源地址转换时加 `--peer-ip` 指定板端看到的主机地址。
 3. 主机打印板端命令。使用 Shell 时执行该命令，使用 Recovery 菜单时选择 `5` 首装或 `6` 更新与修复，按提示输入地址和计划摘要。出现 `Q8B listening 54572` 后在主机按回车。完成后从目标盘启动。首装交由板端制卷并完成首次设置。
 
 ```sh
-./unixnu install --storage ufs --transport tcp --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes
-./unixnu update --storage nvme --transport tcp --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes
-./unixnu repair --storage ufs --transport tcp --tcp "$Q8B_IP" --disk "$Q8B_DISK" --yes
+./unixnu install --storage ufs --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
+./unixnu update --storage nvme --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
+./unixnu repair --storage ufs --transport tcp --tcp "$QCOM_MACOS_IP" --disk "$QCOM_MACOS_DISK" --yes
 ```
 
 ### 独立 Recovery
@@ -77,15 +90,15 @@ J3 的 `install`、`update`、`repair` 与 UFS 使用同一份 ZIP。桥接 SN53
 
 实测 WD PC SN530 512 GB 通过 72 GiB 写入与逐字节回读，完整过程 83 分 40 秒。直接重启和断电冷启后均登录并复验末轮文件。峰值约 80 °C，仍需关注 J3 散热。详见[温控及实盘边界](./docs/milestones.md#nvme-持续读写与温控)。
 
-用 `nvme-audio-esp` 启动装机版，在主机从启动前开始记录串口，每轮使用独立输出目录。板端用普通账户登录，在终端手动运行 [q8b-io](./board/runtime/q8b_nvme_load.c)。程序在主目录建独立目录，每轮最多保留 16 MiB 样本，完成后输出六位测试 ID。第一个数是累计写入 MiB，第二个数是目标 MiB/s，填 0 可去掉程序的主动等待。速度包含同步和全量回读时间。
+用 `nvme-audio-esp` 启动装机版，在主机从启动前开始记录串口，每轮使用独立输出目录。板端用普通账户登录，在终端手动运行 [QcomMacosIO](./board/runtime/qcom_macos_nvme_load.c)。程序在主目录建独立目录，每轮最多保留 16 MiB 样本，完成后输出六位测试 ID。第一个数是累计写入 MiB，第二个数是目标 MiB/s，填 0 可去掉程序的主动等待。速度包含同步和全量回读时间。
 
 ```sh
 # 主机
-python3.13 -IB scripts/40-deploy/resident-uart-console.py --port "$Q8B_UART" --output out/reports/nvme-run
+python3.13 -IB scripts/40-deploy/resident-uart-console.py --port "$RADXA_Q8B_UART" --output out/reports/nvme-run
 
 # 板端
 cd /Library/PrivilegedHelperTools
-caffeinate -di ./q8b-io run 12288 30
+caffeinate -di ./QcomMacosIO run 12288 30
 ```
 
 确认板端输出 `PASS run` 并保留六位测试 ID。趁桌面仍在，主机按相同目标复核串口证据。保留完整日志快照，以便注销后重放。
@@ -95,7 +108,7 @@ cp out/reports/nvme-run/boot.log out/reports/nvme-run/desktop.log
 python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/desktop.log --mib 12288
 ```
 
-验收检查同一次启动的桌面进程、SMART、控制器读写和 Data 增量，要求至少一个 180 秒内增写 3 GiB 的窗口。取样时间和已完成的 4 KiB 页数来自同一条 LIVE。旧日志可回看总量和温度，缺失同源时间时无法判定写入窗口。文件校验以终端结果为准。冷启动后进入相同目录，将 `id` 设为测试 ID，用 `./q8b-io check "$id"` 复核完成标记和末轮文件，再用 `./q8b-io clean "$id"` 清理本轮样本。
+验收检查同一次启动的桌面进程、SMART、控制器读写和 Data 增量，要求至少一个 180 秒内增写 3 GiB 的窗口。取样时间和已完成的 4 KiB 页数来自同一条 LIVE。旧日志可回看总量和温度，缺失同源时间时无法判定写入窗口。文件校验以终端结果为准。冷启动后进入相同目录，将 `id` 设为测试 ID，用 `./QcomMacosIO check "$id"` 复核完成标记和末轮文件，再用 `./QcomMacosIO clean "$id"` 清理本轮样本。
 
 ## 构建
 
@@ -109,7 +122,7 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 | | [Wi-Fi](./docs/ethernet-wifi-bluetooth.md) 的 `q8b-ax210/iwlwifi-ty-a0-gf-a0-72.ucode`、`q8b-ax210/iwlwifi-ty-a0-gf-a0.pnvm` |
 | | [蓝牙](./docs/ethernet-wifi-bluetooth.md#正式系统的蓝牙) 的 `q8b-ax210/ibt-0041-0041.sfi`、`q8b-ax210/ibt-0041-0041.ddc` |
 | | [视频](./docs/iris-video-codec.md) 的 `q8b-video/vpu20_p4_gen2_s6.mbn` |
-| | [USB 救援](#q8b-usb-fastboot)的 `q8b-usb/usb.efi`、`q8b-usb/usb.dtb` 和 EDL 的 `q8b-261015/prog_firehose_ddr.elf` |
+| | [USB 救援](#qcommacos-usb-fastboot)的 `q8b-usb/usb.efi`、`q8b-usb/usb.dtb` 和 EDL 的 `q8b-261015/prog_firehose_ddr.elf` |
 | `--system-dir` | `26C5035r` 的 OS、SystemOS 和 App 原盘 `141-22233-021.dmg`、`141-22145-021.dmg`、`141-22106-021.dmg` |
 
 ```sh
@@ -122,9 +135,9 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 
 `prepare` 核对并导入缺少的原件、获取锁定依赖并编译 DarwinBoot。完整准备会导入 Firehose 和 edl-ng。仅准备 TCP4 时，若本地缺少 Firehose，发行清单的 `transports` 只列出 `tcp`。Recovery 使用的压缩 RAM 工作卷可放在 `q8b-data-seed/data.dbr`，缺失时从系统原件生成，首次生成需要 macOS 管理员权限。安装目标的 APFS 容量由板端根据实际 GPT 确定。
 
-`build` 默认展开 `os-release`。`ufs-release`、`nvme-release` 与 `release` 共用正式构建图。Mac 编译板级内核、签名运行组件并准备系统内容。选择 Docker 后，容器可构建 UEFI、救援环境、载荷、ESP 与安装包。USB 维护盘使用同一份 System 和通用 ESP。完整交付时，安装盘导出 `SYSTEM.IDX`，供修复盘和板端制卷应用复用。
+`build` 默认展开 `os-release`。`ufs-release`、`nvme-release` 与 `release` 共用正式构建图。Mac 编译板级内核、签名运行组件并准备系统。Docker 可构建 UEFI、救援环境、载荷、ESP 与安装包。三种 USB 镜像由安装器按需生成。开发者可通过 `./unixnu build recovery-media recovery-rescue recovery-minimal` 单独构建它们。
 
-`install`、`update`、`repair` 接受 `--install-dir` 指向交付目录，`--media` 指定已有的 XZ。`os-`、`ufs-`、`nvme-` 前缀保留原有命令习惯。直接运行 `qcom_macos-radxa_q8b-installer.zip` 时使用无前缀的操作名和 `--storage`。旧版 XML、预制卷及旧 J3 计划只供归档兼容。
+`./unixnu install`、`update`、`repair`、`reset` 可用 `--install-dir` 指定安装包目录。首装用 `--media FILE` 读取本地 XZ，也可用 `--source URL` 下载。`os-`、`ufs-`、`nvme-` 前缀保留原有命令习惯。旧 XML、预制卷和 J3 V1 仅用于归档。
 
 ### 选择组件与排查重建
 
@@ -133,7 +146,7 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 | 列出板级配置和构建目标 | `./unixnu target list`、`./unixnu components` |
 | 保存选板结果，查看当前配置 | `./unixnu target select radxa-q8b-macos --storage nvme`、`./unixnu target show` |
 | 用当前配置构建固件和 ESP | `./unixnu build firmware esp-image` |
-| 临时选择配置查看开发包计划 | `./unixnu plan release --target q8b_macos27_edl_cpu_metal` |
+| 临时选择配置查看开发包计划 | `./unixnu plan release --target radxa_q8b_macos27_edl_cpu_metal` |
 | 查看正式版依赖、执行环境和文件 | `./unixnu plan --backend docker --json` |
 | 查看固件为何重建 | `./unixnu why firmware --backend docker` |
 | 展开命令并核对执行顺序 | `./unixnu build --backend docker --dry-run` |
@@ -141,15 +154,15 @@ python3.13 -IB scripts/50-verify/verify-nvme-load.py out/reports/nvme-run/deskto
 | 指定安装包输出目录 | `./unixnu build os-package --install-dir 交付目录` |
 | 验证源码与 TLA+ 模型 | `./unixnu verify-repo --backend host`、`./unixnu verify-tla` |
 
-`target select` 将板名和可选的单盘偏好一起写入 `./.q8b-config`。板名可省略 `_defconfig`。`--target` 仅覆盖当前调用。旧版 Adreno 选板记录自动映射到 `radxa-q8b-macos`，已保存的存储偏好继续生效。`build release` 在正式板型下等价于 `build os-release`，开发配置保留对应的低层发布流程。`--backend` 优先于 `Q8B_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
+`target select` 将板名和可选的单盘偏好一起写入 `./.qcom-macos-config`。板名可省略 `_defconfig`。`--target` 仅覆盖当前调用。旧版 Adreno 选板记录自动映射到 `radxa-q8b-macos`，已保存的存储偏好继续生效。`build release` 在正式板型下等价于 `build os-release`，开发配置保留对应的低层发布流程。`--backend` 优先于 `QCOM_MACOS_BACKEND`，两者都省略时使用 `host`。自定义目录按工具所在的仓库根解析，支持含空格的路径。
 
 `plan` 和 `why` 默认查看 `os-release`，也接受多个组件。检查缓存时沿用构建时的后端和输出目录。`why` 会读取大镜像核对内容，遇到上游待构建时标记 `recheck after`。实际构建在上游完成后按产物摘要决定是否复用下游。修复报错后重跑原命令，`[reuse]` 表示已复核通过的组件。`./unixnu clean-build` 仅清除组件成功记录，可先加 `--dry-run` 查看范围。详见[构建与发布架构](./docs/architecture.md)。
 
-Bash 或 Zsh 中可选 `source ./envsetup.sh`，在任意目录使用 `unixnu` 及 `q8b_*`。原有 `make Q8B_BACKEND=docker Q8B_STORAGE=both os-release`、`make why firmware BUILD_FORMAT=json` 等命令共享 Python 构建图和成功记录。`make help` 列出专项台架工具。
+Bash 或 Zsh 中可选 `source ./envsetup.sh`，在任意目录使用 `unixnu` 及 `qcom_macos_*`。原有 `make QCOM_MACOS_BACKEND=docker QCOM_MACOS_STORAGE=both os-release`、`make why firmware BUILD_FORMAT=json` 等命令共享 Python 构建图和成功记录。`make help` 列出专项台架工具。
 
 `./unixnu build userdata` 可单独运行 `os-release` 使用的 SHNGROOT v2 重建步骤。它复用已验证的镜像，缺少镜像时从 OS、SystemOS、App 及三份匹配的卷校验表生成。使用 `make policies` 可以单独重建校验表。整镜像与固定版本的 SHA-256 一致才进入打包。
 
-[Recovery 制卷程序](./board/runtime/q8b_recovery_data.c)在目标板上快速格式化原生 APFS，按系统模板恢复文件和权限。旧版 [Mac 制卷工具](./scripts/30-storage/build-apfs-data.py) 只服务于归档安装格式。
+[Recovery 制卷程序](./board/runtime/qcom_macos_recovery_data.c)在目标板上快速格式化原生 APFS，按系统模板恢复文件和权限。旧版 [Mac 制卷工具](./scripts/30-storage/build-apfs-data.py) 只服务于归档安装格式。
 
 ## 持久化 Data 与 launchd 真机启动
 
@@ -157,7 +170,7 @@ Q8B 已在 8 核模式挂载持久化 APFS Data，运行原版 `/sbin/launchd` �
 
 ## 桌面图形会话与快照启动
 
-日常排查先用 `make capture-replay` 回放上次原始采集。已完成台架准备的双系统开发板可用 `make Q8B_BACKEND=docker bench-preflight TRIAL_GOAL=setup` 并行核验差量包与板卡。已核实 C2 供电的台架用 [`bench-trial` 单轮回归](./docs/desktop-graphics-session.md#单轮回归与离线回放)完成打包、预检、引导、回收、验收和分段计时。
+日常排查先用 `make capture-replay` 回放上次原始采集。已完成台架准备的双系统开发板可用 `make QCOM_MACOS_BACKEND=docker bench-preflight TRIAL_GOAL=setup` 并行核验差量包与板卡。已核实 C2 供电的台架用 [`bench-trial` 单轮回归](./docs/desktop-graphics-session.md#单轮回归与离线回放)完成打包、预检、引导、回收、验收和分段计时。
 
 **Q8B 已在真机通过原生 macOS 桌面、Finder 交互以及连续两轮跨冷启动持久化手动密码登录验收。** 第 35 轮首次在独立 RAM 卷完成单轮原生密码登录与 Finder 交互；第 75–76 轮（`m3b-5aaca4db` → `m3b-9eaf741c`）进一步通过[独立 RAM Data 跨冷启动快照](./docs/desktop-graphics-session.md#独立-ram-data-跨冷启动快照)（`/dev/sda3` 3 段全零区 LZ4 压缩、全量回读校验与 FUA 提交，零改动既有 `SHNGDATA`）完成连续两轮冷启动手动密码登录、Finder 窗口状态自动恢复与有序关机，官方双轮验收 `make ram-snapshot-verify` 通过。板载 CPU 执行软件 Metal 合成，GOP 回读 1920×1080 画面，串口提供键鼠输入，`make trial-console UART_NET=1` 为 en0 提供 IPv4。
 
@@ -191,9 +204,9 @@ Q8B 真机已通过 VideoToolbox 的 H.264、HEVC 8 位和 HEVC Main10 HDR10 4K6
 
 用 `video-firmware`、`video-kernel` 和 `video-runtime` 构建。`VIDEO_CODEC=1` 在原生 Metal 常驻包中启用驱动，在 RAM 试验中默认运行 1080p 短测。追加 `VIDEO_4K60=1` 运行 8 位双格式试验，追加 `VIDEO_4K60=1 VIDEO_HDR10=1` 运行 10 位 HEVC 试验。参见[构建、验证与实测范围](./docs/iris-video-codec.md)。
 
-## Q8B USB Fastboot
+## QcomMacos USB Fastboot
 
-`Q8BStart.efi` 从 ESP 加载 Linux EFI stub、板级 DTB 和包含静态 PID 1 的 initramfs。Linux DWC3 驱动接管 USB1，FunctionFS 通过 Bulk 端点收发 Fastboot。USB 和 UEFI TCP4 共享 [Fastboot 解析器](./firmware/fastboot/fb_proto.c)。USB 服务只挂载 ESP，Ubuntu 与 macOS 根分区都可以离线。
+启动器 `QcomMacosStart.efi` 在 ESP 上沿用原厂启动项指定的文件名，从 ESP 加载 Linux EFI stub、板级 DTB 和包含静态 PID 1 的 initramfs。Linux DWC3 驱动接管 USB1，FunctionFS 通过 Bulk 端点收发 Fastboot。USB 和 UEFI TCP4 共享 [Fastboot 解析器](./firmware/fastboot/fb_proto.c)。USB 服务只挂载 ESP，Ubuntu 与 macOS 根分区都可以离线。
 
 首次构建使用 ARM64 Linux 的 `sdk-lite` 容器。将 `ADB_SERIAL` 设为 `adb devices` 所列的 Q8B 序列号。已有 [固定版本](./scripts/10-firmware/usb-fastboot.py) 的 `./dl/q8b-usb/usb.efi` 与 `usb.dtb` 时可跳过导入。
 
@@ -234,9 +247,9 @@ fastboot -s Q8B-MACOS-01 boot ./build/stage/smp/kernel.macho
 
 USB 服务会临时写入 ESP 并冷重启一次。它将内核压成一个 LZ4 块，在 `EFI/Q8B` 写入 `FBBOOT.TMP`、同步并回读比对。需预留压缩长度加 20 字节头和 64 KiB 余量。双系统此时校验引导项并独占设置、回读 `BootNext=000A`。独立布局通过常驻 `AUTO_BOOT.FLAG` 返回启动器。发布为 `FBBOOT.LZ4` 后服务应答 `OKAY`。若此时主机断线，已发布的请求仍会执行。
 
-Q8BStart 读取请求，删除并复查文件消失后验证解压长度、CRC32 和 Mach-O。DarwinBoot 通过[临时内存卷](./firmware/loader/kernel_volume.c)读取下载副本，常驻的 `kernel.macho` 保留。可按请求 ID 和 CRC32 对照 `USB_FB.LOG` 和 `XNU_PREBOOT.LOG`。XNU 是否执行以新一轮早期日志为准。独立布局下若临时内核校验失败或 DarwinBoot 在交权前返回，启动器会尝试常驻内核并沿用启动失败计数。
+QcomMacosStart 读取请求，删除并复查文件消失后验证解压长度、CRC32 和 Mach-O。DarwinBoot 通过[临时内存卷](./firmware/loader/kernel_volume.c)读取下载副本，常驻的 `kernel.macho` 保留。可按请求 ID 和 CRC32 对照 `USB_FB.LOG` 和 `XNU_PREBOOT.LOG`。XNU 是否执行以新一轮早期日志为准。独立布局下若临时内核校验失败或 DarwinBoot 在交权前返回，启动器会尝试常驻内核并沿用启动失败计数。
 
-- `make Q8B_BACKEND=docker qemu-usb-boot` 使用已暂存的内核、配套文件和 DarwinBoot，检查双系统和独立布局的发布流程，在仅含临时内核的 QEMU 测试盘上验证交接，再用损坏的 CRC32 验证常驻内核回退。
+- `make QCOM_MACOS_BACKEND=docker qemu-usb-boot` 使用已暂存的内核、配套文件和 DarwinBoot，检查双系统和独立布局的发布流程，在仅含临时内核的 QEMU 测试盘上验证交接，再用损坏的 CRC32 验证常驻内核回退。
 - `make usb-boot-smoke ADB_SERIAL="$ADB_SERIAL"` 从已枚举的双系统 USB Fastboot 启动项目测试内核。它在副本里等长替换 Q8B 首条日志，等待该板自动回 Ubuntu，通过 ADB 只读采集 ESP 和 LBA 16 至 255，核对请求 ID、内核 CRC32、DarwinBoot 读取和 XNU 标记。适用于当前运行到 Data 卷挂载错误后自动重启的 SMP 版本，日志存放于 `./out/hardware-captures/usb-boot-<标记>/`。
 
 UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu-fastboot` 时，若已暂存 `kernel.macho`、配套文件及 `DarwinBoot.efi`，会在原有的分区和文件测试后，通过 TCP 发送内核并检查交权记录。详见[真机和 QEMU 验收记录](./docs/milestones.md)。
@@ -256,8 +269,8 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 
 ### 常驻系统的启动确认与救援
 
-1. [Q8BStart](./firmware/loader/q8b_start.c) 从同盘 `q8b-log` 的 SHLOG001 日志窗口只读前 4096 字节。上次回执与 `BOOT_FAIL.CNT` 的代号和健康条件匹配时，先把有效失败次数清零，再检查阈值。新尝试写入计数、代号和 CRC，刷新并回读后才加载 DarwinBoot。预引导日志显示的 0 和盘上新尝试的 1 属于相邻两步。
-2. [XNU 日志线程](./board/package/BootLog.c) 在既有 v5 头块偏移 256 写入 [QBH1 回执](./board/package/Q8BBootHealth.h)。桌面配置要求 PID 1 就绪、正确的持久 Data 已挂载、窗口服务与初装或登录进程稳定、已确认出帧。启用 USB 时还要求控制器正常。连续 3 个已同步采样满足条件后，在下一次头写入公布结果。实体键鼠操作和密码登录另外验收。
+1. [QcomMacosStart](./firmware/loader/qcom_macos_start.c) 从同盘 `q8b-log` 的 SHLOG001 日志窗口只读前 4096 字节。上次回执与 `BOOT_FAIL.CNT` 的代号和健康条件匹配时，先把有效失败次数清零，再检查阈值。新尝试写入计数、代号和 CRC，刷新并回读后才加载 DarwinBoot。预引导日志显示的 0 和盘上新尝试的 1 属于相邻两步。
+2. [XNU 日志线程](./board/package/BootLog.c) 在既有 v5 头块偏移 256 写入 [QBH1 回执](./board/package/QcomMacosBootHealth.h)。桌面配置要求 PID 1 就绪、正确的持久 Data 已挂载、窗口服务与初装或登录进程稳定、已确认出帧。启用 USB 时还要求控制器正常。连续 3 个已同步采样满足条件后，在下一次头写入公布结果。实体键鼠操作和密码登录另外验收。
 3. 连续三次没有有效回执，第 4 次开机进入 Fastboot。读写计数文件失败也进入救援。保留 `USB_BOOT.LOG` 和 `XNU_PREBOOT.LOG`。核对 `fastboot -s Q8B-MACOS-01 oem status`，在独立盘上修复故障并核验版本后执行 `fastboot -s Q8B-MACOS-01 oem clear-bootfail`，再执行 `fastboot -s Q8B-MACOS-01 reboot`。临时内核、空闲超时和单独重启均保留失败计数。
 
 首装重建所选盘的分区表。安装前核对目标介质、容量和盘身份。独占部署从 UEFI 引导，无需 Ubuntu、ADB 或一次性 BootNext。双系统开发板继续用 [双系统图形试验入口](./docs/desktop-graphics-session.md)，该入口依赖原有 Ubuntu 分区。
@@ -268,24 +281,24 @@ UEFI TCP4 模式直接将内存中的下载交给 DarwinBoot。执行 `make qemu
 
 ```sh
 ./unixnu build commissioning-esp --backend host
-make Q8B_BACKEND=host resident-console Q8B_UART="$Q8B_UART" CONSOLE_OUTPUT=build/commissioning/boot-1
+make QCOM_MACOS_BACKEND=host resident-console RADXA_Q8B_UART="$RADXA_Q8B_UART" CONSOLE_OUTPUT=build/commissioning/boot-1
 ```
 
 正式内核在整块 QBH1 同步成功后经串口单向发送一次回执。上电前启动 [串口工具](./scripts/40-deploy/resident-uart-console.py)，收到健康回执后自动退出。需要装机交互时，`commissioning-esp` 用已验证发布包生成独立的 `./build/commissioning/bench-esp.img`，复用正式 ADT、根卷策略、签名组件及救援文件。专用内核和 `q8b-commission=1` 同时生效时，串口按本轮代号接收 `small`、`frame`、`key tab`、`click 960 540` 和 `restart` 等命令。预览图在会话结束时清理。重启时等待 GPU 交接和实际 UEFI 倒计时，随后按 F2 进入设置，选择重启到 EDL/9008。只在完成 I/O 且已回到固件或下载环境后冷断电。
 
-在仅连接目标板的宿主执行下列只读采集。每次使用单独目录，`Q8B_EDL_LOADER` 指向匹配的 DDR 加载程序。先用 `./unixnu layout --storage ufs --disk SIZE:COUNT` 代入实测几何，将 `q8b-log` 的 `first_lba` 赋给 `Q8B_LOG_FIRST`。
+在仅连接目标板的宿主执行下列只读采集。每次使用单独目录，`QCOM_MACOS_EDL_LOADER` 指向匹配的 DDR 加载程序。先用 `./unixnu layout --storage ufs --disk SIZE:COUNT` 代入实测几何，将 `q8b-log` 的 `first_lba` 赋给 `QCOM_MACOS_LOG_FIRST`。
 
 ```sh
 umask 077
 capture=build/commissioning/readback-1
 mkdir "$capture"
 read_ufs() {
-  "$EDL_NG_BIN" --loader "$Q8B_EDL_LOADER" --memory UFS read-sector "$1" "$2" "$capture/$3" --lun 0
+  "$EDL_NG_BIN" --loader "$QCOM_MACOS_EDL_LOADER" --memory UFS read-sector "$1" "$2" "$capture/$3" --lun 0
 }
 read_ufs 16 240 early.bin
 read_ufs 256 131072 esp.img
 read_ufs 4430080 1 store.bin
-read_ufs "$Q8B_LOG_FIRST" 8192 logwin.bin
+read_ufs "$QCOM_MACOS_LOG_FIRST" 8192 logwin.bin
 make verify-resident-capture READBACK_CAPTURE="$capture" CAPTURE_EXPECT=resume
 ```
 
@@ -300,10 +313,10 @@ GPT v3 首装完成时已有可挂载的 APFS，首启和后续冷启均为 `CAP
 | `./scripts/00-env/build.py` · `./scripts/lib/build_*.py` | Make 参数转换、构建计划、组件内容核验、宿主与 Docker 执行、失败恢复 | 是 |
 | `./configs/*_defconfig` | 声明式目标配置（独立 EDL / 单核 / 持久 Data / CPU Metal / Adreno 原生图形 / 双系统开发） | 是 |
 | `./docker/` | 多阶段 `Dockerfile`（`sdk-lite` / `full-xnu`）、`entrypoint.sh`、`docker-compose.yml` | 是 |
-| `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`q8b_ufs_log.c`、`q8b_isa_emu.c`、签名策略头 | 是 |
-| `./firmware/` | AArch64 UEFI 探针、Q8BStart、Fastboot 和临时内核交接 | 是 |
+| `./board/` | `SC8280XP` SoC 描述、XNU 补丁、`ShengUfs` 移植、`radxa_q8b_ufs_log.c`、`qcom_macos_isa_emu.c`、签名策略头 | 是 |
+| `./firmware/` | AArch64 UEFI 探针、QcomMacosStart、Fastboot 和临时内核交接 | 是 |
 | `./specs/tla/` | [25 份 TLA+ 规约](./specs/tla/README.md)，覆盖动态分区、双介质安装和恢复、启动槽、UFS 权属、NVMe 引导盘、Fastboot、Data 续启、图形传输、串口、DPU 直扫、异步翻页、无线与有线联网、VPU 编解码 | 是 |
-| `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `q8b.sh` | 是 |
+| `./scripts/` | `mk_esp_image.py`、`mk_edl_bundle.py`、`stage_payload.py`、`verify_tla_conformance.py` 与 `qcom-macos.sh` | 是 |
 | `./docs/` | [硬件清单](./docs/hardware-inventory.md)、[架构说明](./docs/architecture.md)、[里程碑](./docs/milestones.md) | 是 |
 | `./third_party/pins.json` | 锁定 `UniXNU`、`UniXNU-sheng` 和 LZ4 精确 commit | 是 |
 | `./dl/` · `./build/` · `./out/` · `./backups/` | 外部输入缓存、构建中间产物、发布包与原始备份 | 忽略 |

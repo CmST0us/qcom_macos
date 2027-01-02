@@ -150,7 +150,7 @@ class SnapshotDeviceTests(SyntheticBoard):
     def setUp(self):
         super().setUp()
         self.enterContext(redirect_stdout(StringIO()))
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="q8b-snapshot-test-")))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="qcom-macos-snapshot-test-")))
         self.captures = self.root / "out/hardware-captures"
         self.armed = self.root / "armed.json"
         self.boot = 1

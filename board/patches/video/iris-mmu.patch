@@ -74,7 +74,7 @@ index c32e095..b3b7757 100644
 +/* The same ArmSmmu4K image is checked during program, live updates and disable.
 + * Restrict the Q8B USB/DPU read-only field conventions to this Apps MMU-500
 + * bank. Preserve errors, VA64, type, M, fault policy, attributes and roots. */
-+static int q8b_read32(void *cookie, size_t at, uint32_t *value)
++static int radxa_q8b_read32(void *cookie, size_t at, uint32_t *value)
 +{
 +    const struct qcom_iris_mmu *m = cookie;
 +    const int rc = m->bus.read32(m->bus.cookie, at, value);
@@ -92,25 +92,25 @@ index c32e095..b3b7757 100644
 +    return 0;
 +}
 +
-+static int q8b_read64(void *cookie, size_t at, uint64_t *value)
++static int radxa_q8b_read64(void *cookie, size_t at, uint64_t *value)
 +{
 +    const ArmSmmu4KIo *bus = &((struct qcom_iris_mmu *)cookie)->bus;
 +    return bus->read64(bus->cookie, at, value);
 +}
 +
-+static int q8b_write32(void *cookie, size_t at, uint32_t value)
++static int radxa_q8b_write32(void *cookie, size_t at, uint32_t value)
 +{
 +    const ArmSmmu4KIo *bus = &((struct qcom_iris_mmu *)cookie)->bus;
 +    return bus->write32(bus->cookie, at, value);
 +}
 +
-+static int q8b_write64(void *cookie, size_t at, uint64_t value)
++static int radxa_q8b_write64(void *cookie, size_t at, uint64_t value)
 +{
 +    const ArmSmmu4KIo *bus = &((struct qcom_iris_mmu *)cookie)->bus;
 +    return bus->write64(bus->cookie, at, value);
 +}
 +
-+static int q8b_barrier(void *cookie)
++static int qcom_macos_barrier(void *cookie)
 +{
 +    const ArmSmmu4KIo *bus = &((struct qcom_iris_mmu *)cookie)->bus;
 +    return bus->barrier(bus->cookie);
@@ -127,7 +127,7 @@ index c32e095..b3b7757 100644
 +    if (id0 != 0x4c017ea2 || id1 != 0x6000006e || id2 != 0x5111) return ArmSmmu4KSuccess;
 +    if (!m->context.asid || m->context.asid > 255) return ArmSmmu4KArgument;
 +    m->bus = *io;
-+    m->io = (ArmSmmu4KIo){m, io->register_bytes, q8b_read32, q8b_read64, q8b_write32, q8b_write64, q8b_barrier};
++    m->io = (ArmSmmu4KIo){m, io->register_bytes, radxa_q8b_read32, radxa_q8b_read64, radxa_q8b_write32, radxa_q8b_write64, qcom_macos_barrier};
 +    return ArmSmmu4KSuccess;
 +}
 +

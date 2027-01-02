@@ -23,7 +23,7 @@ TAG = "q8b-abcdef01"
 TRIAL = dict(tag=TAG, boot_args=f"build-tag={TAG} autoreset=8", login_log=True, account_check=True)
 CREATE = b"apfs_keybag_create:3781: failed to add apfs unlock records range in nx keybag, err = 6"
 GET = b"apfs_keybag_get:2822: failed to get apfs volume keybag, err = 6"
-ACCOUNT = b"[ 13.6]: exec: pid 42 q8b-account\n[ 16.75]: exit: pid 42 q8b-account status 0x1200\n"
+ACCOUNT = b"[ 13.6]: exec: pid 42 QcomMacosUser\n[ 16.75]: exit: pid 42 QcomMacosUser status 0x1200\n"
 GOP = b"[Q8B] GOP frame=12 export=1 adler32=1234abcd\n"
 SUMMARY = (
     b"[Q8B] loginlog status=0 up=20 scanned=5 count=5 od=3 host=2 agent=0 login=0\n"

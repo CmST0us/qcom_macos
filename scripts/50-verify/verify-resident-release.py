@@ -22,7 +22,7 @@ import board_config  # noqa: E402
 import resident_package_policy as policy  # noqa: E402
 import mk_edl_bundle as edl  # noqa: E402
 import mk_esp_image as esp  # noqa: E402
-from release_names import INSTALLER_ZIP, PREVIOUS_INSTALLER  # noqa: E402
+from release_names import INSTALLER_ZIP, PREVIOUS_NAMES  # noqa: E402
 import shngroot  # noqa: E402
 from ufs_layout import DATA_IMAGE, DISK_ID, LAYOUT_VERSION, PACKAGE_FILES  # noqa: E402
 
@@ -88,12 +88,12 @@ def install_plan(cfg, info):
     from legacy_ufs import FULL
     # Never take the reference geometry or the amount written from the release itself.
     cfg = board_config.ufs_config(cfg)
-    total = int(cfg["Q8B_LUN0_TOTAL_SECTORS"])
-    efi_first = int(cfg["Q8B_EFI_FIRST_LBA"])
-    efi_last = int(cfg["Q8B_EFI_LAST_LBA"])
+    total = int(cfg["QCOM_MACOS_LUN0_TOTAL_SECTORS"])
+    efi_first = int(cfg["QCOM_MACOS_EFI_FIRST_LBA"])
+    efi_last = int(cfg["QCOM_MACOS_EFI_LAST_LBA"])
     efi_sectors = efi_last - efi_first + 1
-    ud_first = int(cfg["Q8B_USERDATA_FIRST_LBA"])
-    ud_last = int(cfg["Q8B_USERDATA_LAST_LBA"])
+    ud_first = int(cfg["QCOM_MACOS_USERDATA_FIRST_LBA"])
+    ud_last = int(cfg["QCOM_MACOS_USERDATA_LAST_LBA"])
     target = edl.release_target(cfg, usb_fastboot=True, **PROFILE)
     if target == board_config.RESIDENT_NAME and info.get("target") == board_config.PREVIOUS_RELEASE:
         target = board_config.PREVIOUS_RELEASE
@@ -115,12 +115,12 @@ def install_plan(cfg, info):
             if part.keys() != expected.keys():
                 raise ValueError("GPT v3 分区字段有误")
         auto = edl.validate_native_storage(info["storage"], release=True)
-        if auto != (cfg["Q8B_TARGET_NAME"] == board_config.RESIDENT_NAME):
+        if auto != (cfg["QCOM_MACOS_TARGET_NAME"] == board_config.RESIDENT_NAME):
             raise ValueError("build-info.json storage.transport 与发布目标不符")
         return edl.install_files()
 
     # Old releases remain verifiable as historical evidence, never as a native APFS update.
-    if "transport" in info["storage"] or cfg["Q8B_TARGET_NAME"] == board_config.RESIDENT_NAME:
+    if "transport" in info["storage"] or cfg["QCOM_MACOS_TARGET_NAME"] == board_config.RESIDENT_NAME:
         raise ValueError("旧版 Data 发布包需要原 UFS 目标和存储清单")
     efi, userdata = info["partitions"]
     check_fields(efi, "efi.", label="efi", first_lba=efi_first, last_lba=efi_last, sectors=efi_sectors)
@@ -132,7 +132,7 @@ def install_plan(cfg, info):
     primary, backup = edl.build_gpt_4k(total, efi_first, efi_last, ud_first, ud_last)
     xml = PlanXML()
     edl.write_rawprogram_and_patch(xml, SECTOR, total, efi_first, efi_sectors, ud_first, ROOT_SECTORS,
-                                   int(cfg["Q8B_BOOTLOG_BLOCKS"]), int(cfg["Q8B_EARLYLOG_START_LBA"]))
+                                   int(cfg["QCOM_MACOS_BOOTLOG_BLOCKS"]), int(cfg["QCOM_MACOS_EARLYLOG_START_LBA"]))
     # Exact templates cover all operations, including order, offsets, dynamic disk expressions and CRCs.
     return {**xml, "gpt_main0.bin": primary, "gpt_backup0.bin": backup, "zero_4k.bin": bytes(SECTOR),
             "flash-edl.sh": edl.FLASH_EDL_SH.encode(), "flash-fastboot.sh": edl.FLASH_FASTBOOT_SH.encode()}
@@ -148,8 +148,9 @@ def verify_files(release, hashes, plan):
         if name in plan and digest != hashlib.sha256(plan[name]).hexdigest():
             if name == "flash-fastboot.sh":
                 # The previous published script printed the former ZIP name in its help.
-                previous = plan[name].replace(INSTALLER_ZIP.encode(), PREVIOUS_INSTALLER.encode())
-                if digest == hashlib.sha256(previous).hexdigest():
+                previous = (plan[name].replace(INSTALLER_ZIP.encode(), old.encode())
+                            for old in PREVIOUS_NAMES[INSTALLER_ZIP])
+                if any(digest == hashlib.sha256(script).hexdigest() for script in previous):
                     continue
             raise ValueError(f"{name} 与固定 LUN0 4K 安装计划不符")
 
@@ -275,7 +276,7 @@ def verify_release(release):
         from apfs_partition import validate_image
         validate_image(release / DATA_IMAGE, FULL.data_pages)
         root_policies = verify_root_entries(header, info)
-    mib = int(cfg["Q8B_ESP_SIZE_MIB"])
+    mib = int(cfg["QCOM_MACOS_ESP_SIZE_MIB"])
     if (release / "esp.img").stat().st_size != mib << 20:
         raise ValueError("esp.img 长度与 EFI 分区不符")
     verify_files(release, info["sha256"], plan)

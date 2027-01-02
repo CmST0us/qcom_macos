@@ -36,7 +36,7 @@ class SourceDependenciesTest(unittest.TestCase):
         (tools / "uname").chmod(0o755)
         self.env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         self.env.update(PATH=str(tools) + os.pathsep + os.environ["PATH"], TMPDIR=str(self.root),
-                        TEST_PLATFORM="Linux", Q8B_BACKEND="host", LLVM_CLANG=sys.executable,
+                        TEST_PLATFORM="Linux", QCOM_MACOS_BACKEND="host", LLVM_CLANG=sys.executable,
                         LLD_LINK=sys.executable, TLA2TOOLS_JAR=sys.executable, QEMU_EDK2_CODE=sys.executable,
                         GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1",
                         GIT_CONFIG_GLOBAL=str(self.root / "empty-config"))

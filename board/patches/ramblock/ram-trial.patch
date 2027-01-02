@@ -9,19 +9,19 @@
 @@ -22,4 +23,5 @@
  #include "PersistOverlay.h"
  #include "DirectDisk.h"
-+#include "Q8BRamTrial.h"
++#include "QcomMacosRamTrial.h"
 
  extern "C" {
 @@ -34,4 +36,5 @@
  volatile uint64_t native_ram_block_writes = 0;
  volatile uint64_t native_ram_block_failures = 0;
-+volatile uint64_t q8b_ram_syncs = 0, q8b_ram_invalid = 0, q8b_ram_offline = 0;
++volatile uint64_t qcom_macos_ram_syncs = 0, qcom_macos_ram_invalid = 0, qcom_macos_ram_offline = 0;
  volatile uint64_t native_ram_block_resident_bytes = 0;
  volatile uint32_t native_ram_block_sparse = 0;
 @@ -80,4 +83,5 @@
    SeedDisk big = {};
    bool isBig = false;
-+  Q8BRamTrial trial;
++  QcomMacosRamTrial trial;
    uint8_t seedHash[32] = {};
    persist::Overlay overlay;
 @@ -246,4 +250,5 @@
@@ -34,9 +34,9 @@
    IOReturn reportWriteProtection(bool *value) override { *value = false; return kIOReturnSuccess; }
    IOReturn doSynchronizeCache() override {
 -    if (!online) return kIOReturnNotReady;
-+    if (trial.enabled()) __atomic_fetch_add(&q8b_ram_syncs, 1, __ATOMIC_RELAXED);
++    if (trial.enabled()) __atomic_fetch_add(&qcom_macos_ram_syncs, 1, __ATOMIC_RELAXED);
 +    if (!online) {
-+      if (trial.enabled()) __atomic_fetch_add(&q8b_ram_offline, 1, __ATOMIC_RELAXED);
++      if (trial.enabled()) __atomic_fetch_add(&qcom_macos_ram_offline, 1, __ATOMIC_RELAXED);
 +      return kIOReturnNotReady;
 +    }
      // Write through: every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h).
@@ -81,11 +81,11 @@
 -      (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) return kIOReturnBadArgument;
 -  if (!gate) return kIOReturnNotReady;
 +      (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) {
-+    if (trial.enabled()) __atomic_fetch_add(&q8b_ram_invalid, 1, __ATOMIC_RELAXED);
++    if (trial.enabled()) __atomic_fetch_add(&qcom_macos_ram_invalid, 1, __ATOMIC_RELAXED);
 +    return kIOReturnBadArgument;
 +  }
 +  if (!gate) {
-+    if (trial.enabled()) __atomic_fetch_add(&q8b_ram_offline, 1, __ATOMIC_RELAXED);
++    if (trial.enabled()) __atomic_fetch_add(&qcom_macos_ram_offline, 1, __ATOMIC_RELAXED);
 +    return kIOReturnNotReady;
 +  }
    const uint64_t bytes = count * 512;
@@ -94,7 +94,7 @@
    const uint64_t gated = mach_absolute_time();
 -  if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
 +  if (!online) {
-+    if (trial.enabled()) __atomic_fetch_add(&q8b_ram_offline, 1, __ATOMIC_RELAXED);
++    if (trial.enabled()) __atomic_fetch_add(&qcom_macos_ram_offline, 1, __ATOMIC_RELAXED);
 +    IOLockUnlock(gate);
 +    return kIOReturnNotReady;
 +  }

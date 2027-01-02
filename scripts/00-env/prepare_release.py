@@ -33,7 +33,7 @@ IPSW_FILES = {
 
 def board_files(transport="edl"):
     usb = runpy.run_path(str(SCRIPTS / "10-firmware/usb-fastboot.py"))["BLOBS"]
-    intel = runpy.run_path(str(ROOT / "board/scripts/q8b_ax210_fw.py"))["AX210_BLOBS"]
+    intel = runpy.run_path(str(ROOT / "board/scripts/qcom_macos_ax210_fw.py"))["AX210_BLOBS"]
     files = {
         **{Path("q8b-adreno") / name: pin for name, (_, pin) in adreno_firmware.FIRMWARE.items()},
         **{Path("q8b-ax210") / name: pin for name, pin in intel.values()},
@@ -144,9 +144,9 @@ def main():
     parser.add_argument("--transport", choices=("edl", "cable", "tcp"), default="edl")
     args = parser.parse_args()
     if sys.platform != "darwin" or sys.version_info < (3, 11):
-        raise ValueError("请在 macOS 上使用 Python 3.11+ 运行准备命令，推荐 Q8B_PYTHON=python3.13")
+        raise ValueError("请在 macOS 上使用 Python 3.11+ 运行准备命令，推荐 QCOM_MACOS_PYTHON=python3.13")
     os.chdir(ROOT)
-    downloads = Path(os.environ.get("Q8B_DL_DIR") or ROOT / "dl").resolve()
+    downloads = Path(os.environ.get("QCOM_MACOS_DL_DIR") or ROOT / "dl").resolve()
     import_files(args.firmware_dir, downloads, board_files(args.transport))
     dependencies.prepare_dependencies()
     if args.transport != "tcp":
@@ -165,8 +165,8 @@ def main():
             source = args.firmware_dir / seed
             import_files(args.firmware_dir, downloads, {seed: Digests().file(source, source.stat())})
         else:
-            env = dict(os.environ, Q8B_DL_DIR=str(downloads), Q8B_PYTHON=sys.executable)
-            for key in ("Q8B_DATA_RAMDISK", "Q8B_LAB_USER", "Q8B_LAB_PASSWORD", "Q8B_DATA_GIB"):
+            env = dict(os.environ, QCOM_MACOS_DL_DIR=str(downloads), QCOM_MACOS_PYTHON=sys.executable)
+            for key in ("QCOM_MACOS_DATA_RAMDISK", "QCOM_MACOS_LAB_USER", "QCOM_MACOS_LAB_PASSWORD", "QCOM_MACOS_DATA_GIB"):
                 env.pop(key, None)
             subprocess.run(["bash", "scripts/30-storage/make-data-seed.sh"], env=env, check=True)
     print(f"[prepare] PASS  transport={args.transport}")

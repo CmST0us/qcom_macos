@@ -31,17 +31,17 @@ build_efi() {
   fi
   case "$efi_role" in
     reset|recovery)
-      common+=(-DQ8B_RECOVERY)
-      if [ "$efi_role" = reset ]; then common+=(-DQ8B_RECOVERY_RESET); fi
-      if [ "$emulation" = 1 ] && [ "${Q8B_RECOVERY_FULL_TEST:-0}" != 1 ]; then
-        common+=(-DQ8B_RECOVERY_ZERO_FIXTURE)
+      common+=(-DQCOM_MACOS_RECOVERY)
+      if [ "$efi_role" = reset ]; then common+=(-DQCOM_MACOS_RECOVERY_RESET); fi
+      if [ "$emulation" = 1 ] && [ "${QCOM_MACOS_RECOVERY_FULL_TEST:-0}" != 1 ]; then
+        common+=(-DQCOM_MACOS_RECOVERY_ZERO_FIXTURE)
       fi
       ;;
     ram-fastboot)
-      common+=(-DQ8B_RECOVERY -DQ8B_RAM_FASTBOOT -Wno-unused-function)
-      if [ "$emulation" = 1 ]; then common+=(-DQ8B_NVME_EMULATION -DQ8B_FASTBOOT_QEMU_SLIRP=1); fi
+      common+=(-DQCOM_MACOS_RECOVERY -DQCOM_MACOS_RAM_FASTBOOT -Wno-unused-function)
+      if [ "$emulation" = 1 ]; then common+=(-DQCOM_MACOS_NVME_EMULATION -DQCOM_MACOS_FASTBOOT_QEMU_SLIRP=1); fi
       ;;
-    qemu-fastboot) common+=(-DQ8B_FASTBOOT_QEMU_SLIRP=1) ;;
+    qemu-fastboot) common+=(-DQCOM_MACOS_FASTBOOT_QEMU_SLIRP=1) ;;
   esac
   log "编译 UEFI 应用: $name ($# sources)"
   for src in "$@"; do
@@ -51,11 +51,11 @@ build_efi() {
       flags+=(-fno-rtti -fno-exceptions -I"$INSTALLER/freestanding" -I"$SHA_DIR")
     fi
     if [[ "$src" == *.S ]]; then flags+=(-I"$work"); fi
-    if [ "$emulation" = 1 ] && [ "$src" = "$LOADER/slot_manager.c" ]; then flags+=(-DQ8B_NVME_EMULATION); fi
+    if [ "$emulation" = 1 ] && [ "$src" = "$LOADER/slot_manager.c" ]; then flags+=(-DQCOM_MACOS_NVME_EMULATION); fi
     if [ "$src" = "$INSTALLER/nvme_install.c" ] || [ "$src" = "$RECOVERY/media.c" ]; then
       flags+=(-Wno-unused-function)
       if [ "$emulation" = 1 ]; then
-        flags+=(-DQ8B_NVME_EMULATION)
+        flags+=(-DQCOM_MACOS_NVME_EMULATION)
       fi
     fi
     if [ "$src" = "$LZ4/lz4.c" ]; then
@@ -89,20 +89,20 @@ build_boot_apps() {
     -o "$work/test_boot_image"
   "$work/test_boot_image"
 
-  build_efi "Q8BStart" \
-    "$FIRMWARE_DIR/loader/q8b_start.c" \
+  build_efi "QcomMacosStart" \
+    "$FIRMWARE_DIR/loader/qcom_macos_start.c" \
     "$FIRMWARE_DIR/loader/kernel_volume.c" \
     "$FIRMWARE_DIR/fastboot/boot_image.c" \
     "$LZ4/lz4.c"
-  build_efi "Q8BProbe" "$FIRMWARE_DIR/probe/q8b_probe.c"
-  build_efi "Q8BUfsProbe" "$FIRMWARE_DIR/probe/q8b_ufs_probe.c"
-  build_efi "Q8BRamTest" "$FIRMWARE_DIR/probe/q8b_ramtest.c"
-  build_tcp_fastboot Q8BFastboot
+  build_efi "RadxaQ8BProbe" "$FIRMWARE_DIR/probe/radxa_q8b_probe.c"
+  build_efi "RadxaQ8BUfsProbe" "$FIRMWARE_DIR/probe/radxa_q8b_ufs_probe.c"
+  build_efi "RadxaQ8BRamTest" "$FIRMWARE_DIR/probe/radxa_q8b_ramtest.c"
+  build_tcp_fastboot QcomMacosFastboot
 }
 
 build_tcp_fastboot() {
   build_efi "$1" \
-    "$FIRMWARE_DIR/fastboot/q8b_fastboot.c" \
+    "$FIRMWARE_DIR/fastboot/qcom_macos_fastboot.c" \
     "$FIRMWARE_DIR/fastboot/boot_image.c" \
     "$FIRMWARE_DIR/loader/kernel_volume.c" \
     "$FIRMWARE_DIR/fastboot/fb_proto.c" \
@@ -112,51 +112,51 @@ build_tcp_fastboot() {
 
 case "${1:-}" in
   --ram-fastboot|--qemu-ram-fastboot)
-    app=Q8BRamFastboot
+    app=RadxaQ8BRamFastboot
     transport="$FASTBOOT/fb_usb_efi.c"
     if [ "$1" = --qemu-ram-fastboot ]; then
-      app=Q8BRamFastbootTest
+      app=RadxaQ8BRamFastbootTest
       transport="$FASTBOOT/fb_tcp.c"
       emulation=1
     fi
     efi_role=ram-fastboot build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" \
       "$FASTBOOT/fb_proto.c" "$FASTBOOT/ram_install.c" "$transport"
     if [ "$emulation" = 1 ]; then
-      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-ram-fastboot.py" "$work/$app.efi"
+      "${QCOM_MACOS_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-ram-fastboot.py" "$work/$app.efi"
       exit 0
     fi
     shift
     ;;
   --slot-manager|--qemu-slots)
-    app=Q8BSlotStart
+    app=QcomMacosSlotStart
     if [ "$1" = --qemu-slots ]; then
       emulation=1
-      app=Q8BSlotStartTest
+      app=QcomMacosSlotStartTest
     fi
     build_efi "$app" "$LOADER/slot_start.c" "${SLOTS[@]}" "$LOADER/kernel_volume.c" \
       "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp"
     if [ "$emulation" = 1 ]; then
-      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-slots.py" "$work/$app.efi"
+      "${QCOM_MACOS_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-slots.py" "$work/$app.efi"
       exit 0
     fi
     shift
     ;;
   --qemu-fastboot)
-    efi_role=qemu-fastboot build_tcp_fastboot Q8BFastbootTest
+    efi_role=qemu-fastboot build_tcp_fastboot QcomMacosFastbootTest
     shift
     ;;
   --recovery-lab|--recovery-reset|--qemu-reset)
     cd "$REPO_ROOT"
-    python="${Q8B_PYTHON:-python3}"
+    python="${QCOM_MACOS_PYTHON:-python3}"
     embed=("$python" -I -B "$SCRIPTS_DIR/10-firmware/embed-recovery.py" "$work/embedded.S")
     if [ "$1" = --recovery-lab ]; then
       "${embed[@]}"
-      build_efi Q8BApfsLab "$RECOVERY/lab.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c" \
+      build_efi QcomMacosApfsLab "$RECOVERY/lab.c" "$RECOVERY/runtime.c" "$FIRMWARE_DIR/loader/kernel_volume.c" \
         "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" "$work/embedded.S"
     else
-      app=qcom_macos-reset_data
+      app=QcomMacos-RadxaQ8B-ResetData
       if [ "$1" = --qemu-reset ]; then
-        app=Q8BResetDataTest
+        app=QcomMacosResetDataTest
         emulation=1
         "$python" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-reset.py" --prepare "$work/reset.bin"
         "${embed[@]}" --fixture "$work/reset.bin"
@@ -176,14 +176,14 @@ case "${1:-}" in
     shift
     ;;
   --ufs-inventory)
-    build_efi Q8BUfsInventory "$RECOVERY/test_ufs_probe.c"
+    build_efi RadxaQ8BUfsInventory "$RECOVERY/test_ufs_probe.c"
     shift
     ;;
   --recovery|--qemu-recovery|--recovery-test|--qemu-slot-update)
-    app=qcom_macos-recovery
+    app=QcomMacos-Recovery
     if [ "$1" != --recovery ]; then
       emulation=1
-      app=Q8BRecoveryTest
+      app=QcomMacosRecoveryTest
     fi
     [ -f "$SHA_DIR/NativeAdrenoSha256.cpp" ] || die "缺少锁定的 UniXNU 源码，请运行 ./unixnu fetch"
     efi_role=recovery build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
@@ -191,21 +191,21 @@ case "${1:-}" in
       "$RECOVERY/menu.c" "$RECOVERY/media.c" "$RECOVERY/runtime.c" "$LOADER/kernel_volume.c" \
       "$RECOVERY/slot_media.c" "$RECOVERY/slot_update.c" "${SLOTS[@]}"
     if [ "$1" = --qemu-recovery ]; then
-      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-recovery.py" "$work/$app.efi"
-      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-provision.py" "$work/$app.efi"
+      "${QCOM_MACOS_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-recovery.py" "$work/$app.efi"
+      "${QCOM_MACOS_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-provision.py" "$work/$app.efi"
       exit 0
     fi
     if [ "$1" = --qemu-slot-update ]; then
-      build_efi Q8BSlotStartTest "$LOADER/slot_start.c" "${SLOTS[@]}" "$LOADER/kernel_volume.c" \
+      build_efi QcomMacosSlotStartTest "$LOADER/slot_start.c" "${SLOTS[@]}" "$LOADER/kernel_volume.c" \
         "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp"
-      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-slot-update.py" \
-        "$work/$app.efi" "$work/Q8BSlotStartTest.efi"
+      "${QCOM_MACOS_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-slot-update.py" \
+        "$work/$app.efi" "$work/QcomMacosSlotStartTest.efi"
       exit 0
     fi
     shift
     ;;
   --storage-installer|--nvme-installer|--qemu-nvme-installer)
-    app=qcom_macos-installer
+    app=QcomMacos-Installer
     if [ "$1" = --nvme-installer ]; then app=Q8BNvmeInstall; fi
     if [ "$1" = --qemu-nvme-installer ]; then
       emulation=1
@@ -215,7 +215,7 @@ case "${1:-}" in
     build_efi "$app" "$INSTALLER/nvme_install.c" "$INSTALLER/nvme_tcp.c" \
       "$INSTALLER/nvme_hash.cpp" "$SHA_DIR/NativeAdrenoSha256.cpp" "$LOADER/slot_extents.c"
     if [ "$emulation" = 1 ]; then
-      "${Q8B_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-nvme-installer.py" \
+      "${QCOM_MACOS_PYTHON:-python3}" -I -B "$SCRIPTS_DIR/50-verify/verify-qemu-nvme-installer.py" \
         "$work/$app.efi"
       exit 0
     fi
@@ -230,7 +230,7 @@ if [ "${1:-}" = --check-only ]; then
 fi
 
 # Publish only the checked images. DarwinBoot and other firmware share this directory.
-"${Q8B_PYTHON:-python3}" -I -B - "$SCRIPTS_DIR/lib" "$OUT_FW" "${images[@]}" <<'PY'
+"${QCOM_MACOS_PYTHON:-python3}" -I -B - "$SCRIPTS_DIR/lib" "$OUT_FW" "${images[@]}" <<'PY'
 from pathlib import Path
 import shutil
 import sys

@@ -1,4 +1,4 @@
-"""Q8B target selection and recipes shared by build, plan, why and make -n."""
+"""QcomMacos target selection and recipes shared by build, plan, why and make -n."""
 from dataclasses import dataclass
 from pathlib import Path
 import shlex
@@ -11,12 +11,12 @@ from board_config import (BOARD_KEYS, DEFAULT_STORAGE, LEGACY_RESIDENT, PREVIOUS
                           RESIDENT, STORAGE, config_path, parse_kv_config, read_selection)
 from build_graph import Task, ordered_tasks
 from mk_edl_bundle import release_target
-from release_names import PREVIOUS_INSTALLER, RECOVERY_EFI, RECOVERY_IMAGES as RECOVERY_FILES, USB_WRITER
+from release_names import RECOVERY_EFI, RECOVERY_IMAGES as RECOVERY_FILES, USB_WRITER, existing_installer
 from resident_package_policy import resident_runtime_name
 from ufs_layout import ARCHIVE, DATA_IMAGE, LOADER, PACKAGE_FILES
 
 
-PRODUCT = {"USB_HOST": "1", "Q8B_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_CODEC": "1", "GPU_MODE": "4"}
+PRODUCT = {"USB_HOST": "1", "QCOM_MACOS_USB_FASTBOOT": "1", "DPU_MODE": "3", "VIDEO_CODEC": "1", "GPU_MODE": "4"}
 BUNDLES = {"release", "edl-bundle", "fastboot-bundle"}  # explicit development / archived XML targets
 DISTRIBUTIONS = {"os-release", "ufs-release", "nvme-release"}
 PACKAGES = DISTRIBUTIONS | {"os-package", "cable-release"}
@@ -42,7 +42,7 @@ ESP_PRODUCERS = BUNDLES | PACKAGES | {"esp-image", "boot-image", "ufs-esp", "nvm
 ESP_BUILD_GOALS = ESP_PRODUCERS | RECOVERY_IMAGES | {"qemu-ufs", "qemu-nvme"}
 UNIXNU = Path("third_party/UniXNU")
 PROFILE = "macos-27.3-26C5035r"
-WORK = Path("q8b") / PROFILE / "q8b_macos"
+WORK = Path("RadxaQ8B") / PROFILE / "RadxaQ8B_macos"
 IPSW = UNIXNU / "out/ipsw/26C5035r"
 ROOT_DISK = UNIXNU / "out" / WORK / "userdata"
 ROOT_POLICY = ("board/board.toml", "board/scripts/policies", "scripts/lib/shngroot.py",
@@ -72,7 +72,7 @@ def local_path(value):
 def resolve_goals(goals, config, preference, storage):
     """Expand generic targets once, before selecting recipes, tools or device paths."""
     if storage is not None and storage not in (*STORAGE, "both"):
-        raise ValueError("Q8B_STORAGE must be ufs, nvme or both")
+        raise ValueError("QCOM_MACOS_STORAGE must be ufs, nvme or both")
     goals = set(goals)
     if len(goals & DEVICE) > 1 or (storage == "both" and goals & DEVICE):
         raise ValueError("Select one storage medium and one device operation per invocation")
@@ -101,8 +101,6 @@ def resolve_goals(goals, config, preference, storage):
         choice = "both"
     elif requested:
         choice = requested.pop()
-    if goals & DISTRIBUTIONS:
-        goals.update(OFFLINE_RECOVERY, ("recovery-minimal",))
     return goals, choice
 
 
@@ -125,20 +123,20 @@ class Target:
     @classmethod
     def resolve(cls, goals, env, name):
         product = bool(goals & (NVME_TARGETS | NVME_DEVICE | RECOVERY_IMAGES | PACKAGES | {"ufs-esp", "boot-image"}))
-        consuming = bool(goals & (CONSUMERS | KIT_CHECKS | {"ufs-install", "ufs-update", "ufs-repair"})) and not goals & BUNDLES
+        consuming = bool(goals & (CONSUMERS | KIT_CHECKS | {"ufs-install", "ufs-update", "ufs-repair", "ufs-reset"})) and not goals & BUNDLES
         standalone = bool(goals & (BUNDLES | PACKAGES | NVME_TARGETS | RECOVERY_IMAGES | {"stage", "esp-image", "boot-image", "ufs-esp",
                                              "qemu-smoke", "qemu-fastboot",
                                              "qemu-usb-boot", "usb-smoke", "usb-boot-smoke",
                                              "flash-edl", "flash-fastboot"}))
         preset = product or (consuming and not standalone)
         if preset:
-            if name not in (RESIDENT, LEGACY_RESIDENT) and env.get("Q8B_CONFIG_EXPLICIT") == "1":
-                raise ValueError(f"The resident profile requires Q8B_CONFIG={RESIDENT}")
+            if name not in (RESIDENT, LEGACY_RESIDENT) and env.get("QCOM_MACOS_CONFIG_EXPLICIT") == "1":
+                raise ValueError(f"The resident profile requires QCOM_MACOS_CONFIG={RESIDENT}")
             name = RESIDENT
         path = config_path(name)
         cfg = parse_kv_config(path)
-        override = sorted(set(env) & (BOARD_KEYS | {"Q8B_STAGE_NAME", "Q8B_RELEASE_DIR", "Q8B_ESP_IMAGE",
-                                                 "Q8B_IMAGE_DIR", "Q8B_STAGE_DIR"}))
+        override = sorted(set(env) & (BOARD_KEYS | {"QCOM_MACOS_STAGE_NAME", "QCOM_MACOS_RELEASE_DIR", "QCOM_MACOS_ESP_IMAGE",
+                                                 "QCOM_MACOS_IMAGE_DIR", "QCOM_MACOS_STAGE_DIR"}))
         if override:
             raise ValueError(f"DPU_MODE/VIDEO_CODEC: derived fields cannot be overridden: {', '.join(override)}")
         if standalone:
@@ -149,7 +147,7 @@ class Target:
             if (env.get("RAM_DATA_SEED") or env.get("RAM_SNAPSHOT")
                     or env.get("TRIAL_SESSION", "persistent") != "persistent"):
                 raise ValueError("DPU_MODE/VIDEO_CODEC: separate standalone and RAM trial inputs")
-        profile = cfg["Q8B_BOOT_PROFILE"]
+        profile = cfg["QCOM_MACOS_BOOT_PROFILE"]
         values = {}
         for key, required in PRODUCT.items():
             default = required if preset or name == RESIDENT or key == "GPU_MODE" else "0"
@@ -159,32 +157,32 @@ class Target:
                 raise ValueError(f"Invalid {key}={value!r} for {name} (DPU_MODE/VIDEO_CODEC)")
             values[key] = value
         host = values["USB_HOST"] == "1"
-        usb = values["Q8B_USB_FASTBOOT"] == "1"
+        usb = values["QCOM_MACOS_USB_FASTBOOT"] == "1"
         dpu = int(values["DPU_MODE"])
         video = values["VIDEO_CODEC"] == "1"
         gpu = values["GPU_MODE"]
         native = profile == "adreno-metal"
         if name == RESIDENT and not usb and goals & (BUNDLES | {"esp-image", "qemu-smoke"}):
-            raise ValueError("The universal boot image requires Q8B_USB_FASTBOOT=1")
+            raise ValueError("The universal boot image requires QCOM_MACOS_USB_FASTBOOT=1")
         if standalone:
             if host and profile not in ("cpu-metal", "adreno-metal"):
                 raise ValueError("USB_HOST=1 requires a graphics profile")
             if ((dpu or video) and name not in (RESIDENT, LEGACY_RESIDENT)) or (native and gpu != "4"):
                 raise ValueError("Standalone DPU_MODE/VIDEO_CODEC requires the native Adreno profile and GPU_MODE=4")
-        if native and env.get("Q8B_DATA_RAMDISK") and (standalone or preset):
-            raise ValueError("Native APFS uses the Data partition. Remove Q8B_DATA_RAMDISK")
+        if native and env.get("QCOM_MACOS_DATA_RAMDISK") and (standalone or preset):
+            raise ValueError("Native APFS uses the Data partition. Remove QCOM_MACOS_DATA_RAMDISK")
         if "adreno-runtime" in goals and gpu not in ("3", "4"):
             raise ValueError("adreno-runtime requires GPU_MODE=3 or 4")
-        if goals & BUNDLES and cfg["Q8B_FLASH_LAYOUT"] != "standalone":
+        if goals & BUNDLES and cfg["QCOM_MACOS_FLASH_LAYOUT"] != "standalone":
             raise ValueError("EDL bundles require a standalone layout")
         full = native and host and usb and dpu == 3 and video
         if goals & BUNDLES and goals & (CONSUMERS | KIT_CHECKS) and not full:
             raise ValueError("verify-release and os-package require the full Adreno USB DPU_MODE=3 VIDEO_CODEC=1 release")
         target = release_target(cfg, usb_host=host, usb_fastboot=usb, dpu_mode=dpu, video=video)
-        stage = release_target({"Q8B_TARGET_NAME": profile}, usb_host=host, usb_fastboot=False,
+        stage = release_target({"QCOM_MACOS_TARGET_NAME": profile}, usb_host=host, usb_fastboot=False,
                                dpu_mode=dpu, video=video)
-        return cls(path, profile, cfg["Q8B_BOOT_MODE"], stage, target, usb, host, dpu, video,
-                   cfg.get("Q8B_NETWORK") == "1", host and cfg.get("Q8B_BLUETOOTH") == "1",
+        return cls(path, profile, cfg["QCOM_MACOS_BOOT_MODE"], stage, target, usb, host, dpu, video,
+                   cfg.get("QCOM_MACOS_NETWORK") == "1", host and cfg.get("QCOM_MACOS_BLUETOOTH") == "1",
                    full, gpu)
 
 
@@ -194,31 +192,31 @@ class Workspace:
     def __init__(self, goals, env):
         selected, preference = read_selection()
         # The old J3-only kit is selected solely by its explicit Data and disk arguments.
-        if "recovery-kit" in goals and not (env.get("Q8B_RECOVERY_DATA") or env.get("Q8B_RECOVERY_DISK")):
+        if "recovery-kit" in goals and not (env.get("QCOM_MACOS_RECOVERY_DATA") or env.get("QCOM_MACOS_RECOVERY_DISK")):
             goals = (set(goals) - {"recovery-kit"}) | {"os-package"}
-        config = config_path(env.get("Q8B_CONFIG") or selected).name
+        config = config_path(env.get("QCOM_MACOS_CONFIG") or selected).name
         # A temporary development profile has its own UFS-only layout.
         if config != selected and config not in (RESIDENT, LEGACY_RESIDENT):
             preference = None
-        self.goals, self.storage = resolve_goals(goals, config, preference, env.get("Q8B_STORAGE"))
-        if config == LEGACY_RESIDENT and (self.storage != "ufs" or env.get("Q8B_STORAGE")):
+        self.goals, self.storage = resolve_goals(goals, config, preference, env.get("QCOM_MACOS_STORAGE"))
+        if config == LEGACY_RESIDENT and (self.storage != "ufs" or env.get("QCOM_MACOS_STORAGE")):
             config = RESIDENT
         self.env = env
-        self.backend = env.get("Q8B_BACKEND", "host")
+        self.backend = env.get("QCOM_MACOS_BACKEND", "host")
         if self.backend not in ("host", "docker"):
-            raise ValueError("Q8B_BACKEND must be host or docker")
-        self.image = env.get("Q8B_DOCKER_IMAGE", "qcom-macos-builder:sdk-lite")
-        self.python = env.get("Q8B_PYTHON") or ("python3.13" if shutil.which("python3.13") else "python3")
+            raise ValueError("QCOM_MACOS_BACKEND must be host or docker")
+        self.image = env.get("QCOM_MACOS_DOCKER_IMAGE", "qcom-macos-builder:sdk-lite")
+        self.python = env.get("QCOM_MACOS_PYTHON") or ("python3.13" if shutil.which("python3.13") else "python3")
         self.builder_python = "python3" if self.backend == "docker" else self.python
         self.target = Target.resolve(self.goals, env, config)
         self.transport = None
-        self.out = local_path(env.get("Q8B_OUT_DIR", "out"))
-        self.dl = local_path(env.get("Q8B_DL_DIR", "dl"))
-        self.seed = local_path(env["Q8B_DATA_RAMDISK"]) if env.get("Q8B_DATA_RAMDISK") else None
+        self.out = local_path(env.get("QCOM_MACOS_OUT_DIR", "out"))
+        self.dl = local_path(env.get("QCOM_MACOS_DL_DIR", "dl"))
+        self.seed = local_path(env["QCOM_MACOS_DATA_RAMDISK"]) if env.get("QCOM_MACOS_DATA_RAMDISK") else None
         self.stage = Path("build/stage") / self.target.stage
         self.universal = self.target.config.name == RESIDENT
         if self.storage != "ufs" and not self.universal:
-            raise ValueError(f"NVMe requires Q8B_CONFIG={RESIDENT}")
+            raise ValueError(f"NVMe requires QCOM_MACOS_CONFIG={RESIDENT}")
         shared = self.out / "release" / self.target.name
         if self.universal and not self.target.full:
             # Keep development images separate from the product and from one another.
@@ -235,25 +233,25 @@ class Workspace:
                 self.ufs_release = previous_ufs
         if not self.goals & BUNDLES and env.get("RESIDENT_RELEASE"):
             self.ufs_release = local_path(env["RESIDENT_RELEASE"])
-        if env.get("Q8B_INPUT_RELEASE"):
+        if env.get("QCOM_MACOS_INPUT_RELEASE"):
             # A single universal ESP supplies both offline installation targets.
             offline = bool(self.goals & OFFLINE_RECOVERY) and not self.goals & (UFS_GOALS | NVME_GOALS | KIT_CHECKS)
             if (self.storage == "both" and not offline) or self.goals & ESP_PRODUCERS:
                 raise ValueError("--release-dir requires a single existing release")
-            if self.goals & {"ufs-install", "ufs-update", "ufs-repair", "nvme-repair"}:
+            if self.goals & {"ufs-install", "ufs-update", "ufs-repair", "ufs-reset", "nvme-repair", "nvme-reset"}:
                 raise ValueError("Use --install-dir for a portable installation kit")
-            existing = local_path(env["Q8B_INPUT_RELEASE"])
+            existing = local_path(env["QCOM_MACOS_INPUT_RELEASE"])
             if self.storage == "nvme" or offline or not (existing / "build-info.json").is_file():
                 self.esp = existing / "esp.img"
             if self.storage == "ufs":
                 self.ufs_release = existing
-        if env.get("Q8B_INPUT_RELEASE") and env.get("OS_INSTALL_DIR_EXPLICIT") == "1":
+        if env.get("QCOM_MACOS_INPUT_RELEASE") and env.get("OS_INSTALL_DIR_EXPLICIT") == "1":
             raise ValueError("Choose either --release-dir or --install-dir")
         self.archived = bool(self.goals & BUNDLES or (env.get("RESIDENT_RELEASE") and not self.goals & PACKAGES)
-                             or (env.get("Q8B_INPUT_RELEASE") and (self.ufs_release / "build-info.json").is_file()
+                             or (env.get("QCOM_MACOS_INPUT_RELEASE") and (self.ufs_release / "build-info.json").is_file()
                                  and self.storage == "ufs"))
         self.release = self.ufs_release if self.archived and self.storage == "ufs" else self.esp.parent
-        self.kit = local_path(env.get("OS_INSTALL_DIR") or self.out / "install/q8b-macos27")
+        self.kit = local_path(env.get("OS_INSTALL_DIR") or self.out / "install")
 
 
 class Plan(Workspace):
@@ -292,21 +290,21 @@ class Plan(Workspace):
         publication = "scripts/lib/artifact_publish.py"
         efi_publish = (publication, "scripts/lib/release_names.py")
         # boot_log_reader.h also interprets the on-disk Recovery transaction.
-        transaction = "board/package/Q8BRecoveryTransaction.h"
+        transaction = "board/package/QcomMacosRecoveryTransaction.h"
         efi_tools = ("clang", "lld-link", "file")
         if self.backend == "host":
             efi_tools += tuple(self.env[key] for key in ("LLVM_CLANG", "LLD_LINK") if self.env.get(key))
         self.add("build-uefi", ["bash", "scripts/10-firmware/build-uefi-apps.sh"],
-                 files(fw, ("Q8BStart.efi", "Q8BFastboot.efi", "Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi")),
+                 files(fw, ("QcomMacosStart.efi", "QcomMacosFastboot.efi", "RadxaQ8BProbe.efi", "RadxaQ8BUfsProbe.efi", "RadxaQ8BRamTest.efi")),
                  sources=("firmware/loader", "firmware/probe", "firmware/fastboot",
-                          "board/package/Q8BBootHealth.h", transaction, lz4, *efi_publish),
+                          "board/package/QcomMacosBootHealth.h", transaction, lz4, *efi_publish),
                  backend=self.backend, tools=("cc", *efi_tools))
         installer = ("firmware/installer", "firmware/recovery", "firmware/probe/uefi.h", "firmware/loader/boot_log_reader.h", transaction,
                      "firmware/loader/slot_extents.c", "firmware/loader/slot_extents.h",
                      "firmware/fastboot/fb_uefi_ext.h", UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.cpp",
                      UNIXNU / "drivers/Adreno740/NativeAdrenoSha256.h", *efi_publish)
         self.add("fastboot-test-efi", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-fastboot"],
-                 [fw / "Q8BFastbootTest.efi"], sources=self.recipes["build-uefi"].inputs,
+                 [fw / "QcomMacosFastbootTest.efi"], sources=self.recipes["build-uefi"].inputs,
                  backend=self.backend, tools=efi_tools)
         self.add("nvme-installer", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--nvme-installer"],
                  [fw / "Q8BNvmeInstall.efi"], sources=installer, backend=self.backend, tools=efi_tools)
@@ -314,13 +312,13 @@ class Plan(Workspace):
                  [fw / storage_kit.RECEIVER], sources=installer,
                  backend=self.backend, tools=efi_tools)
         self.add("ram-fastboot", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--ram-fastboot"],
-                 [fw / "Q8BRamFastboot.efi"], sources=(*installer, "firmware/fastboot", "firmware/recovery",
-                                                       "firmware/loader", "board/package/Q8BBootHealth.h"),
+                 [fw / "RadxaQ8BRamFastboot.efi"], sources=(*installer, "firmware/fastboot", "firmware/recovery",
+                                                       "firmware/loader", "board/package/QcomMacosBootHealth.h"),
                  backend=self.backend, tools=efi_tools)
         self.add("qemu-ram-fastboot", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-ram-fastboot"],
                  backend=self.backend, tools=(*efi_tools, "qemu-system-aarch64", "mcopy", "mformat"))
         self.add("slot-manager", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--slot-manager"],
-                 [fw / "Q8BSlotStart.efi"], sources=(*installer, "firmware/loader", "board/package/Q8BBootHealth.h",
+                 [fw / "QcomMacosSlotStart.efi"], sources=(*installer, "firmware/loader", "board/package/QcomMacosBootHealth.h",
                                                     "firmware/fastboot/boot_payload.h"),
                  backend=self.backend, tools=efi_tools)
         self.add("qemu-slots", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-slots"],
@@ -335,7 +333,7 @@ class Plan(Workspace):
         self.add("qemu-recovery", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-recovery"],
                  backend=self.backend, tools=("clang", "lld-link", "qemu-system-aarch64", "mcopy", "mformat"))
         self.add("ufs-inventory", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--ufs-inventory"],
-                 [fw / "Q8BUfsInventory.efi"], sources=("firmware/recovery/ufs_probe.h",
+                 [fw / "RadxaQ8BUfsInventory.efi"], sources=("firmware/recovery/ufs_probe.h",
                  "firmware/recovery/test_ufs_probe.c", "firmware/probe/uefi.h", *efi_publish),
                  backend=self.backend, tools=("clang", "lld-link"))
         self.add("build-darwinboot", ["bash", "scripts/10-firmware/build-darwinboot.sh"], [fw / "DarwinBoot.efi"],
@@ -364,18 +362,18 @@ class Plan(Workspace):
                           IPSW / "141-22233-021.dmg"),
                  tools=("hdiutil", "diskutil", "fsck_apfs", "newfs_apfs", "mkbom", "ditto"))
         self.add("mount-runtime", ["bash", "scripts/30-storage/build-mount-runtime.sh"], files(MOUNT, SIDECARS),
-                 sources=(*files("board/runtime", ("apfs_boot_util.c", "q8b_login_trial.h",
-                                                   "q8b_radio_trial.h", "q8b_snapshot_marker.h")),
+                 sources=(*files("board/runtime", ("apfs_boot_util.c", "qcom_macos_login_trial.h",
+                                                   "qcom_macos_radio_trial.h", "qcom_macos_snapshot_marker.h")),
                           UNIXNU / "scripts", *files(IPSW, TRUST)),
                  tools=("xcrun", "codesign", "python3"))
         self.add("test-ramblock-store", ["bash", "scripts/20-kernel/prepare-ramblock.sh"],
                  ["build/data-boot/RamBlock"], sources=(UNIXNU / "drivers/RamBlock", "board/patches/ramblock",
-                 "board/scripts/test_q8b_ram_trial.cpp", "third_party/lz4/lib", "scripts/lib/artifact_publish.py"),
+                 "board/scripts/test_qcom_macos_ram_trial.cpp", "third_party/lz4/lib", "scripts/lib/artifact_publish.py"),
                  tools=("cc", "c++", "patch"), backend="host" if self.goals & PACKAGES else self.backend)
 
     def ax210_inputs(self, names, *, required=False):
         # Optional firmware is consumed as a matching pair.
-        override = self.env.get("Q8B_AX210_FIRMWARE")
+        override = self.env.get("QCOM_MACOS_AX210_FIRMWARE")
         directory = local_path(override) if override else self.dl / "q8b-ax210"
         pair = files(directory, names)
         return pair if required or all(path.is_file() for path in pair) else ()
@@ -385,7 +383,7 @@ class Plan(Workspace):
                   "firmware/loader/slot_format.h", "firmware/loader/boot_slots.h",
                   *files("board", ("board.toml", "configs", "drivers", "dts", "feeds.toml", "package",
                                    "patches", "scripts", "soc-sc8280xp", "unixnu.lock")),
-                  "board/runtime/q8b_snapshot_marker.h", "board/runtime/q8b_motion_report.h",
+                  "board/runtime/qcom_macos_snapshot_marker.h", "board/runtime/qcom_macos_motion_report.h",
                   "third_party/pins.json", "third_party/UniXNU-sheng/drivers", "third_party/UniXNU-sheng/scripts",
                   "third_party/UniXNU-sheng/patches", "third_party/UniXNU-sheng/package", "third_party/UniXNU-sm8550-common",
                   *files(UNIXNU, ("drivers", "profiles", "scripts", "patches", "kits", "unixnu", "out/feeds",
@@ -418,13 +416,13 @@ class Plan(Workspace):
             if kind == "recovery":
                 family = "recovery"
             directory = Path("build") / family / "unixnu" / WORK
-            flags = dict(Q8B_BUILD_ADRENO=str(int(gpu)), Q8B_BUILD_RADIO=str(int(radio)),
-                         Q8B_BUILD_VIDEO=str(int(video)), Q8B_BOOT_BENCH=str(int(kind == "commissioning")),
-                         Q8B_NATIVE_APFS=str(int(full)))
+            flags = dict(QCOM_MACOS_BUILD_ADRENO=str(int(gpu)), QCOM_MACOS_BUILD_RADIO=str(int(radio)),
+                         QCOM_MACOS_BUILD_VIDEO=str(int(video)), QCOM_MACOS_BOOT_BENCH=str(int(kind == "commissioning")),
+                         QCOM_MACOS_NATIVE_APFS=str(int(full)))
             if kind == "recovery":
-                flags["Q8B_RECOVERY_BUILD"] = "1"
+                flags["QCOM_MACOS_RECOVERY_BUILD"] = "1"
             if kind == "commissioning" and "nvme-audio-esp" in self.goals:
-                flags["Q8B_BUILD_AUDIO"] = "1"
+                flags["QCOM_MACOS_BUILD_AUDIO"] = "1"
                 needs.append("adsp-firmware")
                 inputs.append("scripts/20-kernel/adsp_firmware.py")
             artifacts = [*outputs, ".config", "tree/build/xnu/owner-data-volume.h"]
@@ -432,7 +430,7 @@ class Plan(Workspace):
                 seed = self.seed or self.dl / "q8b-data-seed/data.dbr"
                 needs.extend(("mount-runtime", "test-ramblock-store"))
                 inputs.append(seed)
-                flags["Q8B_DATA_RAMDISK"] = str(seed)
+                flags["QCOM_MACOS_DATA_RAMDISK"] = str(seed)
                 artifacts.append("runtime/inputs.json")
             kernel_outputs = files(directory, artifacts)
             if kind == "recovery":
@@ -446,7 +444,7 @@ class Plan(Workspace):
         metal = Path("build/adreno/nativemetal")
         self.add("adreno-metal-bundle", ["python3.12", "-B", "scripts/30-storage/build-adreno-metal.py"],
                  files(metal, ("NativeAdrenoMetal.bundle", "bundle-receipt.json")),
-                 sources=(*files("board/runtime", (f"q8b-nativemetal-{kind}.patch"
+                 sources=(*files("board/runtime", (f"qcom-macos-nativemetal-{kind}.patch"
                                                   for kind in ("abi", "sysmem", "build", "probe"))),
                           UNIXNU / "drivers/Adreno740/NativeAdrenoABI.h", UNIXNU / "drivers/GopFramebuffer/NativeGOPWire.h"),
                  tools=(*tools, "rustup", "python3.12", "flex"))
@@ -454,17 +452,17 @@ class Plan(Workspace):
                  ["build/adreno/turnip/libvulkan_freedreno.dylib"],
                  sources=("scripts/30-storage/build-turnip-driver.py", UNIXNU / "drivers/Adreno740",
                           UNIXNU / "scripts/data/adreno-compiler-inputs.json", UNIXNU / "patches/mesa",
-                          UNIXNU / "scripts/requirements-adreno-compiler.txt", "board/runtime/q8b-turnip-darwin.patch"),
+                          UNIXNU / "scripts/requirements-adreno-compiler.txt", "board/runtime/qcom-macos-turnip-darwin.patch"),
                  tools=(*tools, "flex", "glslangValidator"))
         self.add("lavapipe-driver", ["bash", "scripts/30-storage/build-lavapipe.sh"],
                  ["build/cpu-metal/mesa-q8b/src/gallium/targets/lavapipe/libvulkan_lvp.dylib"],
-                 sources=("board/runtime/q8b_shader_memory.h", "board/runtime/q8b-lavapipe.patch",
+                 sources=("board/runtime/qcom_macos_shader_memory.h", "board/runtime/qcom-macos-lavapipe.patch",
                           "third_party/xnulinux/gpu/xnu-cpu-metal/patches/mesa"), tools=(*tools, "cmake"))
         runtime = [self.python, "-B", "scripts/30-storage/build-graphics-runtime.py"]
         bluetooth_files = ("ibt-0041-0041.sfi", "ibt-0041-0041.ddc")
         for name in ("adreno-runtime", "cpu-metal-runtime", "radio-runtime", "video-runtime"):
             args = runtime.copy()
-            sources = ["board/runtime", "board/package/Q8BLoginLog.h", "board/package/Q8BBootLogSummary.h",
+            sources = ["board/runtime", "board/package/QcomMacosLoginLog.h", "board/package/QcomMacosBootLogSummary.h",
                        "scripts/lib/activation_diagnostics.py", "scripts/lib/resident_package_policy.py",
                        UNIXNU / "scripts", "third_party/xnulinux/gpu"]
             if name == "cpu-metal-runtime":
@@ -480,8 +478,8 @@ class Plan(Workspace):
                 resident_bt = resident and self.target.bluetooth
                 if resident_bt or name in ("radio-runtime", "video-runtime"):
                     sources.extend(("third_party/WTLWireless", "third_party/pins.json",
-                                    "third_party/QcaBluetooth", "board/package/Q8BBtAddress.h",
-                                    "board/scripts/q8b_radio.py", "board/scripts/q8b_ax210_fw.py",
+                                    "third_party/QcaBluetooth", "board/package/QcomMacosBtAddress.h",
+                                    "board/scripts/qcom_macos_radio.py", "board/scripts/qcom_macos_ax210_fw.py",
                                     IPSW / "141-22233-021.dmg", *self.ax210_inputs(bluetooth_files, required=resident_bt)))
                 if resident:
                     if self.target.network:
@@ -493,7 +491,7 @@ class Plan(Workspace):
                         variants += (services,)
                 if name in ("radio-runtime", "video-runtime"):
                     args.append("--radio")
-                    sources.extend(("board/package/ShengAudioAbi.h", "board/package/Q8BAudioRing.h",
+                    sources.extend(("board/package/ShengAudioAbi.h", "board/package/RadxaQ8BAudioRing.h",
                                     "third_party/UniXNU-sheng/hal/ShengAudioVolume.h"))
                     variants = ("radio", "radio-h4", "resident-radio-h4", "commissioning-login", "commissioning-audio")
                 if name == "video-runtime":
@@ -501,7 +499,7 @@ class Plan(Workspace):
                     variants = tuple(prefix + suffix for prefix in ("video", "video-radio", "video-radio-h4")
                                      for suffix in ("", "-4k60", "-4k60-hdr10"))
                 elif name == "radio-runtime":
-                    sources.append("board/runtime/q8b_nvme_load.c")
+                    sources.append("board/runtime/qcom_macos_nvme_load.c")
             self.add(name, args, [root / variant / file for variant in variants for file in SIDECARS],
                      needs=("mount-runtime", driver), sources=sources, tools=("xcrun", "codesign"))
         self.add("test-cpu-metal-render", [*runtime, "--host-test"], needs=("lavapipe-driver",))
@@ -571,16 +569,16 @@ class Plan(Workspace):
         if t.usb:
             args.append("--usb-fastboot")
         if self.goals & BUNDLES:
-            copy = self.env.get("Q8B_COPY_USERDATA", "1" if t.full or t.config.name == RESIDENT else "0")
+            copy = self.env.get("QCOM_MACOS_COPY_USERDATA", "1" if t.full or t.config.name == RESIDENT else "0")
             if copy not in ("0", "1") or (t.full and copy == "0"):
-                raise ValueError("Q8B_COPY_USERDATA must be 0 or 1 and must be 1 for a complete XML bundle")
+                raise ValueError("QCOM_MACOS_COPY_USERDATA must be 0 or 1 and must be 1 for a complete XML bundle")
             if copy == "1":
                 args.append("--copy-userdata")
         self.esp_readers = (*modules, "scripts/lib/mk_esp_image.py", "scripts/lib/mk_edl_bundle.py",
                             "scripts/lib/release_names.py")
         self.esp_validation = (*ROOT_POLICY, *policy, *self.esp_readers,
                                "scripts/50-verify/verify-resident-release.py", "scripts/10-firmware/usb-fastboot.py")
-        self.validation = (*self.esp_validation, "scripts/lib/legacy_ufs.py", "scripts/lib/ufs_sparse.py", "scripts/lib/q8b_edl.py",
+        self.validation = (*self.esp_validation, "scripts/lib/legacy_ufs.py", "scripts/lib/ufs_sparse.py", "scripts/lib/qcom_macos_edl.py",
                            "scripts/40-deploy/install-ufs.py")
         inputs = [*self.validation, "third_party/lz4/lib/LICENSE"]
         bundle_deps = ["esp-image", "userdata"]
@@ -600,16 +598,18 @@ class Plan(Workspace):
         system = self.recipes["userdata"].outputs[0]
         command = [self.builder_python, "-I", "-B", "scripts/30-storage/build-storage-kit.py",
                    "--esp", self.esp, "--system", system, "--receiver", receiver,
-                   "--recovery", Path("build/firmware") / storage_kit.RESET, "--out", self.kit]
+                   "--recovery", Path("build/firmware") / storage_kit.RESET,
+                   "--menu", self.recipes["recovery"].outputs[0],
+                   "--runtime", "build/recovery/runtime/runtime.json", "--out", self.kit]
+        if self.env.get("QCOM_MACOS_PUBLISH_URL"):
+            from installer_source import published_url
+            command.extend(("--system-url", published_url(self.env["QCOM_MACOS_PUBLISH_URL"])))
         sources = [*self.esp_validation, "scripts/30-storage/pack-system.py",
                    "scripts/30-storage/build-recovery-kit.py", "scripts/30-storage/build-recovery-media.py",
                    "scripts/40-deploy/install-nvme.py", "scripts/lib/recovery_kit.py",
                    "scripts/lib/recovery_fat.py", "scripts/lib/recovery_media.py",
                    UNIXNU / "LICENSE", UNIXNU / "drivers/DarwinBoot/LICENSE", "third_party/lz4/lib/LICENSE"]
-        dependencies = ["esp-image", "userdata", "recovery-reset", "storage-installer"]
-        if self.goals & DISTRIBUTIONS:
-            command.extend(("--recovery-dir", self.out / "recovery"))
-            dependencies.extend(("recovery-writer", "recovery-minimal", "recovery-media", "recovery-rescue"))
+        dependencies = ["esp-image", "userdata", "recovery", "recovery-runtime", "recovery-reset", "storage-installer"]
         # The build-time ESP verifier imports the two Firehose modules even for a TCP-only build.
         modules = (*storage_kit.MODULES, *storage_kit.USB_MODULES)
         sources.extend(Path("scripts/lib") / (name + ".py") for name in modules)
@@ -620,9 +620,10 @@ class Plan(Workspace):
             sources.extend((loader, tools))
         receipts = (storage_kit.KIT, "release.json", "SHA256SUMS")
         media = Path(storage_kit.SYSTEM)
-        outputs = files(self.kit, (*receipts, storage_kit.RECEIVER, storage_kit.RESET, media, media.with_suffix(".json")))
+        outputs = files(self.kit, (*receipts, media, media.with_suffix(".json")))
         self.add("os-package", command, outputs, needs=dependencies,
-                 backend=self.backend, sources=sources, tools=ESP_READ_TOOLS, publish=(self.kit, "--out", receipts))
+                 backend=self.backend, sources=sources, tools=(*ESP_READ_TOOLS, "mshowfat"),
+                 publish=(self.kit, "--out", receipts))
 
     def recovery(self):
         from recovery_media import INDEX, RUNTIME_FILES
@@ -658,26 +659,26 @@ class Plan(Workspace):
                           UNIXNU / "profiles/os" / PROFILE / "profile.toml", UNIXNU / "profiles/arch/arm64e/profile.toml",
                           UNIXNU / "feeds.toml",
                           "board/board.toml", "board/dts", "board/feeds.toml", "board/soc-sc8280xp/soc.toml",
-                          "board/runtime/q8b_recovery_data.c", "board/runtime/q8b_recovery_data.h",
-                          "board/package/Q8BRecoveryProgress.h", seed),
+                          "board/runtime/qcom_macos_recovery_data.c", "board/runtime/qcom_macos_recovery_data.h",
+                          "board/package/QcomMacosRecoveryProgress.h", seed),
                  tools=("xcrun", "codesign", "dtc"))
         recovery = self.recipes["recovery"]
         embedded = (*recovery.inputs, "scripts/10-firmware/embed-recovery.py",
                     programs / "build-recovery-media.py", *media, *self.esp_readers)
         self.add("recovery-lab", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--recovery-lab"],
-                 ["build/firmware/Q8BApfsLab.efi"], needs=("recovery-runtime",), sources=embedded,
+                 ["build/firmware/QcomMacosApfsLab.efi"], needs=("recovery-runtime",), sources=embedded,
                  backend=self.backend, tools=recovery.tools)
         self.add("qemu-reset", ["bash", "scripts/10-firmware/build-uefi-apps.sh", "--qemu-reset"],
                  backend=self.backend, tools=("clang", "lld-link", "qemu-system-aarch64", "mcopy", "mformat"))
 
         # The boot artifacts validate the ESP against signed policies, without opening SHNGROOT.
-        existing = bool(self.env.get("Q8B_INPUT_RELEASE"))
+        existing = bool(self.env.get("QCOM_MACOS_INPUT_RELEASE"))
         esp_needs = () if existing else ("esp-image",)
         esp_inputs = self.recipes["esp-image"].outputs if existing else ()
         slot_modules = ("scripts/lib/boot_slot_media.py", "scripts/lib/recovery_usb.py")
         slot_inputs = (*storage, *self.esp_validation, *esp_inputs, *slot_modules)
-        version = self.env.get("Q8B_BOOT_VERSION")
-        manager = Path("build/firmware/Q8BSlotStart.efi")
+        version = self.env.get("QCOM_MACOS_BOOT_VERSION")
+        manager = Path("build/firmware/QcomMacosSlotStart.efi")
         if self.goals & {"boot-update", "boot-slots"} and not version:
             raise ValueError("boot-update and boot-slots require --boot-version N")
         for goal, filename in (("boot-update", "UPDATE.BIN"), ("boot-slots", "esp.img")):
@@ -696,9 +697,9 @@ class Plan(Workspace):
                   "scripts/lib/storage_plan.py", "scripts/lib/storage_tcp.py")
         needs = ["recovery", *esp_needs]
         sources = [*shared, *self.esp_validation, *esp_inputs, "scripts/40-deploy/install-nvme.py",
-                   "scripts/lib/storage_firehose.py", "scripts/lib/q8b_edl.py"]
+                   "scripts/lib/storage_firehose.py", "scripts/lib/qcom_macos_edl.py"]
         raw = self.recipes["userdata"].outputs[0]
-        source = local_path(self.env["Q8B_RECOVERY_SOURCE"]) if self.env.get("Q8B_RECOVERY_SOURCE") else raw
+        source = local_path(self.env["QCOM_MACOS_RECOVERY_SOURCE"]) if self.env.get("QCOM_MACOS_RECOVERY_SOURCE") else raw
         if self.goals & DISTRIBUTIONS and source in self.recipes["os-package"].outputs:
             source = raw
         if source.name == INDEX and "recovery-media" in self.goals:
@@ -734,9 +735,9 @@ class Plan(Workspace):
                  [Path("build/firmware") / storage_kit.RESET], needs=("recovery-runtime", *reset_needs),
                  sources=(*embedded, *reset_inputs), backend=self.backend, tools=recovery.tools)
 
-        data = local_path(self.env["Q8B_RECOVERY_DATA"]) if self.env.get("Q8B_RECOVERY_DATA") else None
+        data = local_path(self.env["QCOM_MACOS_RECOVERY_DATA"]) if self.env.get("QCOM_MACOS_RECOVERY_DATA") else None
         require_ufs = bool(self.goals & DISTRIBUTIONS or
-                           (self.env.get("Q8B_STORAGE") in ("ufs", "both") and self.goals & OFFLINE_RECOVERY))
+                           (self.env.get("QCOM_MACOS_STORAGE") in ("ufs", "both") and self.goals & OFFLINE_RECOVERY))
         if require_ufs and (version or (data and "recovery-media" in self.goals)):
             raise ValueError("UFS Recovery requires a single-slot ESP and on-board APFS formatting")
         data_needs, data_inputs = (), ()
@@ -779,12 +780,12 @@ class Plan(Workspace):
             options.extend(["--runtime", runtime])
         add_disk("recovery-media", "install", options, dependencies, inputs, tools)
 
-        if "recovery-kit" in self.goals and (not data or not self.env.get("Q8B_RECOVERY_DISK")):
+        if "recovery-kit" in self.goals and (not data or not self.env.get("QCOM_MACOS_RECOVERY_DISK")):
             raise ValueError("recovery-kit requires --recovery-data SIMG and --recovery-disk SECTOR:COUNT")
         if "recovery-kit" not in self.goals:
             self.add("recovery-kit", [])
             return
-        disk = self.env["Q8B_RECOVERY_DISK"].split(":")
+        disk = self.env["QCOM_MACOS_RECOVERY_DISK"].split(":")
         if len(disk) != 2 or not all(part.isascii() and part.isdigit() for part in disk):
             raise ValueError("Use --recovery-disk SECTOR:COUNT in native sectors")
         from nvme_layout import NvmeLayout
@@ -803,7 +804,7 @@ class Plan(Workspace):
         env = self.env
         python = self.builder_python
         verify = Path("scripts/50-verify")
-        existing = bool(env.get("Q8B_INPUT_RELEASE"))
+        existing = bool(env.get("QCOM_MACOS_INPUT_RELEASE"))
         dual_boot_test = ["--with-ufs"] if "qemu-ufs" in self.goals else []
         self.add("qemu-nvme", [self.python, "-I", "-B", verify / "verify-qemu-nvme.py", "--esp", self.esp,
                               *dual_boot_test],
@@ -817,10 +818,11 @@ class Plan(Workspace):
         self.add("verify-archive", [python, "-B", verify / "verify-resident-release.py", *release],
                  needs=upstream, backend=self.backend)
         installer = self.kit / storage_kit.KIT
-        if not self.goals & PACKAGES and not installer.exists() and (self.kit / PREVIOUS_INSTALLER).is_file():
-            installer = self.kit / PREVIOUS_INSTALLER
+        if not self.goals & PACKAGES:
+            installer = existing_installer(self.kit)
+        self.installer = installer
         self.add("verify-release", [self.python, "-I", "-B", installer, "verify",
-                                    "--media", self.kit / storage_kit.SYSTEM],
+                                    "--media", installer.parent / storage_kit.SYSTEM],
                  needs=("os-package",) if self.goals & PACKAGES else ())
         nvme_install = [self.python, "-I", "-B", "scripts/40-deploy/install-nvme.py"]
         nvme_files = ["--esp", self.esp, "--system", ROOT_DISK / "userdata-root.img"]
@@ -872,10 +874,10 @@ class Plan(Workspace):
                 self.transport, flags = install_options.resolve(self.storage, action, flags)
             if self.transport == "ram-fastboot":
                 self.add(device, [self.python, "-I", "-B", "scripts/40-deploy/install-cable.py",
-                                  "--storage", self.storage, *nvme_files, "--ram-efi", "build/firmware/Q8BRamFastboot.efi",
+                                  "--storage", self.storage, *nvme_files, "--ram-efi", "build/firmware/RadxaQ8BRamFastboot.efi",
                                   "--recovery", Path("build/firmware") / storage_kit.RESET, *flags])
             elif device in NVME_DEVICE and (action in ("probe", "capture") or existing or "--data-image" in flags):
-                if self.transport == "cable" or "--media" in flags:
+                if self.transport == "cable" or "--media" in flags or "--source" in flags or action == "reset":
                     raise ValueError("Use --install-dir for portable installation media")
                 loader = []
                 if self.transport != "tcp" and "--dry-run" not in flags:
@@ -895,10 +897,8 @@ class Plan(Workspace):
         check = "verify-archive" if self.archived else "verify-release"
         return {**{name: ("os-package",) for name in PACKAGES},
                 "verify-release": (check,), "verify-ufs-release": (check,),
-                "verify-nvme-release": ("verify-boot-image",) if self.env.get("Q8B_INPUT_RELEASE") else ("verify-release",),
+                "verify-nvme-release": ("verify-boot-image",) if self.env.get("QCOM_MACOS_INPUT_RELEASE") else ("verify-release",),
                 "firmware": ("build-uefi", "build-darwinboot"), "kernel": (self.kernel(),),
-                # Ship the writer alongside each image. The ZIP itself is never read by the image builder.
-                **{name: ("recovery-writer", name) for name in ("recovery-minimal", "recovery-rescue", "recovery-media")},
                 "boot-image": ("esp-image",), "ufs-esp": ("esp-image",), "nvme-esp": ("esp-image",),
                 "release": ("edl-bundle",), "fastboot-bundle": ("edl-bundle",),
                 "qemu-usb-boot": ("qemu-usb-boot", "qemu-usb-bad-crc"),
@@ -917,6 +917,6 @@ class Plan(Workspace):
         variants = {"adreno-kernel", "video-kernel", "radio-kernel"} & {task.name for task in tasks}
         if len(variants) > 1:
             raise ValueError(f"These variants share one kernel tree, select one: {sorted(variants)}")
-        if self.goals & {"ufs-install", "ufs-update", "ufs-repair"} and self.goals & BUNDLES and "os-package" not in roots:
+        if self.goals & {"ufs-install", "ufs-update", "ufs-repair", "ufs-reset"} and self.goals & BUNDLES and "os-package" not in roots:
             raise ValueError("Use ufs-release or os-package to install a newly built bundle")
         return tasks

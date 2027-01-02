@@ -30,7 +30,7 @@ STATES = ("EFI/Q8B/STATE0.BIN", "EFI/Q8B/STATE1.BIN")
 LOADER = "EFI/BOOT/BOOTAA64.EFI"
 FLAG = "EFI/Q8B/AUTO_BOOT.FLAG"
 PROBES = ("Q8BProbe.efi", "Q8BUfsProbe.efi", "Q8BRamTest.efi")
-# 顺序和长度与 slot_payload.c 的 inspect 一致。ADT 为属性头和 q8b_slot_handoff 留出空间。
+# 顺序和长度与 slot_payload.c 的 inspect 一致。ADT 为属性头和 qcom_macos_slot_handoff 留出空间。
 LIMITS = {
     "kernel.macho": (32, 256 << 20),
     "kernel.macho.adt": (8, (16 << 20) - 36 - 200),
@@ -67,7 +67,7 @@ def _state(binding, release, digest):
             or any(not isinstance(v, bytes) or len(v) != 32 or not any(v)
                    for v in (binding.device, binding.disk))):
         raise ValueError("Invalid QBS1 test binding")
-    # q8b_slots_seed(page, binding, Q8B_SLOT_A, payload), boot_slots.h.
+    # qcom_macos_slots_seed(page, binding, QCOM_MACOS_SLOT_A, payload), boot_slots.h.
     page = bytearray(BLOCK)
     struct.pack_into("<4sIQQ32s32s32sQQ", page, 0, b"QBS1", 1, 1, 0, binding.device, binding.disk,
                      BUILD, binding.installation, binding.log_first_4k)

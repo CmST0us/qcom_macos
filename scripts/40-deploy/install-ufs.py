@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 if HERE.name == "40-deploy":
     sys.path.insert(0, str(HERE.parent / "lib"))
 from apfs_partition import validate_image, validate_superblock  # noqa: E402
-from q8b_edl import Firehose  # noqa: E402
+from qcom_macos_edl import Firehose  # noqa: E402
 from legacy_ufs import FULL
 from ufs_layout import (ARCHIVE, BLOCK, DATA_IMAGE, LAYOUT_VERSION, LOADER, NO_PATCH,  # noqa: E402
                         OVERLAY_FIELDS, PACKAGE_FILES, TOOL_PINS)
@@ -355,7 +355,7 @@ def run(package, *, install, write, location=None, media=None):
     if not write:
         print("[UFS] Dry run. Select --install or --update with --yes to write.")
         return
-    with tempfile.TemporaryDirectory(prefix="q8b-edl-") as directory:
+    with tempfile.TemporaryDirectory(prefix="qcom-macos-edl-") as directory:
         work = Path(directory)
         if shutil.disk_usage(work).free < 2 * CHUNK + (128 << 20):
             raise OSError("Insufficient temporary space for readback")

@@ -1,40 +1,46 @@
 .DEFAULT_GOAL := help
 
+# Existing invocations may still supply Q8B_* on the make command line.
+# The canonical variables also work when invoked through envsetup or CI.
+legacy_board_keys := UART POWER_PORT ADB_SERIAL ADRENO_FIRMWARE VIDEO_FIRMWARE
+legacy_keys := $(patsubst Q8B_%,%,$(filter Q8B_%,$(.VARIABLES)))
+$(foreach key,$(legacy_keys),$(eval export $(if $(filter $(legacy_board_keys),$(key)),RADXA_Q8B_,QCOM_MACOS_)$(key) ?= $$(Q8B_$(key))))
+
 # Includes and wildcard arguments need escaped spaces. Shell arguments use the original path.
-Q8B_TOP := $(if $(filter Makefile,$(lastword $(MAKEFILE_LIST))),$(CURDIR),$(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST))))))
+QCOM_MACOS_TOP := $(if $(filter Makefile,$(lastword $(MAKEFILE_LIST))),$(CURDIR),$(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST))))))
 space := $(empty) $(empty)
-Q8B_MAKE_TOP := $(subst $(space),\ ,$(Q8B_TOP))
-Q8B_CONFIG ?= $(shell python3 -B "$(Q8B_TOP)/scripts/lib/board_config.py" --selected)
-Q8B_BACKEND ?= host
-Q8B_DOCKER_IMAGE ?= qcom-macos-builder:sdk-lite
-Q8B_DOCKER_FULL_IMAGE ?= qcom-macos-builder:full-xnu
-Q8B_DL_DIR ?= $(Q8B_TOP)/dl
-Q8B_OUT_DIR ?= $(Q8B_TOP)/out
+QCOM_MACOS_MAKE_TOP := $(subst $(space),\ ,$(QCOM_MACOS_TOP))
+QCOM_MACOS_CONFIG ?= $(shell python3 -B "$(QCOM_MACOS_TOP)/scripts/lib/board_config.py" --selected)
+QCOM_MACOS_BACKEND ?= host
+QCOM_MACOS_DOCKER_IMAGE ?= qcom-macos-builder:sdk-lite
+QCOM_MACOS_DOCKER_FULL_IMAGE ?= qcom-macos-builder:full-xnu
+QCOM_MACOS_DL_DIR ?= $(QCOM_MACOS_TOP)/dl
+QCOM_MACOS_OUT_DIR ?= $(QCOM_MACOS_TOP)/out
 FLASH_ARGS ?=
 
-include $(Q8B_MAKE_TOP)/mk/build.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/build.mk
 ifeq ($(BUILD_REQUEST),)
-include $(Q8B_MAKE_TOP)/mk/config.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/config.mk
 endif
-include $(Q8B_MAKE_TOP)/mk/docker.mk
-include $(Q8B_MAKE_TOP)/mk/00-env.mk
-include $(Q8B_MAKE_TOP)/mk/10-firmware.mk
-include $(Q8B_MAKE_TOP)/mk/20-kernel.mk
-include $(Q8B_MAKE_TOP)/mk/30-storage.mk
-include $(Q8B_MAKE_TOP)/mk/40-image.mk
-include $(Q8B_MAKE_TOP)/mk/50-flash.mk
-include $(Q8B_MAKE_TOP)/mk/60-verify.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/docker.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/00-env.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/10-firmware.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/20-kernel.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/30-storage.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/40-image.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/50-flash.mk
+include $(QCOM_MACOS_MAKE_TOP)/mk/60-verify.mk
 
 .PHONY: help list-configs
 
 help:
-	@echo "Q8B macOS · ./unixnu --help  (Q8B_CONFIG=$(Q8B_CONFIG), Q8B_BACKEND=$(Q8B_BACKEND))"
+	@echo "QcomMacos · ./unixnu --help  (QCOM_MACOS_CONFIG=$(QCOM_MACOS_CONFIG), QCOM_MACOS_BACKEND=$(QCOM_MACOS_BACKEND))"
 	@echo "  ./unixnu target list  ·  ./unixnu plan  ·  ./unixnu build --backend docker"
 	@echo "  Make 兼容目标与台架工具"
 	@echo ""
 	@echo "配置与环境:"
 	@echo "  list-configs       列出 configs/*_defconfig"
-	@echo "  defconfig          保存板型 Q8B_CONFIG 和存储偏好 Q8B_STORAGE=ufs|nvme"
+	@echo "  defconfig          保存板型 QCOM_MACOS_CONFIG 和存储偏好 QCOM_MACOS_STORAGE=ufs|nvme"
 	@echo "  doctor             环境与依赖检查"
 	@echo "  fetch              按 third_party/pins.json 拉取或核验上游仓"
 	@echo "  docker-image       构建 sdk-lite Docker 构建镜像"
@@ -49,19 +55,20 @@ help:
 	@echo "  usb-smoke          真机 USB 枚举、查询及内存传输校验（可覆盖 USB_TEST_FILE）"
 	@echo "  usb-boot-smoke     双系统真机启动带标记的 XNU 副本，回 Ubuntu 后核对日志（ADB_SERIAL=...）"
 	@echo "  kernel             构建 XNU 内核与预链接镜像"
-	@echo "  layout             预览原生 LBA 和 APFS 容量，Q8B_STORAGE=ufs|nvme Q8B_DISK=SIZE:COUNT"
+	@echo "  layout             预览原生 LBA 和 APFS 容量，QCOM_MACOS_STORAGE=ufs|nvme QCOM_MACOS_DISK=SIZE:COUNT"
 	@echo "  apfs-data          为归档 XML 包生成预制 APFS 卷"
 	@echo "  plan [目标]         显示依赖、输入、产物和执行环境，默认 os-release"
 	@echo "  why [目标]          核验内容并解释重建原因，BUILD_FORMAT=json 输出机器可读结果"
-	@echo "  os-release         生成通用安装包、压缩系统、USB 完整盘、修复盘与联网盘"
+	@echo "  os-release         生成 QcomMacos Installer 与配套 System XZ"
+	@echo "  ./unixnu installer 设备识别、安装、更新、修复、重置与制作 U 盘"
 	@echo "  boot-image         构建按实际启动盘选择 UFS 或 J3 NVMe 的通用 ESP"
 	@echo "  ufs-release        兼容的通用发行入口"
-	@echo "  os-package         生成独立安装 ZIP、XZ、UEFI 接收器和重置工具"
-	@echo "  install / update / repair  首装、更新或修复，Q8B_STORAGE 选盘，FLASH_ARGS 传通道和写入参数"
+	@echo "  os-package         独立安装 ZIP，内置 Recovery、制盘工具和板端 EFI"
+	@echo "  install / update / repair  首装、更新或修复，QCOM_MACOS_STORAGE 选盘，FLASH_ARGS 传通道和写入参数"
 	@echo "  ufs-install        UFS LUN 0 首装，支持 EDL、USB 线刷和 TCP4"
 	@echo "  nvme-release       兼容的通用发行入口"
-	@echo "  storage-installer  构建可在 UEFI Shell 选盘的 qcom_macos-installer.efi"
-	@echo "  ram-fastboot       构建空盘安装用 Q8BRamFastboot.efi"
+	@echo "  storage-installer  构建可在 UEFI Shell 选盘的 QcomMacos-Installer.efi"
+	@echo "  ram-fastboot       构建空盘安装用 RadxaQ8BRamFastboot.efi"
 	@echo "  cable-release      生成独立安装 ZIP 和 XZ，线刷由 EDL 引导"
 	@echo "  qemu-ram-fastboot  在虚拟 NVMe 上验收 Fastboot 首装引导阶段"
 	@echo "  qemu-storage-installer  在虚拟机验证双介质有线部署"
@@ -137,7 +144,7 @@ help:
 	@echo "  rehearse-install      在等容量稀疏文件演练整盘安装、引导损坏和 ESP 恢复"
 	@echo "  verify-dualboot-backup       用 DUALBOOT_BACKUP 指定原盘备份目录，离线检查全盘恢复所需的内容"
 	@echo "  commissioning-esp          单独构建本地装机诊断 ESP，启用串口预览、键鼠和有序重启"
-	@echo "  resident-console        用 Q8B_UART 和 CONSOLE_OUTPUT 指定装机串口及新建的采集目录"
+	@echo "  resident-console        用 RADXA_Q8B_UART 和 CONSOLE_OUTPUT 指定装机串口及新建的采集目录"
 	@echo "  verify-resident-capture        用 READBACK_CAPTURE 指定离线回读目录，可用 PREVIOUS_CAPTURE 核对上一轮"
 	@echo "  qemu-boot-health           按存储偏好用真实加载器和模拟健康回执检验连续自启"
 	@echo "  rehearse-esp-upgrade      指定 UPGRADE_BASELINE，在虚拟盘验证 ESP 升级中断、回退与 Data 完整性"

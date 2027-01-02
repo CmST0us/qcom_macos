@@ -92,7 +92,7 @@ def parameters(goal, seconds, seed, *, snapshot="", usb="0", gpu="0", dpu="0", m
 
 
 def make(*args):
-    command = [os.getenv("Q8B_MAKE", "make"), "--no-print-directory", *args]
+    command = [os.getenv("QCOM_MACOS_MAKE", "make"), "--no-print-directory", *args]
     subprocess.run(command, cwd=ROOT, check=True, stdin=subprocess.DEVNULL)
 
 
@@ -316,7 +316,7 @@ def wifi_pipe(config, preflight):
 
 
 def run_board(trial, timing, guide, prefetched, wifi=None):
-    with CONSOLE["session"](trial, os.getenv("Q8B_UART"), trial["uart_ethernet"]) as connection:
+    with CONSOLE["session"](trial, os.getenv("RADXA_Q8B_UART"), trial["uart_ethernet"]) as connection:
         with ThreadPoolExecutor(max_workers=1) as pool:
             if wifi is None:
                 wifi = wifi_request(trial)
@@ -353,7 +353,7 @@ def check_goal(goal, row):
 
 def check_bench(serial, port):
     if serial != DEVICE["BENCH_SERIAL"] or port != "3":
-        raise ValueError("bench-trial 仅绑定本台架已核实的 Q8B 与 C2 端口 3，请核对 ADB_SERIAL 与 Q8B_POWER_PORT")
+        raise ValueError("bench-trial 仅绑定本台架已核实的 Q8B 与 C2 端口 3，请核对 ADB_SERIAL 与 RADXA_Q8B_POWER_PORT")
 
 
 def check_lan(tag, required):
@@ -466,7 +466,7 @@ def main():
                             video=os.getenv("VIDEO_CODEC", "0"), video_4k60=os.getenv("VIDEO_4K60", "0"),
                             video_hdr10=os.getenv("VIDEO_HDR10", "0"))
         if not args.preflight:
-            check_bench(DEVICE["ADB"][-1], os.getenv("Q8B_POWER_PORT", "3"))
+            check_bench(DEVICE["ADB"][-1], os.getenv("RADXA_Q8B_POWER_PORT", "3"))
         with redirect_stdout(BenchOutput(sys.stdout)):
             cycle(args.goal, config, args.jobs, args.preflight, args.guide)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:

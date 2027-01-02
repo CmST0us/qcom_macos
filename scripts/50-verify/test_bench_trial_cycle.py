@@ -400,7 +400,7 @@ class CycleTests(unittest.TestCase):
     def pack_recipe(self, backend, config, target="_trial-pack"):
         return subprocess.run(
             ["make", "--no-print-directory", "-n", target, "ONESHOT_TRIAL_DIR=trial",
-             f"Q8B_BACKEND={backend}", *(f"{key}={value}" for key, value in config.items())],
+             f"QCOM_MACOS_BACKEND={backend}", *(f"{key}={value}" for key, value in config.items())],
             cwd=ROOT, env={"PATH": os.defpath}, capture_output=True, text=True)
 
     def pack_commands(self, backend, config):
@@ -460,7 +460,7 @@ class CycleTests(unittest.TestCase):
                 result = self.pack_recipe("docker", flags, target)
                 self.assertEqual(result.returncode, 0, result.stderr)
             for target in ("stage", "esp-image", "release", "qemu-smoke", "oneshot-pack", "gop-trial-pack"):
-                result = self.pack_recipe("docker", dict(flags, Q8B_CONFIG="q8b_macos27_edl_adreno_defconfig"), target)
+                result = self.pack_recipe("docker", dict(flags, QCOM_MACOS_CONFIG="radxa_q8b_macos27_edl_adreno_defconfig"), target)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("VIDEO_4K60", result.stderr)
         for video, mode in (("0", "1"), ("1", "2"), ("1", "01"), ("1", "1 "), ("1", "")):
@@ -520,11 +520,11 @@ class CycleTests(unittest.TestCase):
     def test_dedicated_native_build_keeps_both_kernel_targets(self):
         recipe = subprocess.run(
             ["make", "--no-print-directory", "-n", "data-kernel", "kernel", "adreno-runtime",
-             "Q8B_CONFIG=q8b_macos27_edl_adreno_defconfig", "Q8B_BACKEND=host"],
+             "QCOM_MACOS_CONFIG=radxa_q8b_macos27_edl_adreno_defconfig", "QCOM_MACOS_BACKEND=host"],
             cwd=ROOT, env={"PATH": os.defpath}, capture_output=True, text=True, check=True)
         self.assertEqual(recipe.stdout.count("build-data-kernel.sh"), 2)
-        self.assertIn('Q8B_BUILD_ADRENO="0"', recipe.stdout)
-        self.assertIn('Q8B_BUILD_ADRENO="1"', recipe.stdout)
+        self.assertIn('QCOM_MACOS_BUILD_ADRENO="0"', recipe.stdout)
+        self.assertIn('QCOM_MACOS_BUILD_ADRENO="1"', recipe.stdout)
         self.assertIn('build-adreno-metal.py', recipe.stdout)
         self.assertIn('--gpu "4"', recipe.stdout)
         turnip = self.pack_recipe("host", {"GPU_MODE": 3}, "adreno-runtime")

@@ -1,0 +1,216 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -11,6 +11,7 @@
+ #include "NativeScanReturn.h"
+ #include "NativeSnapshotPin.h"
+ #include "NativeTimedPresent.h"
++#include "RadxaQ8BDpu.h"
+ #include "NativeDpuBackend.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+@@ -1117,6 +1118,44 @@
+     bool directOn=false,directBoot=true;
+     IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
+     bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
++    // Q8B owns an independent, single-plane pipe. A pending swap remains
++    // the family's validated queue head until its physical frame is seen.
++    const OriginalLegacySwapRequest *qcomMacosRequest=nullptr;
++    IOTimerEventSource *qcomMacosWatchdog=nullptr;
++
++    void cancelRadxaQ8B(bool timeout, bool resume=false) {
++        if(!qcomMacosRequest)return;
++        const auto *r=qcomMacosRequest;
++        qcomMacosRequest=nullptr;
++        qcomMacosWatchdog->cancelTimeout();
++        const bool safe=radxa_q8b_dpu_cancel(timeout);
++        native_legacy_transfer_observed(kIOReturnAborted,r,0);
++        untake(r);
++        transferred=false;
++        // A timeout retries the head via the restored boot buffer. A stale
++        // head is forgotten; the family owns queue removal on cancellation.
++        if(!timeout)removeValidated(r);
++        if(safe && (timeout || resume))kickSwapQueue();
++    }
++    static void qcomMacosExpired(OSObject *owner,IOTimerEventSource *) {
++        static_cast<NativeLegacyDisplay *>(owner)->cancelRadxaQ8B(true);
++    }
++    void finishRadxaQ8B() {
++        const auto *r=qcomMacosRequest;
++        if(pendingSwapRequest()!=r || !isValidated(r)){cancelRadxaQ8B(false,true);return;}
++        uint64_t confirmed=0,presented=0;
++        const int result=radxa_q8b_dpu_complete(&confirmed,&presented);
++        if(!result)return;
++        if(result<0){cancelRadxaQ8B(true);return;}
++        qcomMacosRequest=nullptr;
++        qcomMacosWatchdog->cancelTimeout();
++        native_legacy_transfer_observed(kIOReturnSuccess,r,0);
++        const bool retired=retireSwap(r,true,confirmed,presented);
++        if(!retired){untake(r);removeValidated(r);}
++        radxa_q8b_dpu_retired(retired);
++        transferred=false;
++        kickSwapQueue();
++    }
+     static void hwVblankCallback(void *ctx) {
+         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
+         if(d && d->vblankWakeSource)d->vblankWakeSource->interruptOccurred(nullptr,nullptr,0);
+@@ -1130,7 +1169,9 @@
+         if(gopVsyncPll)vsyncPllAnchor=now;
+         if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
+         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
+-            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
++            const uint64_t absolute=mach_absolute_time();
++            const uint64_t continuous=native_timed_present::continuousTime(now,absolute,mach_continuous_time());
++            native_legacy_vsync_notify(this,now,continuous,vsyncInterval);
+             native_legacy_vsync_observed(1,vsyncHz);
+             vsyncNext=now+vsyncInterval;
+             // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
+@@ -1145,6 +1186,7 @@
+         if(!vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
+             sheng_dpu_vblank_arm(false);
+         }
++        if(qcomMacosRequest)finishRadxaQ8B();
+     }
+     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
+     static void fenceWakeCallback(void *ctx) {
+@@ -2389,9 +2431,13 @@
+             vblankWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::hwVblankFired);
+             if(vblankWakeSource && loop->addEventSource(vblankWakeSource)==kIOReturnSuccess) {
+                 vblankWakeSource->enable();
+-                if(sheng_dpu_vblank_register(&NativeLegacyDisplay::hwVblankCallback,this)==0) {
++                qcomMacosWatchdog=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::qcomMacosExpired);
++                const bool added=qcomMacosWatchdog && loop->addEventSource(qcomMacosWatchdog)==kIOReturnSuccess;
++                if(added && sheng_dpu_vblank_register(&NativeLegacyDisplay::hwVblankCallback,this)==0) {
+                     gopHwVblank=true;
+                 } else {
++                    if(added)loop->removeEventSource(qcomMacosWatchdog);
++                    OSSafeReleaseNULL(qcomMacosWatchdog);
+                     loop->removeEventSource(vblankWakeSource);
+                     OSSafeReleaseNULL(vblankWakeSource);
+                 }
+@@ -2405,7 +2451,20 @@
+         },this);
+     }
+     void stopVsync() {
+-        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);
++        if(gopHwVblank) {
++            radxa_q8b_dpu_disconnect(this);
++            if(auto *loop=getWorkLoop()) {
++                loop->runAction([](OSObject *o,void *,void *,void *,void *)->IOReturn {
++                    static_cast<NativeLegacyDisplay *>(o)->cancelRadxaQ8B(false);
++                    return kIOReturnSuccess;
++                },this);
++                loop->removeEventSource(qcomMacosWatchdog);
++                loop->removeEventSource(vblankWakeSource);
++            }
++            OSSafeReleaseNULL(qcomMacosWatchdog);
++            OSSafeReleaseNULL(vblankWakeSource);
++            gopHwVblank=false;
++        }
+         if(latchTimer)latchTimer->cancelTimeout();
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         if(!vsyncTimer)return;
+@@ -2656,10 +2715,13 @@
+     void registerService(IOOptionBits options=0) override {
+         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
+-        // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
++        // Q8B drives a fixed 60 Hz INTF6 link. Publish the interval before
++        // WindowServer connects, including at the family's default rate.
+         unsigned hz=native_legacy_refresh_hz();
+-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        if(primary && hz==60 && radxa_q8b_dpu_vblank_active()) {
++            native_legacy_set_refresh_properties(this);
++            IOLog("[Q8B] IOMFB refresh hz=%u published=%u\n",hz,unsigned(getProperty("IOMFBDisplayRefresh")!=nullptr));
++        } else if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+         {
+             unsigned blCtrl=1;PE_parse_boot_argn("backlight-control",&blCtrl,sizeof(blCtrl));
+             if(blCtrl!=0)setProperty("NativeSandboxGrantProcess","backboardd,WindowServer,corebrightnessd");
+@@ -2682,7 +2744,7 @@
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+-        if(hz<=60 || hz>240)return true;
++        if(hz<60 || hz>240 || (hz==60 && !(primary && radxa_q8b_dpu_vblank_active())))return true;
+         unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+@@ -2978,6 +3040,15 @@
+                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+             }
+             if(snapshotPin.deferFallbackKickIfActive())return;
++            const int direct=radxa_q8b_dpu_present(nullptr,nullptr,0,0,0,false);
++            if(direct==kRadxaQ8BDpuQuiesced) {
++                radxa_q8b_display_shutdown_refused(false);
++                return;
++            }
++            if(direct<0) {
++                native_legacy_transfer_observed(kIOReturnIOError,request,0);
++                return;
++            }
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             directToBoot();
+             noteScanTaken(request,&scanBlank);
+@@ -3028,6 +3099,32 @@
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+         }
+         noteSurface(surface,memory);
++        // Only the board driver can identify the physical Q8B output.
++        const int direct=radxa_q8b_dpu_present(surface,memory,sourceStride,format,planes,
++            nativeFull && surfW==1920 && surfH==1080 && width==1920 && height==1080);
++        if(direct==kRadxaQ8BDpuQuiesced) {
++            radxa_q8b_display_shutdown_refused(!gpuBypass);
++            return;
++        }
++        if(direct<0) {
++            native_legacy_transfer_observed(kIOReturnIOError,request,0);
++            return;
++        }
++        if(direct>0) {
++            noteScanTaken(request,memory);
++            shadowValid=false;
++            transferred=true;
++            countFormat(5);
++            native_legacy_swap_stage(1);
++            if(direct==2) {
++                qcomMacosRequest=request;
++                if(qcomMacosWatchdog->setTimeoutMS(90)!=kIOReturnSuccess)cancelRadxaQ8B(true);
++                return;
++            }
++            native_legacy_transfer_observed(kIOReturnSuccess,request,0);
++            finishTransfer(request,true,mach_absolute_time());
++            return;
++        }
+         if(half) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+@@ -3217,7 +3314,8 @@
+         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
+         return retire==1 || cpuPresent==1;
+     }
+-    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
++    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0,
++                    uint64_t presentedTime=0) {
+         if(!retirementEnabled(force))return false;
+         if(!activateOnlyPendingSwap(request))return false;
+         scanReturnRetired(request);
+@@ -3232,7 +3330,10 @@
+         pendingSwapAbsTime=confirmedTime?confirmedTime:nowAbs;
+         if(confirmedTime) {
+             const uint64_t nowCont=mach_continuous_time();
+-            pendingSwapTime=native_timed_present::continuousTime(confirmedTime,nowAbs,nowCont);
++            // Only the presentation timestamp can precede the confirmation
++            // edge. The release notification always uses pendingSwapAbsTime.
++            const uint64_t shown=presentedTime?presentedTime:confirmedTime;
++            pendingSwapTime=native_timed_present::continuousTime(shown,nowAbs,nowCont);
+         } else {
+             pendingSwapTime=0;
+         }
+@@ -3303,6 +3404,7 @@
+         return false;
+     }
+     void clear_up_swap_queue_gated() override {
++        cancelRadxaQ8B(false);
+         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+         disarmFenceWatch();
+         if(fenceTimer)fenceTimer->cancelTimeout();

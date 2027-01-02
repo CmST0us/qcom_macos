@@ -129,24 +129,24 @@ static int read_sectors(void *file, uint32_t sector, uint32_t count, void *data)
     return fseek(file, sector * 512L, SEEK_SET) == 0 && fread(data, 512, count, file) == count;
 }
 int main(int argc, char **argv) {
-    static struct q8b_slot_extent_work work;
-    struct q8b_slot_extents positions;
+    static struct qcom_macos_slot_extent_work work;
+    struct qcom_macos_slot_extents positions;
     FILE *esp = argc == 2 ? fopen(argv[1], "rb") : NULL;
-    if (!esp || !q8b_slot_extents_probe(read_sectors, esp, Q8B_SLOT_ESP_BYTES, &work, &positions)) return 3;
-    struct q8b_slot_binding binding = {.device = {1}, .disk = {2}, .installation = 3, .log_first_4k = 4};
-    struct q8b_slot_header header;
-    struct q8b_slot_page page;
-    struct q8b_slot_payload payload;
+    if (!esp || !qcom_macos_slot_extents_probe(read_sectors, esp, QCOM_MACOS_SLOT_ESP_BYTES, &work, &positions)) return 3;
+    struct qcom_macos_slot_binding binding = {.device = {1}, .disk = {2}, .installation = 3, .log_first_4k = 4};
+    struct qcom_macos_slot_header header;
+    struct qcom_macos_slot_page page;
+    struct qcom_macos_slot_payload payload;
     if (sizeof header != 4096 || fseek(esp, positions.payload[0], SEEK_SET) ||
         fread(&header, sizeof header, 1, esp) != 1 || fclose(esp) ||
-        memcmp(header.magic, Q8B_SLOT_MAGIC, 8) || memcmp(header.build, q8b_slot_build, 32) ||
-        header.version != 1 || header.count != Q8B_SLOT_COUNT || header.header_bytes != sizeof header ||
-        header.entries[Q8B_SLOT_KERNEL].offset != sizeof header ||
+        memcmp(header.magic, QCOM_MACOS_SLOT_MAGIC, 8) || memcmp(header.build, qcom_macos_slot_build, 32) ||
+        header.version != 1 || header.count != QCOM_MACOS_SLOT_COUNT || header.header_bytes != sizeof header ||
+        header.entries[QCOM_MACOS_SLOT_KERNEL].offset != sizeof header ||
         fread(payload.sha256, 32, 1, stdin) != 1) return 1;
     payload.release = header.release;
     memcpy(payload.build, header.build, 32);
     memcpy(binding.build, header.build, 32);
-    if (!q8b_slots_seed(&page, &binding, Q8B_SLOT_A, &payload)) return 2;
+    if (!qcom_macos_slots_seed(&page, &binding, QCOM_MACOS_SLOT_A, &payload)) return 2;
     return fwrite(&positions, sizeof positions, 1, stdout) != 1 || fwrite(&page, sizeof page, 1, stdout) != 1;
 }
 """)

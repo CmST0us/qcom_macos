@@ -46,8 +46,8 @@ class AdrenoEspTests(unittest.TestCase):
                    "--boot-mode", "auto", "--kernel", self.root / "kernel", "--vroot", self.root / "policy",
                    "--mount-runtime", self.root, "--unixnu-out", out, "--out-dir", self.stage,
                    "--usb-host", "--dpu", "3", "--video"]
-        subprocess.run(command, check=True, env=dict(os.environ, Q8B_PYTHON=sys.executable,
-                                                    PYTHONDONTWRITEBYTECODE="1", Q8B_DATA_RAMDISK="ignored.dbr"))
+        subprocess.run(command, check=True, env=dict(os.environ, QCOM_MACOS_PYTHON=sys.executable,
+                                                    PYTHONDONTWRITEBYTECODE="1", QCOM_MACOS_DATA_RAMDISK="ignored.dbr"))
         self.assertFalse(stale.exists())
         payload, manifest, _ = esp.read_stage(self.stage, "adreno-metal", "auto", persistent=True, native=True)
         self.assertEqual(set(manifest["adt_memory_map"]), {"TrustCache", "RootPolicies", "GpuAddon"})
@@ -60,8 +60,8 @@ class AdrenoEspTests(unittest.TestCase):
                  + UUID(FULL.partitions()[-1]["guid"]).bytes_le)
         if auto:
             start += capability
-        firmware = {"Q8BStart.efi": efi_fixture(start), "DarwinBoot.efi": efi_fixture(b"DARWINBOOT"),
-                    "Q8BFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
+        firmware = {"QcomMacosStart.efi": efi_fixture(start), "DarwinBoot.efi": efi_fixture(b"DARWINBOOT"),
+                    "QcomMacosFastboot.efi": efi_fixture("[Q8BFastboot]".encode("utf-16le")),
                     "usb.efi": b"recovery", "usb.dtb": b"board",
                     "usb.cpio.gz": gzip.compress(b"070701cannot clear standalone boot counter")}
         for name, data in firmware.items():
@@ -76,7 +76,7 @@ class AdrenoEspTests(unittest.TestCase):
         if nvme:
             args.append("--nvme")
         # Limit the FAT32 fixture to 40 MiB while exercising the normal CLI and readback.
-        small = dict(esp.image_config(config, 3), Q8B_ESP_SIZE_MIB="40")
+        small = dict(esp.image_config(config, 3), QCOM_MACOS_ESP_SIZE_MIB="40")
         self.stack.enter_context(patch.object(esp, "image_config", return_value=small))
         with patch.object(sys, "argv", args):
             self.assertEqual(esp.main(), 0)
@@ -138,9 +138,9 @@ class AdrenoEspTests(unittest.TestCase):
     def test_auto_fat_and_commissioning_copies_keep_one_selector_and_the_shared_stage(self):
         config = ROOT / "configs/radxa-q8b-macos_defconfig"
         self.assertEqual(esp.image_config(config, 3), dict(
-            Q8B_TARGET_NAME="radxa-q8b-macos", Q8B_NETWORK="1", Q8B_BLUETOOTH="1",
-            Q8B_FLASH_LAYOUT="standalone", Q8B_BOOT_MODE="auto",
-            Q8B_BOOT_PROFILE="adreno-metal", Q8B_ESP_SIZE_MIB="512", Q8B_WANT_DATA_RAMDISK="0"))
+            QCOM_MACOS_TARGET_NAME="radxa-q8b-macos", QCOM_MACOS_NETWORK="1", QCOM_MACOS_BLUETOOTH="1",
+            QCOM_MACOS_FLASH_LAYOUT="standalone", QCOM_MACOS_BOOT_MODE="auto",
+            QCOM_MACOS_BOOT_PROFILE="adreno-metal", QCOM_MACOS_ESP_SIZE_MIB="512", QCOM_MACOS_WANT_DATA_RAMDISK="0"))
         self.stage_with_nvme()
         meta = self.build_native_image(auto=True)
         self.assertEqual(meta["storage"], dict(transport="auto", data_mode="native-apfs",

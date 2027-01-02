@@ -1,5 +1,5 @@
-#ifndef Q8B_UEFI_H
-#define Q8B_UEFI_H
+#ifndef QCOM_MACOS_UEFI_H
+#define QCOM_MACOS_UEFI_H
 
 #include <stdint.h>
 #include <stddef.h>

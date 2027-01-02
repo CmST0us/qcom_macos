@@ -1,0 +1,94 @@
+--- a/NativeAdrenoGpuContext.h
++++ b/NativeAdrenoGpuContext.h
+@@ -78,6 +78,7 @@
+     bool ready() const {return ready_;}
+     /* The GPU address size of every table of this bank (ias). */
+     unsigned inputBits() const {return input_bits_;}
++    unsigned outputBits() const {return ready_ ? unsigned(smmu_.arena()->config.output_bits) : 0;}
+     const NativeAdrenoMemory &buffer(unsigned index) const {return buffers_[index];}
+     const NativeAdrenoMemory &zeroPage() const {return zero_page_;}
+     NativeAdrenoVm *vm() {return ready_?&vm_:nullptr;}
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -876,6 +876,7 @@
+     preempt_on_=true;
+     return kIOReturnSuccess;
+ }
++extern "C" void radxa_q8b_gpu_job_done(int32_t pid, uint64_t queue, uint32_t fence);
+ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
+ {
+     IOReturn status=kIOReturnSuccess;
+@@ -915,6 +916,9 @@
+             native_adreno_tl_count=n+1;
+         }
+     }
++    // Only after the hardware wait, reference retirement and CPU acquire.
++    // Dropped jobs return above. Boot fences never have a client job.
++    radxa_q8b_gpu_job_done(job.owner, job.queue, job.fence);
+     job.reset();return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoSubmit::detach()
+@@ -1288,6 +1292,9 @@
+ }
+ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock *clock,uint32_t waited)
+ {
++    // Q8B has one A690 ring. Leave recovery to the board owner. In
++    // particular a poll timeout must never start the A7xx BV/GBIF sequence.
++    if (table_mode_ == 1) return;
+     const uint32_t next=observed+1;   /* the fence the CP is working on */
+     const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;
+     /* The ring that fence's job ran on; the first ring when the fence is not one of this submit object's. */
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -283,6 +283,22 @@
+     bool collectWriteTargets(const NativeAdrenoSubmitManifest &resolved,
+                              NativeAdrenoWriteTarget *out,uint8_t max_out,uint8_t *out_count) const;
+     /* M4.8 3D-4: extract physical page identity for a live imported mapping handle. */
+     bool describeSurfaceTarget(uint64_t handle,NativeAdrenoWriteTarget *out) const;
++    // Q8B: borrowed only while holding the GPU gate. Handles are VM-local
++    // and monotonic. The scanout cache never stores a Mapping pointer.
++    const NativeAdrenoMemory *qcomMacosWritableImport(uint64_t handle) const {
++        const Mapping *m=find(handle);
++        if(!m || !(m->permissions & ArmSmmu4KWrite) || m->mapped_spans!=m->spans ||
++           !m->memory || !m->memory->imported())return nullptr;
++        return m->memory;
++    }
++    template<class Visit> bool qcomMacosVisitWritableImports(Visit visit) const {
++        for(size_t i=0;i<high_;++i) {
++            const Mapping &m=mappings_[i];
++            if(m.memory && (m.permissions & ArmSmmu4KWrite) && m.memory->imported() &&
++               !visit(*m.memory))return false;
++        }
++        return true;
++    }
+     static bool extractSurfaceTarget(const NativeAdrenoMemory *memory,NativeAdrenoWriteTarget *out);
+     /* Diagnostic, never a proof of coherence: the 32-bit word at a mapped GPU address as the kernel's cacheable alias reads it
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -616,6 +616,9 @@
+     memcpy(submit_request_.buffers,raw_ibs,size_t(hdr.buffer_count)*sizeof(NativeAdrenoAbiSubmitBuffer));
+     return submitInner(&submit_request_,NativeAdrenoAbiMaxManifestFlexBuffers,&snap,reply,clock);
+ }
++extern "C" bool radxa_q8b_gpu_scan_writes(const NativeAdrenoVm &,uint64_t,
++    const NativeAdrenoSubmitManifest *,const NativeAdrenoSubmitImport *,size_t,uint32_t);
++
+ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmitScoped *request,
+     uint32_t max_buffers,const NativeAdrenoSubmitManifest *manifest,NativeAdrenoAbiSubmitReply *reply,
+     const NativeAdrenoRingClock *clock)
+@@ -670,6 +673,8 @@
+                 entry?entry->iova:0,entry?entry->memory.bytes():0,entry?(entry->mapped_state?2:1):0);
+         imports[i]={entry->mapped,(uint32_t)wire.bytes};
+     }
++    if(!radxa_q8b_gpu_scan_writes(*vm_,queue_base_,manifest,scoped_imports?imports:nullptr,import_count,0))
++        return kIOReturnBusy;
+     uint32_t fence=0;
+     used_=true;
+     ring_->useContext(context_);
+@@ -681,6 +686,7 @@
+         queue_base_+request->queue,&fence,clock,scoped_imports,imports,import_count,manifest);
+     if(status)return nativeAdrenoSubmitRejected(status,NativeAdrenoSubmitBackend,
+         UINT32_MAX,0,0,request->buffer_count,0,0,queue_base_+request->queue);
++    radxa_q8b_gpu_scan_writes(*vm_,queue_base_,manifest,scoped_imports?imports:nullptr,import_count,fence);
+     reply->fence=fence;
+     return kIOReturnSuccess;
+ }

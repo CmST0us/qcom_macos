@@ -5,7 +5,7 @@ bsp 标明厂商文档或启动包版本。images 每项含整数 id、role、pa
 厂商分多次启动 qdl ks 时，按从 1 开始的连续整数填写 stage，缺省为 1。
 所有 ID、映像和用途均须来自该 BSP。清单只选一种交付方式。
 
-* firmware 为厂商前级。efi 的 path 固定写 Q8BRamFastboot.efi，指向调用方
+* firmware 为厂商前级。efi 的 path 固定写 RadxaQ8BRamFastboot.efi，指向调用方
   传入的 application，由前级随后请求。
 * package 为厂商已封装的成品。该项须按打包回执同时填写成品 sha256 和
   输入 application_sha256。其他前级仍用 firmware。封装关系由厂商回执证明。
@@ -25,11 +25,11 @@ import stat
 import sys
 import time
 
-import q8b_edl
+import qcom_macos_edl
 from ufs_layout import LOADER, TOOL_PINS
 
 
-_APPLICATION = "Q8BRamFastboot.efi"
+_APPLICATION = "RadxaQ8BRamFastboot.efi"
 _NEED_BSP = "需要 Q8B 厂商 flashless boot JSON 清单及配套映像，单独的 Firehose 无法引导 RAM Fastboot"
 
 
@@ -37,7 +37,7 @@ def _manifest(path):
     if not path or not path.is_file():
         raise ValueError(_NEED_BSP)
     try:
-        spec = json.loads(path.read_bytes(), object_pairs_hook=q8b_edl._unique)
+        spec = json.loads(path.read_bytes(), object_pairs_hook=qcom_macos_edl._unique)
     except (ValueError, RecursionError):
         raise ValueError(_NEED_BSP + "，请检查 JSON 格式和重复字段") from None
     if not isinstance(spec, dict) or set(spec) != {"board", "soc", "boot", "bsp", "images"}:
@@ -186,7 +186,7 @@ def _next_device(previous):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         try:
-            visible = list(q8b_edl._usb_devices())
+            visible = list(qcom_macos_edl._usb_devices())
         except FileNotFoundError:
             # Linux can remove a sysfs device between enumeration and the
             # read of its devnum when the first loader disconnects.
@@ -195,13 +195,13 @@ def _next_device(previous):
             if len(visible) != 1 or visible[0][:2] != (0x9008, previous[0]):
                 raise RuntimeError("Sahara 交接时下载口或设备数量改变")
             if visible[0][2] != previous[1]:
-                return q8b_edl._device(previous[0])
+                return qcom_macos_edl._device(previous[0])
         time.sleep(0.2)
     raise TimeoutError("等待下一阶段 Sahara USB 重新枚举超时")
 
 
 def _kickstart(qdl, lock, device, mappings):
-    listing = q8b_edl._run([qdl, "list"], 8, pass_fds=(lock,))
+    listing = qcom_macos_edl._run([qdl, "list"], 8, pass_fds=(lock,))
     match = re.fullmatch(rb"05c6:9008\t([^\r\n\t]+)\r?\n?", listing)
     if not match:
         raise RuntimeError("qdl list 需要且仅能看到一台 05c6:9008")
@@ -214,9 +214,9 @@ def _kickstart(qdl, lock, device, mappings):
             raise ValueError(f"Sahara 映像 {image_id} 在核对摘要后已改变")
         descriptors.append(fd)
         args.extend(["-s", f"{image_id}:{Path(os.sep, 'dev', 'fd', str(fd))}"])
-    if not os.path.samestat(os.fstat(lock), q8b_edl._LOCK.lstat()) or q8b_edl._device(device[0]) != device:
+    if not os.path.samestat(os.fstat(lock), qcom_macos_edl._LOCK.lstat()) or qcom_macos_edl._device(device[0]) != device:
         raise RuntimeError("Q8B 的 EDL 锁或 USB 连接已改变")
-    return q8b_edl._run(args, 120, pass_fds=tuple(descriptors))
+    return qcom_macos_edl._run(args, 120, pass_fds=tuple(descriptors))
 
 
 def launch(manifest: Path, application: Path, *, location=None, dry_run=True) -> None:
@@ -235,8 +235,8 @@ def launch(manifest: Path, application: Path, *, location=None, dry_run=True) ->
         if sys.platform == "darwin" and isinstance(location, str):
             location = int(location, 0)
 
-        # 共享 q8b_edl 的锁。交接后 9008 会离线，不能沿用 Firehose 的退出检查。
-        lock = os.open(q8b_edl._LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        # 共享 qcom_macos_edl 的锁。交接后 9008 会离线，不能沿用 Firehose 的退出检查。
+        lock = os.open(qcom_macos_edl._LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         files.callback(os.close, lock)
         if not stat.S_ISREG(os.fstat(lock).st_mode):
             raise RuntimeError("Invalid Q8B host lock")
@@ -244,7 +244,7 @@ def launch(manifest: Path, application: Path, *, location=None, dry_run=True) ->
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("Another Q8B transfer is active") from None
-        device = q8b_edl._device(location)
+        device = qcom_macos_edl._device(location)
         for number, mappings in enumerate(stages, 1):
             if number > 1:
                 device = _next_device(device)

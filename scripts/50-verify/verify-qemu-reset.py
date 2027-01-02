@@ -409,12 +409,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare", type=Path, metavar="RESET.BIN", help="generate the test-only embedded payload")
-    mode.add_argument("efi", nargs="?", type=Path, help="linked Q8BResetDataTest.efi")
+    mode.add_argument("efi", nargs="?", type=Path, help="linked QcomMacosResetDataTest.efi")
     args = parser.parse_args()
     if args.prepare:
         prepare(args.prepare)
     else:
         if not args.efi.is_file():
-            parser.error("Expected a regular Q8BResetDataTest.efi file")
-        with tempfile.TemporaryDirectory(prefix="q8b-reset-") as folder:
+            parser.error("Expected a regular QcomMacosResetDataTest.efi file")
+        with tempfile.TemporaryDirectory(prefix="qcom-macos-reset-") as folder:
             verify(Path(folder), args.efi.read_bytes())
