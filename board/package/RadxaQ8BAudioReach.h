@@ -27,6 +27,8 @@ int qcom_macos_reach_close_port(unsigned index);
 // Control worker only. Reports GLINK loss even on an idle graph.
 int qcom_macos_reach_error_port(unsigned index);
 uint32_t qcom_macos_reach_completed_port(unsigned index);
+// Cumulative non-silent periods with a matching, successful DSP WRITE_DONE.
+uint32_t qcom_macos_reach_played_port(unsigned index);
 void qcom_macos_reach_status_port(unsigned index, char *row, unsigned cap);
 
 // Original HDMI entry points (DP2).

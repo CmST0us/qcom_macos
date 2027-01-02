@@ -157,6 +157,7 @@ void offline() {
 }
 
 constexpr uint32_t hostSink = 0x40280000, deviceSource = 0x20380000, cableUfp = 0x80380000;
+constexpr uint32_t connectChange = 1u << 14;
 
 void bringUp() {
     unknown(0);
@@ -176,7 +177,7 @@ void bringUp() {
     // Two connectors report their initial Alt Mode before UCSI is ready.
     event(1, 0, 3, 0x44);
     event(0, 1, 2, 0x43);
-    unknown(0, true);
+    const unsigned first = unknown(0, true);
     panReply();
     readReply(0x10000000);
     panAck(1);
@@ -185,10 +186,11 @@ void bringUp() {
     advance();
     readReply(0);
     init();
-    status(1, hostSink | (3u << 16));
+    status(1, hostSink | (3u << 16) | connectChange);
     unknown(1, true);
     status(2, deviceSource);
     auto a = get(0), b = get(1);
+    assert(a.generation == first); // initial attach has no old session to retire
     assert(a.connected && a.host && a.dfp && a.usbData && a.dataRoleKnown && !a.source);
     assert(a.powerMode == 3 && !b.powerMode && !b.request);
     assert(a.dpLanes == 4 && a.dpPin == 3 && a.hpd && !a.hpdIrq && a.orientationKnown && a.flipped);
@@ -294,18 +296,71 @@ void changes() {
     assert(requests.empty());
 }
 
+void rapidReconnect() {
+    const unsigned other = get(0).generation, before = get(1).generation;
+    notify(4);
+    readReply(4);
+    status(2, cableUfp | connectChange, true); // same CC, mux and roles, no intervening unplug sample
+    auto b = get(1);
+    assert(b.generation == before + 1 && b.host && b.flipped && b.dpPin == 4 && b.hpd);
+    status(2, cableUfp | connectChange); // still latched after the change ACK
+    assert(get(1).generation == before + 1 && requests.empty());
+
+    advance(2000);
+    status(1, hostSink);
+    status(2, cableUfp | connectChange); // periodic reread of the same latch
+    assert(get(1).generation == before + 1);
+    event(1, 1, 3, 0x04);
+    panAck(1);
+    event(1, 1, 3, 0xc4);
+    panAck(1);
+    b = get(1);
+    assert(b.generation == before + 1 && b.hpd && b.hpdDropped && b.hpdIrq);
+
+    notify(4);
+    readReply(4);
+    status(2, cableUfp | (1u << 11), true); // partner update clears Connect Change
+    assert(get(1).generation == before + 1);
+    notify(4);
+    readReply(4);
+    writeRequest(0x20012);
+    event(1, 2, 0, 0);
+    panAck(1);
+    event(1, 1, 3, 0xc4);
+    panAck(1);
+    writeReply();
+    readReply(0x80000904, cableUfp | connectChange); // stale query cannot consume the edge
+    ack();
+    assert(unknown(1, true) == before + 1);
+    status(2, cableUfp | connectChange, true);
+    b = get(1);
+    assert(b.generation == before + 2 && b.host && b.flipped && b.dpLanes == 2 && b.dpPin == 4);
+    assert(b.hpd && b.hpdDropped && b.hpdIrq && !get(1).hpdIrq);
+    status(2, cableUfp); // post-ACK read sees the latch clear before the next poll
+    notify(4);
+    readReply(4);
+    status(2, cableUfp | connectChange, true);
+    status(2, cableUfp);
+    assert(get(1).generation == before + 3);
+    assert(get(0).generation == other && get(0).host && requests.empty());
+}
+
 void recover() {
-    const unsigned oldSession = get(0).generation;
+    const unsigned first = get(0).generation, second = get(1).generation;
     notify(2);
     expect({32779, 1, 0x11});
-    advance(5000); // no reply, rediscover the PPM and drain an old completion
-    assert(unknown(0, true) != oldSession);
-    unknown(1, true);
+    advance(5000); // lost CCI read has no connector owner
+    assert(get(0).generation == first && get(1).generation == second);
+    readReply(0x80000900, 0); // drain an old unplug completion without applying it
+    ack();
+    assert(get(0).host && get(1).hpd && get(1).dpLanes == 2);
+    writeRequest(0x10012);
+    writeReply();
+    readReply(0x08000000); // actual PPM reset with GLINK still up
+    assert(unknown(0, true) == first + 1 && unknown(1, true) == second + 1);
     expect({32780, 1, 0x15, 0x10, 0, 0});
     panReply();
-    readReply(0x80000900, hostSink);
-    ack();
-    unknown(0, true);
+    readReply(0);
     init();
     status(1, hostSink);
     status(2, 0);
@@ -339,6 +394,20 @@ void recover() {
     assert(a.generation != before);
     unknown(1, true);
     assert(requests.empty() && registrations == 2);
+
+    notify(2);
+    readReply(2);
+    writeRequest(0x10012);
+    writeReply();
+    readReply(0x80000b02, cableUfp, 0, true);
+    writeRequest(0x30004);
+    advance(5000); // lost ACK response, status itself was valid
+    assert(get(0).generation == a.generation && get(0).host);
+    version = 0x210;
+    readReply(0); // VERSION changed during recovery on the same GLINK channel
+    assert(unknown(0, true) == a.generation + 1);
+    expect({32780, 1, 0x15, 0x10, 0, 0});
+    writeRequest(0x10005);
     offline();
 }
 
@@ -386,6 +455,21 @@ void independentExpiry() {
     readReply(2);
     writeRequest(0x10012);
     writeReply();
+    expect({32779, 1, 0x11});
+    advance(5000); // only connector 1 lost its status response
+    assert(unknown(0, true) == first && get(1).generation == second && get(1).host);
+    readReply(0x80000902, 0);
+    ack(); // drain the command, leave its connector change pending for retry
+    assert(unknown(0, true) == first);
+    status(2, cableUfp);
+    advance(1000);
+    status(1, hostSink, true);
+    assert(get(0).host && get(0).generation == first && get(1).generation == second);
+
+    notify(2);
+    readReply(2);
+    writeRequest(0x10012);
+    writeReply();
     readReply(0x80000302); // truncated MESSAGE_IN cannot supply the partner type
     ack();
     assert(unknown(0, true) == first);
@@ -427,6 +511,7 @@ int main() {
     peer::bringUp();
     peer::attention();
     peer::changes();
+    peer::rapidReconnect();
     peer::recover();
     peer::powerReadings();
     peer::independentExpiry();

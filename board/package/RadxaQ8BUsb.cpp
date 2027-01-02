@@ -483,6 +483,7 @@ struct ConnectorSample {
     bool known, display;
     int phy, usb, dp, dma;
     unsigned role, bank, fault, irq, interrupts, hs, ss, attempts;
+    RadxaQ8BUsbTree devices;
 };
 
 ConnectorSample connectorSamples[2];
@@ -499,7 +500,8 @@ struct Connector {
     bool prepared, mapped, pendingHalt;
     int dmaResult;
     unsigned attempts;
-    uint64_t retryAt, publishAt;
+    uint64_t retryAt, publishAt, scanAt;
+    RadxaQ8BUsbTree devices;
     RadxaQ8BTypeCState last;
 
     int isolate() {
@@ -542,6 +544,8 @@ struct Connector {
             rc = detach();
             return rc ? rc : -ENXIO;
         }
+        scanAt = 0;
+        devices = {};
         provider = bus.active;
         provider->retain();
         return 0;
@@ -598,6 +602,12 @@ struct Connector {
         if (child && !bus.halted()) {
             sample.fault = bus.dma.faults();
             if (!bus.peripheral && child->getPowerState() == 3) {
+                // Hub children can come and go without a root-port speed change.
+                if (scanAt <= mach_absolute_time()) {
+                    devices = radxaQ8BUsbScan(child);
+                    clock_interval_to_deadline(2, NSEC_PER_SEC, &scanAt);
+                }
+                sample.devices = devices;
                 for (unsigned n = 0; n < bus.hw.ports; ++n) {
                     const unsigned status = bus.hw.read(bus.hw.portOffset(n));
                     if (!(status & 1) || status == UINT32_MAX) continue;
@@ -617,7 +627,7 @@ struct Connector {
         // USB child exists (charger, detached cable, or DP-only display).
         if (publishAt > mach_absolute_time() && previous.attempts == attempts && previous.known == known) return;
         clock_interval_to_deadline(2, NSEC_PER_SEC, &publishAt);
-        char row[384];
+        char row[512];
         if (radxa_q8b_typec_status(index, row, sizeof row)) {
             auto *service = IOService::getResourceService();
             if (service) service->setProperty(index ? "RadxaQ8B-USB-C1" : "RadxaQ8B-USB-C0", row);
@@ -644,7 +654,8 @@ struct Connector {
         }
         const bool change = s.generation != last.generation || s.connected != last.connected ||
             s.flipped != last.flipped ||
-            s.dpLanes != last.dpLanes || s.hpd != last.hpd || s.hpdIrq || s.hpdDropped ||
+            s.dpLanes != last.dpLanes || s.hpd != last.hpd || s.hpdDropped ||
+            (s.hpdIrq && session.video) ||
             RadxaQ8BTypeCSession::dataRole(s) != RadxaQ8BTypeCSession::dataRole(last);
         if (change || (retryAt && mach_absolute_time() >= retryAt)) {
             ++attempts;
@@ -870,11 +881,13 @@ extern "C" unsigned radxa_q8b_typec_status(unsigned index, char *row, unsigned c
     int n = snprintf(row, cap,
         "[q8b-typec] port=%u glink=%u known=%u connected=%u cc=%u role=%u source=%u power=%u rdo=%x"
         " data=%u pin=%u lanes=%u hpd=%u"
-        " phy=%d dma=%d cb=%u fsr=%x usb=%d hs=%u ss=%u irq=%u src=%x dp=%d video=%u events=%u",
+        " phy=%d dma=%d cb=%u fsr=%x usb=%d hs=%u ss=%u irq=%u src=%x dp=%d video=%u events=%u"
+        " dev=%u hubs=%u ifs=%u ms=%u media=%u",
         index, s.linkUp, p.known, s.connected, s.orientationKnown ? unsigned(s.flipped) + 1 : 0,
         p.role, s.source, s.powerMode, s.request, s.usbData, s.dpPin, s.dpLanes, s.hpd,
         p.phy, p.dma, p.bank, p.fault, p.usb,
-        p.hs, p.ss, p.irq, p.interrupts, p.dp, p.display, p.attempts);
+        p.hs, p.ss, p.irq, p.interrupts, p.dp, p.display, p.attempts,
+        p.devices.devices, p.devices.hubs, p.devices.interfaces, p.devices.storage, p.devices.media);
     if (n <= 0 || unsigned(n) >= cap) return 0;
     if (s.powerReading && p.known) {
         const int extra = snprintf(row + n, cap - n, " vbus_mv=%u avg_ma=%u peak_ma=%u",

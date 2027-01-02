@@ -172,7 +172,7 @@ make signin-pair-verify SIGNIN_FIRST="$SIGNIN_FIRST" SIGNIN_SECOND="$SIGNIN_SECO
 
 - **USB 外设**　J15 对应 C0，J8 对应 C1。两个口通过 CC_DIR 或方向通知选择正反插通道，按 UCSI 报告的数据角色接管 USB 设备。带电扩展坞的供电方向和主机角色独立判断。USB-A 的 `q8b-usb` 开关只控制固定主机，两个 USB-C 由板级能力启用。主板使用单独的 20 V 供电口。
 - **视频**　两个口各自读取 DPCD 和 EDID，训练单流 DP 链路。当前输出镜像已有的 1920 × 1080、60 Hz、RGB 8 位桌面。DP 分配两条高速通道时保留 USB 3，分配四条时 USB 数据走 USB 2。HPD 暂时下降只撤销该路视频和音频。独立扩展桌面、MST 和 4K 输出还有待实现。
-- **音频**　HDMI 与两路 USB-C 共用一个 48 kHz、双声道、16 位输出。插件按实际就绪的显示器更新名称，多路就绪时播放相同音频。USB-C 还要求 EDID 支持相应 PCM 格式。USB 音箱和耳麦使用各自的类驱动。
+- **音频**　HDMI 与两路 USB-C 共用一个 48 kHz、双声道、16 位 CoreAudio 设备。输出源 `Automatic` 按 USB-C 0、USB-C 1、HDMI 的顺序选一个可用输出。也可通过 CoreAudio 的输出源属性选定具体端口。拔掉所选显示器后恢复自动选择。USB-C 显示器的 EDID 需要声明支持相应 LPCM 格式。USB 音箱和耳麦使用各自的类驱动。
 - **连接电脑**　系统的 USB 设备角色由 AppleUSBXDCI 接管。构建时可用 `QCOM_MACOS_USB_DEVICE_ID=VVVV:PPPP` 传入项目获配的 16 位十六进制 VID 和 PID。未提供这组编号时，系统只提供主机、显示和音频路径。编号写入设备树，USB 配置由系统提供。J15 的 EDL 和 UEFI Fastboot 由固件单独提供。
 
 使用 SSH 登录后可直接查看两个口的状态，免接调试串口。
@@ -185,7 +185,9 @@ system_profiler SPAudioDataType
 
 `glink=1 known=1` 表示已取得本口策略状态。`cc=1/2` 是正反插，`role=0/1/2` 分别代表空闲、主机和设备模式。`source` 是供电方向，`power=3` 表示 PD 模式，`rdo` 为协商请求对象。确认对端 PDO 后才能计算请求功率。支持 UCSI 2.1 的端口固件在测量就绪时会额外报告 `vbus_mv`（毫伏）、`avg_ma` 和 `peak_ma`（平均和峰值电流，毫安）。缺少这三项表示当前没有有效采样。
 
-根端口的 `hs=3` 代表 High Speed，`ss=4/5` 代表 SuperSpeed / SuperSpeedPlus 速率编号。`lanes` 表示分配给 DP 的通道数，`hpd=1` 为显示器在线，`video=1` 为链路训练和画面启动成功。实测速率、屏幕图像、扬声器出声需分别核对。
+根端口的 `hs=3` 代表 High Speed，`ss=4/5` 代表 SuperSpeed / SuperSpeedPlus 速率编号。Hub 下游插拔可以只改变设备树。此时查看 `dev`（USB 设备）、`hubs`（集线器）、`ifs`（接口）、`ms`（存储接口）、`media`（非空 IOMedia 节点）五个计数。一个物理盘可以发布多个介质节点。
+
+`lanes` 表示分配给 DP 的通道数，`hpd=1` 表示显示器在线，`video=1` 表示训练和画面启动成功。系统熄屏时各路切到 GOP 黑帧，唤醒后继续从 GPU 提交的画面取帧。装机版的 `[q8b-audio]` 以 `port=0/1/2` 标识当前显示音频统计对应的 J15、J8 或 HDMI。`played` 按同一顺序分别累计收到 DSP 成功回执的非静音包，每包为 480 帧。实测速率、屏幕图像和扬声器出声需分别核对。
 
 实物验收时先记录 USB-A 键鼠与蓝牙，两个口分别正反插同一个 USB 3 存储设备，核对读写与安全弹出。再接支持 DP Alt Mode 的显示器和带 USB 3 的扩展坞，同时读盘、播放音视频。拔插任一端后检查另一端和 USB-A 的连续性。用功率表确认实际电压电流。连接电脑时从对端检查设备描述符和可用配置。
 

@@ -213,6 +213,8 @@ void sendPeripheralReceipt() {
 #endif
 }
 
+#endif
+#ifdef QCOM_MACOS_BUILD_RADIO
 #ifdef QCOM_MACOS_BOOT_BENCH
 // The helper runs independently of UART frame transfers. Keep the latest
 // complete report per source until the console owns the wire again.

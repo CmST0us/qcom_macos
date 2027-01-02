@@ -243,7 +243,8 @@ class SnapshotMarkerTests(unittest.TestCase):
 
     def test_scanout_phase_one_only_and_idempotent(self):
         for graphics in (SCANOUT.replace("q8b-dpu=2", "q8b-dpu=1"), SCANOUT, VBLANK):
-            for profile in (ARGS, ARGS + " lab=1", RESIDENT, RESIDENT + " data-fua=1"):
+            for profile in (ARGS, ARGS + " lab=1", RESIDENT, RESIDENT + " data-fua=1",
+                            "q8b-ram=1 data-persist=0", "data-persist=2 data-fua=1", ""):
                 with self.subTest(graphics=graphics, profile=profile):
                     args = f"{profile}\t{graphics}"
                     self.assertEqual(self.phase(args, phase="2"), "")
@@ -270,7 +271,7 @@ class SnapshotMarkerTests(unittest.TestCase):
     def test_scanout_requires_unique_exact_selectors(self):
         for profile in (RAM, RESIDENT):
             args = f"{SCANOUT} {profile}"
-            for word in args.split():
+            for word in SCANOUT.split():
                 key = word.partition("=")[0]
                 conflict = f"{key}=9"
                 for bad in ("", key, conflict, word + "x", f"{word} {word}",
@@ -279,18 +280,13 @@ class SnapshotMarkerTests(unittest.TestCase):
             self.assert_scanout_skipped(args + " q8b-dpu=1")
             self.assert_scanout_skipped("q8b-dpu=1 " + args)
 
-    def test_scanout_requires_valid_ram_trial_or_resident_init(self):
+    def test_scanout_uses_the_graphics_configuration(self):
         trial = f"{SCANOUT} {RAM}".replace("q8b-dpu=2", "q8b-dpu=1")
         for word, bad in (("q8b-dpu=1", "q8b-dpu=0"), ("q8b-gpu=4", "q8b-gpu=3"),
                           ("q8b-metal=2", "q8b-metal=1"), ("vmm-hide=WindowServer", "vmm-hide=Dock")):
             self.assert_scanout_skipped(trial.replace(word, bad))
-        for extra in ("lab=0", "lab=1 lab=1", "data-fua=1", "data-reset=1", "data-init-empty=1"):
+        for extra in ("q8s=1", "data-reset=1", "data-init-empty=1"):
             self.assert_scanout_skipped(f"{trial} {extra}")
-        for timer in ("99", "0100", "1441"):
-            self.assert_scanout_skipped(trial.replace("autoreset=100", f"autoreset={timer}"))
-        self.assert_scanout_skipped(f"{SCANOUT} data-persist=2 data-fua=1 q8b-login-trace=2 autoreset=100")
-        for extra in ("q8b-ram=1", "q8b-ram=0", "autoreset=100", "autoreset=0"):
-            self.assert_scanout_skipped(f"{SCANOUT} {RESIDENT} {extra}")
         for fault in ("sysctl", "unterminated", "embedded-nul", "wrong-data"):
             self.assert_scanout_skipped(trial, fault)
         self.assert_scanout_skipped(trial + " " + "x" * 2048)

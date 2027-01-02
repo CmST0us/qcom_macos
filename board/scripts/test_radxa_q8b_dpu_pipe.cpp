@@ -126,6 +126,28 @@ void rejectUnexpectedHandoff() {
     assert(!io.writes);
 }
 
+void differentBlanking() {
+    Peer io;
+    RadxaQ8BDpuPipe pipe;
+    // UEFI INTF6 readback with the second panel, same active GOP surface.
+    io.reg(0x3b008) = 0x04100015;
+    io.reg(0x3b00c) = 0x121f60;
+    io.start(pipe);
+    assert(pipe.frameLines == 1142);
+    io.reg(0x3b0b0) = 1141;
+    assert(pipe.canMirror(io, gop));
+    io.target = first;
+    assert(pipe.submit(io, first));
+    io.latch(pipe, first);
+    io.reg(0x3b0b0) = 1143;
+    assert(!pipe.validate(io));
+    io.reg(0x3b0b0) = 0;
+    ++io.reg(0x3b00c);
+    assert(!pipe.validate(io));
+    io.reg(0x3b008) = 0x00000001;
+    assert(!pipe.validate(io));
+}
+
 void flipAndRestore() {
     Peer io;
     RadxaQ8BDpuPipe pipe;
@@ -251,6 +273,7 @@ void recoverAfterTimeout() {
 
 int main() {
     rejectUnexpectedHandoff();
+    differentBlanking();
     flipAndRestore();
     confirmAtVblank();
     recoverAfterTimeout();

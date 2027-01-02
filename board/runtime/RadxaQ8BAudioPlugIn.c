@@ -17,11 +17,12 @@
 #include "../package/RadxaQ8BAudioRing.h"
 #include "../../third_party/UniXNU-sheng/hal/ShengAudioVolume.h"
 
-enum { kPlugIn = kAudioObjectPlugInObject, kDevice, kStream, kVolume, kMute };
+enum { kPlugIn = kAudioObjectPlugInObject, kDevice, kStream, kVolume, kMute, kDataSource };
 enum { kTicksPerFrame = 500 };
 #define QCOM_MACOS_BUNDLE "org.unixnu.RadxaQ8B.audio"
 #define QCOM_MACOS_UID QCOM_MACOS_BUNDLE ".output"
 #define GLOBAL(selector) { selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
+#define OUTPUT(selector) { selector, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain }
 
 // The two mappings live together for the lifetime of the driver. Publish the
 // control pointer last so real-time readers never see a partially mapped ring.
@@ -54,10 +55,12 @@ static UInt32 endpointState(const ShengAudioControl *control) {
     if (!control) return 0;
     UInt32 state = __atomic_load_n(&control->state, __ATOMIC_ACQUIRE);
     if (!(state & ShengAudioOutputReady)) return 0;
+    UInt32 mask = ShengAudioOutputReady | RadxaQ8BAudioOnline | RadxaQ8BAudioRoutes;
 #ifdef QCOM_MACOS_DISPLAY_AUDIO
     if (!(state & RadxaQ8BAudioOnline) || !(state & RadxaQ8BAudioRoutes)) return 0;
+    mask |= RadxaQ8BAudioSelection;
 #endif
-    return state & (ShengAudioOutputReady | RadxaQ8BAudioOnline | RadxaQ8BAudioRoutes);
+    return state & mask;
 }
 
 static void unmap(io_connect_t connection, UInt32 type, void *address) {
@@ -164,12 +167,24 @@ static void monitor(void *context) {
     } else {
         const AudioObjectPropertyAddress device[] = {
             GLOBAL(kAudioObjectPropertyName), GLOBAL(kAudioObjectPropertyModelName),
-            GLOBAL(kAudioDevicePropertyTransportType)
+            GLOBAL(kAudioDevicePropertyTransportType),
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+            OUTPUT(kAudioDevicePropertyDataSource), OUTPUT(kAudioDevicePropertyDataSources)
+#endif
         };
         const AudioObjectPropertyAddress stream[] = {
             GLOBAL(kAudioObjectPropertyName), GLOBAL(kAudioStreamPropertyTerminalType)
         };
-        host->PropertiesChanged(host, kDevice, 3, device);
+        UInt32 deviceCount = 3;
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+        const AudioObjectPropertyAddress source[] = {
+            GLOBAL(kAudioSelectorControlPropertyCurrentItem), GLOBAL(kAudioSelectorControlPropertyAvailableItems)
+        };
+        UInt32 count = changed & RadxaQ8BAudioRoutes ? 2 : 1;
+        host->PropertiesChanged(host, kDataSource, count, source);
+        deviceCount += count;
+#endif
+        host->PropertiesChanged(host, kDevice, deviceCount, device);
         host->PropertiesChanged(host, kStream, 2, stream);
     }
     Release(NULL);
@@ -252,8 +267,12 @@ static const struct { AudioClassID base, type; AudioObjectID owner; } kObjects[]
     [kDevice] = { kAudioObjectClassID, kAudioDeviceClassID, kPlugIn },
     [kStream] = { kAudioObjectClassID, kAudioStreamClassID, kDevice },
     [kVolume] = { kAudioLevelControlClassID, kAudioVolumeControlClassID, kDevice },
-    [kMute]   = { kAudioBooleanControlClassID, kAudioMuteControlClassID, kDevice }
+    [kMute]   = { kAudioBooleanControlClassID, kAudioMuteControlClassID, kDevice },
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+    [kDataSource] = { kAudioSelectorControlClassID, kAudioDataSourceControlClassID, kDevice }
+#endif
 };
+enum { kObjectCount = sizeof(kObjects) / sizeof(kObjects[0]) };
 
 // The same handler supplies HasProperty, size queries and reads. A size
 // query never dereferences an in/out conversion value or a UID qualifier.
@@ -269,6 +288,45 @@ static OSStatus put(Reply reply, const void *value, UInt32 bytes) {
 #define VALUE(type, ...) do { const type value = __VA_ARGS__; \
     return put(reply, &value, sizeof(value)); } while (0)
 
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+static OSStatus sourceList(UInt32 available, Reply reply) {
+    UInt32 items[4] = { RadxaQ8BAudioSourceAuto };
+    UInt32 count = 1;
+    for (UInt32 bit = 1; bit <= RadxaQ8BAudioPortMask; bit <<= 1)
+        if (available & bit) items[count++] = bit;
+    if (count > reply.capacity / sizeof(UInt32)) count = reply.capacity / sizeof(UInt32);
+    return put(reply, items, count * sizeof(UInt32));
+}
+
+static OSStatus sourceItem(UInt32 available, bool name, UInt32 size, const void *input, Reply reply) {
+    if (!reply.data) return put(reply, NULL, name ? sizeof(CFStringRef) : sizeof(UInt32));
+    UInt32 item;
+    if (!input || size != sizeof(item)) return kAudioHardwareBadPropertySizeError;
+    memcpy(&item, input, sizeof(item));
+    if (!radxa_q8b_audio_source_available(item, available)) return kAudioHardwareIllegalOperationError;
+    if (!name) VALUE(UInt32, 0);
+    switch (item) {
+        case RadxaQ8BAudioSourceAuto: VALUE(CFStringRef, CFSTR("Automatic"));
+        case RadxaQ8BAudioSourceDP0: VALUE(CFStringRef, CFSTR("USB-C 0"));
+        case RadxaQ8BAudioSourceDP1: VALUE(CFStringRef, CFSTR("USB-C 1"));
+        case RadxaQ8BAudioSourceHDMI: VALUE(CFStringRef, CFSTR("HDMI"));
+        default: return kAudioHardwareIllegalOperationError;
+    }
+}
+
+// Device properties use an in/out translation. The control takes the ID as a qualifier.
+static OSStatus translateSource(UInt32 available, bool name, Reply reply) {
+    AudioValueTranslation translation;
+    if (!reply.data) return put(reply, NULL, sizeof(translation));
+    if (reply.capacity < sizeof(translation)) return kAudioHardwareBadPropertySizeError;
+    memcpy(&translation, reply.data, sizeof(translation));
+    if (!translation.mOutputData) return kAudioHardwareBadPropertySizeError;
+    Reply output = { translation.mOutputDataSize, &translation.mOutputDataSize, translation.mOutputData };
+    OSStatus result = sourceItem(available, name, translation.mInputDataSize, translation.mInputData, output);
+    return result ? result : put(reply, &translation, sizeof(translation));
+}
+#endif
+
 static bool matchesClass(AudioObjectID object, UInt32 count, const AudioClassID *classes) {
     for (UInt32 i = 0; i < count; ++i) {
         AudioClassID type = classes[i];
@@ -281,7 +339,7 @@ static bool matchesClass(AudioObjectID object, UInt32 count, const AudioClassID 
 
 static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress *address,
                          UInt32 qualifierSize, const void *qualifier, Reply reply) {
-    if (object < kPlugIn || object > kMute) return kAudioHardwareBadObjectError;
+    if (object < kPlugIn || object >= kObjectCount) return kAudioHardwareBadObjectError;
     if (!address || !reply.written) return kAudioHardwareIllegalOperationError;
     *reply.written = 0;
     const AudioObjectPropertySelector selector = address->mSelector;
@@ -290,13 +348,15 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
     bool input = address->mScope == kAudioObjectPropertyScopeInput;
     const ShengAudioControl *c = gControl;
     UInt32 state = endpointState(c);
-    const UInt32 routes = state & RadxaQ8BAudioRoutes;
-    const bool dp = (routes & (RadxaQ8BAudioDP0 | RadxaQ8BAudioDP1)) != 0;
-    const bool hdmi = (routes & RadxaQ8BAudioDP2) != 0;
+    const UInt32 available = (state & RadxaQ8BAudioRoutes) >> RadxaQ8BAudioRouteShift;
+    const UInt32 selected = (state & RadxaQ8BAudioSelection) >> RadxaQ8BAudioSelectionShift;
+    const UInt32 routes = radxa_q8b_audio_output(selected, available);
+    const bool dp = (routes & (RadxaQ8BAudioSourceDP0 | RadxaQ8BAudioSourceDP1)) != 0;
+    const bool hdmi = (routes & RadxaQ8BAudioSourceHDMI) != 0;
     CFStringRef outputName = CFSTR("Radxa Q8B Display Audio");
-    if (routes == RadxaQ8BAudioDP0) outputName = CFSTR("Radxa Q8B USB-C 0");
-    if (routes == RadxaQ8BAudioDP1) outputName = CFSTR("Radxa Q8B USB-C 1");
-    if (routes == RadxaQ8BAudioDP2) outputName = CFSTR("Radxa Q8B HDMI");
+    if (routes == RadxaQ8BAudioSourceDP0) outputName = CFSTR("Radxa Q8B USB-C 0");
+    if (routes == RadxaQ8BAudioSourceDP1) outputName = CFSTR("Radxa Q8B USB-C 1");
+    if (routes == RadxaQ8BAudioSourceHDMI) outputName = CFSTR("Radxa Q8B HDMI");
 #ifndef QCOM_MACOS_DISPLAY_AUDIO
     if (!routes) outputName = CFSTR("Radxa Q8B Audio Test");
 #endif
@@ -316,13 +376,18 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
             if (object == kPlugIn) VALUE(CFStringRef, CFSTR("Radxa Q8B Audio"));
             if (object == kVolume) VALUE(CFStringRef, CFSTR("Volume"));
             if (object == kMute) VALUE(CFStringRef, CFSTR("Mute"));
+            if (object == kDataSource) VALUE(CFStringRef, CFSTR("Output Data Source"));
             VALUE(CFStringRef, outputName);
+        case kAudioObjectPropertyControlList:
         case kAudioObjectPropertyOwnedObjects: {
+            const bool controls = selector == kAudioObjectPropertyControlList;
+            if (controls && object != kDevice) break;
+            if (controls) qualifierSize = 0;
             if (qualifierSize % sizeof(AudioClassID) || (qualifierSize && !qualifier))
                 return kAudioHardwareBadPropertySizeError;
-            AudioObjectID objects[3];
+            AudioObjectID objects[kObjectCount];
             UInt32 count = 0;
-            for (AudioObjectID id = kDevice; id <= kMute; ++id) {
+            for (AudioObjectID id = controls ? kVolume : kDevice; id < kObjectCount; ++id) {
                 if (kObjects[id].owner != object || (id == kDevice && !state) || input) continue;
                 if (matchesClass(id, qualifierSize / sizeof(AudioClassID), qualifier) &&
                     count < reply.capacity / sizeof(AudioObjectID)) objects[count++] = id;
@@ -348,6 +413,16 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
         }
     }
     if (object == kDevice) {
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+        if (address->mScope == kAudioObjectPropertyScopeOutput) {
+            switch (selector) {
+                case kAudioDevicePropertyDataSource: VALUE(UInt32, selected);
+                case kAudioDevicePropertyDataSources: return sourceList(available, reply);
+                case kAudioDevicePropertyDataSourceNameForIDCFString: return translateSource(available, true, reply);
+                case kAudioDevicePropertyDataSourceKindForID: return translateSource(available, false, reply);
+            }
+        }
+#endif
         switch (selector) {
             case kAudioDevicePropertyDeviceUID: VALUE(CFStringRef, CFSTR(QCOM_MACOS_UID));
             case kAudioDevicePropertyModelUID: VALUE(CFStringRef, CFSTR(QCOM_MACOS_BUNDLE ".model"));
@@ -373,11 +448,6 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
             case kAudioDevicePropertyStreams:
                 if (input || reply.capacity < sizeof(AudioObjectID)) return 0;
                 VALUE(AudioObjectID, kStream);
-            case kAudioObjectPropertyControlList: {
-                const AudioObjectID controls[] = { kVolume, kMute };
-                UInt32 count = input ? 0 : reply.capacity / sizeof(AudioObjectID);
-                return put(reply, controls, (count < 2 ? count : 2) * sizeof(AudioObjectID));
-            }
             case kAudioDevicePropertyStreamConfiguration: {
                 const AudioBufferList buffers = { input ? 0u : 1u, {{ 2, 0, NULL }} };
                 return put(reply, &buffers, input ? offsetof(AudioBufferList, mBuffers) : sizeof(buffers));
@@ -417,11 +487,23 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress 
                 VALUE(AudioStreamRangedDescription, { kFormat, { SHENG_AUDIO_RATE, SHENG_AUDIO_RATE } });
         }
     }
-    if (object == kVolume || object == kMute) {
+    if (object >= kVolume) {
         if (selector == kAudioControlPropertyScope) VALUE(UInt32, kAudioObjectPropertyScopeOutput);
         if (selector == kAudioControlPropertyElement) VALUE(UInt32, kAudioObjectPropertyElementMain);
         if (object == kMute && selector == kAudioBooleanControlPropertyValue) VALUE(UInt32, gMuted);
     }
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+    if (object == kDataSource) {
+        switch (selector) {
+            case kAudioSelectorControlPropertyCurrentItem: VALUE(UInt32, selected);
+            case kAudioSelectorControlPropertyAvailableItems: return sourceList(available, reply);
+            case kAudioSelectorControlPropertyItemName:
+            case kAudioSelectorControlPropertyItemKind:
+                return sourceItem(available, selector == kAudioSelectorControlPropertyItemName,
+                                  qualifierSize, qualifier, reply);
+        }
+    }
+#endif
     if (object == kVolume) {
         switch (selector) {
             case kAudioLevelControlPropertyScalarValue: VALUE(Float32, gVolume);
@@ -470,6 +552,10 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef driver, AudioObjec
     if (result) return result;
     AudioObjectPropertySelector s = address->mSelector;
     *settable = (object == kDevice && s == kAudioDevicePropertyNominalSampleRate) ||
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+                (object == kDevice && s == kAudioDevicePropertyDataSource) ||
+                (object == kDataSource && s == kAudioSelectorControlPropertyCurrentItem) ||
+#endif
                 (object == kStream && (s == kAudioStreamPropertyIsActive ||
                   s == kAudioStreamPropertyPhysicalFormat || s == kAudioStreamPropertyVirtualFormat)) ||
                 (object == kMute && s == kAudioBooleanControlPropertyValue) ||
@@ -477,6 +563,29 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef driver, AudioObjec
                                        s == kAudioLevelControlPropertyDecibelValue));
     return 0;
 }
+
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+static OSStatus selectSource(UInt32 item) {
+    pthread_mutex_lock(&gLock);
+    const UInt32 state = endpointState(gControl);
+    const UInt32 available = (state & RadxaQ8BAudioRoutes) >> RadxaQ8BAudioRouteShift;
+    const UInt32 selected = (state & RadxaQ8BAudioSelection) >> RadxaQ8BAudioSelectionShift;
+    OSStatus result = 0;
+    if (!state) {
+        result = kAudioHardwareNotReadyError;
+    } else if (!radxa_q8b_audio_source_available(item, available)) {
+        result = kAudioHardwareIllegalOperationError;
+    } else if (selected != item) {
+        const uint64_t source = item;
+        if (IOConnectCallScalarMethod(gConnection, RadxaQ8BAudioSelectOutput, &source, 1, NULL, NULL) != KERN_SUCCESS)
+            result = kAudioHardwareNotReadyError;
+    }
+    pthread_mutex_unlock(&gLock);
+    // Publish the kernel's snapshot immediately, using the same notifications as hotplug.
+    if (!result) monitor(NULL);
+    return result;
+}
+#endif
 
 static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t pid,
                                 const AudioObjectPropertyAddress *address, UInt32 qualifierSize,
@@ -489,6 +598,14 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     if (!settable) return kAudioHardwareIllegalOperationError;
     if (!data) return kAudioHardwareBadPropertySizeError;
     const AudioObjectPropertySelector selector = address->mSelector;
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+    if (object == kDataSource || selector == kAudioDevicePropertyDataSource) {
+        UInt32 item;
+        if (size != sizeof(item)) return kAudioHardwareBadPropertySizeError;
+        memcpy(&item, data, sizeof(item));
+        return selectSource(item);
+    }
+#endif
     if (object == kDevice) {
         if (size != sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
         return *(const Float64 *)data == SHENG_AUDIO_RATE ? 0 : kAudioDeviceUnsupportedFormatError;

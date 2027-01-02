@@ -393,10 +393,9 @@ static bool linear_display(void)
     char args[2048];
     if (!read_boot_string("kern.bootargs", args, sizeof(args)))
         return false;
-    enum { DPU, GPU, METAL, DISPLAY, RAM, PERSIST, APFS, TIMER, VSYNC, SCANOUT, VBLANK, COUNT };
+    enum { DPU, GPU, METAL, DISPLAY, VSYNC, SCANOUT, VBLANK, COUNT };
     static const char *const keys[COUNT] = {
-        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "q8b-ram", "data-persist", "q8b-apfs",
-        "autoreset", "vsync", "dpu-scanout", "gop-hw-vblank"
+        "q8b-dpu", "q8b-gpu", "q8b-metal", "vmm-hide", "vsync", "dpu-scanout", "gop-hw-vblank"
     };
     char *value[COUNT] = {0};
     char *cursor = args, *word;
@@ -413,7 +412,7 @@ static bool linear_display(void)
         }
     }
     if (!value[DPU] || !value[GPU] || strcmp(value[GPU], "4") || !value[METAL] || strcmp(value[METAL], "2") ||
-        !includes_window_server(value[DISPLAY]) || !value[PERSIST])
+        !includes_window_server(value[DISPLAY]))
         return false;
     if (!strcmp(value[DPU], "3")) {
         if (!value[VSYNC] || strcmp(value[VSYNC], "60") || !value[SCANOUT] || strcmp(value[SCANOUT], "0") ||
@@ -422,11 +421,7 @@ static bool linear_display(void)
     } else if (strcmp(value[DPU], "1") && strcmp(value[DPU], "2")) {
         return false;
     }
-    if (value[RAM]) {
-        enum qcom_macos_login_volume volume;
-        return !value[APFS] && qcom_macos_login_trial_options(&volume) && volume != QCOM_MACOS_RESUME_UFS;
-    }
-    return !value[TIMER] && !strcmp(value[PERSIST], "2") && value[APFS] && !strcmp(value[APFS], "1");
+    return true;
 }
 
 static void prepare_scanout(const fsid_t *data)

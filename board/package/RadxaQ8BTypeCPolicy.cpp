@@ -53,24 +53,17 @@ uint64_t after(unsigned ms) {
 }
 
 struct Port {
-    bool known, reportedHpd;
+    bool known, reportedHpd, connectChangeLatched;
     unsigned generation;
     uint64_t retryAt, expireAt;
     RadxaQ8BTypeCState value;
 
     void disconnect() {
         if (value.connected) ++generation;
+        connectChangeLatched = false;
         expireAt = 0;
         value = {};
         value.hpdDropped = reportedHpd;
-    }
-
-    void statusFailed() {
-        known = false;
-        retryAt = after(kRetryMs);
-        // The PPM can keep answering on one port while failing the other.
-        // Expire only the failed port if no valid status follows.
-        if (value.connected && !expireAt) expireAt = after(kTimeoutMs);
     }
 };
 
@@ -119,6 +112,15 @@ uint32_t statusCommand(unsigned index) {
     return kStatus | ((index + 1) << 16);
 }
 
+void statusFailed(unsigned index) {
+    auto &port = ports[index];
+    port.known = false;
+    port.retryAt = after(kRetryMs);
+    ucsi.dirty |= 1u << index;
+    // Only the failed port expires, and retries cannot extend its deadline.
+    if (port.value.connected && !port.expireAt) port.expireAt = after(kTimeoutMs);
+}
+
 void readStatus(unsigned index, const uint8_t *data, unsigned length) {
     auto &port = ports[index];
     auto &s = port.value;
@@ -130,6 +132,11 @@ void readStatus(unsigned index, const uint8_t *data, unsigned length) {
         port.disconnect();
         return;
     }
+    // A detach and reattach can collapse into one connected snapshot.
+    // Count the latched Connect Change once, keeping any newer PAN state.
+    const bool connectChange = (status & (1u << 14)) != 0;
+    if (s.connected && connectChange && !port.connectChangeLatched) ++port.generation;
+    port.connectChangeLatched = connectChange;
     s.connected = true;
     s.source = (status & (1u << 20)) != 0;
     s.powerMode = (status >> 16) & 7;
@@ -221,8 +228,7 @@ void completeCommand(uint32_t cci, const uint8_t *message) {
         const unsigned connector = control >> 16;
         const unsigned index = connector - 1;
         if (failed || length < 4) {
-            ports[index].statusFailed();
-            ucsi.dirty |= 1u << index;
+            statusFailed(index);
         } else if (!ucsi.staleStatus && (ucsi.change != connector || ucsi.servicingChange)) {
             // If CI first appeared during this query, its MESSAGE_IN may
             // predate the change. selectCommand will query that port again.
@@ -230,6 +236,9 @@ void completeCommand(uint32_t cci, const uint8_t *message) {
             if (ucsi.change == connector) {
                 ack |= kAckChange;
                 ucsi.change = 0;
+                // Sample the latch after ACK so a second attach need not
+                // wait for the next periodic poll to see it clear.
+                if (ports[index].connectChangeLatched) ucsi.dirty |= 1u << index;
             }
         }
     }
@@ -474,11 +483,15 @@ extern "C" void radxa_q8b_typec_policy_poll(void) {
         }
         if (pan.command && now >= pan.deadline) pan.command = 0;
         if (ucsi.deadline && now >= ucsi.deadline) {
-            // Re-read VERSION/CCI before issuing another command. The
-            // untagged completion may still belong to the lost transfer.
-            forgetConnectors();
-            pan.enabled = false;
-        } else if (!ucsi.setup && now >= ucsi.refreshAt) {
+            if ((ucsi.control & 0xff) == kStatus) statusFailed((ucsi.control >> 16) - 1);
+            // Drain any untagged completion before issuing another command.
+            // Keep VERSION so a PPM restart is still detected on this read.
+            ucsi.control = 0;
+            ucsi.transfer = kRead;
+            ucsi.pending = false;
+            ucsi.deadline = ucsi.retryAt = 0;
+        }
+        if (!ucsi.setup && now >= ucsi.refreshAt) {
             ucsi.dirty |= (1u << ucsi.portCount) - 1;
             ucsi.refreshAt = after(kRefreshMs);
         }

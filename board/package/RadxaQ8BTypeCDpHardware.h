@@ -265,12 +265,15 @@ struct Hardware {
         phy.write(pll + 0x0a4, mode.rateCode == 6 ? 4 : 8);
     }
 
-    // In two-lane Alt Mode TXA and TXB share their trims with USB3.
-    // DP_PHY_PD_CTL selects pair B on CC1 and pair A on CC2. Restrict
-    // every TX write, including the initial termination trims, to that pair.
-    void tx(const LinkMode &mode, unsigned offset, uint32_t value) const {
-        if (mode.lanes == 4 || flipped) phy.write(txA + offset, value);
-        if (mode.lanes == 4 || !flipped) phy.write(txB + offset, value);
+    // Termination and lane-mode trims overlap USB3's fields. The DP
+    // drive controls, in contrast, must be set on both TX banks.
+    bool activePair(const LinkMode &mode, unsigned bank) const {
+        return mode.lanes == 4 || (bank == txA) == flipped;
+    }
+
+    void driveBoth(unsigned offset, uint32_t value) const {
+        phy.write(txA + offset, value);
+        phy.write(txB + offset, value);
     }
 
     void levels(const LinkMode &mode, unsigned swing, unsigned pre) const {
@@ -285,8 +288,8 @@ struct Hardware {
             {0x3022, 0x3f31}, {0x3f24}
         };
         uint16_t pair = mode.rateCode <= 10 ? low[swing][pre] : high[swing][pre];
-        tx(mode, 0x14, pair >> 8);
-        tx(mode, 0x0c, pair & 0xff);
+        driveBoth(0x14, pair >> 8);
+        driveBoth(0x0c, pair & 0xff);
     }
 
     bool startPhy(const LinkMode &mode) const {
@@ -296,7 +299,11 @@ struct Hardware {
             {0x34, 0x11}, {0xd8, 1}, {0x14, 0x27}, {0x0c, 0x20}
         };
         programPll(mode);
-        for (const auto &s : termination) tx(mode, s.offset, s.value);
+        constexpr unsigned banks[] = {txA, txB};
+        for (unsigned bank : banks) {
+            if (!activePair(mode, bank)) continue;
+            for (const auto &s : termination) phy.write(bank + s.offset, s.value);
+        }
         levels(mode, 0, 0);
         phy.write(dpPhy + 0x14, 15);
         unsigned pairs = mode.lanes == 4 ? 0x18 : (flipped ? 8 : 0x10);
@@ -314,15 +321,19 @@ struct Hardware {
             return false;
         phy.write(config, 0x19);
         if (!phy.wait(dpPhy + 0xdc, 3, 3, 10)) return false;
-        tx(mode, 0x4c, mode.lanes == 1 ? 0x13 : 0x10);
-        tx(mode, 0x48, mode.lanes == 1 ? 0x3e : 0x3f);
+        for (unsigned bank : banks) {
+            const bool active = activePair(mode, bank);
+            const bool single = active && mode.lanes == 1;
+            phy.write(bank + 0x4c, single ? 0x13 : 0x10);
+            phy.write(bank + 0x48, active ? (single ? 0x3e : 0x3f) : 0x15);
+        }
         phy.write(config, 0x18);
         IOSleep(2);
         phy.write(config, 0x19);
         if (!phy.wait(dpPhy + 0xdc, 2, 2, 10)) return false;
-        tx(mode, 0x50, 10); // TX_POL_INV
-        tx(mode, 0x14, 0x27);
-        tx(mode, 0x0c, 0x20);
+        driveBoth(0x50, 10); // TX_POL_INV
+        driveBoth(0x14, 0x27);
+        driveBoth(0x0c, 0x20);
         return true;
     }
 };

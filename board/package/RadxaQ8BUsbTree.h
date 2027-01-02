@@ -9,7 +9,7 @@
 struct RadxaQ8BUsbTree {
     unsigned ports, devices, hubs, interfaces, hid, keyboards, pointers, opened, receivers;
     unsigned receiverRoles, clients, keyEvents, pointerEvents, drops;
-    unsigned bluetooth;
+    unsigned bluetooth, storage, media;
 };
 
 namespace RadxaQ8BUsbTreeDetail {
@@ -115,7 +115,10 @@ inline void observe(Level &level, RadxaQ8BUsbTree &tree) {
         }
     } else if (service->metaCast("IOUSBHostInterface")) {
         ++tree.interfaces;
+        tree.storage += property(service, "bInterfaceClass") == 8;
         level.interface = &level;
+    } else if (service->metaCast("IOMedia")) {
+        tree.media += property(service, "Size") != 0;
     } else if (service->metaCast("IOHIDDevice") && (service->getState() & kIOServiceRegisteredState)) {
         // IOUSBHostHIDDevice 也走 IOHIDDevice 基类匹配，排除仅 attach 的探测阶段。
         ++tree.hid;

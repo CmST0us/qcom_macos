@@ -112,7 +112,8 @@ AUDIO = re.compile(
     rb"adsp=-?\d{1,3}(?:/-?\d{1,10}){6} graph=-?\d{1,3}(?:/-?\d{1,10}){4} "
     rb"pcm=\d{1,10}(?:/\d{1,10}){2} vtio=\d{1,10}(?:/\d{1,10}){3}/-?\d{1,10} "
     rb"dp=[0-9a-f]{1,8}/-?\d{1,10}/[012]/[0-9a-f]{1,8} clk=[0-9a-f]{1,8}(?:/[0-9a-f]{1,8}){3} "
-    rb"rb=[0-9a-f]{1,8}(?:/[0-9a-f]{1,8}){7}")
+    rb"rb=[0-9a-f]{1,8}(?:/[0-9a-f]{1,8}){7}"
+    rb"(?: port=[012] played=\d{1,10}(?:/\d{1,10}){2})?")
 NVME_FAILURE = re.compile(
     rb"\[q8b-nvme\] (?:timeout|controller|unexpected completion|command status) q=[01] cid=\d{1,5} "
     rb"op=(?:0x)?[0-9a-f]{1,2} nsid=\d{1,10} cdw10=(?:0x)?[0-9a-f]{1,8} cdw11=(?:0x)?[0-9a-f]{1,8} "
@@ -141,6 +142,7 @@ TYPEC = re.compile(
     rb"power=[0-7] rdo=[0-9a-f]{1,8} data=[01] pin=[03456] lanes=[024] hpd=[01] "
     rb"phy=-?\d{1,10} dma=-?\d{1,10} cb=\d{1,3} fsr=[0-9a-f]{1,8} usb=-?\d{1,10} "
     rb"hs=\d{1,2} ss=\d{1,2} irq=\d{1,10} src=[0-9a-f]{1,8} dp=-?\d{1,10} video=[01] events=\d{1,10}"
+    rb"(?: dev=\d{1,4} hubs=\d{1,4} ifs=\d{1,4} ms=\d{1,4} media=\d{1,4})?"
     rb"(?: vbus_mv=\d{1,7} avg_ma=\d{1,7} peak_ma=\d{1,7})?")
 LAN_PREFIX = b"[q8b-lan] "
 # RadxaQ8BLan.cpp also reports the fixed failure strings from RadxaQ8BLanPcie and RadxaQ8BLanLink.

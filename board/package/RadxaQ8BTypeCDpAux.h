@@ -178,6 +178,12 @@ struct AuxChannel {
             if (!read)
                 for (unsigned i = 0; i < length; ++i) dp.write(fifo, uint32_t(data[i]) << 8);
             int rc = issue(flags);
+            // A native timeout leaves the AUX FIFO stalled on some hubs.
+            // Repeat the same DPCD transaction once with a fresh FIFO.
+            if (rc == -ETIMEDOUT && !overI2c && !attempt) {
+                reset();
+                continue;
+            }
             if (rc == -EAGAIN) {
                 IODelay(500);
                 continue;

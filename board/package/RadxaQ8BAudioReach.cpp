@@ -125,7 +125,7 @@ static_assert(disjointRegions());
 enum Stage : int {
     Register = 1, Link, Framework, Map, OpenStream, OpenDevice, DeviceFormat,
     PcmFormat, StreamFormat, WriterFormat, Ready, Prepare, Start, Playing,
-    Write, FirstDone, Stop, Close, Unmap, Closed
+    Write, FirstDone, Stop, Close, Unmap, Closed, PrepareStream, StartStream
 };
 struct Status {
     int stage, rc;
@@ -152,6 +152,8 @@ struct Receiver {
     ArStream stream;
     int fault;
     Status diag;
+    bool containsAudio[AR_STREAM_SLOTS];
+    uint32_t played;
 };
 
 ShengAdspChannel *channel;
@@ -162,6 +164,7 @@ struct Mapping {
     uint64_t base;
     uint32_t handle;
     bool streamOpen, deviceOpen, ready, started, uncertain;
+    bool deviceStarted, refreshFormat;
 };
 
 struct Endpoint {
@@ -179,7 +182,8 @@ struct Endpoint {
     int configure(Stage step, const ArParam (&params)[N], uint32_t target = GPR_PORT_APM);
     int formats();
     int setup();
-    int manage(Stage step, uint32_t opcode);
+    int commandGraph(Stage step, uint32_t opcode, uint32_t subgraph);
+    int retire(Stage step, uint32_t opcode);
     int init(void *dma, uint32_t iova);
     int start();
     int write(const int16_t *samples, unsigned frames);
@@ -247,7 +251,10 @@ void receive(void *, const uint8_t *data, uint32_t length) {
         // WRITE_DONE_V2 includes all four metadata words even for PCM.
         if (a.kind == ArWriteDone && a.payload_bytes == 32)
             result = ar_stream_complete(&rx.stream, &a, &slot);
-        if (result > 0) ++rx.diag.completed;
+        if (result > 0) {
+            ++rx.diag.completed;
+            if (rx.containsAudio[slot]) ++rx.played;
+        }
         if (result < 0) {
             rx.fault = -EIO;
             rx.diag.stage = -Write;
@@ -455,14 +462,16 @@ int Endpoint::setup() {
     return rc ? rc : formats();
 }
 
-int Endpoint::manage(Stage step, uint32_t opcode) {
-    // Prepare the sink first. Retire the source first on STOP/CLOSE.
-    const uint32_t forward[] = {path.device, path.stream};
-    const uint32_t reverse[] = {path.stream, path.device};
-    const auto *order = step == Stop || step == Close ? reverse : forward;
-    const unsigned count = route.deviceOpen ? 2 : 1;
+int Endpoint::commandGraph(Stage step, uint32_t opcode, uint32_t subgraph) {
+    return command(step, ar_graph_command(packet, sizeof packet, GPR_PORT_APM, nextToken(),
+                                          opcode, subgraph));
+}
+
+int Endpoint::retire(Stage step, uint32_t opcode) {
+    const uint32_t order[] = {path.stream, path.device};
+    const bool includeDevice = step == Stop ? route.deviceStarted : route.deviceOpen;
     return command(step, ar_graph_command_list(packet, sizeof packet, GPR_PORT_APM, nextToken(),
-                                               opcode, order, count));
+                                               opcode, order, includeDevice ? 2 : 1));
 }
 
 int Endpoint::stop() {
@@ -471,12 +480,13 @@ int Endpoint::stop() {
         Guard guard;
         ar_stream_retire(&rx.stream);
     }
-    const int rc = manage(Stop, AR_OP_GRAPH_STOP);
+    const int rc = retire(Stop, AR_OP_GRAPH_STOP);
     if (rc) {
         route.ready = false;
         return rc;
     }
-    route.started = false;
+    route.started = route.deviceStarted = false;
+    route.refreshFormat = true;
     stage(Ready);
     return 0;
 }
@@ -520,10 +530,19 @@ int Endpoint::start() {
         rx.diag = {};
         rx.fault = 0;
     }
-    int rc = manage(Prepare, AR_OP_GRAPH_PREPARE);
+    // Re-prepare a stopped route with its own sink format. Match q6apm-dai
+    // and q6apm-lpass-dais: the PCM front end starts before the DP trigger.
+    int rc = route.refreshFormat ? formats() : 0;
+    if (!rc) rc = commandGraph(Prepare, AR_OP_GRAPH_PREPARE, path.device);
+    if (!rc) rc = commandGraph(PrepareStream, AR_OP_GRAPH_PREPARE, path.stream);
     if (rc) return rc;
-    route.started = true; // An unacknowledged START still needs STOP.
-    rc = manage(Start, AR_OP_GRAPH_START);
+    // An unacknowledged START still needs STOP for that subgraph.
+    route.started = true;
+    rc = commandGraph(StartStream, AR_OP_GRAPH_START, path.stream);
+    if (!rc) {
+        route.deviceStarted = true;
+        rc = commandGraph(Start, AR_OP_GRAPH_START, path.device);
+    }
     if (rc) {
         stop();
         return rc;
@@ -541,6 +560,8 @@ int Endpoint::write(const int16_t *samples, unsigned frames) {
     if (!route.started || !route.ready) return -ENXIO;
     uint32_t slot;
     uint32_t id;
+    unsigned sample = 0;
+    while (sample < frames * 2 && !samples[sample]) ++sample;
     {
         Guard guard;
         if (rx.fault) return rx.fault;
@@ -548,6 +569,7 @@ int Endpoint::write(const int16_t *samples, unsigned frames) {
         id = nextToken();
         if (!id) return -EOVERFLOW;
         if (!ar_stream_reserve(&rx.stream, id, &slot)) return 1;
+        rx.containsAudio[slot] = sample < frames * 2;
     }
     const uint32_t offset = slot * kPeriod;
     memcpy(route.dma + offset, samples, kPeriod);
@@ -596,7 +618,7 @@ int Endpoint::close() {
     int rc = stop();
     if (rc) return rc;
     if (route.streamOpen) {
-        rc = manage(Close, AR_OP_GRAPH_CLOSE);
+        rc = retire(Close, AR_OP_GRAPH_CLOSE);
         if (rc) return rc;
         route.deviceOpen = route.streamOpen = false;
     }
@@ -665,6 +687,12 @@ extern "C" uint32_t qcom_macos_reach_completed_port(unsigned index) {
     if (index >= RADXA_Q8B_DP_OUTPUTS || !__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) return 0;
     Guard guard;
     return endpoints[index].rx.diag.completed;
+}
+
+extern "C" uint32_t qcom_macos_reach_played_port(unsigned index) {
+    if (index >= RADXA_Q8B_DP_OUTPUTS || !__atomic_load_n(&lockReady, __ATOMIC_ACQUIRE)) return 0;
+    Guard guard;
+    return endpoints[index].rx.played;
 }
 
 extern "C" void qcom_macos_reach_status_port(unsigned index, char *row, unsigned cap) {

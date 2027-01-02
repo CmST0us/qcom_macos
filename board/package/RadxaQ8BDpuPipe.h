@@ -20,6 +20,7 @@ struct RadxaQ8BDpuPipe {
     };
     unsigned phase = Cold;
     uint32_t current = 0, pending = 0, frame = 0, line = 0, flush = 0;
+    uint32_t frameLines = 0;
 
     RadxaQ8BDpuPipe() = default;
     RadxaQ8BDpuPipe(const RadxaQ8BDpuPipe &) = delete;
@@ -183,13 +184,19 @@ private:
             io.read(sspp + 0x34) != unpack || io.read(sspp + 0x38) != pixelExtension ||
             io.read(sspp + 0x70) || io.read(sspp + 0x170)) return false;
 
-        // This GOP reports COUNT_EN=0 while FRAME_COUNT advances at 60 Hz.
-        // 1100 clocks per line, 1125 lines per frame (DP wide bus).
+        // INTF6 inherits the monitor's blanking from the firmware. DP wide
+        // bus carries two pixels per tick. An address flip only needs the
+        // existing 1080p plane and a running timing engine.
         phase = Link;
-        if (!active(io) || io.read(intf + 4) != 0x800000 ||
-            io.read(intf + 8) != 0x044c0016 || io.read(intf + 12) != 0x12e1fc) return false;
+        if (!active(io) || io.read(intf + 4) != 0x800000) return false;
+        const uint32_t hsync = io.read(intf + 8);
+        const uint32_t ticks = hsync >> 16, pulse = hsync & 0xffff;
+        const uint32_t period = io.read(intf + 12);
+        if (!pulse || ticks < width / 2 + pulse || period == UINT32_MAX || period % ticks)
+            return false;
+        frameLines = period / ticks;
         line = io.read(intf + 0xb0);
-        if (line > 1125) return false;
+        if (frameLines <= height || line > frameLines) return false;
         phase = Address;
         if (io.read(sspp + 0x14) != source) return false;
         phase = Busy;

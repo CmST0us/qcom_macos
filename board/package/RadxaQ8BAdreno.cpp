@@ -329,21 +329,9 @@ extern "C" void radxa_q8b_gpu_init() {
         unsigned value = 0;
         return PE_parse_boot_argn(name, &value, sizeof value) && value == want;
     };
-    unsigned selected = 0, seconds = 0, unused = 0;
+    unsigned selected = 0;
     if (!PE_parse_boot_argn("q8b-gpu", &selected, sizeof selected) || selected < 1 || selected > 4 ||
-        !arg("q8b-metal", selected == 4 ? 2 : 1) || !arg("gpu-addon", 1) ||
-        PE_parse_boot_argn("q8s", &unused, sizeof unused) ||
-        PE_parse_boot_argn("data-reset", &unused, sizeof unused)) return;
-    if (PE_parse_boot_argn("q8b-ram", &unused, sizeof unused)) {
-        if (unused != 1 || !arg("q8b-uart", 1) || !arg("data-persist", 0) ||
-            !PE_parse_boot_argn("autoreset", &seconds, sizeof seconds) ||
-            seconds < 100 || seconds > 1440) return;
-    } else if (selected != 4 || !arg("data-persist", 2) || !arg("q8b-apfs", 1) ||
-               PE_parse_boot_argn("autoreset", &seconds, sizeof seconds) ||
-               PE_parse_boot_argn("q8b-uart", &unused, sizeof unused) ||
-               PE_parse_boot_argn("q8b-login-trace", &unused, sizeof unused)) {
-        return;
-    }
+        !arg("q8b-metal", selected == 4 ? 2 : 1) || !arg("gpu-addon", 1)) return;
     unsigned empty = 0;
     if (!__atomic_compare_exchange_n(&mode, &empty, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     thread_t thread = nullptr;

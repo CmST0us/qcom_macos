@@ -48,7 +48,7 @@ IOLock audioLock;
 Playback *writer;
 uint64_t anchor;
 bool serviceReady, running;
-unsigned onlineRoutes;
+unsigned onlineRoutes, selectedRoute;
 Counters totals;
 enum class Phase : unsigned {
     None, Requested, Signed, Platform, Identified, Initialized, Attached,
@@ -81,8 +81,8 @@ bool audioHost(task_t task, bool opening = false) {
 
 void publishState() {
     unsigned state = ShengAudioOutputReady;
-    const unsigned routes = __atomic_load_n(&onlineRoutes, __ATOMIC_ACQUIRE);
-    if (routes) state |= RadxaQ8BAudioOnline | (routes << RadxaQ8BAudioRouteShift);
+    if (onlineRoutes) state |= RadxaQ8BAudioOnline | (onlineRoutes << RadxaQ8BAudioRouteShift);
+    state |= __atomic_load_n(&selectedRoute, __ATOMIC_RELAXED) << RadxaQ8BAudioSelectionShift;
     if (__atomic_load_n(&running, __ATOMIC_RELAXED)) state |= ShengAudioOutputRunning;
     __atomic_store_n(&writer->control->state, state, __ATOMIC_RELEASE);
 }
@@ -219,6 +219,7 @@ class RadxaQ8BAudioUserClient : public IOUserClient {
         if (writer == &playback) {
             setRunning(false);
             totals.writes += playback.writes();
+            __atomic_store_n(&selectedRoute, RadxaQ8BAudioSourceAuto, __ATOMIC_RELEASE);
             __atomic_store_n(&playback.control->state, 0u, __ATOMIC_RELEASE);
             writer = nullptr;
         }
@@ -281,21 +282,35 @@ public:
 
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *, OSObject *, void *) override {
-        phase(Phase::Command);
-        if (selector != ShengAudioStartOutput && selector != ShengAudioStopOutput) return kIOReturnUnsupported;
-        if (!args || args->scalarInputCount || args->scalarOutputCount || args->asyncWakePort ||
+#ifdef QCOM_MACOS_DISPLAY_AUDIO
+        const bool selecting = selector == RadxaQ8BAudioSelectOutput;
+#else
+        constexpr bool selecting = false;
+#endif
+        if (!selecting) phase(Phase::Command);
+        if (!selecting && selector != ShengAudioStartOutput && selector != ShengAudioStopOutput)
+            return kIOReturnUnsupported;
+        if (!args || args->scalarInputCount != (selecting ? 1u : 0u) || (selecting && !args->scalarInput) ||
+            args->scalarOutputCount || args->asyncWakePort ||
             args->asyncReference || args->asyncReferenceCount || args->structureInputSize ||
             args->structureOutputSize || args->structureInputDescriptor || args->structureOutputDescriptor ||
             args->structureOutputDescriptorSize || args->structureVariableOutputData) return kIOReturnBadArgument;
         if (!audioHost(owner)) return kIOReturnNotPermitted;
         IOLockLock(&audioLock);
-        const bool allowed = active();
-        if (allowed) {
+        IOReturn result = kIOReturnSuccess;
+        if (!active()) {
+            result = kIOReturnNotOpen;
+        } else if (selecting && !radxa_q8b_audio_source_available(args->scalarInput[0], onlineRoutes)) {
+            result = kIOReturnBadArgument;
+        } else if (selecting) {
+            __atomic_store_n(&selectedRoute, unsigned(args->scalarInput[0]), __ATOMIC_RELEASE);
+            publishState();
+        } else {
             setRunning(selector == ShengAudioStartOutput);
             phase(selector == ShengAudioStartOutput ? Phase::Streaming : Phase::Opened);
         }
         IOLockUnlock(&audioLock);
-        return allowed ? kIOReturnSuccess : kIOReturnNotOpen;
+        return result;
     }
 
     IOReturn clientClose() override {
@@ -371,11 +386,20 @@ extern "C" unsigned radxa_q8b_audio_pull(int16_t *dest, unsigned frames, uint64_
     return result;
 }
 
+extern "C" unsigned radxa_q8b_audio_selection(void) {
+    return __atomic_load_n(&selectedRoute, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void radxa_q8b_audio_routes(unsigned routes) {
-    if (__atomic_exchange_n(&onlineRoutes, routes, __ATOMIC_ACQ_REL) == routes) return;
     if (!__atomic_load_n(&serviceReady, __ATOMIC_ACQUIRE)) return;
+    routes &= RadxaQ8BAudioPortMask;
     IOLockLock(&audioLock);
-    if (writer) publishState();
+    if (onlineRoutes != routes) {
+        onlineRoutes = routes;
+        // A lost selection falls back to automatic, even if the port reconnects.
+        __atomic_fetch_and(&selectedRoute, routes, __ATOMIC_RELEASE);
+        if (writer) publishState();
+    }
     IOLockUnlock(&audioLock);
 }
 

@@ -44,6 +44,7 @@ ShengAdspChannel transport;
 ShengAdspClient client;
 unsigned registrations, queries, maps, opens, configs, closes, unmaps, lastToken;
 bool failSend, failConfig, loseMap, loseStop, loseOpen, badOob, failUnmap;
+unsigned graphStep, failStart;
 struct Period { uint32_t id, address; };
 Period writes[16];
 unsigned submitted;
@@ -205,14 +206,21 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     case 0x01001003:
     case 0x01001004:
         assert(dst == 1);
-        if (op == 0x01001004) ++closes;
-        if (op == 0x01001003 && loseStop) return 0;
-        if (badOob)
-            check(payload, {0, 0, 0, 24, 1, 0x08001005, 8, 0, 1, e.stream});
-        else if (op == 0x01001003 || op == 0x01001004)
-            check(payload, {0, 0, 0, 32, 1, 0x08001005, 16, 0, 2, e.stream, e.device});
-        else
-            check(payload, {0, 0, 0, 32, 1, 0x08001005, 16, 0, 2, e.device, e.stream});
+        if (op == 0x01001001 || op == 0x01001002) {
+            const unsigned order[] = {e.device, e.stream, e.stream, e.device};
+            assert(graphStep < 4 && op == 0x01001001 + graphStep / 2);
+            check(payload, {0, 0, 0, 24, 1, 0x08001005, 8, 0, 1, order[graphStep]});
+            if (op == 0x01001002 && failStart == order[graphStep]) error = 1;
+            if (++graphStep == 4) graphStep = 0;
+        } else {
+            if (op == 0x01001004) ++closes;
+            if (op == 0x01001003 && loseStop) return 0;
+            if (badOob || graphStep == 3)
+                check(payload, {0, 0, 0, 24, 1, 0x08001005, 8, 0, 1, e.stream});
+            else
+                check(payload, {0, 0, 0, 32, 1, 0x08001005, 16, 0, 2, e.stream, e.device});
+            graphStep = 0;
+        }
         break;
     case 0x0100100d:
         assert(dst == 1 && length == 44 && word(payload, 0) == e.map);
@@ -269,7 +277,9 @@ static void coexistence() {
     finishPort(1, pending[0]);
     reply(0x6010, 0x10000001, pending[0].id, 0x05001004,
           {pending[0].address, 1, 0x120, 0, 0, 0, 0, 0});
+    assert(!qcom_macos_reach_played_port(1));
     finishPort(1, pending[1]);
+    assert(qcom_macos_reach_played_port(1) == 1);
     assert(!qcom_macos_reach_wait_port(1, 0));
     assert(qcom_macos_reach_completed_port(1) == 1);
     assert(!qcom_macos_reach_completed_port(0) && !qcom_macos_reach_completed());
@@ -285,6 +295,7 @@ static void coexistence() {
     finishPort(0, pending[0]);
     assert(!qcom_macos_reach_completed_port(0));
     finishPort(0, current, 4);
+    assert(!qcom_macos_reach_played_port(0));
     assert(qcom_macos_reach_error_port(0) == -EIO);
     assert(!qcom_macos_reach_close_port(0));
 
@@ -302,6 +313,20 @@ static void coexistence() {
 }
 
 int main(int argc, char **argv) {
+    // A selector is either automatic or one currently attached speaker.
+    for (unsigned routes = 0; routes < 8; ++routes) {
+        assert(radxa_q8b_audio_source_available(0, routes));
+        const unsigned automatic[] = {0, 1, 2, 1, 4, 1, 2, 1};
+        assert(radxa_q8b_audio_output(0, routes) == automatic[routes]);
+        for (unsigned item : {1, 2, 4}) {
+            assert(bool(radxa_q8b_audio_source_available(item, routes)) == bool(routes & item));
+            const auto expected = routes & item ? item : automatic[routes];
+            assert(radxa_q8b_audio_output(item, routes) == expected);
+        }
+        for (unsigned item : {3, 5, 6, 7, 8})
+            assert(!radxa_q8b_audio_source_available(item, routes));
+        assert(!radxa_q8b_audio_source_available(0x100000001ULL, routes));
+    }
     // A delayed producer wrote stereo samples into an already retired slot.
     // The same slot a lap later must be silent, even across 32-bit frame wrap.
     for (uint64_t frame : {0ULL, 65535ULL, 65536ULL, 0xffffffffULL, 0x100000000ULL}) {
@@ -354,12 +379,22 @@ int main(int argc, char **argv) {
     assert(!qcom_macos_reach_init(dma, iova) && !qcom_macos_reach_init(dma, iova));
     assert(maps == 2 && opens == 4 && configs == 8);
     assert(qcom_macos_reach_write(samples, 480) < 0);
+    // An FE failure stops just that graph. A failed DP trigger retires both.
+    failStart = expected[2].stream;
+    assert(qcom_macos_reach_start() == -EIO);
+    statusIs("-22/-5/1/0/0");
+    failStart = expected[2].device;
+    assert(qcom_macos_reach_start() == -EIO);
+    statusIs("-13/-5/1/0/0");
+    failStart = 0;
     assert(!qcom_macos_reach_start() && !qcom_macos_reach_start());
+    assert(configs == 16); // Both restarts refreshed the FE and BE format.
     // The commissioning probe queues two silent periods, waits for the
     // first completion, then restarts for the HAL with counters at zero.
     assert(!qcom_macos_reach_write(samples, 480) && !qcom_macos_reach_write(samples, 480));
     finishOnSleep = true;
     assert(!qcom_macos_reach_wait_done(500) && qcom_macos_reach_completed() == 1);
+    assert(!qcom_macos_reach_played_port(2));
     Period late = writes[1];
     qcom_macos_reach_stop();
     assert(!qcom_macos_reach_start() && !qcom_macos_reach_completed());
@@ -396,12 +431,15 @@ int main(int argc, char **argv) {
     statusIs("-15/-5/4/1/0");
     qcom_macos_reach_stop();
     assert(!qcom_macos_reach_start());
+    const auto before = qcom_macos_reach_played_port(2);
+    samples[959] = 0;
     for (unsigned i = 0; i < 10000; ++i) {
         samples[0] = int16_t(i);
         assert(!qcom_macos_reach_write(samples, 480));
         complete(writes[(submitted - 1) % 16]);
     }
     assert(qcom_macos_reach_completed() == 10000);
+    assert(qcom_macos_reach_played_port(2) == before + 9999);
     loseStop = true;
     assert(qcom_macos_reach_stop() == -ETIMEDOUT);
     assert(qcom_macos_reach_start() < 0 && qcom_macos_reach_write(samples, 480) < 0);

@@ -144,7 +144,7 @@ class ResidentUartConsoleTests(unittest.TestCase):
                   "data=1 pin=4 lanes=2 hpd=1 phy=0 dma=0 cb=56 fsr=0 usb=0 hs=3 ss=5 irq=20 src=7 "
                   "dp=0 video=1 events=3")
         second = status.replace("port=0", "port=1").replace("dp=0 video=1", "dp=-5 video=0")
-        second += " vbus_mv=5000 avg_ma=900 peak_ma=1500"
+        second += " dev=3 hubs=2 ifs=3 ms=1 media=1 vbus_mv=5000 avg_ma=900 peak_ma=1500"
         self.replay(f"Q8B {status} extra\nQ8B {status}\nQ8B {second}\nQ8B {RECEIPT}\n".encode())
         self.assertEqual(self.log.splitlines(), ["Q8B " + status, "Q8B " + second, "Q8B " + RECEIPT])
         self.assertFalse(self.packets)
@@ -318,7 +318,7 @@ class ResidentUartConsoleTests(unittest.TestCase):
         report = ("[q8b-audio] step=9 rc=0 hal=1/2/12/2000/2400/0 adsp=14/0/6/7/28/51/1 "
                   "graph=8/0/0/12/11 pcm=15/14/0 vtio=15/13/0/30/-1 "
                   "dp=10000000/0/1/0 clk=7f/1/540/4 rb=1/1/1/0/80004120/1/1/5")
-        current = report.replace("adsp=", "client=12 adsp=")
+        current = report.replace("adsp=", "client=12 adsp=") + " port=1 played=0/119/210"
         self.replay(live(), row(report), row(current), row(current.replace("12 adsp=", "123 adsp=")),
                     row(report + " private"), row(report.replace("clk=", "key=")),
                     row(report, OTHER), "quit\n")

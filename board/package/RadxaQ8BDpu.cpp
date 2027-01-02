@@ -330,9 +330,7 @@ int startInterrupts() {
     return 0;
 }
 
-// Serialize the MMIO trigger and IRQ baseline. The ISR must never observe
-// the new address with the previous generation's ownership record.
-int submitFlip(Slot &next, PresentTimes &times) {
+int prepareMirrors() {
     // A port that lost its timing must stop fetching before a new arm.
     // Keep all potentially sleeping operations outside the ISR lock.
     for (unsigned i = 0; i < Mirror::count; ++i) {
@@ -341,6 +339,13 @@ int submitFlip(Slot &next, PresentTimes &times) {
         if (active && !mirrors[i].running())
             IOLog("[Q8B] DPU DP%u lost scanout before flip=%u\n", i, submitted + 1);
     }
+    return 0;
+}
+
+// Serialize the MMIO trigger and IRQ baseline. The ISR must never observe
+// the new address with the previous generation's ownership record.
+int submitFlip(Slot &next, PresentTimes &times) {
+    if (int rc = prepareMirrors()) return rc;
     const bool async = mode == 3;
     const auto flags = async ? IOSimpleLockLockDisableInterrupt(irqLock) : 0;
     int result = 0;
@@ -526,17 +531,37 @@ void sampleOutput(bool captured) {
     }
 }
 
-int promote(Slot &next) {
+int retireFront(uint32_t address) {
     // The INTF6 edge only authorizes retiring HDMI. The two other timing
     // engines can have different phases, even at exactly the same rate.
     for (unsigned i = 0; i < Mirror::count; ++i) {
         const bool active = mirrors[i].running();
-        if (!mirrors[i].retire(next.iova)) return 61;
+        if (!mirrors[i].retire(address)) return 61;
         if (active && !mirrors[i].running())
             IOLog("[Q8B] DPU DP%u isolated on flip=%u\n", i, submitted);
     }
     if (!dma.ready()) return 24;
     if (front && !releaseSlot(*front)) return 25;
+    front = nullptr;
+    return 0;
+}
+
+// WindowServer blanks with an empty swap. IOMFB paints the GOP black,
+// then submits normal IOSurfaces on wake. Keep the live timing engines,
+// vblank IRQ and SMMU mappings for that next swap.
+int presentBlank() {
+    if (pending) return 27;
+    if (!front) return 0;
+    updateMonitor(false);
+    if (int rc = prepareMirrors()) return rc;
+    if (!pipe.restore(mdss)) return 23;
+    for (auto &mirror : mirrors) mirror.arm(RadxaQ8BDpuPipe::gop);
+    if (!waitLatch()) return 24;
+    return retireFront(RadxaQ8BDpuPipe::gop);
+}
+
+int promote(Slot &next) {
+    if (int rc = retireFront(next.iova)) return rc;
     front = &next;
     pending = nullptr;
     __atomic_add_fetch(&latched, 1u, __ATOMIC_RELEASE);
@@ -633,7 +658,8 @@ bool drainFlips() {
 unsigned mirrorRequest[Mirror::count];
 void alignMirrorStart() {
     constexpr unsigned intf = RadxaQ8BDpuPipe::intf;
-    constexpr unsigned lines = 1125, lead = lines * 60 * 2 / 1000; // 2 ms
+    const unsigned lines = pipe.frameLines;
+    const unsigned lead = lines * 60 * 2 / 1000; // about 2 ms at 60 Hz
     const uint32_t start = mdss.read(intf + 0xac);
     for (unsigned i = 0; i < 17; ++i) {
         if (mdss.read(intf + 0xb0) >= lines - lead || mdss.read(intf + 0xac) != start) break;
@@ -800,11 +826,12 @@ extern "C" int radxa_q8b_dpu_present(OSObject *surface, IOMemoryDescriptor *memo
             flipsDrained() && !faults && radxa_q8b_dpu_vblank_active() && !dma.faults())
             result = kRadxaQ8BDpuQuiesced;
     } else {
+        const bool blank = !surface && !memory;
         if (!failure) {
-            failure = flip(surface, memory, stride, format, planes, fullscreen);
+            failure = blank ? presentBlank() : flip(surface, memory, stride, format, planes, fullscreen);
             if (failure) recover();
         }
-        if (!failure) result = pending ? 2 : 1;
+        if (!failure) result = blank ? 0 : pending ? 2 : 1;
         else if (uncertain) result = -1;
         else ++fallbacks;
     }

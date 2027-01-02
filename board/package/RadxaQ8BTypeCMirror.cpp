@@ -19,7 +19,7 @@ constexpr uint32_t videoMode = 0xf0000000, flushRoute = (1u << 31) | (1u << 17);
 constexpr uint32_t merge0 = 0x4f000;
 constexpr unsigned xinHalt = RadxaQ8BTypeCMirror::vbifWindow + 0x200;
 constexpr unsigned xinStatus = RadxaQ8BTypeCMirror::vbifWindow + 0x204;
-constexpr unsigned pollMs = 35; // two 60 Hz periods
+constexpr unsigned pollMs = 50; // three 60 Hz periods
 
 // CTL_LAYER has a hole for TOP/FLUSH/START before the last mixer.
 constexpr unsigned layerOffset(unsigned n) { return n == 5 ? 0x24 : 4 * n; }
@@ -187,13 +187,18 @@ bool RadxaQ8BTypeCMirror::setupTiming() const {
         {0x90, 0x213f} // RGB888
     };
     for (const auto &field : timing) write(intf + field.offset, field.value);
-    for (const auto &field : timing)
-        if (read(intf + field.offset) != field.value) return false;
     // The inherited INTF6 also counts while COUNT_EN reads as zero.
     // Establish operation from the changing physical counter itself.
     write(intf + 0xa8, 3);
     // 45 blank lines exceed the catalog's 24-line prefetch requirement.
-    return update(intf + 4, 7u << 29, 3u << 29) && update(intf + mux, 15, port);
+    // INTF4 reports fixed CONFIG bits even when ACTIVE_H/V were written.
+    // The full frame occupies the display window. Bind the ping-pong block
+    // independently and confirm the actual scan after the first FLUSH.
+    write(intf + 4, (read(intf + 4) & ~(7u << 29)) | (3u << 29));
+    const uint32_t selection = read(intf + mux);
+    if (selection == UINT32_MAX) return false;
+    write(intf + mux, (selection & ~15u) | port);
+    return true;
 }
 
 bool RadxaQ8BTypeCMirror::route() const {
@@ -208,7 +213,7 @@ bool RadxaQ8BTypeCMirror::route() const {
            read(sspp + 0x34) == Scanout::unpack && read(sspp + 0x38) == Scanout::pixelExtension &&
            !read(sspp + 0x170) && read(sspp + sourceAddress) == target &&
            read(intf + 8) == 0x044c0016 && read(intf + 0xc) == 0x12e1fc &&
-           read(intf + 0x60) == 0x11;
+           (read(intf + 0x60) & 0x11) == 0x11;
 }
 
 bool RadxaQ8BTypeCMirror::live() const {
@@ -263,7 +268,9 @@ bool RadxaQ8BTypeCMirror::enable(uint32_t iova) {
     write(ctl + ctlTop, videoMode);
     write(ctl + fetch, 1u << port);
     write(ctl + intfActive, 1u << intfId);
-    if (route()) {
+    // Some CTL and INTF registers expose the latched bank until the
+    // first FLUSH. Check the source before enabling, the route after.
+    if (read(sspp + sourceAddress) == target) {
         pendingMask = flushRoute | (1u << (6 + port)) | dmaFlush;
         write(ctl + intfFlush, 1u << intfId);
         write(ctl + ctlFlush, pendingMask);
@@ -323,7 +330,9 @@ bool RadxaQ8BTypeCMirror::detach() const {
     write(ctl + 4 * port, 0);
     write(ctl + fetch, 0);
     write(ctl + intfActive, 0);
-    if (!update(intf + mux, 15, 15)) return false;
+    const uint32_t selection = read(intf + mux);
+    if (selection == UINT32_MAX) return false;
+    write(intf + mux, selection | 15u);
     write(sspp + sourceAddress, 0);
     write(ctl + intfFlush, 1u << intfId);
     const uint32_t mask = flushRoute | (1u << (6 + port));

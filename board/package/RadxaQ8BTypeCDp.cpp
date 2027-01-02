@@ -72,9 +72,10 @@ struct Port {
     }
 
     void resetController() const {
-        hw.dp.write(0x10, 1);
+        const uint32_t reset = hw.dp.read(0x10);
+        hw.dp.write(0x10, reset | 1);
         IOSleep(1);
-        hw.dp.write(0x10, 0);
+        hw.dp.write(0x10, reset & ~1u);
         hw.dp.write(AuxChannel::intr, 0);
         hw.dp.write(streamEvents, 0);
     }
@@ -141,13 +142,11 @@ struct Port {
         if (mainEnabled) {
             if (linkClocked()) {
                 hw.dp.write(state, 0);
-                hw.dp.write(linkCtrl, 0);
-                if (!hw.dp.matches(linkCtrl, 1, 0)) return -EIO;
-            } else {
-                // A lost PLL can stall a LINK read. AHB reset is still
-                // available with the core and AUX clocks held.
-                resetController();
+                if (!hw.dp.replace(linkCtrl, 1, 0)) return -EIO;
             }
+            // Reset before releasing LINK. If the PLL has already dropped,
+            // only the AHB window above the link block is accessible.
+            resetController();
             mainEnabled = false;
         }
         if (!hw.disable(Pixel) || !hw.disable(Interface) || !hw.disable(Link)) return -EIO;
@@ -180,12 +179,13 @@ struct Port {
     }
 
     int phase(AuxChannel &aux, Drive &drive, bool recovery) {
-        stage = recovery ? "clock-recovery" : "channel-eq";
+        stage = recovery ? "cr-ready" : "eq-ready";
         const unsigned pattern = recovery ? 1 : sink.pattern;
         const unsigned select = bit(pattern - 1);
         hw.dp.write(state, 0);
         hw.dp.write(state, select);
         if (!hw.dp.wait(ready, select << 3, select << 3, 10)) return -ETIMEDOUT;
+        stage = recovery ? "cr-pattern" : "eq-pattern";
         // TPS4 uses DPCD encoding 7 and scrambling enabled.
         int rc = aux.write(0x102, uint8_t(pattern == 4 ? 7 : (pattern | 0x20)));
         if (rc) return rc;
@@ -193,10 +193,12 @@ struct Port {
         const unsigned tries = recovery ? 10 : 6;
         for (unsigned i = 0; i < tries; ++i) {
             if (recovery || i) {
+                stage = recovery ? "cr-drive" : "eq-drive";
                 rc = drive.apply(aux, *mode);
                 if (rc) return rc;
             }
             sink.delay(recovery);
+            stage = recovery ? "cr-status" : "eq-status";
             uint8_t status[6];
             rc = aux.read(0x202, status, sizeof(status));
             if (rc) return rc;
@@ -218,10 +220,15 @@ struct Port {
         if (!hw.enableLink()) return -ETIMEDOUT;
         const Window &dp = hw.dp;
         mainEnabled = true;
-        dp.write(linkCtrl, 0);
-        dp.write(linkCtrl, 2);
-        dp.write(linkCtrl, 0);
-        dp.write(linkCtrl, bit(25) | 1);
+        constexpr uint32_t trainingFlags = bit(22) | bit(12) | bit(8) | bit(4) | 3u;
+        const uint32_t base = dp.read(linkCtrl) & ~trainingFlags; // SST, no FEC
+        dp.write(linkCtrl, base);
+        dp.write(linkCtrl, base | 2);
+        dp.write(linkCtrl, base);
+        dp.write(linkCtrl, base | bit(25) | 1);
+        // SC8280XP retains PUSH_IDLE across a MAINLINK reset. Pulse the
+        // controller with LINK running before TPS1 (Radxa d054b30afa13).
+        resetController();
         if (!dp.matches(linkCtrl, 3, 1)) return -EIO;
         dp.write(0x438, 0xe4); // DT data-lanes <0 1 2 3>, orientation at QMP
         // LSCLK /4, 8 bpc, progressive, synchronous static Mvid.
@@ -238,9 +245,21 @@ struct Port {
         Drive drive = {};
         rc = phase(aux, drive, true);
         if (!rc) rc = phase(aux, drive, false);
+        if (rc) {
+            IOLog("[Q8B] DP%u %s rc=%d state=%x ready=%x aux=%x/%x\n", index, stage, rc,
+                  dp.read(state), dp.read(ready), aux.lastAddress, aux.lastInterrupt);
+        }
         dp.write(state, 0);
-        int cleared = aux.write(0x102, 0);
-        if (cleared) return cleared;
+        // Keep the original AUX result for the caller if training failed.
+        AuxChannel cleanup{hw};
+        const int cleared = cleanup.write(0x102, 0);
+        if (cleared) {
+            if (rc) return rc;
+            stage = "train-clear";
+            aux.lastAddress = cleanup.lastAddress;
+            aux.lastInterrupt = cleanup.lastInterrupt;
+            return cleared;
+        }
         sink.delay(false);
         return rc;
     }
@@ -302,16 +321,20 @@ struct Port {
         programStream(timing);
         hw.dp.write(streamEvents, videoReady << 1);
         hw.dp.write(state, bit(7)); // SEND_VIDEO
-        stage = "mirror";
-        mirrorRequested = true;
-        if (!radxa_q8b_typec_mirror(index, true)) return -EAGAIN;
+        // The transmitter must accept SEND_VIDEO before the timing
+        // engine starts. IRQs remain masked on the shared MDSS parent.
         stage = "video-ready";
         if (!hw.dp.wait(ready, 1, 1, 500)) return -ETIMEDOUT;
         hw.dp.write(streamEvents, videoReady << 1);
+        stage = "mirror";
+        mirrorRequested = true;
+        if (!radxa_q8b_typec_mirror(index, true)) return -EAGAIN;
+        stage = "video-status";
         uint8_t status[6];
         int rc = aux.read(0x202, status, sizeof(status));
         if (rc) return rc;
         if (!trained(status, mode->lanes, equalized)) return -ENOLINK;
+        stage = "streaming";
         streaming = true;
         __atomic_store_n(&audioReady, timing.audio, __ATOMIC_RELEASE);
         return 0;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One CoreAudio timeline feeds all qualified Q8B display outputs. The graph
-// worker can wait for an OPEN or STOP while the PCM worker feeds other sinks.
+// One CoreAudio timeline with a selectable physical display sink. The control
+// worker owns graph transitions. The PCM thread only submits to the live graph.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
@@ -10,7 +10,7 @@
 #include <sys/errno.h>
 #include "RadxaQ8BAudioReach.h"
 #include "RadxaQ8BDpAudio.h"
-#include "ShengAudioAbi.h"
+#include "RadxaQ8BAudioRing.h"
 
 extern "C" {
 #ifdef QCOM_MACOS_BUILD_VIDEO
@@ -21,6 +21,7 @@ int radxa_q8b_audio_service_start(void);
 bool radxa_q8b_audio_running(void);
 unsigned radxa_q8b_audio_pull(int16_t *, unsigned, uint64_t);
 void radxa_q8b_audio_routes(unsigned);
+unsigned radxa_q8b_audio_selection(void);
 void radxa_q8b_audio_service_status(char *, unsigned);
 int radxa_q8b_audio_dma_prepare(void **, uint32_t *);
 void radxa_q8b_audio_dma_release(void);
@@ -36,7 +37,7 @@ constexpr unsigned kFrames = SHENG_AUDIO_PERIOD_FRAMES;
 constexpr uint64_t kPeriod = uint64_t(kFrames) * (24000000 / SHENG_AUDIO_RATE);
 static_assert(kPeriod == 240000 && SHENG_AUDIO_OUT_CHANNELS == 2);
 constexpr unsigned kSamples = kFrames * SHENG_AUDIO_OUT_CHANNELS;
-constexpr unsigned kDisplayOrder[] = {RADXA_Q8B_DP_HDMI, 0, 1};
+static_assert((1u << RADXA_Q8B_DP_HDMI) == RadxaQ8BAudioSourceHDMI);
 const int16_t silence[kSamples] = {};
 int16_t samples[kSamples];
 unsigned primary = RADXA_Q8B_DP_HDMI;
@@ -65,92 +66,77 @@ void fail(int rc) {
 // The handoff lock covers a pull and its non-waiting WRITE submissions.
 // Retire a feed before STOP. Keep all waits for DSP replies outside the lock.
 struct Feed {
-    unsigned connection, queued;
-    bool pending;
-    uint64_t blocked;
+    unsigned index, connection, queued;
+    uint64_t next, blocked;
+    bool pending, audible;
     int fault;
 };
 IOLock handoff;
-Feed feeds[RADXA_Q8B_DP_OUTPUTS];
-unsigned qualified, feeding;
+Feed feed;
+
+unsigned activeOutput() {
+    return feed.connection ? 1u << feed.index : 0;
+}
 
 void setFeed(unsigned index, unsigned connection) {
     IOLockLock(&handoff);
-    Feed &feed = feeds[index];
-    feed = {};
-    feed.connection = connection;
-    if (connection) feeding |= 1u << index;
-    else feeding &= ~(1u << index);
+    if (connection || feed.index == index) {
+        feed = {};
+        feed.index = index;
+        feed.connection = connection;
+    }
     IOLockUnlock(&handoff);
 }
 
-int feedError(unsigned index) {
+int feedError() {
     IOLockLock(&handoff);
-    const int rc = feeds[index].fault;
+    const int rc = feed.fault;
     IOLockUnlock(&handoff);
     return rc;
 }
 
-bool submit(unsigned index, uint64_t now) {
-    Feed &feed = feeds[index];
-    if (!feed.pending || feed.fault ||
-        feed.connection != radxa_q8b_dp_audio_connection(index)) return false;
+// Preserve an unsent period until the DSP accepts it. In particular, a
+// full two-period queue must not advance out_consumed every 10 ms.
+void pumpPeriod(uint64_t now, bool softwareOnly) {
+    if (!softwareOnly && (!feed.connection || feed.fault ||
+        feed.connection != radxa_q8b_dp_audio_connection(feed.index))) return;
+    if (!feed.next) feed.next = now;
+    if (!feed.pending) {
+        if (feed.next > now + (softwareOnly ? 0 : kPeriod)) return;
+        if (feed.next + kPeriod < now) {
+            feed.next = now;
+            __atomic_fetch_add(&resyncs, 1u, __ATOMIC_RELAXED);
+        }
+        feed.audible = radxa_q8b_audio_pull(samples, kFrames, feed.next) != 0;
+        feed.next += kPeriod;
+        if (softwareOnly) return;
+        feed.pending = true;
+    }
     int rc = 1;
-    if (feed.queued - qcom_macos_reach_completed_port(index) < 2)
-        rc = qcom_macos_reach_write_port(index, samples, kFrames);
+    if (feed.queued - qcom_macos_reach_completed_port(feed.index) < 2)
+        rc = qcom_macos_reach_write_port(feed.index, samples, kFrames);
     if (rc > 0) {
         if (!feed.blocked) feed.blocked = now;
         if (now - feed.blocked > 25 * kPeriod) feed.fault = -ETIMEDOUT;
-        return false;
+        return;
     }
     feed.pending = false;
     feed.blocked = 0;
     feed.fault = rc;
-    if (!rc) ++feed.queued;
-    return !rc;
+    if (rc) return;
+    ++feed.queued;
+    __atomic_fetch_add(&periods, 1u, __ATOMIC_RELAXED);
+    if (feed.audible) __atomic_fetch_add(&audible, 1u, __ATOMIC_RELAXED);
 }
 
-// Pull each period once. A blocked sink can retry until the next period
-// replaces its data. It cannot back up the timeline for the other displays.
-void pump() {
-    uint64_t next = 0;
-    bool counted = false;
-    unsigned nonzero = 0;
+void pump(bool softwareOnly = false) {
     while (!stopRequested()) {
         if (!radxa_q8b_audio_running()) {
-            next = 0;
             IOSleep(5);
             continue;
         }
         IOLockLock(&handoff);
-        if (qualified && !feeding) {
-            // Give the first START its initial period. Only a software-only
-            // session should advance the ring with no destination.
-            IOLockUnlock(&handoff);
-            IOSleep(1);
-            continue;
-        }
-        const uint64_t now = mach_absolute_time();
-        if (!next) next = now;
-        if (next <= now + (feeding ? kPeriod : 0)) {
-            if (next + kPeriod < now) {
-                next = now;
-                __atomic_fetch_add(&resyncs, 1u, __ATOMIC_RELAXED);
-            }
-            nonzero = radxa_q8b_audio_pull(samples, kFrames, next);
-            for (Feed &feed : feeds) feed.pending = feed.connection != 0;
-            next += kPeriod;
-            counted = false;
-        }
-        bool sent = false;
-        for (unsigned i = 0; i < RADXA_Q8B_DP_OUTPUTS; ++i) {
-            if (submit(i, now)) sent = true;
-        }
-        if (sent && !counted) {
-            counted = true;
-            __atomic_fetch_add(&periods, 1u, __ATOMIC_RELAXED);
-            if (nonzero) __atomic_fetch_add(&audible, 1u, __ATOMIC_RELAXED);
-        }
+        pumpPeriod(mach_absolute_time(), softwareOnly);
         IOLockUnlock(&handoff);
         IOSleep(1);
     }
@@ -170,25 +156,16 @@ struct Output {
 };
 Output ports[RADXA_Q8B_DP_OUTPUTS];
 
-// Publish one snapshot of qualified sinks. Preserve the single-port serial
-// telemetry format, preferring the inherited HDMI path while it is online.
+// Advertise every qualified sink, including inactive choices in CoreAudio.
 void publish(unsigned selected = RADXA_Q8B_DP_HDMI, Step at = Display, int rc = 0) {
     unsigned routes = 0;
     for (unsigned i = 0; i < RADXA_Q8B_DP_OUTPUTS; ++i)
         if (ports[i].ready && ports[i].connection == radxa_q8b_dp_audio_connection(i))
             routes |= 1u << i;
-    IOLockLock(&handoff);
-    qualified = routes;
-    IOLockUnlock(&handoff);
     if (routes) {
-        const unsigned active = feeding & routes;
-        const unsigned candidates = active ? active : routes;
-        for (unsigned i : kDisplayOrder) {
-            if (candidates & (1u << i)) {
-                selected = i;
-                break;
-            }
-        }
+        const unsigned active = activeOutput() & routes;
+        const unsigned chosen = active ? active : radxa_q8b_audio_output(radxa_q8b_audio_selection(), routes);
+        selected = __builtin_ctz(chosen);
         at = active ? Playing : Ready;
         rc = 0;
     }
@@ -216,9 +193,13 @@ int stopPort(unsigned index) {
 
 int startPort(unsigned index, Step &at) {
     const Output &out = ports[index];
+    // Acquire the configured graph before touching the live display clocks.
+    at = Graph;
+    int rc = qcom_macos_reach_open_port(index, buffer, iova);
+    if (rc || stopRequested()) return rc ? rc : -ECANCELED;
     // The board requires the display clock and packetizer at GRAPH_START.
     at = Display;
-    int rc = radxa_q8b_dp_audio_start_port(index, out.connection);
+    rc = radxa_q8b_dp_audio_start_port(index, out.connection);
     if (rc) return rc;
     if (stopRequested() || out.connection != radxa_q8b_dp_audio_connection(index)) return -ECANCELED;
     at = Port;
@@ -227,12 +208,7 @@ int startPort(unsigned index, Step &at) {
 
 // A connected display qualifies only after a successful DSP completion.
 int probe(unsigned index, Step &at) {
-    // Configure the stopped graphs before acquiring LINK. An unplug during
-    // OPEN can release the display clocks immediately and invalidate START.
-    at = Graph;
-    int rc = qcom_macos_reach_open_port(index, buffer, iova);
-    if (rc || stopRequested()) return rc ? rc : -ECANCELED;
-    rc = startPort(index, at);
+    int rc = startPort(index, at);
     if (rc) return rc;
     at = Prime;
     for (unsigned i = 0; i < 2; ++i) {
@@ -256,14 +232,32 @@ void detach(unsigned index) {
     out = {};
 }
 
-void updatePort(unsigned index) {
-    Output &out = ports[index];
-    const unsigned connection = radxa_q8b_dp_audio_connection(index);
-    if (connection != out.connection) {
-        if (out.connection) detach(index);
-        out.connection = connection;
+// A disconnected owner must release LINK even when another route is selected.
+unsigned refreshConnections() {
+    unsigned candidates = 0;
+    for (unsigned i = 0; i < RADXA_Q8B_DP_OUTPUTS; ++i) {
+        Output &out = ports[i];
+        const unsigned connection = radxa_q8b_dp_audio_connection(i);
+        if (connection != out.connection) {
+            if (out.connection) detach(i);
+            out.connection = connection;
+        }
+        // A fresh attachment may take over immediately. Retry a failed
+        // probe at idle rather than interrupt a working output to test it.
+        if (connection && (!out.failure || (!activeOutput() && mach_absolute_time() >= out.retryAt)))
+            candidates |= 1u << i;
     }
-    if (!connection || mach_absolute_time() < out.retryAt) return;
+    return candidates;
+}
+
+void updatePort(unsigned index, unsigned selected) {
+    Output &out = ports[index];
+    const unsigned connection = out.connection;
+    if (!connection) return;
+    const unsigned bit = 1u << index;
+    const bool playing = activeOutput() == bit;
+    const bool wanted = selected == bit;
+    if (mach_absolute_time() < out.retryAt) return;
 
     Step at = Dsp;
     int rc = qcom_macos_reach_error_port(index);
@@ -281,25 +275,24 @@ void updatePort(unsigned index) {
         return;
     }
 
-    const bool running = radxa_q8b_audio_running();
-    const bool playing = (feeding & (1u << index)) != 0;
     if (!rc && playing) {
         at = Playing;
-        rc = feedError(index);
-        if (!rc && running && mach_absolute_time() >= out.checkAt) {
+        rc = feedError();
+        if (!rc && wanted && mach_absolute_time() >= out.checkAt) {
             // Revalidate the running link without programming it again.
             at = Display;
             rc = radxa_q8b_dp_audio_start_port(index, connection);
             out.checkAt = mach_absolute_time() + 25 * kPeriod;
         }
     }
-    if (!rc && running && !playing) {
+    if (!rc && wanted && !playing && radxa_q8b_audio_running()) {
         rc = startPort(index, at);
         if (!rc) {
             out.checkAt = mach_absolute_time() + 25 * kPeriod;
+            out.failure = 0;
             setFeed(index, connection);
         }
-    } else if (!rc && !running && playing) {
+    } else if (!rc && !wanted && playing) {
         at = Port;
         rc = stopPort(index);
     }
@@ -318,18 +311,33 @@ void updatePort(unsigned index) {
         // Avoid a tight loop on an absent HDMI stream or a sink losing sync.
         // A new USB-C connection bypasses this retry interval.
         out.retryAt = mach_absolute_time() + 100 * kPeriod;
-    } else if (running != playing) {
+    } else if (wanted != playing) {
         publish();
+    }
+}
+
+void serviceOutputs() {
+    const unsigned candidates = refreshConnections();
+    const unsigned selected = radxa_q8b_audio_running()
+        ? radxa_q8b_audio_output(radxa_q8b_audio_selection(), candidates) : 0;
+    // A second DP GRAPH_START can also stall the first running sink.
+    // Serialize the complete STOP and START, including silent probes.
+    const unsigned active = activeOutput();
+    if (active && active != selected) updatePort(__builtin_ctz(active), 0);
+    if (selected) {
+        updatePort(__builtin_ctz(selected), selected);
+        return;
+    }
+    for (unsigned i = 0; i < RADXA_Q8B_DP_OUTPUTS && !stopRequested(); ++i) {
+        if (radxa_q8b_audio_running()) break;
+        updatePort(i, 0);
     }
 }
 
 void control() {
     radxa_q8b_adsp_start();
     while (!stopRequested()) {
-        for (unsigned i : kDisplayOrder) {
-            if (stopRequested()) break;
-            updatePort(i);
-        }
+        serviceOutputs();
         IOSleep(5);
     }
     radxa_q8b_audio_routes(0);
@@ -360,7 +368,7 @@ void worker(void *, wait_result_t) {
         thread_deallocate(thread);
         control();
     } else {
-        pump(); // Maintain the software timeline when hardware setup failed.
+        pump(true); // Maintain the software timeline when hardware setup failed.
     }
     IOLockInlineDestroy(&handoff);
     step(Stopped);
@@ -416,7 +424,7 @@ extern "C" bool radxa_q8b_audio_status(char *row, unsigned cap) {
     qcom_macos_reach_status_port(index, graph, sizeof graph);
     radxa_q8b_dp_audio_status_port(index, display, sizeof display);
     const int n = snprintf(row, cap, "[q8b-audio] step=%d rc=%d hal=%s adsp=%s graph=%s pcm=%u/%u/%u "
-        "vtio=%u/%u/%u/%u/%d %s",
+        "vtio=%u/%u/%u/%u/%d %s port=%u played=%u/%u/%u",
         current, __atomic_load_n(&error, __ATOMIC_RELAXED), service, dsp, graph,
         __atomic_load_n(&periods, __ATOMIC_RELAXED), __atomic_load_n(&audible, __ATOMIC_RELAXED),
         __atomic_load_n(&resyncs, __ATOMIC_RELAXED),
@@ -425,6 +433,7 @@ extern "C" bool radxa_q8b_audio_status(char *row, unsigned cap) {
 #else
         0u, 0u, 0u, 0u, 0,
 #endif
-        display);
+        display, index, qcom_macos_reach_played_port(0), qcom_macos_reach_played_port(1),
+        qcom_macos_reach_played_port(RADXA_Q8B_DP_HDMI));
     return n > 0 && unsigned(n) < cap;
 }

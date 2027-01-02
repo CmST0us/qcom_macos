@@ -1718,3 +1718,38 @@ QEMU 的 UFS 场景通过 4 KiB 虚拟块设备模拟。板端制卷交接用模
 **软件验收。** 宿主用例覆盖 UCSI 与 PAN 通知、正反插、主机与设备切换、PHY 降速、DP 训练、双路锁存及拔插。三路 AudioReach 模拟 10,000 个周期。Python 共 1,293 项，按环境跳过 54 项，修正装机内核 ADSP 依赖的旧断言后定向复验通过。其余固件链接和 26 个 TLA+ 模型通过，[TypeCConnector](../specs/tla/TypeCConnector.tla) 遍历 32,800 个不同状态。补齐角色切换中断恢复和 UCSI 2.1 可选电压电流采样后，端口会话、策略、串口和源码顺序检查通过。
 
 **真机待验。** 尚需两口正反插、USB 3 存储读写、设备枚举、PD 电气测量、扩展坞并发、实际显示与扬声器输出。显示目前支持单流镜像，扩展桌面、MST 和 4K 输出待实现。
+
+## 双 USB-C 热插拔与显示音频实测
+
+2027-01-03（上海时间），Radxa Dragon Q8B，16 GiB，macOS 27.3 `26C5035r`。从原厂 UEFI Shell 启动独立测试 EFI，使用只读 System 和临时 RAM Data。正式安装器另行构建和校验。[端口和输出源说明](./desktop-graphics-session.md#双-usb-c-的连接与显示)
+
+| 项目 | 板端与宿主记录 |
+| --- | --- |
+| J15 连接 Mac | C0、CC1、设备模式。宿主读到 `1209:0001`、`bcdUSB=0x0320`、`USBSpeed=5`、配置 1、接口 `ff/fe/02`、两个端点。 |
+| J8 换接 Hub | C1、CC2、主机模式。首款 Hub 的根端口 `hs=3 ss=4 hubs=2`。00:37:37 断开，00:37:44 重接，第二款随后稳定为 `hs=3 ss=0 dev=2 hubs=1 ifs=1 ms=0 media=0`，对应 USB 2 Hub 和 Billboard。 |
+| J8 供电与视频 | `power=3 rdo=1304b12c pin=4 lanes=2 hpd=1`，UCSI 1.1。DP1 两条 HBR 通道，DPCD `0x810077`，1920 × 1080 RGB888。01:51:12 到 01:53:13，INTF4 从 313 到 7,572，按同时采样的 120.988045 秒估算为 59.998 Hz。HDMI 同步运行，DPU 完成 284/284 次翻页，`gaps=0`。 |
+| 熄屏与唤醒 | 01:47:53 两路切入 GOP 黑帧，`pin=276/276`。01:48:04 唤醒，J8 从 `0xc6200000` 切到 `0x10000000`，随后进入 `0x10800000`，`live=1`、`flip=278/278`，音频继续提交。 |
+| 最终播放策略 | 通过设置助理的系统朗读验收。首次自动选中 J8，DSP 确认 409 个非静音包。手动选择 HDMI 后该口增加 302 包。第三段朗读中切回自动，最终 `played=0/710/426`，三段共确认 1,136 个非静音包。播放期 `pcm=1806/1138/0`，最后一项为时间线重同步次数。 |
+
+**已修复的问题**
+
+- [DP 控制器](../board/package/RadxaQ8BTypeCDp.cpp)按实际方向设置发送通道，启用主链时复位控制器，先等待发送器就绪，再启动镜像取帧。[DPU](../board/package/RadxaQ8BDpu.cpp)按固件时序推导行数，台架实测 1,142 行。空白交换改为各显示通道锁存 GOP 后释放旧画面，保持硬件垂直同步。
+- [UCSI 策略](../board/package/RadxaQ8BTypeCPolicy.cpp)处理同向重插的连接变化位，单次事务超时先重新同步状态。端口的设备树采样独立于状态发布，方便观察 Hub 下游设备。
+- [AudioReach](../board/package/RadxaQ8BAudioReach.cpp)分别启动 PCM 前端和显示后端。两路分别播放均通过，同时启动第二个显示后端时，DSP 在 `GRAPH_START` 返回 1，并影响原来正常播放的通道。重新打开图仍复现。当前 [CoreAudio 输出源](../board/runtime/RadxaQ8BAudioPlugIn.c)一次选择一路，端口切换先停后启，DSP 队列忙时保留待发数据。自动策略优先使用支持 LPCM 的 USB-C 显示器。
+
+**验收范围**
+
+主机夹具通过 DP 训练、双镜像、熄屏恢复、异步翻页、UCSI、PHY、数据角色、音频源选择和 10,000 个音频周期。串口 54 项和 RAM 快照 13 项通过。TLC 的 `TypeCConnector` 检查 32,800 个不同状态，源码顺序检查通过。HAL 输出源属性用宿主夹具核对，板端切换通过临时测试指令选择同一内核路由。终端扬声器实际出声和外屏观感仍需现场确认。J15 主机与 DP、J8 设备角色、双口反插、USB 3 存储并发、实际吞吐和 PD 功率均待实物验证。
+
+01:55:57 通过原有 UFS 启动项恢复个人系统。`QBH1 attempt=0x000000000fb494cc ready=10 rounds=11 observed=15 data=2 hdr=0 uptime=20`。临时 EFI 和传输文件均已清理，UEFI 有线网络恢复静态空配置。
+
+**发行物**
+
+`./unixnu build os-package verify-release --storage both --backend host` 生成常规包。台架包额外设置 `QCOM_MACOS_USB_DEVICE_ID=1209:0001`。两包使用相同的正式内核 `e6a11934ad7b10383653cd3e4e45636ff66ea77a4c5ff5371034dbc8d9f250b1`。核对了包内 EFI、设备树、16 个运行组件及音频插件签名。正式内核和本次临时测试内核独立构建。
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| 常规 Installer | 320,623,447 | `a01e8d47e844b9897efef513444a321dba928e87e7f05683f34b43c9b5d6fb94` |
+| 常规 EFI | 536,870,912 | `79d9aa0db7cc9eb21fc7c84e07f5b5b1d249186be9489847d6759c5903f7832a` |
+| 台架 Installer | 320,623,460 | `8e825e491fe9686f7c3a36526aec6d82b17b034f196cbeb0de9026e2207cc09c` |
+| 台架 EFI | 536,870,912 | `9b1cb5ff231127f8eee914c4fe47b406b8db74f91f37457a2bd77c3422915e64` |

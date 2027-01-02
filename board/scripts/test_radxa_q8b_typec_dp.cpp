@@ -35,7 +35,7 @@ struct Monitor {
     unsigned used, cursor, offset, segment, requests, trainings, eqPattern, changes;
     unsigned defers, mirrorOn, mirrorOff, activePairs;
     bool badIndex, timeout, refuseMirror, refuseStop, failFour, failVideo, noAlignment;
-    bool mirrored;
+    bool mirrored, linkReset, stallFirstStatus;
 };
 Monitor sinks[2];
 
@@ -131,6 +131,11 @@ void issue(unsigned i, unsigned control) {
     assert(count <= 16 && s.used == (read ? 4 : 4 + count));
     ++s.requests;
     if (s.timeout) return;
+    if (addr == 0x202 && s.stallFirstStatus) {
+        s.stallFirstStatus = false;
+        event = 1 << 9;
+        return;
+    }
     if (s.defers) {
         --s.defers;
         event = 1 << 12;
@@ -249,8 +254,11 @@ void RadxaQ8BPcieWindow::write(unsigned offset, uint32_t value) {
         Monitor &s = sinks[i];
         unsigned off = addr - phy[i];
         if (off < 0x4000) {
-            if (off >= 0x400 && off < 0x600) assert(s.activePairs & 1);
-            else if (off >= 0xa00 && off < 0xc00) assert(s.activePairs & 2);
+            const unsigned field = off & 0x1ff;
+            const bool shared = field == 0x0c || field == 0x14 || field == 0x48 ||
+                                field == 0x4c || field == 0x50;
+            if (off >= 0x400 && off < 0x600) assert(shared || (s.activePairs & 1));
+            else if (off >= 0xa00 && off < 0xc00) assert(shared || (s.activePairs & 2));
             else assert(off >= 0x2000 && off < 0x2300);
             reg(addr) = value;
             return;
@@ -273,7 +281,17 @@ void RadxaQ8BPcieWindow::write(unsigned offset, uint32_t value) {
         } else {
             reg(addr) = value;
             if (off == 0x238 && (value & 0x200)) issue(i, value);
+            // A MAINLINK reset alone leaves the old video state latched.
+            if (off == 0x400 && (value & 2)) {
+                s.linkReset = false;
+                reg(dp[i] + 0x440) = 1;
+            }
+            if (off == 0x10 && (value & 1) && (reg(dp[i] + 0x400) & 1)) {
+                assert(reg(cc + gates[i][1]) & reg(cc + gates[i][2]) & 1);
+                s.linkReset = true;
+            }
             if (off == 0x404) {
+                if (!s.linkReset) return;
                 if (value == 0x100) reg(dp[i] + 0x24) |= 8;
                 if (value == 0x80) reg(dp[i] + 0x440) = s.failVideo ? 0 : 1;
                 else reg(dp[i] + 0x440) = value << 3;
@@ -291,6 +309,7 @@ extern "C" bool radxa_q8b_typec_mirror(unsigned index, bool enable) {
     for (unsigned gate : gates[index]) assert(reg(cc + gate) & 1);
     assert(reg(phy[index] + 0x2178) == 1);
     if (enable) {
+        assert(reg(dp[index] + 0x440) & 1);
         ++s.mirrorOn;
         assert(!s.mirrored && !s.dpcd[0x102]);
         assert(reg(dp[index] + 0x404) == 0x80 && (reg(dp[index] + 0x1014) & 16));
@@ -326,11 +345,15 @@ void simultaneous() {
     fixture();
     Monitor &a = sinks[0], &b = sinks[1];
     a.defers = 2;
+    a.stallFirstStatus = true;
     b.edid[135] = 0x11; // compressed audio only
     checksum(b.edid + 128);
     assert(!plug() && !plug(1) && maps == 8);
     assert(a.trainings == 1 && b.trainings == 1 && a.changes && b.changes);
     assert(a.eqPattern == 7 && b.eqPattern == 7);
+    assert(!a.stallFirstStatus && a.linkReset && b.linkReset);
+    assert(reg(phy[0] + 0x448) == 0x15 && reg(phy[0] + 0xa48) == 0x3f);
+    assert(reg(phy[0] + 0x450) == 10 && reg(phy[0] + 0xa50) == 10);
     assert(a.dpcd[0x600] == 0xa1 && a.dpcd[0x100] == 10 && a.dpcd[0x101] == 0x82);
     assert(b.dpcd[0x100] == 6 && b.dpcd[0x101] == 0x84);
     assert(reg(phy[0] + 0xa14) == 0x3e && reg(phy[0] + 0xa0c) == 0x2e);
@@ -418,6 +441,7 @@ void training() {
     s.dpcd[3] = 0;
     assert(!plug(1) && s.trainings == 2 && s.eqPattern == 0x23);
     assert(s.dpcd[0x101] == 0x82 && reg(phy[1] + 0x2218) == 0x6d);
+    assert(reg(phy[1] + 0x448) == 0x3f && reg(phy[1] + 0xa48) == 0x15);
     assert(!unplug(1));
 
     fixture();

@@ -138,6 +138,11 @@ struct Window : panel::Peer {
         }
         for (auto &out : dp) {
             const unsigned ctl = out.control, t = out.timing;
+            if (offset == t + 4) {
+                // SC8280XP INTF4 retains the firmware CONFIG readback.
+                reg(offset) = 0x00800000;
+                return;
+            }
             if (offset == t && value == 1) {
                 const unsigned lmMask = t == 0x35000 ? 0x40 : 0x80;
                 assert(reg(ctl + 0x18) == (0x80020000 | lmMask | out.mask));
@@ -245,6 +250,7 @@ void checkOutput(unsigned index) {
     assert(mdss.reg(out.mixer + 4) == 0x4380780 && mdss.reg(out.mixer + 0x24) == 0xff0000);
     assert(mdss.reg(out.src + 0x10) == 7680 && mdss.reg(out.src + 0x1c) == 0x237ff);
     assert(mdss.reg(t) && mdss.reg(t + 0x25c) == 0xf0000 + index);
+    assert(mdss.reg(t + 4) == 0x00800000);
     assert(mdss.reg(t + 8) == 0x44c0016 && mdss.reg(t + 12) == 1237500);
     assert(mdss.reg(t + 0x14) == 5500 && mdss.reg(t + 0x1c) == 49640);
     assert(mdss.reg(t + 0x24) == 1237499 && mdss.reg(t + 0x34) == 1237639);
@@ -358,6 +364,24 @@ int main() {
     assert(dp[1].active == window && dp[0].active == window + stride);
     finish(); // the late DP1 edge must precede CB4 unmap
     assert(dp[1].active == hdmi && !peer.walk(window));
+
+    // Display idle is a normal blank swap. Both mirrors must release the GPU
+    // buffer, keep scanning the GOP and accept the next swap without hotplug.
+    for (unsigned blank = 0; blank < 2; ++blank) {
+        assert(radxa_q8b_dpu_present(nullptr, nullptr, 0, 0, 0, false) == 0);
+        assert(hdmi == gop && dp[0].active == gop && dp[1].active == gop);
+        assert(!front && !failure && !masked && !leases[0] && !leases[1]);
+        assert(pins == releases && attached && radxa_q8b_dpu_vblank_active());
+    }
+    post();
+    primary();
+    finish();
+    assert(dp[0].active == window && dp[1].active == window && hdmi == window);
+    post();
+    primary();
+    finish();
+    assert(dp[0].active == hdmi && dp[1].active == hdmi);
+
     post();
     dp[0].stuckStop = true;
     assert(!radxa_q8b_typec_mirror(0, false));
